@@ -43,5 +43,10 @@ CREATE TABLE IF NOT EXISTS books(
 CREATE TABLE IF NOT EXISTS audit(
   id INTEGER PRIMARY KEY, time_ms INTEGER NOT NULL, kind TEXT NOT NULL,data TEXT NOT NULL
 );
+-- Additive history for as-of experiments. Older versions leave this table intact.
+CREATE TABLE IF NOT EXISTS market_frames(
+  market TEXT NOT NULL, observed_ms INTEGER NOT NULL, valid_until INTEGER NOT NULL,
+  metadata TEXT NOT NULL, PRIMARY KEY(market,observed_ms)
+) WITHOUT ROWID;
 PRAGMA user_version=1;
 COMMIT;

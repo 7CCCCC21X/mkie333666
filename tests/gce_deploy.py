@@ -85,7 +85,7 @@ class GceDeploy(unittest.TestCase):
         self.assertIn("server-a:/tmp/predict-paper.", calls)
         self.assertNotIn("create ", calls)
         self.assertNotIn("services enable", calls)
-        for cmd in ("health", "status", "stop", "start", "emergency", "tg-test", "rollback"):
+        for cmd in ("health", "status", "stop", "start", "emergency", "compare", "tg-test", "rollback"):
             calls = self.invoke(cmd)
             self.assertIn(f"predictctl {cmd}", calls)
             self.assertEqual(len(calls.splitlines()), 1)

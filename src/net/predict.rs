@@ -298,8 +298,12 @@ impl Network {
         let active = refreshed.valid_until > 0;
         let saved = refreshed.clone();
         self.cache.write().await.install(refreshed)?;
+        let stamp = now();
         self.db
-            .run(move |c| db::put(c, &format!("market_meta:{}", saved.id), &saved))
+            .atomic(move |c| {
+                db::put(c, &format!("market_meta:{}", saved.id), &saved)?;
+                crate::study::save_terms(c, &saved, stamp)
+            })
             .await?;
         if needs_book && active {
             let page = self
@@ -313,6 +317,20 @@ impl Network {
             self.snapshot_book(&id, Book::parse(&page["data"])?).await?;
         }
         Ok(())
+    }
+    async fn invalidate(&self, id: &str) -> Result<()> {
+        let saved = {
+            let mut cache = self.cache.write().await;
+            let Some(m) = cache.markets.get_mut(id) else {
+                return Ok(());
+            };
+            m.valid_until = 0;
+            m.clone()
+        };
+        let stamp = now();
+        self.db
+            .run(move |c| crate::study::save_terms(c, &saved, stamp))
+            .await
     }
     pub(super) async fn relevant(&self, t: i64) -> Vec<Market> {
         let mut markets = self
@@ -363,9 +381,7 @@ impl Network {
             for m in ms {
                 if self.refresh_one(m.clone()).await.is_err() {
                     ok = false;
-                    if let Some(old) = self.cache.write().await.markets.get_mut(&m.id) {
-                        old.valid_until = 0;
-                    }
+                    self.invalidate(&m.id).await?;
                 }
             }
             self.health("市场参数", ok).await?;
@@ -663,10 +679,7 @@ impl Network {
             for m in self.relevant(t).await.iter().filter(|m| m.start <= t) {
                 if self.scan(Some(m), None).await.is_err() {
                     ok = false;
-                    let id = m.id.clone();
-                    if let Some(old) = self.cache.write().await.markets.get_mut(&id) {
-                        old.valid_until = 0;
-                    }
+                    self.invalidate(&m.id).await?;
                 }
             }
             self.health("成交对账", ok).await?;

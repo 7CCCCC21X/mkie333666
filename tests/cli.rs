@@ -84,3 +84,24 @@ fn offline_instance_has_heartbeat_singleton_and_persistent_stop() -> Result<()> 
     );
     Ok(())
 }
+
+#[test]
+fn comparison_is_read_only_and_does_not_invent_missing_books() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let report = bot(dir.path())
+        .env("FEED", "network")
+        .env("TELEGRAM_SEND", "yes")
+        .env("TELEGRAM_BOT_TOKEN_FILE", "/never/read")
+        .arg("compare")
+        .output()?;
+    assert!(report.status.success());
+    let data: Value = serde_json::from_slice(&report.stdout)?;
+    assert_eq!(data["status"], "insufficient");
+    assert_eq!(
+        data["extra_delays_ms"],
+        serde_json::json!([500, 1000, 2000, 3000, 5000])
+    );
+    assert_eq!(data["scenarios"], serde_json::json!([]));
+    assert!(dir.path().read_dir()?.next().is_none());
+    Ok(())
+}

@@ -153,6 +153,8 @@ MODE=paper FEED=offline TELEGRAM_SEND=no target/release/predict-cluster run
 
 另一个终端可执行 `target/release/predict-cluster status`。前台运行用 Ctrl+C 停止。云环境可先执行 `sh scripts/cloud-setup.sh`，然后 `. ./scripts/cloud-env.sh`。一键验证依次运行输入校验、Google Cloud 脚本测试、格式检查、两种构建的 Clippy 和 Rust 测试，再运行默认 release 构建、三遍回放和通知预览。网络测试只使用临时回环服务。安装缓存就绪后，可用 `docker build --network none --target tests .` 在禁用外网的容器中验证。
 
+本次运行的具体结果和时间指标见[离线验收记录](docs/validation.md)。
+
 ### 真实样本和合成实验
 
 | 目标 | 买涨 | 卖涨 | 买跌 |
@@ -165,6 +167,20 @@ MODE=paper FEED=offline TELEGRAM_SEND=no target/release/predict-cluster run
 `simulation.json` 中的盘口、费用、深度和门槛为合成值。以区块秒构建模拟时钟。同一秒内的样本视为在相同模拟时间被观察，默认 50 毫秒窗口下逐笔保留 977 条日志，产生 1 次买入和 1 次按比例减仓。三遍累计意图数均为 2。其余卖单未通过模拟价格保护或不属于当前跟随对象，旧仓未确认平掉，因此该样本下没有自动反手。合成测试另行验证两个方向的完整反手。回放不提供历史收益估计。
 
 `simulation.metrics` 的数组依次为 P50、P95、P99。decision_us、paper_submit_us、paper_confirmation_us 为本地判断、写入意图和本地模拟回报处理的微秒耗时。源时间只有秒精度，实际观察时只给粗略秒级上界。样本没有真实到达时间，source_seconds_upper 为空。失败率使用百万分比，跳过与部分成交单列。目前没有足够的实盘盘口和到达时间来比较不同延迟或单双账号策略的收益。
+
+### 延迟和单号、双号的对照实验
+
+联网模拟积累完整场次后，用以下命令离线分析。默认选择最近有目标成交且已结算的场次，指定数字 ID 可使用 `compare --market 真实市场编号`。
+
+```sh
+docker compose exec -T bot predict-cluster compare
+```
+
+实验只读模拟账本，在内存中分别重放 500、1000、2000、3000、5000 毫秒的额外延迟，每种分别要求一个或两个不同账号同向。延迟从原决策时刻开始，保留实际收到数据的时间和当时已经收齐的卖单分组。只使用决策时已收到、交易所时间不晚于该时刻且仍然有效的盘口和市场参数。最后才使用结算结果。
+
+- 每组报告开仓、减仓、跳过原因、价差、冲击、估算手续费和结算后净变化。按当前模拟配置从单场次起始资金独立开始，保留信号过期规则。默认 3 秒过期，额外延迟 5 秒将失去开仓资格。
+- `insufficient` 表示缺少有效盘口、完整时间序列、当时的参数、链上确认、成交对账或结算结果。该组合不输出收益。只有旧版行情或 fixtures 时无法生成真实数据对比。`no_order` 表示信号未通过模拟风控。
+- 单场次模拟不包含市场排队、其他场次的资金占用、网络抖动或真实成交保证。请勿把有限场次外推为可实现收益。
 
 ### 接口检查与限制
 

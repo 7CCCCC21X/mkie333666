@@ -1,0 +1,163 @@
+//! Synthetic archive for the as-of and missing data tests only.
+use super::*;
+use crate::{
+    config::read_json,
+    engine::Observation,
+    protocol::{FILLED, keccak, topic_address},
+    replay::Simulation,
+    units::Amount,
+};
+use ethnum::U256;
+
+fn a(s: &str) -> Amount {
+    s.parse().unwrap()
+}
+fn book(c: &Connection, t: i64, seen: i64, ask: &str) -> Result<Book> {
+    let b = Book {
+        time: t,
+        bids: vec![(a("0.1"), a("100"))],
+        asks: vec![(a(ask), a("100"))],
+    };
+    c.execute(
+        "INSERT INTO books VALUES('77',?,?,?)",
+        params![t, seen, serde_json::to_string(&b)?],
+    )?;
+    Ok(b)
+}
+#[test]
+fn no_archive_or_incomplete_evidence_returns_no_profit_estimate() -> Result<()> {
+    let cfg = Config::load("config.json")?;
+    let w = Watchlist::load("watchlist.json")?;
+    let root = tempfile::tempdir()?;
+    let file = root.path().join("paper.sqlite");
+    let report = compare(&file, &cfg, &w, None)?;
+    assert_eq!(report["status"], "insufficient");
+    assert!(!file.exists());
+    let c = db::open(&file)?;
+    assert_eq!(
+        compare(&file, &cfg, &w, Some("77"))?["scenarios"],
+        json!([])
+    );
+    assert!(compare(&file, &cfg, &w, Some("ABC")).is_err());
+    db::put(&c, "live", &true)?;
+    assert!(compare(&file, &cfg, &w, None).is_err());
+    Ok(())
+}
+
+#[test]
+fn delayed_research_uses_no_future_prices_terms_or_outcomes_and_preserves_original_ledger()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let file = root.path().join("paper.sqlite");
+    let mut c = db::open(&file)?;
+    let cfg = Config::load("config.json")?;
+    let w = Watchlist::load("watchlist.json")?;
+    let e = Engine::new(&cfg, &w);
+    let mut m = read_json::<Simulation>("simulation.json")?.market(Path::new("fixtures"))?;
+    m.id = "77".to_string();
+    m.start = (now() / 1000 - 600) * 1000;
+    m.end = m.start + m.seconds * 1000;
+    m.valid_until = m.end;
+    let t = m.start + 10000;
+    let token = m
+        .tokens
+        .iter()
+        .find(|(_, d)| **d == Direction::U)
+        .unwrap()
+        .0
+        .parse::<U256>()?;
+    db::put(&c, "market_meta:77", &m)?;
+    db::put(&c, "first_snapshot", &(m.start - 5000))?;
+    db::put(
+        &c,
+        "head",
+        &Head {
+            height: 1000,
+            hash: keccak("head"),
+            time: m.end + 1000,
+        },
+    )?;
+    save_terms(&c, &m, t - 50)?;
+    let b = book(&c, t, t, "0.5")?;
+    // Published earlier but only received after the 500 ms decision.
+    book(&c, t + 250, t + 750, "0.45")?;
+    // A future-dated snapshot received early is also ineligible.
+    book(&c, t + 1500, t + 100, "0.3")?;
+    book(&c, t + 2500, t + 2500, "0.4")?;
+    assert_eq!(book_at(&c, "77", t + 500)?.unwrap().asks[0].0, a("0.5"));
+    assert_eq!(book_at(&c, "77", t + 1000)?.unwrap().asks[0].0, a("0.45"));
+    for index in 0..2 {
+        let raw = Log {
+            address: m.exchange.clone(),
+            transaction_hash: keccak(format!("tx{index}")),
+            block_number: "0xb".into(),
+            log_index: format!("0x{index:x}"),
+            block_timestamp: Some(format!("0x{:x}", t / 1000)),
+            block_hash: Some(keccak("block")),
+            removed: false,
+            topics: vec![
+                FILLED.clone(),
+                keccak(format!("o{index}")),
+                topic_address(&w.accounts[index].address),
+                topic_address(&m.exchange),
+            ],
+            data: format!(
+                "0x{:064x}{token:064x}{:064x}{:064x}{:064x}",
+                0,
+                a("500").0,
+                a("1000").0,
+                0
+            ),
+        };
+        let f = raw.decode(&m)?;
+        let instant = t + index as i64;
+        db::write(&mut c, |c| {
+            e.ingest(
+                c,
+                Observation {
+                    fill: &f,
+                    market: &m,
+                    book: Some(&b),
+                    observed: instant,
+                    now: instant,
+                    history: false,
+                },
+                &raw,
+            )
+        })?;
+    }
+    assert_eq!(compare(&file, &cfg, &w, None)?["status"], "insufficient");
+    db::put(&c, "winner:77", &Direction::U)?;
+    assert_eq!(compare(&file, &cfg, &w, None)?["status"], "insufficient");
+    c.execute("UPDATE totals SET rest_qty=chain_qty,checked=1", [])?;
+    let before = c.total_changes();
+    let report = compare(&file, &cfg, &w, None)?;
+    assert_eq!(report["status"], "simulated");
+    let cases = report["scenarios"].as_array().unwrap();
+    assert_eq!(cases.len(), 10);
+    for (n, v) in cases.iter().take(2).enumerate() {
+        assert_eq!(v["confirmations"], n + 1);
+        assert_eq!(v["orders"][0]["average"], "0.5");
+        assert_eq!(v["orders"][0]["decision_ms"], t + 500 + n as i64);
+        assert_eq!(v["estimated_fees_usdt"], "0.025");
+        assert_eq!(v["net_usdt_after_settlement"], "4.95");
+    }
+    assert_eq!(cases[2]["orders"][0]["average"], "0.45");
+    assert_eq!(cases[8]["status"], "no_order");
+    assert!(cases[8]["net_usdt_after_settlement"].is_null());
+    assert_eq!(c.total_changes(), before);
+    assert_eq!(
+        c.query_row("SELECT count(*) FROM intents", [], |r| r.get::<_, i64>(0))?,
+        1
+    );
+    // A known interruption at 800 ms must not invalidate an earlier decision.
+    m.valid_until = 0;
+    save_terms(&c, &m, t + 800)?;
+    let report = compare(&file, &cfg, &w, Some("77"))?;
+    assert_eq!(report["scenarios"][0]["status"], "simulated");
+    assert_eq!(report["scenarios"][2]["status"], "insufficient");
+    assert!(report["scenarios"][2]["net_usdt_after_settlement"].is_null());
+    c.execute("UPDATE decisions SET history=1", [])?;
+    assert_eq!(compare(&file, &cfg, &w, None)?["status"], "insufficient");
+    Ok(())
+}

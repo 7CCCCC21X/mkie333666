@@ -11,7 +11,7 @@ bash google-cloud.sh ACTION --project PROJECT_ID [--zone asia-southeast1-b] [--n
   check       只读检查项目、账号、计费及已启用 API
   create      新建专用网络、IAP 规则、收费虚拟机和持久磁盘，随后安装
   deploy      在指定的现有虚拟机上安装或升级，不创建虚拟机
-  status | health | logs | watch | balances | alerts | replay | tg-test | tg-chats
+  status | health | logs | watch | balances | alerts | replay | compare | tg-test | tg-chats
   start | stop | restart | pause | resume | emergency | rollback | shell
 也可设置 GCP_PROJECT_ID、GCP_ZONE、GCP_INSTANCE 和 GCP_MACHINE。
 USAGE
@@ -35,7 +35,7 @@ while (($#)); do
 done
 case "$action" in
   help|--help|-h) usage; exit 0 ;;
-  plan|check|create|deploy|status|health|logs|watch|balances|alerts|replay|tg-test|tg-chats|start|stop|restart|pause|resume|emergency|rollback|shell) ;;
+  plan|check|create|deploy|status|health|logs|watch|balances|alerts|replay|compare|tg-test|tg-chats|start|stop|restart|pause|resume|emergency|rollback|shell) ;;
   *) usage >&2; exit 2 ;;
 esac
 [[ $project =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]] || die '请用 --project 指定 Google Cloud 项目 ID'

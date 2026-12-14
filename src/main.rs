@@ -48,6 +48,12 @@ enum Command {
         #[arg(long, default_value = "simulation.json")]
         simulation: PathBuf,
     },
+    /// 用已保存的实际盘口和确认成交比较额外延迟及单双账号信号
+    Compare {
+        /// 数字市场 ID，省略时选择最新有成交且已结算的市场
+        #[arg(long)]
+        market: Option<String>,
+    },
     /// 查看策略仓位、数据源、状态及延迟分位数
     Status,
     /// 检查常驻进程心跳
@@ -232,9 +238,12 @@ async fn main() -> Result<()> {
         !live
             || !matches!(
                 command,
-                Command::Replay { .. } | Command::TgTest | Command::TgChats
+                Command::Replay { .. }
+                    | Command::Compare { .. }
+                    | Command::TgTest
+                    | Command::TgChats
             ),
-        "回放和通知调试只能使用 MODE=paper"
+        "回放、延迟对比和通知调试只能使用 MODE=paper"
     );
     let cfg = Config::load(cli.config)?;
     let w = Watchlist::checked(cli.watchlist, live)?;
@@ -282,6 +291,14 @@ async fn main() -> Result<()> {
         .data_dir
         .or_else(|| env::var_os("DATA_DIR").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("data"));
+    if let Command::Compare { market } = command {
+        return print(predict_cluster::study::compare(
+            &dir.join(db::DATABASE),
+            &cfg,
+            &w,
+            market.as_deref(),
+        )?);
+    }
     fs::create_dir_all(&dir)?;
     let path = dir.join(if live {
         "predict-rust-live.sqlite"

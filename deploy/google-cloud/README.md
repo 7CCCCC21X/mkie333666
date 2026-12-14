@@ -50,6 +50,7 @@ bash google-cloud.sh deploy
 bash google-cloud.sh status
 bash google-cloud.sh health
 bash google-cloud.sh replay
+bash google-cloud.sh compare
 bash google-cloud.sh tg-test
 bash google-cloud.sh logs
 bash google-cloud.sh balances
@@ -57,7 +58,7 @@ bash google-cloud.sh watch
 bash google-cloud.sh alerts
 ```
 
-新装后应为 `mode=paper`、`feed=offline`、`live=false`、`exchange_compiled=false`、`telegram=preview`、`running=true`。心跳只说明程序活着。回放包含 977 条目标成交、28 个订单哈希和 6 组交易。使用发布包默认参数和合成盘口，三遍累计都是 2 个模拟意图，1 次买入、1 次减仓。没有真实历史盘口，无法估算收益。此处 tg-test 强制仅预览。程序保持运行不需要 Cloud Shell 一直打开。
+新装后应为 `mode=paper`、`feed=offline`、`live=false`、`exchange_compiled=false`、`telegram=preview`、`running=true`。心跳只说明程序活着。回放包含 977 条目标成交、28 个订单哈希和 6 组交易。使用发布包默认参数和合成盘口，三遍累计都是 2 个模拟意图，1 次买入、1 次减仓。没有真实历史盘口，无法估算收益。compare 只读本地采集数据，按最近已结算场次比较延迟，缺少真实盘口和到达时间时显示 insufficient。此处 tg-test 强制仅预览。程序保持运行不需要 Cloud Shell 一直打开。
 
 | 操作 | 结果 |
 | --- | --- |

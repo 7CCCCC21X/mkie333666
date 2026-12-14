@@ -1,0 +1,527 @@
+//! Loopback-only protocol tests. Every endpoint is bound to an ephemeral port on 127.0.0.1.
+use super::*;
+use crate::{
+    config::{EXCHANGES, USDT},
+    net::chain::Head,
+    protocol::{Direction, FILLED, TRANSFER, keccak, topic_address},
+    replay::Simulation,
+    units::{Amount, hex_height},
+};
+use anyhow::Context;
+use futures_util::SinkExt;
+use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    task::JoinHandle,
+    time::timeout,
+};
+use url::Url;
+use yawc::{Frame, Options, Role, WebSocket};
+
+struct Mock {
+    url: Url,
+    task: JoinHandle<()>,
+}
+impl Drop for Mock {
+    fn drop(&mut self) {
+        self.task.abort()
+    }
+}
+async fn request(s: &mut TcpStream) -> Result<(String, Value)> {
+    let mut bytes = vec![];
+    loop {
+        let mut buf = [0u8; 4096];
+        let n = s.read(&mut buf).await?;
+        ensure!(n > 0, "socket closed");
+        bytes.extend_from_slice(&buf[..n]);
+        if let Some(end) = bytes.windows(4).position(|x| x == b"\r\n\r\n") {
+            let headers = std::str::from_utf8(&bytes[..end])?;
+            let len = headers
+                .lines()
+                .find_map(|x| x.strip_prefix("content-length: "))
+                .unwrap_or("0")
+                .parse::<usize>()?;
+            if bytes.len() >= end + 4 + len {
+                return Ok((
+                    headers.to_owned(),
+                    if len == 0 {
+                        Value::Null
+                    } else {
+                        serde_json::from_slice(&bytes[end + 4..end + 4 + len])?
+                    },
+                ));
+            }
+        }
+    }
+}
+impl Mock {
+    async fn start(
+        f: impl Fn(&str, &Value) -> (u16, Value) + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let url = Url::parse(&format!("http://{}/", listener.local_addr()?))?;
+        let task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                if let Ok((h, b)) = request(&mut s).await {
+                    let (code, body) = f(h.lines().next().unwrap_or_default(), &b);
+                    let body = body.to_string();
+                    let _=s.write_all(format!("HTTP/1.1 {code} test\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await;
+                }
+            }
+        });
+        Ok(Self { url, task })
+    }
+}
+async fn local_ws() -> Result<(TcpListener, Url)> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let url = Url::parse(&format!("ws://{}/ws", listener.local_addr()?))?;
+    Ok((listener, url))
+}
+async fn upgrade(listener: &TcpListener, compressed: bool) -> Result<WebSocket<TcpStream>> {
+    let (mut s, _) = listener.accept().await?;
+    let (h, _) = request(&mut s).await?;
+    let key = h
+        .lines()
+        .find_map(|l| l.strip_prefix("sec-websocket-key: "))
+        .context("握手缺少 key")?;
+    assert!(h.contains("permessage-deflate"));
+    let extension = compressed
+        .then_some("permessage-deflate; client_no_context_takeover; server_no_context_takeover");
+    let options = Options::default()
+        .with_balanced_compression()
+        .with_compression_threshold(0);
+    let ext = extension
+        .map(|v| format!("Sec-WebSocket-Extensions: {v}\r\n"))
+        .unwrap_or_default();
+    s.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {}\r\n{ext}\r\n",socket::accept(key)).as_bytes()).await?;
+    Ok(WebSocket::from_stream_with_extensions(
+        s,
+        Role::Server,
+        extension,
+        options,
+    )?)
+}
+fn settings() -> Result<(Config, Watchlist)> {
+    Ok((
+        Config::load("config.json")?,
+        Watchlist::load("watchlist.json")?,
+    ))
+}
+fn market() -> Result<Market> {
+    let mut m = read_json::<Simulation>("simulation.json")?.market(Path::new("fixtures"))?;
+    m.id = "77".into();
+    m.start = now() - 60_000;
+    m.end = m.start + 300000;
+    m.valid_until = m.end;
+    Ok(m)
+}
+fn amount(v: &str) -> Amount {
+    v.parse().unwrap()
+}
+fn block(n: u64, t: i64) -> Value {
+    json!({"number":format!("0x{n:x}"),"hash":keccak(n.to_string()),"timestamp":format!("0x{:x}",t/1000)})
+}
+fn rpc(v: Value) -> (u16, Value) {
+    (200, json!({"jsonrpc":"2.0","id":1,"result":v}))
+}
+fn transfer_log(n: u64, index: u64, from: &str, to: &str) -> Value {
+    json!({"blockNumber":format!("0x{n:x}"),"blockHash":keccak(n.to_string()),"logIndex":format!("0x{index:x}"),
+        "transactionHash":keccak(format!("tx{index}")),"address":USDT,"topics":[*TRANSFER,topic_address(from),topic_address(to)],
+        "data":format!("0x{:064x}",amount("1200").0)})
+}
+fn filter_logs(query: &Value, rows: &[Value]) -> Value {
+    let from = hex_height(query["fromBlock"].as_str().unwrap()).unwrap();
+    let to = hex_height(query["toBlock"].as_str().unwrap()).unwrap();
+    let out = rows
+        .iter()
+        .filter(|r| {
+            let n = hex_height(r["blockNumber"].as_str().unwrap()).unwrap();
+            n >= from
+                && n <= to
+                && query["topics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .enumerate()
+                    .all(|(i, x)| {
+                        x.is_null()
+                            || x == &r["topics"][i]
+                            || x.as_array()
+                                .is_some_and(|set| set.contains(&r["topics"][i]))
+                    })
+        })
+        .collect::<Vec<_>>();
+    json!(out)
+}
+#[tokio::test]
+async fn confirmed_range_finds_forwarded_funds_retries_404_and_reports_transient_crossing()
+-> Result<()> {
+    let (cfg, w) = settings()?;
+    let root = w.funding_and_relay[0].clone();
+    let known = w.accounts[0].address.clone();
+    let relay = format!("0x{:040x}", 51);
+    let candidate = format!("0x{:040x}", 52);
+    let rows = vec![
+        transfer_log(11, 1, &root, &relay),
+        transfer_log(11, 2, &relay, &candidate),
+        transfer_log(12, 3, &root, &known),
+        transfer_log(13, 4, &known, &root),
+    ];
+    let n = Arc::new(AtomicU64::new(13));
+    let height = n.clone();
+    let exists = Arc::new(AtomicBool::new(false));
+    let online = exists.clone();
+    let changed = Arc::new(AtomicBool::new(false));
+    let reorg = changed.clone();
+    let a = candidate.clone();
+    let mock = Mock::start(move |path, v| {
+        if path.contains("/v1/account/") {
+            return if path.contains(&a) && online.load(SeqCst) {
+                (
+                    200,
+                    json!({"data":{"address":a,"username":"new","signer":root}}),
+                )
+            } else {
+                (404, Value::Null)
+            };
+        }
+        let p = &v["params"];
+        match v["method"].as_str().unwrap() {
+            "eth_blockNumber" => rpc(json!(format!("0x{:x}", height.load(SeqCst)))),
+            "eth_getBlockByNumber" => {
+                let num = hex_height(p[0].as_str().unwrap()).unwrap();
+                let mut header = block(num, 1000 * num as i64);
+                if reorg.load(SeqCst) {
+                    header["hash"] = json!(keccak("replacement"))
+                }
+                rpc(header)
+            }
+            "eth_getLogs" => rpc(filter_logs(&p[0], &rows)),
+            "eth_call" => {
+                let data = p[0]["data"].as_str().unwrap();
+                let cash = if data.ends_with(&root[2..]) {
+                    "10000"
+                } else if data.ends_with(&a[2..]) {
+                    "1200"
+                } else {
+                    "0"
+                };
+                rpc(json!(format!("0x{:064x}", amount(cash).0)))
+            }
+            "eth_getCode" => rpc(json!("0x")),
+            _ => panic!("unexpected RPC method"),
+        }
+    })
+    .await?;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("test.sqlite");
+    let net = Network::new(
+        &path,
+        cfg,
+        w.clone(),
+        ReadClients::local(mock.url.clone(), local_ws().await?.1)?,
+        vec![],
+    )?;
+    let c = db::open(&path)?;
+    assert!(!net.sync_once(10).await?);
+    assert_eq!(Graph::load(&c, &w)?.balances.len(), 56);
+    n.store(26, SeqCst);
+    assert!(net.sync_once(10).await?);
+    assert_eq!(db::get::<Head>(&c, "head")?.unwrap().height, 20);
+    let g = Graph::load(&c, &w)?;
+    assert_eq!(g.candidates[&candidate].path.len(), 2);
+    assert_eq!(g.balances[&known], amount("0"));
+    let body: String = c.query_row(
+        "SELECT body FROM alerts WHERE kind='余额超线'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(body.contains("断线补报") && body.contains("0 U"));
+    net.review_once().await?;
+    let mut g = Graph::load(&c, &w)?;
+    assert_eq!(g.candidates[&candidate].attempts, 1);
+    g.candidates.get_mut(&candidate).unwrap().next_ms = 0;
+    g.save(&c)?;
+    exists.store(true, SeqCst);
+    net.review_once().await?;
+    let g = Graph::load(&c, &w)?;
+    assert_eq!(g.accounts[&candidate].name, "new");
+    assert!(!g.accounts[&candidate].paper_signal);
+    assert_eq!(g.balances[&candidate], amount("1200"));
+    assert!(!net.sync_once(10).await?);
+    assert!(!net.sync_once(10).await?);
+    assert_eq!(db::notifications(&c)?["queued"], 2);
+    changed.store(true, SeqCst);
+    assert!(net.sync_once(10).await.is_err());
+    assert!(db::flag(&c, "reorg")? && db::flag(&c, "emergency")?);
+    assert!(db::control(&c, db::Control::Resume).is_err());
+    Ok(())
+}
+#[tokio::test]
+async fn compressed_reconnect_heartbeat_and_resubscribe() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("test.sqlite");
+    let (listener, ws) = local_ws().await?;
+    let net = Network::new(
+        &path,
+        cfg,
+        w,
+        ReadClients::local("http://127.0.0.1/".parse()?, ws.clone())?,
+        vec![market()?],
+    )?;
+    let srv = tokio::spawn(async move {
+        drop(upgrade(&listener, false).await?);
+        for i in 0..2 {
+            let mut server = upgrade(&listener, true).await?;
+            let sub = server.next_frame().await?;
+            let json: Value = serde_json::from_slice(sub.payload())?;
+            assert_eq!(json["params"], json!(["predictOrderbook/77"]));
+            server
+                .send(Frame::text(
+                    json!({"topic":"heartbeat","data":123}).to_string(),
+                ))
+                .await?;
+            let heartbeat = server.next_frame().await?;
+            assert_eq!(
+                serde_json::from_slice::<Value>(heartbeat.payload())?,
+                json!({"method":"heartbeat","data":123})
+            );
+            let data = json!({"marketId":77,"updateTimestampMs":now(),"asks":[[0.51,200]],"bids":[[0.49,100+i]]});
+            server
+                .send(Frame::text(
+                    json!({"topic":"predictOrderbook/77","data":data}).to_string(),
+                ))
+                .await?;
+            sleep(Duration::from_millis(30)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    });
+    assert!(socket::connect(ws, true).await.is_err());
+    let client = net.clone();
+    let handle = tokio::spawn(async move { client.book_loop().await });
+    timeout(Duration::from_secs(8), srv).await???;
+    handle.abort();
+    let conn = db::open(&path)?;
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM books", [], |r| r.get::<_, i64>(0))?,
+        2
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn rest_overlap_same_millisecond_late_pages_and_dynamic_market_metadata() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let m = market()?;
+    let up = m
+        .tokens
+        .iter()
+        .find(|(_, d)| **d == Direction::U)
+        .unwrap()
+        .0;
+    let down = m
+        .tokens
+        .iter()
+        .find(|(_, d)| **d == Direction::D)
+        .unwrap()
+        .0;
+    let info = json!({"id":77,"asset":"BTC","startTime":m.start,"endTime":m.end,
+        "outcomes":[{"name":"Up","onChainId":up,"indexSet":1},{"name":"Down","onChainId":down,"indexSet":2}],
+        "decimalPrecision":2,"feeRateBps":110,"feeExponent":1,"minOrderSize":"0.1","minOrderValue":"1",
+        "status":"OPEN","isNegRisk":false,"isYieldBearing":false});
+    assert_eq!(predict::discover(&info, &cfg, now())?.fee_rate_bps, 110);
+    let mut wrong = info.clone();
+    wrong["asset"] = json!("WBTC");
+    assert!(predict::discover(&wrong, &cfg, now()).is_err());
+    wrong["asset"] = json!("BTC");
+    wrong["endTime"] = json!(m.end + 1);
+    assert!(predict::discover(&wrong, &cfg, now()).is_err());
+    let key = w.accounts[0].address.clone();
+    let trader = key.clone();
+    let time = now();
+    let seen = Arc::new(AtomicU64::new(0));
+    let requests = seen.clone();
+    let mock=Mock::start(move|path,_|{
+        assert!(path.starts_with("GET /v1/"));
+        if path.contains("orderbook"){return (200,json!({"data":{"marketId":77,"updateTimestampMs":now(),"bids":[["0.44",1]],"asks":[["0.48",1]]}}))}
+        if path.contains("markets/77"){return (200,json!({"data":info}))}
+        assert!(path.contains("marketId=77")||path.contains("signerAddress="));
+        let row=|id:u64,t:i64|json!({"marketId":77,"id":id,"createdAt":t,"transactionHash":keccak("tx"),
+            "taker":{"signer":trader,"quoteType":"Bid","outcome":"Up","amount":"100","hash":keccak("o"),"price":"0.57","fee":"0"},"makers":[]});
+        let n=requests.fetch_add(1,SeqCst);
+        if path.contains("after=next"){
+            if n==1{return (200,json!({"data":[row(2,time)]}))}
+            return (200,json!({"data":[row(2,time),row(3,time-1000)]}))
+        }
+        (200,json!({"cursor":"next","data":[row(1,time)]}))
+    }).await?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("state");
+    let net = Network::new(
+        &path,
+        cfg,
+        w,
+        ReadClients::local(mock.url.clone(), local_ws().await?.1)?,
+        vec![m.clone()],
+    )?;
+    net.refresh_one(m.clone()).await?;
+    assert_eq!(net.cache.read().await.books["77"].bids[0].0, amount("0.44"));
+    assert_eq!(net.cache.read().await.markets["77"].fee_rate_bps, 110);
+    net.scan(Some(&m), None).await?;
+    net.scan(Some(&m), None).await?;
+    net.scan(None, Some(&key)).await?;
+    assert_eq!(seen.load(SeqCst), 6);
+    let db = db::open(&path)?;
+    assert_eq!(
+        db.query_row("SELECT rest_qty FROM totals", [], |r| r.get::<_, String>(0))?,
+        "300"
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM raw WHERE source='signer'", [], |r| {
+            r.get::<_, i64>(0)
+        })?,
+        3
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM intents", [], |r| r.get::<_, i64>(0))?,
+        0
+    );
+    assert_eq!(crate::matches::check_due(&db, time + 90_000)?, 1);
+    assert!(db::flag(&db, "lock:77")?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn wss_fill_followed_by_confirmed_logs_executes_once_and_detects_reorg() -> Result<()> {
+    let (mut cfg, w) = settings()?;
+    cfg.expiry = 30_000;
+    cfg.book_age = 30_000;
+    let m = market()?;
+    let t = now();
+    let up = m
+        .tokens
+        .iter()
+        .find(|(_, d)| **d == Direction::U)
+        .unwrap()
+        .0
+        .parse::<ethnum::U256>()?;
+    let log = |n: u64| {
+        json!({
+            "blockNumber":format!("0x{n:x}"),"logIndex":"0x1","address":EXCHANGES[0],"blockHash":keccak(n.to_string()),"transactionHash":keccak(format!("trade-{n}")),
+            "topics":[*FILLED,keccak("o"),topic_address(&w.accounts[0].address),topic_address(EXCHANGES[0])],
+            "data":format!("0x{:064x}{:064x}{:064x}{:064x}{:064x}",0,up,amount("500").0,amount("1000").0,0)
+        })
+    };
+    let trade = log(11);
+    let removed = log(12);
+    let rows = vec![trade.clone()];
+    let n = Arc::new(AtomicU64::new(10));
+    let height = n.clone();
+    let mock = Mock::start(move |_, v| {
+        let p = &v["params"];
+        match v["method"].as_str().unwrap() {
+            "eth_blockNumber" => rpc(json!(format!("0x{:x}", height.load(SeqCst)))),
+            "eth_getBlockByNumber" => rpc(block(hex_height(p[0].as_str().unwrap()).unwrap(), t)),
+            "eth_getLogs" => rpc(filter_logs(&p[0], &rows)),
+            "eth_call" if p[0]["data"].as_str().unwrap().starts_with("0x4e1273f4") => {
+                assert_eq!(p[1], "0xa");
+                rpc(json!(format!(
+                    "0x{:064x}{:064x}{}",
+                    32,
+                    26,
+                    "0".repeat(26 * 64)
+                )))
+            }
+            "eth_call" => rpc(json!(format!("0x{:064x}", 0))),
+            _ => panic!("unexpected read"),
+        }
+    })
+    .await?;
+    let (listener, ws) = local_ws().await?;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("test.sqlite");
+    let net = Network::new(
+        &path,
+        cfg,
+        w,
+        ReadClients::local(mock.url.clone(), ws)?,
+        vec![m.clone()],
+    )?;
+    let initial = Head {
+        height: 10,
+        hash: keccak("10"),
+        time: t - 120_000,
+    };
+    let c = db::open(&path)?;
+    db::put(&c, "head", &initial)?;
+    db::put(&c, "cursor:marketId:77", &t)?;
+    net.positions_once().await?;
+    net.mark_once().await?;
+    let report = db::get::<Value>(&c, "balance_report")?.unwrap();
+    let entry = report
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["address"] == net.watch.accounts[0].address)
+        .unwrap();
+    assert_eq!(entry["markets"][0]["block"], 10);
+    assert_eq!(entry["tracked_position_value"], "0");
+    db::put(&c, "health:BSC RPC", &true)?;
+    {
+        let mut cache = net.cache.write().await;
+        cache.checkpoint = 10;
+        cache.first_snapshot = initial.time;
+        cache.book(
+            "77",
+            crate::protocol::Book {
+                time: t,
+                bids: vec![(amount("0.49"), amount("20"))],
+                asks: vec![(amount("0.51"), amount("20"))],
+            },
+        );
+    }
+    let srv = tokio::spawn(async move {
+        let mut s = upgrade(&listener, false).await?;
+        for i in 1..=4 {
+            let req: Value = serde_json::from_slice(s.next_frame().await?.payload())?;
+            assert_eq!(req["id"], i);
+            let result = if i == 1 {
+                assert_eq!(req["method"], "eth_chainId");
+                "0x38".into()
+            } else {
+                assert_eq!(req["method"], "eth_subscribe");
+                format!("sub{i}")
+            };
+            s.send(Frame::text(json!({"id":i,"result":result}).to_string()))
+                .await?;
+        }
+        for row in [&trade, &trade, &removed] {
+            s.send(Frame::text(
+                json!({"method":"eth_subscription","params":{"subscription":"sub2","result":row}})
+                    .to_string(),
+            ))
+            .await?;
+        }
+        sleep(Duration::from_millis(100)).await;
+        Ok::<_, anyhow::Error>(())
+    });
+    assert!(
+        timeout(Duration::from_secs(8), net.chain_session())
+            .await?
+            .is_err()
+    );
+    srv.await??;
+    let count = || c.query_row("SELECT count(*) FROM intents", [], |r| r.get::<_, i64>(0));
+    assert_eq!(count()?, 1);
+    n.store(14, SeqCst);
+    net.sync_once(1).await?;
+    assert_eq!(count()?, 1);
+    assert_eq!(db::get::<Head>(&c, "head")?.unwrap().height, 11);
+    n.store(15, SeqCst);
+    assert!(net.sync_once(1).await.is_err());
+    assert!(db::flag(&c, "reorg")?);
+    Ok(())
+}

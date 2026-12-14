@@ -1,0 +1,17 @@
+{
+  "chainId": 56,
+  "asset": "BTC",
+  "durationSeconds": 300,
+  "startTimeBjt": "2026-12-13T01:55:00+08:00",
+  "startTimeUnixSec": 1797098100,
+  "endTimeUnixSec": 1797098400,
+  "sampleId": "BTC5m-1797098100",
+  "tokenDirections": {
+    "54157905891733842574811086475350259291872322739505478751491414471856575740243": "U",
+    "6665111705186591422465667707813524182225492592875587544403637504881785904579": "D"
+  },
+  "exchange": "0x8bc070bedab741406f4b1eb65a72bee27894b689",
+  "event": "OrderFilled",
+  "topic0": "0xd0a08e8c493f9c94f29311604c9de1b4e8c8d4c06bd0c789af57f2d65bfec0f6",
+  "notes": "BNB Chain 已提取的目标账号成交日志。含链上区块时间，没有盘口、网络到达时间、官方 API 成交 ID 或完整市场数据。sampleId 仅限离线回放。U=涨，D=跌。"
+}

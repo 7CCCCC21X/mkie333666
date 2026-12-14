@@ -1,0 +1,2 @@
+fixtures/* -text
+fixtures/expected_actions.csv whitespace=cr-at-eol

@@ -1,0 +1,202 @@
+use crate::units::{bjt, now};
+use anyhow::{Result, ensure};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::{path::Path, time::Duration};
+
+pub const DATABASE: &str = "predict-rust-paper.sqlite";
+
+pub fn open(path: impl AsRef<Path>) -> Result<Connection> {
+    let con = Connection::open(path)?;
+    con.busy_timeout(Duration::from_secs(5))?;
+    let version: i64 = con.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    ensure!(version <= 1, "数据库来自更新版本，请先备份并检查迁移");
+    con.execute_batch(include_str!("../migration.sql"))?;
+    Ok(con)
+}
+pub fn memory() -> Result<Connection> {
+    open(":memory:")
+}
+pub fn write<T>(db: &mut Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let value = f(&tx)?;
+    tx.commit()?;
+    Ok(value)
+}
+pub fn get<T: DeserializeOwned>(db: &Connection, key: &str) -> Result<Option<T>> {
+    let data: Option<String> = db
+        .prepare_cached("SELECT value FROM kv WHERE key=?")?
+        .query_row([key], |r| r.get(0))
+        .optional()?;
+    data.map(|v| Ok(serde_json::from_str(&v)?)).transpose()
+}
+pub fn put<T: Serialize + ?Sized>(db: &Connection, key: &str, value: &T) -> Result<()> {
+    db.prepare_cached(
+        "INSERT INTO kv VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value!=excluded.value",
+    )?
+    .execute(params![key, serde_json::to_string(value)?])?;
+    Ok(())
+}
+pub fn flag(db: &Connection, key: &str) -> Result<bool> {
+    Ok(get(db, key)?.unwrap_or(false))
+}
+pub fn raw<T: Serialize + ?Sized>(
+    db: &Connection,
+    source: &str,
+    id: &str,
+    ms: i64,
+    payload: &T,
+) -> Result<bool> {
+    Ok(db
+        .prepare_cached("INSERT INTO raw VALUES(?,?,?,?) ON CONFLICT DO NOTHING")?
+        .execute(params![source, id, ms, serde_json::to_string(payload)?])?
+        == 1)
+}
+pub fn audit(db: &Connection, kind: &str, v: impl Serialize) -> Result<()> {
+    db.prepare_cached("INSERT INTO audit(time_ms,kind,data) VALUES(?,?,?)")?
+        .execute(params![now(), kind, serde_json::to_string(&v)?])?;
+    Ok(())
+}
+pub fn emit(db: &Connection, id: &str, kind: &str, time: i64, body: &str) -> Result<bool> {
+    let text = format!("【模拟 · {kind}】{} 北京时间\n{body}", bjt(time));
+    if db
+        .prepare_cached("INSERT INTO alerts VALUES(?,?,?,?) ON CONFLICT DO NOTHING")?
+        .execute(params![id, kind, time, text])?
+        == 0
+    {
+        return Ok(false);
+    }
+    // Freeze recipients at enqueue time. Preview messages (chat=0) never become real sends.
+    let mut chats: Vec<i64> = get(db, "routes")?.unwrap_or_default();
+    if chats.is_empty() {
+        chats.push(0)
+    }
+    for chat in chats {
+        db.prepare_cached("INSERT OR IGNORE INTO delivery(alert,chat) VALUES(?,?)")?
+            .execute(params![id, chat])?;
+    }
+    Ok(true)
+}
+pub fn pause(db: &Connection, id: &str, message: &str) -> Result<()> {
+    put(db, "pause", &true)?;
+    emit(db, &format!("risk:{id}"), "暂停新开仓", now(), message)?;
+    Ok(())
+}
+pub fn lock(db: &Connection, id: &str, why: &str) -> Result<()> {
+    put(db, &format!("lock:{id}"), &true)?;
+    emit(
+        db,
+        &format!("lock:{id}:{why}"),
+        "市场已冻结",
+        now(),
+        &format!("市场 {id}\n{why}"),
+    )?;
+    Ok(())
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Control {
+    Pause,
+    Emergency,
+    Resume,
+}
+pub fn control(db: &Connection, action: Control) -> Result<()> {
+    if action == Control::Resume {
+        ensure!(
+            !flag(db, "reorg")? && !pending(db, None)?,
+            "链重组或订单未知，需先核对"
+        );
+        put(db, "emergency", &false)?;
+    }
+    put(db, "pause", &(action != Control::Resume))?;
+    if action == Control::Emergency {
+        put(db, "emergency", &true)?;
+    }
+    audit(db, "control", action)
+}
+pub fn pending(db: &Connection, market: Option<&str>) -> Result<bool> {
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM intents WHERE status IN ('PENDING','UNKNOWN') AND (?1 IS NULL OR market=?1))",[market],|r|r.get(0))?)
+}
+pub fn notifications(db: &Connection) -> Result<Value> {
+    let mut counts = serde_json::Map::new();
+    let mut q = db.prepare("SELECT state,count(*) FROM delivery GROUP BY state")?;
+    for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+        let (state, count) = row?;
+        counts.insert(state, json!(count));
+    }
+    Ok(Value::Object(counts))
+}
+pub fn metrics(db: &Connection, synthetic: bool) -> Result<Value> {
+    let mut lag = vec![];
+    let mut decisions = vec![];
+    let mut submit = vec![];
+    let mut confirm = vec![];
+    let mut counts = std::collections::BTreeMap::<String, u64>::new();
+    let mut q=db.prepare("SELECT source_ms,observed_ms,history,decision_us,submit_us,fill_us,reason FROM decisions ORDER BY rowid DESC LIMIT 10000")?;
+    let mut rows = q.query([])?;
+    while let Some(r) = rows.next()? {
+        let block: i64 = r.get(0)?;
+        let seen: i64 = r.get(1)?;
+        if !synthetic && !r.get::<_, bool>(2)? && seen >= block {
+            lag.push((seen - block + 999) / 1000)
+        }
+        decisions.push(r.get::<_, i64>(3)?);
+        if let Some(v) = r.get::<_, Option<i64>>(4)? {
+            submit.push(v)
+        }
+        if let Some(v) = r.get::<_, Option<i64>>(5)? {
+            confirm.push(v)
+        }
+        *counts.entry(r.get(6)?).or_default() += 1;
+    }
+    fn percentile(mut v: Vec<i64>) -> Option<[i64; 3]> {
+        if v.is_empty() {
+            return None;
+        }
+        v.sort_unstable();
+        Some([50, 95, 99].map(|p| v[(p * v.len()).div_ceil(100) - 1]))
+    }
+    let (total,failed,incomplete):(i64,i64,i64)=db.query_row("SELECT count(*),count(*) FILTER(WHERE status='FAILED'),count(*) FILTER(WHERE status!='FILLED') FROM intents",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    Ok(
+        json!({"samples":decisions.len(),"percentiles":[50,95,99],"source_seconds_upper":percentile(lag),"decision_us":percentile(decisions),"paper_submit_us":percentile(submit),"paper_confirmation_us":percentile(confirm),"reasons":counts,"orders":total,"incomplete":incomplete,"failed":failed,"failure_rate_ppm":(failed*1_000_000).checked_div(total)}),
+    )
+}
+
+/// A dedicated writer keeps SQLite/fsync off asynchronous network tasks. The reply only
+/// returns after COMMIT. Callers can safely retry an interrupted job by its stable event ID.
+type Job = Box<dyn FnOnce(&mut Connection) + Send>;
+#[derive(Clone)]
+pub struct Writer(tokio::sync::mpsc::Sender<Job>);
+impl Writer {
+    pub fn start(path: &Path) -> Result<Self> {
+        let mut con = open(path)?;
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Job>(1024);
+        std::thread::Builder::new()
+            .name("paper-sqlite".into())
+            .spawn(move || {
+                while let Some(job) = rx.blocking_recv() {
+                    job(&mut con)
+                }
+            })?;
+        Ok(Self(tx))
+    }
+    pub async fn run<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.0
+            .send(Box::new(move |c| {
+                let _ = tx.send(f(c));
+            }))
+            .await
+            .map_err(|_| anyhow::anyhow!("数据库线程不可用"))?;
+        rx.await?
+    }
+    pub async fn atomic<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.run(move |c| write(c, f)).await
+    }
+}

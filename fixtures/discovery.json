@@ -1,0 +1,159 @@
+{
+  "purpose": "离线识别。回到发现3个新号之前，只预置原9号和指定资金钱包，后续使用模拟的官方账号查询结果。",
+  "initial_accounts": [
+    {
+      "name": "andy8989",
+      "address": "0x5b19aae91267d7536a66479b276f5fdac0d0b72a",
+      "group": "original9",
+      "paper_signal": true
+    },
+    {
+      "name": "bki123",
+      "address": "0x5e84b627d0fbc762884463f97eaf5ac18e876867",
+      "group": "original9",
+      "paper_signal": true
+    },
+    {
+      "name": "koopqp12",
+      "address": "0x6717ce078dbad974798289218d50b0c5e5889f78",
+      "group": "original9",
+      "paper_signal": true
+    },
+    {
+      "name": "wfai214",
+      "address": "0xe3a65a4109cffdaa517fb37ace53211a3008896e",
+      "group": "original9",
+      "paper_signal": true
+    },
+    {
+      "name": "segk21333",
+      "address": "0x1fe77977f9e4c5c04c334e7542d188935840efb1",
+      "group": "original9",
+      "paper_signal": true
+    },
+    {
+      "name": "ieh9233",
+      "address": "0x6817ef32be92ffb3a9d3cc6d8c2b9fc5a0601e8f",
+      "group": "original9",
+      "paper_signal": true
+    },
+    {
+      "name": "gewij333333",
+      "address": "0x0d5124c4b9cc02860c1b3e00ffc305140cc8e914",
+      "group": "original9",
+      "paper_signal": true
+    },
+    {
+      "name": "ewg123331",
+      "address": "0x9c1e014eda06f7d06328e447e7f8c980dbaa156d",
+      "group": "original9",
+      "paper_signal": true
+    },
+    {
+      "name": "mkie333666",
+      "address": "0xea19c59a0f350a2ee314f99995a0d45885ed8188",
+      "group": "original9",
+      "paper_signal": true
+    }
+  ],
+  "known_funding_addresses": [
+    "0x22bbd051bf65419ca2ec03e859672be4ab46aef4",
+    "0x0955ea408e7f75bde390dd019bfa970ef16b204e",
+    "0xc940fb314f00a1df8cf2731125f4814ff695137e",
+    "0x050e6c949a78fc638e018de72d4368ca5a313047",
+    "0xc7bb9982632f986f6f11320ea1337d7830a7d212",
+    "0xdc323d678f1c941f371eb7d7757b307ceab045e4",
+    "0x2c2f65aefa1d742657e1a656dc899475a1020966",
+    "0x4bc3e3d113e820fba0d51059e57c029fb757b053",
+    "0xc0b748be573baf4142ea786b194c209368aa1ef0",
+    "0x9dba57b9c04f05a743eb07c80c17ab3c5c916edf",
+    "0x42bb041c27671b2de24832db4d739737c630dfd3",
+    "0xb268e29bc03b13cb86d84ef2b1ea11a00fd8061e",
+    "0xea7d9e3eee8861b969fa2010b77f0084da9d9e7e"
+  ],
+  "mock_account_lookup": {
+    "0xe39f269284f9db9edc8e9a37da158ab0d6c43a56": "predictgod10937",
+    "0x545489a7fdc827add0f4731f81c6be26eeb906bb": "sherlock373576",
+    "0x93f8c1e315e603954e51621aaf81b2b5c61a07b7": "fdgsjibgvsjig"
+  },
+  "expected_new_watch_only": [
+    "predictgod10937",
+    "sherlock373576",
+    "fdgsjibgvsjig"
+  ],
+  "expected_live_orders": 0,
+  "events": [
+    {
+      "time_bjt": "2026-12-13 00:08:25",
+      "from_address": "0xea7d9e3eee8861b969fa2010b77f0084da9d9e7e",
+      "to_address": "0xe39f269284f9db9edc8e9a37da158ab0d6c43a56",
+      "usdt_display": "19998.500000",
+      "txHash": "0x37904988110d4febfafd2219b5e01eeacd2a1ba48bcfc913a6977ba45e72055b",
+      "block": 138943427,
+      "logIndex": 85
+    },
+    {
+      "time_bjt": "2026-12-13 01:31:41",
+      "from_address": "0xe39f269284f9db9edc8e9a37da158ab0d6c43a56",
+      "to_address": "0xea7d9e3eee8861b969fa2010b77f0084da9d9e7e",
+      "usdt_display": "39966.509994",
+      "txHash": "0x57cf128ab99faf00c12c1f641459db17eddd40791acd0858c53f38f5cdc51ce2",
+      "block": 138954524,
+      "logIndex": 490
+    },
+    {
+      "time_bjt": "2026-12-13 01:34:43",
+      "from_address": "0xea7d9e3eee8861b969fa2010b77f0084da9d9e7e",
+      "to_address": "0x7568aed05ee67c1de284c160698def40a5ac6b11",
+      "usdt_display": "20000.000000",
+      "txHash": "0x7a536fa8dc79f4b067a7324af8cd34304b736fefef5df6e98d5e74841e5bb056",
+      "block": 138954929,
+      "logIndex": 65
+    },
+    {
+      "time_bjt": "2026-12-13 01:34:49",
+      "from_address": "0x7568aed05ee67c1de284c160698def40a5ac6b11",
+      "to_address": "0x545489a7fdc827add0f4731f81c6be26eeb906bb",
+      "usdt_display": "20000.000000",
+      "txHash": "0x920871a8a8947eadca3064e7d43e32db9d134b123f4d601ef2a3ac9f147f762b",
+      "block": 138954943,
+      "logIndex": 140
+    },
+    {
+      "time_bjt": "2026-12-13 01:51:19",
+      "from_address": "0x545489a7fdc827add0f4731f81c6be26eeb906bb",
+      "to_address": "0xea7d9e3eee8861b969fa2010b77f0084da9d9e7e",
+      "usdt_display": "36009.005086",
+      "txHash": "0xf4b36c94c169e2c1ed7df962b56c533f36248e58b6b173e33b03230934011210",
+      "block": 138957141,
+      "logIndex": 186
+    },
+    {
+      "time_bjt": "2026-12-13 01:52:09",
+      "from_address": "0xea7d9e3eee8861b969fa2010b77f0084da9d9e7e",
+      "to_address": "0xa28aa5bac45f490176e9fee5370d52d75fa931b9",
+      "usdt_display": "20000.000000",
+      "txHash": "0xdc45d766bf2a47203cb58d7f0d13a5594bbd990d9da66e6228692e3abfc16db5",
+      "block": 138957253,
+      "logIndex": 93
+    },
+    {
+      "time_bjt": "2026-12-13 01:52:15",
+      "from_address": "0xa28aa5bac45f490176e9fee5370d52d75fa931b9",
+      "to_address": "0x93f8c1e315e603954e51621aaf81b2b5c61a07b7",
+      "usdt_display": "20000.000000",
+      "txHash": "0x35d24ca82bbe60f9911f9ca9ceebfe0e0fdbe4d831d599e4dc800b2ac3243314",
+      "block": 138957265,
+      "logIndex": 282
+    },
+    {
+      "time_bjt": "2026-12-13 02:11:02",
+      "from_address": "0x93f8c1e315e603954e51621aaf81b2b5c61a07b7",
+      "to_address": "0xea7d9e3eee8861b969fa2010b77f0084da9d9e7e",
+      "usdt_display": "23689.607685",
+      "txHash": "0x528dce91abd12a9ef0732bc77acba850fda2f1b469360f64516a2de974051b05",
+      "block": 138959769,
+      "logIndex": 425
+    }
+  ]
+}

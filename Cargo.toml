@@ -1,0 +1,33 @@
+[package]
+name = "predict-cluster"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+publish = false
+description = "BSC Predict cluster watcher, Telegram alerts and offline paper execution"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive"] }
+csv = "1"
+ethnum = "1"
+futures-util = { version = "0.3", features = ["sink"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
+rusqlite = { version = "0.38", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+sha1 = "0.10"
+base64 = "0.22"
+getrandom = "0.2"
+sha3 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "macros", "signal", "sync"] }
+url = "2"
+yawc = "0.5"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+overflow-checks = true
+strip = "debuginfo"

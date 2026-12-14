@@ -1,0 +1,250 @@
+use crate::units::{Amount, ONE, ZERO, address};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+
+pub fn read_json<T: DeserializeOwned>(path: impl AsRef<Path>) -> Result<T> {
+    let p = path.as_ref();
+    serde_json::from_slice(&fs::read(p).with_context(|| format!("文件不可读 {}", p.display()))?)
+        .with_context(|| format!("配置或输入无效 {}", p.display()))
+}
+pub const USDT: &str = "0x55d398326f99059ff775485246999027b3197955";
+// Slots are (yieldBearing << 1) | negRisk. Source: @predictdotfun/sdk 1.3.8 AddressesByChainId[56].
+pub const EXCHANGES: [&str; 4] = [
+    "0x8bc070bedab741406f4b1eb65a72bee27894b689",
+    "0x365fb81bd4a24d6303cd2f19c349de6894d8d58a",
+    "0x6beb5a40c032afc305961162d8204cda16decfa5",
+    "0x8a289d458f5a134ba40015085a8f50ffb681b41d",
+];
+pub const EXCLUDED: [&str; 10] = [
+    "0x0000000000000000000000000000000000000000",
+    "0x000000000000000000000000000000000000dead",
+    USDT,
+    "0x41dce1a4b8fb5e6327701750af6231b7cd0b2a40",
+    "0x9400f8ad57e9e0f352345935d6d3175975eb1d9f",
+    "0xf64b0b318aaf83bd9071110af24d24445719a07f",
+    "0xc3cf7c252f65e0d8d88537df96569ae94a7f1a6e",
+    "0x22da1810b194ca018378464a58f6ac2b10c9d244",
+    "0xbac849bb641841b44e965fb01a4bf5f074f84b4d",
+    "0x845adb2c711129d4f3966735ed98a9f09fc4ce57",
+];
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Account {
+    pub name: String,
+    pub address: String,
+    pub group: String,
+    pub paper_signal: bool,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Watchlist {
+    pub chain_id: u64,
+    pub accounts: Vec<Account>,
+    pub funding_and_relay: Vec<String>,
+    pub upstream_only: Vec<String>,
+    pub shared_collection_only: Vec<String>,
+    pub peripheral_only: Vec<String>,
+    pub live_allowlist: Vec<String>,
+}
+impl Watchlist {
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let mut w: Self = read_json(path)?;
+        ensure!(
+            w.chain_id == 56 && w.live_allowlist.is_empty(),
+            "只支持 BSC 56 模拟运行，实盘名单必须为空"
+        );
+        ensure!(
+            w.accounts.len() == 13
+                && w.funding_and_relay.len()
+                    + w.upstream_only.len()
+                    + w.shared_collection_only.len()
+                    == 24
+                && w.peripheral_only.len() == 19,
+            "初始地址分组不符"
+        );
+        let mut groups = BTreeMap::new();
+        for a in &mut w.accounts {
+            a.address = address(&a.address)?;
+            ensure!(
+                a.paper_signal == matches!(a.group.as_str(), "original9" | "related3"),
+                "模拟权限与分组不符"
+            );
+            *groups.entry(a.group.clone()).or_insert(0) += 1;
+        }
+        ensure!(
+            groups.get("original9") == Some(&9)
+                && groups.get("related3") == Some(&3)
+                && groups.get("indirect1") == Some(&1),
+            "初始策略分组不符"
+        );
+        for a in w
+            .funding_and_relay
+            .iter_mut()
+            .chain(&mut w.upstream_only)
+            .chain(&mut w.shared_collection_only)
+            .chain(&mut w.peripheral_only)
+        {
+            *a = address(a)?;
+        }
+        ensure!(w.seeds().len() == 56, "相关钱包去重后不足 56 个");
+        Ok(w)
+    }
+    pub fn seeds(&self) -> BTreeSet<String> {
+        self.accounts
+            .iter()
+            .map(|a| &a.address)
+            .chain(&self.funding_and_relay)
+            .chain(&self.upstream_only)
+            .chain(&self.shared_collection_only)
+            .chain(&self.peripheral_only)
+            .cloned()
+            .collect()
+    }
+    pub fn signals(&self) -> BTreeSet<String> {
+        self.accounts
+            .iter()
+            .filter(|a| a.paper_signal)
+            .map(|a| a.address.clone())
+            .collect()
+    }
+    pub fn excluded(&self, cfg: &Config) -> BTreeSet<String> {
+        self.upstream_only
+            .iter()
+            .chain(&self.shared_collection_only)
+            .chain(&self.peripheral_only)
+            .chain(&cfg.blocked)
+            .chain(&cfg.own)
+            .cloned()
+            .chain(EXCHANGES.into_iter().chain(EXCLUDED).map(str::to_owned))
+            .collect()
+    }
+}
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum QuantityUnit {
+    Wei,
+    Shares,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Config {
+    pub threshold: Amount,
+    pub dust: Amount,
+    pub relay_seconds: i64,
+    pub relay_fee: Amount,
+    pub hops: usize,
+    pub fanout: usize,
+    pub relay_max_candidates: usize,
+    pub blocked: Vec<String>,
+    pub own: Vec<String>,
+    pub asset: String,
+    pub seconds: i64,
+    pub window_ms: i64,
+    pub trigger: Amount,
+    pub confirmations: usize,
+    pub confirm_ms: i64,
+    pub fixed: Amount,
+    pub ratio: Amount,
+    pub max_order: Amount,
+    pub max_market: Amount,
+    pub max_markets: usize,
+    pub loss: Amount,
+    pub cash: Amount,
+    pub chase: Amount,
+    pub max_price: Amount,
+    pub sell_slip: Amount,
+    pub expiry: i64,
+    pub book_age: i64,
+    pub cutoff: i64,
+    pub reversals: u32,
+    pub blocks: u64,
+    pub audit_blocks: u64,
+    pub poll_ms: u64,
+    pub overlap_ms: i64,
+    pub reconcile_ms: i64,
+    pub rest_ms: u64,
+    pub review_ms: u64,
+    pub refresh_ms: u64,
+    pub max_block_range: u64,
+    pub rest_amount_unit: QuantityUnit,
+    pub auto_markets: bool,
+    pub telegram_users: Vec<String>,
+    pub telegram_chats: Vec<String>,
+    pub telegram_notify_trades: bool,
+    pub telegram_notify_first_fill: bool,
+    pub telegram_notify_skips: bool,
+    pub telegram_notify_startup: bool,
+    pub telegram_poll: bool,
+    pub telegram_max_attempts: u32,
+    pub telegram_retry_seconds: u64,
+}
+impl Config {
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let mut c: Self = read_json(path)?;
+        for a in c.blocked.iter_mut().chain(&mut c.own) {
+            *a = address(a)?;
+        }
+        ensure!(
+            !c.asset.is_empty()
+                && c.asset.len() <= 16
+                && c.asset
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                && (1..=86400).contains(&c.seconds),
+            "标的或周期无效"
+        );
+        ensure!(
+            c.trigger > ZERO
+                && c.dust > ZERO
+                && c.max_order > ZERO
+                && c.max_market > ZERO
+                && c.max_markets > 0
+                && c.loss > ZERO
+                && c.max_price > ZERO
+                && c.max_price <= ONE
+                && c.chase <= ONE
+                && c.sell_slip < ONE,
+            "金额或价格配置无效"
+        );
+        ensure!(
+            [
+                c.window_ms,
+                c.expiry,
+                c.confirm_ms,
+                c.book_age,
+                c.overlap_ms,
+                c.reconcile_ms,
+                c.relay_seconds
+            ]
+            .into_iter()
+            .all(|t| (1..=86_400_000).contains(&t))
+                && c.cutoff >= 0
+                && c.cutoff < c.seconds * 1000,
+            "时间窗口无效"
+        );
+        ensure!(
+            [c.poll_ms, c.rest_ms, c.review_ms, c.refresh_ms]
+                .into_iter()
+                .all(|t| (100..=3_600_000).contains(&t))
+                && c.blocks > 0
+                && c.audit_blocks > 0
+                && (1..=1000).contains(&c.max_block_range),
+            "轮询或确认配置无效"
+        );
+        ensure!(
+            c.hops <= 8
+                && c.fanout > 1
+                && c.relay_max_candidates > 0
+                && (1..=12).contains(&c.confirmations),
+            "发现或确认设置无效"
+        );
+        ensure!(
+            (1..=30).contains(&c.telegram_max_attempts)
+                && (1..=3600).contains(&c.telegram_retry_seconds),
+            "Telegram 重试设置无效"
+        );
+        Ok(c)
+    }
+}

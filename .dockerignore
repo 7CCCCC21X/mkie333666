@@ -1,0 +1,14 @@
+*
+!Cargo.toml
+!Cargo.lock
+!src/
+!migration.sql
+!fixtures/
+!config.json
+!markets.json
+!simulation.json
+!watchlist.json
+!.build-cache/
+.build-cache/*
+!.build-cache/rust/
+!tests/

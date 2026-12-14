@@ -1,0 +1,136 @@
+{
+  "chain_id": 56,
+  "as_of_bjt": "2026-12-14T21:11:22+08:00",
+  "accounts": [
+    {
+      "name": "andy8989",
+      "address": "0x5b19aae91267d7536a66479b276f5fdac0d0b72a",
+      "group": "original9",
+      "paper_signal": true
+    },
+    {
+      "name": "bki123",
+      "address": "0x5e84b627d0fbc762884463f97eaf5ac18e876867",
+      "group": "original9",
+      "paper_signal": true
+    },
+    {
+      "name": "koopqp12",
+      "address": "0x6717ce078dbad974798289218d50b0c5e5889f78",
+      "group": "original9",
+      "paper_signal": true
+    },
+    {
+      "name": "wfai214",
+      "address": "0xe3a65a4109cffdaa517fb37ace53211a3008896e",
+      "group": "original9",
+      "paper_signal": true
+    },
+    {
+      "name": "segk21333",
+      "address": "0x1fe77977f9e4c5c04c334e7542d188935840efb1",
+      "group": "original9",
+      "paper_signal": true
+    },
+    {
+      "name": "ieh9233",
+      "address": "0x6817ef32be92ffb3a9d3cc6d8c2b9fc5a0601e8f",
+      "group": "original9",
+      "paper_signal": true
+    },
+    {
+      "name": "gewij333333",
+      "address": "0x0d5124c4b9cc02860c1b3e00ffc305140cc8e914",
+      "group": "original9",
+      "paper_signal": true
+    },
+    {
+      "name": "ewg123331",
+      "address": "0x9c1e014eda06f7d06328e447e7f8c980dbaa156d",
+      "group": "original9",
+      "paper_signal": true
+    },
+    {
+      "name": "mkie333666",
+      "address": "0xea19c59a0f350a2ee314f99995a0d45885ed8188",
+      "group": "original9",
+      "paper_signal": true
+    },
+    {
+      "name": "predictgod10937",
+      "address": "0xe39f269284f9db9edc8e9a37da158ab0d6c43a56",
+      "group": "related3",
+      "paper_signal": true
+    },
+    {
+      "name": "sherlock373576",
+      "address": "0x545489a7fdc827add0f4731f81c6be26eeb906bb",
+      "group": "related3",
+      "paper_signal": true
+    },
+    {
+      "name": "fdgsjibgvsjig",
+      "address": "0x93f8c1e315e603954e51621aaf81b2b5c61a07b7",
+      "group": "related3",
+      "paper_signal": true
+    },
+    {
+      "name": "ilovepredict1",
+      "address": "0xd886f27d62535fbc4ac4558eca75df4c0e34a23e",
+      "group": "indirect1",
+      "paper_signal": false
+    }
+  ],
+  "funding_and_relay": [
+    "0x22bbd051bf65419ca2ec03e859672be4ab46aef4",
+    "0x0955ea408e7f75bde390dd019bfa970ef16b204e",
+    "0xc940fb314f00a1df8cf2731125f4814ff695137e",
+    "0x050e6c949a78fc638e018de72d4368ca5a313047",
+    "0xc7bb9982632f986f6f11320ea1337d7830a7d212",
+    "0xdc323d678f1c941f371eb7d7757b307ceab045e4",
+    "0x2c2f65aefa1d742657e1a656dc899475a1020966",
+    "0x4bc3e3d113e820fba0d51059e57c029fb757b053",
+    "0xc0b748be573baf4142ea786b194c209368aa1ef0",
+    "0x9dba57b9c04f05a743eb07c80c17ab3c5c916edf",
+    "0x42bb041c27671b2de24832db4d739737c630dfd3",
+    "0xb268e29bc03b13cb86d84ef2b1ea11a00fd8061e",
+    "0xea7d9e3eee8861b969fa2010b77f0084da9d9e7e",
+    "0x7568aed05ee67c1de284c160698def40a5ac6b11",
+    "0xa28aa5bac45f490176e9fee5370d52d75fa931b9",
+    "0xc2b626c46bc1a4a95713fbe3a5738513493af425",
+    "0x7e9140ec63c9ecf4b319141a5cdccd3447022fe6",
+    "0x9421a59262939f9f1c8344a43449cef8cc582748"
+  ],
+  "upstream_only": [
+    "0xc9749f9095782b65491daa46189ca65ee2ed6a29",
+    "0xe7cbb5dcd252c7b879865971f8af044508e25024",
+    "0xe79b22b42b772b889225dcf75e756aa926f90f60",
+    "0x7def6af103e7f9f7c972e0f3482520268f8d1c9d"
+  ],
+  "shared_collection_only": [
+    "0x9cca82129d712bfc55fa29b3c7a7e56f39a14328",
+    "0x7e587f9ba8b2e4ce95bcf7c6bf1b397e7a1a3719"
+  ],
+  "peripheral_only": [
+    "0xf00a16d151aab7d5e65cf39f99eaebe12deb07d8",
+    "0xb387060df2549464ac7f96ee0579111f64602bb3",
+    "0x25db4376f7691aff17a6d551007d2a3adf644e0a",
+    "0xa927be1ca68702c56e8948ee4c069d341907f005",
+    "0xf26d7587024ca8dd258de91a65fb6d98355e7728",
+    "0xa8821aa3d4647ae0c82faf4806e2fcceee0fd998",
+    "0xfd2e63f64352211c56be8eac8380526a3151eca6",
+    "0xcdb139e3bf582ced8ca1625242a415c32778583b",
+    "0x89109392435d0da1e6b4b5c867c6977306ff2d15",
+    "0x87f5769fbb740aa9bda0e0a609b1bec509af4dc9",
+    "0x48340041bdd5fed33a52d849ffa15f529f718e6a",
+    "0x8e613e0e725fac2fade6386294ca5ef15f11e87a",
+    "0x4984b22154c760cfbc33f7fee8e73523180c4648",
+    "0x20557045e2aaca93325bdb7e0832c433a2fe1152",
+    "0x27ea16dcedfbbf99e10ba63ff8aa121fc97a6e6d",
+    "0xef105908332d01195a50dd31b569b312b878fc65",
+    "0x36e6514b91a6a91f202a25888d35b92cce2d8ad2",
+    "0xb83376bc14f65e73efd4358fa59d66eee9b98107",
+    "0x04f3fa64dcd43e760dda5c57a0c7b791a9fbaa79"
+  ],
+  "live_allowlist": []
+}

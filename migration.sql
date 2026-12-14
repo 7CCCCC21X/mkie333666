@@ -1,0 +1,47 @@
+PRAGMA foreign_keys=ON;
+PRAGMA journal_mode=WAL;
+PRAGMA synchronous=FULL;
+BEGIN IMMEDIATE;
+CREATE TABLE IF NOT EXISTS provisional(id TEXT PRIMARY KEY,block INTEGER NOT NULL,block_hash TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS raw(
+  source TEXT NOT NULL, id TEXT NOT NULL, observed_ms INTEGER NOT NULL, payload TEXT NOT NULL,
+  PRIMARY KEY(source, id)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS alerts(
+  id TEXT PRIMARY KEY, kind TEXT NOT NULL, created_ms INTEGER NOT NULL, body TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS delivery(
+  alert TEXT NOT NULL REFERENCES alerts(id), chat INTEGER NOT NULL,
+  state TEXT NOT NULL DEFAULT 'queued', attempts INTEGER NOT NULL DEFAULT 0,
+  due_ms INTEGER NOT NULL DEFAULT 0, lease_until INTEGER NOT NULL DEFAULT 0,
+  last_status TEXT, sent_ms INTEGER,
+  PRIMARY KEY(alert, chat)
+);
+CREATE INDEX IF NOT EXISTS queue ON delivery(state,due_ms,lease_until);
+CREATE TABLE IF NOT EXISTS decisions(
+  id TEXT PRIMARY KEY, market TEXT NOT NULL, wallet TEXT NOT NULL, side TEXT NOT NULL,
+  outcome TEXT NOT NULL, source_ms INTEGER NOT NULL, observed_ms INTEGER NOT NULL,
+  decided_ms INTEGER NOT NULL, history INTEGER NOT NULL, reason TEXT NOT NULL,
+  decision_us INTEGER NOT NULL, submit_us INTEGER, fill_us INTEGER, intent TEXT
+);
+CREATE INDEX IF NOT EXISTS decision_time ON decisions(observed_ms);
+CREATE TABLE IF NOT EXISTS intents(
+  id TEXT PRIMARY KEY, hash TEXT UNIQUE NOT NULL, market TEXT NOT NULL, status TEXT NOT NULL,
+  source TEXT NOT NULL, data TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS unresolved ON intents(market) WHERE status IN ('UNKNOWN','PENDING');
+CREATE TABLE IF NOT EXISTS totals(
+  id TEXT PRIMARY KEY, market TEXT NOT NULL, chain_qty TEXT NOT NULL, rest_qty TEXT NOT NULL,
+  due_ms INTEGER, checked INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS reconcile ON totals(due_ms);
+CREATE TABLE IF NOT EXISTS books(
+  market TEXT NOT NULL,time_ms INTEGER NOT NULL,observed_ms INTEGER NOT NULL,snapshot TEXT NOT NULL,
+  PRIMARY KEY(market,time_ms,observed_ms)
+);
+CREATE TABLE IF NOT EXISTS audit(
+  id INTEGER PRIMARY KEY, time_ms INTEGER NOT NULL, kind TEXT NOT NULL,data TEXT NOT NULL
+);
+PRAGMA user_version=1;
+COMMIT;

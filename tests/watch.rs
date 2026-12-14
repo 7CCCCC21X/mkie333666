@@ -1,0 +1,188 @@
+use anyhow::Result;
+use predict_cluster::{
+    config::{Config, EXCHANGES, EXCLUDED, USDT, Watchlist},
+    db,
+    monitor::{Balances, Graph, Tracker},
+    protocol::{Transfer, keccak},
+    units::{Amount, ZERO, hex},
+};
+use std::collections::BTreeMap;
+
+fn wallet(i: u32) -> String {
+    format!("0x{i:040x}")
+}
+fn transfer(i: u64, from: &str, to: &str, amount: &str) -> Transfer {
+    Transfer {
+        token: USDT.into(),
+        from: from.into(),
+        to: to.into(),
+        amount: amount.parse().unwrap(),
+        block: 1,
+        index: i,
+        time: 1000,
+        tx: keccak(i.to_string()),
+    }
+}
+fn settings() -> Result<(Config, Watchlist)> {
+    Ok((
+        Config::load("config.json")?,
+        Watchlist::load("watchlist.json")?,
+    ))
+}
+
+#[test]
+fn strict_crossing_tx_aggregation_and_redelivery_after_clear() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let mut c = db::memory()?;
+    let mut g = Graph::new(&w.accounts);
+    let a = &w.accounts[2].address;
+    let tracker = Tracker::new(&w, &cfg);
+    let initial = Balances::from([(a.clone(), "1000".parse()?)]);
+    assert!(g.snapshot(&c, &cfg, &initial, 1, 1000)?.is_empty());
+    let x = transfer(1, &wallet(1), a, "25");
+    let mut y = transfer(2, a, &wallet(1), "25");
+    y.tx = x.tx.clone();
+    assert!(tracker.transaction(&c, &mut g, &[x, y], None)?.is_empty());
+    for (i, n, deposit, cross) in [
+        (3, "0.000000000000000001", true, 1),
+        (4, "20", true, 0),
+        (5, "1020.000000000000000001", false, 0),
+        (6, "1001", true, 1),
+    ] {
+        let t = if deposit {
+            transfer(i, &wallet(1), a, n)
+        } else {
+            transfer(i, a, &wallet(1), n)
+        };
+        let count = db::write(&mut c, |c| {
+            tracker.transaction(c, &mut g, std::slice::from_ref(&t), None)
+        })?
+        .len();
+        assert_eq!(count, cross);
+        assert!(tracker.transaction(&c, &mut g, &[t], None)?.is_empty());
+    }
+    assert_eq!(db::notifications(&c)?["queued"], 2);
+    assert_eq!(g.balances[a], "1001".parse()?);
+    Ok(())
+}
+#[test]
+fn two_hop_debit_fee_and_combined_alert_remain_watch_only_on_restart() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("watch.sqlite");
+    let c = db::open(&path)?;
+    let mut g = Graph::new(&w.accounts);
+    let root = &w.funding_and_relay[0];
+    let tracker = Tracker::new(&w, &cfg);
+    for h in [
+        transfer(1, root, &wallet(1), "1500"),
+        transfer(2, &wallet(1), &wallet(2), "1498"),
+        transfer(3, &wallet(2), &wallet(3), "1497"),
+    ] {
+        tracker.transaction(&c, &mut g, &[h], None)?;
+    }
+    let a = wallet(3);
+    assert_eq!(g.candidates[&a].path.len(), 3);
+    g.retry(&a, 2000);
+    assert!(!g.waiting(2001, 10).contains(&a));
+    assert!(g.confirm(&c, &cfg, &a, "", Some("1497".parse()?), 5000)?);
+    assert!(!g.confirm(&c, &cfg, &a, "重命名", Some("1500".parse()?), 6000)?);
+    g.save(&c)?;
+    drop(c);
+    let c = db::open(&path)?;
+    let g = Graph::load(&c, &w)?;
+    assert!(!g.accounts[&a].paper_signal);
+    assert_eq!(g.accounts[&a].group, "watch_only");
+    assert_eq!(g.paths[&a][0].from, *root);
+    assert_eq!(db::notifications(&c)?["queued"], 1);
+    let message: String = c.query_row("SELECT body FROM alerts", [], |r| r.get(0))?;
+    assert!(message.contains("余额同时超过") && message.contains(root) && message.contains(&a));
+    Ok(())
+}
+#[test]
+fn fake_assets_shared_paths_own_dust_wrong_order_and_hot_fanout_do_not_promote() -> Result<()> {
+    let (mut cfg, w) = settings()?;
+    let c = db::memory()?;
+    cfg.own = vec![wallet(45)];
+    cfg.blocked = vec![wallet(11)];
+    cfg.fanout = 3;
+    let tracker = Tracker::new(&w, &cfg);
+    let mut g = Graph::new(&w.accounts);
+    let root = &w.funding_and_relay[0];
+    let mut fake = transfer(1, root, &wallet(2), "1001");
+    fake.token = wallet(90);
+    let events = [
+        fake,
+        transfer(2, root, &wallet(2), "0.01"),
+        transfer(3, &w.shared_collection_only[0], &wallet(2), "1200"),
+        transfer(4, EXCHANGES[0], &wallet(2), "1000"),
+        transfer(5, root, &wallet(45), "600"),
+        transfer(6, root, &wallet(11), "800"),
+    ];
+    for e in events {
+        tracker.transaction(&c, &mut g, &[e], None)?;
+    }
+    assert!(g.candidates.is_empty());
+    tracker.transaction(&c, &mut g, &[transfer(22, root, &wallet(2), "100")], None)?;
+    for h in [
+        transfer(20, &wallet(2), &wallet(7), "100"),
+        transfer(23, &wallet(2), &wallet(7), "150"),
+        transfer(24, &wallet(2), &wallet(7), "70"),
+    ] {
+        tracker.transaction(&c, &mut g, &[h], None)?;
+    }
+    assert!(!g.candidates.contains_key(&wallet(7)));
+    let batch = (0..3)
+        .map(|i| transfer(i, root, &wallet(100 + i as u32), "1000"))
+        .collect::<Vec<_>>();
+    tracker.classify_batch(&c, &mut g, &batch)?;
+    for t in batch {
+        tracker.transaction(&c, &mut g, &[t], None)?;
+    }
+    assert!(g.candidates.is_empty());
+    assert!(g.public.contains(root));
+    assert!(EXCHANGES.iter().chain(&EXCLUDED).all(|a| hex(a, 20)));
+    Ok(())
+}
+#[test]
+fn unknown_balance_is_not_zero_and_new_account_below_threshold_is_announced() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let c = db::memory()?;
+    let mut g = Graph::new(&w.accounts);
+    let tracker = Tracker::new(&w, &cfg);
+    for i in 0..2 {
+        let a = wallet(200 + i);
+        tracker.transaction(
+            &c,
+            &mut g,
+            &[transfer(i as u64, &w.funding_and_relay[0], &a, "20")],
+            None,
+        )?;
+        assert!(g.confirm(
+            &c,
+            &cfg,
+            &a,
+            "新号",
+            if i == 0 { None } else { Some("20".parse()?) },
+            100
+        )?);
+    }
+    assert_eq!(db::notifications(&c)?["queued"], 2);
+    assert!(!g.balances.contains_key(&wallet(200)));
+    assert!(
+        g.snapshot(&c, &cfg, &BTreeMap::from([(wallet(201), ZERO)]), 12, 3000)?
+            .is_empty()
+    );
+    Ok(())
+}
+#[test]
+fn precision_round_trip_and_256_bit_intermediate() -> Result<()> {
+    let big = Amount(u128::MAX);
+    assert_eq!(big.to_string().parse::<Amount>()?, big);
+    assert_eq!(big.ratio(big, big)?, big);
+    assert_eq!(big.ceil_ratio(big, big)?, big);
+    for bad in ["-1", "1e-2", "NaN", "1.0000000000000000001"] {
+        assert!(bad.parse::<Amount>().is_err());
+    }
+    Ok(())
+}

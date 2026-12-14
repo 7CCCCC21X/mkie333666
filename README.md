@@ -1,0 +1,156 @@
+# Predict 集群监控与 Telegram 提醒 · Rust
+
+监控 BNB Smart Chain 上的 USDT 资金路径和 Predict 成交，维护观察名单，按同一集群模拟跟单。默认离线、仅预览 Telegram、实盘名单为空。程序只接受 `MODE=paper`，没有交易签名、主网下单、授权、转账或提现入口。请勿提供交易私钥。
+
+## 先跑起来
+
+使用 Docker Compose v2。初次构建需要下载依赖。宿主机有 Cargo 时，脚本会按 Cargo.lock 校验并缓存依赖，构建容器可离线编译。只有 Docker 时会在构建阶段使用官方 Rust 镜像编译。
+
+```sh
+sh docker-build.sh
+docker compose run --rm bot replay
+docker compose run --rm bot tg-test
+docker compose up -d --wait
+docker compose exec -T bot predict-cluster status
+```
+
+`replay` 只在内存中执行，不接触服务数据库、网络和 Token。`tg-test` 默认仅在终端显示中文预览。常驻进程默认是 `FEED=offline`，可查询状态和演练风控。尚未联网时，确认区块和真实余额显示为空，初始 100 U 为模拟资金。看到心跳只表示进程在运行。
+
+## 配置 Telegram
+
+1. 在 Telegram 中找到官方 **@BotFather**，执行 `/newbot` 创建机器人。将 Token 保存到部署机器的本地秘密存储。不要把它写进 Git、终端命令或聊天记录。
+2. 若本地还没有 `.env`，执行下方命令并用编辑器填写 `TELEGRAM_BOT_TOKEN`。已有配置请直接编辑，保留已有值。
+
+   ```sh
+   (umask 077 && cp -n .env.example .env)
+   ```
+
+3. 在目标私聊或群里对机器人发送 `/start`。在启动指令轮询之前，用下方命令查询近期 `/start` 和 `/status` 对应的聊天及用户 ID。该命令读取 Telegram 更新，不发送消息，不自动授权，不显示消息内容。若已配置 webhook 或有其他进程轮询同一机器人，先处理冲突。
+
+   ```sh
+   docker compose run --rm bot tg-chats
+   ```
+
+4. 核对 ID 后将 `TELEGRAM_CHAT_ID` 设为允许接收提醒的数字 ID，多个用逗号隔开，群 ID 保留负号。将 `TELEGRAM_SEND` 改为 `yes`。如需远程控制，再设置 `TELEGRAM_POLL=yes` 和数字用户白名单 `TELEGRAM_USER_IDS`。只需提醒时保持轮询关闭。
+5. 以下第一条命令会在开启发送后向白名单发出一条**真实测试消息**。第二条会重新加载配置。
+
+   ```sh
+   docker compose run --rm bot tg-test
+   docker compose up -d --force-recreate --wait
+   ```
+
+Telegram 在模拟模式下也能独立工作。要收到新资金和新成交提醒，还需配置联网数据源。默认只预览，预览过的历史消息不会在切换后重新发送。可选项见 `config.json` 中的 `telegramNotifyStartup`、`telegramNotifyTrades`、`telegramNotifyFirstFill`、`telegramNotifySkips`。部署环境支持受限文件时可通过 `TELEGRAM_BOT_TOKEN_FILE` 注入进程，需自行将只读文件挂载到容器并传入该变量，避免同时提供明文环境变量。Compose 模板使用 `.env`。不要共享含凭证的 `docker compose config` 或容器检查输出。
+
+| Telegram 指令 | 权限与作用 |
+| --- | --- |
+| `/status` | 查询数据源、确认高度、暂停状态和模拟仓位 |
+| `/pause`、`/stop_open` | 只暂停开仓，保留风控减仓 |
+| `/emergency` | 冻结全部模拟动作并报告剩余仓位 |
+
+只有用户和聊天同时在白名单内的直接消息才有效。没有远程恢复、开启实盘、导出凭据或资金操作。通知按事件和聊天分别持久化，收到 429 时遵守 retry_after，网络错误退避重试，永久错误标为 failed。紧急停止、余额和新号提醒优先于常规成交。若远端已收到消息但响应丢失，Telegram 无法保证严格只送达一次。
+
+**历史快照提醒示例**
+
+```text
+【模拟 · 余额超线】2026-12-14 21:09:50 北京时间
+mkie333666  ·  模拟信号组
+0xea19c59a0f350a2ee314f99995a0d45885ed8188
+Predict 钱包现金 47623.712377568573610286 U，持仓另计
+https://predict.fun/profile/0xea19c59a0f350a2ee314f99995a0d45885ed8188
+已确认区块 139303308，严格超过 1000 U
+```
+
+## 接入只读数据
+
+在本地 `.env` 中设置 `FEED=network`、`BSC_RPC`（HTTPS）、`BSC_WSS`（WSS），并填写 `PREDICT_API_KEY`。使用 `docker compose up -d --force-recreate --wait` 加载。需要允许访问你选择的 BSC 节点、api.predict.fun、ws.predict.fun。Telegram 需要 api.telegram.org。
+
+- 只配 BSC 时可读取资金与归档日志。没有 Predict 凭证时，新地址保持待复核，禁止触发模拟开仓。配置后仍须等待确认快照、合约与市场参数、持仓核对、REST 对账和新鲜盘口。
+- `watchlist.json` 校验 13 个初始 Predict 账号、24 个资金或路径地址及 19 个外围地址，共 56 个唯一地址。original9 与 related3 共用一个模拟策略组，indirect1 仅观察。新发现账号默认永远只观察，不会改写名单或授权。
+- 比较官方 USDT 合约、确定交易顺序、按交易聚合日志后判定超线。余额等于 1000 不触发，回落后再超线重新提醒。断线期间曾超线的交易会补报。余额未知保持未知。
+- 默认可追踪两层短时、同额或扣费中转。核验账号地址，404 留队重试。新号与余额同时触发合并一条。将自己的地址填入 `own`，交易所热钱包、桥及代付服务等填入 `blocked`。自动过滤尘埃、公共合约和批量转出，仍可能误判没有标签的公共 EOA。资金关系不能证明身份。
+- `markets.json` 初始为空数组。自动发现需要官方返回明确资产、时间、涨跌结果、手续费及最小订单字段。不会从标题片段猜方向。若发现失败，使用下表填写经核实的当前和后续场次对象，再重建服务。不要把回放的 sampleId 当作线上 ID。
+
+| markets.json 字段 | 含义 |
+| --- | --- |
+| `id`、`asset`、`seconds` | 真实市场数字 ID 字符串、精确标的、周期秒数 |
+| `start`、`end` | UTC Unix 毫秒整数 |
+| `tokens` | 对象，十进制 token ID 字符串映射为 `U` 和 `D`，必须确认 YES 对应涨 |
+| `exchange`、`isNegRisk`、`isYieldBearing` | 小写合约地址和两个布尔值，须与部署类型一致 |
+| `precision`、`feeRateBps`、`feeExponent` | 价格小数位数、基点费率和费用指数 |
+| `minQty`、`minValue` | 最低份数与最低 U 金额，十进制字符串 |
+
+## 操作、停止与恢复
+
+```sh
+docker compose logs --tail 30 bot
+docker compose exec -T bot predict-cluster status
+docker compose exec -T bot predict-cluster watch
+docker compose exec -T bot predict-cluster balances
+docker compose exec -T bot predict-cluster alerts
+docker compose exec -T bot predict-cluster pause
+docker compose exec -T bot predict-cluster emergency
+docker compose exec -T bot predict-cluster resume
+docker compose stop
+docker compose start
+docker compose down
+```
+
+`pause`、`emergency`、`resume` 是独立命令。出现订单未知或链重组，恢复会被拒绝。重组时保留原库和事件证据，人工核对后使用新的数据目录或新命名卷重建确认基线，旧仓不会自动迁移。单市场锁不会通过 resume 清除。down 保留卷，切勿随意加 `-v`。
+
+容器以非 root 用户运行，根目录只读。SQLite WAL 文件在命名卷的 `/data/predict-rust-paper.sqlite`，Rust 版不读取旧版数据库。主机直跑默认用 `data/`，可用 `DATA_DIR` 或 `--data-dir` 改目录。同一目录只允许一个常驻实例。先停服务再连同 WAL 文件备份。历史快照和原始日志会持续占用空间，请监控数据卷。
+
+## 模拟策略
+
+所有金额和价格均使用十进制字符串，内部 18 位定点整数，乘除用 256 位中间数。配置值是模拟初值，未做盈利验证。
+
+| 配置 | 默认行为 |
+| --- | --- |
+| asset、seconds | 仅 BTC 涨跌 300 秒，其他市场只记录 |
+| trigger、windowMs | 单账号主动买入 3 秒首次累计到 500 U |
+| confirmations、confirmMs | 单号触发。设为 2 时需两个不同账号在确认窗口同向 |
+| fixed、ratio | 固定 5 U。ratio 非零按目标成交额比例，仍受单笔上限约束 |
+| chase、maxPrice、sellSlip | 绝对追价 0.01 U、最高买价 0.99、卖出允许折让 0.03 |
+| maxOrder、maxMarket、maxMarkets、loss | 单笔 5 U、每期累计买入 10 U、同时一个市场、北京日已实现亏损加持仓成本不超过 20 U |
+| expiry、bookAge、cutoff | 信号 3 秒、盘口 1 秒、收盘前 20 秒不开仓 |
+| reversals | 每期最多额外反手一次 |
+| blocks、auditBlocks、maxBlockRange | 确认深度、校验快照间隔、补漏区块范围上限 |
+| hops、relaySeconds、relayFee、dust、fanout | 可追踪中转层数、每跳时限、最大扣费、最小转账、批量转出阈值 |
+
+策略只从一条经过检查的实时链上路径开仓。目标卖出按其卖前份额和本机器人净仓比例减仓。小额减仓累积到起订门槛，卖单不受开仓门槛限制。其他账号不能强制切换跟随对象。双向持有、未平仓、部分退出、在途单或对账异常均不能直接反手。模拟开仓要求全部可成交，退出允许部分成交并取消余量。已确认结算的输方计零，赢方按兑付额计入模拟现金一次。现金、已映射市场的可见持仓和外部余额分开显示。钱包现金不代表可下单额度。
+
+## 本地开发与离线验收
+
+Rust 1.94.1、Python 3、C 编译器用于编译内置 SQLite。无需 Node.js。原生进程读取已设置的环境变量，默认不加载 .env 文件。
+
+```sh
+python3 check_fixtures.py
+cargo fetch --locked
+sh verify.sh
+target/release/predict-cluster replay
+target/release/predict-cluster tg-test
+MODE=paper FEED=offline TELEGRAM_SEND=no target/release/predict-cluster run
+```
+
+另一个终端可执行 `target/release/predict-cluster status`。前台运行用 Ctrl+C 停止。云环境可先执行 `sh scripts/cloud-setup.sh`，然后 `. ./scripts/cloud-env.sh`。一键验证运行输入校验、格式检查、Clippy、Rust 测试、release 构建、三遍回放和通知预览。网络测试只使用临时回环服务。安装缓存就绪后，可用 `docker build --network none --target tests .` 在禁用外网的容器中验证。
+
+### 真实样本和合成实验
+
+| 目标 | 买涨 | 卖涨 | 买跌 |
+| --- | --- | --- | --- |
+| koopqp12 | 01:55:21，340 笔 | 01:56:47，162 笔 | 01:57:32，275 笔 |
+| fdgsjibgvsjig | 01:55:29，87 笔 | 01:56:59，47 笔 | 01:57:36，66 笔 |
+
+时间为 2026-12-13 北京时间。程序按区块和日志序号解码 977 条真实成交，核对 28 个不同订单哈希。六组逐项比较首尾时间、首笔哈希、方向、笔数、不同订单数、USDT 和份额。8 笔转账使用独立初始名单及样本账号查询，识别 3 个仅观察账号。余额快照只报 mkie333666，7 个超线外部地址单列。
+
+`simulation.json` 中的盘口、费用、深度和门槛为合成值。以区块秒构建模拟时钟。默认 1 次买入、55 次按份额减仓，重复两遍不新增动作。旧仓未确认平掉，因此该样本下没有自动反手。合成测试另行验证两个方向的完整反手。回放不提供历史收益估计。
+
+`simulation.metrics` 的数组依次为 P50、P95、P99。decision_us、paper_submit_us、paper_confirmation_us 为本地判断、写入意图和本地模拟回报处理的微秒耗时。源时间只有秒精度，实际观察时只给粗略秒级上界。样本没有真实到达时间，source_seconds_upper 为空。失败率使用百万分比，跳过与部分成交单列。目前没有足够的实盘盘口和到达时间来比较不同延迟或单双账号策略的收益。
+
+### 接口检查与限制
+
+2026-12-14 按官方 @predictdotfun/sdk 1.3.8 核对 BSC 56 的 USDT、交易合约、条件代币合约，以及 OrderFilled 和 ERC-1155 ABI。Rust 直接解析协议。官方文档与 OpenAPI 在当前云环境返回 403。没有用主网凭证进行验证，也没有向 Telegram 发送真实消息。API 响应字段、限流、心跳、最小订单、费用模型及主页链接仍需联网核验。
+
+- BSC 仅用 eth_chainId、eth_blockNumber、eth_getBlockByNumber、eth_subscribe logs、eth_getLogs、eth_getCode 及只读 eth_call。USDT 合约为 `0x55d398326f99059ff775485246999027b3197955`。目标持仓按映射场次的 ERC-1155 balanceOfBatch 核验，不覆盖所有未映射历史市场。
+- `GET /v1/account/{address}` 核验智能钱包地址。`GET /v1/orders/matches` 使用 marketId 或 signerAddress、first、after，按页重叠扫描。同毫秒和迟到数据按稳定键归并，逐腿读取买卖、结果、份额、价格和费用。restAmountUnit 默认为 wei，只有确认接口使用十进制份额时才改为 shares。冲突会冻结该场次。
+- `GET /v1/markets`、`/v1/markets/{id}` 和 `/v1/markets/{id}/orderbook` 读取市场及快照。自动匹配要求 asset、startTime 或 startDate、endTime 或 endDate、Up/Down 结果及费用和门槛字段。缺失时需经核实的手动映射，缺少必要实时校验时跳过。
+- `wss://ws.predict.fun/ws` 使用 predictOrderbook/{marketId}，要求 permessage-deflate。断线清缓存，重连后重新订阅。确认扫描和 REST 只补账，未决订单、补漏错过退出和重组会告警。未提供钱包 JWT、真实撮合或任何主网写操作。

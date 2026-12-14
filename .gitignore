@@ -1,0 +1,14 @@
+/target/
+/.env*
+!/.env.example
+/data/
+/.cache/
+/node_modules/
+/dist/
+/.build-cache/
+/vendor/
+*.sqlite*
+*.db*
+*.log
+/secrets/
+/local.*

@@ -1,0 +1,30 @@
+services:
+  bot:
+    build: .
+    restart: unless-stopped
+    environment:
+      MODE: paper
+      FEED: ${FEED:-offline}
+      BSC_RPC: ${BSC_RPC:-}
+      BSC_WSS: ${BSC_WSS:-}
+      PREDICT_API_KEY: ${PREDICT_API_KEY:-}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      TELEGRAM_USER_IDS: ${TELEGRAM_USER_IDS:-}
+      TELEGRAM_SEND: ${TELEGRAM_SEND:-no}
+      TELEGRAM_POLL: ${TELEGRAM_POLL:-no}
+    volumes:
+      - bot-data:/data
+      - ./config.json:/app/config.json:ro
+      - ./markets.json:/app/markets.json:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "predict-cluster", "health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+volumes:
+  bot-data:

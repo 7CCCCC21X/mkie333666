@@ -1,0 +1,11 @@
+{
+  "synthetic": true,
+  "yesBid": "0.49",
+  "yesAsk": "0.50",
+  "depth": "100",
+  "precision": 2,
+  "feeRateBps": 100,
+  "feeExponent": 1,
+  "minQty": "0.000001",
+  "minValue": "0.000001"
+}

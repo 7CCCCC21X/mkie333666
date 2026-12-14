@@ -1,0 +1,453 @@
+//! Confirmed USDT flow graph, distinct from the immutable trading permission set.
+use crate::{
+    config::{Account, Config, USDT, Watchlist},
+    db,
+    protocol::Transfer,
+    units::*,
+};
+use anyhow::{Result, ensure};
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub type Balances = BTreeMap<String, Amount>;
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Candidate {
+    pub path: Vec<Transfer>,
+    pub next_ms: i64,
+    pub attempts: u32,
+    pub reason: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Graph {
+    pub accounts: BTreeMap<String, Account>,
+    pub balances: Balances,
+    pub candidates: BTreeMap<String, Candidate>,
+    pub paths: BTreeMap<String, Vec<Transfer>>,
+    pub public: BTreeSet<String>,
+    pub contracts: BTreeSet<String>,
+    pub last_snapshot: Option<u64>,
+}
+impl Graph {
+    pub fn new(accounts: &[Account]) -> Self {
+        Self {
+            accounts: accounts
+                .iter()
+                .cloned()
+                .map(|a| (a.address.clone(), a))
+                .collect(),
+            balances: Balances::new(),
+            candidates: BTreeMap::new(),
+            paths: BTreeMap::new(),
+            public: BTreeSet::new(),
+            contracts: BTreeSet::new(),
+            last_snapshot: None,
+        }
+    }
+    pub fn load(db: &Connection, w: &Watchlist) -> Result<Self> {
+        let mut graph =
+            db::get::<Self>(db, "watch_graph")?.unwrap_or_else(|| Self::new(&w.accounts));
+        // A database cannot enable new trading targets. Only the checked seed list can.
+        for a in graph.accounts.values_mut() {
+            a.paper_signal = false;
+        }
+        for a in &w.accounts {
+            graph.accounts.insert(a.address.clone(), a.clone());
+        }
+        Ok(graph)
+    }
+    pub fn save(&self, db: &Connection) -> Result<()> {
+        // A small materialized alert context avoids a profile lookup or full graph read on the fill path.
+        for (a, account) in &self.accounts {
+            let group = if account.paper_signal {
+                "模拟信号组"
+            } else {
+                "仅观察"
+            };
+            let cash = self
+                .balances
+                .get(a)
+                .map_or_else(|| "未知".to_owned(), |n| format!("{n} U"));
+            let summary = format!(
+                "{} · {} · 最近确认现金 {}\n{}",
+                clean(&account.name),
+                group,
+                cash,
+                self.describe_path(a)
+            );
+            db::put(db, &format!("context:{a}"), summary.trim())?;
+        }
+        db::put(db, "watch_graph", self)
+    }
+    pub fn addresses(&self, w: &Watchlist) -> BTreeSet<String> {
+        w.seeds()
+            .into_iter()
+            .chain(self.accounts.keys().cloned())
+            .chain(
+                self.candidates
+                    .keys()
+                    .filter(|a| !self.contracts.contains(*a) && !self.public.contains(*a))
+                    .cloned(),
+            )
+            .collect()
+    }
+    pub fn waiting(&self, ms: i64, n: usize) -> Vec<String> {
+        let mut q = self
+            .candidates
+            .iter()
+            .filter(|(_, v)| v.next_ms <= ms)
+            .collect::<Vec<_>>();
+        q.sort_by_key(|(_, c)| c.next_ms);
+        q.into_iter().take(n).map(|(a, _)| a.clone()).collect()
+    }
+    pub fn retry(&mut self, a: &str, time: i64) {
+        if let Some(c) = self.candidates.get_mut(a) {
+            c.attempts = c.attempts.saturating_add(1);
+            c.next_ms = time + (15_000_i64 << c.attempts.min(8)).min(3_600_000);
+        }
+    }
+    pub fn external_above(&self, cfg: &Config) -> Balances {
+        self.balances
+            .iter()
+            .filter(|(a, v)| !self.accounts.contains_key(*a) && **v > cfg.threshold)
+            .map(|(a, v)| (a.clone(), *v))
+            .collect()
+    }
+    pub fn describe_path(&self, a: &str) -> String {
+        self.paths
+            .get(a)
+            .map(|steps| {
+                steps
+                    .iter()
+                    .map(|h| {
+                        format!(
+                            "{} → {}\n{} U，{}，区块 {}\nhttps://bscscan.com/tx/{}",
+                            h.from,
+                            h.to,
+                            h.amount,
+                            bjt(h.time),
+                            h.block,
+                            h.tx
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default()
+    }
+    fn notify(
+        &self,
+        db: &Connection,
+        a: &str,
+        event: &str,
+        time: i64,
+        new: bool,
+        info: &str,
+    ) -> Result<bool> {
+        let Some(acc) = self.accounts.get(a) else {
+            return Ok(false);
+        };
+        let cash = self
+            .balances
+            .get(a)
+            .map_or_else(|| "未知".to_string(), |n| format!("{n} U"));
+        let path = self.describe_path(a);
+        let label = if acc.paper_signal {
+            "模拟信号组"
+        } else {
+            "仅观察"
+        };
+        let key = if new {
+            format!("discovered:{a}")
+        } else {
+            format!("cross:{a}:{event}")
+        };
+        let body = format!(
+            "{}  ·  {label}\n{a}\nPredict 钱包现金 {cash}，持仓另计\nhttps://predict.fun/profile/{a}\n{info}\n{path}",
+            clean(&acc.name)
+        );
+        db::emit(
+            db,
+            &key,
+            if new {
+                "新关联账号"
+            } else {
+                "余额超线"
+            },
+            time,
+            body.trim(),
+        )
+    }
+    pub fn snapshot(
+        &mut self,
+        db: &Connection,
+        cfg: &Config,
+        values: &Balances,
+        block: u64,
+        time: i64,
+    ) -> Result<Vec<String>> {
+        let mut sent = vec![];
+        for (a, &v) in values {
+            let old = self.balances.insert(a.clone(), v);
+            if !cfg.own.contains(a)
+                && !cfg.blocked.contains(a)
+                && v > cfg.threshold
+                && old.is_none_or(|n| n <= cfg.threshold)
+                && self.notify(
+                    db,
+                    a,
+                    &format!("snapshot:{block}"),
+                    time,
+                    false,
+                    &format!("已确认区块 {block}，严格超过 {} U", cfg.threshold),
+                )?
+            {
+                sent.push(a.clone());
+            }
+        }
+        self.last_snapshot = Some(block);
+        Ok(sent)
+    }
+    pub fn confirm(
+        &mut self,
+        db: &Connection,
+        cfg: &Config,
+        a: &str,
+        name: &str,
+        balance: Option<Amount>,
+        time: i64,
+    ) -> Result<bool> {
+        if self.accounts.contains_key(a) {
+            return Ok(false);
+        }
+        let Some(candidate) = self.candidates.get(a) else {
+            return Ok(false);
+        };
+        if self.public.contains(a)
+            || cfg.own.contains(&a.to_owned())
+            || cfg.blocked.contains(&a.to_owned())
+            || candidate.path.is_empty()
+            || candidate.path.iter().any(|h| {
+                self.public.contains(&h.from)
+                    || self.contracts.contains(&h.from) && !self.accounts.contains_key(&h.from)
+            })
+        {
+            db::audit(
+                db,
+                "weak",
+                json!({"address":a,"reason":"路径含公共或未核验的合约"}),
+            )?;
+            self.candidates.remove(a);
+            return Ok(false);
+        }
+        let reason = candidate.reason.clone();
+        self.paths.insert(a.into(), candidate.path.clone());
+        self.candidates.remove(a);
+        self.accounts.insert(
+            a.into(),
+            Account {
+                name: clean(name),
+                address: address(a)?,
+                group: "watch_only".into(),
+                paper_signal: false,
+            },
+        );
+        if let Some(amount) = balance {
+            self.balances.insert(a.into(), amount);
+        }
+        let info = if self.balances.get(a).is_some_and(|n| *n > cfg.threshold) {
+            format!("{reason}，余额同时超过 {} U", cfg.threshold)
+        } else {
+            reason
+        };
+        self.notify(db, a, "", time, true, &info)
+    }
+}
+pub struct Tracker<'a> {
+    pub cfg: &'a Config,
+    trusted: BTreeSet<String>,
+    excluded: BTreeSet<String>,
+}
+impl<'a> Tracker<'a> {
+    pub fn new(w: &Watchlist, cfg: &'a Config) -> Self {
+        Self {
+            cfg,
+            trusted: w
+                .funding_and_relay
+                .iter()
+                .cloned()
+                .chain(w.accounts.iter().map(|a| a.address.clone()))
+                .collect(),
+            excluded: w.excluded(cfg),
+        }
+    }
+    pub fn candidate_recipient(&self, h: &Transfer, g: &Graph) -> bool {
+        h.token == USDT
+            && h.amount >= self.cfg.dust
+            && h.from != h.to
+            && !self.trusted.contains(&h.to)
+            && !g.accounts.contains_key(&h.to)
+            && !self.excluded.contains(&h.from)
+            && !self.excluded.contains(&h.to)
+            && !g.public.contains(&h.from)
+            && !g.public.contains(&h.to)
+    }
+    pub fn classify_batch(
+        &self,
+        db: &Connection,
+        g: &mut Graph,
+        events: &[Transfer],
+    ) -> Result<()> {
+        let mut out: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for h in events
+            .iter()
+            .filter(|h| h.token == USDT && h.amount >= self.cfg.dust)
+        {
+            out.entry(&h.from).or_default().insert(&h.to);
+        }
+        for (a, dest) in out {
+            if dest.len() >= self.cfg.fanout && g.public.insert(a.to_owned()) {
+                db::audit(
+                    db,
+                    "weak",
+                    json!({"address":a,"recipients":dest.len(),"reason":"批量转出，等待复核"}),
+                )?;
+                g.candidates
+                    .retain(|addr, v| addr != a && !v.path.iter().any(|x| x.from == a));
+            }
+        }
+        Ok(())
+    }
+    fn trace(&self, db: &Connection, g: &mut Graph, h: &Transfer) -> Result<()> {
+        if (g.contracts.contains(&h.from) && !g.accounts.contains_key(&h.from))
+            || !self.candidate_recipient(h, g)
+        {
+            if !g.accounts.contains_key(&h.to) && !self.trusted.contains(&h.to) {
+                db::audit(
+                    db,
+                    "weak",
+                    json!({"reason":"排除地址、尘埃或公共路径","transfer":h}),
+                )?;
+            }
+            return Ok(());
+        }
+        let mut path = vec![];
+        if !self.trusted.contains(&h.from) {
+            let previous = g
+                .candidates
+                .get(&h.from)
+                .map(|c| &c.path)
+                .or_else(|| g.paths.get(&h.from));
+            let valid = previous.is_some_and(|p| {
+                p.len() <= self.cfg.hops
+                    && !p
+                        .iter()
+                        .any(|x| x.from == h.to || g.public.contains(&x.from))
+                    && (!g.contracts.contains(&h.from) || g.accounts.contains_key(&h.from))
+                    && p.last().is_some_and(|last| {
+                        (h.block, h.index) > (last.block, last.index)
+                            && h.time >= last.time
+                            && h.time - last.time <= self.cfg.relay_seconds * 1000
+                            && last.amount >= h.amount
+                            && last.amount.saturating_sub(h.amount) <= self.cfg.relay_fee
+                    })
+            });
+            if !valid {
+                db::audit(
+                    db,
+                    "weak",
+                    json!({"reason":"缺乏连续、同额、正序中转证据","transfer":h}),
+                )?;
+                return Ok(());
+            }
+            path = previous.cloned().unwrap_or_default();
+        }
+        if g.candidates.len() >= self.cfg.relay_max_candidates && !g.candidates.contains_key(&h.to)
+        {
+            db::emit(
+                db,
+                "candidate-cap",
+                "复核队列已满",
+                h.time,
+                "暂停加入新候选，请复核公共地址及容量",
+            )?;
+            return Ok(());
+        }
+        path.push(h.clone());
+        let reason = if path.len() == 1 {
+            "直接资金关联"
+        } else {
+            "正序同额或扣费中转"
+        };
+        db::audit(db, "candidate", json!({"reason":reason,"path":path}))?;
+        g.candidates.insert(
+            h.to.clone(),
+            Candidate {
+                path,
+                next_ms: 0,
+                attempts: 0,
+                reason: reason.into(),
+            },
+        );
+        Ok(())
+    }
+    /// Apply each confirmed transaction once, aggregating all of its logs before comparing balances.
+    pub fn transaction(
+        &self,
+        db: &Connection,
+        g: &mut Graph,
+        events: &[Transfer],
+        catchup: Option<&Balances>,
+    ) -> Result<Vec<String>> {
+        let Some(first) = events.first() else {
+            return Ok(vec![]);
+        };
+        let mut changes = BTreeMap::<String, (Amount, Amount)>::new();
+        let mut last = None;
+        for h in events {
+            ensure!(
+                h.tx == first.tx && h.block == first.block && last.is_none_or(|i| i < h.index),
+                "交易日志顺序无效"
+            );
+            last = Some(h.index);
+            if h.token != USDT || h.amount == ZERO || !db::raw(db, "transfer", &h.id(), now(), h)? {
+                continue;
+            }
+            self.trace(db, g, h)?;
+            if g.balances.contains_key(&h.from) {
+                let entry = changes.entry(h.from.clone()).or_default();
+                entry.1 = entry.1.plus(h.amount)?;
+            }
+            if g.balances.contains_key(&h.to) {
+                let entry = changes.entry(h.to.clone()).or_default();
+                entry.0 = entry.0.plus(h.amount)?;
+            }
+        }
+        let mut sent = vec![];
+        for (a, (credit, debit)) in changes {
+            let old = g.balances[&a];
+            let balance = old.plus(credit)?.minus(debit)?;
+            g.balances.insert(a.clone(), balance);
+            if !self.excluded.contains(&a)
+                && old <= self.cfg.threshold
+                && balance > self.cfg.threshold
+            {
+                let mut note = format!(
+                    "跨过 {} U\nhttps://bscscan.com/tx/{}",
+                    self.cfg.threshold, first.tx
+                );
+                if let Some(snapshot) = catchup {
+                    let current = snapshot
+                        .get(&a)
+                        .map_or_else(|| "未知".into(), |n| format!("{n} U"));
+                    note.push_str(&format!("\n断线补报，当前已确认现金 {current}"));
+                }
+                if g.notify(db, &a, &first.tx, first.time, false, &note)? {
+                    sent.push(a);
+                }
+            }
+        }
+        Ok(sent)
+    }
+}

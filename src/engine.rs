@@ -57,6 +57,8 @@ struct Point {
 pub struct Engine {
     pub cfg: Config,
     allowed: BTreeSet<String>,
+    #[cfg(feature = "exchange")]
+    pub(crate) exchange: Option<std::sync::Arc<crate::net::exchange::Exchange>>,
 }
 pub struct Observation<'a> {
     pub fill: &'a Fill,
@@ -87,11 +89,25 @@ impl Engine {
     pub fn new(cfg: &Config, w: &Watchlist) -> Self {
         Self {
             cfg: cfg.clone(),
+            #[cfg(feature = "exchange")]
+            exchange: None,
             allowed: w
                 .signals()
                 .into_iter()
                 .filter(|a| !cfg.own.contains(a) && !cfg.blocked.contains(a))
                 .collect(),
+        }
+    }
+    #[cfg(feature = "exchange")]
+    pub(crate) fn execution(
+        cfg: &Config,
+        w: &Watchlist,
+        exchange: std::sync::Arc<crate::net::exchange::Exchange>,
+    ) -> Self {
+        Self {
+            cfg: cfg.clone(),
+            allowed: w.live_allowlist.iter().cloned().collect(),
+            exchange: Some(exchange),
         }
     }
     /// Never overwrite a fresher provisional position with an older confirmed snapshot.
@@ -174,14 +190,117 @@ impl Engine {
     ) -> Result<Decision> {
         let start = Instant::now();
         let f = o.fill;
-        ensure!(
-            f.market == o.market.id && f.qty > ZERO && f.cash > ZERO,
-            "成交或市场 ID 无效"
-        );
         if !db::raw(c, "chain", &f.id, o.observed, raw)? {
             return Ok(Decision::skip("重复"));
         }
         matches::chain(c, f, o.now + self.cfg.reconcile_ms)?;
+        self.evaluate(c, o, start)
+    }
+
+    /// Consume one contiguous burst of a sell order, or a single immediate buy.
+    /// Each tx/log still has its own durable raw record and REST reconciliation key.
+    /// The strategy sees only price and volume of previously unconsumed increments.
+    pub fn ingest_burst<T: Serialize>(
+        &self,
+        c: &Connection,
+        market: &Market,
+        book: Option<&Book>,
+        rows: &[(Fill, T, i64)],
+        time: i64,
+        history: bool,
+    ) -> Result<Decision> {
+        let [(first, raw, observed), ..] = rows else {
+            return Ok(Decision::skip("空批次"));
+        };
+        if rows.len() == 1 {
+            return self.ingest(
+                c,
+                Observation {
+                    fill: first,
+                    market,
+                    book,
+                    observed: *observed,
+                    now: time,
+                    history,
+                },
+                raw,
+            );
+        }
+        let start = Instant::now();
+        let mut merged: Option<Fill> = None;
+        let mut ids = Vec::new();
+        let mut first_seen = None;
+        let mut ordered = true;
+        let existing = db::get::<Target>(c, &format!("target:{}:{}", market.id, first.wallet))?;
+        let mut last = existing.and_then(|v| v.last);
+        for (f, raw, seen) in rows {
+            ensure!(
+                f.side == Side::Sell
+                    && f.market == market.id
+                    && f.dir == first.dir
+                    && f.wallet == first.wallet
+                    && f.hash == first.hash
+                    && f.taker == first.taker
+                    && f.qty > ZERO
+                    && f.cash > ZERO
+                    && *seen <= time
+                    && (0..=self.cfg.sell_batch_ms as i64).contains(&(seen - observed)),
+                "非同一减仓窗口的成交"
+            );
+            if !db::raw(c, "chain", &f.id, *seen, raw)? {
+                continue;
+            }
+            matches::chain(c, f, time + self.cfg.reconcile_ms)?;
+            let index = (f.block, f.index);
+            ordered &= last.is_none_or(|l| l < index);
+            last = Some(index);
+            ids.push(&f.id);
+            first_seen.get_or_insert(*seen);
+            if let Some(sum) = &mut merged {
+                sum.qty = sum.qty.plus(f.qty)?;
+                sum.cash = sum.cash.plus(f.cash)?;
+                sum.fee = sum.fee.plus(f.fee)?;
+                sum.time = sum.time.min(f.time);
+                sum.id.clone_from(&f.id);
+                sum.tx.clone_from(&f.tx);
+                sum.block = f.block;
+                sum.index = f.index;
+            } else {
+                merged = Some(f.clone());
+            }
+        }
+        let Some(f) = merged else {
+            return Ok(Decision::skip("重复"));
+        };
+        db::put(c, &format!("components:{}", f.id), &ids)?;
+        if !ordered {
+            db::lock(c, &market.id, "同一卖单成交顺序异常，等待持仓核对")?;
+            return Ok(Decision::skip("仓位未知"));
+        }
+        self.evaluate(
+            c,
+            Observation {
+                fill: &f,
+                market,
+                book,
+                observed: first_seen.unwrap_or(*observed),
+                now: time,
+                history,
+            },
+            start,
+        )
+    }
+    fn evaluate(&self, c: &Connection, o: Observation<'_>, start: Instant) -> Result<Decision> {
+        let f = o.fill;
+        #[cfg(feature = "exchange")]
+        let live = self.exchange.is_some();
+        #[cfg(not(feature = "exchange"))]
+        let live = false;
+        ensure!(live == db::flag(c, "live")?, "执行器与账本命名空间不符");
+        ensure!(
+            f.market == o.market.id && f.qty > ZERO && f.cash > ZERO,
+            "成交或市场 ID 无效"
+        );
         let decision = self.decide(c, &o)?;
         let elapsed = start.elapsed().as_micros() as i64;
         let decision_us =
@@ -219,13 +338,17 @@ impl Engine {
                     db::get::<String>(c, &format!("context:{}", f.wallet))?.unwrap_or_default();
                 let extra = if let Some(ref hash) = decision.intent {
                     let i = Intent::by_hash(c, hash)?.expect("reserved and reconciled");
-                    format!(
-                        "模拟成交 {} 份，均价 {}，费用 {} U\n{}",
-                        i.filled.qty,
-                        i.expected.avg,
-                        i.expected.fee,
-                        Portfolio::load(c, &self.cfg, o.now)?.summary()
-                    )
+                    if live {
+                        format!("实盘意图已记录，尚未确认成交\n订单 {}", i.hash)
+                    } else {
+                        format!(
+                            "模拟成交 {} 份，均价 {}，费用 {} U\n{}",
+                            i.filled.qty,
+                            i.expected.avg,
+                            i.expected.fee,
+                            Portfolio::load(c, &self.cfg, o.now)?.summary()
+                        )
+                    }
                 } else {
                     String::new()
                 };
@@ -235,7 +358,7 @@ impl Engine {
                     if is_first {
                         "首笔观察"
                     } else if trade {
-                        "模拟跟单"
+                        if live { "实盘意图" } else { "模拟跟单" }
                     } else {
                         "跳过"
                     },
@@ -270,8 +393,21 @@ impl Engine {
         db::put(c, &key, &target)?;
         let portfolio = Portfolio::load(c, cfg, time)?;
         let existing = portfolio.positions.get(&m.id);
-        let follows =
-            existing.is_some_and(|p| p.leader == f.wallet && p.dir == f.dir && p.qty > ZERO);
+        // A sell can race our own first fill. It must stop an unsent entry and
+        // request a position review even before the first receipt credits shares.
+        let pending_entry = if f.side == Side::Sell && db::pending(c, Some(&m.id))? {
+            let data: String = c.query_row(
+                "SELECT data FROM intents WHERE market=? AND status IN ('PENDING','UNKNOWN')",
+                [&m.id],
+                |r| r.get(0),
+            )?;
+            let i: Intent = serde_json::from_str(&data)?;
+            i.side == Side::Buy && i.leader == f.wallet && i.dir == f.dir
+        } else {
+            false
+        };
+        let follows = pending_entry
+            || existing.is_some_and(|p| p.leader == f.wallet && p.dir == f.dir && p.qty > ZERO);
         if o.history {
             if f.side == Side::Sell && follows {
                 db::pause(
@@ -305,6 +441,9 @@ impl Engine {
             || db::flag(c, &format!("lock:{}", m.id))?
             || db::pending(c, Some(&m.id))?
         {
+            if follows && f.side == Side::Sell {
+                db::pause(c, &f.id, "市场冻结或订单未决，已错过减仓，请核对实际持仓")?;
+            }
             return Ok(Decision::skip("冻结"));
         }
         let buy = f.side == Side::Buy;
@@ -406,6 +545,22 @@ impl Engine {
         }
         let seq = existing.map_or(1, |p| p.seq + 1);
         let intent = Intent::plan(f, seq, budget, limit, vwap, q);
+        #[cfg(feature = "exchange")]
+        if let Some(exchange) = &self.exchange {
+            let mut i = intent;
+            if !exchange.reserve(c, cfg, o, &mut i)? {
+                if !buy {
+                    db::pause(c, &f.id, "实盘退出保护或资金核对未通过，请复核剩余持仓")?;
+                }
+                return Ok(Decision::skip("执行钱包未就绪或签名保护不满足"));
+            }
+            return Ok(Decision {
+                reason: if buy { "BUY" } else { "SELL" },
+                intent: Some(i.hash),
+                submit_us: None,
+                fill_us: None,
+            });
+        }
         let started = Instant::now();
         if !intent.reserve(c)? {
             return Ok(Decision::skip("意图已被占用"));
@@ -418,16 +573,6 @@ impl Engine {
             Status::PartialCancelled
         };
         orders::reconcile(c, cfg, &intent.hash, status, intent.receipt(), time)?;
-        if buy {
-            db::put(
-                c,
-                &format!("goal:{}:{}", m.id, f.dir),
-                &intent
-                    .expected
-                    .qty
-                    .minus(intent.expected.fee_in_received_asset)?,
-            )?;
-        }
         Ok(Decision {
             reason: if buy { "BUY" } else { "SELL" },
             intent: Some(intent.hash),

@@ -23,7 +23,7 @@ use std::{
 #[command(
     name = "predict-cluster",
     version,
-    about = "Predict 集群监控、Telegram 提醒和模拟跟单。没有实盘入口。"
+    about = "Predict 集群监控、Telegram 提醒和跟单，默认离线模拟。"
 )]
 struct Cli {
     #[arg(long, default_value = "config.json")]
@@ -48,7 +48,7 @@ enum Command {
         #[arg(long, default_value = "simulation.json")]
         simulation: PathBuf,
     },
-    /// 查看模拟仓位、数据源、状态及延迟分位数
+    /// 查看策略仓位、数据源、状态及延迟分位数
     Status,
     /// 检查常驻进程心跳
     Health,
@@ -64,7 +64,7 @@ enum Command {
     TgChats,
     /// 暂停新开仓，保留减仓
     Pause,
-    /// 紧急停止全部模拟动作
+    /// 紧急停止全部自动动作
     Emergency,
     /// 本地解除人工暂停，不解锁链重组和冲突市场
     Resume,
@@ -75,6 +75,7 @@ fn print(value: Value) -> Result<()> {
 }
 fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
     let g = Graph::load(c, w)?;
+    let live = db::flag(c, "live")?;
     let beat = db::get::<i64>(c, "heartbeat")?;
     let mut health = serde_json::Map::new();
     let mut q =
@@ -84,10 +85,13 @@ fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
         health.insert(key, serde_json::from_str(&v)?);
     }
     Ok(json!({
-        "mode":"paper","live":false,"feed":db::get::<String>(c,"feed")?,
-        "running":beat.is_some_and(|t|now()-t<15000&&t>0),
+        "mode":if live{"live"}else{"paper"},"live":live,
+        "exchange_compiled":cfg!(feature="exchange"),
+        "execution_cash":db::get::<Value>(c,"execution_cash")?,"funds_ready":db::flag(c,"funds_ready")?,
+        "wallet_ready":db::flag(c,"wallet_ready")?,"feed":db::get::<String>(c,"feed")?,
+        "running":beat.is_some_and(|t|t>0 && (0..15000).contains(&(now()-t))),
         "heartbeat":beat.filter(|t|*t>0).map(bjt),"head":db::get::<Value>(c,"head")?,
-        "wallets":w.seeds().len(),"signals":w.signals().len(),"accounts":g.accounts.len(),"candidates":g.candidates.len(),
+        "wallets":w.seeds().len(),"signals":if live{w.live_allowlist.len()}else{w.signals().len()},"accounts":g.accounts.len(),"candidates":g.candidates.len(),
         "paused":db::flag(c,"pause")?,"emergency":db::flag(c,"emergency")?,"reorg":db::flag(c,"reorg")?,
         "pending":db::pending(c,None)?,"portfolio":Portfolio::load(c,cfg,now())?,
         "telegram":if db::get::<Vec<i64>>(c,"routes")?.is_some_and(|v|!v.is_empty()){"enabled"}else{"preview"},
@@ -111,7 +115,20 @@ async fn heartbeat(path: &Path) -> Result<()> {
         tokio::time::sleep(Duration::from_secs(4)).await
     }
 }
-async fn serve(path: &Path, cfg: Config, w: Watchlist, markets: &Path) -> Result<()> {
+async fn serve(
+    path: &Path,
+    cfg: Config,
+    w: Watchlist,
+    markets: &Path,
+    executor: Option<String>,
+) -> Result<()> {
+    let live = executor.is_some();
+    let label = if live { "LIVE" } else { "PAPER" };
+    let signals = if live {
+        w.live_allowlist.len()
+    } else {
+        w.signals().len()
+    };
     let instance = File::options()
         .read(true)
         .write(true)
@@ -137,8 +154,32 @@ async fn serve(path: &Path, cfg: Config, w: Watchlist, markets: &Path) -> Result
     } else {
         None
     };
+    #[cfg(feature = "exchange")]
+    let service = match (service, executor.as_deref()) {
+        (Some(mut net), Some(wallet)) => {
+            net.attach_exchange(wallet)?;
+            Some(net)
+        }
+        (None, Some(_)) => anyhow::bail!("实盘需要只读行情和持仓核对"),
+        (svc, None) => svc,
+    };
     let mut c = db::open(path)?;
     db::write(&mut c, |c| {
+        ensure!(
+            db::get::<bool>(c, "live")?.is_none_or(|v| v == live),
+            "拒绝混用实盘与模拟账本"
+        );
+        db::put(c, "live", &live)?;
+        db::put(c, "wallet_ready", &false)?;
+        db::put(c, "funds_ready", &false)?;
+        if let Some(wallet) = executor.as_ref() {
+            ensure!(
+                db::get::<String>(c, "executor")?.is_none_or(|x| x == *wallet),
+                "执行钱包与账本不符"
+            );
+            db::put(c, "executor", wallet)?;
+            db::put(c, "live_allowlist", &w.live_allowlist)?;
+        }
         bot.install(c)?;
         db::put(c, "heartbeat", &now())?;
         db::put(c, "feed", &feed)?;
@@ -151,18 +192,16 @@ async fn serve(path: &Path, cfg: Config, w: Watchlist, markets: &Path) -> Result
                 "机器人启动",
                 t,
                 &format!(
-                    "数据源 {feed}，{} 个初始钱包，模拟信号 {} 个。实盘关闭。",
-                    w.seeds().len(),
-                    w.signals().len()
+                    "模式 {label}，数据源 {feed}，{} 个初始钱包，信号组 {signals} 个。",
+                    w.seeds().len()
                 ),
             )?;
         }
         Ok(())
     })?;
     println!(
-        "PAPER | {feed} | {} 钱包 | {} 模拟信号 | Telegram {}",
+        "{label} | {feed} | {} 钱包 | {signals} 个信号账号 | Telegram {}",
         w.seeds().len(),
-        w.signals().len(),
         if bot.enabled() {
             "已启用"
         } else {
@@ -183,13 +222,32 @@ async fn serve(path: &Path, cfg: Config, w: Watchlist, markets: &Path) -> Result
 #[tokio::main(worker_threads = 4)]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    let live = match env::var("MODE").as_deref() {
+        Ok("paper") | Err(env::VarError::NotPresent) => false,
+        Ok("live") if cfg!(feature = "exchange") => true,
+        _ => anyhow::bail!("当前构建或参数不支持该运行模式。默认仅允许 MODE=paper"),
+    };
+    let command = cli.command.unwrap_or(Command::Run);
     ensure!(
-        env::var("MODE").unwrap_or_else(|_| "paper".into()) == "paper",
-        "仅允许 MODE=paper，不加载交易密钥"
+        !live
+            || !matches!(
+                command,
+                Command::Replay { .. } | Command::TgTest | Command::TgChats
+            ),
+        "回放和通知调试只能使用 MODE=paper"
     );
     let cfg = Config::load(cli.config)?;
-    let w = Watchlist::load(cli.watchlist)?;
-    let command = cli.command.unwrap_or(Command::Run);
+    let w = Watchlist::checked(cli.watchlist, live)?;
+    #[cfg(feature = "exchange")]
+    let (cfg, executor) = if live {
+        let mut cfg = cfg;
+        let address = net::exchange::configure(&mut cfg, &w)?;
+        (cfg, Some(address))
+    } else {
+        (cfg, None)
+    };
+    #[cfg(not(feature = "exchange"))]
+    let executor = None;
     if let Command::Replay {
         fixtures,
         simulation,
@@ -225,11 +283,22 @@ async fn main() -> Result<()> {
         .or_else(|| env::var_os("DATA_DIR").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("data"));
     fs::create_dir_all(&dir)?;
-    let path = dir.join(db::DATABASE);
+    let path = dir.join(if live {
+        "predict-rust-live.sqlite"
+    } else {
+        db::DATABASE
+    });
     if matches!(command, Command::Run) {
-        return serve(&path, cfg, w, &cli.markets).await;
+        return serve(&path, cfg, w, &cli.markets, executor).await;
+    }
+    if live {
+        ensure!(path.is_file(), "未初始化实盘账本");
     }
     let mut c = db::open(&path)?;
+    ensure!(
+        db::flag(&c, "live")? == live && db::get::<String>(&c, "executor")? == executor,
+        "账本模式或执行钱包不符"
+    );
     match command {
         Command::Watch => {
             let g = Graph::load(&c, &w)?;

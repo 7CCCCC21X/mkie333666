@@ -403,3 +403,78 @@ fn first_fill_in_unmapped_market_notifies_once_without_inventing_direction() -> 
     assert_eq!(db::notifications(&s.c)?["queued"], 1);
     Ok(())
 }
+
+#[test]
+fn hundreds_of_split_sales_consume_increment_once_even_on_overlapping_windows() -> Result<()> {
+    let mut s = Sim::new()?;
+    assert_eq!(s.apply(s.f(1, 0, U, Buy, "1000"))?, "BUY");
+    let initial = s.p()?.positions[&s.m.id].qty;
+    let sales = (2..=201)
+        .map(|index| {
+            let mut f = s.f(index, 0, U, Sell, "2");
+            f.hash = keccak("burst-exit");
+            (f.clone(), f, s.t)
+        })
+        .collect::<Vec<_>>();
+    let play = |s: &mut Sim, rows: &[(Fill, Fill, i64)]| {
+        db::write(&mut s.c, |c| {
+            s.e.ingest_burst(c, &s.m, Some(&s.b), rows, s.t + 50, false)
+        })
+    };
+    let d = play(&mut s, &sales)?;
+    assert_eq!(d.reason, "SELL");
+    let i = Intent::by_hash(&s.c, &d.intent.unwrap())?.unwrap();
+    assert_eq!(i.target_qty, a("400"));
+    assert_eq!(s.p()?.positions[&s.m.id].qty, initial.cost(a("0.6"))?);
+    assert_eq!(play(&mut s, &sales)?.reason, "重复");
+    assert_eq!(s.count()?, 2);
+    let mut next = sales[190..].to_vec();
+    let mut fresh = s.f(202, 0, U, Sell, "600");
+    fresh.hash = keccak("burst-exit");
+    next.push((fresh.clone(), fresh, s.t + 50));
+    let d = play(&mut s, &next)?;
+    assert_eq!(d.reason, "SELL");
+    assert_eq!(
+        Intent::by_hash(&s.c, &d.intent.unwrap())?
+            .unwrap()
+            .target_qty,
+        a("600")
+    );
+    assert_eq!(s.p()?.positions[&s.m.id].qty, ZERO);
+    assert_eq!(s.count()?, 3);
+    assert_eq!(
+        s.c.query_row("SELECT count(*) FROM raw WHERE source='chain'", [], |r| r
+            .get::<_, i64>(
+            0
+        ))?,
+        202
+    );
+    assert_eq!(s.apply(s.f(203, 0, D, Buy, "1000"))?, "BUY");
+    Ok(())
+}
+
+#[test]
+fn late_sale_or_mixed_accounts_cannot_be_merged() -> Result<()> {
+    let mut s = Sim::new()?;
+    s.apply(s.f(1, 0, U, Buy, "1000"))?;
+    let before = s.p()?.positions[&s.m.id].qty;
+    let part = |i, p, dt| {
+        let f = s.f(i, p, U, Sell, "20");
+        (f.clone(), f, s.t + dt)
+    };
+    let late = vec![part(2, 0, 0), part(3, 0, 51)];
+    let other = vec![part(2, 0, 0), part(3, 1, 1)];
+    let reversed = vec![part(3, 0, 0), part(2, 0, 1)];
+    let mut dispatch = |rows: &[(Fill, Fill, i64)]| {
+        db::write(&mut s.c, |c| {
+            s.e.ingest_burst(c, &s.m, Some(&s.b), rows, s.t + 60, false)
+        })
+    };
+    assert!(dispatch(&late).is_err());
+    assert!(dispatch(&other).is_err());
+    assert_eq!(dispatch(&reversed)?.reason, "仓位未知");
+    assert!(db::flag(&s.c, &format!("lock:{}", s.m.id))?);
+    assert_eq!(s.p()?.positions[&s.m.id].qty, before);
+    assert_eq!(s.count()?, 1);
+    Ok(())
+}

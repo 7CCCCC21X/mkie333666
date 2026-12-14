@@ -27,6 +27,8 @@ pub struct Graph {
     pub paths: BTreeMap<String, Vec<Transfer>>,
     pub public: BTreeSet<String>,
     pub contracts: BTreeSet<String>,
+    #[serde(default)]
+    recent_recipients: BTreeMap<String, BTreeMap<String, i64>>,
     pub last_snapshot: Option<u64>,
 }
 impl Graph {
@@ -42,6 +44,7 @@ impl Graph {
             paths: BTreeMap::new(),
             public: BTreeSet::new(),
             contracts: BTreeSet::new(),
+            recent_recipients: BTreeMap::new(),
             last_snapshot: None,
         }
     }
@@ -60,11 +63,7 @@ impl Graph {
     pub fn save(&self, db: &Connection) -> Result<()> {
         // A small materialized alert context avoids a profile lookup or full graph read on the fill path.
         for (a, account) in &self.accounts {
-            let group = if account.paper_signal {
-                "模拟信号组"
-            } else {
-                "仅观察"
-            };
+            let group = permission(db, a, account)?;
             let cash = self
                 .balances
                 .get(a)
@@ -153,11 +152,7 @@ impl Graph {
             .get(a)
             .map_or_else(|| "未知".to_string(), |n| format!("{n} U"));
         let path = self.describe_path(a);
-        let label = if acc.paper_signal {
-            "模拟信号组"
-        } else {
-            "仅观察"
-        };
+        let label = permission(db, a, acc)?;
         let key = if new {
             format!("discovered:{a}")
         } else {
@@ -299,23 +294,76 @@ impl<'a> Tracker<'a> {
         g: &mut Graph,
         events: &[Transfer],
     ) -> Result<()> {
-        let mut out: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        if events.is_empty() {
+            return Ok(());
+        }
+        // Classify over a moving time window, not over a variable-size RPC
+        // response. Only store a recipient's latest confirmed transfer time.
+        // This state is part of the same durable graph as the confirmed cursor.
+        let window = self
+            .cfg
+            .fanout_window_seconds
+            .unwrap_or(self.cfg.relay_seconds)
+            * 1000;
+        let mut tracked: BTreeSet<&str> = self
+            .trusted
+            .iter()
+            .chain(g.candidates.keys())
+            .chain(g.accounts.keys())
+            .map(String::as_str)
+            .collect();
+        for h in events {
+            if h.token == USDT && h.amount >= self.cfg.dust && tracked.contains(h.from.as_str()) {
+                tracked.insert(&h.to);
+            }
+        }
+        let senders = tracked
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
         for h in events
             .iter()
-            .filter(|h| h.token == USDT && h.amount >= self.cfg.dust)
+            .filter(|h| h.token == USDT && h.amount >= self.cfg.dust && h.from != h.to)
         {
-            out.entry(&h.from).or_default().insert(&h.to);
-        }
-        for (a, dest) in out {
-            if dest.len() >= self.cfg.fanout && g.public.insert(a.to_owned()) {
+            let a = &h.from;
+            if !senders.contains(a) || g.public.contains(a) || self.excluded.contains(a) {
+                continue;
+            }
+            let dest = g.recent_recipients.entry(a.clone()).or_default();
+            dest.retain(|_, stamp| *stamp >= h.time - window);
+            dest.entry(h.to.clone())
+                .and_modify(|t| *t = (*t).max(h.time))
+                .or_insert(h.time);
+            if dest.len() >= self.cfg.fanout && g.public.insert(a.clone()) {
                 db::audit(
                     db,
                     "weak",
-                    json!({"address":a,"recipients":dest.len(),"reason":"批量转出，等待复核"}),
+                    json!({"address":a,"recipients":dest.len(),
+                    "window_ms":window,"reason":"多地址批量转出，暂停关联"}),
                 )?;
                 g.candidates
-                    .retain(|addr, v| addr != a && !v.path.iter().any(|x| x.from == a));
+                    .retain(|addr, v| addr != a && !v.path.iter().any(|x| x.from == *a));
+                for (account, path) in &g.paths {
+                    if path.iter().any(|h| h.from == *a) {
+                        db::emit(
+                            db,
+                            &format!("review-public:{a}:{account}"),
+                            "关联路径待复核",
+                            h.time,
+                            &format!(
+                                "资金来源 {a} 已触发批量转出规则。请复核仅观察账号 {account} 的路径。"
+                            ),
+                        )?;
+                    }
+                }
+                g.recent_recipients.remove(a);
             }
+        }
+        if let Some(last) = events.last() {
+            g.recent_recipients.retain(|_, dest| {
+                dest.retain(|_, stamp| *stamp >= last.time - window);
+                !dest.is_empty()
+            });
         }
         Ok(())
     }
@@ -437,11 +485,8 @@ impl<'a> Tracker<'a> {
                     "跨过 {} U\nhttps://bscscan.com/tx/{}",
                     self.cfg.threshold, first.tx
                 );
-                if let Some(snapshot) = catchup {
-                    let current = snapshot
-                        .get(&a)
-                        .map_or_else(|| "未知".into(), |n| format!("{n} U"));
-                    note.push_str(&format!("\n断线补报，当前已确认现金 {current}"));
+                if let Some(current) = catchup.and_then(|snapshot| snapshot.get(&a)) {
+                    note.push_str(&format!("\n断线补报，当前已确认现金 {current} U"));
                 }
                 if g.notify(db, &a, &first.tx, first.time, false, &note)? {
                     sent.push(a);
@@ -450,4 +495,23 @@ impl<'a> Tracker<'a> {
         }
         Ok(sent)
     }
+}
+
+fn permission(c: &Connection, a: &str, account: &Account) -> Result<&'static str> {
+    if db::flag(c, "live")? {
+        return Ok(
+            if db::get::<Vec<String>>(c, "live_allowlist")?
+                .is_some_and(|set| set.iter().any(|x| x == a))
+            {
+                "实盘白名单"
+            } else {
+                "仅观察"
+            },
+        );
+    }
+    Ok(if account.paper_signal {
+        "模拟信号组"
+    } else {
+        "仅观察"
+    })
 }

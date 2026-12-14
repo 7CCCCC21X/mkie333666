@@ -5,7 +5,7 @@ use crate::{
     db,
     engine::Observation,
     monitor::{Balances, Graph, Tracker},
-    protocol::{FILLED, Log, TRANSFER, Transfer, scalar, topic_address},
+    protocol::{FILLED, Log, Side, TRANSFER, Transfer, scalar, topic_address},
     units::*,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -35,7 +35,7 @@ impl ReadClients {
         );
         Ok(())
     }
-    async fn tip(&self) -> Result<u64> {
+    pub(super) async fn tip(&self) -> Result<u64> {
         hex_height(&scalar(&self.rpc("eth_blockNumber", json!([])).await?)?)
     }
     pub(super) async fn header(&self, n: u64) -> Result<Head> {
@@ -87,7 +87,13 @@ impl ReadClients {
         );
         Ok(s != "0x")
     }
-    async fn logs(&self, start: u64, end: u64, contract: Value, topics: Value) -> Result<Vec<Log>> {
+    pub(super) async fn logs(
+        &self,
+        start: u64,
+        end: u64,
+        contract: Value,
+        topics: Value,
+    ) -> Result<Vec<Log>> {
         let r=self.rpc("eth_getLogs",json!([{"address":contract,"topics":topics,"fromBlock":height(start),"toBlock":height(end)}])).await?;
         Ok(serde_json::from_value(r)?)
     }
@@ -274,14 +280,28 @@ impl Network {
         } else {
             None
         };
-        let catchup = if n < confirmed && !grouped.is_empty() {
-            Some(
-                self.http
-                    .balances(&g.accounts.keys().cloned().collect(), confirmed)
-                    .await?,
-            )
-        } else {
+        // A brief outage can fit within one RPC range. A credit followed by
+        // a debit in that range still needs the latest confirmed balance in its
+        // notification, even when the range already ends at the chain cursor.
+        let mut incoming = BTreeSet::new();
+        let mut transient = BTreeSet::new();
+        for tx in &grouped {
+            for h in tx {
+                if incoming.contains(&h.from) {
+                    transient.insert(h.from.clone());
+                }
+            }
+            for h in tx {
+                if g.accounts.contains_key(&h.to) {
+                    incoming.insert(h.to.clone());
+                }
+            }
+        }
+        let report = if n < confirmed { incoming } else { transient };
+        let catchup = if report.is_empty() {
             None
+        } else {
+            Some(self.http.balances(&report, confirmed).await?)
         };
         if self.http.header(n).await?.hash != end.hash {
             self.reorg().await?;
@@ -397,9 +417,25 @@ impl Network {
 }
 
 impl Network {
-    async fn realtime(&self, log: Log, observed: i64) -> Result<()> {
+    async fn flush_burst(&self, pending: &mut Vec<(Log, i64)>) -> Result<()> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        if let Err(e) = self.realtime(std::mem::take(pending)).await {
+            self.db
+                .atomic(|c| db::pause(c, "decode", "成交无法安全解析，等待核对"))
+                .await?;
+            return Err(e);
+        }
+        Ok(())
+    }
+    async fn realtime(&self, events: Vec<(Log, i64)>) -> Result<()> {
+        let Some((log, _)) = events.first() else {
+            return Ok(());
+        };
+        let owner = log.owner()?;
         let cache = self.cache.read().await;
-        if !cache.targets.contains(&log.owner()?) {
+        if !cache.targets.contains(&owner) {
             return Ok(());
         }
         let (token, _) = log.asset()?;
@@ -413,7 +449,12 @@ impl Network {
             let engine = self.engine.clone();
             return self
                 .db
-                .atomic(move |c| engine.unmapped(c, &log, observed))
+                .atomic(move |c| {
+                    for (log, observed) in events {
+                        engine.unmapped(c, &log, observed)?;
+                    }
+                    Ok(())
+                })
                 .await;
         };
         let b = cache.books.get(&m.id).cloned();
@@ -423,45 +464,39 @@ impl Network {
         let can_trade = self.http.has_api();
         self.db
             .atomic(move |c| {
-                let f = log.decode(&m)?;
                 if missing_history {
                     db::lock(c, &m.id, "首次启动时市场已开，目标初始仓位不完整")?;
                 }
                 let checkpoint = db::get::<Head>(c, "head")?.context("尚无基线")?;
-                if f.block <= checkpoint.height {
-                    return Ok(());
+                let mut rows = Vec::with_capacity(events.len());
+                for (log, observed) in events {
+                    let f = log.decode(&m)?;
+                    ensure!(f.wallet == owner, "合并记录钱包不一致");
+                    if f.block <= checkpoint.height {
+                        continue;
+                    }
+                    let block_hash = log
+                        .block_hash
+                        .as_deref()
+                        .context("缺少区块哈希")?
+                        .to_ascii_lowercase();
+                    ensure!(hex(&block_hash, 32), "非法区块哈希");
+                    c.prepare_cached("INSERT OR IGNORE INTO provisional VALUES(?,?,?)")?
+                        .execute(rusqlite::params![f.id, f.block as i64, block_hash])?;
+                    rows.push((f, log, observed));
                 }
-                let block_hash = log
-                    .block_hash
-                    .as_deref()
-                    .context("缺少区块哈希")?
-                    .to_ascii_lowercase();
-                ensure!(hex(&block_hash, 32), "非法区块哈希");
-                c.execute(
-                    "INSERT OR IGNORE INTO provisional VALUES(?,?,?)",
-                    rusqlite::params![f.id, f.block as i64, block_hash],
-                )?;
-                let rest_ready = db::get::<i64>(c, &format!("cursor:marketId:{}", m.id))?
-                    .is_some_and(|t| now() - t <= engine.cfg.reconcile_ms);
-                let verified = db::get::<i64>(c, &format!("verified:{}:{}", m.id, f.wallet))?
-                    .is_some_and(|t| (0..=engine.cfg.reconcile_ms).contains(&(now() - t)));
+                let t = now();
+                let recent = |ms: i64| (0..=engine.cfg.reconcile_ms).contains(&(t - ms));
+                let rest_ready =
+                    db::get::<i64>(c, &format!("cursor:marketId:{}", m.id))?.is_some_and(recent);
+                let verified =
+                    db::get::<i64>(c, &format!("verified:{}:{}", m.id, owner))?.is_some_and(recent);
                 let unsafe_source = !verified
                     || !rest_ready
                     || !can_trade
                     || db::get::<bool>(c, "health:BSC RPC")? != Some(true)
                     || db::flag(c, "reorg")?;
-                engine.ingest(
-                    c,
-                    Observation {
-                        fill: &f,
-                        market: &m,
-                        book: b.as_ref(),
-                        observed,
-                        now: now(),
-                        history: unsafe_source,
-                    },
-                    &log,
-                )?;
+                engine.ingest_burst(c, &m, b.as_ref(), &rows, t, unsafe_source)?;
                 Ok(())
             })
             .await
@@ -529,6 +564,8 @@ impl Network {
         self.wake.notify_one();
         self.health("BSC WS", true).await?;
         let mut prev: Option<Head> = None;
+        let mut burst: Vec<(Log, i64)> = Vec::new();
+        let mut deadline = tokio::time::Instant::now();
         let mut refresh = interval(Duration::from_secs(10));
         refresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
@@ -537,9 +574,16 @@ impl Network {
                 tokio::pin!(response);
                 loop {
                     tokio::select! {
+                        _=tokio::time::sleep_until(deadline),if !burst.is_empty()=>{
+                            self.flush_burst(&mut burst).await?;
+                        },
                         _=refresh.tick()=>{
                             let cache=self.cache.read().await;
-                            if cache.targets!=targets||cache.addresses!=addresses{return Ok(())}
+                            if cache.targets!=targets||cache.addresses!=addresses{
+                                drop(cache);
+                                self.flush_burst(&mut burst).await?;
+                                return Ok(())
+                            }
                             continue
                         },
                         result=&mut response=>break result?
@@ -581,11 +625,28 @@ impl Network {
                 bail!("WS 与 RPC 区块不一致")
             }
             log.block_timestamp = Some(height((head.time / 1000) as u64));
-            if let Err(e) = self.realtime(log, seen).await {
-                self.db
-                    .atomic(|c| db::pause(c, "decode", "成交无法安全解析，等待核对"))
-                    .await?;
-                return Err(e);
+            // Only contiguous fragments of one sell may share a decision.
+            // A buy, another order or expiration of the first window flushes it.
+            let sale = matches!(log.asset(), Ok((_, Side::Sell))) && self.cfg.sell_batch_ms > 0;
+            if let Some((first, arrival)) = burst.first()
+                && (!sale
+                    || log.topics[1] != first.topics[1]
+                    || log.topics[2] != first.topics[2]
+                    || log.address != first.address
+                    || seen < *arrival
+                    || seen - arrival > self.cfg.sell_batch_ms as i64
+                    || burst.len() >= 4096)
+            {
+                self.flush_burst(&mut burst).await?;
+            }
+            if burst.is_empty() {
+                let remaining =
+                    (self.cfg.sell_batch_ms as i64 - (now() - seen).max(0)).max(0) as u64;
+                deadline = tokio::time::Instant::now() + Duration::from_millis(remaining);
+            }
+            burst.push((log, seen));
+            if !sale || tokio::time::Instant::now() >= deadline {
+                self.flush_burst(&mut burst).await?;
             }
         }
     }

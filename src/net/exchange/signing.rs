@@ -1,0 +1,454 @@
+//! @predictdotfun/sdk 1.3.8 MARKET by quantity, zero additional slippage.
+//! Retain the cap in the signed integer ratio even after SDK-compatible truncation.
+use crate::{
+    config::EXCHANGES,
+    orders::Intent,
+    protocol::{Book, Market, Side},
+    units::{Amount, ONE, SCALE, ZERO, address},
+};
+use anyhow::{Context, Result, ensure};
+use ethnum::U256;
+use k256::ecdsa::SigningKey;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha3::{Digest, Keccak256};
+use std::{fs, path::Path};
+use zeroize::Zeroizing;
+
+pub(super) const VALIDATOR: &str = "0x845adb2c711129d4f3966735ed98a9f09fc4ce57";
+const NO_TAKER: &str = "0x0000000000000000000000000000000000000000";
+const DOMAIN: &str =
+    "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)";
+const ORDER: &str = "Order(uint256 salt,address maker,address signer,address taker,uint256 tokenId,uint256 makerAmount,uint256 takerAmount,uint256 expiration,uint256 nonce,uint256 feeRateBps,uint8 side,uint8 signatureType)";
+type Hash = [u8; 32];
+fn digest(input: impl AsRef<[u8]>) -> Hash {
+    Keccak256::digest(input).into()
+}
+fn word(value: impl Into<U256>) -> Hash {
+    value.into().to_be_bytes()
+}
+fn account(a: &str) -> Result<Hash> {
+    let mut out = [0u8; 32];
+    hex::decode_to_slice(&address(a)?[2..], &mut out[12..])?;
+    Ok(out)
+}
+fn checksum(a: &str) -> Result<String> {
+    let s = address(a)?;
+    let hash = hex::encode(digest(&s[2..]));
+    let mut text = String::from("0x");
+    for (c, n) in s[2..].chars().zip(hash.bytes()) {
+        text.push(if n >= b'8' { c.to_ascii_uppercase() } else { c });
+    }
+    Ok(text)
+}
+fn typed(name: &str, version: &str, contract: &str, payload: Hash) -> Result<Hash> {
+    let domain = digest(
+        [
+            digest(DOMAIN),
+            digest(name),
+            digest(version),
+            word(56u64),
+            account(contract)?,
+        ]
+        .concat(),
+    );
+    Ok(digest([&[0x19, 0x01][..], &domain, &payload].concat()))
+}
+fn personal(text: &[u8]) -> Hash {
+    digest(
+        [
+            format!("\x19Ethereum Signed Message:\n{}", text.len()).as_bytes(),
+            text,
+        ]
+        .concat(),
+    )
+}
+fn kernel(wallet: &str, hash: Hash) -> Result<Hash> {
+    let data = digest([digest("Kernel(bytes32 hash)"), hash].concat());
+    Ok(personal(&typed("Kernel", "0.3.1", wallet, data)?))
+}
+
+/// Never serialize or implement Debug for credentials or signed requests.
+pub(super) struct Signer {
+    key: SigningKey,
+    pub wallet: String,
+    pub owner: String,
+    pub smart: bool,
+}
+impl Signer {
+    pub fn load(file: &Path, wallet: &str, smart: bool) -> Result<Self> {
+        let meta = fs::symlink_metadata(file).map_err(|_| anyhow::anyhow!("执行密钥文件不可用"))?;
+        ensure!(
+            meta.is_file() && meta.len() <= 128,
+            "请使用受保护的本地密钥文件"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            ensure!(
+                meta.permissions().mode() & 0o077 == 0,
+                "执行密钥文件仅可由所有者读取"
+            );
+        }
+        let raw = Zeroizing::new(
+            fs::read_to_string(file).map_err(|_| anyhow::anyhow!("执行密钥不可读"))?,
+        );
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        hex::decode_to_slice(raw.trim().trim_start_matches("0x"), bytes.as_mut())
+            .map_err(|_| anyhow::anyhow!("执行密钥格式无效"))?;
+        let key =
+            SigningKey::from_slice(bytes.as_ref()).map_err(|_| anyhow::anyhow!("执行密钥无效"))?;
+        Self::new(key, wallet, smart)
+    }
+    fn new(key: SigningKey, wallet: &str, smart: bool) -> Result<Self> {
+        let pubkey = key.verifying_key().to_encoded_point(false);
+        let owner = format!("0x{}", hex::encode(&digest(&pubkey.as_bytes()[1..])[12..]));
+        let wallet = address(wallet)?;
+        ensure!(
+            wallet != NO_TAKER && (wallet != owner) == smart,
+            "签名者与执行钱包类型不匹配"
+        );
+        Ok(Self {
+            key,
+            owner,
+            wallet,
+            smart,
+        })
+    }
+    fn sign(&self, hash: Hash) -> Result<String> {
+        let value = if self.smart {
+            kernel(&self.wallet, hash)?
+        } else {
+            hash
+        };
+        let (sig, id) = self
+            .key
+            .sign_prehash_recoverable(&value)
+            .map_err(|_| anyhow::anyhow!("本地签名失败"))?;
+        ensure!(id.to_byte() <= 1, "不支持的恢复编号");
+        let prefix = if self.smart {
+            format!("01{}", &VALIDATOR[2..])
+        } else {
+            String::new()
+        };
+        Ok(format!(
+            "0x{prefix}{}{:02x}",
+            hex::encode(sig.to_bytes()),
+            id.to_byte() + 27
+        ))
+    }
+    pub fn authenticate(&self, message: &str) -> Result<Value> {
+        ensure!(
+            !message.trim().is_empty() && message.len() <= 2048 && !message.contains('\0'),
+            "认证消息不合规"
+        );
+        Ok(
+            json!({"signer":checksum(&self.wallet)?,"message":message,"signature":self.sign(personal(message.as_bytes()))?}),
+        )
+    }
+    pub fn order(&self, p: &Plan) -> Result<Value> {
+        ensure!(p.wallet == self.wallet, "执行钱包与订单不符");
+        let h = p.digest()?;
+        let wallet = checksum(&self.wallet)?;
+        Ok(json!({"data":{
+            "strategy":"MARKET","pricePerShare":p.price.0.to_string(),
+            "slippageBps":"0","isMinAmountOut":p.buy,"isFillOrKill":true,
+            "selfTradePrevention":"CANCEL_TAKER","reservedBalancePolicy":"REJECT_MARKET_ORDER",
+            "order":{"salt":p.salt.to_string(),"maker":wallet,"signer":wallet,"taker":NO_TAKER,
+                "tokenId":p.token,"makerAmount":p.maker.0.to_string(),"takerAmount":p.taker.0.to_string(),
+                "expiration":p.expiration,"nonce":p.nonce,"feeRateBps":p.fee_rate_bps.to_string(),
+                "side":u8::from(!p.buy),"signatureType":0,"hash":format!("0x{}",hex::encode(h)),
+                "signature":self.sign(h)?}
+        }}))
+    }
+    #[cfg(test)]
+    pub fn ephemeral(smart: bool) -> Result<Self> {
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        getrandom::getrandom(bytes.as_mut()).unwrap();
+        let key = SigningKey::from_slice(bytes.as_ref()).unwrap();
+        let pubkey = key.verifying_key().to_encoded_point(false);
+        let owner = format!("0x{}", hex::encode(&digest(&pubkey.as_bytes()[1..])[12..]));
+        Self::new(
+            key,
+            if smart {
+                "0x0000000000000000000000000000000000000001"
+            } else {
+                &owner
+            },
+            smart,
+        )
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Plan {
+    pub wallet: String,
+    pub token: String,
+    pub exchange: String,
+    pub salt: u32,
+    pub maker: Amount,
+    pub taker: Amount,
+    pub amount: Amount,
+    pub price: Amount,
+    pub expiration: i64,
+    pub nonce: String,
+    pub fee_rate_bps: u32,
+    pub buy: bool,
+}
+impl Plan {
+    pub fn create(
+        i: &Intent,
+        m: &Market,
+        book: &Book,
+        wallet: &str,
+        nonce: &str,
+        time: i64,
+    ) -> Result<Self> {
+        m.validate()?;
+        ensure!(
+            m.id == i.market && m.valid_until >= time && (m.start..m.end).contains(&time),
+            "场次无效"
+        );
+        let token = m
+            .tokens
+            .iter()
+            .find(|(_, d)| **d == i.dir)
+            .context("未匹配代币")?
+            .0
+            .clone();
+        let buy = i.side == Side::Buy;
+        let raw = i.expected.qty.0;
+        ensure!(raw > 0, "订单份额为零");
+        let step = 10u128.pow(raw.ilog10().saturating_sub(4));
+        let amount = Amount(raw / step * step);
+        // Additional SDK validation. The market's own limits still apply.
+        ensure!(
+            amount >= m.min_qty && amount.0 >= SCALE / 100,
+            "低于市场或 SDK 份额门槛"
+        );
+        let mut total = U256::ZERO;
+        let mut left = amount;
+        let mut worst = ZERO;
+        for (p, q) in book.levels(i.dir, i.side)? {
+            if left == ZERO {
+                break;
+            }
+            ensure!(p.0.is_multiple_of(m.tick()), "盘口精度无效");
+            let take = q.min(left);
+            total += U256::from(p.0) * U256::from(take.0);
+            left = left.minus(take)?;
+            worst = p;
+        }
+        ensure!(
+            left == ZERO && worst > ZERO && i.limit > ZERO && i.limit <= ONE,
+            "深度不足或限价无效"
+        );
+        let price = Amount(u128::try_from(total / U256::from(amount.0))?);
+        let (maker, taker) = if buy {
+            (
+                Amount(u128::try_from(total / U256::from(SCALE))?),
+                Amount(u128::try_from(total / U256::from(worst.0))?),
+            )
+        } else {
+            (amount, amount.cost(worst)?)
+        };
+        ensure!(
+            maker > ZERO && taker > ZERO && maker <= i.requested,
+            "签名支出超出上限"
+        );
+        let allowed = if buy {
+            maker >= m.min_value && worst <= i.limit && maker <= taker.cost(i.limit)?
+        } else {
+            taker >= m.min_value && worst >= i.limit && taker >= maker.ceil_ratio(i.limit, ONE)?
+        };
+        ensure!(allowed, "签名整数比无法保证价格和起订门槛");
+        let mut seed = [0u8; 4];
+        getrandom::getrandom(&mut seed).map_err(|_| anyhow::anyhow!("安全随机源不可用"))?;
+        Ok(Self {
+            wallet: address(wallet)?,
+            token,
+            exchange: m.exchange.clone(),
+            salt: u32::from_be_bytes(seed) & 0x7fff_ffff,
+            maker,
+            taker,
+            amount,
+            price,
+            expiration: time / 1000 + 300,
+            nonce: nonce.parse::<U256>()?.to_string(),
+            fee_rate_bps: m.fee_rate_bps,
+            buy,
+        })
+    }
+    fn digest(&self) -> Result<Hash> {
+        ensure!(EXCHANGES.contains(&self.exchange.as_str()), "未知交易合约");
+        let a = account(&self.wallet)?;
+        let payload = digest(
+            [
+                digest(ORDER),
+                word(self.salt),
+                a,
+                a,
+                word(0u64),
+                word(self.token.parse::<U256>()?),
+                word(self.maker.0),
+                word(self.taker.0),
+                word(u64::try_from(self.expiration)?),
+                word(self.nonce.parse::<U256>()?),
+                word(self.fee_rate_bps),
+                word(u8::from(!self.buy)),
+                word(0u64),
+            ]
+            .concat(),
+        );
+        typed("predict.fun CTF Exchange", "1", &self.exchange, payload)
+    }
+    pub fn hash(&self) -> Result<String> {
+        Ok(format!("0x{}", hex::encode(self.digest()?)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        orders::Quote,
+        protocol::{Direction, Fill},
+    };
+    use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
+    fn amt(text: &str) -> Amount {
+        text.parse().unwrap()
+    }
+    fn vector(buy: bool) -> Result<(Intent, Market, Book)> {
+        let start = 1_800_000_000_000i64;
+        let m = Market {
+            id: "1".into(),
+            asset: "BTC".into(),
+            seconds: 300,
+            start,
+            end: start + 300000,
+            tokens: [
+                ("42".to_owned(), Direction::U),
+                ("43".to_owned(), Direction::D),
+            ]
+            .into_iter()
+            .collect(),
+            exchange: EXCHANGES[0].to_owned(),
+            precision: 2,
+            fee_rate_bps: 130,
+            fee_exponent: 1,
+            min_qty: amt("0.01"),
+            min_value: amt("1"),
+            is_neg_risk: false,
+            is_yield_bearing: false,
+            valid_until: start + 5000,
+        };
+        let b = Book {
+            time: start,
+            asks: vec![(amt("0.49"), amt("2")), (amt("0.5"), amt("53"))],
+            bids: vec![(amt("0.48"), ONE), (amt("0.47"), amt("11"))],
+        };
+        let qty = amt("9.876543210111223344");
+        let fill = Fill {
+            id: "signal".into(),
+            wallet: "leader".into(),
+            market: m.id.clone(),
+            block: 1,
+            index: 1,
+            time: start,
+            hash: "source".into(),
+            tx: "tx".into(),
+            qty,
+            cash: ONE,
+            fee: ZERO,
+            taker: true,
+            dir: Direction::U,
+            side: if buy { Side::Buy } else { Side::Sell },
+        };
+        Ok((
+            Intent::plan(
+                &fill,
+                1,
+                if buy { amt("5") } else { qty },
+                if buy { amt("0.51") } else { amt("0.46") },
+                amt("0.5"),
+                Quote {
+                    qty,
+                    ..Default::default()
+                },
+            ),
+            m,
+            b,
+        ))
+    }
+    #[test]
+    fn sdk_1_3_8_market_amounts_typed_hash_and_kernel_domain() -> Result<()> {
+        // Values generated offline with the official TS OrderBuilder, not a Rust round trip.
+        let wallet = "0x0000000000000000000000000000000000000001";
+        for (buy, maker, taker, price, order, kernel_hash) in [
+            (
+                true,
+                4918250000000000000,
+                9836500000000000000,
+                497974991140586240,
+                "0xb6c68363339d0d71dcef3e836aaab1fbc4755088c2af898d479fce6441abafe6",
+                "ec8647b18eff74525fd1b9129ac4c91c2a56c0b16dc5d284753659cefd992a03",
+            ),
+            (
+                false,
+                9876500000000000000,
+                4641955000000000000,
+                471012504429706879,
+                "0xeb9917e5fc5753b33fc9e23f4050c4d8e4d9851b49ecdb599c6d14c28098083b",
+                "c821840ea7980fd1f621777b96a1230d1c2fe433f2f341d4a857e3eb6e4d9f07",
+            ),
+        ] {
+            let (mut i, m, b) = vector(buy)?;
+            let mut p = Plan::create(&i, &m, &b, wallet, "3", m.start)?;
+            p.salt = 26841;
+            assert_eq!((p.maker.0, p.taker.0, p.price.0), (maker, taker, price));
+            assert_eq!(p.hash()?, order);
+            assert_eq!(hex::encode(kernel(wallet, p.digest()?)?), kernel_hash);
+            i.limit = if buy { amt("0.4999") } else { amt("0.470001") };
+            assert!(Plan::create(&i, &m, &b, wallet, "3", m.start).is_err());
+        }
+        Ok(())
+    }
+    #[test]
+    fn challenge_and_order_signatures_recover_ephemeral_owner_only() -> Result<()> {
+        let (i, m, b) = vector(true)?;
+        for smart in [false, true] {
+            let signer = Signer::ephemeral(smart)?;
+            let p = Plan::create(&i, &m, &b, &signer.wallet, "0", m.start)?;
+            let body = signer.order(&p)?;
+            assert_eq!(body["data"]["selfTradePrevention"], "CANCEL_TAKER");
+            assert_eq!(body["data"]["isFillOrKill"], true);
+            assert_eq!(body["data"]["isMinAmountOut"], true);
+            assert_eq!(body["data"]["reservedBalancePolicy"], "REJECT_MARKET_ORDER");
+            let auth = signer.authenticate("Test challenge, only loopback")?;
+            for (sig, h) in [
+                (&body["data"]["order"]["signature"], p.digest()?),
+                (
+                    &auth["signature"],
+                    personal(b"Test challenge, only loopback"),
+                ),
+            ] {
+                let bytes = hex::decode(&sig.as_str().unwrap()[2..])?;
+                let raw = if smart {
+                    assert_eq!(hex::encode(&bytes[1..21]), &VALIDATOR[2..]);
+                    &bytes[21..]
+                } else {
+                    &bytes[..]
+                };
+                let hash = if smart { kernel(&signer.wallet, h)? } else { h };
+                let key = VerifyingKey::recover_from_prehash(
+                    &hash,
+                    &Signature::from_slice(&raw[..64]).unwrap(),
+                    RecoveryId::from_byte(raw[64] - 27).unwrap(),
+                )
+                .unwrap();
+                assert!(key == *signer.key.verifying_key());
+            }
+        }
+        Ok(())
+    }
+}

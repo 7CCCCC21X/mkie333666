@@ -59,7 +59,12 @@ pub fn audit(db: &Connection, kind: &str, v: impl Serialize) -> Result<()> {
     Ok(())
 }
 pub fn emit(db: &Connection, id: &str, kind: &str, time: i64, body: &str) -> Result<bool> {
-    let text = format!("【模拟 · {kind}】{} 北京时间\n{body}", bjt(time));
+    let mode = if flag(db, "live")? {
+        "实盘"
+    } else {
+        "模拟"
+    };
+    let text = format!("【{mode} · {kind}】{} 北京时间\n{body}", bjt(time));
     if db
         .prepare_cached("INSERT INTO alerts VALUES(?,?,?,?) ON CONFLICT DO NOTHING")?
         .execute(params![id, kind, time, text])?
@@ -157,8 +162,19 @@ pub fn metrics(db: &Connection, synthetic: bool) -> Result<Value> {
         Some([50, 95, 99].map(|p| v[(p * v.len()).div_ceil(100) - 1]))
     }
     let (total,failed,incomplete):(i64,i64,i64)=db.query_row("SELECT count(*),count(*) FILTER(WHERE status='FAILED'),count(*) FILTER(WHERE status!='FILLED') FROM intents",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    let live = flag(db, "live")?;
+    let submission = if live {
+        "venue_submit_us"
+    } else {
+        "paper_submit_us"
+    };
+    let fill = if live {
+        "venue_confirmation_us"
+    } else {
+        "paper_confirmation_us"
+    };
     Ok(
-        json!({"samples":decisions.len(),"percentiles":[50,95,99],"source_seconds_upper":percentile(lag),"decision_us":percentile(decisions),"paper_submit_us":percentile(submit),"paper_confirmation_us":percentile(confirm),"reasons":counts,"orders":total,"incomplete":incomplete,"failed":failed,"failure_rate_ppm":(failed*1_000_000).checked_div(total)}),
+        json!({"samples":decisions.len(),"percentiles":[50,95,99],"source_seconds_upper":percentile(lag),"decision_us":percentile(decisions),(submission):percentile(submit),(fill):percentile(confirm),"reasons":counts,"orders":total,"incomplete":incomplete,"failed":failed,"failure_rate_ppm":(failed*1_000_000).checked_div(total)}),
     )
 }
 

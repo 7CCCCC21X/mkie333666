@@ -22,6 +22,10 @@ else
   docker build --platform=linux/amd64 -t "$image" .
 fi
 [[ $(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image") == linux/amd64 ]] || { echo '需要 linux/amd64 镜像' >&2; exit 1; }
+# Reject an exchange-enabled binary even if its default runtime mode is paper.
+status=$(docker run --rm --network none --read-only --tmpfs /data:rw,nosuid,noexec,uid=1000,gid=1000,mode=700 \
+  --env MODE=paper --env FEED=offline --env TELEGRAM_SEND=no "$image" status)
+[[ $status == *'"exchange_compiled": false'* && $status == *'"mode": "paper"'* ]] || { echo '只允许打包未编入交易组件的模拟版' >&2; exit 1; }
 cid=$(docker create --network none "$image" replay)
 docker cp "$cid:/usr/local/bin/predict-cluster" "$payload/predict-cluster"
 # Copy an explicit allowlist. No local data, .env, API secrets, git history or build tree.

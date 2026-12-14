@@ -353,7 +353,7 @@ impl Bot {
                 _ => return Ok(false),
             };
             let summary =
-                db::get::<String>(c, "portfolio_summary")?.unwrap_or_else(|| "暂无模拟持仓".into());
+                db::get::<String>(c, "portfolio_summary")?.unwrap_or_else(|| "暂无策略持仓".into());
             let feed = db::get::<String>(c, "feed")?.unwrap_or_else(|| "offline".to_owned());
             let height = db::get::<Value>(c, "head")?
                 .and_then(|v| v["height"].as_u64())

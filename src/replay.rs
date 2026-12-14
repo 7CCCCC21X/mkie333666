@@ -2,7 +2,7 @@
 use crate::{
     config::{Account, Config, USDT, Watchlist, read_json},
     db,
-    engine::{Engine, Observation},
+    engine::Engine,
     monitor::{Balances, Graph, Tracker},
     protocol::*,
     units::*,
@@ -276,32 +276,53 @@ pub fn run(root: &Path, sim: &Simulation, cfg: &Config, w: &Watchlist) -> Result
         .lines()
         .map(|line| {
             let raw: Log = serde_json::from_str(&line?)?;
-            Ok((raw.decode(&market)?, raw))
+            let fill = raw.decode(&market)?;
+            let observed = fill.time;
+            Ok((fill, raw, observed))
         })
         .collect::<Result<Vec<_>>>()?;
-    entries.sort_by_key(|(f, _)| (f.block, f.index));
-    let fills = entries.iter().map(|(f, _)| f.clone()).collect::<Vec<_>>();
+    entries.sort_by_key(|(f, _, _)| (f.block, f.index));
+    let fills = entries
+        .iter()
+        .map(|(f, _, _)| f.clone())
+        .collect::<Vec<_>>();
     let verified = verify(root, &market, w, &fills)?;
     let engine = Engine::new(cfg, w);
     let mut con = db::memory()?;
     let mut counts = vec![];
     for _ in 0..3 {
-        for (f, raw) in &entries {
-            let book = sim.book(f.time);
+        let mut start = 0;
+        while start < entries.len() {
+            let (f, _, seen) = &entries[start];
+            let mut end = start + 1;
+            let delay = if f.side == Side::Sell {
+                cfg.sell_batch_ms as i64
+            } else {
+                0
+            };
+            if delay > 0 {
+                while let Some((next, _, stamp)) = entries.get(end) {
+                    if next.side != Side::Sell
+                        || next.hash != f.hash
+                        || next.wallet != f.wallet
+                        || next.taker != f.taker
+                        || next.dir != f.dir
+                        || stamp - seen > delay
+                    {
+                        break;
+                    }
+                    end += 1;
+                }
+            }
+            // A subsequent order closes the collection window. No later book is used.
+            let time = entries
+                .get(end)
+                .map_or(seen + delay, |r| (seen + delay).min(r.2));
+            let book = sim.book(*seen);
             db::write(&mut con, |c| {
-                engine.ingest(
-                    c,
-                    Observation {
-                        fill: f,
-                        market: &market,
-                        book: Some(&book),
-                        observed: f.time,
-                        now: f.time,
-                        history: false,
-                    },
-                    raw,
-                )
+                engine.ingest_burst(c, &market, Some(&book), &entries[start..end], time, false)
             })?;
+            start = end;
         }
         counts.push(con.query_row("SELECT count(*) FROM intents", [], |r| r.get::<_, i64>(0))?);
     }
@@ -314,11 +335,16 @@ pub fn run(root: &Path, sim: &Simulation, cfg: &Config, w: &Watchlist) -> Result
         counts[0] == counts[1] && counts[1] == counts[2] && buys <= i64::from(cfg.reversals) + 1,
         "重复开仓或重复执行意图"
     );
+    let chain_records: i64 =
+        con.query_row("SELECT count(*) FROM raw WHERE source='chain'", [], |r| {
+            r.get(0)
+        })?;
+    ensure!(chain_records == entries.len() as i64, "回放遗漏原始成交");
     Ok(json!({
         "wallets":w.seeds().len(),"paper_signals":w.signals().len(),
         "historical":{"logs":entries.len(),"order_hashes":fills.iter().map(|f|&f.hash).collect::<BTreeSet<_>>().len(),"verified":verified},
         "discovery":discover(root,cfg,w)?,"snapshot":balances(root,cfg,w)?,
-        "simulation":{"book":sim,"clock":"synthetic_block_seconds","buys":buys,"intents_per_pass":counts,"metrics":db::metrics(&con,true)?}
+        "simulation":{"book":sim,"clock":"synthetic_block_seconds","chain_records":chain_records,"sell_batch_ms":cfg.sell_batch_ms,"buys":buys,"sells":counts[0]-buys,"intents_per_pass":counts,"metrics":db::metrics(&con,true)?}
     }))
 }
 
@@ -362,5 +388,8 @@ fn historical_fixture_acceptance() -> Result<()> {
         7
     );
     assert_eq!(report["simulation"]["buys"], 1);
+    assert_eq!(report["simulation"]["sells"], 1);
+    assert_eq!(report["simulation"]["chain_records"], 977);
+    assert_eq!(report["simulation"]["intents_per_pass"], json!([2, 2, 2]));
     Ok(())
 }

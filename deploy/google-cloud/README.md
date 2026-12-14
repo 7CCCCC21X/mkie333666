@@ -57,7 +57,7 @@ bash google-cloud.sh watch
 bash google-cloud.sh alerts
 ```
 
-新装后应为 `mode=paper`、`feed=offline`、`live=false`、`telegram=preview`、`running=true`。心跳只说明程序活着。回放包含 977 条目标成交、28 个订单哈希和 6 组交易。三遍累计模拟动作均为 56。此处 tg-test 强制仅预览。程序保持运行不需要 Cloud Shell 一直打开。
+新装后应为 `mode=paper`、`feed=offline`、`live=false`、`exchange_compiled=false`、`telegram=preview`、`running=true`。心跳只说明程序活着。回放包含 977 条目标成交、28 个订单哈希和 6 组交易。使用发布包默认参数和合成盘口，三遍累计都是 2 个模拟意图，1 次买入、1 次减仓。没有真实历史盘口，无法估算收益。此处 tg-test 强制仅预览。程序保持运行不需要 Cloud Shell 一直打开。
 
 | 操作 | 结果 |
 | --- | --- |
@@ -82,4 +82,4 @@ bash google-cloud.sh alerts
 
 ## 从源码制作相同格式的部署包
 
-在仓库根目录执行 `bash scripts/package-gce.sh`，输出 `dist/Predict-Google-Cloud.tar.gz`，需要可构建 Linux/amd64 镜像的 Docker 环境。已有本地构建的镜像可设置 `PREDICT_GCE_IMAGE`。仅使用自己信任的源码和镜像。构建前检查 config.json、markets.json 和 watchlist.json 无敏感定制内容。不要把 .env 或机器上的 bot.env 放入包中。
+在仓库根目录执行 `bash scripts/package-gce.sh`，输出 `dist/Predict-Google-Cloud.tar.gz`，需要可构建 Linux/amd64 镜像的 Docker 环境。已有本地构建的镜像可设置 `PREDICT_GCE_IMAGE`。打包时会检查镜像内可执行文件的构建标记，拒绝含实盘交易组件的镜像。仅使用自己信任的源码和镜像。构建前检查 config.json、markets.json 和 watchlist.json 无敏感定制内容。不要把 .env 或机器上的 bot.env 放入包中。

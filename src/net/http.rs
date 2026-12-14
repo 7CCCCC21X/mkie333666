@@ -29,6 +29,7 @@ pub struct ReadClients {
 pub fn client() -> Result<Client> {
     Ok(Client::builder()
         .http1_only()
+        .retry(reqwest::retry::never())
         .pool_idle_timeout(Duration::from_secs(75))
         .tcp_nodelay(true)
         .redirect(reqwest::redirect::Policy::none())

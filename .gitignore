@@ -12,3 +12,7 @@
 *.log
 /secrets/
 /local.*
+/live*.json
+*.key
+*.pem
+bot.env

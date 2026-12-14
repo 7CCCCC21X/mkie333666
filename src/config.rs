@@ -50,11 +50,19 @@ pub struct Watchlist {
 }
 impl Watchlist {
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        Self::checked(path, false)
+    }
+    pub fn checked(path: impl AsRef<Path>, live: bool) -> Result<Self> {
         let mut w: Self = read_json(path)?;
-        ensure!(
-            w.chain_id == 56 && w.live_allowlist.is_empty(),
-            "只支持 BSC 56 模拟运行，实盘名单必须为空"
-        );
+        ensure!(w.chain_id == 56, "仅支持 BSC 56");
+        if live {
+            ensure!(
+                cfg!(feature = "exchange") && !w.live_allowlist.is_empty(),
+                "实盘白名单必须单独显式配置"
+            );
+        } else {
+            ensure!(w.live_allowlist.is_empty(), "模拟模式只接受空实盘名单");
+        }
         ensure!(
             w.accounts.len() == 13
                 && w.funding_and_relay.len()
@@ -89,6 +97,15 @@ impl Watchlist {
             *a = address(a)?;
         }
         ensure!(w.seeds().len() == 56, "相关钱包去重后不足 56 个");
+        let allowed = w.signals();
+        let mut unique = BTreeSet::new();
+        for a in &mut w.live_allowlist {
+            *a = address(a)?;
+            ensure!(
+                allowed.contains(a) && unique.insert(a.clone()),
+                "实盘名单只允许不重复的初始组成员"
+            );
+        }
         Ok(w)
     }
     pub fn seeds(&self) -> BTreeSet<String> {
@@ -136,12 +153,16 @@ pub struct Config {
     pub relay_fee: Amount,
     pub hops: usize,
     pub fanout: usize,
+    #[serde(default)]
+    pub fanout_window_seconds: Option<i64>,
     pub relay_max_candidates: usize,
     pub blocked: Vec<String>,
     pub own: Vec<String>,
     pub asset: String,
     pub seconds: i64,
     pub window_ms: i64,
+    #[serde(default)]
+    pub sell_batch_ms: u64,
     pub trigger: Amount,
     pub confirmations: usize,
     pub confirm_ms: i64,
@@ -220,6 +241,8 @@ impl Config {
             ]
             .into_iter()
             .all(|t| (1..=86_400_000).contains(&t))
+                && c.sell_batch_ms <= 250
+                && (c.sell_batch_ms as i64) < c.expiry
                 && c.cutoff >= 0
                 && c.cutoff < c.seconds * 1000,
             "时间窗口无效"
@@ -236,6 +259,8 @@ impl Config {
         ensure!(
             c.hops <= 8
                 && c.fanout > 1
+                && c.fanout_window_seconds
+                    .is_none_or(|n| (1..=86_400).contains(&n))
                 && c.relay_max_candidates > 0
                 && (1..=12).contains(&c.confirmations),
             "发现或确认设置无效"

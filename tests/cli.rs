@@ -69,6 +69,7 @@ fn offline_instance_has_heartbeat_singleton_and_persistent_stop() -> Result<()> 
     child.kill()?;
     child.wait()?;
     assert_eq!(status["mode"], "paper");
+    assert_eq!(status["exchange_compiled"], cfg!(feature = "exchange"));
     assert_eq!(status["feed"], "offline");
     assert_eq!(status["telegram"], "preview");
     assert_eq!(status["accounts"], 13);

@@ -1,4 +1,6 @@
-//! Read-only data clients. No sender or signing method is exposed for BSC or Predict.
+//! Read-only BSC and Predict feeds. An opt-in feature adds a separate authenticated client.
+#[cfg(feature = "exchange")]
+pub mod exchange;
 pub mod http;
 pub mod socket;
 
@@ -194,6 +196,14 @@ impl Network {
             backoff(&mut failures).await;
         }
         self.health("BSC 链校验", true).await?;
+        #[cfg(feature = "exchange")]
+        if self.engine.exchange.is_some() {
+            tokio::try_join!(self.venue_loop(), self.read_loop())?;
+            return Ok(());
+        }
+        self.read_loop().await
+    }
+    async fn read_loop(&self) -> Result<()> {
         tokio::try_join!(
             self.sync_loop(),
             self.chain_loop(),

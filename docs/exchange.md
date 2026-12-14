@@ -1,0 +1,58 @@
+# 交易适配器与接口核验记录
+
+本次交付是模拟版。默认的 Rust 二进制、Compose 镜像和 Google Cloud 压缩包均不包含认证签名与交易请求代码。用 `status` 检查 `exchange_compiled=false`、`live=false` 与 `mode=paper`。交易所接口和费率尚未通过当前生产服务核验，请保持模拟。
+
+## 核验范围
+
+2026-12-14 使用 `@predictdotfun/sdk` 1.3.8 对照部署地址、OrderFilled ABI、EOA 与 Predict Account 的签名流程、EIP-712 摘要和市价单整数参数。项目以 Rust 实现协议，运行时无需 Node.js。SDK 的计算结果作为离线测试向量保存在 `src/net/exchange/signing.rs`。测试用临时随机签名人校验签名恢复，不记录私钥、JWT 或签名值。
+
+当前环境访问 [官方文档](https://dev.predict.fun/llms.txt) 和 [OpenAPI](https://dev.predict.fun/openapi/rest.json) 得到 HTTP 403。辅助对照的是 [第三方保存的 REST 规范副本](https://github.com/influenzETH/predict-client-rs/blob/05eed7838cfc9179deefd29b0121c2469b7f13a9/openapi/openapi.json)，文件 SHA-256 为 `f76d9f6be92b77ca1b3f28e49c384537bc35027ffb7f9fc2ba52768d13d3c890`。副本没有覆盖任务要求的全部新字段。联网前需核对以下项目。
+
+| 接口或数据 | 本实现读取或提交的内容 | 未验证的情况 |
+| --- | --- | --- |
+| GET /v1/account/{address} | 目标智能钱包地址、用户名，404 保留候选 | 此路径来自开发要求，旧规范仅列出 /account。须确认公开查询权限和新号数据结构 |
+| GET /v1/orders/matches | marketId 或 signerAddress，first、after，分页重叠。交易哈希、订单哈希、方向、signer、逐腿数量、价格、费用 | 旧规范未覆盖腿哈希等信息。字段不足或无法归并会冻结市场 |
+| GET /v1/markets、/v1/categories、/v1/markets/{id} | 状态、场次起止、标的、风险类型、代币、价格精度、feeRateBps、feeExponent、门槛 | 旧规范缺少部分门槛和费用字段。手动映射也要从行情刷新状态、映射、费率与指数 |
+| GET /v1/markets/{id}/orderbook | 全量 YES 盘口，时间为毫秒，价量按十进制读取 | 需核验线上心跳、深度更新和小数位 |
+| Predict WebSocket | predictOrderbook/{marketId}、predictWalletEvents/{jwt}，permessage-deflate | 只订阅本人钱包。收到事件后唤醒查单，事件本身不增加仓位。交易状态由 REST 定期刷新 |
+| GET /v1/auth/message、POST /v1/auth | 动态挑战、signer、message、signature，令牌到期前刷新 | 测试只使用回环 HTTP 与 WS 服务器 |
+| POST /v1/orders | MARKET，isFillOrKill、isMinAmountOut、slippageBps、自成交与冻结余额策略、带哈希签名订单 | 必须再次确认生产接口对最小收到量、买卖价格限制、精度截断和费用的定义 |
+| GET /v1/orders、GET /v1/orders/{hash} | OPEN 订单、按签名哈希返回的市场、订单主体、状态和累计份数 | 需要核验最新状态枚举和结算时序 |
+| POST /v1/orders/remove-by-hash | 仅处理本策略已落库、经查单核验并仍为 OPEN 的哈希 | 只移除本策略挂单。撤单与链上结算存在竞态，需等待双重确认 |
+
+链 ID 固定 56。token ID 为十进制 uint256 字符串。链上金额与份额、下单的 makerAmount、takerAmount、pricePerShare 使用 18 位最小单位，价格与预算在本地使用十进制字符串。成交补账数量默认按 wei 解析，配置 `restAmountUnit=shares` 可显式指定十进制份额。手续费对象的 SHARES 和 COLLATERAL 分别表示份额和抵押品。费用估计来自逐档模拟，最终只按确认回执更新。
+
+## 离线验证
+
+```sh
+cargo test --locked --offline --all-features --lib exchange::
+cargo build --locked --offline --release --features exchange --target-dir target/exchange
+```
+
+编译本身不会启动程序。默认情况下，即使带该功能编译，运行仍使用 paper。测试覆盖授权缺失、本人地址和合约签名人不符、自成交保护、钱包订阅、重复调度、认证期间状态变化、提交超时后重启、补到已成交回执、撤单等待确认和紧急停止。测试中的 RPC、交易服务与 Telegram 请求均为本机回环服务或只预览。
+
+## 本地启用条件
+
+仅供本人日后完成生产核验及风险审查后使用。这里不附实盘参数示例、私钥或一键实盘脚本。不要向聊天、Git、日志、命令历史或 Telegram 提供任何凭据。Google Cloud 模拟服务没有切换入口。
+
+1. 在独立受控主机和数据目录中使用单独编译的 `target/exchange/release/predict-cluster`。为 `--watchlist` 传入单独维护的本地名单，`live_allowlist` 只允许初始 12 个策略账号中的明确子集。自动发现的账号永远无权限。保留原始空白名单。
+2. 使用受限的本地环境文件设置 `EXECUTION_ADDRESS`、`EXECUTION_KIND`（eoa 或 predict）和 `EXECUTION_KEY_FILE`。最后一项只接受本机受保护的文件路径，文件须为普通文件且仅所有人可读写。执行钱包不能是目标、资金路径或公共合约地址。Predict Account 会核对 ECDSA 验证器中的实际所有者。
+3. 将 `LIVE_RISK_FILE` 设为独立的风控 JSON 文件路径，全部字段必须提供，不能直接使用模拟配置。以下表格列出单位。实盘启用前应单独评估本金、费用、最坏亏损与可承受风险。
+4. 必须配置 HTTPS 的 `BSC_RPC`、WSS 的 `BSC_WSS`、`PREDICT_API_KEY` 或相应的 `_FILE` 路径。最后由本人明确选择 `FEED=network`、`MODE=live`，并将 `LIVE_CONFIRM` 设置为 `I_ACCEPT_REAL_ORDERS_FOR_` 后拼接完整小写执行地址。任何缺项都会拒绝初始化或阻断发送。
+5. 由本人自行选择启动 `run`。查看 `status`、`pause`、`emergency`、`resume` 时使用相同模式、配置、名单和数据目录。实盘独立使用 `predict-rust-live.sqlite`，绑定执行地址，不复用模拟账本。
+
+| 风控文件必填字段 | 类型与单位 |
+| --- | --- |
+| capital、maxOrder、maxMarket、loss、trigger、fixed | 十进制字符串，单位 U，分别为分配本金、单笔、单期、当日亏损、触发额和固定金额 |
+| ratio | 十进制字符串，目标成交额的倍数。非零时优先按比例并受单笔限额约束 |
+| chase、maxPrice、sellSlip | 十进制字符串，单位 U/份，绝对追价上限、最高买价和卖出折让 |
+| expiry、bookAge、cutoff、windowMs、confirmMs、sellBatchMs | 整数毫秒，信号有效期、盘口有效期、收盘前保护期、成交窗口、多人确认窗口和卖单合并窗口 |
+| maxMarkets、reversals、confirmations | 整数，同时持有市场数、每期额外反手上限、所需同向人数 |
+
+## 订单保护与异常处置
+
+- 只允许本地构建的 FOK 市价单。签名前检查本人可用抵押品、授权、可卖净仓、在途订单、nonce、钱包 WS、最新盘口和市场参数。SDK 额外滑点设为 0。把限价约束落实到已签名的整数比，无法保证时跳过。不会因最低交易量调高预算。
+- USDT allowance、ERC-1155 isApprovedForAll、余额、持仓和 nonce 均为只读调用。程序不会申请授权。挂单或冻结资金不清时拒绝新增风险。手动仓不记为策略仓。
+- SQLite 在提交前持久化意图、订单参数、订单哈希和一次性发送标记。交易请求没有自动重试。只有查询和确认区块的成交累计一致才记为最终状态。撤单需再次查到相同终态，且确认区块时间晚于首次观察到该终态。查单超时、状态未知或数量异常保持冻结，禁止再次提交。
+- 紧急停止阻断新自动动作，保留订单核查，报告策略仓位，不会代替本人清仓。停机重启不会补发历史信号。若旧仓、在途单、失败结算或精度零头仍需处理，先在官方客户端核对，保留账本和回执，禁止清库绕过保护。
+- 这套保护尚未用真实撮合服务验证。真实网络延迟、成交保障、费率、市场可用性与收益均无法据此承诺。

@@ -120,7 +120,7 @@ impl Portfolio {
         Ok(p)
     }
     pub fn summary(&self) -> String {
-        let mut text = format!("模拟现金 {} U，今日已实现亏损 {} U", self.cash, self.loss);
+        let mut text = format!("策略现金 {} U，今日已实现亏损 {} U", self.cash, self.loss);
         for (id, pos) in self.positions.iter().filter(|(_, p)| p.qty > ZERO) {
             text.push_str(&format!(
                 "\n市场 {id}  {} {} 份，成本 {} U",
@@ -361,7 +361,14 @@ pub fn reconcile(
             }
         }
     }
+    if intent.side == Side::Buy && delta > ZERO {
+        let key = format!("goal:{}:{}", intent.market, intent.dir);
+        db::put(c, &key, &portfolio.positions[&intent.market].qty)?;
+    }
     portfolio.save(c)?;
+    if r.qty > ZERO {
+        intent.slippage = r.cash.ratio(ONE, r.qty)?.diff(intent.vwap);
+    }
     intent.status = status;
     intent.filled = r;
     c.execute(
@@ -376,7 +383,7 @@ pub fn reconcile(
             c,
             hash,
             &format!(
-                "{}，市场 {}，模拟订单 {}，禁止重复提交，需核对剩余持仓",
+                "{}，市场 {}，策略订单 {}，禁止重复提交，需核对剩余持仓",
                 status.name(),
                 intent.market,
                 hash
@@ -412,9 +419,13 @@ pub fn settle(
         db::emit(
             c,
             &key,
-            "模拟结算",
+            if db::flag(c, "live")? {
+                "已结算估值"
+            } else {
+                "模拟结算"
+            },
             time,
-            &format!("市场 {}，胜方{}，兑付 {} U", m.id, winner.cn(), paid),
+            &format!("市场 {}，胜方{}，可兑付估值 {} U", m.id, winner.cn(), paid),
         )?;
     }
     db::put(c, &key, &winner)?;

@@ -20,8 +20,8 @@ use tokio::{
 use url::Url;
 use yawc::{Frame, Options, Role, WebSocket};
 
-struct Mock {
-    url: Url,
+pub(super) struct Mock {
+    pub(super) url: Url,
     task: JoinHandle<()>,
 }
 impl Drop for Mock {
@@ -57,7 +57,7 @@ async fn request(s: &mut TcpStream) -> Result<(String, Value)> {
     }
 }
 impl Mock {
-    async fn start(
+    pub(super) async fn start(
         f: impl Fn(&str, &Value) -> (u16, Value) + Send + Sync + 'static,
     ) -> Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
@@ -74,12 +74,15 @@ impl Mock {
         Ok(Self { url, task })
     }
 }
-async fn local_ws() -> Result<(TcpListener, Url)> {
+pub(super) async fn local_ws() -> Result<(TcpListener, Url)> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let url = Url::parse(&format!("ws://{}/ws", listener.local_addr()?))?;
     Ok((listener, url))
 }
-async fn upgrade(listener: &TcpListener, compressed: bool) -> Result<WebSocket<TcpStream>> {
+pub(super) async fn upgrade(
+    listener: &TcpListener,
+    compressed: bool,
+) -> Result<WebSocket<TcpStream>> {
     let (mut s, _) = listener.accept().await?;
     let (h, _) = request(&mut s).await?;
     let key = h
@@ -103,13 +106,13 @@ async fn upgrade(listener: &TcpListener, compressed: bool) -> Result<WebSocket<T
         options,
     )?)
 }
-fn settings() -> Result<(Config, Watchlist)> {
+pub(super) fn settings() -> Result<(Config, Watchlist)> {
     Ok((
         Config::load("config.json")?,
         Watchlist::load("watchlist.json")?,
     ))
 }
-fn market() -> Result<Market> {
+pub(super) fn market() -> Result<Market> {
     let mut m = read_json::<Simulation>("simulation.json")?.market(Path::new("fixtures"))?;
     m.id = "77".into();
     m.start = now() - 60_000;
@@ -117,13 +120,13 @@ fn market() -> Result<Market> {
     m.valid_until = m.end;
     Ok(m)
 }
-fn amount(v: &str) -> Amount {
+pub(super) fn amount(v: &str) -> Amount {
     v.parse().unwrap()
 }
-fn block(n: u64, t: i64) -> Value {
+pub(super) fn block(n: u64, t: i64) -> Value {
     json!({"number":format!("0x{n:x}"),"hash":keccak(n.to_string()),"timestamp":format!("0x{:x}",t/1000)})
 }
-fn rpc(v: Value) -> (u16, Value) {
+pub(super) fn rpc(v: Value) -> (u16, Value) {
     (200, json!({"jsonrpc":"2.0","id":1,"result":v}))
 }
 fn transfer_log(n: u64, index: u64, from: &str, to: &str) -> Value {
@@ -227,9 +230,10 @@ async fn confirmed_range_finds_forwarded_funds_retries_404_and_reports_transient
     let c = db::open(&path)?;
     assert!(!net.sync_once(10).await?);
     assert_eq!(Graph::load(&c, &w)?.balances.len(), 56);
-    n.store(26, SeqCst);
-    assert!(net.sync_once(10).await?);
-    assert_eq!(db::get::<Head>(&c, "head")?.unwrap().height, 20);
+    // A brief gap fits in one call. A transient crossing must still be reported.
+    n.store(16, SeqCst);
+    assert!(!net.sync_once(10).await?);
+    assert_eq!(db::get::<Head>(&c, "head")?.unwrap().height, 13);
     let g = Graph::load(&c, &w)?;
     assert_eq!(g.candidates[&candidate].path.len(), 2);
     assert_eq!(g.balances[&known], amount("0"));
@@ -417,7 +421,23 @@ async fn wss_fill_followed_by_confirmed_logs_executes_once_and_detects_reorg() -
     };
     let trade = log(11);
     let removed = log(12);
-    let rows = vec![trade.clone()];
+    let sale = |index: u64| {
+        let mut row = trade.clone();
+        row["logIndex"] = json!(format!("0x{index:x}"));
+        row["transactionHash"] = json!(keccak(format!("sale-{index}")));
+        row["topics"][1] = json!(keccak("same-sell-order"));
+        row["data"] = json!(format!(
+            "0x{up:064x}{:064x}{:064x}{:064x}{:064x}",
+            0,
+            amount("200").0,
+            amount("100").0,
+            0
+        ));
+        row
+    };
+    let part_a = sale(2);
+    let part_b = sale(3);
+    let rows = vec![trade.clone(), part_a.clone(), part_b.clone()];
     let n = Arc::new(AtomicU64::new(10));
     let height = n.clone();
     let mock = Mock::start(move |_, v| {
@@ -498,7 +518,7 @@ async fn wss_fill_followed_by_confirmed_logs_executes_once_and_detects_reorg() -
             s.send(Frame::text(json!({"id":i,"result":result}).to_string()))
                 .await?;
         }
-        for row in [&trade, &trade, &removed] {
+        for row in [&trade, &trade, &part_a, &part_a, &part_b, &removed] {
             s.send(Frame::text(
                 json!({"method":"eth_subscription","params":{"subscription":"sub2","result":row}})
                     .to_string(),
@@ -515,13 +535,88 @@ async fn wss_fill_followed_by_confirmed_logs_executes_once_and_detects_reorg() -
     );
     srv.await??;
     let count = || c.query_row("SELECT count(*) FROM intents", [], |r| r.get::<_, i64>(0));
-    assert_eq!(count()?, 1);
+    assert_eq!(count()?, 2);
+    assert_eq!(
+        c.query_row("SELECT count(*) FROM raw WHERE source='chain'", [], |r| r
+            .get::<_, i64>(
+            0
+        ))?,
+        4
+    );
+    assert_eq!(
+        c.query_row(
+            "SELECT count(*) FROM decisions WHERE reason='SELL'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
     n.store(14, SeqCst);
     net.sync_once(1).await?;
-    assert_eq!(count()?, 1);
+    assert_eq!(count()?, 2);
     assert_eq!(db::get::<Head>(&c, "head")?.unwrap().height, 11);
     n.store(15, SeqCst);
     assert!(net.sync_once(1).await.is_err());
     assert!(db::flag(&c, "reorg")?);
+    Ok(())
+}
+
+#[test]
+fn crypto_categories_verify_exact_symbol_interval_and_direction() -> Result<()> {
+    let (cfg, _) = settings()?;
+    let t = now();
+    let mut category = json!({
+        "marketVariant":"CRYPTO_UP_DOWN", "variantData":{"type":"CRYPTO_UP_DOWN","priceFeedSymbol":"BTCUSDT"},
+        "startsAt":t-5000, "endsAt":t+295000, "isVisible":true,
+        "markets":[{"id":77,"isNegRisk":false,"isYieldBearing":false,"feeRateBps":100,
+           "feeExponent":1,"decimalPrecision":2,"minOrderSize":"0.01","minOrderValue":"1",
+           "outcomes":[{"name":"Up","indexSet":1,"onChainId":"100"},{"name":"Down","indexSet":2,"onChainId":"200"}]}]});
+    let ms = predict::category_markets(&category, &cfg, t)?;
+    assert_eq!(ms.len(), 1);
+    assert_eq!(ms[0].tokens["100"], Direction::U);
+    assert_eq!(ms[0].valid_until, 0);
+    category["variantData"]["priceFeedSymbol"] = json!("WBTCUSDT");
+    assert!(predict::category_markets(&category, &cfg, t).is_err());
+    category["variantData"]["priceFeedSymbol"] = json!("BTC_USD");
+    category["markets"][0]["startTime"] = json!(t - 1000);
+    assert!(predict::category_markets(&category, &cfg, t).is_err());
+    category["markets"][0]["startTime"] = json!(t - 5000);
+    category["markets"][0]["feeExponent"] = Value::Null;
+    assert!(predict::category_markets(&category, &cfg, t)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn nested_market_fee_and_wei_price_reject_contradictory_legs() -> Result<()> {
+    use crate::{config::QuantityUnit, matches::legs};
+    let (_, w) = settings()?;
+    let m = market()?;
+    let id = m
+        .tokens
+        .iter()
+        .find(|(_, d)| **d == Direction::U)
+        .unwrap()
+        .0;
+    let mut row = json!({"market":{"id":77},"taker":{"signer":w.accounts[0].address,
+      "price":"550000000000000000","amount":"1234567890123456789","quoteType":"Bid","hash":keccak("target"),
+      "outcome":{"name":"Up","onChainId":id,"indexSet":1},
+      "fee":{"type":"SHARES","amount":"12345"}},"makers":[]});
+    let parse = |v: &Value| legs(&m, v, &w.signals(), QuantityUnit::Wei);
+    let rows = parse(&row)?;
+    assert_eq!(rows[0].fee, "12345");
+    assert_eq!(rows[0].fee_type.as_deref(), Some("SHARES"));
+    assert_eq!(rows[0].price, amount("0.55"));
+    assert_eq!(rows[0].qty, amount("1.234567890123456789"));
+    row["taker"]["outcome"]["name"] = json!("Down");
+    assert!(parse(&row).is_err());
+    row["taker"]["outcome"]["name"] = json!("Up");
+    row["market"]["id"] = json!(777);
+    assert!(parse(&row).is_err());
+    row["market"]["id"] = json!(77);
+    row["taker"]["fee"]["type"] = json!("UNKNOWN");
+    assert!(parse(&row).is_err());
+    row["taker"]["fee"]["type"] = json!("COLLATERAL");
+    row["taker"].as_object_mut().unwrap().remove("hash");
+    assert!(parse(&row).is_err());
     Ok(())
 }

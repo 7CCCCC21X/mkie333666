@@ -21,28 +21,44 @@ pub struct Leg {
     pub qty: Amount,
     pub price: Amount,
     pub fee: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fee_type: Option<String>,
 }
 pub fn direction(m: &Market, outcome: &Value) -> Result<Direction> {
-    let id = outcome
-        .get("onChainId")
-        .or_else(|| outcome.get("tokenId"))
-        .unwrap_or(outcome);
-    if let Ok(token) = scalar(id)
-        && let Some(d) = m.tokens.get(&token)
-    {
-        return Ok(*d);
-    }
-    match outcome
+    let token = outcome.get("onChainId").or_else(|| outcome.get("tokenId"));
+    let by_token = if let Some(id) = token {
+        Some(
+            *m.tokens
+                .get(&scalar(id)?)
+                .context("成交 token 不属于该市场")?,
+        )
+    } else if !outcome.is_object() {
+        scalar(outcome)
+            .ok()
+            .and_then(|id| m.tokens.get(&id).copied())
+    } else {
+        None
+    };
+    let by_name = match outcome
         .get("name")
         .unwrap_or(outcome)
         .as_str()
         .map(str::to_ascii_uppercase)
         .as_deref()
     {
-        Some("UP") => Ok(Direction::U),
-        Some("DOWN") => Ok(Direction::D),
-        _ => bail!("未知成交结果映射"),
+        Some("UP") => Some(Direction::U),
+        Some("DOWN") => Some(Direction::D),
+        _ => None,
+    };
+    let d = by_token.or(by_name).context("未知成交结果映射")?;
+    ensure!(by_name.is_none_or(|n| n == d), "成交方向与 token ID 冲突");
+    if let Some(index) = outcome.get("indexSet") {
+        ensure!(
+            scalar(index)? == if d == Direction::U { "1" } else { "2" },
+            "成交结果序号冲突"
+        );
     }
+    Ok(d)
 }
 pub fn legs(
     m: &Market,
@@ -50,6 +66,12 @@ pub fn legs(
     targets: &BTreeSet<String>,
     unit: QuantityUnit,
 ) -> Result<Vec<Leg>> {
+    for mid in [row.get("marketId"), row["market"].get("id")]
+        .into_iter()
+        .flatten()
+    {
+        ensure!(scalar(mid)? == m.id, "成交市场不符");
+    }
     let mut result = vec![];
     let makers = row["makers"].as_array().context("成交缺少 makers")?;
     for (index, x) in std::iter::once(&row["taker"]).chain(makers).enumerate() {
@@ -74,12 +96,31 @@ pub fn legs(
             QuantityUnit::Wei => Amount::from_wei(&amount)?,
             QuantityUnit::Shares => amount.parse()?,
         };
-        let price: Amount = scalar(&x["price"])?.parse()?;
+        let text = scalar(&x["price"])?;
+        // The unit interval makes a price in integer wei unambiguous above 1.
+        let price: Amount = if text.contains('.') || text == "1" {
+            text.parse()?
+        } else {
+            Amount::from_wei(&text)?
+        };
         ensure!(
             qty > ZERO && price > ZERO && price <= ONE,
             "REST 成交数量或价格无效"
         );
-        let fee = scalar(&x["fee"])?;
+        let (fee, fee_type) = if x["fee"].is_object() {
+            let t = scalar(&x["fee"]["type"])?;
+            ensure!(
+                matches!(t.as_str(), "COLLATERAL" | "SHARES"),
+                "未知手续费单位"
+            );
+            let raw = scalar(&x["fee"]["amount"])?;
+            Amount::from_wei(&raw)?;
+            (raw, Some(t))
+        } else {
+            let raw = scalar(&x["fee"])?;
+            raw.parse::<Amount>()?;
+            (raw, None)
+        };
         result.push(Leg {
             wallet,
             order,
@@ -89,6 +130,7 @@ pub fn legs(
             qty,
             price,
             fee,
+            fee_type,
         });
     }
     Ok(result)

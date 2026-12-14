@@ -14,7 +14,7 @@ use serde_json::json;
 use std::{collections::BTreeMap, time::Duration};
 use tokio::time::sleep;
 
-fn conditional_tokens(m: &Market) -> &'static str {
+pub(super) fn conditional_tokens(m: &Market) -> &'static str {
     match (m.is_yield_bearing, m.is_neg_risk) {
         (false, _) => "0x22da1810b194ca018378464a58f6ac2b10c9d244",
         (true, false) => "0x9400f8ad57e9e0f352345935d6d3175975eb1d9f",
@@ -81,7 +81,12 @@ pub(super) struct Holdings {
     pub entries: BTreeMap<String, [Amount; 2]>,
 }
 impl ReadClients {
-    async fn holdings(&self, m: &Market, wallets: &[String], head: &Head) -> Result<Holdings> {
+    pub(super) async fn holdings(
+        &self,
+        m: &Market,
+        wallets: &[String],
+        head: &Head,
+    ) -> Result<Holdings> {
         let mut entries = BTreeMap::new();
         for chunk in wallets.chunks(48) {
             let data = encode(m, chunk)?;

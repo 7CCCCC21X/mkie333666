@@ -46,9 +46,26 @@ fn outcome_map(v: &Value) -> Result<BTreeMap<String, Direction>> {
 fn is_open(v: &Value) -> bool {
     let status = v["status"].as_str().unwrap_or("");
     let trading = v["tradingStatus"].as_str().unwrap_or(status);
-    matches!(status, "OPEN" | "REGISTERED") && trading == "OPEN" && v["isPaused"] != true
+    matches!(status, "OPEN" | "REGISTERED" | "UNPAUSED")
+        && trading == "OPEN"
+        && v["isPaused"] != true
+        && v["isVisible"] != false
+}
+fn symbol_matches(symbol: &str, asset: &str) -> bool {
+    ["USDT", "_USD", "/USD", "/USDT"]
+        .iter()
+        .any(|suffix| symbol.strip_suffix(suffix) == Some(asset))
 }
 fn parameters(info: &Value, mut market: Market, ttl: i64) -> Result<Market> {
+    if let Some(variant) = info.get("marketVariant") {
+        ensure!(variant == "CRYPTO_UP_DOWN", "市场类型冲突");
+    }
+    if let Some(symbol) = info["variantData"].get("priceFeedSymbol") {
+        ensure!(
+            symbol_matches(&scalar(symbol)?, &market.asset),
+            "行情标的不符"
+        );
+    }
     ensure!(
         scalar(&info["id"])? == market.id && outcome_map(info)? == market.tokens,
         "市场或结果映射冲突"
@@ -61,10 +78,10 @@ fn parameters(info: &Value, mut market: Market, ttl: i64) -> Result<Market> {
     if let Some(asset) = info.get("asset") {
         ensure!(asset.as_str() == Some(market.asset.as_str()), "标的不符")
     }
-    if let Ok(t) = field(info, &["startTime", "startDate"]) {
+    if let Ok(t) = field(info, &["startTime", "startDate", "startsAt"]) {
         ensure!(timestamp(t)? == market.start, "市场开始时间不符")
     }
-    if let Ok(t) = field(info, &["endTime", "endDate"]) {
+    if let Ok(t) = field(info, &["endTime", "endDate", "endsAt"]) {
         ensure!(timestamp(t)? == market.end, "市场截止时间不符")
     }
     market.precision = scalar(&info["decimalPrecision"])?.parse()?;
@@ -82,9 +99,14 @@ fn parameters(info: &Value, mut market: Market, ttl: i64) -> Result<Market> {
 }
 /// No substring guessing from titles. Manual mappings are required when fields are absent.
 pub fn discover(info: &Value, cfg: &Config, t: i64) -> Result<Market> {
-    ensure!(info["asset"] == cfg.asset, "标的不符");
-    let start = timestamp(field(info, &["startTime", "startDate"])?)?;
-    let end = timestamp(field(info, &["endTime", "endDate"])?)?;
+    let named = info["asset"] == cfg.asset;
+    let crypto = info["marketVariant"] == "CRYPTO_UP_DOWN"
+        && info["variantData"]["priceFeedSymbol"]
+            .as_str()
+            .is_some_and(|s| symbol_matches(s, &cfg.asset));
+    ensure!(named || crypto, "标的不符");
+    let start = timestamp(field(info, &["startTime", "startDate", "startsAt"])?)?;
+    let end = timestamp(field(info, &["endTime", "endDate", "endsAt"])?)?;
     ensure!(
         end.checked_sub(start) == Some(cfg.seconds * 1000)
             && end > t
@@ -114,6 +136,42 @@ pub fn discover(info: &Value, cfg: &Config, t: i64) -> Result<Market> {
     };
     parameters(info, market, 0)
 }
+/// Category times and feed symbols supplement market metadata; disagreement is never ignored.
+pub(super) fn category_markets(category: &Value, cfg: &Config, t: i64) -> Result<Vec<Market>> {
+    ensure!(
+        category["marketVariant"] == "CRYPTO_UP_DOWN" && category["isVisible"] != false,
+        "非公开涨跌分类"
+    );
+    let symbol = scalar(&category["variantData"]["priceFeedSymbol"])?;
+    ensure!(symbol_matches(&symbol, &cfg.asset), "分类标的错误");
+    let mut markets = vec![];
+    for row in category["markets"].as_array().context("分类缺少市场")? {
+        let mut info = row.clone();
+        ensure!(info.is_object(), "市场结构错误");
+        for name in ["startsAt", "endsAt", "marketVariant", "variantData"] {
+            if info[name].is_null() {
+                info[name] = category[name].clone();
+            }
+        }
+        for (k, names) in [
+            ("startsAt", ["startTime", "startDate", "startsAt"]),
+            ("endsAt", ["endTime", "endDate", "endsAt"]),
+        ] {
+            ensure!(
+                timestamp(&category[k])? == timestamp(field(&info, &names)?)?,
+                "分类与场次时间冲突"
+            );
+        }
+        ensure!(
+            info["variantData"]["priceFeedSymbol"] == symbol,
+            "分类与市场预言机不符"
+        );
+        if let Ok(m) = discover(&info, cfg, t) {
+            markets.push(m);
+        }
+    }
+    Ok(markets)
+}
 fn cursor(page: &Value) -> Result<Option<String>> {
     let Some(v) = page.get("cursor").or_else(|| page.get("nextCursor")) else {
         return Ok(None);
@@ -127,25 +185,62 @@ fn cursor(page: &Value) -> Result<Option<String>> {
 }
 impl Network {
     async fn auto_markets(&self, t: i64) -> Result<()> {
-        let mut query = vec![("first", "100".to_string())];
+        // Most current markets are reachable with the variant filter. Include upcoming categories.
+        let direct = self.discovery_pages("markets", t).await;
+        let complete = {
+            let cache = self.cache.read().await;
+            let active = cache.markets.values().any(|m| m.start <= t && m.end > t);
+            let next = cache
+                .markets
+                .values()
+                .any(|m| m.start > t && m.start <= t + self.cfg.seconds * 1000);
+            active && next
+        };
+        if complete {
+            return direct;
+        }
+        let categories = self.discovery_pages("categories", t).await;
+        if direct.is_err() {
+            return categories;
+        }
+        Ok(())
+    }
+    async fn discovery_pages(&self, path: &str, t: i64) -> Result<()> {
+        let mut query = vec![
+            ("first", "100".to_string()),
+            ("marketVariant", "CRYPTO_UP_DOWN".to_owned()),
+        ];
         let mut seen = BTreeSet::new();
         for _ in 0..3 {
             let page = self
                 .http
-                .get("markets", &query)
+                .get(path, &query)
                 .await?
                 .context("市场列表不可用")?;
             for info in page["data"].as_array().context("市场列表响应格式错误")? {
-                if let Ok(m) = discover(info, &self.cfg, t) {
+                let ms = if path == "categories" {
+                    category_markets(info, &self.cfg, t).unwrap_or_default()
+                } else {
+                    discover(info, &self.cfg, t).into_iter().collect()
+                };
+                for m in ms {
                     let mut cache = self.cache.write().await;
-                    if !cache.markets.contains_key(&m.id) {
+                    if let Some(prev) = cache.markets.get(&m.id) {
+                        ensure!(
+                            prev.exchange == m.exchange
+                                && prev.tokens == m.tokens
+                                && prev.start == m.start
+                                && prev.end == m.end,
+                            "市场发现映射冲突"
+                        );
+                    } else {
                         cache.install(m)?;
                     }
                 }
             }
             let Some(next) = cursor(&page)? else { break };
             ensure!(seen.insert(next.clone()), "重复市场游标");
-            query.truncate(1);
+            query.truncate(2);
             query.push(("after", next));
         }
         Ok(())
@@ -219,7 +314,7 @@ impl Network {
         }
         Ok(())
     }
-    async fn relevant(&self, t: i64) -> Vec<Market> {
+    pub(super) async fn relevant(&self, t: i64) -> Vec<Market> {
         let mut markets = self
             .cache
             .read()

@@ -1,6 +1,8 @@
 # Predict 集群监控与 Telegram 提醒 · Rust
 
-监控 BNB Smart Chain 上的 USDT 资金路径和 Predict 成交，维护观察名单，按同一集群模拟跟单。默认离线、仅预览 Telegram、实盘名单为空。程序只接受 `MODE=paper`，没有交易签名、主网下单、授权、转账或提现入口。请勿提供交易私钥。
+监控 BNB Smart Chain 上的 USDT 资金路径和 Predict 成交，维护观察名单，按同一集群模拟跟单。默认离线、仅预览 Telegram、实盘名单为空。默认 Rust、Docker 与 Google Cloud 发布包只接受 `MODE=paper`，没有交易签名或主网下单入口。状态中的 `exchange_compiled=false` 可核实该隔离。无需提供交易私钥。
+
+源码另有[独立交易适配器和核验记录](docs/exchange.md)，需要显式编译和多重本地确认。仅完成离线测试，尚未与生产服务联调。所有构建均不提供授权、充值、转账和提现操作。
 
 ## 在谷歌云常驻运行
 
@@ -123,6 +125,7 @@ docker compose down
 | --- | --- |
 | asset、seconds | 仅 BTC 涨跌 300 秒，其他市场只记录 |
 | trigger、windowMs | 单账号主动买入 3 秒首次累计到 500 U |
+| sellBatchMs | 同一订单连续卖出合并窗口，默认 50 毫秒，可设 0 关闭，最多 250 毫秒 |
 | confirmations、confirmMs | 单号触发。设为 2 时需两个不同账号在确认窗口同向 |
 | fixed、ratio | 固定 5 U。ratio 非零按目标成交额比例，仍受单笔上限约束 |
 | chase、maxPrice、sellSlip | 绝对追价 0.01 U、最高买价 0.99、卖出允许折让 0.03 |
@@ -130,9 +133,10 @@ docker compose down
 | expiry、bookAge、cutoff | 信号 3 秒、盘口 1 秒、收盘前 20 秒不开仓 |
 | reversals | 每期最多额外反手一次 |
 | blocks、auditBlocks、maxBlockRange | 确认深度、校验快照间隔、补漏区块范围上限 |
-| hops、relaySeconds、relayFee、dust、fanout | 可追踪中转层数、每跳时限、最大扣费、最小转账、批量转出阈值 |
+| hops、relaySeconds、relayFee、dust | 可追踪中转层数、每跳时限、最大扣费、最小转账 |
+| fanout、fanoutWindowSeconds | 默认 1800 秒内累计向 20 个不同地址转出，列为公共路径，跨重启保留 |
 
-策略只从一条经过检查的实时链上路径开仓。目标卖出按其卖前份额和本机器人净仓比例减仓。小额减仓累积到起订门槛，卖单不受开仓门槛限制。其他账号不能强制切换跟随对象。双向持有、未平仓、部分退出、在途单或对账异常均不能直接反手。模拟开仓要求全部可成交，退出允许部分成交并取消余量。已确认结算的输方计零，赢方按兑付额计入模拟现金一次。现金、已映射市场的可见持仓和外部余额分开显示。钱包现金不代表可下单额度。
+策略只从一条经过检查的实时链上路径开仓。目标卖出按其卖前份额和本机器人净仓比例减仓。每条链上日志单独去重、落库、与 REST 对账。连续卖出按同一目标、场次、方向和订单哈希聚合，新订单、到期或买入会结束当前窗口。后续新成交只对未消费的增量再按比例减仓。小额减仓累积到起订门槛，卖单不受开仓门槛限制。其他账号不能强制切换跟随对象。双向持有、未平仓、部分退出、在途单或对账异常均不能直接反手。模拟开仓要求全部可成交，退出允许部分成交并取消余量。已确认结算的输方计零，赢方按兑付额计入模拟现金一次。现金、已映射市场的可见持仓和外部余额分开显示。钱包现金不代表可下单额度。
 
 ## 本地开发与离线验收
 
@@ -147,7 +151,7 @@ target/release/predict-cluster tg-test
 MODE=paper FEED=offline TELEGRAM_SEND=no target/release/predict-cluster run
 ```
 
-另一个终端可执行 `target/release/predict-cluster status`。前台运行用 Ctrl+C 停止。云环境可先执行 `sh scripts/cloud-setup.sh`，然后 `. ./scripts/cloud-env.sh`。一键验证运行输入校验、格式检查、Clippy、Rust 测试、release 构建、三遍回放和通知预览。网络测试只使用临时回环服务。安装缓存就绪后，可用 `docker build --network none --target tests .` 在禁用外网的容器中验证。
+另一个终端可执行 `target/release/predict-cluster status`。前台运行用 Ctrl+C 停止。云环境可先执行 `sh scripts/cloud-setup.sh`，然后 `. ./scripts/cloud-env.sh`。一键验证依次运行输入校验、Google Cloud 脚本测试、格式检查、两种构建的 Clippy 和 Rust 测试，再运行默认 release 构建、三遍回放和通知预览。网络测试只使用临时回环服务。安装缓存就绪后，可用 `docker build --network none --target tests .` 在禁用外网的容器中验证。
 
 ### 真实样本和合成实验
 
@@ -158,15 +162,15 @@ MODE=paper FEED=offline TELEGRAM_SEND=no target/release/predict-cluster run
 
 时间为 2026-12-13 北京时间。程序按区块和日志序号解码 977 条真实成交，核对 28 个不同订单哈希。六组逐项比较首尾时间、首笔哈希、方向、笔数、不同订单数、USDT 和份额。8 笔转账使用独立初始名单及样本账号查询，识别 3 个仅观察账号。余额快照只报 mkie333666，7 个超线外部地址单列。
 
-`simulation.json` 中的盘口、费用、深度和门槛为合成值。以区块秒构建模拟时钟。默认 1 次买入、55 次按份额减仓，重复两遍不新增动作。旧仓未确认平掉，因此该样本下没有自动反手。合成测试另行验证两个方向的完整反手。回放不提供历史收益估计。
+`simulation.json` 中的盘口、费用、深度和门槛为合成值。以区块秒构建模拟时钟。同一秒内的样本视为在相同模拟时间被观察，默认 50 毫秒窗口下逐笔保留 977 条日志，产生 1 次买入和 1 次按比例减仓。三遍累计意图数均为 2。其余卖单未通过模拟价格保护或不属于当前跟随对象，旧仓未确认平掉，因此该样本下没有自动反手。合成测试另行验证两个方向的完整反手。回放不提供历史收益估计。
 
 `simulation.metrics` 的数组依次为 P50、P95、P99。decision_us、paper_submit_us、paper_confirmation_us 为本地判断、写入意图和本地模拟回报处理的微秒耗时。源时间只有秒精度，实际观察时只给粗略秒级上界。样本没有真实到达时间，source_seconds_upper 为空。失败率使用百万分比，跳过与部分成交单列。目前没有足够的实盘盘口和到达时间来比较不同延迟或单双账号策略的收益。
 
 ### 接口检查与限制
 
-2026-12-14 按官方 @predictdotfun/sdk 1.3.8 核对 BSC 56 的 USDT、交易合约、条件代币合约，以及 OrderFilled 和 ERC-1155 ABI。Rust 直接解析协议。官方文档与 OpenAPI 在当前云环境返回 403。没有用主网凭证进行验证，也没有向 Telegram 发送真实消息。API 响应字段、限流、心跳、最小订单、费用模型及主页链接仍需联网核验。
+2026-12-14 按官方 @predictdotfun/sdk 1.3.8 核对 BSC 56 的 USDT、交易合约、条件代币合约，以及 OrderFilled 和 ERC-1155 ABI。Rust 直接解析协议。官方文档与 OpenAPI 在当前云环境返回 403。已辅助检查[第三方保存的旧版 REST 规范](https://github.com/influenzETH/predict-client-rs/blob/05eed7838cfc9179deefd29b0121c2469b7f13a9/openapi/openapi.json)，其字段与任务中的新接口存在差异，特别是账号查询、成交腿哈希、最小订单和费用指数。没有用主网凭证进行验证，也没有向 Telegram 发送真实消息。API 响应字段、限流、心跳、最小订单、费用模型及主页链接仍需联网核验。
 
 - BSC 仅用 eth_chainId、eth_blockNumber、eth_getBlockByNumber、eth_subscribe logs、eth_getLogs、eth_getCode 及只读 eth_call。USDT 合约为 `0x55d398326f99059ff775485246999027b3197955`。目标持仓按映射场次的 ERC-1155 balanceOfBatch 核验，不覆盖所有未映射历史市场。
 - `GET /v1/account/{address}` 核验智能钱包地址。`GET /v1/orders/matches` 使用 marketId 或 signerAddress、first、after，按页重叠扫描。同毫秒和迟到数据按稳定键归并，逐腿读取买卖、结果、份额、价格和费用。restAmountUnit 默认为 wei，只有确认接口使用十进制份额时才改为 shares。冲突会冻结该场次。
-- `GET /v1/markets`、`/v1/markets/{id}` 和 `/v1/markets/{id}/orderbook` 读取市场及快照。自动匹配要求 asset、startTime 或 startDate、endTime 或 endDate、Up/Down 结果及费用和门槛字段。缺失时需经核实的手动映射，缺少必要实时校验时跳过。
-- `wss://ws.predict.fun/ws` 使用 predictOrderbook/{marketId}，要求 permessage-deflate。断线清缓存，重连后重新订阅。确认扫描和 REST 只补账，未决订单、补漏错过退出和重组会告警。未提供钱包 JWT、真实撮合或任何主网写操作。
+- `GET /v1/markets`、`/v1/markets/{id}` 和 `/v1/markets/{id}/orderbook` 读取市场及快照。同时支持按 `marketVariant=CRYPTO_UP_DOWN` 查 `/v1/categories`。自动匹配要求明确 asset 或价格源 symbol、开始与结束时间、Up/Down 结果及费用和门槛字段。缺失时需经核实的手动映射，缺少必要实时校验时跳过。
+- `wss://ws.predict.fun/ws` 使用 predictOrderbook/{marketId}，要求 permessage-deflate。断线清缓存，重连后重新订阅。确认扫描和 REST 只补账，未决订单、补漏错过退出和重组会告警。默认发布版不认证执行钱包。单独编译的可选适配器仅订阅自己的 predictWalletEvents，收到事件后按订单哈希和规范链重新核对。

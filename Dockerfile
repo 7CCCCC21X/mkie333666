@@ -14,7 +14,7 @@ RUN --mount=type=cache,id=predict-rust-target,target=/code/target \
 
 FROM builder AS tests
 RUN if [ ! -f .cargo/config.toml ]; then cargo fetch --locked; fi
-RUN --network=none --mount=type=cache,id=predict-rust-target,target=/code/target cargo test --release --locked --offline
+RUN --network=none --mount=type=cache,id=predict-rust-target,target=/code/target cargo test --release --locked --offline --all-features
 
 FROM debian:bookworm-slim
 WORKDIR /app

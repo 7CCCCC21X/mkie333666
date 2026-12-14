@@ -1,0 +1,421 @@
+//! All HTTP calls terminate on loopback. No mainnet SDK provider, wallets or user tokens.
+use super::*;
+use crate::{
+    engine::{Engine, Observation},
+    net::{
+        exchange::{State, signing::Signer, venue::Venue},
+        http::ReadClients,
+        tests::{Mock, amount, block, local_ws, market, rpc, settings, upgrade},
+    },
+    protocol::{Book, Direction, Fill, keccak},
+};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde_json::json;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+};
+use tokio::sync::Notify;
+use url::Url;
+
+#[derive(Default)]
+struct Calls {
+    submits: AtomicUsize,
+    auth: AtomicUsize,
+    cancels: AtomicUsize,
+    order: Mutex<Value>,
+    status: Mutex<String>,
+    owner: Mutex<Option<String>>,
+    open: AtomicBool,
+}
+async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
+    Mock::start(move|line,b|{
+        let ok=|data:Value|(200,json!({"success":true,"data":data}));
+        match line.split_whitespace().nth(1).unwrap_or_default(){
+            "/v1/auth/message"=>ok(json!({"message":"loopback challenge"})),
+            "/v1/auth"=>{
+                assert!(b["message"]=="loopback challenge" && b["signature"].is_string());
+                calls.auth.fetch_add(1,SeqCst);
+                let payload=URL_SAFE_NO_PAD.encode(json!({"exp":now()/1000+1500}).to_string());
+                ok(json!({"token":format!("local.{payload}.only")}))
+            },
+            "/v1/orders?status=OPEN&first=1"=>ok(if calls.open.load(SeqCst) { json!([{"id":"manual"}]) } else { json!([]) }),
+            "/v1/orders"=>{
+                assert!(b["data"]["isFillOrKill"]==true && b["data"]["selfTradePrevention"]=="CANCEL_TAKER");
+                calls.submits.fetch_add(1,SeqCst);
+                let mut order=b["data"]["order"].clone();
+                order.as_object_mut().unwrap().remove("signature");
+                *calls.order.lock().unwrap()=order.clone();
+                if timeout{(408,json!({}))}else{ok(json!({"orderId":"local","orderHash":order["hash"]}))}
+            },
+            "/v1/orders/remove-by-hash"=>{
+                assert!(b["data"]["hashes"]==json!([calls.order.lock().unwrap()["hash"]]));
+                calls.cancels.fetch_add(1,SeqCst);
+                ok(json!({}))
+            },
+            s if s.starts_with("/v1/orders/0x")=>{
+                let order=calls.order.lock().unwrap().clone();
+                let status=calls.status.lock().unwrap().clone();
+                ok(json!({"marketId":77,"strategy":"MARKET","order":order,"status":status,
+                  "amountFilled":if status=="FILLED"{"10000000000000000000"}else{"0"}}))
+            },
+            "/" if b["method"]=="eth_getBlockByNumber"=>rpc(block(hex_height(&scalar(&b["params"][0]).unwrap()).unwrap(),now())),
+            "/" if b["method"]=="eth_chainId"=>rpc(json!("0x38")),
+            "/" if b["method"]=="eth_blockNumber"=>rpc(json!("0x36")),
+            "/" if b["method"]=="eth_getCode"=>rpc(json!(if calls.owner.lock().unwrap().is_some(){"0x6012"}else{"0x"})),
+            "/" if b["method"]=="eth_call"=>{
+                let selector=&b["params"][0]["data"].as_str().unwrap()[..10];
+                if selector==&keccak("ecdsaValidatorStorage(address)")[..10] {
+                    assert_eq!(b["params"][0]["to"],crate::net::exchange::signing::VALIDATOR);
+                    return rpc(json!(topic_address(calls.owner.lock().unwrap().as_ref().unwrap())));
+                }
+                assert_eq!(b["params"][1],"0x33");
+                if selector==&keccak("balanceOfBatch(address[],uint256[])")[..10] {
+                    return rpc(json!(format!("0x{:064x}{:064x}{:064x}{:064x}",32,2,amount("1.01").0,amount("2.02").0)));
+                }
+                let result = match selector {
+                    "0x70a08231"=>amount("12.34").0,
+                    "0xdd62ed3e"=>amount("5.1").0,
+                    "0xe985e9c5"=>1u128,
+                    s if s==&keccak("nonces(address)")[..10] => 55,
+                    _ => panic!("unexpected view call")
+                };
+                rpc(json!(format!("0x{result:064x}")))
+            },
+            "/" if b["method"]=="eth_getLogs"=>{
+                let o=calls.order.lock().unwrap();
+                let filter=&b["params"][0];
+                assert!(filter["topics"][1]==o["hash"]);
+                if calls.status.lock().unwrap().as_str()!="FILLED"{return rpc(json!([]))}
+                let token=o["tokenId"].as_str().unwrap().parse::<ethnum::U256>().unwrap();
+                let log=json!({"address":filter["address"],"transactionHash":keccak("own-fill"),"blockHash":keccak("51"),
+                   "blockNumber":"0x33","logIndex":"0x6","topics":[*FILLED,o["hash"],filter["topics"][2],topic_address(filter["address"].as_str().unwrap())],
+                   "data":format!("0x{:064x}{token:064x}{:064x}{:064x}{:064x}",0,amount("5").0,amount("10").0,amount("0.03").0)});
+                rpc(json!([log,log]))
+            },
+            _=>(404,json!({}))
+        }
+    }).await
+}
+
+struct TestRun {
+    _server: Mock,
+    _area: tempfile::TempDir,
+    calls: Arc<Calls>,
+    net: Network,
+    x: Arc<Exchange>,
+    path: std::path::PathBuf,
+}
+impl TestRun {
+    async fn init(timeout: bool) -> Result<Self> {
+        let calls = Arc::new(Calls::default());
+        *calls.status.lock().unwrap() = "FILLED".to_owned();
+        let srv = server(timeout, calls.clone()).await?;
+        let signer = Signer::ephemeral(false)?;
+        let x = Arc::new(Exchange {
+            api: Venue::local(signer, srv.url.join("v1/")?)?,
+            wake: Notify::new(),
+        });
+        let (mut cfg, mut w) = settings()?;
+        cfg.book_age = 15000;
+        cfg.expiry = 15000;
+        w.live_allowlist = vec![w.accounts[0].address.clone()];
+        let area = tempfile::tempdir()?;
+        let path = area.path().join("isolated.sqlite");
+        let c = db::open(&path)?;
+        for flag in ["live", "funds_ready", "wallet_ready"] {
+            db::put(&c, flag, &true)?;
+        }
+        db::put(&c, "executor", &x.api.signer.wallet)?;
+        db::put(&c, "live_allowlist", &w.live_allowlist)?;
+        db::put(
+            &c,
+            "head",
+            &Head {
+                height: 51,
+                hash: keccak("51"),
+                time: now(),
+            },
+        )?;
+        let rpc = ReadClients::local(srv.url.clone(), Url::parse("ws://127.0.0.1:1/")?)?;
+        let mut net = Network::new(&path, cfg.clone(), w.clone(), rpc, vec![])?;
+        net.engine = Arc::new(Engine::execution(&cfg, &w, x.clone()));
+        Ok(Self {
+            _server: srv,
+            _area: area,
+            calls,
+            net,
+            x,
+            path,
+        })
+    }
+    fn plan(&self, limit: Amount) -> Result<Option<String>> {
+        let mut c = db::open(&self.path)?;
+        let m = market()?;
+        let t = now();
+        let f = Fill {
+            id: "own:test".into(),
+            wallet: self.net.watch.accounts[0].address.clone(),
+            side: Side::Buy,
+            qty: amount("1000"),
+            market: m.id.clone(),
+            block: 45,
+            index: 3,
+            time: t,
+            fee: ZERO,
+            taker: true,
+            tx: keccak("trade"),
+            hash: keccak("source"),
+            dir: Direction::U,
+            cash: amount("500"),
+        };
+        let b = Book {
+            time: t,
+            asks: vec![(amount("0.5"), amount("50"))],
+            bids: vec![(amount("0.48"), amount("50"))],
+        };
+        {
+            let mut cache = self.net.cache.try_write()?;
+            cache.install(m.clone())?;
+            cache.book(&m.id, b.clone());
+        }
+        let ob = Observation {
+            fill: &f,
+            market: &m,
+            book: Some(&b),
+            observed: t,
+            now: t,
+            history: false,
+        };
+        let state = State {
+            time: t,
+            height: 50,
+            cash: amount("50"),
+            allowance: limit,
+            can_sell: true,
+            up: ZERO,
+            down: ZERO,
+            nonce: "0".into(),
+            orders_clear: true,
+        };
+        db::put(&c, "funds:77", &state)?;
+        db::write(&mut c, |c| Ok(self.net.engine.ingest(c, ob, &f)?.intent))
+    }
+    fn take(&self) -> Result<Option<Job>> {
+        // New connection mimics a new process observing a durable dispatch marker.
+        let mut f = db::open(&self.path)?;
+        db::write(&mut f, |c| claim(c, &self.net.cfg, now()))
+    }
+}
+#[tokio::test]
+async fn timeout_then_confirmed_on_chain_never_resubmits_after_restart() -> Result<()> {
+    let t = TestRun::init(true).await?;
+    let hash = t.plan(amount("50"))?.unwrap();
+    let j = t.take()?.unwrap();
+    assert!(j.send);
+    assert!(!t.take()?.unwrap().send);
+    assert!(t.x.dispatch(&t.net, &j).await.is_err());
+    let c = db::open(&t.path)?;
+    assert_eq!(Intent::by_hash(&c, &hash)?.unwrap().status, Status::Unknown);
+    assert!(db::pending(&c, None)? && db::flag(&c, "pause")?);
+    let j = t.take()?.unwrap();
+    assert!(!j.send);
+    t.x.poll(&t.net, &j).await?;
+    assert!(t.take()?.is_none());
+    assert_eq!(Intent::by_hash(&c, &hash)?.unwrap().status, Status::Filled);
+    assert_eq!(
+        Portfolio::load(&c, &t.net.cfg, now())?.positions["77"].qty,
+        amount("9.97")
+    );
+    assert_eq!(t.calls.submits.load(SeqCst), 1);
+    assert_eq!(t.calls.auth.load(SeqCst), 1);
+    assert_eq!(
+        c.query_row("SELECT count(*) FROM raw WHERE source='own'", [], |r| r
+            .get::<_, i64>(0))?,
+        1
+    );
+    assert_eq!(
+        c.query_row(
+            "SELECT count(*) FROM kv WHERE value LIKE '%signature%'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        0
+    );
+    Ok(())
+}
+#[tokio::test]
+async fn acceptance_is_not_a_fill_cancel_only_bot_hash_even_when_stopped() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    *t.calls.status.lock().unwrap() = "OPEN".to_owned();
+    let hash = t.plan(amount("10"))?.unwrap();
+    let j = t.take()?.unwrap();
+    t.x.dispatch(&t.net, &j).await?;
+    let c = db::open(&t.path)?;
+    assert_eq!(Intent::by_hash(&c, &hash)?.unwrap().status, Status::Pending);
+    assert!(Portfolio::load(&c, &t.net.cfg, now())?.positions.is_empty());
+    db::control(&c, db::Control::Emergency)?;
+    for _ in 0..2 {
+        t.x.poll(&t.net, &t.take()?.unwrap()).await?;
+    }
+    assert_eq!(t.calls.cancels.load(SeqCst), 1);
+    *t.calls.status.lock().unwrap() = "CANCELLED".to_owned();
+    t.x.poll(&t.net, &t.take()?.unwrap()).await?;
+    assert!(db::pending(&c, None)?);
+    t.x.poll(&t.net, &t.take()?.unwrap()).await?;
+    assert!(db::pending(&c, None)?, "没有更新确认区块时不能释放预算");
+    // Advance the mock block clock relative to the first cancellation observation.
+    let key = format!("terminal:{hash}");
+    let (state, qty, _) = db::get::<(String, Amount, i64)>(&c, &key)?.unwrap();
+    db::put(&c, &key, &(state, qty, now() - 10_000))?;
+    t.x.poll(&t.net, &t.take()?.unwrap()).await?;
+    assert_eq!(
+        Intent::by_hash(&c, &hash)?.unwrap().status,
+        Status::Cancelled
+    );
+    assert!(t.take()?.is_none());
+    assert!(db::flag(&c, "emergency")?);
+    Ok(())
+}
+#[tokio::test]
+async fn no_allowance_no_signature_and_stop_before_dispatch_voids_intent() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    assert!(t.plan(ZERO)?.is_none());
+    assert!(t.take()?.is_none());
+    assert_eq!(t.calls.auth.load(SeqCst), 0);
+    let t = TestRun::init(false).await?;
+    let h = t.plan(amount("5"))?.unwrap();
+    let c = db::open(&t.path)?;
+    db::control(&c, db::Control::Emergency)?;
+    assert!(t.take()?.is_none());
+    assert_eq!(Intent::by_hash(&c, &h)?.unwrap().status, Status::Cancelled);
+    assert_eq!(t.calls.submits.load(SeqCst), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn changes_after_reservation_abort_before_post_and_repeat_dispatch_is_inert() -> Result<()> {
+    for reason in ["emergency", "market", "book", "account", "none"] {
+        let t = TestRun::init(false).await?;
+        let h = t.plan(amount("10"))?.unwrap();
+        let j = t.take()?.unwrap();
+        let c = db::open(&t.path)?;
+        match reason {
+            "emergency" => db::control(&c, db::Control::Emergency)?,
+            "market" => {
+                t.net
+                    .cache
+                    .write()
+                    .await
+                    .markets
+                    .get_mut("77")
+                    .unwrap()
+                    .fee_rate_bps += 1
+            }
+            "book" => t.net.cache.write().await.books.clear(),
+            "account" => db::put(&c, "funds_ready", &false)?,
+            _ => {}
+        }
+        t.x.dispatch(&t.net, &j).await?;
+        t.x.dispatch(&t.net, &j).await?;
+        let status = Intent::by_hash(&c, &h)?.unwrap().status;
+        if reason == "none" {
+            assert_eq!(status, Status::Pending);
+            assert_eq!(t.calls.submits.load(SeqCst), 1);
+        } else {
+            assert_eq!(status, Status::Cancelled);
+            assert_eq!(t.calls.submits.load(SeqCst), 0);
+            assert!(db::flag(&c, "pause")?);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn wallet_owner_collateral_and_manual_orders_are_checked_read_only() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    let c = db::open(&t.path)?;
+    t.x.verify_owner(&t.net.http).await?;
+    t.x.snapshot(&t.net, vec![market()?]).await?;
+    let state = db::get::<State>(&c, "funds:77")?.unwrap();
+    assert!(db::flag(&c, "funds_ready")? && state.can_sell && state.orders_clear);
+    assert_eq!(state.height, 51);
+    assert_eq!(state.allowance, amount("5.1"));
+    assert_eq!(state.cash, amount("12.34"));
+    assert_eq!(state.up, amount("1.01"));
+    assert_eq!(state.down, amount("2.02"));
+    assert_eq!(state.nonce, "55");
+    t.calls.open.store(true, SeqCst);
+    t.x.snapshot(&t.net, vec![market()?]).await?;
+    assert!(!db::flag(&c, "funds_ready")?);
+    let signer = Signer::ephemeral(true)?;
+    *t.calls.owner.lock().unwrap() = Some(signer.owner.clone());
+    assert!(t.x.verify_owner(&t.net.http).await.is_err());
+    let smart = Exchange {
+        api: Venue::local(signer, t._server.url.join("v1/")?)?,
+        wake: Notify::new(),
+    };
+    smart.verify_owner(&t.net.http).await?;
+    *t.calls.owner.lock().unwrap() = Some(t.x.api.signer.owner.clone());
+    assert!(smart.verify_owner(&t.net.http).await.is_err());
+    assert_eq!(t.calls.submits.load(SeqCst), 0);
+    assert_eq!(t.calls.cancels.load(SeqCst), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn compressed_authenticated_wallet_updates_only_wake_reconciliation() -> Result<()> {
+    use futures_util::SinkExt;
+    use yawc::Frame;
+    let mut t = TestRun::init(false).await?;
+    let c = db::open(&t.path)?;
+    db::put(&c, "wallet_ready", &false)?;
+    let (listener, url) = local_ws().await?;
+    t.net.http.predict_ws = url;
+    let net = t.net.clone();
+    let x = t.x.clone();
+    let client = tokio::spawn(async move { x.events(&net).await });
+    let check = async {
+        let mut server = upgrade(&listener, true).await?;
+        let msg: Value = serde_json::from_slice(server.next_frame().await?.payload())?;
+        let topic = scalar(&msg["params"][0])?;
+        assert!(
+            topic.starts_with("predictWalletEvents/local.")
+                && msg["params"].as_array().unwrap().len() == 1
+        );
+        assert!(!db::flag(&c, "wallet_ready")?);
+        server
+            .send(Frame::text(
+                json!({"requestId":1,"success":true}).to_string(),
+            ))
+            .await?;
+        t.x.wake.notified().await;
+        assert!(db::flag(&c, "wallet_ready")?);
+        server
+            .send(Frame::text(
+                json!({"topic":topic,"data":{"status":"FILLED","amount":"999"}}).to_string(),
+            ))
+            .await?;
+        t.x.wake.notified().await;
+        assert!(Portfolio::load(&c, &t.net.cfg, now())?.positions.is_empty());
+        assert!(!db::pending(&c, None)?);
+        drop(server);
+        while db::flag(&c, "wallet_ready")? {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            c.query_row(
+                "SELECT count(*) FROM kv WHERE value LIKE '%predictWalletEvents/%'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            0
+        );
+        Ok::<_, anyhow::Error>(())
+    };
+    let outcome = tokio::time::timeout(Duration::from_secs(6), check).await;
+    client.abort();
+    outcome??;
+    assert_eq!(t.calls.submits.load(SeqCst), 0);
+    Ok(())
+}

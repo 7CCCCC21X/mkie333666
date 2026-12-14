@@ -186,3 +186,32 @@ fn precision_round_trip_and_256_bit_intermediate() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn public_sender_limit_uses_unique_recipients_across_confirmed_ranges_and_restarts() -> Result<()> {
+    let (mut cfg, w) = settings()?;
+    cfg.fanout = 3;
+    cfg.fanout_window_seconds = Some(60);
+    let c = db::memory()?;
+    let source = &w.funding_and_relay[0];
+    let tracker = Tracker::new(&w, &cfg);
+    // The first recipient expires. Repeated recipients must not increase the count.
+    for (i, (stamp, recipient)) in [(1, 1), (67000, 2), (72000, 2), (78000, 3), (80000, 4)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut g = Graph::load(&c, &w)?;
+        let mut tx = transfer(i as u64, source, &wallet(recipient), "50");
+        tx.block = 100 + i as u64;
+        tx.time = stamp;
+        tracker.classify_batch(&c, &mut g, std::slice::from_ref(&tx))?;
+        tracker.transaction(&c, &mut g, &[tx], None)?;
+        assert_eq!(g.public.contains(source), i == 4);
+        g.save(&c)?;
+    }
+    let g = Graph::load(&c, &w)?;
+    assert!(g.public.contains(source));
+    assert!(g.candidates.is_empty());
+    assert!(w.live_allowlist.is_empty());
+    Ok(())
+}

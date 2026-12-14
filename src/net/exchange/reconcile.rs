@@ -1,0 +1,471 @@
+//! Durable dispatch and hash-based reconciliation. A successful POST is never a fill.
+use super::{Exchange, Submission};
+use crate::{
+    config::Config,
+    db,
+    net::{Network, chain::Head},
+    orders::{self, Intent, Portfolio, Receipt, Status},
+    protocol::{FILLED, Log, Side, scalar, topic_address},
+    units::*,
+};
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::time::sleep;
+
+#[derive(Serialize, Deserialize, Default)]
+struct Evidence {
+    checkpoint: Option<Head>,
+    receipt: Receipt,
+}
+struct Job {
+    hash: String,
+    submission: Submission,
+    intent: Intent,
+    send: bool,
+}
+fn allowed(c: &Connection, i: &Intent, sub: &Submission, t: i64) -> Result<bool> {
+    let whitelist = db::get::<Vec<String>>(c, "live_allowlist")?.unwrap_or_default();
+    Ok((sub.created..=sub.expires).contains(&t)
+        && db::flag(c, "live")?
+        && !db::flag(c, "emergency")?
+        && !db::flag(c, "reorg")?
+        && !db::flag(c, &format!("lock:{}", i.market))?
+        && db::flag(c, "wallet_ready")?
+        && whitelist.contains(&i.leader)
+        && (!sub.plan.buy || !db::flag(c, "pause")?))
+}
+
+fn claim(c: &Connection, cfg: &Config, time: i64) -> Result<Option<Job>> {
+    let Some(hash) = c
+        .query_row(
+            "SELECT hash FROM intents WHERE status IN ('PENDING','UNKNOWN') ORDER BY rowid LIMIT 1",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let intent = Intent::by_hash(c, &hash)?.context("订单不存在")?;
+    let k = format!("job:{hash}");
+    let mut sub = db::get::<Submission>(c, &k)?.context("缺少订单意图")?;
+    sub.market.validate()?;
+    let p = &sub.plan;
+    let protected = if p.buy {
+        p.taker <= p.amount
+            && p.maker <= p.taker.cost(intent.limit)?
+            && p.maker >= sub.market.min_value
+    } else {
+        p.maker == p.amount
+            && p.taker >= p.maker.ceil_ratio(intent.limit, ONE)?
+            && p.taker >= sub.market.min_value
+    };
+    ensure!(
+        protected
+            && p.price == intent.expected.avg
+            && p.price > ZERO
+            && p.price <= ONE
+            && p.amount >= sub.market.min_qty
+            && p.maker > ZERO
+            && p.taker > ZERO
+            && sub.plan.hash()? == hash
+            && sub.market.id == intent.market
+            && sub.market.exchange == sub.plan.exchange
+            && sub.market.tokens.get(&sub.plan.token) == Some(&intent.dir)
+            && sub.plan.buy == (intent.side == Side::Buy)
+            && sub.plan.amount == intent.expected.qty
+            && sub.plan.maker <= intent.requested
+            && sub.plan.fee_rate_bps == sub.market.fee_rate_bps
+            && db::get::<String>(c, "executor")?.as_deref() == Some(&sub.plan.wallet),
+        "持久化订单与授权不匹配"
+    );
+    let send = sub.attempted.is_none();
+    if send {
+        ensure!(intent.status == Status::Pending, "未知状态不得重新调度");
+        if !allowed(c, &intent, &sub, time)? || !db::flag(c, "funds_ready")? {
+            orders::reconcile(c, cfg, &hash, Status::Cancelled, Receipt::default(), time)?;
+            db::pause(c, &hash, "保护状态变化或信号已过期，提交前已作废")?;
+            return Ok(None);
+        }
+        // Commit a once-only dispatch marker *before* any network call. A crashed worker
+        // leaves an unknown order to investigate, never a request eligible for a retry.
+        sub.attempted = Some(time);
+        db::put(c, &k, &sub)?;
+    }
+    Ok(Some(Job {
+        hash,
+        submission: sub,
+        intent,
+        send,
+    }))
+}
+
+fn verify_lookup(status: &Value, job: &Job) -> Result<(String, Amount)> {
+    let d = &status["order"];
+    let p = &job.submission.plan;
+    ensure!(
+        scalar(&d["hash"])?.eq_ignore_ascii_case(&job.hash)
+            && address(&scalar(&d["maker"])?)? == p.wallet
+            && address(&scalar(&d["signer"])?)? == p.wallet
+            && scalar(&d["tokenId"])? == p.token
+            && scalar(&status["marketId"])? == job.intent.market
+            && scalar(&d["makerAmount"])? == p.maker.0.to_string()
+            && scalar(&d["takerAmount"])? == p.taker.0.to_string()
+            && d["side"] == u8::from(!p.buy)
+            && status["strategy"] == "MARKET",
+        "订单查询与签名意图不符"
+    );
+    let qty = Amount::from_wei(&scalar(&status["amountFilled"])?)?;
+    ensure!(qty <= p.amount, "查询份额大于签名目标");
+    Ok((scalar(&status["status"])?, qty))
+}
+fn fold(log: &Log, job: &Job, r: &mut Receipt) -> Result<()> {
+    let fill = log.decode(&job.submission.market)?;
+    ensure!(
+        fill.hash == job.hash
+            && fill.wallet == job.submission.plan.wallet
+            && fill.side == job.intent.side
+            && fill.dir == job.intent.dir
+            && fill.taker,
+        "本人成交证据不一致"
+    );
+    r.qty = r.qty.plus(fill.qty)?;
+    r.cash = r.cash.plus(fill.cash)?;
+    r.fee_asset = r.fee_asset.plus(fill.fee)?;
+    let plan = &job.submission.plan;
+    // Bound both cumulative spending and exchange rate by the signed integers.
+    if plan.buy {
+        ensure!(
+            r.cash <= plan.maker && r.cash <= r.qty.ceil_ratio(plan.maker, plan.taker)?,
+            "回执超过签名买入边界"
+        );
+    } else {
+        ensure!(
+            r.qty <= plan.maker && r.cash >= r.qty.ratio(plan.taker, plan.maker)?,
+            "回执超过签名卖出边界"
+        );
+    }
+    Ok(())
+}
+fn final_state(status: &str, remote: Amount, chain: Amount, expected: Amount) -> Result<Status> {
+    ensure!(chain <= remote && remote <= expected, "回报与确认份额冲突");
+    if chain != remote {
+        return Ok(Status::Pending);
+    }
+    Ok(match status {
+        "FILLED" if chain == expected => Status::Filled,
+        "EXPIRED" | "INVALIDATED" | "CANCELLED" if chain > ZERO => Status::PartialCancelled,
+        "EXPIRED" | "CANCELLED" => Status::Cancelled,
+        "INVALIDATED" => Status::Failed,
+        "OPEN" => Status::Pending,
+        _ => bail!("未确认的订单状态"),
+    })
+}
+impl Exchange {
+    async fn evidence(&self, net: &Network, job: &Job) -> Result<Receipt> {
+        let k = format!("proof:{}", job.hash);
+        let key = k.clone();
+        let mut e = net
+            .db
+            .run(move |c| Ok(db::get::<Evidence>(c, &key)?.unwrap_or_default()))
+            .await?;
+        let from = e
+            .checkpoint
+            .as_ref()
+            .map_or(job.submission.from, |prev| prev.height);
+        let Some(head) = net.db.run(|c| db::get::<Head>(c, "head")).await? else {
+            bail!("尚无确认快照")
+        };
+        if let Some(prev) = &e.checkpoint
+            && net.http.header(prev.height).await?.hash != prev.hash
+        {
+            net.reorg().await?;
+            bail!("执行钱包确认高度重组")
+        }
+        if from >= head.height {
+            return Ok(e.receipt);
+        }
+        let end = head.height.min(from + net.cfg.max_block_range);
+        let last = net.http.header(end).await?;
+        let rows = net
+            .http
+            .logs(
+                from + 1,
+                end,
+                serde_json::json!(job.submission.plan.exchange),
+                serde_json::json!([
+                    *FILLED,
+                    job.hash,
+                    topic_address(&job.submission.plan.wallet)
+                ]),
+            )
+            .await?;
+        let mut logs = vec![];
+        for mut l in rows {
+            let (n, _) = l.order()?;
+            ensure!(n > from && n <= end && !l.removed, "执行日志区块异常");
+            let h = net.http.header(n).await?;
+            if !l
+                .block_hash
+                .as_ref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(&h.hash))
+            {
+                net.reorg().await?;
+                bail!("执行日志重组")
+            }
+            l.block_timestamp = Some(format!("0x{:x}", h.time / 1000));
+            logs.push(l);
+        }
+        if net.http.header(end).await?.hash != last.hash
+            || (end == head.height && head.hash != last.hash)
+        {
+            net.reorg().await?;
+            bail!("执行确认高度变化")
+        }
+        let sub = job.submission.clone();
+        let hash = job.hash.clone();
+        let intent = job.intent.clone();
+        net.db
+            .atomic(move |c| {
+                let j = Job {
+                    hash,
+                    submission: sub,
+                    intent,
+                    send: false,
+                };
+                for row in logs {
+                    if db::raw(c, "own", &row.id()?, now(), &row)? {
+                        fold(&row, &j, &mut e.receipt)?;
+                    }
+                }
+                e.checkpoint = Some(last);
+                db::put(c, &k, &e)?;
+                Ok(e.receipt)
+            })
+            .await
+    }
+    async fn unknown(&self, net: &Network, h: &str) -> Result<()> {
+        let key = h.to_owned();
+        let cfg = net.cfg.clone();
+        net.db
+            .atomic(move |c| {
+                let i = Intent::by_hash(c, &key)?.context("缺少未决订单")?;
+                if i.status == Status::Pending {
+                    orders::reconcile(c, &cfg, &key, Status::Unknown, i.filled, now())?;
+                }
+                Ok(())
+            })
+            .await
+    }
+    async fn current_market(net: &Network, j: &Job) -> bool {
+        let t = now();
+        let cache = net.cache.read().await;
+        let Some(m) = cache.markets.get(&j.intent.market) else {
+            return false;
+        };
+        let mut terms = j.submission.market.clone();
+        // valid_until is not serialized. Only fresh venue state may extend it.
+        terms.valid_until = m.valid_until;
+        if m != &terms || t > m.valid_until || !(m.start..m.end).contains(&t) {
+            return false;
+        }
+        let Some(book) = cache.books.get(&m.id) else {
+            return false;
+        };
+        if !(0..=net.cfg.book_age).contains(&(t - book.time)) {
+            return false;
+        }
+        let p = &j.submission.plan;
+        let Ok(levels) = book.levels(j.intent.dir, j.intent.side) else {
+            return false;
+        };
+        let mut left = p.amount;
+        for (price, size) in levels {
+            if !price.0.is_multiple_of(m.tick()) {
+                return false;
+            }
+            let within = if p.buy {
+                p.taker.cost(price).is_ok_and(|n| n <= p.maker) && price <= j.intent.limit
+            } else {
+                p.maker.ceil_ratio(price, ONE).is_ok_and(|n| n >= p.taker)
+                    && price >= j.intent.limit
+            };
+            if !within {
+                return false;
+            }
+            left = left.saturating_sub(size);
+            if left == ZERO {
+                return true;
+            }
+        }
+        false
+    }
+    async fn dispatch(&self, net: &Network, j: &Job) -> Result<()> {
+        ensure!(j.send && j.submission.attempted.is_some(), "无发送资格");
+        // Authentication can involve two network round trips. Recheck controls, book,
+        // market terms and the durable reservation *after* authentication and before signing.
+        let session = self.api.jwt().await;
+        let fresh = session.is_ok() && Self::current_market(net, j).await;
+        let hash = j.hash.clone();
+        let sub = j.submission.clone();
+        let cfg = net.cfg.clone();
+        let transmit = net
+            .db
+            .atomic(move |c| {
+                let t = now();
+                let intent = Intent::by_hash(c, &hash)?.context("缺少发送记录")?;
+                let key = format!("transmit:{hash}");
+                if intent.status != Status::Pending || db::get::<i64>(c, &key)?.is_some() {
+                    return Ok(false);
+                }
+                if !fresh || !allowed(c, &intent, &sub, t)? || !db::flag(c, "funds_ready")? {
+                    orders::reconcile(c, &cfg, &hash, Status::Cancelled, Receipt::default(), t)?;
+                    db::pause(c, &hash, "签名前保护检查未通过，未提交订单")?;
+                    return Ok(false);
+                }
+                db::put(c, &key, &t)?;
+                db::put(c, "funds_ready", &false)?;
+                Ok(true)
+            })
+            .await?;
+        if !transmit {
+            return Ok(());
+        }
+        let hash = j.hash.clone();
+        let started = Instant::now();
+        let result = self
+            .api
+            .submit(&j.submission.plan, j.submission.expires, &session?)
+            .await;
+        let elapsed = started.elapsed().as_micros() as i64;
+        net.db
+            .atomic(move |c| {
+                c.execute(
+                    "UPDATE decisions SET submit_us=? WHERE intent=?",
+                    params![elapsed, hash],
+                )?;
+                Ok(())
+            })
+            .await?;
+        if result.is_err() {
+            self.unknown(net, &j.hash).await?;
+        }
+        result
+    }
+    async fn poll(&self, net: &Network, job: &Job) -> Result<()> {
+        let lookup = self.api.lookup(&job.hash).await?;
+        let (state, remote) = verify_lookup(&lookup, job)?;
+        let hash = job.hash.clone();
+        let cfg = net.cfg.clone();
+        let attempted = job.submission.attempted.context("未调度订单")?;
+        if state == "OPEN" && !job.submission.cancel_requested {
+            // A resting MARKET is unexpected even while running. Never cancel unrelated orders.
+            let key = format!("job:{hash}");
+            let cancel = net
+                .db
+                .atomic(move |c| {
+                    let mut sub = db::get::<Submission>(c, &key)?.context("无原始意图")?;
+                    if sub.cancel_requested {
+                        return Ok(false);
+                    }
+                    sub.cancel_requested = true;
+                    db::put(c, &key, &sub)?;
+                    db::pause(c, &key, "保护性市价单仍在挂单，已请求移除并继续核对")?;
+                    Ok(true)
+                })
+                .await?;
+            if cancel {
+                self.api.cancel_owned(&job.submission.plan).await?;
+            }
+        }
+        let r = self.evidence(net, job).await?;
+        let mut result = final_state(&state, remote, r.qty, job.submission.plan.amount)?;
+        let t = now();
+        // A terminal response may arrive while the last fills are still awaiting
+        // confirmations. Require the same status and quantity on a subsequent
+        // lookup, plus a canonical checkpoint newer than the first observation.
+        let key = format!("terminal:{hash}");
+        if matches!(
+            result,
+            Status::Cancelled | Status::Failed | Status::PartialCancelled
+        ) {
+            let proof = format!("proof:{hash}");
+            let stable = net
+                .db
+                .atomic(move |c| {
+                    if let Some((old, qty, first)) = db::get::<(String, Amount, i64)>(c, &key)?
+                        && old == state
+                        && qty == remote
+                    {
+                        let evidence = db::get::<Evidence>(c, &proof)?.unwrap_or_default();
+                        return Ok(evidence.checkpoint.is_some_and(|h| h.time > first));
+                    }
+                    db::put(c, &key, &(state, remote, t))?;
+                    Ok(false)
+                })
+                .await?;
+            if !stable {
+                result = Status::Pending;
+            }
+        } else {
+            net.db
+                .atomic(move |c| {
+                    c.execute("DELETE FROM kv WHERE key=?", [key])?;
+                    Ok(())
+                })
+                .await?;
+        }
+        if result == Status::Pending && t - attempted > cfg.reconcile_ms {
+            self.unknown(net, &hash).await?;
+        }
+        let expected = job.submission.plan.clone();
+        net.db.atomic(move |c|{
+            let current=Intent::by_hash(c,&hash)?.context("订单丢失")?;
+            let status=if current.status==Status::Unknown && result==Status::Pending{Status::Unknown}else{result};
+            if status==current.status && r==current.filled{return Ok(())}
+            let delta=orders::reconcile(c,&cfg,&hash,status,r.clone(),t)?;
+            if !matches!(status,Status::Pending|Status::Unknown){
+                let sent = db::get::<i64>(c, &format!("transmit:{hash}"))?.unwrap_or(attempted);
+                c.execute("UPDATE decisions SET fill_us=max(0,?-coalesce(submit_us,0)) WHERE intent=?",params![(t-sent).max(0)*1000,hash])?;
+                db::put(c,"funds_ready",&false)?;
+                if current.side==Side::Sell && (status!=Status::Filled || expected.amount<current.requested){
+                    db::pause(c,&format!("dust:{hash}"),"退出有未成交份额或精度零头，暂停反手")?;
+                }
+            }
+            let portfolio=Portfolio::load(c,&cfg,t)?;
+            db::emit(c,&format!("receipt:{hash}:{status:?}:{}",r.qty.0),"本人订单核对",t,
+                &format!("市场 {} · {}{} · {status:?}\n订单 {hash}\n本次 {delta} 份，累计 {} 份，{} U，费用 {} {}\n{}",
+                    current.market,current.side.cn(),current.dir.cn(),r.qty,r.cash,r.fee_asset,if expected.buy{"份"}else{"U"},portfolio.summary()))?;
+            Ok(())
+        }).await
+    }
+    pub(super) async fn orders(&self, net: &Network) -> Result<()> {
+        loop {
+            let cfg = Arc::clone(&net.cfg);
+            let job = net.db.atomic(move |c| claim(c, &cfg, now())).await?;
+            if let Some(j) = job {
+                let result = if j.send {
+                    self.dispatch(net, &j).await
+                } else {
+                    self.poll(net, &j).await
+                };
+                if result.is_err() {
+                    self.unknown(net, &j.hash).await?;
+                }
+                net.health("本人订单检查", result.is_ok()).await?;
+                tokio::select! {_=self.wake.notified()=>{},_=sleep(Duration::from_millis(net.cfg.poll_ms))=>{}}
+            } else {
+                tokio::select! {_=self.wake.notified()=>{},_=sleep(Duration::from_secs(2))=>{}}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

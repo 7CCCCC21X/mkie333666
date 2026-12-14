@@ -2,7 +2,23 @@
 
 监控 BNB Smart Chain 上的 USDT 资金路径和 Predict 成交，维护观察名单，按同一集群模拟跟单。默认离线、仅预览 Telegram、实盘名单为空。程序只接受 `MODE=paper`，没有交易签名、主网下单、授权、转账或提现入口。请勿提供交易私钥。
 
-## 先跑起来
+## 在谷歌云常驻运行
+
+推荐使用 [Google Compute Engine 部署说明](deploy/google-cloud/README.md)。已提供 Cloud Shell 脚本，使用 IAP 管理、systemd 自启动、持久化 SQLite，并在升级时执行离线自检和启动检查。无需公网业务端口。虚拟机、IP、存储和流量可能收费。
+
+从仓库运行 `bash scripts/package-gce.sh` 生成部署包，或直接使用交付的 `Predict-Google-Cloud.tar.gz`。上传到已选择正确项目的 Google Cloud Shell 后执行以下只读检查。
+
+```bash
+tar xzf Predict-Google-Cloud.tar.gz
+cd Predict-Google-Cloud
+export GCP_PROJECT_ID="$(gcloud config get-value project)"
+bash google-cloud.sh plan
+bash google-cloud.sh check
+```
+
+确认费用、新加坡区域与配置后可执行 `bash google-cloud.sh create` 新建。复用现有机器需指定 GCP_INSTANCE 和 GCP_ZONE，然后执行 `bash google-cloud.sh deploy`。详见部署说明。部署不会自动接入 Telegram 或开启主网交易。
+
+## 使用 Docker Compose
 
 使用 Docker Compose v2。初次构建需要下载依赖。宿主机有 Cargo 时，脚本会按 Cargo.lock 校验并缓存依赖，构建容器可离线编译。只有 Docker 时会在构建阶段使用官方 Rust 镜像编译。
 

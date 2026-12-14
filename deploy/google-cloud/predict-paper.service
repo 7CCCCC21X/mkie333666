@@ -1,0 +1,40 @@
+[Unit]
+Description=Predict cluster monitor and paper execution
+After=network.target
+StartLimitIntervalSec=120
+StartLimitBurst=8
+
+[Service]
+Type=simple
+User=predict-paper
+Group=predict-paper
+WorkingDirectory=/opt/predict-paper/current
+StateDirectory=predict-paper
+StateDirectoryMode=0700
+Environment=MODE=paper FEED=offline TELEGRAM_SEND=no TELEGRAM_POLL=no
+EnvironmentFile=/etc/predict-paper/bot.env
+ExecStart=/opt/predict-paper/current/predict-cluster --data-dir /var/lib/predict-paper --config /etc/predict-paper/config.json --markets /etc/predict-paper/markets.json run
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

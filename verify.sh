@@ -5,6 +5,7 @@ if ! command -v cargo >/dev/null 2>&1 && [ -x /workspace/.cache/predict-cargo/bi
   . ./scripts/cloud-env.sh
 fi
 python3 check_fixtures.py
+python3 tests/gce_deploy.py
 cargo fmt --all --check
 cargo clippy --locked --offline --all-targets -- -D warnings
 cargo test --locked --offline

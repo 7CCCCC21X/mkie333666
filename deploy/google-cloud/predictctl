@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Run through sudo on the VM. No sourcing of shell code from the environment file.
+set -euo pipefail
+[[ $EUID -eq 0 ]] || { echo '请用 sudo predictctl 执行' >&2; exit 1; }
+[[ $# -eq 1 ]] || { echo '缺少操作' >&2; exit 2; }
+cd /opt/predict-paper/current
+case $1 in
+  start|stop|restart) exec systemctl "$1" predict-paper.service ;;
+  logs) exec journalctl -u predict-paper.service -n 50 --no-pager ;;
+  rollback) exec ./install.sh rollback ;;
+  tg-chats)
+    # systemd reads the restricted env file. Never put an API credential in argv.
+    exec systemd-run --quiet --collect --pipe --wait --uid=predict-paper --gid=predict-paper \
+      -p EnvironmentFile=/etc/predict-paper/bot.env -p LimitCORE=0 -p NoNewPrivileges=true \
+      -p WorkingDirectory=/opt/predict-paper/current /opt/predict-paper/current/predict-cluster \
+      --config /etc/predict-paper/config.json tg-chats ;;
+  status|health|watch|balances|alerts|pause|emergency|resume|replay|tg-test)
+    exec runuser -u predict-paper -- env -i MODE=paper TELEGRAM_SEND=no FEED=offline \
+      ./predict-cluster --data-dir /var/lib/predict-paper --config /etc/predict-paper/config.json \
+      --markets /etc/predict-paper/markets.json "$1" ;;
+  *) echo '不支持的操作' >&2; exit 2 ;;
+esac

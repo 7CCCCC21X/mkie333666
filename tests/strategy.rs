@@ -226,6 +226,54 @@ fn rolling_split_signals_cluster_confirmations_and_ratio_cap() -> Result<()> {
     Ok(())
 }
 #[test]
+fn equal_block_seconds_share_a_window_point_without_moving_any_crossing() -> Result<()> {
+    let mut s = Sim::new()?;
+    let (window, trigger) = (s.e.cfg.window_ms, s.e.cfg.trigger);
+    // The reference keeps one point per log, the way the window used to be stored.
+    let mut reference: Vec<(i64, Amount, Amount)> = vec![];
+    let (mut index, mut crossings, mut bought) = (0, 0, 0);
+    // Logs per block second. Quiet seconds drain the window so that it can cross again.
+    for logs in [60, 60, 0, 0, 0, 90, 30, 0, 0, 0, 0, 120] {
+        s.advance(1000);
+        for part in 0..logs {
+            index += 1;
+            let mut f = s.f(index, 0, U, Buy, &(10 + part % 7).to_string());
+            f.cash = f.qty.cost(a(["0.5", "0.52", "0.55"][part % 3]))?;
+            // A log of the previous block can still arrive after newer ones.
+            if part == 2 {
+                f.time -= 1000;
+            }
+            reference.retain(|p| p.0 > f.time - window && p.0 <= f.time);
+            let previous = reference.iter().try_fold(ZERO, |n, p| n.plus(p.2))?;
+            let total = previous.plus(f.cash)?;
+            reference.push((f.time, f.qty, f.cash));
+            let reason = s.play(&f, false)?;
+            if total < trigger || previous >= trigger {
+                assert_eq!(reason, "未首次跨线", "log {index}");
+                continue;
+            }
+            crossings += 1;
+            assert_ne!(reason, "未首次跨线", "log {index}");
+            if reason == "BUY" {
+                bought += 1;
+                let qty = reference.iter().try_fold(ZERO, |n, p| n.plus(p.1))?;
+                let hash: String =
+                    s.c.query_row("SELECT hash FROM intents", [], |r| r.get(0))?;
+                let i = Intent::by_hash(&s.c, &hash)?.unwrap();
+                assert_eq!(i.vwap, total.ratio(ONE, qty)?);
+            }
+        }
+    }
+    assert_eq!((crossings, bought), (3, 1));
+    let stored: String =
+        s.c.query_row("SELECT value FROM kv WHERE key LIKE 'win:%'", [], |r| {
+            r.get(0)
+        })?;
+    let points = serde_json::from_str::<Vec<serde_json::Value>>(&stored)?.len();
+    assert!(points <= 3, "{points} points stored for {index} logs");
+    Ok(())
+}
+#[test]
 fn small_exits_accumulate_and_stale_exit_freezes_opening() -> Result<()> {
     let mut s = Sim::new()?;
     s.m.min_value = ONE;

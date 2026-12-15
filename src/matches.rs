@@ -142,11 +142,10 @@ enum Source {
 }
 fn add(c: &Connection, k: &str, m: &str, qty: Amount, source: Source, due: i64) -> Result<()> {
     let old = c
-        .query_row(
-            "SELECT chain_qty,rest_qty FROM totals WHERE id=?",
-            [k],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-        )
+        .prepare_cached("SELECT chain_qty,rest_qty FROM totals WHERE id=?")?
+        .query_row([k], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
         .optional()?;
     let (mut chain, mut rest) = if let Some((a, b)) = old {
         (Amount::from_wei(&a)?, Amount::from_wei(&b)?)
@@ -203,11 +202,9 @@ pub fn record(
         let id = keccak(format!("{key}:{event}:{occurrence}"));
         let payload = serde_json::json!({"row":row,"target":leg});
         if !db::raw(c, "rest", &id, observed, &payload)? {
-            let prev: String = c.query_row(
-                "SELECT payload FROM raw WHERE source='rest' AND id=?",
-                [&id],
-                |r| r.get(0),
-            )?;
+            let prev: String = c
+                .prepare_cached("SELECT payload FROM raw WHERE source='rest' AND id=?")?
+                .query_row([&id], |r| r.get(0))?;
             if serde_json::from_str::<Value>(&prev)?["target"] != payload["target"] {
                 db::lock(c, &m.id, "同键成交信息冲突，无法归并")?;
                 db::audit(c, "conflict", &payload)?;
@@ -220,7 +217,7 @@ pub fn record(
     Ok(stored)
 }
 pub fn check_due(c: &Connection, time: i64) -> Result<usize> {
-    let mut q = c.prepare(
+    let mut q = c.prepare_cached(
         "SELECT id,market,chain_qty,rest_qty FROM totals WHERE due_ms<=? AND checked=0 LIMIT 2000",
     )?;
     let due = q
@@ -244,7 +241,8 @@ pub fn check_due(c: &Connection, time: i64) -> Result<usize> {
             )?;
             bad += 1;
         }
-        c.execute("UPDATE totals SET checked=1,due_ms=NULL WHERE id=?", [k])?;
+        c.prepare_cached("UPDATE totals SET checked=1,due_ms=NULL WHERE id=?")?
+            .execute([k])?;
     }
     Ok(bad)
 }

@@ -250,23 +250,22 @@ impl Intent {
         {
             return Ok(false);
         }
-        Ok(c.execute(
-            "INSERT INTO intents VALUES (?,?,?,?,?,?) ON CONFLICT DO NOTHING",
-            params![
+        let inserted = c
+            .prepare_cached("INSERT INTO intents VALUES (?,?,?,?,?,?) ON CONFLICT DO NOTHING")?
+            .execute(params![
                 self.id,
                 self.hash,
                 self.market,
                 self.status.name(),
                 self.source,
                 serde_json::to_string(self)?
-            ],
-        )? == 1)
+            ])?;
+        Ok(inserted == 1)
     }
     pub fn by_hash(c: &Connection, hash: &str) -> Result<Option<Self>> {
         let data = c
-            .query_row("SELECT data FROM intents WHERE hash=?", [hash], |r| {
-                r.get::<_, String>(0)
-            })
+            .prepare_cached("SELECT data FROM intents WHERE hash=?")?
+            .query_row([hash], |r| r.get::<_, String>(0))
             .optional()?;
         data.map(|s| Ok(serde_json::from_str(&s)?)).transpose()
     }
@@ -371,10 +370,12 @@ pub fn reconcile(
     }
     intent.status = status;
     intent.filled = r;
-    c.execute(
-        "UPDATE intents SET status=?,data=? WHERE hash=?",
-        params![status.name(), serde_json::to_string(&intent)?, hash],
-    )?;
+    c.prepare_cached("UPDATE intents SET status=?,data=? WHERE hash=?")?
+        .execute(params![
+            status.name(),
+            serde_json::to_string(&intent)?,
+            hash
+        ])?;
     if matches!(
         status,
         Status::Unknown | Status::Failed | Status::PartialCancelled

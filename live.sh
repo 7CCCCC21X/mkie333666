@@ -6,6 +6,8 @@
 #   start      预检通过后启动或重启实盘，读入改过的风控；同时停止模拟盘
 #   status     查看状态              logs       查看最近日志
 #   report     全面检查：运行、版本、数据源、市场、资金、持仓、信号、延迟和提醒
+#   decisions  最近决策：跟随钱包最近 10 笔成交跟了没有、没跟的原因
+#   orders     订单持仓：现金、持仓和最近 8 笔订单的结果
 #   pause      暂停新开仓            emergency  紧急停止
 #   resume     解除暂停              stop       停止实盘进程
 #   web        启动实盘网页控制台并显示访问令牌，在 Cloud Shell 里用 console.sh 打开
@@ -341,7 +343,7 @@ telegram) telegram ;;
 check) check ;;
 start) start ;;
 stop) compose stop live ;;
-status | pause | emergency | resume | report) cli "$1" ;;
+status | pause | emergency | resume | report | decisions | orders) cli "$1" ;;
 logs) compose logs --tail 100 live ;;
 web) web ;;
 web-stop) compose stop live-web ;;
@@ -350,7 +352,7 @@ nodes) nodes ;;
 update) update ;;
 build) build ;;
 *)
-  sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
   exit 1
   ;;
 esac

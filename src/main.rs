@@ -9,7 +9,7 @@ use predict_cluster::{
     orders::Portfolio,
     replay,
     report::status,
-    telegram::Bot,
+    telegram::{Bot, Page},
     units::{bjt, now},
     web,
 };
@@ -62,6 +62,10 @@ enum Command {
     Status,
     /// 全面检查：运行、版本、数据源、市场、资金、持仓、信号、延迟和提醒，与 Telegram /check 相同
     Report,
+    /// 最近决策：跟随钱包最近 10 笔实时成交跟了没有、没跟的原因，与 Telegram /decisions 相同
+    Decisions,
+    /// 订单持仓：现金、持仓和最近 8 笔订单的结果，与 Telegram /orders 相同
+    Orders,
     /// 检查常驻进程心跳
     Health,
     /// 查看观察名单和待复核路径
@@ -121,11 +125,26 @@ async fn shutdown() -> Result<()> {
     tokio::signal::ctrl_c().await?;
     Ok(())
 }
-async fn heartbeat(path: &Path) -> Result<()> {
-    let c = db::open(path)?;
+/// What the daily report needs: the settings it reports against and its minute.
+type Daily = (Config, Watchlist, i64);
+async fn heartbeat(path: &Path, daily: Option<Daily>) -> Result<()> {
+    let mut c = db::open(path)?;
     let mut retry = db::Retry::new("运行心跳");
+    let mut failing = false;
     loop {
         retry.step(db::put(&c, "heartbeat", &now()))?;
+        // A report that could not be queued waits for the next beat. It never stops
+        // the bot, and says so once per run of failures.
+        if let Some((cfg, w, at)) = &daily {
+            match check::daily(&mut c, cfg, w, now(), *at) {
+                Ok(_) => failing = false,
+                Err(e) if !failing => {
+                    failing = true;
+                    eprintln!("每日巡检暂时没有发出，稍后重试：{e:#}");
+                }
+                Err(_) => {}
+            }
+        }
         tokio::time::sleep(Duration::from_secs(4)).await
     }
 }
@@ -151,8 +170,13 @@ async fn serve(
     instance.try_lock().context("数据目录已有运行实例")?;
     let bot = {
         let (cfg, w) = (cfg.clone(), w.clone());
-        Bot::load(&cfg)?.with_check(Arc::new(move |c| check::text(c, &cfg, &w, now())))
+        Bot::load(&cfg)?.with_pages(Arc::new(move |c, page| match page {
+            Page::Check => check::text(c, &cfg, &w, now()),
+            Page::Decisions => check::decisions(c, &cfg, &w, now()),
+            Page::Orders => check::orders(c, &cfg, &w, now()),
+        }))
     };
+    let daily = check::daily_at(&cfg)?.map(|at| (cfg.clone(), w.clone(), at));
     let feed = env::var("FEED").unwrap_or_else(|_| "offline".into());
     ensure!(
         matches!(feed.as_str(), "offline" | "network"),
@@ -241,7 +265,7 @@ async fn serve(
     );
     let result = tokio::select! {
         res=shutdown()=>res,
-        res=heartbeat(path)=>res,
+        res=heartbeat(path,daily)=>res,
         res=bot.run_sender(path)=>res,
         res=bot.run_commands(path),if bot.polls()=>res,
         res=async{match &service{Some(net)=>net.run().await,None=>std::future::pending().await}}=>res
@@ -387,6 +411,8 @@ async fn main() -> Result<()> {
         #[cfg(feature = "exchange")]
         if let Some(wallet) = executor.as_deref() {
             let mut report = net::exchange::check(&cfg, &w, wallet).await?;
+            let settings = Bot::load(&cfg).and_then(|_| check::daily_at(&cfg));
+            check::refuse_settings(&mut report, settings.map(drop));
             report["signals"] = json!(w.live_allowlist.len());
             // With the amounts, so that an edited risk file can be checked before start.
             report["limits"] = json!({
@@ -478,10 +504,15 @@ async fn main() -> Result<()> {
             print(status(&c, &cfg, &w)?)
         }
         Command::Status => print(status(&c, &cfg, &w)?),
-        Command::Report => {
+        Command::Report | Command::Decisions | Command::Orders => {
             // One snapshot, while the service keeps writing.
             let tx = c.transaction()?;
-            println!("{}", check::text(&tx, &cfg, &w, now())?);
+            let page = match command {
+                Command::Decisions => check::decisions(&tx, &cfg, &w, now())?,
+                Command::Orders => check::orders(&tx, &cfg, &w, now())?,
+                _ => check::text(&tx, &cfg, &w, now())?,
+            };
+            println!("{page}");
             Ok(())
         }
         Command::Latency { seconds } => {

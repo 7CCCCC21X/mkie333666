@@ -19,9 +19,34 @@ use std::{
 };
 use tokio::time::sleep;
 
-/// Builds the full check for /check from the ledger. The running process supplies it,
-/// since only it holds the settings the check reports against.
-pub type Checker = Arc<dyn Fn(&Connection) -> Result<String> + Send + Sync>;
+/// The read-only pages a chat can ask for, each by a command and a button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    Check,
+    Decisions,
+    Orders,
+}
+impl Page {
+    const ALL: [Self; 3] = [Self::Check, Self::Decisions, Self::Orders];
+    /// Its button, and how its replies are named.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Check => "全面检查",
+            Self::Decisions => "最近决策",
+            Self::Orders => "订单持仓",
+        }
+    }
+    fn command(self) -> &'static str {
+        match self {
+            Self::Check => "/check",
+            Self::Decisions => "/decisions",
+            Self::Orders => "/orders",
+        }
+    }
+}
+/// Builds a page from the ledger. The running process supplies it, since only it
+/// holds the settings the pages report against.
+pub type Pages = Arc<dyn Fn(&Connection, Page) -> Result<String> + Send + Sync>;
 #[derive(Clone)]
 pub struct Bot {
     base: String,
@@ -36,12 +61,13 @@ pub struct Bot {
     /// This bot's username, once Telegram has told it. Until then a command with any
     /// `@name` counts, which at worst pauses this bot for a command meant for another.
     name: OnceLock<String>,
-    check: Option<Checker>,
+    pages: Option<Pages>,
 }
 #[derive(Debug)]
 pub struct Delivery {
     id: String,
     chat: i64,
+    kind: String,
     text: String,
     attempts: u32,
     lease: i64,
@@ -131,17 +157,18 @@ fn command<'a>(text: &'a str, me: Option<&str>) -> Option<&'a str> {
 }
 /// Reply keyboard labels. A tap sends the label as an ordinary message.
 const STATUS_BUTTON: &str = "状态";
-const CHECK_BUTTON: &str = "全面检查";
 const CANCEL_BUTTON: &str = "取消";
 /// A confirmation counts only this soon after the tap that asked for it.
 const CONFIRM_MS: i64 = 60_000;
 /// The list behind Telegram's menu button. Picking one sends it at once, like typing it.
-const MENU: [(&str, &str); 5] = [
+const MENU: [(&str, &str); 7] = [
     ("status", "查看数据源、暂停状态和持仓"),
     (
         "check",
         "全面检查：运行、数据源、市场、资金、持仓、信号、延迟和提醒",
     ),
+    ("decisions", "最近决策：目标的每笔成交跟了没有，没跟的原因"),
+    ("orders", "订单持仓：现金、当前持仓和最近订单的结果"),
     ("pause", "暂停开仓，仍会跟随减仓（立即执行）"),
     ("emergency", "紧急停止全部自动交易，包括减仓（立即执行）"),
     ("menu", "显示按钮"),
@@ -149,6 +176,8 @@ const MENU: [(&str, &str); 5] = [
 const MENU_TEXT: &str = "按钮在输入框下方：
 状态：查看数据源、暂停状态和持仓
 全面检查：运行、版本、数据源、市场、资金、持仓、信号、延迟和提醒，有问题的排在最前
+最近决策：目标钱包最近 10 笔实时成交，跟了没有，没跟的原因
+订单持仓：现金、当前持仓和最近 8 笔订单的结果
 暂停开仓：不再开新仓，仍会跟随减仓
 紧急停止：冻结全部自动交易，包括减仓
 暂停开仓和紧急停止要在 60 秒内再点一次确认。解除只能在服务器上操作。
@@ -207,7 +236,7 @@ impl Act {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ask {
     Status,
-    Check,
+    Page(Page),
     Menu,
     /// A typed command, or one picked from the menu list: runs at once.
     Now(Act),
@@ -219,24 +248,28 @@ enum Ask {
 fn ask(text: &str, me: Option<&str>) -> Option<Ask> {
     Some(match command(text, me) {
         Some("/status") => Ask::Status,
-        Some("/check") => Ask::Check,
         Some("/start" | "/menu") => Ask::Menu,
         Some("/pause" | "/stop_open") => Ask::Now(Act::Pause),
         Some("/emergency") => Ask::Now(Act::Emergency),
-        Some(_) => return None,
+        Some(name) => Ask::Page(Page::ALL.into_iter().find(|p| p.command() == name)?),
         None => match text.trim() {
             STATUS_BUTTON => Ask::Status,
-            CHECK_BUTTON => Ask::Check,
             CANCEL_BUTTON => Ask::Cancel,
-            text => Act::ALL.into_iter().find_map(|act| {
-                if text == act.button() {
-                    Some(Ask::Confirm(act))
-                } else if text == act.confirm_button() {
-                    Some(Ask::Confirmed(act))
-                } else {
-                    None
-                }
-            })?,
+            text => Page::ALL
+                .into_iter()
+                .find(|p| p.title() == text)
+                .map(Ask::Page)
+                .or_else(|| {
+                    Act::ALL.into_iter().find_map(|act| {
+                        if text == act.button() {
+                            Some(Ask::Confirm(act))
+                        } else if text == act.confirm_button() {
+                            Some(Ask::Confirmed(act))
+                        } else {
+                            None
+                        }
+                    })
+                })?,
         },
     })
 }
@@ -297,14 +330,39 @@ fn report(c: &Connection, head: &str) -> Result<String> {
 }
 /// Telegram takes up to 4096 UTF-16 code units in one message. Leave some room.
 const MESSAGE_UNITS: usize = 4000;
+/// Ends a message that had to be cut, so that nobody takes it for the whole text.
+const CUT: &str = "\n…（太长，后面的已截断）";
 fn fit(text: &str) -> String {
+    let units = |s: &str| s.encode_utf16().count();
+    if units(text) <= MESSAGE_UNITS {
+        return text.to_owned();
+    }
+    let room = MESSAGE_UNITS - units(CUT);
     let mut used = 0;
-    text.chars()
+    let mut kept: String = text
+        .chars()
         .take_while(|c| {
             used += c.len_utf16();
-            used <= MESSAGE_UNITS
+            used <= room
         })
-        .collect()
+        .collect();
+    kept.push_str(CUT);
+    kept
+}
+/// Alerts that arrive without a sound: routine news nobody has to act on at once.
+/// Anything that stops trading, needs a person or concerns real money still rings.
+fn quiet(kind: &str, text: &str) -> bool {
+    match kind {
+        "跳过" | "首笔观察" | "模拟跟单" | "模拟结算" => true,
+        // The line after the header names the source and what happened to it.
+        "数据源状态" => text
+            .lines()
+            .nth(1)
+            .is_some_and(|line| line.contains(" 已恢复")),
+        // A daily report that found a problem rings.
+        crate::check::DAILY => text.contains("\n结论：正常"),
+        _ => false,
+    }
 }
 /// Commands already handled, kept to skip a repeat delivery after a restart.
 const SEEN_COMMANDS: usize = 1000;
@@ -407,7 +465,7 @@ impl Bot {
             poll: false,
             scope: "preview".into(),
             name: OnceLock::new(),
-            check: None,
+            pages: None,
             retry_seconds: cfg.telegram_retry_seconds,
             max_attempts: cfg.telegram_max_attempts,
             client: Client::builder()
@@ -442,7 +500,7 @@ impl Bot {
             return Ok(None);
         }
         db::write(db, |c| {
-            let mut statement=c.prepare_cached("SELECT d.alert,d.chat,a.body,d.attempts FROM delivery d JOIN alerts a ON a.id=d.alert
+            let mut statement=c.prepare_cached("SELECT d.alert,d.chat,a.kind,a.body,d.attempts FROM delivery d JOIN alerts a ON a.id=d.alert
                 WHERE d.state='queued' AND d.due_ms<=? AND d.lease_until<=?
                 AND d.chat IN (SELECT value FROM json_each(?)) ORDER BY CASE
                     WHEN a.kind IN ('紧急停止','暂停新开仓','市场已冻结','机器人状态') THEN 0
@@ -453,8 +511,9 @@ impl Bot {
                     Ok(Delivery {
                         id: r.get(0)?,
                         chat: r.get(1)?,
-                        text: r.get(2)?,
-                        attempts: r.get(3)?,
+                        kind: r.get(2)?,
+                        text: r.get(3)?,
+                        attempts: r.get(4)?,
                         lease: time + 30000,
                     })
                 })
@@ -516,7 +575,11 @@ impl Bot {
             }));
         }
         Some(json!({
-            "keyboard": buttons(&[&[STATUS_BUTTON, CHECK_BUTTON], &[Act::Pause.button(), Act::Emergency.button()]]),
+            "keyboard": buttons(&[
+                &[STATUS_BUTTON, Page::Check.title()],
+                &[Page::Decisions.title(), Page::Orders.title()],
+                &[Act::Pause.button(), Act::Emergency.button()],
+            ]),
             "resize_keyboard": true,
             "is_persistent": true,
             "input_field_placeholder": "点下方按钮，或发送 /status、/check",
@@ -535,6 +598,9 @@ impl Bot {
             json!({"chat_id":job.chat,"text":text,"link_preview_options":{"is_disabled":true}});
         if let Some(keyboard) = self.keyboard(&job.id) {
             message["reply_markup"] = keyboard;
+        }
+        if quiet(&job.kind, &job.text) {
+            message["disable_notification"] = json!(true);
         }
         match self.call("sendMessage", message).await {
             Ok(v) if v["message_id"].is_i64() => SendResult::Sent,
@@ -608,8 +674,11 @@ impl Bot {
         let Some(asked) = ask(text, self.name.get().map(String::as_str)) else {
             return Ok(false);
         };
-        // The full check reads a lot, so it runs before the write lock that fills wait on.
-        let mut full = (asked == Ask::Check).then(|| self.full_check(db));
+        // A page reads a lot, so it is built before the write lock that fills wait on.
+        let mut page = match asked {
+            Ask::Page(page) => Some(self.page(db, page)),
+            _ => None,
+        };
         db::write(db, |c| {
             // A repeat delivery is recognised by the message, whose id never repeats
             // within a chat. Update ids may restart lower after a quiet week.
@@ -632,7 +701,7 @@ impl Bot {
             let mut key = format!("{}:{chat}:{message}", self.scope);
             let text = match asked {
                 Ask::Status => report(c, "当前状态")?,
-                Ask::Check => full.take().unwrap_or_default(),
+                Ask::Page(_) => page.take().unwrap_or_default(),
                 Ask::Menu => MENU_TEXT.to_owned(),
                 Ask::Cancel => "已取消，没有执行任何操作。".to_owned(),
                 Ask::Confirm(act) => {
@@ -667,26 +736,20 @@ impl Bot {
             Ok(true)
         })
     }
-    /// The process that runs the bot passes in how to build the full check.
-    pub fn with_check(mut self, check: Checker) -> Self {
-        self.check = Some(check);
+    /// The process that runs the bot passes in how to build its pages.
+    pub fn with_pages(mut self, pages: Pages) -> Self {
+        self.pages = Some(pages);
         self
     }
-    /// The full check on one snapshot of the ledger. It never fails the command: an
-    /// error, or a bug that panics, becomes the reply. A command that failed would be
-    /// fetched again, and fail again, after every restart.
-    fn full_check(&self, db: &mut Connection) -> String {
-        let Some(check) = &self.check else {
-            return "全面检查只能在常驻进程里使用".into();
+    /// A page on one snapshot of the ledger. It never fails the command: an error, or
+    /// a bug that panics, becomes the reply. A command that failed would be fetched
+    /// again, and fail again, after every restart.
+    fn page(&self, db: &mut Connection, page: Page) -> String {
+        let Some(pages) = &self.pages else {
+            return format!("{}只能在常驻进程里使用", page.title());
         };
-        let result = db
-            .transaction()
-            .map_err(anyhow::Error::from)
-            .and_then(|tx| {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(&tx)))
-                    .unwrap_or_else(|_| Err(anyhow::anyhow!("检查程序出错")))
-            });
-        result.unwrap_or_else(|e| format!("全面检查没有完成：{e:#}"))
+        crate::check::snapshot(db, |c| pages(c, page))
+            .unwrap_or_else(|e| format!("{}没有完成：{e:#}", page.title()))
     }
     /// Fill the menu button's list, for the allowed chats only. Telegram keeps the list,
     /// so a failure here only waits for the next start; typed commands work regardless.
@@ -1085,7 +1148,14 @@ mod tests {
         let mut bot = test_bot()?;
         bot.users = vec![7, 8];
         bot.install(&c)?;
-        let main = ["状态", "全面检查", "暂停开仓", "紧急停止"];
+        let main = [
+            "状态",
+            "全面检查",
+            "最近决策",
+            "订单持仓",
+            "暂停开仓",
+            "紧急停止",
+        ];
         let stopped = |c: &Connection| -> Result<(bool, bool)> {
             Ok((db::flag(c, "pause")?, db::flag(c, "emergency")?))
         };
@@ -1205,7 +1275,11 @@ mod tests {
         let menu = &find("按钮在输入框下方")["reply_markup"];
         assert_eq!(
             menu["keyboard"],
-            json!([[{"text":"状态"},{"text":"全面检查"}],[{"text":"暂停开仓"},{"text":"紧急停止"}]])
+            json!([
+                [{"text":"状态"},{"text":"全面检查"}],
+                [{"text":"最近决策"},{"text":"订单持仓"}],
+                [{"text":"暂停开仓"},{"text":"紧急停止"}]
+            ])
         );
         assert_eq!(menu["is_persistent"], true);
         let confirm = &find("确认紧急停止？")["reply_markup"];
@@ -1297,7 +1371,18 @@ mod tests {
                 .iter()
                 .map(|c| c["command"].as_str().unwrap())
                 .collect();
-            assert_eq!(names, ["status", "check", "pause", "emergency", "menu"]);
+            assert_eq!(
+                names,
+                [
+                    "status",
+                    "check",
+                    "decisions",
+                    "orders",
+                    "pause",
+                    "emergency",
+                    "menu"
+                ]
+            );
             // Each listed command is one the bot answers.
             assert!(
                 names
@@ -1406,68 +1491,92 @@ mod tests {
     }
 
     #[test]
-    fn the_full_check_answers_even_when_it_cannot_finish() -> Result<()> {
+    fn pages_answer_even_when_they_cannot_finish() -> Result<()> {
         let mut c = db::memory()?;
-        let main = ["状态", "全面检查", "暂停开仓", "紧急停止"];
-        // Without a report, as in a one-off command, the check says where it works.
+        let main = [
+            "状态",
+            "全面检查",
+            "最近决策",
+            "订单持仓",
+            "暂停开仓",
+            "紧急停止",
+        ];
+        // Without pages, as in a one-off command, each says where it works.
         let bot = test_bot()?;
         bot.install(&c)?;
         let (reply, keys) = tap(&bot, &mut c, 1, 7, "/check")?.unwrap();
         assert!(reply.ends_with("\n全面检查只能在常驻进程里使用"), "{reply}");
         assert_eq!(keys, main);
-        // The report runs on its own snapshot: what it writes is not kept.
-        let report: Checker = Arc::new(|c: &Connection| {
+        // Each command and button opens its own page, on its own snapshot of the
+        // ledger: what a page writes is not kept.
+        let pages: Pages = Arc::new(|c: &Connection, page: Page| {
             db::put(c, "scratch", &true)?;
             Ok(format!(
-                "全面检查\n结论：正常（暂停：{}）",
+                "{}（暂停：{}）",
+                page.title(),
                 db::flag(c, "pause")?
             ))
         });
-        let bot = test_bot()?.with_check(report);
-        for (id, text) in [(2, "全面检查"), (3, " /check "), (4, "/check@Predict_Bot")] {
+        let bot = test_bot()?.with_pages(pages);
+        for (id, text, title) in [
+            (2, "全面检查", "全面检查"),
+            (3, " /check ", "全面检查"),
+            (4, "/check@Predict_Bot", "全面检查"),
+            (5, "最近决策", "最近决策"),
+            (6, "/decisions", "最近决策"),
+            (7, "订单持仓", "订单持仓"),
+            (8, "/orders@predict_bot", "订单持仓"),
+        ] {
             let (reply, keys) = tap(&bot, &mut c, id, 7, text)?.unwrap();
             assert!(reply.starts_with("【模拟 · 机器人状态】"), "{reply}");
             assert!(
-                reply.ends_with("\n全面检查\n结论：正常（暂停：false）"),
-                "{reply}"
+                reply.ends_with(&format!("\n{title}（暂停：false）")),
+                "{text}: {reply}"
             );
             assert_eq!(keys, main);
         }
         assert!(!db::flag(&c, "scratch")?);
-        // An error or a bug in the report becomes the reply. The command is answered
+        // Close is not enough.
+        for (id, text) in [(9, "/order"), (10, "最近决策 "), (11, "/decisions now")] {
+            let answered = tap(&bot, &mut c, id, 7, text)?;
+            assert_eq!(answered.is_some(), text == "最近决策 ", "{text}");
+        }
+        // An error or a bug in a page becomes the reply. The command is answered
         // once, so a restart does not fetch it again.
-        let failing: Checker = Arc::new(|_: &Connection| Err(anyhow::anyhow!("账本读取失败")));
-        let bot = test_bot()?.with_check(failing);
-        let (reply, _) = tap(&bot, &mut c, 5, 7, "/check")?.unwrap();
+        let failing: Pages = Arc::new(|_: &Connection, _| Err(anyhow::anyhow!("账本读取失败")));
+        let bot = test_bot()?.with_pages(failing);
+        let (reply, _) = tap(&bot, &mut c, 12, 7, "/orders")?.unwrap();
         assert!(
-            reply.ends_with("\n全面检查没有完成：账本读取失败"),
+            reply.ends_with("\n订单持仓没有完成：账本读取失败"),
             "{reply}"
         );
-        let broken: Checker =
-            Arc::new(|_: &Connection| -> Result<String> { panic!("报告里的错误") });
-        let bot = test_bot()?.with_check(broken);
-        let (reply, keys) = tap(&bot, &mut c, 6, 7, "全面检查")?.unwrap();
+        let broken: Pages =
+            Arc::new(|_: &Connection, _| -> Result<String> { panic!("报告里的错误") });
+        let bot = test_bot()?.with_pages(broken);
+        let (reply, keys) = tap(&bot, &mut c, 13, 7, "全面检查")?.unwrap();
         assert!(
             reply.ends_with("\n全面检查没有完成：检查程序出错"),
             "{reply}"
         );
         assert_eq!(keys, main);
-        assert!(!bot.handle(&mut c, &json!({"update_id":6,"message":{"message_id":6,"chat":{"id":42},"from":{"id":7},"text":"全面检查"}}))?);
-        // Only the people allowed to command the bot get the report.
-        assert!(tap(&bot, &mut c, 7, 8, "/check")?.is_none());
+        assert!(!bot.handle(&mut c, &json!({"update_id":13,"message":{"message_id":13,"chat":{"id":42},"from":{"id":7},"text":"全面检查"}}))?);
+        // Only the people allowed to command the bot get a page.
+        assert!(tap(&bot, &mut c, 14, 8, "/check")?.is_none());
+        assert!(tap(&bot, &mut c, 15, 8, "订单持仓")?.is_none());
         Ok(())
     }
 
     #[test]
-    fn the_real_report_fits_one_message() -> Result<()> {
+    fn the_real_pages_fit_one_message() -> Result<()> {
         let mut c = db::memory()?;
         let cfg = Config::load("config.json")?;
         let w = crate::config::Watchlist::load("watchlist.json")?;
-        let report: Checker = {
-            let (cfg, w) = (cfg.clone(), w.clone());
-            Arc::new(move |c: &Connection| crate::check::text(c, &cfg, &w, now()))
-        };
-        let bot = test_bot()?.with_check(report);
+        let pages: Pages = Arc::new(move |c: &Connection, page: Page| match page {
+            Page::Check => crate::check::text(c, &cfg, &w, now()),
+            Page::Decisions => crate::check::decisions(c, &cfg, &w, now()),
+            Page::Orders => crate::check::orders(c, &cfg, &w, now()),
+        });
+        let bot = test_bot()?.with_pages(pages);
         bot.install(&c)?;
         let (reply, _) = tap(&bot, &mut c, 1, 7, "/check")?.unwrap();
         assert!(reply.contains("\n全面检查\n结论："), "{reply}");
@@ -1476,17 +1585,93 @@ mod tests {
             "{reply}"
         );
         assert!(fit(&reply) == reply);
+        let (reply, _) = tap(&bot, &mut c, 2, 7, "/decisions")?.unwrap();
+        assert!(reply.contains("\n最近决策（新的在上）\n"), "{reply}");
+        let (reply, _) = tap(&bot, &mut c, 3, 7, "/orders")?.unwrap();
+        assert!(reply.contains("\n订单持仓\n策略现金 "), "{reply}");
         Ok(())
     }
 
     #[test]
-    fn long_messages_are_cut_at_telegram_units_not_characters() {
-        // Chinese counts one unit, an emoji two, and a cut never splits a character.
+    fn routine_alerts_arrive_without_a_sound() {
+        let head = |kind: &str| format!("【实盘 · {kind}】2026-12-16 22:31:34 北京时间\n");
+        for (kind, body, silent) in [
+            ("跳过", "0xabc 未首次跨线", true),
+            ("首笔观察", "0xabc 首次成交", true),
+            ("模拟跟单", "模拟成交 5 份", true),
+            ("模拟结算", "市场 1，胜方涨", true),
+            ("数据源状态", "BSC RPC 已恢复，中断 1 分 15 秒", true),
+            ("数据源状态", "BSC RPC 已恢复", true),
+            ("数据源状态", "BSC RPC 不可用，等待退避重试", false),
+            ("数据源状态", "BSC WS 反复中断，1 分钟内 4 次", false),
+            ("每日巡检", "全面检查\n结论：正常，没有需要处理的问题", true),
+            ("每日巡检", "全面检查\n结论：有 2 项需要注意", false),
+            ("实盘意图", "实盘下单 5 U", false),
+            ("已结算估值", "市场 1，胜方涨", false),
+            ("紧急停止", "已冻结全部自动动作", false),
+            ("暂停新开仓", "卖出信号过期", false),
+            ("市场已冻结", "持仓核对不一致", false),
+            ("新关联账号", "0xabc", false),
+            ("余额超线", "充值超过 1000 U", false),
+            ("机器人状态", "当前状态", false),
+            ("提醒测试", "测试", false),
+        ] {
+            assert_eq!(quiet(kind, &(head(kind) + body)), silent, "{kind} {body}");
+        }
+        // Only what follows the header counts.
+        assert!(!quiet("数据源状态", "BSC RPC 已恢复"));
+    }
+
+    #[tokio::test]
+    async fn quiet_alerts_are_sent_with_notifications_off() -> Result<()> {
+        let mut c = db::memory()?;
+        let mut bot = test_bot()?;
+        bot.chats = vec![42];
+        let ok = (200, json!({"ok":true,"result":{"message_id":1}}));
+        let (base, task) = server(vec![ok.clone(), ok]).await?;
+        bot.base = base;
+        bot.install(&c)?;
+        db::emit(&c, "a", "跳过", 0, "0xabc 未首次跨线")?;
+        db::emit(&c, "b", "数据源状态", 1, "BSC RPC 不可用，等待退避重试")?;
+        while bot.deliver(&mut c).await? {}
+        let sent = task.await?;
+        let quiet: Vec<_> = sent
+            .iter()
+            .map(|m| {
+                (
+                    m["text"].as_str().unwrap().contains("跳过"),
+                    m.get("disable_notification").cloned(),
+                )
+            })
+            .collect();
+        assert_eq!(quiet.len(), 2);
+        assert!(quiet.contains(&(true, Some(json!(true)))));
+        assert!(quiet.contains(&(false, None)));
+        Ok(())
+    }
+
+    #[test]
+    fn long_messages_are_cut_at_telegram_units_and_say_so() {
+        let units = |s: &str| s.encode_utf16().count();
+        // A message that fits is left whole, up to the last unit.
         assert_eq!(fit(&"中".repeat(4000)), "中".repeat(4000));
-        assert_eq!(fit(&"中".repeat(4001)), "中".repeat(4000));
-        assert_eq!(fit(&"😀".repeat(2001)), "😀".repeat(2000));
-        let odd = format!("{}😀", "a".repeat(3999));
-        assert_eq!(fit(&odd), "a".repeat(3999));
         assert_eq!(fit(""), "");
+        let room = MESSAGE_UNITS - units(CUT);
+        // Chinese counts one unit, an emoji two, and a cut never splits a character.
+        for (text, kept) in [
+            ("中".repeat(4001), "中".repeat(room)),
+            ("😀".repeat(2001), "😀".repeat(room / 2)),
+            (format!("{}😀", "a".repeat(3999)), "a".repeat(room)),
+            // An emoji that would straddle the end is left out whole.
+            (
+                format!("{}😀{}", "a".repeat(room - 1), "b".repeat(100)),
+                "a".repeat(room - 1),
+            ),
+        ] {
+            let cut = fit(&text);
+            assert_eq!(cut, format!("{kept}{CUT}"));
+            assert!(units(&cut) <= MESSAGE_UNITS);
+        }
+        assert!(CUT.contains("已截断"));
     }
 }

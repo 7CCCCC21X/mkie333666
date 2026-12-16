@@ -48,6 +48,7 @@
   "telegramMaxAttempts": 8,
   "telegramRetrySeconds": 2,
   "telegramNotifyStartup": false,
+  "telegramDailyReport": "23:55",
   "restAmountUnit": "wei",
   "autoMarkets": true
 }

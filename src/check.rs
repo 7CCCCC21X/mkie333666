@@ -1,20 +1,20 @@
-//! 全面检查: the one-page report behind Telegram's /check and `predict-cluster report`.
-//! It only reads the ledger. What needs a person comes first, then one section per
-//! area, each readable on its own. Nothing here may panic: a chat command that fails
-//! would be asked for again after every restart.
+//! Read-only reports for people: 全面检查 (Telegram /check, `predict-cluster report`
+//! and the daily report), 最近决策 and 订单持仓. They only read the ledger. Nothing
+//! here may fail a chat command: one that failed would be asked for again after every
+//! restart, so `snapshot` turns an error or a panic into the reply.
 use crate::{
-    config::{Config, Watchlist},
+    config::{Config, Watchlist, daily_minute},
     db,
     monitor::Graph,
-    orders::Portfolio,
-    protocol::MIN_SHARES,
+    orders::{Intent, Portfolio},
+    protocol::{MIN_SHARES, Side},
     report,
-    units::{Amount, SCALE, ZERO, beijing_day, bjt, clip},
+    units::{Amount, ONE, SCALE, ZERO, beijing_day, bjt, clip},
 };
-use anyhow::Result;
+use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
-use std::{collections::BTreeMap, fmt::Write};
+use std::{collections::BTreeMap, env, fmt::Write};
 
 /// The commit the binary was built from, when the build passed one in.
 pub fn version() -> &'static str {
@@ -94,31 +94,78 @@ fn gist(body: &str, n: usize) -> String {
     let text = body.split_once('\n').map_or(body, |(_, rest)| rest);
     clip(&text.replace('\n', "；"), n)
 }
+/// Beijing time to the second: "22:31:05" on the day of `t`, "12-15 22:31:05" before.
+fn stamp(t: i64, ms: i64) -> String {
+    let full = bjt(ms);
+    let part = if beijing_day(ms) == beijing_day(t) {
+        full.get(11..)
+    } else {
+        full.get(5..)
+    }
+    .map(str::to_owned);
+    part.unwrap_or(full)
+}
+/// A price to three decimals, as the venue ticks: "0.52", "0.515".
+fn price(a: Amount) -> String {
+    let milli = a.0 / (SCALE / 1000);
+    let text = format!("{}.{:03}", milli / 1000, milli % 1000);
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+/// When the Beijing day of `t` began.
+fn day_start(t: i64) -> i64 {
+    beijing_day(t)
+        .saturating_mul(86_400_000)
+        .saturating_sub(28_800_000)
+}
+/// Minutes since midnight in Beijing.
+fn beijing_minute(t: i64) -> i64 {
+    t.saturating_add(28_800_000).rem_euclid(86_400_000) / 60_000
+}
+
+/// Account names by address, for the people reading a report.
+struct Names(BTreeMap<String, String>);
+impl Names {
+    fn new(g: &Graph) -> Self {
+        Self(
+            g.accounts
+                .iter()
+                .map(|(a, x)| (a.clone(), clip(&x.name, 20)))
+                .collect(),
+        )
+    }
+    /// The name, or the start of the address for an account the graph does not know.
+    fn of(&self, a: &str) -> String {
+        self.0.get(a).cloned().unwrap_or_else(|| {
+            a.get(..10)
+                .map_or_else(|| a.to_owned(), |s| format!("{s}…"))
+        })
+    }
+}
+
+/// Runs a report on one snapshot of the ledger. An error, or a bug that panics,
+/// comes back as an error, never as a panic of the caller.
+pub fn snapshot(
+    db: &mut rusqlite::Connection,
+    report: impl FnOnce(&Connection) -> Result<String>,
+) -> Result<String> {
+    let tx = db.transaction()?;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| report(&tx)))
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("检查程序出错")))
+}
 
 /// The report for `t`, in plain text.
 pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<String> {
     let live = db::flag(c, "live")?;
     let g = Graph::load(c, w)?;
-    let names: BTreeMap<&str, String> = g
-        .accounts
-        .iter()
-        .map(|(a, x)| (a.as_str(), clip(&x.name, 20)))
-        .collect();
-    let name = |a: &str| {
-        names.get(a).cloned().unwrap_or_else(|| {
-            a.get(..10)
-                .map_or_else(|| a.to_owned(), |s| format!("{s}…"))
-        })
-    };
+    let names = Names::new(&g);
+    let name = |a: &str| names.of(a);
     let pf = Portfolio::load(c, cfg, t)?;
     let open: Vec<_> = pf
         .positions
         .iter()
         .filter(|(_, x)| x.qty >= MIN_SHARES)
         .collect();
-    let today = beijing_day(t)
-        .saturating_mul(86_400_000)
-        .saturating_sub(28_800_000);
+    let today = day_start(t);
     let mut p: Vec<String> = vec![];
     let mut s = String::new();
     // What stops the next entry, whatever its market or signal.
@@ -676,6 +723,329 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
     Ok(out.trim_end().to_owned())
 }
 
+/// How many decisions 最近决策 lists, and how many orders 订单持仓 lists.
+const RECENT_DECISIONS: i64 = 10;
+const RECENT_ORDERS: i64 = 8;
+
+/// What a recorded decision means, in plain words with this strategy's settings.
+fn explain(reason: &str, cfg: &Config) -> String {
+    let plain = match reason {
+        "BUY" => "跟单买入",
+        "SELL" => "跟随卖出",
+        "未首次跨线" => {
+            return format!(
+                "没跟：{} 秒内主动买入不到 {} U，或这一波已经处理过",
+                cfg.window_ms / 1000,
+                short(cfg.trigger)
+            );
+        }
+        "等待同向确认" => {
+            return format!("没跟：要 {} 个钱包同向，还在等", cfg.confirmations);
+        }
+        "暂停、过期或临近结束" => {
+            let near = match cfg.cutoff / 1000 {
+                0 => "临近收盘".to_owned(),
+                n => format!("离收盘不到 {n} 秒"),
+            };
+            return format!("没跟：已暂停开仓、有未完成订单、信号太旧或{near}");
+        }
+        "被动买入" => "没跟：目标的挂单被别人吃掉，只跟目标主动买入",
+        "仅观察" => "没跟：这个钱包只观察，不在跟随名单",
+        "市场不符或不可交易" => "没跟：市场不对、不在交易时段、信息过期或已结算",
+        "冻结" => "没跟：紧急停止、链重组、市场冻结或这一场有未完成订单",
+        "目标双边持仓" => "没跟：目标同时持有涨和跌",
+        "集群去重或反手次数已满" => {
+            "没跟：这一场已有持仓（跟的别人或同一方向），或反手次数已满"
+        }
+        "旧仓未确认平仓" => "没跟：这一场的旧仓还没确认卖完",
+        "资金或风控限额" => "没跟：资金或风控额度不够（单笔、单场、持仓场数或当日亏损）",
+        "无对应策略仓位" => "没跟：我们没有跟这个钱包这一方向的仓位",
+        "卖出信号过期" => "没跟卖：信号太旧，已暂停开仓，请核对持仓",
+        "盘口过期" => "没跟：盘口数据太旧",
+        "深度、限价或起订量" => "没跟：盘口深度不够、价格超过限价或不到起订量",
+        "执行钱包未就绪或签名保护不满足" => "没跟：执行钱包未就绪或下单保护没通过",
+        "意图已被占用" => "没跟：同一笔已经记录过",
+        "历史补账" => "补账：不是实时收到的成交，只记账不跟单",
+        "仓位未知" => "目标仓位或成交顺序对不上，市场已冻结待核对",
+        // Not recorded today, as a repeat leaves no row. Named in case one ever is.
+        "重复" | "空批次" => "没跟：同一笔成交已经处理过",
+        other => return clip(other, 30),
+    };
+    plain.to_owned()
+}
+/// An order's state as people say it.
+fn order_state(status: &str) -> &'static str {
+    match status {
+        "FILLED" => "已成交",
+        "PARTIAL_CANCELLED" => "部分成交，其余已撤",
+        "PENDING" => "已提交，等待成交",
+        "UNKNOWN" => "状态未知，正在核对",
+        "CANCELLED" => "未成交，已作废",
+        "FAILED" => "失败",
+        _ => "状态不明",
+    }
+}
+fn side_dir(side: &str, dir: &str) -> String {
+    let side = match side {
+        "BUY" => "买",
+        "SELL" => "卖",
+        _ => "成交",
+    };
+    let dir = match dir {
+        "U" => "涨",
+        "D" => "跌",
+        _ => "",
+    };
+    format!("{side}{dir}")
+}
+
+/// 最近决策: the newest fills of followed accounts in the tracked markets, newest
+/// first, and whether each was followed or why not. Fills caught up after a gap are
+/// only counted: a restart can add hundreds of them at once.
+pub fn decisions(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<String> {
+    let names = Names::new(&Graph::load(c, w)?);
+    let mut s = String::from("最近决策（新的在上）\n");
+    let mut q = c.prepare_cached(
+        "SELECT d.market,d.wallet,d.side,d.outcome,d.observed_ms,d.reason,i.status
+         FROM decisions d LEFT JOIN intents i ON i.hash=d.intent WHERE d.history=0
+         ORDER BY d.rowid DESC LIMIT ?",
+    )?;
+    let mut rows = q.query([RECENT_DECISIONS])?;
+    let mut shown = 0;
+    while let Some(r) = rows.next()? {
+        let (market, wallet, side, dir): (String, String, String, String) =
+            (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+        let (at, reason, status): (i64, String, Option<String>) = (r.get(4)?, r.get(5)?, r.get(6)?);
+        write!(
+            s,
+            "\n{} {} {} · {}\n→ {}",
+            stamp(t, at),
+            names.of(&wallet),
+            side_dir(&side, &dir),
+            clip(&market, 20),
+            explain(&reason, cfg)
+        )?;
+        if let Some(status) = status {
+            write!(s, "，订单{}", order_state(&status))?;
+        }
+        s.push('\n');
+        shown += 1;
+    }
+    if shown == 0 {
+        writeln!(
+            s,
+            "\n还没有记录。跟随的钱包在 {} {} 分钟市场成交后才会有。",
+            clip(&cfg.asset, 12),
+            cfg.seconds / 60
+        )?;
+    }
+    let (seen, followed, caught_up): (i64, i64, i64) = c
+        .prepare_cached(
+            "SELECT count(*) FILTER(WHERE history=0),count(intent),count(*) FILTER(WHERE history<>0)
+             FROM decisions WHERE observed_ms>=?",
+        )?
+        .query_row([day_start(t)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    write!(s, "\n今日实时成交 {seen} 笔，跟单 {followed} 笔")?;
+    if caught_up > 0 {
+        write!(
+            s,
+            "；补账 {caught_up} 笔（断线或重启期间的成交，只记账不跟单）"
+        )?;
+    }
+    if let Some(v) = db::get::<Value>(c, "elsewhere")?
+        && v["day"].as_i64() == Some(beijing_day(t))
+        && let Some(n) = v["count"].as_u64()
+    {
+        write!(s, "；其他市场 {n} 笔，不跟")?;
+    }
+    Ok(s)
+}
+
+/// 订单持仓: money, open positions and the newest orders with their results.
+pub fn orders(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<String> {
+    let live = db::flag(c, "live")?;
+    let names = Names::new(&Graph::load(c, w)?);
+    let pf = Portfolio::load(c, cfg, t)?;
+    let open: Vec<_> = pf
+        .positions
+        .iter()
+        .filter(|(_, x)| x.qty >= MIN_SHARES)
+        .collect();
+    let basis = open.iter().try_fold(ZERO, |n, (_, x)| n.plus(x.basis))?;
+    let mut s = String::from("订单持仓\n");
+    writeln!(
+        s,
+        "策略现金 {} U，持仓成本 {} U，今日已实现亏损 {} / {} U",
+        short(pf.cash),
+        short(basis),
+        short(pf.loss),
+        short(cfg.loss)
+    )?;
+    if live {
+        let cash = db::get::<Value>(c, "execution_cash")?
+            .and_then(|v| v.as_str().and_then(|x| x.parse::<Amount>().ok()));
+        match cash {
+            Some(x) => writeln!(s, "执行钱包 {} U", short(x))?,
+            None => s.push_str("执行钱包余额未知\n"),
+        }
+    }
+    writeln!(s, "\n【持仓】{} 个", open.len())?;
+    for (id, x) in &open {
+        write!(
+            s,
+            "市场 {} {} {} 份，成本 {} U，跟随 {}",
+            clip(id, 20),
+            x.dir.cn(),
+            short(x.qty),
+            short(x.basis),
+            names.of(&x.leader)
+        )?;
+        let end =
+            db::get::<Value>(c, &format!("market_meta:{id}"))?.and_then(|v| v["end"].as_i64());
+        match end {
+            Some(end) if end > t => write!(s, "，{} 收盘", clock(end))?,
+            Some(_) => s.push_str("，已收盘，等待结算"),
+            None => {}
+        }
+        if db::flag(c, &format!("lock:{id}"))? {
+            s.push_str("，已冻结");
+        }
+        s.push('\n');
+    }
+    s.push_str("\n【最近订单】");
+    // An order's source is the fill it followed, whose decision holds the time.
+    let mut q = c.prepare_cached(
+        "SELECT i.status,i.data,d.decided_ms FROM intents i LEFT JOIN decisions d ON d.id=i.source
+         ORDER BY i.rowid DESC LIMIT ?",
+    )?;
+    let mut rows = q.query([RECENT_ORDERS])?;
+    let mut shown = 0;
+    while let Some(r) = rows.next()? {
+        let (status, data, at): (String, String, Option<i64>) = (r.get(0)?, r.get(1)?, r.get(2)?);
+        shown += 1;
+        let Ok(i) = serde_json::from_str::<Intent>(&data) else {
+            write!(s, "\n订单记录无法读取，{}\n", order_state(&status))?;
+            continue;
+        };
+        let buy = i.side == Side::Buy;
+        let at = at.map_or_else(|| "时间未知".to_owned(), |x| stamp(t, x));
+        write!(
+            s,
+            "\n{at} {}{} · {}，跟随 {}\n→ {}",
+            i.side.cn(),
+            i.dir.cn(),
+            clip(&i.market, 20),
+            names.of(&i.leader),
+            order_state(&status)
+        )?;
+        if i.filled.qty > ZERO {
+            let avg = i.filled.cash.ratio(ONE, i.filled.qty)?;
+            write!(
+                s,
+                " {} 份，均价 {}，{} {} U",
+                short(i.filled.qty),
+                price(avg),
+                if buy { "花费" } else { "收回" },
+                short(i.filled.cash)
+            )?;
+        } else if matches!(status.as_str(), "PENDING" | "UNKNOWN") {
+            if buy {
+                write!(s, "，下单 {} U", short(i.requested))?;
+            } else {
+                write!(s, "，卖出 {} 份", short(i.requested))?;
+            }
+        }
+        s.push('\n');
+    }
+    if shown == 0 {
+        s.push_str("\n还没有订单\n");
+    }
+    let (pending, unknown): (i64, i64) = c.query_row(
+        "SELECT count(*),count(*) FILTER(WHERE status='UNKNOWN') FROM intents
+         WHERE status IN ('UNKNOWN','PENDING')",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if pending > 0 {
+        write!(s, "\n未完成订单 {pending} 笔")?;
+        if unknown > 0 {
+            write!(s, "，其中状态未知 {unknown} 笔，那一场核对完前不再下单")?;
+        }
+    }
+    Ok(s.trim_end().to_owned())
+}
+
+/// The kind of the daily report.
+pub const DAILY: &str = "每日巡检";
+
+/// When the daily report goes out, in minutes after midnight Beijing time, or None
+/// when it is off. TELEGRAM_DAILY_REPORT, when set, wins over the config.
+pub fn daily_at(cfg: &Config) -> Result<Option<i64>> {
+    daily_setting(&env::var("TELEGRAM_DAILY_REPORT").unwrap_or_default(), cfg)
+}
+fn daily_setting(set: &str, cfg: &Config) -> Result<Option<i64>> {
+    let text = match set.trim() {
+        "" => cfg.telegram_daily_report.as_deref(),
+        "no" | "off" => None,
+        at => Some(at),
+    };
+    match text.map(daily_minute) {
+        None => Ok(None),
+        Some(Some(minute)) => Ok(Some(minute)),
+        Some(None) => bail!("TELEGRAM_DAILY_REPORT 应为北京时间 HH:MM，或 no 关闭"),
+    }
+}
+/// Adds to the live pre-check a setting the bot only reads when it starts and would
+/// refuse. Found there, it stops live.sh start before a running bot is replaced.
+pub fn refuse_settings(report: &mut Value, settings: Result<()>) {
+    let Err(e) = settings else {
+        return;
+    };
+    let problem = Value::String(format!("{e:#}"));
+    match report["problems"].as_array_mut() {
+        Some(problems) => problems.push(problem),
+        None => report["problems"] = Value::Array(vec![problem]),
+    }
+    report["ready"] = Value::Bool(false);
+}
+/// How long the bot runs before a daily report: just started, it has not connected
+/// yet, and its report would only list that.
+const DAILY_WARMUP_MS: i64 = 120_000;
+/// Queues the daily report: the full check, once a Beijing day, at `at` or as soon
+/// after it as the bot has been up a while. It never queues a missed day. Returns
+/// whether it queued.
+pub fn daily(
+    db: &mut rusqlite::Connection,
+    cfg: &Config,
+    w: &Watchlist,
+    t: i64,
+    at: i64,
+) -> Result<bool> {
+    let started = db::get::<i64>(db, "started")?.unwrap_or_default();
+    if beijing_minute(t) < at || t.saturating_sub(started) < DAILY_WARMUP_MS {
+        return Ok(false);
+    }
+    let id = format!("daily:{}", beijing_day(t));
+    let sent = |c: &Connection| -> Result<bool> {
+        Ok(
+            c.prepare_cached("SELECT EXISTS(SELECT 1 FROM alerts WHERE id=?)")?
+                .query_row([&id], |r| r.get(0))?,
+        )
+    };
+    if sent(db)? {
+        return Ok(false);
+    }
+    // Like a chat command, the report itself cannot fail: an error becomes its text.
+    let report =
+        snapshot(db, |c| text(c, cfg, w, t)).unwrap_or_else(|e| format!("全面检查没有完成：{e:#}"));
+    let body = format!(
+        "{report}\n\n（每天 {:02}:{:02} 自动发送，可在 .env 用 TELEGRAM_DAILY_REPORT 改时间或关闭）",
+        at / 60,
+        at % 60
+    );
+    db::write(db, |c| Ok(!sent(c)? && db::emit(c, &id, DAILY, t, &body)?))
+}
+
 /// Why opening is paused: a person, or the newest automatic pause, whichever came last.
 fn pause_reason(c: &Connection, t: i64) -> Result<String> {
     let auto: Option<(i64, String)> = c
@@ -706,7 +1076,11 @@ fn pause_reason(c: &Connection, t: i64) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{db::Control, orders::Position, protocol::Direction};
+    use crate::{
+        db::Control,
+        orders::{Position, Quote, Receipt, Status},
+        protocol::Direction,
+    };
     use serde_json::json;
 
     /// 2026-12-16 22:32:28 in Beijing.
@@ -1240,5 +1614,488 @@ mod tests {
             "第一行；第二行"
         );
         assert_eq!(gist("没有标题", 2), "没有");
+    }
+
+    /// A decision row as the engine writes it, all in market 5263346.
+    fn decide(
+        c: &Connection,
+        id: &str,
+        wallet: &str,
+        (side, dir): (&str, &str),
+        (observed, history): (i64, bool),
+        reason: &str,
+        intent: Option<&str>,
+    ) -> Result<()> {
+        c.execute(
+            "INSERT INTO decisions VALUES(?1,'5263346',?2,?3,?4,?5,?5,?5,?6,?7,40,NULL,NULL,?8)",
+            rusqlite::params![id, wallet, side, dir, observed, history, reason, intent],
+        )?;
+        Ok(())
+    }
+    fn order(
+        c: &Connection,
+        (hash, source, market): (&str, &str, &str),
+        (side, dir, leader): (Side, Direction, &str),
+        requested: &str,
+        status: Status,
+        (cash, qty): (&str, &str),
+    ) -> Result<()> {
+        let i = Intent {
+            id: format!("id-{hash}"),
+            hash: hash.into(),
+            market: market.into(),
+            source: source.into(),
+            leader: leader.into(),
+            dir,
+            side,
+            seq: 1,
+            target_qty: ZERO,
+            requested: a(requested),
+            limit: a("0.6"),
+            vwap: a("0.5"),
+            slippage: "0".into(),
+            expected: Quote::default(),
+            status,
+            filled: Receipt {
+                cash: a(cash),
+                qty: a(qty),
+                fee_asset: ZERO,
+            },
+        };
+        c.execute(
+            "INSERT INTO intents VALUES(?,?,?,?,?,?)",
+            rusqlite::params![
+                i.id,
+                i.hash,
+                i.market,
+                serde_json::to_value(status)?.as_str(),
+                i.source,
+                serde_json::to_string(&i)?
+            ],
+        )?;
+        Ok(())
+    }
+    const STRANGER: &str = "0x00000000000000000000000000000000000000aa";
+
+    #[test]
+    fn recent_decisions_say_in_plain_words_whether_each_fill_was_followed() -> Result<()> {
+        let (c, cfg, w) = ledger(true)?;
+        healthy(&c)?;
+        let name = Graph::load(&c, &w)?.accounts[LEADER].name.clone();
+        // Nothing yet: the page says when there will be something.
+        assert_eq!(
+            decisions(&c, &cfg, &w, T)?,
+            "最近决策（新的在上）\n\n还没有记录。跟随的钱包在 BTC 5 分钟市场成交后才会有。\n\n今日实时成交 0 笔，跟单 0 笔"
+        );
+        let buy = ("BUY", "U");
+        decide(
+            &c,
+            "1",
+            LEADER,
+            buy,
+            (T - 90_000_000, false),
+            "未首次跨线",
+            None,
+        )?;
+        // Caught up after a gap: counted, not listed.
+        decide(&c, "2", LEADER, buy, (T - 50_000, true), "历史补账", None)?;
+        decide(&c, "3", LEADER, buy, (T - 40_000, false), "BUY", Some("h1"))?;
+        order(
+            &c,
+            ("h1", "3", "5263346"),
+            (Side::Buy, Direction::U, LEADER),
+            "5",
+            Status::Filled,
+            ("5", "9.615384"),
+        )?;
+        decide(
+            &c,
+            "4",
+            LEADER,
+            ("SELL", "U"),
+            (T - 30_000, false),
+            "无对应策略仓位",
+            None,
+        )?;
+        decide(
+            &c,
+            "5",
+            STRANGER,
+            ("BUY", "D"),
+            (T - 20_000, false),
+            "被动买入",
+            None,
+        )?;
+        decide(
+            &c,
+            "6",
+            LEADER,
+            buy,
+            (T - 10_000, false),
+            "暂停、过期或临近结束",
+            None,
+        )?;
+        // A reason this page does not know yet is shown as recorded.
+        decide(
+            &c,
+            "7",
+            LEADER,
+            buy,
+            (T - 5_000, false),
+            "以后新增的原因",
+            None,
+        )?;
+        db::put(
+            &c,
+            "elsewhere",
+            &json!({"day": beijing_day(T), "count": 3, "last": T - 120_000, "wallet": STRANGER}),
+        )?;
+        let expected = format!(
+            "最近决策（新的在上）
+
+22:32:23 {name} 买涨 · 5263346
+→ 以后新增的原因
+
+22:32:18 {name} 买涨 · 5263346
+→ 没跟：已暂停开仓、有未完成订单、信号太旧或离收盘不到 20 秒
+
+22:32:08 0x00000000… 买跌 · 5263346
+→ 没跟：目标的挂单被别人吃掉，只跟目标主动买入
+
+22:31:58 {name} 卖涨 · 5263346
+→ 没跟：我们没有跟这个钱包这一方向的仓位
+
+22:31:48 {name} 买涨 · 5263346
+→ 跟单买入，订单已成交
+
+12-15 21:32:28 {name} 买涨 · 5263346
+→ 没跟：3 秒内主动买入不到 500 U，或这一波已经处理过
+
+今日实时成交 5 笔，跟单 1 笔；补账 1 笔（断线或重启期间的成交，只记账不跟单）；其他市场 3 笔，不跟"
+        );
+        assert_eq!(decisions(&c, &cfg, &w, T)?, expected);
+        // Only the newest ten are listed.
+        for n in 0..12 {
+            decide(
+                &c,
+                &format!("n{n}"),
+                LEADER,
+                buy,
+                (T - 1000, false),
+                "等待同向确认",
+                None,
+            )?;
+        }
+        let page = decisions(&c, &cfg, &w, T)?;
+        assert_eq!(page.matches("\n→ ").count(), 10, "{page}");
+        assert_eq!(page.matches("没跟：要 1 个钱包同向，还在等").count(), 10);
+        assert!(page.ends_with("今日实时成交 17 笔，跟单 1 笔；补账 1 笔（断线或重启期间的成交，只记账不跟单）；其他市场 3 笔，不跟"), "{page}");
+        Ok(())
+    }
+
+    #[test]
+    fn every_reason_the_engine_records_has_plain_words() -> Result<()> {
+        let (_, cfg, _) = ledger(true)?;
+        let engine = include_str!("engine.rs");
+        let mut checked = 0;
+        // Every reason the engine can record is a literal passed to Decision::skip.
+        for part in engine.split("Decision::skip(\"").skip(1) {
+            let reason = part.split('"').next().unwrap_or_default();
+            let plain = explain(reason, &cfg);
+            assert!(
+                plain != clip(reason, 30) && plain.chars().count() > 4,
+                "{reason}"
+            );
+            checked += 1;
+        }
+        assert!(checked >= 15, "{checked}");
+        assert_eq!(explain("BUY", &cfg), "跟单买入");
+        assert_eq!(explain("SELL", &cfg), "跟随卖出");
+        let mut cfg = cfg;
+        cfg.cutoff = 0;
+        assert_eq!(
+            explain("暂停、过期或临近结束", &cfg),
+            "没跟：已暂停开仓、有未完成订单、信号太旧或临近收盘"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn orders_show_money_positions_and_the_latest_results() -> Result<()> {
+        let (c, cfg, w) = ledger(true)?;
+        healthy(&c)?;
+        let name = Graph::load(&c, &w)?.accounts[LEADER].name.clone();
+        assert_eq!(
+            orders(&c, &cfg, &w, T)?,
+            "订单持仓\n策略现金 100 U，持仓成本 0 U，今日已实现亏损 0 / 20 U\n执行钱包 150.06 U\n\n【持仓】0 个\n\n【最近订单】\n还没有订单"
+        );
+        let mut pf = Portfolio::load(&c, &cfg, T)?;
+        (pf.cash, pf.loss) = (a("88.5"), a("1.5"));
+        let position = |leader: &str, dir, qty: &str, basis: &str| Position {
+            leader: leader.into(),
+            dir,
+            qty: a(qty),
+            basis: a(basis),
+            spent: a(basis),
+            opens: 1,
+            sold: false,
+            seq: 1,
+        };
+        pf.positions.insert(
+            "5263346".into(),
+            position(LEADER, Direction::U, "9.615384", "5"),
+        );
+        pf.positions.insert(
+            "5263336".into(),
+            position(STRANGER, Direction::D, "4", "1.5"),
+        );
+        // A leftover under the smallest order is not shown.
+        pf.positions.insert(
+            "5263326".into(),
+            position(LEADER, Direction::D, "0.004", "0"),
+        );
+        pf.save(&c)?;
+        db::lock(&c, "5263336", "持仓核对不一致")?;
+        decide(
+            &c,
+            "3",
+            LEADER,
+            ("BUY", "U"),
+            (T - 40_000, false),
+            "BUY",
+            Some("h1"),
+        )?;
+        decide(
+            &c,
+            "8",
+            STRANGER,
+            ("SELL", "D"),
+            (T - 600_000, false),
+            "SELL",
+            Some("h2"),
+        )?;
+        decide(
+            &c,
+            "0",
+            LEADER,
+            ("BUY", "U"),
+            (T - 90_000_000, false),
+            "BUY",
+            Some("h5"),
+        )?;
+        let (buy, sell) = (Side::Buy, Side::Sell);
+        let filled = ("5", "9.615384");
+        order(
+            &c,
+            ("h5", "0", "5263000"),
+            (buy, Direction::U, LEADER),
+            "5",
+            Status::Cancelled,
+            ("0", "0"),
+        )?;
+        order(
+            &c,
+            ("h1", "3", "5263346"),
+            (buy, Direction::U, LEADER),
+            "5",
+            Status::Filled,
+            filled,
+        )?;
+        order(
+            &c,
+            ("h2", "8", "5263336"),
+            (sell, Direction::D, STRANGER),
+            "10",
+            Status::PartialCancelled,
+            ("2.4", "6"),
+        )?;
+        // No decision behind it: its time is unknown.
+        order(
+            &c,
+            ("h3", "9", "5263356"),
+            (buy, Direction::U, LEADER),
+            "5",
+            Status::Pending,
+            ("0", "0"),
+        )?;
+        order(
+            &c,
+            ("h4", "3", "5263346"),
+            (sell, Direction::U, LEADER),
+            "3.2",
+            Status::Unknown,
+            ("0", "0"),
+        )?;
+        order(
+            &c,
+            ("h6", "3", "5263310"),
+            (buy, Direction::U, LEADER),
+            "5",
+            Status::Failed,
+            ("0", "0"),
+        )?;
+        c.execute(
+            "INSERT INTO intents VALUES('x','h7','5263300','FAILED','7','not json')",
+            [],
+        )?;
+        let expected = format!(
+            "订单持仓
+策略现金 88.5 U，持仓成本 6.5 U，今日已实现亏损 1.5 / 20 U
+执行钱包 150.06 U
+
+【持仓】2 个
+市场 5263336 跌 4 份，成本 1.5 U，跟随 0x00000000…，已收盘，等待结算，已冻结
+市场 5263346 涨 9.61 份，成本 5 U，跟随 {name}，22:35 收盘
+
+【最近订单】
+订单记录无法读取，失败
+
+22:31:48 买涨 · 5263310，跟随 {name}
+→ 失败
+
+22:31:48 卖涨 · 5263346，跟随 {name}
+→ 状态未知，正在核对，卖出 3.2 份
+
+时间未知 买涨 · 5263356，跟随 {name}
+→ 已提交，等待成交，下单 5 U
+
+22:22:28 卖跌 · 5263336，跟随 0x00000000…
+→ 部分成交，其余已撤 6 份，均价 0.4，收回 2.4 U
+
+22:31:48 买涨 · 5263346，跟随 {name}
+→ 已成交 9.61 份，均价 0.52，花费 5 U
+
+12-15 21:32:28 买涨 · 5263000，跟随 {name}
+→ 未成交，已作废
+
+未完成订单 2 笔，其中状态未知 1 笔，那一场核对完前不再下单"
+        );
+        assert_eq!(orders(&c, &cfg, &w, T)?, expected);
+        // Paper has no execution wallet.
+        db::put(&c, "live", &false)?;
+        assert!(!orders(&c, &cfg, &w, T)?.contains("执行钱包"));
+        Ok(())
+    }
+
+    #[test]
+    fn the_daily_report_goes_out_once_a_day_from_its_time() -> Result<()> {
+        let (mut c, cfg, w) = ledger(true)?;
+        healthy(&c)?;
+        let at = 23 * 60 + 55;
+        let minute = 60_000;
+        let reports = |c: &Connection| -> Result<Vec<(String, String)>> {
+            let mut q = c.prepare("SELECT id,body FROM alerts WHERE kind=? ORDER BY rowid")?;
+            let rows = q.query_map([DAILY], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        };
+        // 22:32 is before 23:55.
+        assert!(!daily(&mut c, &cfg, &w, T, at)?);
+        assert!(reports(&c)?.is_empty());
+        // 23:55 sends it, once.
+        let due = T + 83 * minute;
+        assert!(daily(&mut c, &cfg, &w, due, at)?);
+        assert!(!daily(&mut c, &cfg, &w, due + minute, at)?);
+        let sent = reports(&c)?;
+        assert_eq!(sent.len(), 1);
+        let (id, body) = &sent[0];
+        assert_eq!(id, &format!("daily:{}", beijing_day(T)));
+        assert!(
+            body.starts_with("【实盘 · 每日巡检】2026-12-16 23:55:28 北京时间\n全面检查\n结论："),
+            "{body}"
+        );
+        // Built at its own time: an hour on, the beat of 22:32 counts as stopped.
+        assert!(body.contains("\n⚠️ 程序心跳停在 1 小时前"), "{body}");
+        assert!(
+            body.ends_with(
+                "\n\n（每天 23:55 自动发送，可在 .env 用 TELEGRAM_DAILY_REPORT 改时间或关闭）"
+            ),
+            "{body}"
+        );
+        // It goes to the chats like any alert.
+        let queued: i64 =
+            c.query_row("SELECT count(*) FROM delivery WHERE alert=?", [id], |r| {
+                r.get(0)
+            })?;
+        assert_eq!(queued, 1);
+        // Past midnight it waits for 23:55 again; a day it missed is not sent later.
+        assert!(!daily(&mut c, &cfg, &w, T + 98 * minute, at)?);
+        // A bot started after 23:55 sends it once it has run two minutes, not before:
+        // just started, it has not connected yet.
+        let late = T + 86_400_000 + 84 * minute;
+        db::put(&c, "started", &late)?;
+        assert!(!daily(&mut c, &cfg, &w, late + 2 * minute - 1, at)?);
+        assert!(daily(&mut c, &cfg, &w, late + 2 * minute, at)?);
+        assert_eq!(reports(&c)?.len(), 2);
+        // A report that cannot be built still goes out, saying so.
+        db::put(&c, "portfolio", &"损坏")?;
+        assert!(daily(
+            &mut c,
+            &cfg,
+            &w,
+            T + 2 * 86_400_000 + 83 * minute,
+            at
+        )?);
+        let broken = reports(&c)?.pop().unwrap().1;
+        assert!(broken.contains("\n全面检查没有完成："), "{broken}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_setting_the_bot_would_refuse_fails_the_live_pre_check() -> Result<()> {
+        let (_, cfg, _) = ledger(true)?;
+        let mut report = json!({"ready": true, "problems": [], "signer": "0x1"});
+        refuse_settings(&mut report, Ok(()));
+        assert_eq!(
+            report,
+            json!({"ready": true, "problems": [], "signer": "0x1"})
+        );
+        refuse_settings(&mut report, daily_setting("25:00", &cfg).map(drop));
+        assert_eq!(
+            report,
+            json!({"ready": false, "problems": ["TELEGRAM_DAILY_REPORT 应为北京时间 HH:MM，或 no 关闭"], "signer": "0x1"})
+        );
+        // After the problems the check found itself.
+        let mut report = json!({"ready": false, "problems": ["USDT 余额 1 低于单笔上限 5"]});
+        refuse_settings(
+            &mut report,
+            Err(anyhow::anyhow!("TELEGRAM_POLL 只接受 yes 或 no")),
+        );
+        assert_eq!(
+            report["problems"],
+            json!([
+                "USDT 余额 1 低于单笔上限 5",
+                "TELEGRAM_POLL 只接受 yes 或 no"
+            ])
+        );
+        let mut report = json!({"ready": true});
+        refuse_settings(&mut report, Err(anyhow::anyhow!("设置无效")));
+        assert_eq!(report, json!({"ready": false, "problems": ["设置无效"]}));
+        Ok(())
+    }
+
+    #[test]
+    fn the_daily_report_time_reads_like_a_clock() -> Result<()> {
+        let (_, mut cfg, _) = ledger(true)?;
+        assert_eq!(cfg.telegram_daily_report.as_deref(), Some("23:55"));
+        for (set, minute) in [
+            ("", Some(23 * 60 + 55)),
+            (" 08:00 ", Some(8 * 60)),
+            ("8:05", Some(8 * 60 + 5)),
+            ("00:00", Some(0)),
+            ("23:59", Some(23 * 60 + 59)),
+            ("no", None),
+            ("off", None),
+        ] {
+            assert_eq!(daily_setting(set, &cfg)?, minute, "{set:?}");
+        }
+        for set in [
+            "24:00", "12:60", "12:5", "123:00", "8", "8点", "-1:00", "yes",
+        ] {
+            assert!(daily_setting(set, &cfg).is_err(), "{set:?}");
+        }
+        cfg.telegram_daily_report = None;
+        assert_eq!(daily_setting("", &cfg)?, None);
+        assert_eq!(daily_setting("07:30", &cfg)?, Some(450));
+        Ok(())
     }
 }

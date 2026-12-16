@@ -1,0 +1,545 @@
+use super::*;
+use futures_util::future::join_all;
+use std::time::Instant;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    sync::oneshot,
+};
+
+const TOKEN: &str = "test-token-0123456789-abcdef";
+
+struct Console {
+    addr: SocketAddr,
+    path: PathBuf,
+    _dir: tempfile::TempDir,
+    _stop: oneshot::Sender<()>,
+}
+impl Console {
+    async fn start(live: bool) -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("ledger.sqlite");
+        let mut c = db::open(&path)?;
+        db::write(&mut c, |c| db::put(c, "live", &live))?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let app = App::new(
+            &path,
+            Config::load("config.json")?,
+            Watchlist::load("watchlist.json")?,
+            live,
+            TOKEN,
+            addr,
+            vec!["console.example".into()],
+        )?;
+        let (stop, stopped) = oneshot::channel::<()>();
+        tokio::spawn(serve(listener, app, async {
+            let _ = stopped.await;
+            Ok(())
+        }));
+        Ok(Self {
+            addr,
+            path,
+            _dir: dir,
+            _stop: stop,
+        })
+    }
+    fn host(&self) -> String {
+        self.addr.to_string()
+    }
+    /// A raw request, so that every header is exactly what the test says.
+    async fn send(&self, head: &str, body: &str) -> Result<Answer> {
+        let mut s = TcpStream::connect(self.addr).await?;
+        let request = format!("{head}Connection: close\r\n\r\n{body}");
+        s.write_all(request.as_bytes()).await?;
+        let mut raw = vec![];
+        timeout(Duration::from_secs(10), s.read_to_end(&mut raw)).await??;
+        let text = String::from_utf8(raw)?;
+        let (top, body) = text.split_once("\r\n\r\n").context("没有响应头")?;
+        let mut lines = top.lines();
+        let status = lines
+            .next()
+            .and_then(|l| l.split(' ').nth(1))
+            .context("没有状态行")?
+            .parse()?;
+        let headers = lines
+            .filter_map(|l| l.split_once(':'))
+            .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_owned()))
+            .collect();
+        Ok(Answer {
+            status,
+            headers,
+            body: serde_json::from_str(body).unwrap_or_else(|_| Value::String(body.into())),
+        })
+    }
+    async fn get(&self, path: &str, token: Option<&str>) -> Result<Answer> {
+        let auth = token.map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"));
+        self.send(
+            &format!("GET {path} HTTP/1.1\r\nHost: {}\r\n{auth}", self.host()),
+            "",
+        )
+        .await
+    }
+    /// A control request the way the console page sends it.
+    async fn post(&self, path: &str, extra: &str) -> Result<Answer> {
+        let host = self.host();
+        self.send(
+            &format!(
+                "POST {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {TOKEN}\r\nOrigin: http://{host}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: 2\r\n{extra}"
+            ),
+            "{}",
+        )
+        .await
+    }
+    fn flag(&self, key: &str) -> Result<bool> {
+        db::flag(&db::open(&self.path)?, key)
+    }
+}
+struct Answer {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Value,
+}
+impl Answer {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+    fn hardened(&self) -> bool {
+        self.header("content-security-policy") == Some(CSP)
+            && self.header("x-frame-options") == Some("DENY")
+            && self.header("x-content-type-options") == Some("nosniff")
+            && self.header("cache-control") == Some("no-store")
+            && self.header("referrer-policy") == Some("no-referrer")
+    }
+}
+
+#[tokio::test]
+async fn pages_are_served_only_under_allowed_host_names() -> Result<()> {
+    let s = Console::start(false).await?;
+    for (path, kind) in [
+        ("/", "text/html; charset=utf-8"),
+        ("/app.js", "text/javascript; charset=utf-8"),
+        ("/app.css", "text/css; charset=utf-8"),
+    ] {
+        let a = s.get(path, None).await?;
+        assert_eq!((a.status, a.header("content-type")), (200, Some(kind)));
+        assert!(a.hardened(), "{path}");
+    }
+    let port = s.addr.port();
+    for host in [
+        "localhost".to_owned(),
+        "LOCALHOST:1".into(),
+        format!("[::1]:{port}"),
+        "127.0.0.1".into(),
+        // Through an SSH tunnel or a published container port, the port differs.
+        "127.0.0.1:9000".into(),
+        "console.example".into(),
+    ] {
+        let a = s
+            .send(&format!("GET / HTTP/1.1\r\nHost: {host}\r\n"), "")
+            .await?;
+        assert_eq!(a.status, 200, "{host}");
+    }
+    // A rebinding attack uses its own domain name, even with a stolen token.
+    for host in [
+        format!("attacker.example:{port}"),
+        "127.0.0.1.attacker.example".into(),
+        "localhost.attacker.example".into(),
+        format!("user@127.0.0.1:{port}"),
+        "console.example.attacker.example".into(),
+        "".into(),
+    ] {
+        let a = s
+            .send(
+                &format!(
+                    "GET /api/overview HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {TOKEN}\r\n"
+                ),
+                "",
+            )
+            .await?;
+        assert_eq!(a.status, 421, "{host}");
+        assert!(a.hardened() && a.body.get("mode").is_none());
+    }
+    let host = s.host();
+    for head in [
+        format!("GET / HTTP/1.1\r\nHost: {host}\r\nHost: attacker.example\r\n"),
+        "GET / HTTP/1.0\r\n".into(),
+        // Absolute form names the host in the request line, where the check would not look.
+        format!("GET http://attacker.example/ HTTP/1.1\r\nHost: {host}\r\n"),
+    ] {
+        let a = s.send(&head, "").await?;
+        assert!(matches!(a.status, 400 | 421), "{head:?} {}", a.status);
+    }
+    let a = s.get("/missing", None).await?;
+    assert!(a.status == 404 && a.hardened());
+    let a = s
+        .send(
+            &format!("POST / HTTP/1.1\r\nHost: {host}\r\nContent-Length: 0\r\n"),
+            "",
+        )
+        .await?;
+    assert_eq!((a.status, a.header("allow")), (405, Some("GET")));
+    for method in ["PUT", "DELETE", "OPTIONS", "PATCH"] {
+        let a = s
+            .send(
+                &format!("{method} /api/control/pause HTTP/1.1\r\nHost: {host}\r\n"),
+                "",
+            )
+            .await?;
+        assert_eq!(
+            (a.status, a.header("allow")),
+            (405, Some("GET, POST")),
+            "{method}"
+        );
+        // Never a CORS answer that could let another site in.
+        assert!(a.header("access-control-allow-origin").is_none() && a.hardened());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn every_view_needs_the_token_and_a_wrong_one_is_slow() -> Result<()> {
+    let s = Console::start(false).await?;
+    let host = s.host();
+    let start = Instant::now();
+    let denied = join_all(
+        [
+            String::new(),
+            "Authorization: Bearer wrong-token-0123456789\r\n".into(),
+            format!("Authorization: Bearer {TOKEN}x\r\n"),
+            format!("Authorization: Bearer {}\r\n", &TOKEN[1..]),
+            format!("Authorization: Basic {TOKEN}\r\n"),
+            format!("Authorization: {TOKEN}\r\n"),
+            format!("Authorization: Bearer {TOKEN}\r\nAuthorization: Bearer {TOKEN}\r\n"),
+            "Authorization: Bearer \r\n".into(),
+        ]
+        .map(|auth| {
+            let head = format!("GET /api/overview HTTP/1.1\r\nHost: {host}\r\n{auth}");
+            let s = &s;
+            async move { s.send(&head, "").await }
+        }),
+    )
+    .await;
+    for a in denied {
+        let a = a?;
+        assert_eq!(a.status, 401);
+        assert!(a.hardened() && a.body.get("mode").is_none());
+    }
+    assert!(start.elapsed() >= DENIED);
+    // Unknown paths answer only after the token check, like the views.
+    assert_eq!(s.get("/api/unknown", None).await?.status, 401);
+    assert_eq!(s.get("/api/unknown", Some(TOKEN)).await?.status, 404);
+    let a = s
+        .send(
+            &format!(
+                "GET /api/overview HTTP/1.1\r\nHost: {host}\r\nAuthorization: bearer {TOKEN}\r\n"
+            ),
+            "",
+        )
+        .await?;
+    assert_eq!(a.status, 200);
+    let o = &a.body;
+    assert_eq!(
+        (
+            &o["mode"],
+            &o["paused"],
+            &o["limits"]["max_order"],
+            &o["portfolio"]["cash"]
+        ),
+        (&json!("paper"), &json!(false), &json!("5"), &json!("100"))
+    );
+    assert!(o["now"].is_i64() && o["metrics"]["samples"] == 0 && o["running"] == false);
+    for path in [
+        "/api/positions",
+        "/api/decisions",
+        "/api/alerts",
+        "/api/watch",
+    ] {
+        let a = s.get(path, Some(TOKEN)).await?;
+        assert!(a.status == 200 && a.hardened(), "{path}");
+        assert_eq!(
+            a.header("content-type"),
+            Some("application/json; charset=utf-8")
+        );
+    }
+    let watch = s.get("/api/watch", Some(TOKEN)).await?.body;
+    assert_eq!(watch["accounts"].as_array().map(Vec::len), Some(13));
+    let a = s
+        .send(
+            &format!(
+                "POST /api/overview HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: 0\r\n"
+            ),
+            "",
+        )
+        .await?;
+    assert_eq!((a.status, a.header("allow")), (405, Some("GET")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn controls_follow_the_command_line_rules_and_only_from_the_page() -> Result<()> {
+    let s = Console::start(false).await?;
+    let host = s.host();
+    let a = s.post("/api/control/pause", "").await?;
+    assert_eq!((a.status, &a.body["paused"]), (200, &json!(true)));
+    assert!(s.flag("pause")? && !s.flag("emergency")?);
+    let a = s.post("/api/control/emergency", "").await?;
+    assert_eq!((a.status, &a.body["emergency"]), (200, &json!(true)));
+    let alerts = s.get("/api/alerts", Some(TOKEN)).await?.body;
+    let kinds = alerts
+        .as_array()
+        .context("alerts")?
+        .iter()
+        .map(|a| a["kind"].as_str().unwrap_or_default())
+        .collect::<Vec<_>>();
+    assert_eq!(kinds, ["紧急停止", "暂停新开仓"]);
+    assert!(
+        alerts[0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("来自网页控制台")
+    );
+    assert_eq!(alerts[0]["delivery"], json!({"queued":1}));
+    let a = s.post("/api/control/resume", "").await?;
+    assert_eq!(
+        (a.status, &a.body["paused"], &a.body["emergency"]),
+        (200, &json!(false), &json!(false))
+    );
+    let audited: i64 = db::open(&s.path)?.query_row(
+        "SELECT count(*) FROM audit WHERE kind='control'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(audited, 3);
+
+    // Requests another site could make the browser send, and ones a proxy could misread.
+    for (extra, status) in [
+        ("Origin: http://attacker.example\r\n", 403),
+        ("Origin: null\r\n", 403),
+        ("Origin: https://127.0.0.1.attacker.example\r\n", 403),
+        ("Sec-Fetch-Site: cross-site\r\n", 403),
+        ("Sec-Fetch-Site: same-site\r\n", 403),
+        ("Content-Type: text/plain\r\n", 415),
+        ("Transfer-Encoding: chunked\r\n", 400),
+    ] {
+        // The test header comes first. A repeated Origin, Sec-Fetch-Site or Content-Type is refused.
+        let head = format!("POST /api/control/pause HTTP/1.1\r\nHost: {host}\r\n{extra}");
+        let a = s
+            .send(
+                &format!(
+                    "{head}Authorization: Bearer {TOKEN}\r\nContent-Length: 2\r\n{}",
+                    if extra.starts_with("Content-Type") {
+                        ""
+                    } else {
+                        "Content-Type: application/json\r\n"
+                    }
+                ),
+                "{}",
+            )
+            .await?;
+        assert_eq!(a.status, status, "{extra:?}");
+    }
+    let refused = [
+        format!(
+            "Origin: http://attacker.example\r\nOrigin: http://{host}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n"
+        ),
+        "Content-Type: application/json\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n"
+            .into(),
+        "Content-Length: 2\r\n".into(),
+    ];
+    for extra in refused {
+        let head = format!(
+            "POST /api/control/pause HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {TOKEN}\r\n{extra}"
+        );
+        let a = s.send(&head, "{}").await?;
+        assert!(matches!(a.status, 403 | 415), "{extra:?}");
+    }
+    for (body, status) in [("[1]", 400), ("{", 400), (&"x".repeat(2000) as &str, 413)] {
+        let head = format!(
+            "POST /api/control/pause HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        assert_eq!(s.send(&head, body).await?.status, status, "{body:.8}");
+    }
+    let a = s.get("/api/control/pause", Some(TOKEN)).await?;
+    assert_eq!((a.status, a.header("allow")), (405, Some("POST")));
+    // None of the refused requests paused anything.
+    assert!(!s.flag("pause")?);
+    // Scripts with the token may leave out Origin and an empty body.
+    let a = s
+        .send(
+            &format!(
+                "POST /api/control/pause HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: 0\r\n"
+            ),
+            "",
+        )
+        .await?;
+    assert_eq!(a.status, 200);
+    assert!(s.flag("pause")?);
+
+    // An order in an unknown state blocks resume, as on the command line.
+    db::open(&s.path)?.execute(
+        "INSERT INTO intents VALUES('cluster:1:1','0xabc','1','UNKNOWN','56:tx:1','{}')",
+        [],
+    )?;
+    let a = s.post("/api/control/resume", "").await?;
+    assert_eq!(a.status, 409);
+    assert!(s.flag("pause")?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_live_ledger_can_be_stopped_but_not_resumed_from_the_web() -> Result<()> {
+    let s = Console::start(true).await?;
+    assert_eq!(s.post("/api/control/emergency", "").await?.status, 200);
+    let a = s.post("/api/control/resume", "").await?;
+    assert_eq!(a.status, 403);
+    assert!(s.flag("pause")? && s.flag("emergency")?);
+    let o = s.get("/api/overview", Some(TOKEN)).await?.body;
+    assert_eq!((&o["mode"], &o["live"]), (&json!("live"), &json!(true)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn views_show_recorded_data_without_display_tricks() -> Result<()> {
+    let s = Console::start(false).await?;
+    let w = Watchlist::load("watchlist.json")?;
+    let leader = &w.accounts[0];
+    let c = db::open(&s.path)?;
+    c.execute(
+        "INSERT INTO decisions VALUES('56:tx:1','7',?,'Buy','U',1000,1500,1600,0,'未首次跨线',42,NULL,NULL,NULL)",
+        [&leader.address],
+    )?;
+    db::emit(
+        &c,
+        "a1",
+        "提醒测试",
+        5000,
+        "金额 \u{202e}001 U\u{2066}，\u{7}完成",
+    )?;
+    let d = s.get("/api/decisions", Some(TOKEN)).await?.body;
+    assert_eq!(
+        (&d[0]["name"], &d[0]["reason"], &d[0]["decision_us"]),
+        (&json!(leader.name), &json!("未首次跨线"), &json!(42))
+    );
+    let a = s.get("/api/alerts", Some(TOKEN)).await?.body;
+    let text = a[0]["text"].as_str().context("text")?;
+    assert!(
+        text.ends_with("金额 001 U，完成") && text.contains('\n'),
+        "{text:?}"
+    );
+    assert_eq!(a[0]["time_ms"], 5000);
+    Ok(())
+}
+
+#[test]
+fn views_read_through_a_connection_that_cannot_write() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("ledger.sqlite");
+    let app = App::new(
+        &path,
+        Config::load("config.json")?,
+        Watchlist::load("watchlist.json")?,
+        false,
+        TOKEN,
+        "127.0.0.1:0".parse()?,
+        vec![],
+    )?;
+    let reader = app.reader.lock().unwrap_or_else(PoisonError::into_inner);
+    assert!(db::put(&reader, "pause", &true).is_err());
+    assert!(report::overview(&reader, &app.cfg, &app.w).is_ok());
+    Ok(())
+}
+
+#[tokio::test]
+async fn connections_beyond_the_limit_are_closed_at_once() -> Result<()> {
+    let s = Console::start(false).await?;
+    let mut held = vec![];
+    for _ in 0..CONNECTIONS {
+        held.push(TcpStream::connect(s.addr).await?);
+    }
+    // Accepted in order, so this one finds every slot taken.
+    let mut extra = TcpStream::connect(s.addr).await?;
+    let mut buf = [0u8; 1];
+    let n = timeout(Duration::from_secs(5), extra.read(&mut buf)).await??;
+    assert_eq!(n, 0);
+    drop(held);
+    let start = Instant::now();
+    loop {
+        match s.get("/", None).await {
+            Ok(a) if a.status == 200 => break,
+            _ if start.elapsed() < Duration::from_secs(5) => sleep(Duration::from_millis(20)).await,
+            other => panic!("slots were not released: {}", other.is_ok()),
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_generated_token_is_private_and_reused() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (token, file) = token_from(None, dir.path())?;
+    let file = file.context("file")?;
+    assert_eq!(token.len(), 43);
+    assert!(
+        token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&file)?.permissions().mode() & 0o777, 0o600);
+    }
+    assert_eq!(
+        token_from(None, dir.path())?,
+        (token.clone(), Some(file.clone()))
+    );
+    // A token from the environment wins and is never written to disk.
+    let given = "operator-chosen-token-123".to_owned();
+    assert_eq!(token_from(Some(given.clone()), dir.path())?, (given, None));
+    for weak in ["short", "has space in the token", "contröl-characters-ok?"] {
+        assert!(token_from(Some(weak.into()), dir.path()).is_err(), "{weak}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644))?;
+        let err = token_from(None, dir.path()).unwrap_err().to_string();
+        assert!(err.contains("权限过宽"), "{err}");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+        fs::write(&file, "\n")?;
+        let err = format!("{:#}", token_from(None, dir.path()).unwrap_err());
+        assert!(err.contains("删除该文件"), "{err}");
+        fs::remove_file(&file)?;
+        std::os::unix::fs::symlink("/etc/hostname", &file)?;
+        let err = token_from(None, dir.path()).unwrap_err().to_string();
+        assert!(err.contains("不是普通文件"), "{err}");
+    }
+    Ok(())
+}
+
+#[test]
+fn host_names_and_shown_addresses() -> Result<()> {
+    assert_eq!(
+        extra_hosts(" Console.Example ,10.0.0.5,[fd00::1],")?,
+        ["console.example", "10.0.0.5", "[fd00::1]"]
+    );
+    assert!(extra_hosts("")?.is_empty());
+    for bad in ["host:8787", "user@host", "a b", "host/path", "*"] {
+        assert!(extra_hosts(bad).is_err(), "{bad}");
+    }
+    assert_eq!(
+        shown("0.0.0.0:8787".parse()?),
+        "127.0.0.1:8787".parse::<SocketAddr>()?
+    );
+    assert_eq!(shown("[::]:1".parse()?), "[::1]:1".parse::<SocketAddr>()?);
+    assert_eq!(
+        shown("10.0.0.5:1".parse()?),
+        "10.0.0.5:1".parse::<SocketAddr>()?
+    );
+    Ok(())
+}

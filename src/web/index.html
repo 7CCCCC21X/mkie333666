@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Predict 网页控制台</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<div id="login" class="login" hidden>
+  <form id="login-form" class="login-card" autocomplete="off" novalidate>
+    <h1>Predict 网页控制台</h1>
+    <p class="muted">输入访问令牌。令牌保存在启动时提示的文件里，也可以在服务器上执行 <code>predict-cluster web --print-token</code> 查看。</p>
+    <label for="token">访问令牌</label>
+    <input id="token" name="token" type="password" autocomplete="current-password" spellcheck="false" autocapitalize="off">
+    <p id="login-error" class="error" role="alert" hidden></p>
+    <button id="login-submit" type="submit" class="primary">进入控制台</button>
+    <p class="muted small">令牌只保存在当前标签页，关闭标签页后需重新输入。</p>
+  </form>
+</div>
+
+<div id="app" hidden>
+  <header class="top">
+    <div class="brand">Predict 集群监控<span class="muted"> · 网页控制台</span></div>
+    <div id="pills" class="pills" aria-live="polite"></div>
+    <div class="actions">
+      <button id="act-pause" type="button" class="ghost">暂停新开仓</button>
+      <button id="act-emergency" type="button" class="danger">紧急停止</button>
+      <button id="act-resume" type="button" class="ghost">解除暂停</button>
+      <span id="resume-note" class="muted small" hidden>实盘需在服务器上解除暂停</span>
+    </div>
+    <div class="meta">
+      <span id="updated" class="muted small"></span>
+      <button id="logout" type="button" class="link">退出</button>
+    </div>
+  </header>
+  <div id="banner" class="banner" role="status" hidden></div>
+  <nav class="tabs" role="tablist" aria-label="视图">
+    <button type="button" role="tab" id="t-overview" data-tab="overview" aria-controls="tab-overview" aria-selected="true">总览</button>
+    <button type="button" role="tab" id="t-decisions" data-tab="decisions" aria-controls="tab-decisions" aria-selected="false">决策</button>
+    <button type="button" role="tab" id="t-positions" data-tab="positions" aria-controls="tab-positions" aria-selected="false">持仓与订单</button>
+    <button type="button" role="tab" id="t-alerts" data-tab="alerts" aria-controls="tab-alerts" aria-selected="false">提醒</button>
+    <button type="button" role="tab" id="t-watch" data-tab="watch" aria-controls="tab-watch" aria-selected="false">集群</button>
+  </nav>
+
+  <main id="main">
+    <section id="tab-overview" class="tab" role="tabpanel" aria-labelledby="t-overview">
+      <div class="kpis">
+        <div class="tile"><div class="label">策略现金</div><div class="value" id="k-cash">—</div><div class="sub" id="k-cash-sub"></div></div>
+        <div class="tile"><div class="label">今日已实现亏损</div><div class="value" id="k-loss">—</div><div class="sub" id="k-loss-sub"></div></div>
+        <div class="tile"><div class="label">持仓市场</div><div class="value" id="k-open">—</div><div class="sub" id="k-open-sub"></div></div>
+        <div class="tile"><div class="label">策略订单</div><div class="value" id="k-orders">—</div><div class="sub" id="k-orders-sub"></div></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2>当日风险额度</h2><span id="risk-state"></span></div>
+        <div class="meter" id="risk-meter" role="meter" aria-valuemin="0" aria-labelledby="risk-text">
+          <div class="meter-fill" id="risk-fill"></div>
+        </div>
+        <p class="meter-text" id="risk-text"></p>
+      </div>
+
+      <div class="grid2">
+        <div class="card">
+          <div class="card-head">
+            <h2>决策原因分布</h2>
+            <button id="reasons-toggle" type="button" class="link" aria-pressed="false">表格</button>
+          </div>
+          <p class="muted small" id="reasons-sub"></p>
+          <div id="reasons-chart" class="bars"></div>
+          <div id="reasons-table" class="scroll" hidden></div>
+        </div>
+        <div class="stack">
+          <div class="card">
+            <h2>延迟分位数</h2>
+            <div id="latency" class="scroll"></div>
+          </div>
+          <div class="card">
+            <h2>数据源与冻结</h2>
+            <ul id="sources" class="sources"></ul>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid2">
+        <div class="card"><h2>运行信息</h2><dl id="runtime" class="kv"></dl></div>
+        <div class="card"><h2>风控参数</h2><dl id="limits" class="kv"></dl></div>
+      </div>
+    </section>
+
+    <section id="tab-decisions" class="tab" role="tabpanel" aria-labelledby="t-decisions" hidden>
+      <div class="filters">
+        <label>原因 <select id="d-reason"><option value="">全部</option></select></label>
+        <label class="check"><input id="d-history" type="checkbox"> 隐藏历史补账</label>
+        <span id="d-count" class="muted small"></span>
+      </div>
+      <div class="card flush"><div id="d-table" class="scroll"></div></div>
+    </section>
+
+    <section id="tab-positions" class="tab" role="tabpanel" aria-labelledby="t-positions" hidden>
+      <div class="card flush">
+        <div class="card-head pad"><h2>策略持仓</h2><span id="p-sub" class="muted small"></span></div>
+        <div id="p-table" class="scroll"></div>
+      </div>
+      <div class="card flush">
+        <div class="card-head pad"><h2>最近订单</h2><span class="muted small">最新 100 笔</span></div>
+        <div id="o-table" class="scroll"></div>
+      </div>
+    </section>
+
+    <section id="tab-alerts" class="tab" role="tabpanel" aria-labelledby="t-alerts" hidden>
+      <p class="muted small">最新 100 条提醒，与 Telegram 收到的内容相同。</p>
+      <ol id="alerts" class="alerts"></ol>
+    </section>
+
+    <section id="tab-watch" class="tab" role="tabpanel" aria-labelledby="t-watch" hidden>
+      <p id="w-sub" class="muted small"></p>
+      <div class="card flush">
+        <div class="card-head pad"><h2>观察账号</h2></div>
+        <div id="w-accounts" class="scroll"></div>
+      </div>
+      <div class="card flush">
+        <div class="card-head pad"><h2>待复核地址</h2></div>
+        <div id="w-candidates" class="scroll"></div>
+      </div>
+      <div class="grid2">
+        <div class="card flush">
+          <div class="card-head pad"><h2>超过阈值的外部余额</h2></div>
+          <div id="w-external" class="scroll"></div>
+        </div>
+        <div class="card flush">
+          <div class="card-head pad"><h2>余额与持仓估值</h2></div>
+          <div id="w-marks" class="scroll"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<dialog id="confirm" aria-labelledby="confirm-title">
+  <h2 id="confirm-title"></h2>
+  <p id="confirm-text"></p>
+  <div class="dialog-actions">
+    <button id="confirm-cancel" type="button" class="ghost">取消</button>
+    <button id="confirm-ok" type="button" class="primary">确认</button>
+  </div>
+</dialog>
+<div id="tooltip" class="tooltip" role="tooltip" hidden></div>
+</body>
+</html>

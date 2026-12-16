@@ -18,5 +18,11 @@ case $1 in
     exec runuser -u predict-paper -- env -i MODE=paper TELEGRAM_SEND=no FEED=offline \
       ./predict-cluster --data-dir /var/lib/predict-paper --config /etc/predict-paper/config.json \
       --markets /etc/predict-paper/markets.json "$1" ;;
+  web|web-token)
+    # Loopback only. google-cloud.sh web forwards the port through the IAP SSH tunnel.
+    if [[ $1 == web ]]; then args=(web --bind 127.0.0.1:8787); else args=(web --print-token); fi
+    exec runuser -u predict-paper -- env -i MODE=paper TELEGRAM_SEND=no FEED=offline \
+      ./predict-cluster --data-dir /var/lib/predict-paper --config /etc/predict-paper/config.json \
+      --markets /etc/predict-paper/markets.json "${args[@]}" ;;
   *) echo '不支持的操作' >&2; exit 2 ;;
 esac

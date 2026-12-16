@@ -1,0 +1,534 @@
+//! Web console: a dashboard of the ledger, pause and emergency stop, and resume for a paper
+//! ledger only.
+//!
+//! It runs as its own process next to `run` and reads the same SQLite file, so a page can
+//! never delay a fill decision and a fault here cannot stop the bot. Every API call needs the
+//! access token. A request must name an allowed host, which defeats DNS rebinding, and a
+//! control request must come from the console's own page as JSON.
+use crate::{
+    config::{Config, Watchlist},
+    db::{self, Control},
+    orders::Portfolio,
+    report, telegram,
+    units::now,
+};
+use anyhow::{Context, Result, ensure};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{
+    Method, Request, Response, StatusCode,
+    body::{Bytes, Incoming},
+    header::{self, HeaderMap, HeaderName, HeaderValue},
+    http::uri::Authority,
+    server::conn::http1,
+    service::service_fn,
+};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use rusqlite::Connection;
+use serde_json::{Map, Value, json};
+use sha3::{Digest, Sha3_256};
+use std::{
+    convert::Infallible,
+    fs,
+    future::Future,
+    io::{ErrorKind, Read, Write},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
+use tokio::{
+    net::TcpListener,
+    sync::Semaphore,
+    time::{sleep, timeout},
+};
+
+#[cfg(test)]
+mod tests;
+
+const INDEX: &str = include_str!("index.html");
+const SCRIPT: &str = include_str!("app.js");
+const STYLE: &str = include_str!("app.css");
+
+/// A generated token is kept in the data directory under this name.
+pub const TOKEN_FILE: &str = "web-token";
+const TOKEN_LEN: std::ops::RangeInclusive<usize> = 16..=256;
+const TOKEN_FILE_LIMIT: u64 = 4096;
+/// Further connections are closed at once rather than queued.
+const CONNECTIONS: usize = 32;
+/// Also how long an idle kept-alive connection stays open.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(15);
+const BODY_TIMEOUT: Duration = Duration::from_secs(10);
+const BODY_LIMIT: usize = 1024;
+/// A connection is asked to close after this long. The browser simply opens a new one.
+const LIFETIME: Duration = Duration::from_secs(120);
+const DRAIN: Duration = Duration::from_secs(5);
+/// A wrong token waits this long for its answer, which slows down guessing.
+const DENIED: Duration = Duration::from_secs(1);
+const DECISIONS: usize = 200;
+const ALERTS: usize = 100;
+const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const LOOPBACK: [&str; 3] = ["127.0.0.1", "localhost", "[::1]"];
+
+/// The access token, from WEB_TOKEN or WEB_TOKEN_FILE when either is set. Otherwise a random
+/// token kept in the data directory, readable by the bot's account only. The path is returned
+/// for a token that lives in that file.
+pub fn token(dir: &Path) -> Result<(String, Option<PathBuf>)> {
+    token_from(telegram::secret("WEB_TOKEN")?, dir)
+}
+fn token_from(given: Option<String>, dir: &Path) -> Result<(String, Option<PathBuf>)> {
+    if let Some(token) = given {
+        check_token(&token, "WEB_TOKEN")?;
+        return Ok((token, None));
+    }
+    let path = dir.join(TOKEN_FILE);
+    let mut seed = [0u8; 32];
+    getrandom::getrandom(&mut seed).map_err(|_| anyhow::anyhow!("安全随机源不可用"))?;
+    let token = URL_SAFE_NO_PAD.encode(seed);
+    let mut options = fs::File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    match options.open(&path) {
+        Ok(mut file) => {
+            file.write_all(format!("{token}\n").as_bytes())?;
+            file.sync_all()?;
+            Ok((token, Some(path)))
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            let token = read_token(&path)?;
+            check_token(&token, &path.display().to_string())
+                .map_err(|e| e.context("删除该文件后重新启动会生成新令牌"))?;
+            Ok((token, Some(path)))
+        }
+        Err(e) => Err(e).with_context(|| format!("无法创建 {}", path.display())),
+    }
+}
+/// Like the execution key: a link is refused, and every check applies to the file that was
+/// opened, so a path swapped for another file after the first look is refused too.
+fn read_token(path: &Path) -> Result<String> {
+    let shown = path.display();
+    let named = fs::symlink_metadata(path)?;
+    ensure!(named.file_type().is_file(), "{shown} 不是普通文件");
+    let opened = fs::File::open(path).with_context(|| format!("{shown} 不可读"))?;
+    let meta = opened.metadata()?;
+    ensure!(meta.is_file(), "{shown} 不是普通文件");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        ensure!(
+            (meta.dev(), meta.ino()) == (named.dev(), named.ino()),
+            "{shown} 在读取时被替换"
+        );
+        ensure!(
+            meta.permissions().mode() & 0o077 == 0,
+            "{shown} 权限过宽，请执行 chmod 600 {shown}"
+        );
+    }
+    let mut text = String::new();
+    opened
+        .take(TOKEN_FILE_LIMIT + 1)
+        .read_to_string(&mut text)
+        .with_context(|| format!("{shown} 不可读"))?;
+    ensure!(
+        text.len() as u64 <= TOKEN_FILE_LIMIT,
+        "{shown} 超过 {TOKEN_FILE_LIMIT} 字节"
+    );
+    Ok(text.trim().to_owned())
+}
+fn check_token(token: &str, source: &str) -> Result<()> {
+    ensure!(
+        TOKEN_LEN.contains(&token.len()) && token.bytes().all(|b| b.is_ascii_graphic()),
+        "{source} 须为 16 至 256 个可见 ASCII 字符"
+    );
+    Ok(())
+}
+
+/// Host names besides the loopback ones under which the console may be reached, such as the
+/// name of a reverse proxy. Comma-separated, without a port.
+pub fn extra_hosts(text: &str) -> Result<Vec<String>> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(|h| {
+            let host = h.to_ascii_lowercase();
+            ensure!(
+                host.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-.:[]".contains(&b))
+                    && host.parse::<Authority>().is_ok_and(|a| a.host() == host),
+                "WEB_HOSTS 只接受逗号分隔的主机名或 IP，不带端口"
+            );
+            Ok(host)
+        })
+        .collect()
+}
+/// The address to show for a listener. A wildcard listener is shown as the loopback address.
+pub fn shown(addr: SocketAddr) -> SocketAddr {
+    match addr.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => (Ipv4Addr::LOCALHOST, addr.port()).into(),
+        IpAddr::V6(ip) if ip.is_unspecified() => (Ipv6Addr::LOCALHOST, addr.port()).into(),
+        _ => addr,
+    }
+}
+
+/// Only a digest of the token is kept. Comparing digests in full says nothing about the token.
+struct Token([u8; 32]);
+impl Token {
+    fn new(token: &str) -> Self {
+        Self(Sha3_256::digest(token.as_bytes()).into())
+    }
+    fn accepts(&self, given: &[u8]) -> bool {
+        let digest: [u8; 32] = Sha3_256::digest(given).into();
+        digest
+            .iter()
+            .zip(&self.0)
+            .fold(0, |acc, (a, b)| acc | (a ^ b))
+            == 0
+    }
+}
+
+#[derive(Clone, Copy)]
+enum View {
+    Overview,
+    Positions,
+    Decisions,
+    Alerts,
+    Watch,
+}
+type Reply = Response<Full<Bytes>>;
+
+pub struct App {
+    cfg: Config,
+    w: Watchlist,
+    live: bool,
+    token: Token,
+    hosts: Vec<String>,
+    /// Views read through a connection that SQLite refuses to write with.
+    reader: Mutex<Connection>,
+    writer: Mutex<Connection>,
+}
+impl App {
+    pub fn new(
+        path: &Path,
+        cfg: Config,
+        w: Watchlist,
+        live: bool,
+        token: &str,
+        bind: SocketAddr,
+        extra: Vec<String>,
+    ) -> Result<Arc<Self>> {
+        check_token(token, "令牌")?;
+        let reader = db::open(path)?;
+        reader.pragma_update(None, "query_only", true)?;
+        let writer = db::open(path)?;
+        let mut hosts = LOOPBACK.map(String::from).to_vec();
+        // A bound address typed as an IP is safe to allow. Rebinding needs a domain name.
+        let ip = bind.ip();
+        if !ip.is_unspecified() && !ip.is_loopback() {
+            hosts.push(match ip {
+                IpAddr::V4(ip) => ip.to_string(),
+                IpAddr::V6(ip) => format!("[{ip}]"),
+            });
+        }
+        hosts.extend(extra);
+        Ok(Arc::new(Self {
+            cfg,
+            w,
+            live,
+            token: Token::new(token),
+            hosts,
+            reader: Mutex::new(reader),
+            writer: Mutex::new(writer),
+        }))
+    }
+    fn host_allowed(&self, value: &str) -> bool {
+        !value.contains('@')
+            && value.parse::<Authority>().is_ok_and(|a| {
+                let host = a.host().to_ascii_lowercase();
+                self.hosts.contains(&host)
+            })
+    }
+    fn authorized(&self, h: &HeaderMap) -> bool {
+        match single(h, &header::AUTHORIZATION) {
+            Ok(Some(value)) => value.split_once(' ').is_some_and(|(scheme, token)| {
+                scheme.eq_ignore_ascii_case("bearer") && self.token.accepts(token.as_bytes())
+            }),
+            _ => false,
+        }
+    }
+    /// Checks that apply to every request. `None` lets the request through.
+    fn screen(&self, req: &Request<Incoming>) -> Option<Reply> {
+        if !matches!(*req.method(), Method::GET | Method::POST) {
+            return Some(not_allowed("GET, POST"));
+        }
+        let uri = req.uri();
+        if uri.scheme().is_some() || uri.authority().is_some() || !uri.path().starts_with('/') {
+            return Some(error(StatusCode::BAD_REQUEST, "请求格式无效"));
+        }
+        let h = req.headers();
+        if !matches!(single(h, &header::HOST), Ok(Some(host)) if self.host_allowed(host)) {
+            return Some(error(StatusCode::MISDIRECTED_REQUEST, "主机名不在允许范围"));
+        }
+        if h.contains_key(header::TRANSFER_ENCODING) {
+            return Some(error(StatusCode::BAD_REQUEST, "不接受分块请求体"));
+        }
+        match single(h, &header::CONTENT_LENGTH).map(|v| v.map(str::parse::<u64>)) {
+            Ok(None) => None,
+            Ok(Some(Ok(n))) if n <= BODY_LIMIT as u64 => None,
+            Ok(Some(Ok(_))) => Some(error(StatusCode::PAYLOAD_TOO_LARGE, "请求体过大")),
+            _ => Some(error(StatusCode::BAD_REQUEST, "请求格式无效")),
+        }
+    }
+    async fn handle(self: Arc<Self>, req: Request<Incoming>) -> Result<Reply, Infallible> {
+        let mut reply = match self.route(req).await {
+            Ok(reply) => reply,
+            Err(e) => {
+                // Details stay in the server log. They can name local files.
+                eprintln!("网页控制台请求失败：{e:#}");
+                error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "服务器内部错误，详情见服务端日志",
+                )
+            }
+        };
+        let h = reply.headers_mut();
+        for (name, value) in [
+            ("content-security-policy", CSP),
+            ("x-content-type-options", "nosniff"),
+            ("x-frame-options", "DENY"),
+            ("referrer-policy", "no-referrer"),
+            ("cache-control", "no-store"),
+            ("cross-origin-opener-policy", "same-origin"),
+            ("cross-origin-resource-policy", "same-origin"),
+        ] {
+            h.insert(
+                HeaderName::from_static(name),
+                HeaderValue::from_static(value),
+            );
+        }
+        Ok(reply)
+    }
+    async fn route(self: Arc<Self>, req: Request<Incoming>) -> Result<Reply> {
+        if let Some(reply) = self.screen(&req) {
+            return Ok(reply);
+        }
+        let get = req.method() == Method::GET;
+        let path = req.uri().path().to_owned();
+        if !path.starts_with("/api/") {
+            let asset = match path.as_str() {
+                "/" => Some((INDEX, "text/html; charset=utf-8")),
+                "/app.js" => Some((SCRIPT, "text/javascript; charset=utf-8")),
+                "/app.css" => Some((STYLE, "text/css; charset=utf-8")),
+                _ => None,
+            };
+            return Ok(match asset {
+                Some(_) if !get => not_allowed("GET"),
+                Some((body, kind)) => {
+                    reply(StatusCode::OK, kind, Bytes::from_static(body.as_bytes()))
+                }
+                None => error(StatusCode::NOT_FOUND, "页面不存在"),
+            });
+        }
+        if !self.authorized(req.headers()) {
+            sleep(DENIED).await;
+            return Ok(error(StatusCode::UNAUTHORIZED, "令牌无效或缺失"));
+        }
+        let view = match path.as_str() {
+            "/api/overview" => View::Overview,
+            "/api/positions" => View::Positions,
+            "/api/decisions" => View::Decisions,
+            "/api/alerts" => View::Alerts,
+            "/api/watch" => View::Watch,
+            _ => {
+                let action = match path.as_str() {
+                    "/api/control/pause" => Control::Pause,
+                    "/api/control/emergency" => Control::Emergency,
+                    "/api/control/resume" => Control::Resume,
+                    _ => return Ok(error(StatusCode::NOT_FOUND, "接口不存在")),
+                };
+                if get {
+                    return Ok(not_allowed("POST"));
+                }
+                return self.control(req, action).await;
+            }
+        };
+        if !get {
+            return Ok(not_allowed("GET"));
+        }
+        let app = self.clone();
+        let value = tokio::task::spawn_blocking(move || {
+            let c = app.reader.lock().unwrap_or_else(PoisonError::into_inner);
+            match view {
+                View::Overview => report::overview(&c, &app.cfg, &app.w),
+                View::Positions => report::positions(&c, &app.cfg, &app.w),
+                View::Decisions => report::decisions(&c, &app.w, DECISIONS),
+                View::Alerts => report::alerts(&c, ALERTS),
+                View::Watch => report::watch(&c, &app.cfg, &app.w, app.live),
+            }
+        })
+        .await??;
+        Ok(json_reply(StatusCode::OK, &value))
+    }
+    async fn control(self: Arc<Self>, req: Request<Incoming>, action: Control) -> Result<Reply> {
+        if let Some(reply) = foreign(req.headers()) {
+            return Ok(reply);
+        }
+        let body = match timeout(
+            BODY_TIMEOUT,
+            Limited::new(req.into_body(), BODY_LIMIT).collect(),
+        )
+        .await
+        {
+            Ok(Ok(body)) => body.to_bytes(),
+            Ok(Err(_)) => return Ok(error(StatusCode::BAD_REQUEST, "请求体无效")),
+            Err(_) => return Ok(error(StatusCode::REQUEST_TIMEOUT, "请求超时")),
+        };
+        if !body.is_empty() && serde_json::from_slice::<Map<String, Value>>(&body).is_err() {
+            return Ok(error(StatusCode::BAD_REQUEST, "请求体须为 JSON 对象"));
+        }
+        // Like Telegram, the web can only lower the risk of real orders.
+        if action == Control::Resume && self.live {
+            return Ok(error(
+                StatusCode::FORBIDDEN,
+                "实盘账本不能在网页上解除暂停，请在服务器上执行 resume",
+            ));
+        }
+        let app = self.clone();
+        Ok(
+            match tokio::task::spawn_blocking(move || app.apply(action)).await?? {
+                Some(view) => json_reply(StatusCode::OK, &view),
+                None => error(StatusCode::CONFLICT, "链重组或订单未知，需先在服务器上核对"),
+            },
+        )
+    }
+    /// The same change and alert as the command line, marked as coming from the web.
+    fn apply(&self, action: Control) -> Result<Option<Value>> {
+        let mut c = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        let applied = db::write(&mut c, |c| {
+            if action == Control::Resume && (db::flag(c, "reorg")? || db::pending(c, None)?) {
+                return Ok(false);
+            }
+            db::control(c, action)?;
+            let time = now();
+            let kind = match action {
+                Control::Pause => "暂停新开仓",
+                Control::Emergency => "紧急停止",
+                Control::Resume => "本地恢复",
+            };
+            db::emit(
+                c,
+                &format!("control:{action:?}:{time}"),
+                kind,
+                time,
+                &format!(
+                    "来自网页控制台\n{}",
+                    Portfolio::load(c, &self.cfg, time)?.summary()
+                ),
+            )?;
+            Ok(true)
+        })?;
+        if !applied {
+            return Ok(None);
+        }
+        Ok(Some(report::overview(&c, &self.cfg, &self.w)?))
+    }
+}
+
+/// A control request must come from the console page itself, as JSON. Browsers send Origin
+/// with every POST and Sec-Fetch-Site where supported. Scripts without them still need the token.
+fn foreign(h: &HeaderMap) -> Option<Reply> {
+    let host = single(h, &header::HOST).ok().flatten().unwrap_or_default();
+    let origin = match single(h, &header::ORIGIN) {
+        Ok(None) => true,
+        Ok(Some(o)) => o == format!("http://{host}") || o == format!("https://{host}"),
+        Err(()) => false,
+    };
+    let site = match single(h, &HeaderName::from_static("sec-fetch-site")) {
+        Ok(None) => true,
+        Ok(Some(s)) => matches!(s, "same-origin" | "none"),
+        Err(()) => false,
+    };
+    if !origin || !site {
+        return Some(error(StatusCode::FORBIDDEN, "只接受来自本控制台页面的操作"));
+    }
+    let json = matches!(single(h, &header::CONTENT_TYPE), Ok(Some(t))
+        if t.split(';').next().is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json")));
+    (!json).then(|| error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "请求须为 JSON"))
+}
+/// The value of a header that may appear at most once. A repeated header is an error,
+/// since a proxy in front could have read the other copy.
+fn single<'a>(h: &'a HeaderMap, name: &HeaderName) -> Result<Option<&'a str>, ()> {
+    let mut all = h.get_all(name).iter();
+    match (all.next(), all.next()) {
+        (None, _) => Ok(None),
+        (Some(v), None) => v.to_str().map(Some).map_err(|_| ()),
+        _ => Err(()),
+    }
+}
+fn reply(status: StatusCode, kind: &'static str, body: Bytes) -> Reply {
+    let mut r = Response::new(Full::new(body));
+    *r.status_mut() = status;
+    r.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
+    r
+}
+fn json_reply(status: StatusCode, value: &Value) -> Reply {
+    let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+    reply(status, "application/json; charset=utf-8", body.into())
+}
+fn error(status: StatusCode, message: &str) -> Reply {
+    json_reply(status, &json!({ "error": message }))
+}
+fn not_allowed(allow: &'static str) -> Reply {
+    let mut r = error(StatusCode::METHOD_NOT_ALLOWED, "不支持该请求方法");
+    r.headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static(allow));
+    r
+}
+
+/// Serves until `stop` finishes. Connections still open then are dropped with the runtime.
+pub async fn serve(
+    listener: TcpListener,
+    app: Arc<App>,
+    stop: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    let slots = Arc::new(Semaphore::new(CONNECTIONS));
+    let mut http = http1::Builder::new();
+    http.timer(TokioTimer::new())
+        .header_read_timeout(HEADER_TIMEOUT)
+        .max_buf_size(16 * 1024)
+        .max_headers(48);
+    tokio::pin!(stop);
+    loop {
+        let stream = tokio::select! {
+            done = &mut stop => return done,
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => stream,
+                Err(e) => {
+                    // Usually out of file descriptors for a moment. Keep serving.
+                    eprintln!("网页控制台无法接受连接：{e}");
+                    sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+            },
+        };
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            continue;
+        };
+        let app = app.clone();
+        let http = http.clone();
+        tokio::spawn(async move {
+            let _slot = slot;
+            let service = service_fn(move |req| app.clone().handle(req));
+            let conn = http.serve_connection(TokioIo::new(stream), service);
+            tokio::pin!(conn);
+            tokio::select! {
+                _ = conn.as_mut() => {}
+                () = sleep(LIFETIME) => {
+                    conn.as_mut().graceful_shutdown();
+                    let _ = timeout(DRAIN, conn).await;
+                }
+            }
+        });
+    }
+}

@@ -26,5 +26,22 @@ services:
       timeout: 5s
       retries: 3
       start_period: 5s
+  # Optional web console: docker compose --profile web up -d. Published on this host's loopback only.
+  web:
+    build: .
+    profiles: [web]
+    restart: unless-stopped
+    command: ["web", "--bind", "0.0.0.0:8787"]
+    environment:
+      MODE: paper
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - bot-data:/data
+      - ./config.json:/app/config.json:ro
+      - ./markets.json:/app/markets.json:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
 volumes:
   bot-data:

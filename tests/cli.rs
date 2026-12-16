@@ -105,3 +105,91 @@ fn comparison_is_read_only_and_does_not_invent_missing_books() -> Result<()> {
     assert!(dir.path().read_dir()?.next().is_none());
     Ok(())
 }
+#[test]
+fn web_console_serves_the_ledger_with_a_private_token() -> Result<()> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let dir = tempfile::tempdir()?;
+    let print = || bot(dir.path()).args(["web", "--print-token"]).output();
+    let first = print()?;
+    assert!(first.status.success());
+    let token = String::from_utf8(first.stdout)?.trim().to_owned();
+    assert_eq!(token.len(), 43);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = std::fs::metadata(dir.path().join("web-token"))?;
+        assert_eq!(file.permissions().mode() & 0o777, 0o600);
+    }
+    assert_eq!(String::from_utf8(print()?.stdout)?.trim(), token);
+    // A weak token or a bad host list stops the command without echoing the value.
+    let weak = "weak-secret";
+    let out = bot(dir.path())
+        .env("WEB_TOKEN", weak)
+        .args(["web", "--print-token"])
+        .output()?;
+    assert!(!out.status.success());
+    assert!(!String::from_utf8(out.stderr)?.contains(weak));
+    let out = bot(dir.path())
+        .env("WEB_HOSTS", "console.example:8787")
+        .args(["web", "--bind", "127.0.0.1:0"])
+        .output()?;
+    assert!(!out.status.success());
+
+    let mut child = bot(dir.path())
+        .args(["web", "--bind", "127.0.0.1:0"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    // The pipe stays open until the console has stopped: it prints more lines after the first,
+    // and printing to a closed pipe would end it early.
+    let mut out = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
+    let mut talk = || -> Result<(Result<String>, Result<String>)> {
+        let banner = out.next().transpose()?.unwrap_or_default();
+        let address = banner
+            .split("http://")
+            .nth(1)
+            .and_then(|rest| rest.split('（').next())
+            .ok_or_else(|| anyhow::anyhow!("no console address in {banner:?}"))?;
+        let get = |auth: Option<&str>| -> Result<String> {
+            let mut stream = std::net::TcpStream::connect(address)?;
+            stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+            let auth = auth.map_or(String::new(), |t| format!("Authorization: Bearer {t}\r\n"));
+            write!(
+                stream,
+                "GET /api/overview HTTP/1.1\r\nHost: {address}\r\n{auth}Connection: close\r\n\r\n"
+            )?;
+            let mut reply = String::new();
+            stream.read_to_string(&mut reply)?;
+            Ok(reply)
+        };
+        Ok((get(None), get(Some(&token))))
+    };
+    let talked = talk();
+    // systemd stops the console with SIGTERM. The child is stopped before any check fails.
+    #[cfg(unix)]
+    let term = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status();
+    #[cfg(not(unix))]
+    let term = child.kill().map(|()| std::process::ExitStatus::default());
+    if !term.as_ref().is_ok_and(|s| s.success()) {
+        let _ = child.kill();
+    }
+    let exit = child.wait()?;
+    drop(out);
+    term?;
+    let (refused, reply) = talked?;
+    assert!(refused?.starts_with("HTTP/1.1 401"));
+    let reply = reply?;
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let body = reply.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+    let overview: Value = serde_json::from_str(body)?;
+    assert_eq!(overview["mode"], "paper");
+    assert_eq!(overview["accounts"], 13);
+    assert_eq!(overview["portfolio"]["cash"], "100");
+    assert!(
+        cfg!(not(unix)) || exit.success(),
+        "SIGTERM ends the console: {exit}"
+    );
+    Ok(())
+}

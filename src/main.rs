@@ -119,8 +119,9 @@ async fn shutdown() -> Result<()> {
 }
 async fn heartbeat(path: &Path) -> Result<()> {
     let c = db::open(path)?;
+    let mut retry = db::Retry::new("运行心跳");
     loop {
-        db::put(&c, "heartbeat", &now())?;
+        retry.step(db::put(&c, "heartbeat", &now()))?;
         tokio::time::sleep(Duration::from_secs(4)).await
     }
 }
@@ -268,11 +269,7 @@ fn live_control(dir: &Path, command: &Command, settings: Result<Settings>) -> Re
         Command::Pause => (Control::Pause, "暂停新开仓"),
         Command::Emergency => (Control::Emergency, "紧急停止"),
         _ => {
-            ensure!(
-                db::get::<i64>(&c, "heartbeat")?
-                    .is_some_and(|t| t > 0 && (0..15000).contains(&(now() - t))),
-                "运行心跳失效"
-            );
+            ensure!(db::running(&c, now())?, "运行心跳失效");
             return Ok(());
         }
     };
@@ -438,11 +435,7 @@ async fn main() -> Result<()> {
             print(json!(rows))
         }
         Command::Health => {
-            ensure!(
-                db::get::<i64>(&c, "heartbeat")?
-                    .is_some_and(|t| t > 0 && (0..15000).contains(&(now() - t))),
-                "运行心跳失效"
-            );
+            ensure!(db::running(&c, now())?, "运行心跳失效");
             Ok(())
         }
         Command::Pause | Command::Emergency | Command::Resume => {

@@ -3,7 +3,10 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::{path::Path, time::Duration};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 
 pub const DATABASE: &str = "predict-rust-paper.sqlite";
 
@@ -60,6 +63,62 @@ pub fn put<T: Serialize + ?Sized>(db: &Connection, key: &str, value: &T) -> Resu
 }
 pub fn flag(db: &Connection, key: &str) -> Result<bool> {
     Ok(get(db, key)?.unwrap_or(false))
+}
+/// The running service writes `heartbeat` every 4 seconds, and 0 when it stops.
+const HEARTBEAT_STALE_MS: i64 = 15_000;
+/// A time sync may step the clock back a little between two beats.
+const HEARTBEAT_AHEAD_MS: i64 = 5_000;
+pub fn running(db: &Connection, time: i64) -> Result<bool> {
+    Ok(get::<i64>(db, "heartbeat")?
+        .is_some_and(|t| t > 0 && (-HEARTBEAT_AHEAD_MS..HEARTBEAT_STALE_MS).contains(&(time - t))))
+}
+/// How a background loop of the service treats its own failed steps. A step that fails
+/// once, such as a write that waited out the busy timeout, is tried again. Failures
+/// without a success for `GIVE_UP` end the loop, and with it the service, so that it
+/// restarts and the failure shows.
+pub struct Retry {
+    what: &'static str,
+    since: Option<Instant>,
+    logged: Option<Instant>,
+}
+const GIVE_UP: Duration = Duration::from_secs(60);
+const LOG_EVERY: Duration = Duration::from_secs(10);
+impl Retry {
+    pub fn new(what: &'static str) -> Self {
+        Self {
+            what,
+            since: None,
+            logged: None,
+        }
+    }
+    /// The step's value, or `None` after a failure that may still pass.
+    pub fn step<T>(&mut self, result: Result<T>) -> Result<Option<T>> {
+        self.step_at(result, Instant::now())
+    }
+    fn step_at<T>(&mut self, result: Result<T>, at: Instant) -> Result<Option<T>> {
+        let e = match result {
+            Ok(value) => {
+                if self.since.take().is_some() {
+                    eprintln!("{}已恢复", self.what);
+                }
+                self.logged = None;
+                return Ok(Some(value));
+            }
+            Err(e) => e,
+        };
+        let since = *self.since.get_or_insert(at);
+        if at.duration_since(since) >= GIVE_UP {
+            return Err(e.context(format!("{}持续失败", self.what)));
+        }
+        if self
+            .logged
+            .is_none_or(|t| at.duration_since(t) >= LOG_EVERY)
+        {
+            self.logged = Some(at);
+            eprintln!("{}暂时失败，稍后重试：{e:#}", self.what);
+        }
+        Ok(None)
+    }
 }
 pub fn raw<T: Serialize + ?Sized>(
     db: &Connection,
@@ -245,6 +304,42 @@ impl Writer {
 mod tests {
     use super::*;
     use tokio::time::timeout;
+
+    #[test]
+    fn a_loop_retries_a_failed_step_and_gives_up_after_a_minute_of_failures() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let fail = || Err::<(), _>(anyhow::anyhow!("database is locked"));
+        let mut r = Retry::new("测试循环");
+        assert_eq!(r.step_at(fail(), at(0)).unwrap(), None);
+        assert_eq!(r.step_at(fail(), at(59)).unwrap(), None);
+        // A success ends the spell, so the next failure starts a new minute.
+        assert_eq!(r.step_at(Ok(1), at(59)).unwrap(), Some(1));
+        assert_eq!(r.step_at(fail(), at(100)).unwrap(), None);
+        assert_eq!(r.step_at(fail(), at(159)).unwrap(), None);
+        let e = r.step_at(fail(), at(160)).unwrap_err();
+        assert_eq!(format!("{e:#}"), "测试循环持续失败: database is locked");
+    }
+    #[test]
+    fn the_heartbeat_allows_a_small_step_back_of_the_clock() -> Result<()> {
+        let c = memory()?;
+        assert!(!running(&c, 1_000_000)?);
+        put(&c, "heartbeat", &1_000_000)?;
+        for (time, alive) in [
+            (1_000_000, true),
+            (1_014_999, true),
+            (1_015_000, false),
+            // The clock went back a little after the last beat.
+            (999_000, true),
+            (995_000, true),
+            (994_999, false),
+        ] {
+            assert_eq!(running(&c, time)?, alive, "{time}");
+        }
+        put(&c, "heartbeat", &0)?;
+        assert!(!running(&c, 1_000_000)?);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn a_job_that_panics_fails_queued_and_later_calls_instead_of_hanging() -> Result<()> {

@@ -2,7 +2,7 @@ use anyhow::Result;
 use predict_cluster::{
     config::{Config, EXCHANGES, EXCLUDED, USDT, Watchlist},
     db,
-    monitor::{Balances, Graph, Tracker},
+    monitor::{Balances, CANDIDATE_TTL_MS, Graph, Tracker},
     protocol::{Transfer, keccak},
     units::{Amount, ZERO, hex},
 };
@@ -83,7 +83,7 @@ fn two_hop_debit_fee_and_combined_alert_remain_watch_only_on_restart() -> Result
     }
     let a = wallet(3);
     assert_eq!(g.candidates[&a].path.len(), 3);
-    g.retry(&a, 2000);
+    assert!(g.retry(&a, 2000).is_none());
     assert!(!g.waiting(2001, 10).contains(&a));
     assert!(g.confirm(&c, &cfg, &a, "", Some("1497".parse()?), 5000)?);
     assert!(!g.confirm(&c, &cfg, &a, "重命名", Some("1500".parse()?), 6000)?);
@@ -97,6 +97,33 @@ fn two_hop_debit_fee_and_combined_alert_remain_watch_only_on_restart() -> Result
     assert_eq!(db::notifications(&c)?["queued"], 1);
     let message: String = c.query_row("SELECT body FROM alerts", [], |r| r.get(0))?;
     assert!(message.contains("余额同时超过") && message.contains(root) && message.contains(&a));
+    Ok(())
+}
+#[test]
+fn a_candidate_unconfirmed_a_week_after_its_funding_is_dropped_until_funded_again() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let c = db::memory()?;
+    let mut g = Graph::new(&w.accounts);
+    let tracker = Tracker::new(&w, &cfg);
+    let root = &w.funding_and_relay[0];
+    let a = wallet(77);
+    tracker.transaction(&c, &mut g, &[transfer(1, root, &a, "1500")], None)?;
+    // The funding in `transfer` is dated 1000.
+    let week = 1000 + CANDIDATE_TTL_MS;
+    assert!(g.retry(&a, week).is_none());
+    assert_eq!(g.candidates[&a].attempts, 1);
+    let dropped = g
+        .retry(&a, week + 1)
+        .expect("dropped a week after its funding");
+    assert_eq!(dropped.path[0].to, a);
+    assert!(!g.candidates.contains_key(&a) && !g.addresses(&w).contains(&a));
+    assert!(g.retry(&a, week + 2).is_none());
+    // New funding from a watched account is new evidence.
+    let mut again = transfer(2, root, &a, "1500");
+    again.time = week + 3;
+    tracker.transaction(&c, &mut g, &[again], None)?;
+    assert_eq!(g.candidates[&a].attempts, 0);
+    assert!(g.retry(&a, week + 4).is_none());
     Ok(())
 }
 #[test]

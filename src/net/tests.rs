@@ -194,6 +194,8 @@ async fn confirmed_range_finds_forwarded_funds_retries_404_and_reports_transient
     let changed = Arc::new(AtomicBool::new(false));
     let reorg = changed.clone();
     let a = candidate.clone();
+    // Recent blocks: candidates are only checked for a week after their funding.
+    let base = now() - 600_000;
     let mock = Mock::start(move |path, v| {
         if path.contains("/v1/account/") {
             return if path.contains(&a) && online.load(SeqCst) {
@@ -210,7 +212,7 @@ async fn confirmed_range_finds_forwarded_funds_retries_404_and_reports_transient
             "eth_blockNumber" => rpc(json!(format!("0x{:x}", height.load(SeqCst)))),
             "eth_getBlockByNumber" => {
                 let num = hex_height(p[0].as_str().unwrap()).unwrap();
-                let mut header = block(num, 1000 * num as i64);
+                let mut header = block(num, base + 1000 * num as i64);
                 if reorg.load(SeqCst) {
                     header["hash"] = json!(keccak("replacement"))
                 }
@@ -262,6 +264,20 @@ async fn confirmed_range_finds_forwarded_funds_retries_404_and_reports_transient
     let mut g = Graph::load(&c, &w)?;
     assert_eq!(g.candidates[&candidate].attempts, 1);
     g.candidates.get_mut(&candidate).unwrap().next_ms = 0;
+    let fresh = g.candidates[&candidate].clone();
+    // Still no Predict account a week after its funding: dropped, with an audit entry.
+    let funding = g.candidates.get_mut(&candidate).unwrap().path.last_mut();
+    funding.unwrap().time -= crate::monitor::CANDIDATE_TTL_MS;
+    g.save(&c)?;
+    net.review_once().await?;
+    let mut g = Graph::load(&c, &w)?;
+    assert!(!g.candidates.contains_key(&candidate));
+    let audit: String = c.query_row("SELECT data FROM audit WHERE kind='expired'", [], |r| {
+        r.get(0)
+    })?;
+    assert!(audit.contains(&candidate));
+    // Funded again, it is a candidate again.
+    g.candidates.insert(candidate.clone(), fresh);
     g.save(&c)?;
     exists.store(true, SeqCst);
     net.review_once().await?;
@@ -534,6 +550,52 @@ async fn rest_overlap_same_millisecond_late_pages_and_dynamic_market_metadata() 
     Ok(())
 }
 
+/// A page of matches is written in one commit. A row that cannot be recorded stops the
+/// scan there: rows before it are kept, it leaves only its archive and the market lock.
+#[tokio::test]
+async fn a_rest_page_keeps_the_rows_before_an_unmappable_one() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let m = market()?;
+    let trader = w.accounts[0].address.clone();
+    let time = now();
+    let mock = Mock::start(move |path, _| {
+        assert!(path.contains("marketId=77"), "{path}");
+        let row = |id: u64, tx: u64, amount: &str| json!({"marketId":77,"id":id,"createdAt":time,"transactionHash":keccak(format!("tx{tx}")),
+            "taker":{"signer":trader,"quoteType":"Bid","outcome":"Up","amount":amount,"hash":keccak(format!("o{tx}")),"price":"0.57","fee":"0"},"makers":[]});
+        // The third row repeats the order of the second. Its leg is archived before the
+        // total overflows, and must not stay behind.
+        let page = [row(1, 1, "100"), row(2, 2, "100"), row(3, 2, &u128::MAX.to_string()), row(4, 4, "100")];
+        (200, json!({"data":page}))
+    })
+    .await?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("state");
+    let net = Network::new(
+        &path,
+        cfg,
+        w,
+        ReadClients::local(mock.url.clone(), local_ws().await?.1)?,
+        vec![m.clone()],
+    )?;
+    let e = net.scan(Some(&m), None).await.unwrap_err();
+    assert_eq!(e.to_string(), "成交腿字段不可验证");
+    let db = db::open(&path)?;
+    let count = |source: &str| {
+        db.query_row("SELECT count(*) FROM raw WHERE source=?", [source], |r| {
+            r.get::<_, i64>(0)
+        })
+    };
+    assert_eq!((count("rest")?, count("unverified")?), (2, 1));
+    let totals: Vec<String> = db
+        .prepare("SELECT rest_qty FROM totals ORDER BY rest_qty")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    assert_eq!(totals, ["100", "100"]);
+    assert!(db::flag(&db, "lock:77")?);
+    assert_eq!(db::get::<i64>(&db, "cursor:marketId:77")?, None);
+    Ok(())
+}
+
 #[tokio::test]
 async fn wss_fill_followed_by_confirmed_logs_executes_once_and_detects_reorg() -> Result<()> {
     let (mut cfg, w) = settings()?;
@@ -736,6 +798,217 @@ async fn wss_fill_followed_by_confirmed_logs_executes_once_and_detects_reorg() -
     n.store(15, SeqCst);
     assert!(net.sync_once(1).await.is_err());
     assert!(db::flag(&c, "reorg")?);
+    Ok(())
+}
+
+/// One sale may share a decision only with fills of the same order, owner, role and
+/// token. `ingest_burst` rejects a burst that mixes taker and maker legs.
+#[test]
+fn a_sale_groups_one_order_in_one_role() -> Result<()> {
+    let (_, w) = settings()?;
+    let m = market()?;
+    let token = |d: Direction| -> Result<ethnum::U256> {
+        let (id, _) = m.tokens.iter().find(|(_, x)| **x == d).unwrap();
+        Ok(id.parse()?)
+    };
+    let (up, down) = (token(Direction::U)?, token(Direction::D)?);
+    let owner = w.accounts[0].address.as_str();
+    let others = [
+        w.accounts[1].address.as_str(),
+        w.accounts[2].address.as_str(),
+    ];
+    let leg = |order: &str,
+               owner: &str,
+               taker: &str,
+               token: ethnum::U256|
+     -> Result<crate::protocol::Log> {
+        Ok(serde_json::from_value(json!({
+            "blockNumber":"0xb","logIndex":"0x1","address":EXCHANGES[0],"blockHash":keccak("11"),
+            "blockTimestamp":"0x6553f100","transactionHash":keccak("t"),
+            "topics":[*FILLED,keccak(order),topic_address(owner),topic_address(taker)],
+            "data":format!("0x{token:064x}{:064x}{:064x}{:064x}{:064x}",0,amount("200").0,amount("100").0,0)
+        }))?)
+    };
+    let taken = leg("sell", owner, EXCHANGES[0], up)?;
+    let rested = leg("sell", owner, others[0], up)?;
+    assert!(taken.taker_leg() && !rested.taker_leg());
+    // The decoded fill agrees with the grouping on the role.
+    assert!(taken.decode(&m)?.taker && !rested.decode(&m)?.taker);
+    assert!(taken.same_sale(&leg("sell", owner, EXCHANGES[0], up)?));
+    // A resting order filled by two traders is still one sale.
+    assert!(rested.same_sale(&leg("sell", owner, others[1], up)?));
+    // An order that took liquidity and then rested is two sales.
+    assert!(!taken.same_sale(&rested) && !rested.same_sale(&taken));
+    assert!(!taken.same_sale(&leg("another", owner, EXCHANGES[0], up)?));
+    assert!(!taken.same_sale(&leg("sell", others[0], EXCHANGES[0], up)?));
+    assert!(!taken.same_sale(&leg("sell", owner, EXCHANGES[0], down)?));
+    // Hex digits may come in either case.
+    let upper = |h: &str| format!("0x{}", h[2..].to_ascii_uppercase());
+    let mut shouted = taken.clone();
+    shouted.address = upper(&shouted.address);
+    for topic in &mut shouted.topics {
+        *topic = upper(topic);
+    }
+    assert!(shouted.taker_leg() && taken.same_sale(&shouted) && shouted.same_sale(&taken));
+    let mut short = taken.clone();
+    short.topics.pop();
+    assert!(!short.taker_leg() && !short.same_sale(&taken) && !taken.same_sale(&short));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_session_that_ends_hands_on_the_waiting_sale_in_its_roles() -> Result<()> {
+    let (mut cfg, w) = settings()?;
+    cfg.expiry = 30_000;
+    cfg.book_age = 30_000;
+    // Longer than the test. Only the end of the session can hand on the last sale.
+    cfg.sell_batch_ms = 60_000;
+    let m = market()?;
+    let t = now();
+    let up = m
+        .tokens
+        .iter()
+        .find(|(_, d)| **d == Direction::U)
+        .unwrap()
+        .0
+        .parse::<ethnum::U256>()?;
+    let owner = w.accounts[0].address.clone();
+    let row = |index: u64, order: &str, taker: &str, data: String| {
+        json!({
+            "blockNumber":"0xb","logIndex":format!("0x{index:x}"),"address":EXCHANGES[0],"blockHash":keccak("11"),
+            "transactionHash":keccak(format!("tx-{index}")),
+            "topics":[*FILLED,keccak(order),topic_address(&owner),topic_address(taker)],"data":data
+        })
+    };
+    let words = |a: ethnum::U256, b: ethnum::U256, c: &str, d: &str| {
+        format!(
+            "0x{a:064x}{b:064x}{:064x}{:064x}{:064x}",
+            amount(c).0,
+            amount(d).0,
+            0
+        )
+    };
+    let zero = ethnum::U256::ZERO;
+    let trade = row(1, "buy", EXCHANGES[0], words(zero, up, "500", "1000"));
+    // One sell order: first it takes liquidity, then the rest of it is taken by another trader.
+    let taken = row(2, "sell", EXCHANGES[0], words(up, zero, "200", "100"));
+    let rested = row(
+        3,
+        "sell",
+        &w.accounts[1].address,
+        words(up, zero, "200", "100"),
+    );
+    // A fill in a market nobody follows, in a later block. It is archived from confirmed
+    // blocks and must neither cost a header now nor end the waiting sale.
+    let mut elsewhere = row(
+        4,
+        "elsewhere",
+        EXCHANGES[0],
+        words(zero, 99u8.into(), "5", "10"),
+    );
+    elsewhere["blockNumber"] = json!("0xc");
+    elsewhere["blockHash"] = json!(keccak("12"));
+    let headers = Arc::new(Mutex::new(vec![]));
+    let asked = headers.clone();
+    let mock = Mock::start(move |_, v| {
+        let p = &v["params"];
+        match v["method"].as_str().unwrap() {
+            "eth_blockNumber" => rpc(json!("0xa")),
+            "eth_getBlockByNumber" => {
+                let number = hex_height(p[0].as_str().unwrap()).unwrap();
+                asked.lock().unwrap().push(number);
+                rpc(block(number, t))
+            }
+            "eth_getLogs" => rpc(json!([])),
+            "eth_call" if p[0]["data"].as_str().unwrap().starts_with("0x4e1273f4") => rpc(json!(
+                format!("0x{:064x}{:064x}{}", 32, 26, "0".repeat(26 * 64))
+            )),
+            "eth_call" => rpc(json!(format!("0x{:064x}", 0))),
+            _ => panic!("unexpected read"),
+        }
+    })
+    .await?;
+    let (listener, ws) = local_ws().await?;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("test.sqlite");
+    let net = Network::new(
+        &path,
+        cfg,
+        w,
+        ReadClients::local(mock.url.clone(), ws)?,
+        vec![m.clone()],
+    )?;
+    let initial = Head {
+        height: 10,
+        hash: keccak("10"),
+        time: t - 120_000,
+    };
+    let c = db::open(&path)?;
+    db::put(&c, "head", &initial)?;
+    db::put(&c, "cursor:marketId:77", &t)?;
+    net.positions_once().await?;
+    net.mark_once().await?;
+    db::put(&c, "health:BSC RPC", &true)?;
+    {
+        let mut cache = net.cache.write().await;
+        cache.checkpoint = 10;
+        cache.first_snapshot = initial.time;
+        cache.book(
+            "77",
+            crate::protocol::Book {
+                time: t,
+                bids: vec![(amount("0.49"), amount("20"))],
+                asks: vec![(amount("0.51"), amount("20"))],
+            },
+        );
+    }
+    let srv = tokio::spawn(async move {
+        let mut s = upgrade(&listener, false).await?;
+        for i in 1..=4 {
+            let req: Value = serde_json::from_slice(s.next_frame().await?.payload())?;
+            let result = if i == 1 {
+                "0x38".into()
+            } else {
+                format!("sub{i}")
+            };
+            s.send(Frame::text(
+                json!({"id":req["id"],"result":result}).to_string(),
+            ))
+            .await?;
+        }
+        for row in [&trade, &taken, &rested, &elsewhere] {
+            s.send(Frame::text(
+                json!({"method":"eth_subscription","params":{"subscription":"sub2","result":row}})
+                    .to_string(),
+            ))
+            .await?;
+        }
+        // The connection drops while the last sale waits for more of its fills.
+        Ok::<_, anyhow::Error>(())
+    });
+    let ended = timeout(Duration::from_secs(8), net.chain_session(0)).await?;
+    srv.await??;
+    let e = ended.expect_err("the dropped connection ends the session");
+    assert!(e.downcast_ref::<chain::WsFault>().is_some(), "{e:#}");
+    let decided = |index: u64| {
+        c.query_row(
+            "SELECT reason FROM decisions WHERE id=?",
+            [format!("56:{}:{index}", keccak(format!("tx-{index}")))],
+            |r| r.get::<_, String>(0),
+        )
+    };
+    assert_eq!(decided(1)?, "BUY");
+    assert_eq!(decided(2)?, "SELL");
+    // Decided on its own, and before the session ended.
+    assert_eq!(decided(3)?, "SELL");
+    assert!(!db::flag(&c, "pause")?);
+    let header_reads = headers.lock().unwrap().clone();
+    assert_eq!(
+        header_reads.iter().filter(|n| **n == 12).count(),
+        0,
+        "{header_reads:?}"
+    );
+    assert!(decided(4).is_err());
     Ok(())
 }
 

@@ -526,6 +526,15 @@ impl Network {
 }
 
 impl Network {
+    /// Sells waiting in `burst` were already checked against their block. A session that
+    /// ends for another reason hands them on first, or they would only come back as
+    /// history: unfollowed, and with opening paused.
+    async fn leave(&self, burst: &mut Vec<(Log, Seen)>, e: anyhow::Error) -> anyhow::Error {
+        match self.flush_burst(burst).await {
+            Ok(()) => e,
+            Err(flushed) => flushed,
+        }
+    }
     async fn flush_burst(&self, pending: &mut Vec<(Log, Seen)>) -> Result<()> {
         if pending.is_empty() {
             return Ok(());
@@ -721,7 +730,10 @@ impl Network {
                             }
                             continue
                         },
-                        result=&mut response=>break result.map_err(ws_fault)?
+                        result=&mut response=>match result {
+                            Ok(message)=>break message,
+                            Err(e)=>return Err(self.leave(&mut burst,ws_fault(e)).await),
+                        }
                     }
                 }
             };
@@ -732,8 +744,11 @@ impl Network {
                 continue;
             }
             // PublicNode pushes an empty result when it drops a subscription. Reconnect.
-            let mut log = serde_json::from_value::<Log>(message["params"]["result"].clone())
-                .map_err(|_| ws_fault(anyhow::anyhow!("订阅推送的日志无效")))?;
+            let Ok(mut log) = serde_json::from_value::<Log>(message["params"]["result"].clone())
+            else {
+                let e = ws_fault(anyhow::anyhow!("订阅推送的日志无效"));
+                return Err(self.leave(&mut burst, e).await);
+            };
             if log.removed {
                 self.reorg().await?;
                 bail!("订阅发现已撤销日志")
@@ -745,12 +760,30 @@ impl Network {
             if self.cache.read().await.checkpoint < start {
                 continue;
             }
-            let (n, _) = log.order()?;
+            let (n, _) = match log.order() {
+                Ok(order) => order,
+                Err(e) => return Err(self.leave(&mut burst, e).await),
+            };
             if n <= start {
                 continue;
             }
+            // Only a fill of a traded market needs its block header now. Others are
+            // archived from confirmed blocks and must not hold up the next fill.
+            let untraded = {
+                let cache = self.cache.read().await;
+                log.owner().is_ok_and(|o| !cache.targets.contains(&o))
+                    || log
+                        .asset()
+                        .is_ok_and(|(token, _)| !cache.tokens.contains_key(&token))
+            };
+            if untraded {
+                continue;
+            }
             if prev.as_ref().is_none_or(|b| b.head.height != n) {
-                prev = Some(self.http.announced(n).await?);
+                prev = Some(match self.http.announced(n).await {
+                    Ok(block) => block,
+                    Err(e) => return Err(self.leave(&mut burst, e).await),
+                });
             }
             let block = prev.as_ref().unwrap();
             let head = &block.head;
@@ -768,9 +801,7 @@ impl Network {
             let sale = matches!(log.asset(), Ok((_, Side::Sell))) && self.cfg.sell_batch_ms > 0;
             if let Some((first, arrival)) = burst.first()
                 && (!sale
-                    || log.topics[1] != first.topics[1]
-                    || log.topics[2] != first.topics[2]
-                    || log.address != first.address
+                    || !log.same_sale(first)
                     || seen < arrival.at
                     || seen - arrival.at > self.cfg.sell_batch_ms as i64
                     || burst.len() >= 4096)

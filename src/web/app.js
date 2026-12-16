@@ -87,7 +87,7 @@
   function address(addr) {
     if (typeof addr !== 'string' || !ADDRESS.test(addr)) return h('span', { class: 'mono', text: addr || '—' });
     return h('a', {
-      class: 'mono', href: 'https://bscscan.com/address/' + addr, target: '_blank',
+      class: 'mono', href: 'https://bscscan.com/address/' + encodeURIComponent(addr), target: '_blank',
       rel: 'noopener noreferrer', title: addr, text: short(addr),
     });
   }

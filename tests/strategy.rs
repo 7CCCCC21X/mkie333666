@@ -247,6 +247,96 @@ fn never_reverse_on_partial_exit_or_dual_position() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_rounding_rest_is_an_exit_and_not_a_second_side() -> Result<()> {
+    let mut s = Sim::new()?;
+    s.m.min_value = ONE;
+    s.m.min_qty = a("0.01");
+    assert_eq!(s.apply(s.f(1, 0, U, Buy, "1000"))?, "BUY");
+    // The leader's own size rounding leaves half a share. Ours would have kept 0.005.
+    s.advance(1000);
+    assert_eq!(s.apply(s.f(2, 0, U, Sell, "999.5"))?, "SELL");
+    assert_eq!(s.p()?.positions[&s.m.id].qty, ZERO);
+    // Half a share is not a second side, and nothing of ours is left to wait for.
+    s.advance(1000);
+    assert_eq!(s.apply(s.f(3, 0, D, Buy, "1000"))?, "BUY");
+    assert!(!db::flag(&s.c, "pause")?);
+    // With a stake of 3% of the leader's, the same half share would by proportion keep
+    // 0.015 of ours: enough to sell, but the leader has left, so all of it goes.
+    let mut s = Sim::new()?;
+    s.m.min_value = ONE;
+    s.m.min_qty = a("0.01");
+    (s.e.cfg.fixed, s.e.cfg.max_order, s.e.cfg.max_market) = (a("15"), a("15"), a("20"));
+    assert_eq!(s.apply(s.f(1, 0, U, Buy, "1000"))?, "BUY");
+    s.advance(1000);
+    assert_eq!(s.apply(s.f(2, 0, U, Sell, "999.5"))?, "SELL");
+    assert_eq!(s.p()?.positions[&s.m.id].qty, ZERO);
+    // A real holding on the other side still is one.
+    let mut s = Sim::new()?;
+    s.apply(s.f(1, 0, U, Buy, "1000"))?;
+    s.advance(1000);
+    s.apply(s.f(2, 0, U, Sell, "998"))?;
+    s.advance(1000);
+    assert_eq!(s.apply(s.f(3, 0, D, Buy, "1000"))?, "目标双边持仓");
+    Ok(())
+}
+#[test]
+fn an_exit_takes_along_a_rest_too_small_to_sell_later() -> Result<()> {
+    let mut s = Sim::new()?;
+    s.m.min_value = ONE;
+    s.m.min_qty = a("0.01");
+    assert_eq!(s.apply(s.f(1, 0, U, Buy, "1000"))?, "BUY");
+    let held = s.p()?.positions[&s.m.id].qty;
+    // The leader keeps one share, still a position, so ours shrinks by proportion. Our
+    // rest of under 0.01 share could never be sold, so the sell takes it along.
+    s.advance(1000);
+    assert_eq!(s.apply(s.f(2, 0, U, Sell, "999"))?, "SELL");
+    let data: String = s.c.query_row(
+        "SELECT data FROM intents ORDER BY rowid DESC LIMIT 1",
+        [],
+        |r| r.get(0),
+    )?;
+    let exit: Intent = serde_json::from_str(&data)?;
+    assert_eq!(exit.requested, held);
+    assert_eq!(s.p()?.positions[&s.m.id].qty, ZERO);
+    Ok(())
+}
+#[test]
+fn a_rest_under_the_size_minimum_is_written_off() -> Result<()> {
+    let mut s = Sim::new()?;
+    s.m.min_qty = a("0.01");
+    assert_eq!(s.apply(s.f(1, 0, U, Buy, "1000"))?, "BUY");
+    let held = s.p()?.positions[&s.m.id].clone();
+    // A sell that leaves 0.004 share, as rounding a live sell to five digits does.
+    s.advance(1000);
+    s.b.bids = vec![(a("0.49"), held.qty.minus(a("0.004"))?)];
+    assert_eq!(s.apply(s.f(2, 0, U, Sell, "1000"))?, "SELL");
+    let p = s.p()?;
+    let rest = held.basis.ratio(a("0.004"), held.qty)?;
+    assert_eq!(p.positions[&s.m.id].qty, ZERO);
+    assert_eq!(p.positions[&s.m.id].basis, ZERO);
+    // Its cost counts as lost, on top of the loss on the shares that were sold.
+    assert!(p.loss >= rest && p.cash < held.basis.plus(p.cash)?);
+    s.advance(1000);
+    s.b.bids = vec![(a("0.49"), a("100"))];
+    assert_eq!(s.apply(s.f(3, 0, D, Buy, "1000"))?, "BUY");
+    Ok(())
+}
+#[test]
+fn a_leader_who_left_no_longer_confirms() -> Result<()> {
+    let mut s = Sim::new()?;
+    s.e.cfg.confirmations = 2;
+    assert_eq!(s.apply(s.f(1, 0, U, Buy, "1000"))?, "等待同向确认");
+    assert_eq!(s.apply(s.f(2, 0, U, Sell, "1000"))?, "无对应策略仓位");
+    assert_eq!(s.apply(s.f(3, 1, U, Buy, "1000"))?, "等待同向确认");
+    // One that only trimmed still does.
+    let mut s = Sim::new()?;
+    s.e.cfg.confirmations = 2;
+    s.apply(s.f(1, 0, U, Buy, "1000"))?;
+    s.apply(s.f(2, 0, U, Sell, "500"))?;
+    assert_eq!(s.apply(s.f(3, 1, U, Buy, "1000"))?, "BUY");
+    Ok(())
+}
+#[test]
 fn rolling_split_signals_cluster_confirmations_and_ratio_cap() -> Result<()> {
     let mut s = Sim::new()?;
     s.e.cfg.ratio = a("0.005");

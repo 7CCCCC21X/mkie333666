@@ -43,7 +43,9 @@ sudo bash live.sh setup      # 钱包、私钥（隐藏输入）、跟随名单�
 sudo bash live.sh check      # 只读预检，不下单
 sudo bash live.sh start      # 预检通过后启动实盘，同时停止模拟盘
 sudo bash live.sh status     # 另有 pause、emergency、resume、stop、logs
-sudo bash live.sh update     # 拉取新代码并重新编译两个镜像
+sudo bash live.sh update     # 拉取新代码并重新编译镜像
+sudo bash live.sh web        # 启动实盘网页控制台并显示令牌，web-stop 关闭
+sudo bash live.sh latency    # 测速约 1 分钟，结果在控制台“测速”页
 ```
 
 - **预检**：核对私钥文件、钱包类型、USDT 余额是否不低于单笔上限、交易合约的 USDT 额度和份额授权、交易所登录，以及有没有未成交挂单。Predict 账户还会核对链上签名人。授权只核对当前 BTC 场次用到的交易合约。程序不会替你授权或转账，缺授权时请用这个钱包在 Predict 网页完成一次交易授权。预检还会在 `markets` 里列出找到的当前和下一期场次，`order_delay_ms` 是该市场的下单延迟。暂时找不到当前场次时写在 `notes` 里，不算预检失败，启动后程序会继续查找。
@@ -52,6 +54,7 @@ sudo bash live.sh update     # 拉取新代码并重新编译两个镜像
 - **Telegram**：Telegram 只把每条指令交给一个正在接收的程序，所以只让实盘接收。模拟盘的指令开关是单独的 `PAPER_TELEGRAM_POLL`，默认关闭。若另有程序在用同一个机器人接收指令，实盘会发“指令冲突”提醒。每条消息开头的【实盘】或【模拟】表示来源。
 - **停止开仓**：`pause`、`emergency` 和健康检查只读写实盘账本，风控文件或其他设置写错时也能用。`resume` 和 `start` 仍要求全部设置有效。
 - **订单状态**：订单因限流、连不上交易所等原因根本没有发出时，直接作废并暂停开仓。已经发出但交易所查不到的订单，等链上确认区块超过订单签名的有效期且没有成交后作废。链上有成交但交易所查不到的，保持“未知”并暂停，等你核对。
+- **网页控制台**：`web` 在单独的 `live-web` 容器里启动控制台，读写实盘账本，不接触私钥，`/etc/predict-live` 里只挂载只读的风控文件。端口只发布在服务器本机的 `127.0.0.1:8788`。在 Cloud Shell 里进入仓库目录，执行 `bash console.sh japan-01` 建立隧道，再用“网页预览”打开 8080 端口，粘贴 `web` 显示的令牌。网页上能暂停新开仓和紧急停止，解除只能在服务器上执行 `sudo bash live.sh resume`。控制台开着时，`start` 会一并换上新版本。
 - **停止模拟盘**：`start` 会先停止模拟盘，避免两边同时占用公开节点的额度。之后请用 `live.sh update` 更新，不要执行不带服务名的 `docker compose up -d`，它会把模拟盘也启动起来。
 - **尚未验证**：实盘下单路径还没有在真实撮合服务上跑过。建议使用只放小额资金的专用钱包，先观察几天。
 
@@ -85,12 +88,14 @@ Telegram 在模拟模式下也能独立工作。要收到新资金和新成交�
 | Telegram 指令或按钮 | 作用 |
 | --- | --- |
 | `/menu`、`/start` | 在输入框下方显示按钮：状态、暂停开仓、紧急停止 |
-| `/status`、按钮“状态” | 查询数据源、确认高度、暂停状态和策略仓位。数据源异常时列出名称和原因 |
+| `/status`、按钮“状态” | 查询数据源、确认高度、暂停状态和策略仓位。数据源异常时列出名称和原因，另列今日已自动恢复的短暂中断次数 |
 | `/pause`、`/stop_open` | 立即暂停开仓，保留风控减仓 |
 | `/emergency` | 立即冻结全部自动动作并报告剩余仓位 |
 | 按钮“暂停开仓”“紧急停止” | 先回复确认按钮。60 秒内点“确认暂停开仓”或“确认紧急停止”才执行，点“取消”放弃 |
 
 接收指令的程序启动时，会把 `/status`、`/pause`、`/emergency`、`/menu` 设为白名单聊天的指令菜单，在输入框旁的菜单按钮里选择，选中即执行，不再确认。按钮的确认只认同一个人在同一聊天里接着发的那条按钮或指令。群里的机器人默认开启隐私模式，可能收不到按钮发出的文字，群里请用指令。群里带机器人名的写法（如 `/pause@机器人名`）同样有效。只有用户和聊天同时在白名单内的直接消息才有效。没有远程恢复、开启实盘、导出凭据或资金操作。通知按事件和聊天分别持久化，收到 429 时遵守 retry_after，网络错误退避重试，永久错误标为 failed。紧急停止、余额和新号提醒优先于常规成交。若远端已收到消息但响应丢失，Telegram 无法保证严格只送达一次。
+
+数据源中断持续 30 秒才推送“不可用”，注明原因和已持续时长，恢复时再推送“已恢复”并注明中断时长。更短的中断只记录，按北京日计数，显示在 `/status`、`status` 命令和网页控制台里。时长由 `config.json` 的 `healthAlertMs` 设定，设为 0 则每次中断都立即推送。
 
 **历史快照提醒示例**
 
@@ -106,6 +111,12 @@ https://predict.fun/profile/0xea19c59a0f350a2ee314f99995a0d45885ed8188
 ## 接入只读数据
 
 在本地 `.env` 中设置 `FEED=network`、`BSC_RPC`（HTTPS）、`BSC_WSS`（WSS），并填写 `PREDICT_API_KEY`。使用 `docker compose up -d --force-recreate --wait` 加载。需要允许访问你选择的 BSC 节点、api.predict.fun、ws.predict.fun。Telegram 需要 api.telegram.org。
+
+- **多个节点**：`BSC_RPC` 和 `BSC_WSS` 各可填 1 至 4 个地址，用英文逗号分隔，例如 `BSC_RPC=https://bsc-rpc.publicnode.com,https://rpc-bsc.48.club`、`BSC_WSS=wss://bsc-rpc.publicnode.com,wss://rpc-bsc.48.club/ws/`。
+- **怎么切换**：先用第一个。HTTPS 节点出错、限流或还没看到所需区块时，同一请求立即改问下一个，之后一直用答上来的那个，直到它也出错。WebSocket 断开后改连下一个。
+- **链 ID 核对**：填了多个 HTTPS 节点时，每个节点先核对链 ID，不是 BSC 主网（56）的节点会被停用。
+- **只显示主机名**：状态、日志和提醒里只出现节点的主机名，不出现完整地址。地址里带 Key 时也不会泄露。
+
 
 - 只配 BSC 时可读取资金与归档日志。没有 Predict 凭证时，新地址保持待复核，禁止触发模拟开仓。配置后仍须等待确认快照、合约与市场参数、持仓核对、REST 对账和新鲜盘口。
 - `watchlist.json` 校验 13 个初始 Predict 账号、24 个资金或路径地址及 19 个外围地址，共 56 个唯一地址。original9 与 related3 共用一个模拟策略组，indirect1 仅观察。新发现账号默认永远只观察，不会改写名单或授权。
@@ -149,17 +160,18 @@ docker compose down
 ```sh
 cargo run --release -- web                # 浏览器打开 http://127.0.0.1:8787
 cargo run --release -- web --print-token  # 只显示访问令牌
-docker compose --profile web up -d --wait
+docker compose --profile web up -d --wait web  # 模拟盘账本，必须写服务名
 docker compose exec -T web predict-cluster web --print-token
+sudo bash live.sh web                     # 实盘账本，见上文“实盘”
 bash google-cloud.sh web-token            # 谷歌云：显示令牌
 bash google-cloud.sh web                  # 谷歌云：经 IAP 隧道转到本机 8787 端口
 ```
 
-- **页面**：总览页有现金、当日亏损、持仓、订单、当日风险额度、决策原因分布、延迟分位数、数据源（异常时附原因）和风控参数。另有决策（最新 200 条）、持仓与订单、提醒（最新 100 条）和集群页面。页面每 3 秒刷新当前标签，标签页在后台时暂停。
-- **令牌**：首次启动在数据目录生成 `web-token`，仅运行账号可读写。也可用 `WEB_TOKEN` 或 `WEB_TOKEN_FILE` 指定 16 至 256 个可见 ASCII 字符。所有接口都要令牌，令牌错误时延迟 1 秒才返回。浏览器只在当前标签页保存令牌。
-- **主机名**：只接受 `127.0.0.1`、`localhost`、`[::1]` 和 `--bind` 指定的具体 IP，用来防止外部网页借 DNS 重绑定访问控制台。经反向代理用域名访问时，把域名写入 `WEB_HOSTS`，多个用逗号分隔，不带端口。
+- **页面**：总览页有现金、当日亏损、持仓、订单、当日风险额度、决策原因分布、延迟分位数、数据源（异常时附原因，正常时附今日短暂中断次数）和风控参数。另有决策（最新 200 条）、持仓与订单、提醒（最新 100 条）和集群页面。页面每 3 秒刷新当前标签，标签页在后台时暂停。
+- **令牌**：首次启动在数据目录生成 `web-token`，仅运行账号可读写。也可用 `WEB_TOKEN` 或 `WEB_TOKEN_FILE` 指定 16 至 256 个可见 ASCII 字符。所有接口都要令牌，令牌错误时延迟 1 秒才返回。页面用 `X-Console-Token` 请求头发送令牌，脚本也可以用 `Authorization: Bearer`。两者都带时只看前者。浏览器只在当前标签页保存令牌。
+- **主机名**：只接受 `127.0.0.1`、`localhost`、`[::1]` 和 `--bind` 指定的具体 IP，用来防止外部网页借 DNS 重绑定访问控制台。经反向代理用域名访问时，把域名写入 `WEB_HOSTS`，多个用逗号分隔，不带端口。整个域名只接受 `.cloudshell.dev`，即 Cloud Shell 网页预览。这个域名下的名字只由谷歌分配，实盘控制台默认带上它。
 - **控制**：按钮只接受本页面发出的 JSON 请求。实盘账本不能在网页上解除暂停。出现链重组或订单未知时，网页也不能恢复。每次操作都写入审计记录并发出提醒。
-- **网络**：服务是明文 HTTP。不要把端口直接开放到公网，请经 SSH 隧道、内网或 HTTPS 反向代理访问。Compose 只把端口发布在宿主机本机。谷歌云的 `web` 操作需在装有 Google Cloud CLI 和浏览器的电脑上运行，经 Cloud Shell 网页预览访问未经测试。
+- **网络**：服务是明文 HTTP。不要把端口直接开放到公网，请经 SSH 隧道、内网或 HTTPS 反向代理访问。Compose 只把端口发布在宿主机本机。谷歌云的 `web` 操作需在装有 Google Cloud CLI 和浏览器的电脑上运行。经 Cloud Shell 网页预览访问实盘控制台的做法还没有实测。
 
 ## 测速与复盘
 
@@ -169,6 +181,7 @@ bash google-cloud.sh web                  # 谷歌云：经 IAP 隧道转到本�
 cargo run --release -- latency                # 本机，需要 BSC_RPC 和 BSC_WSS
 cargo run --release -- latency --seconds 300  # 可监听 10 至 600 秒
 docker compose exec -T bot predict-cluster latency
+sudo bash live.sh latency                     # 实盘：结果存入实盘账本
 bash google-cloud.sh latency                  # 谷歌云：在虚拟机上测
 ```
 
@@ -195,6 +208,7 @@ bash google-cloud.sh latency                  # 谷歌云：在虚拟机上测
 | expiry、bookAge、cutoff | 信号 3 秒、盘口 1 秒、收盘前 20 秒不开仓 |
 | reversals | 每期最多额外反手一次 |
 | blocks、auditBlocks、maxBlockRange | 确认深度、校验快照间隔、补漏区块范围上限 |
+| healthAlertMs | 数据源中断达到此时长才推送提醒，默认 30000 毫秒，0 为立即推送，最长 600000 |
 | hops、relaySeconds、relayFee、dust | 可追踪中转层数、每跳时限、最大扣费、最小转账 |
 | fanout、fanoutWindowSeconds | 默认 1800 秒内累计向 20 个不同地址转出，列为公共路径，跨重启保留 |
 

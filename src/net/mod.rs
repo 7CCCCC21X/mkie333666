@@ -12,9 +12,11 @@ use crate::{
     engine::Engine,
     monitor::Graph,
     protocol::{Book, Market},
-    units::{clip, now},
+    units::{beijing_day, clip, now},
 };
 use anyhow::{Result, ensure};
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -163,8 +165,11 @@ impl Network {
             .await
     }
     /// Records whether a source works and, when it does not, why: `Err` holds the reason,
-    /// empty when there is none. A change of state is logged and alerted. A new reason
-    /// while the source stays down replaces the stored one and is logged, not alerted.
+    /// empty when there is none. Every change of state is logged and audited at once.
+    /// Telegram hears of an outage only once it has lasted `health_alert_ms`, which
+    /// `outage_loop` checks, and of the recovery only after such an alert. Shorter outages
+    /// are counted per day for the status. A new reason while the source stays down
+    /// replaces the stored one and is logged, not alerted.
     async fn health_of(
         &self,
         source: &'static str,
@@ -172,6 +177,7 @@ impl Network {
     ) -> Result<()> {
         let ok = state.is_ok();
         let reason = state.err().map(|e| clip(&e, 160)).filter(|w| !w.is_empty());
+        let grace = self.cfg.health_alert_ms;
         self.db
             .atomic(move |c| {
                 let key = format!("health:{source}");
@@ -197,24 +203,112 @@ impl Network {
                     "health",
                     serde_json::json!({"source":source,"ok":ok,"why":reason}),
                 )?;
-                if !ok || previous == Some(false) {
+                let outage_key = format!("outage:{source}");
+                if !ok {
                     let note = match &reason {
-                        _ if ok => "已恢复".to_owned(),
                         Some(w) => format!("不可用：{w}。等待退避重试"),
                         None => "不可用，等待退避重试".to_owned(),
                     };
                     eprintln!("{source} {note}");
-                    db::emit(
-                        c,
-                        &format!("health:{source}:{t}"),
-                        "数据源状态",
-                        t,
-                        &format!("{source} {note}"),
-                    )?;
+                    let alerted = grace == 0;
+                    if alerted {
+                        let body = format!("{source} {note}");
+                        db::emit(c, &format!("health:{source}:{t}"), "数据源状态", t, &body)?;
+                    }
+                    return db::put(c, &outage_key, &Outage { since: t, alerted });
+                }
+                if previous.is_none() {
+                    return Ok(());
+                }
+                let outage = db::get::<Outage>(c, &outage_key)?;
+                c.execute("DELETE FROM kv WHERE key=?", [&outage_key])?;
+                let lasted =
+                    outage.map_or(String::new(), |o| format!("，中断 {}", lasted(t - o.since)));
+                if outage.is_none_or(|o| o.alerted) {
+                    eprintln!("{source} 已恢复{lasted}");
+                    let body = format!("{source} 已恢复{lasted}");
+                    db::emit(c, &format!("health:{source}:{t}"), "数据源状态", t, &body)?;
+                } else {
+                    let count = brief_outage(c, source, t)?;
+                    eprintln!("{source} 已恢复{lasted}，未到提醒时长，今日第 {count} 次");
                 }
                 Ok(())
             })
             .await
+    }
+    /// Sends the outage alerts that `health_of` holds back while an outage is short.
+    async fn outage_loop(&self) -> Result<()> {
+        let grace = self.cfg.health_alert_ms;
+        if grace == 0 {
+            return std::future::pending().await;
+        }
+        loop {
+            sleep(Duration::from_secs(2)).await;
+            self.db
+                .atomic(move |c| overdue_outages(c, grace, now()).map(drop))
+                .await?;
+        }
+    }
+}
+/// A source that is down, since when, and whether Telegram has been told.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct Outage {
+    since: i64,
+    alerted: bool,
+}
+/// Outages of one source that ended before they were alerted, on one Beijing day.
+#[derive(Serialize, Deserialize)]
+struct Brief {
+    day: i64,
+    count: u32,
+}
+fn brief_outage(c: &Connection, source: &str, t: i64) -> Result<u32> {
+    let key = format!("brief:{source}");
+    let day = beijing_day(t);
+    let count = db::get::<Brief>(c, &key)?
+        .filter(|b| b.day == day)
+        .map_or(0, |b| b.count)
+        .saturating_add(1);
+    db::put(c, &key, &Brief { day, count })?;
+    Ok(count)
+}
+/// Alerts, once, each outage that has lasted `grace` by time `t`. Returns how many.
+fn overdue_outages(c: &Connection, grace: i64, t: i64) -> Result<usize> {
+    let rows = c
+        .prepare_cached("SELECT key,value FROM kv WHERE key LIKE 'outage:%'")?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut sent = 0;
+    for (key, value) in rows {
+        let mut outage: Outage = serde_json::from_str(&value)?;
+        let source = &key["outage:".len()..];
+        if outage.alerted || t - outage.since < grace {
+            continue;
+        }
+        if db::get::<bool>(c, &format!("health:{source}"))? != Some(false) {
+            c.execute("DELETE FROM kv WHERE key=?", [&key])?;
+            continue;
+        }
+        let lasted = lasted(t - outage.since);
+        let note = match db::get::<String>(c, &format!("why:{source}"))? {
+            Some(w) => format!("不可用：{w}。已持续 {lasted}，等待退避重试"),
+            None => format!("不可用，已持续 {lasted}，等待退避重试"),
+        };
+        let id = format!("health:{source}:{}", outage.since);
+        db::emit(c, &id, "数据源状态", t, &format!("{source} {note}"))?;
+        outage.alerted = true;
+        db::put(c, &key, &outage)?;
+        sent += 1;
+    }
+    Ok(sent)
+}
+/// How long an outage lasted, as people read it.
+fn lasted(ms: i64) -> String {
+    let ms = ms.max(0);
+    match ms {
+        0..10_000 => format!("{:.1} 秒", ms as f64 / 1000.0),
+        10_000..60_000 => format!("{} 秒", ms / 1000),
+        _ => format!("{} 分 {} 秒", ms / 60_000, ms % 60_000 / 1000),
     }
 }
 async fn backoff(failures: &mut u32) {
@@ -262,6 +356,7 @@ impl Network {
             self.chain_loop(),
             self.mark_loop(),
             self.positions_loop(),
+            self.outage_loop(),
             self.predict_loop()
         )?;
         Ok(())

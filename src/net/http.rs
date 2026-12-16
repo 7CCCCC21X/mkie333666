@@ -6,25 +6,44 @@ use reqwest::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     sync::{
         Arc,
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicI64, AtomicU8, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 use tokio::time::sleep;
 use url::Url;
 
+/// At most this many nodes in `BSC_RPC` or in `BSC_WSS`.
+pub const MAX_NODES: usize = 4;
+/// A BSC HTTPS node, when it may be asked again after a rate limit, and whether it has
+/// shown that it serves BSC mainnet: 0 not yet, 1 yes, 2 another chain.
+struct Node {
+    url: Url,
+    next: AtomicI64,
+    chain: AtomicU8,
+}
 #[derive(Clone)]
 pub struct ReadClients {
     client: Client,
-    rpc: Url,
+    /// Asked in turn from `rpc_in_use`. A public endpoint balances requests across
+    /// backends that can be many blocks apart, so a node that fails, or has not seen a
+    /// block yet, hands the request to the next node. The node that answered is asked
+    /// first from then on.
+    rpc: Arc<[Node]>,
+    rpc_in_use: Arc<AtomicUsize>,
     api: Url,
-    pub(crate) bsc_ws: Url,
+    /// Tried in turn: a WebSocket session that fails moves on to the next node.
+    pub(crate) bsc_ws: Arc<[Url]>,
     pub(crate) predict_ws: Url,
     key: Option<HeaderValue>,
     next_rest: Arc<AtomicI64>,
-    next_rpc: Arc<AtomicI64>,
+}
+/// A node's host name, the only part of its address that is ever shown.
+pub(crate) fn host(u: &Url) -> String {
+    u.host_str().unwrap_or_default().to_owned()
 }
 pub fn client() -> Result<Client> {
     Ok(Client::builder()
@@ -37,18 +56,41 @@ pub fn client() -> Result<Client> {
         .timeout(Duration::from_secs(10))
         .build()?)
 }
-fn endpoint(key: &str, scheme: &str) -> Result<Url> {
+/// One node, or several separated by commas, the first preferred. Errors never repeat
+/// an address: it can carry an access key.
+fn endpoints(key: &str, scheme: &str) -> Result<Vec<Url>> {
     let text = secret(key)?.with_context(|| format!("请配置 {key}"))?;
-    let url = Url::parse(&text).map_err(|_| anyhow::anyhow!("{key} 地址无效"))?;
+    parse_endpoints(key, scheme, &text)
+}
+pub(crate) fn parse_endpoints(key: &str, scheme: &str, text: &str) -> Result<Vec<Url>> {
+    let mut urls = vec![];
+    // A full-width comma, as Chinese input methods type it, separates nodes as well.
+    for (i, part) in text
+        .split([',', '，'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .enumerate()
+    {
+        let url = Url::parse(part).map_err(|_| anyhow::anyhow!("{key} 第 {} 个地址无效", i + 1))?;
+        ensure!(
+            url.scheme() == scheme
+                && url.host_str().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.fragment().is_none(),
+            "{key} 须使用 {scheme} 且不能含 URL 用户名、密码或片段"
+        );
+        urls.push(url);
+    }
     ensure!(
-        url.scheme() == scheme
-            && url.host_str().is_some()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.fragment().is_none(),
-        "{key} 须使用 {scheme} 且不能含 URL 用户名、密码或片段"
+        (1..=MAX_NODES).contains(&urls.len()),
+        "{key} 须填 1 至 {MAX_NODES} 个地址，用英文逗号分隔"
     );
-    Ok(url)
+    ensure!(
+        urls.iter().collect::<BTreeSet<_>>().len() == urls.len(),
+        "{key} 有重复的地址"
+    );
+    Ok(urls)
 }
 async fn throttle(next: &AtomicI64) {
     loop {
@@ -106,8 +148,8 @@ impl ReadClients {
             .transpose()
             .map_err(|_| anyhow::anyhow!("Predict API Key 格式无效"))?;
         let mut clients = Self::new(
-            endpoint("BSC_RPC", "https")?,
-            endpoint("BSC_WSS", "wss")?,
+            endpoints("BSC_RPC", "https")?,
+            endpoints("BSC_WSS", "wss")?,
             key,
         )?;
         if let Some(k) = &mut clients.key {
@@ -115,31 +157,47 @@ impl ReadClients {
         }
         Ok(clients)
     }
-    fn new(rpc: Url, bsc_ws: Url, key: Option<HeaderValue>) -> Result<Self> {
+    fn new(rpc: Vec<Url>, bsc_ws: Vec<Url>, key: Option<HeaderValue>) -> Result<Self> {
+        ensure!(!rpc.is_empty() && !bsc_ws.is_empty(), "缺少 BSC 节点");
         Ok(Self {
             client: client()?,
-            rpc,
+            rpc: rpc
+                .into_iter()
+                .map(|url| Node {
+                    url,
+                    next: AtomicI64::new(0),
+                    chain: AtomicU8::new(0),
+                })
+                .collect(),
+            rpc_in_use: Arc::default(),
             api: "https://api.predict.fun/v1/".parse()?,
-            bsc_ws,
+            bsc_ws: bsc_ws.into(),
             predict_ws: "wss://ws.predict.fun/ws".parse()?,
             key,
             next_rest: Arc::new(AtomicI64::new(0)),
-            next_rpc: Arc::new(AtomicI64::new(0)),
         })
     }
     #[cfg(test)]
     pub(crate) fn local(url: Url, ws: Url) -> Result<Self> {
+        Self::local_nodes(vec![url], vec![ws])
+    }
+    /// Several loopback nodes, for the failover tests.
+    #[cfg(test)]
+    pub(crate) fn local_nodes(rpc: Vec<Url>, ws: Vec<Url>) -> Result<Self> {
         ensure!(
-            url.host_str() == Some("127.0.0.1") && ws.host_str() == Some("127.0.0.1"),
+            !rpc.is_empty()
+                && !ws.is_empty()
+                && rpc
+                    .iter()
+                    .chain(&ws)
+                    .all(|u| u.host_str() == Some("127.0.0.1")),
             "仅限回环测试"
         );
-        let mut c = Self::new(
-            url.clone(),
-            ws.clone(),
-            Some(HeaderValue::from_static("local-only")),
-        )?;
-        c.api = url.join("v1/")?;
-        c.predict_ws = ws;
+        let api = rpc[0].join("v1/")?;
+        let predict_ws = ws[0].clone();
+        let mut c = Self::new(rpc, ws, Some(HeaderValue::from_static("local-only")))?;
+        c.api = api;
+        c.predict_ws = predict_ws;
         Ok(c)
     }
     pub fn has_api(&self) -> bool {
@@ -150,9 +208,11 @@ impl ReadClients {
         super::socket::connect(self.predict_ws.clone(), true, self.key.as_ref()).await
     }
     /// Host names only. A node URL can carry an access key in its path or query.
+    /// Several nodes are listed in order, separated by commas.
     pub(crate) fn hosts(&self) -> Value {
-        let host = |u: &Url| u.host_str().unwrap_or_default().to_owned();
-        json!({"rpc":host(&self.rpc),"wss":host(&self.bsc_ws),"api":host(&self.api)})
+        let rpc = self.rpc.iter().map(|n| host(&n.url)).collect::<Vec<_>>();
+        let wss = self.bsc_ws.iter().map(host).collect::<Vec<_>>();
+        json!({"rpc":rpc.join(","),"wss":wss.join(","),"api":host(&self.api)})
     }
     /// One HTTPS round trip to the Predict API, for the latency test. Any HTTP answer
     /// counts. Without a key the API answers 401 over the same network path.
@@ -189,6 +249,9 @@ impl ReadClients {
             .with_context(|| format!("RPC {method} 返回空或不匹配的结果"))
     }
     /// Like `rpc`, but a null result is `None`, as for a block the node has not seen yet.
+    /// With several nodes, a node that fails or answers null passes the request on.
+    /// `None` means no node had the data and at least one answered. Otherwise the first
+    /// node's error is returned, with its host name.
     pub async fn rpc_opt(&self, method: &str, params: Value) -> Result<Option<Value>> {
         ensure!(
             matches!(
@@ -202,19 +265,107 @@ impl ReadClients {
             ),
             "不支持的 RPC 方法"
         );
-        throttle(&self.next_rpc).await;
+        let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+        let count = self.rpc.len();
+        let first = self.rpc_in_use.load(Ordering::Relaxed) % count;
+        let (mut empty, mut failure) = (false, None::<anyhow::Error>);
+        for step in 0..count {
+            let i = (first + step) % count;
+            let node = &self.rpc[i];
+            // With other nodes to ask, one waiting out a rate limit is passed over, never
+            // waited for. A single node is waited for, as before.
+            if count > 1 && node.next.load(Ordering::Relaxed) > now() {
+                failure.get_or_insert_with(|| anyhow::anyhow!("节点限流中"));
+                continue;
+            }
+            let answer = self.ask(node, method, &body).await;
+            let answer = if count > 1 {
+                answer.map_err(|e| anyhow::anyhow!("{e:#}（{}）", host(&node.url)))
+            } else {
+                answer
+            };
+            match answer {
+                Ok(Some(v)) => {
+                    if i != first {
+                        self.rpc_in_use.store(i, Ordering::Relaxed);
+                        let why = failure.as_ref().map_or_else(
+                            || format!("{} 未见数据", host(&self.rpc[first].url)),
+                            |e| format!("{e:#}"),
+                        );
+                        eprintln!("BSC RPC 改用 {}：{why}", host(&node.url));
+                    }
+                    return Ok(Some(v));
+                }
+                Ok(None) => empty = true,
+                Err(e) => {
+                    failure.get_or_insert(e);
+                }
+            }
+        }
+        if empty {
+            return Ok(None);
+        }
+        Err(failure.unwrap_or_else(|| anyhow::anyhow!("BSC 节点请求失败")))
+    }
+    /// One JSON-RPC call to one node. With several nodes, a node answers nothing else until
+    /// it has shown that it serves BSC mainnet: data from another chain must never mix
+    /// with the others. A single node is checked once at startup by `check_chain`.
+    async fn ask(&self, node: &Node, method: &str, body: &Value) -> Result<Option<Value>> {
+        if self.rpc.len() == 1 {
+            return self.send(node, method, body).await;
+        }
+        match node.chain.load(Ordering::Relaxed) {
+            1 => {}
+            2 => bail!("节点不是 BSC 主网，已停用"),
+            _ if method == "eth_chainId" => {}
+            _ => {
+                let id = json!({"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]});
+                let chain = self
+                    .send(node, "eth_chainId", &id)
+                    .await?
+                    .context("RPC eth_chainId 返回空或不匹配的结果")?;
+                self.settle_chain(node, &chain)?;
+            }
+        }
+        let result = self.send(node, method, body).await?;
+        if method == "eth_chainId"
+            && let Some(chain) = &result
+        {
+            self.settle_chain(node, chain)?;
+        }
+        Ok(result)
+    }
+    fn settle_chain(&self, node: &Node, chain: &Value) -> Result<()> {
+        let id = crate::protocol::scalar(chain)
+            .ok()
+            .and_then(|s| crate::units::hex_height(&s).ok());
+        match id {
+            Some(56) => {
+                node.chain.store(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Some(_) => {
+                node.chain.store(2, Ordering::Relaxed);
+                eprintln!("BSC RPC 节点 {} 不是 BSC 主网，已停用", host(&node.url));
+                bail!("节点不是 BSC 主网，已停用")
+            }
+            None => bail!("RPC eth_chainId 返回空或不匹配的结果"),
+        }
+    }
+    async fn send(&self, node: &Node, method: &str, body: &Value) -> Result<Option<Value>> {
+        throttle(&node.next).await;
         let res = self
             .client
-            .post(self.rpc.clone())
-            .json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
+            .post(node.url.clone())
+            .json(body)
             .send()
             .await
             .map_err(|_| anyhow::anyhow!("BSC 节点请求失败"))?;
-        backoff(&res, &self.next_rpc);
+        backoff(&res, &node.next);
         let mut data = payload(res).await?;
         if let Some(code) = data["error"]["code"].as_i64() {
             if matches!(code, 429 | -32005) {
-                self.next_rpc.fetch_max(now() + 3000, Ordering::Relaxed);
+                node.next.fetch_max(now() + 3000, Ordering::Relaxed);
             }
             bail!("RPC {method} 错误 {code}")
         }

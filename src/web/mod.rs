@@ -71,6 +71,10 @@ const ALERTS: usize = 100;
 const LATENCY_RUNS: usize = 30;
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const LOOPBACK: [&str; 3] = ["127.0.0.1", "localhost", "[::1]"];
+/// Cloud Shell's web preview serves a port under a per-user name in this domain. Only Google
+/// assigns those names, so allowing the whole domain cannot open the door to DNS rebinding.
+/// It is the one domain `WEB_HOSTS` accepts as a whole, written with its leading dot.
+pub const CLOUD_SHELL: &str = ".cloudshell.dev";
 
 /// The access token, from WEB_TOKEN or WEB_TOKEN_FILE when either is set. Otherwise a random
 /// token kept in the data directory, readable by the bot's account only. The path is returned
@@ -147,13 +151,21 @@ fn check_token(token: &str, source: &str) -> Result<()> {
 }
 
 /// Host names besides the loopback ones under which the console may be reached, such as the
-/// name of a reverse proxy. Comma-separated, without a port.
+/// name of a reverse proxy. Comma-separated, without a port. `.cloudshell.dev` allows every
+/// name in that domain, for Cloud Shell's web preview.
 pub fn extra_hosts(text: &str) -> Result<Vec<String>> {
     text.split(',')
         .map(str::trim)
         .filter(|h| !h.is_empty())
         .map(|h| {
             let host = h.to_ascii_lowercase();
+            if host.starts_with('.') {
+                ensure!(
+                    host == CLOUD_SHELL,
+                    "WEB_HOSTS 里整个域名只接受 {CLOUD_SHELL}"
+                );
+                return Ok(host);
+            }
             ensure!(
                 host.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"-.:[]".contains(&b))
@@ -248,15 +260,28 @@ impl App {
         !value.contains('@')
             && value.parse::<Authority>().is_ok_and(|a| {
                 let host = a.host().to_ascii_lowercase();
-                self.hosts.contains(&host)
+                self.hosts.iter().any(|allowed| {
+                    *allowed == host
+                        || (allowed == CLOUD_SHELL
+                            && host
+                                .strip_suffix(CLOUD_SHELL)
+                                .is_some_and(|name| !name.is_empty() && !name.ends_with('.')))
+                })
             })
     }
+    /// The page sends the token in a header of its own, which a proxy in front, such as
+    /// Cloud Shell's web preview, has no reason to read or replace. Without that header,
+    /// `Authorization: Bearer` is accepted, for scripts.
     fn authorized(&self, h: &HeaderMap) -> bool {
-        match single(h, &header::AUTHORIZATION) {
-            Ok(Some(value)) => value.split_once(' ').is_some_and(|(scheme, token)| {
-                scheme.eq_ignore_ascii_case("bearer") && self.token.accepts(token.as_bytes())
-            }),
-            _ => false,
+        match single(h, &HeaderName::from_static("x-console-token")) {
+            Ok(Some(token)) => self.token.accepts(token.as_bytes()),
+            Ok(None) => match single(h, &header::AUTHORIZATION) {
+                Ok(Some(value)) => value.split_once(' ').is_some_and(|(scheme, token)| {
+                    scheme.eq_ignore_ascii_case("bearer") && self.token.accepts(token.as_bytes())
+                }),
+                _ => false,
+            },
+            Err(()) => false,
         }
     }
     /// Checks that apply to every request. `None` lets the request through.

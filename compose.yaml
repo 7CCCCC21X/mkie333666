@@ -28,7 +28,8 @@ services:
       timeout: 5s
       retries: 3
       start_period: 5s
-  # Optional web console: docker compose --profile web up -d. Published on this host's loopback only.
+  # Optional paper web console, started by name: docker compose --profile web up -d web.
+  # Published on this host's loopback only.
   web:
     build: .
     profiles: [web]
@@ -93,6 +94,45 @@ services:
       timeout: 5s
       retries: 3
       start_period: 5s
+  # Live web console, only when started by name: sudo bash live.sh web
+  # The same image as live, reading and pausing the live ledger. It never gets the key:
+  # of /etc/predict-live only the risk file is mounted, which the live settings need.
+  # Published on this host's loopback only. console.sh reaches it from Cloud Shell.
+  live-web:
+    build:
+      context: .
+      args:
+        FEATURES: exchange
+    profiles: [live-web]
+    restart: unless-stopped
+    user: "0:0"
+    command: ["web", "--bind", "0.0.0.0:8787"]
+    environment:
+      MODE: live
+      FEED: network
+      DATA_DIR: /live
+      LIVE_RISK_FILE: /run/predict-live/risk.json
+      EXECUTION_ADDRESS: ${EXECUTION_ADDRESS:-}
+      LIVE_CONFIRM: ${LIVE_CONFIRM:-}
+      LIVE_ALLOWLIST: ${LIVE_ALLOWLIST:-}
+      # Cloud Shell's web preview. Only Google assigns names in this domain.
+      WEB_HOSTS: .cloudshell.dev
+    ports:
+      - "127.0.0.1:8788:8787"
+    volumes:
+      - live-data:/live
+      # Never create the path: a missing file would become a directory and break setup.
+      - type: bind
+        source: /etc/predict-live/risk.json
+        target: /run/predict-live/risk.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - ./config.json:/app/config.json:ro
+      - ./markets.json:/app/markets.json:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
 volumes:
   bot-data:
   live-data:

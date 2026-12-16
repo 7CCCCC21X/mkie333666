@@ -1,5 +1,9 @@
 //! One confirmed cursor for USDT and backfill. Only new, contiguous WS fills are eligible to trade.
-use super::{Network, backoff, http::ReadClients, socket};
+use super::{
+    Network, backoff,
+    http::{ReadClients, host},
+    socket,
+};
 use crate::{
     config::{EXCHANGES, USDT},
     db,
@@ -483,8 +487,8 @@ impl Network {
                     }
                     tokio::select! {_=self.wake.notified()=>{},_=sleep(Duration::from_millis(self.cfg.poll_ms))=>{}}
                 }
-                Err(_) => {
-                    self.health("BSC RPC", false).await?;
+                Err(e) => {
+                    self.health_of("BSC RPC", Err(format!("{e:#}"))).await?;
                     size = (size / 2).max(1);
                     backoff(&mut failures).await;
                 }
@@ -598,8 +602,8 @@ impl Network {
     }
     /// A reconnect is an epoch boundary. Do not act until the confirmed scanner
     /// has reached the block at which subscriptions were established.
-    pub(super) async fn chain_session(&self) -> Result<()> {
-        let mut ws = socket::connect(self.http.bsc_ws.clone(), false, None).await?;
+    pub(super) async fn chain_session(&self, node: usize) -> Result<()> {
+        let mut ws = socket::connect(self.http.bsc_ws[node].clone(), false, None).await?;
         socket::send(
             &mut ws,
             json!({"id":1,"method":"eth_chainId","params":[],"jsonrpc":"2.0"}),
@@ -691,7 +695,9 @@ impl Network {
             {
                 continue;
             }
-            let mut log = serde_json::from_value::<Log>(message["params"]["result"].clone())?;
+            // PublicNode pushes an empty result when it drops a subscription. Reconnect.
+            let mut log = serde_json::from_value::<Log>(message["params"]["result"].clone())
+                .map_err(|_| anyhow::anyhow!("订阅推送的日志无效"))?;
             if log.removed {
                 self.reorg().await?;
                 bail!("订阅发现已撤销日志")
@@ -751,15 +757,26 @@ impl Network {
             }
         }
     }
+    /// With several WebSocket nodes, a session that fails hands over to the next one.
     pub async fn chain_loop(&self) -> Result<()> {
-        let mut failures = 0;
+        let nodes = self.http.bsc_ws.len();
+        let (mut failures, mut node) = (0, 0);
         loop {
             let started = tokio::time::Instant::now();
-            if self.chain_session().await.is_ok() {
+            let Err(e) = self.chain_session(node).await else {
                 failures = 0;
                 continue;
+            };
+            let why = if nodes > 1 {
+                format!("{e:#}（{}）", host(&self.http.bsc_ws[node]))
+            } else {
+                format!("{e:#}")
+            };
+            self.health_of("BSC WS", Err(why)).await?;
+            if nodes > 1 {
+                node = (node + 1) % nodes;
+                eprintln!("BSC WS 改用 {}", host(&self.http.bsc_ws[node]));
             }
-            self.health("BSC WS", false).await?;
             if started.elapsed() > Duration::from_secs(30) {
                 failures = 0
             }

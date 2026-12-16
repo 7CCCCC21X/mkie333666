@@ -96,18 +96,26 @@ pub async fn connect(
         opts,
     )?)
 }
+// Library errors are English and can carry links. The reason shown to people says
+// what happened in Chinese. The caller adds which node it was.
 pub async fn send(ws: &mut Socket, v: Value) -> Result<()> {
-    timeout(Duration::from_secs(5), ws.send(Frame::text(v.to_string()))).await??;
+    timeout(Duration::from_secs(5), ws.send(Frame::text(v.to_string())))
+        .await
+        .map_err(|_| anyhow::anyhow!("WebSocket 发送超时"))?
+        .map_err(|_| anyhow::anyhow!("WebSocket 连接断开"))?;
     Ok(())
 }
 pub async fn next(ws: &mut Socket) -> Result<Value> {
     let mut pinged = false;
     loop {
         let frame = match timeout(Duration::from_secs(15), ws.next_frame()).await {
-            Ok(f) => f?,
+            Ok(f) => f.map_err(|_| anyhow::anyhow!("WebSocket 连接断开"))?,
             Err(_) if !pinged => {
                 pinged = true;
-                timeout(Duration::from_secs(5), ws.send(Frame::ping(Vec::new()))).await??;
+                timeout(Duration::from_secs(5), ws.send(Frame::ping(Vec::new())))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("WebSocket 心跳超时"))?
+                    .map_err(|_| anyhow::anyhow!("WebSocket 连接断开"))?;
                 continue;
             }
             Err(_) => anyhow::bail!("WebSocket 心跳超时"),

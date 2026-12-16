@@ -133,9 +133,11 @@
 
   // ---------- server ----------
   async function api(path, method = 'GET') {
+    // Same-origin cookies are only ever a proxy's own login, such as Cloud Shell's web
+    // preview, which refuses requests without it. The console itself reads only the token.
     const init = {
-      method, cache: 'no-store', credentials: 'omit', redirect: 'error',
-      headers: { Authorization: 'Bearer ' + token },
+      method, cache: 'no-store', credentials: 'same-origin', redirect: 'error',
+      headers: { 'X-Console-Token': token },
     };
     if (method === 'POST') {
       init.headers['Content-Type'] = 'application/json';
@@ -283,7 +285,9 @@
       if (k.startsWith('health:')) {
         const name = k.slice(7);
         const why = typeof o.sources['why:' + name] === 'string' ? '：' + o.sources['why:' + name] : '';
-        items.push(h('li', null, v === true ? chip('good', name + ' 正常') : chip('critical', name + ' 不可用' + why)));
+        const brief = o.sources['brief:' + name];
+        const back = typeof brief === 'number' && brief > 0 ? '（今日短暂中断 ' + brief + ' 次，已自动恢复）' : '';
+        items.push(h('li', null, v === true ? chip('good', name + ' 正常' + back) : chip('critical', name + ' 不可用' + why)));
       } else if (k.startsWith('lock:') && v === true) {
         items.push(h('li', null, chip('serious', '市场 ' + k.slice(5) + ' 已冻结')));
       }

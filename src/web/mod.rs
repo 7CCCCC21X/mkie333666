@@ -67,6 +67,8 @@ const DRAIN: Duration = Duration::from_secs(5);
 const DENIED: Duration = Duration::from_secs(1);
 const DECISIONS: usize = 200;
 const ALERTS: usize = 100;
+/// Saved latency tests shown on the console.
+const LATENCY_RUNS: usize = 30;
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const LOOPBACK: [&str; 3] = ["127.0.0.1", "localhost", "[::1]"];
 
@@ -194,6 +196,7 @@ enum View {
     Decisions,
     Alerts,
     Watch,
+    Latency,
 }
 type Reply = Response<Full<Bytes>>;
 
@@ -339,6 +342,7 @@ impl App {
             "/api/decisions" => View::Decisions,
             "/api/alerts" => View::Alerts,
             "/api/watch" => View::Watch,
+            "/api/latency" => View::Latency,
             _ => {
                 let action = match path.as_str() {
                     "/api/control/pause" => Control::Pause,
@@ -364,6 +368,7 @@ impl App {
                 View::Decisions => report::decisions(&c, &app.w, DECISIONS),
                 View::Alerts => report::alerts(&c, ALERTS),
                 View::Watch => report::watch(&c, &app.cfg, &app.w, app.live),
+                View::Latency => report::latency(&c, &app.w, LATENCY_RUNS, DECISIONS),
             }
         })
         .await??;

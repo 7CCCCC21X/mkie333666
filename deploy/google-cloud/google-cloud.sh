@@ -12,6 +12,7 @@ bash google-cloud.sh ACTION --project PROJECT_ID [--zone asia-southeast1-b] [--n
   create      新建专用网络、IAP 规则、收费虚拟机和持久磁盘，随后安装
   deploy      在指定的现有虚拟机上安装或升级，不创建虚拟机
   status | health | logs | watch | balances | alerts | replay | compare | tg-test | tg-chats
+  latency     在虚拟机上测速约 1 分钟：出块到下单各阶段耗时，结果存入账本供网页“测速”页复盘
   start | stop | restart | pause | resume | emergency | rollback | shell
   web         经 IAP 隧道把虚拟机上的网页控制台转到本机 http://127.0.0.1:8787
   web-token   显示网页控制台的访问令牌
@@ -37,7 +38,7 @@ while (($#)); do
 done
 case "$action" in
   help|--help|-h) usage; exit 0 ;;
-  plan|check|create|deploy|status|health|logs|watch|balances|alerts|replay|compare|tg-test|tg-chats|start|stop|restart|pause|resume|emergency|rollback|shell|web|web-token) ;;
+  plan|check|create|deploy|status|health|logs|watch|balances|alerts|replay|compare|tg-test|tg-chats|latency|start|stop|restart|pause|resume|emergency|rollback|shell|web|web-token) ;;
   *) usage >&2; exit 2 ;;
 esac
 [[ $project =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]] || die '请用 --project 指定 Google Cloud 项目 ID'

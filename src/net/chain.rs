@@ -28,7 +28,40 @@ fn height(n: u64) -> String {
     format!("0x{n:x}")
 }
 /// Waits between asks for an announced block the HTTPS node has not seen yet, 620 ms in all.
-const ANNOUNCED_RETRY_MS: [u64; 5] = [20, 40, 80, 160, 320];
+pub(super) const ANNOUNCED_RETRY_MS: [u64; 5] = [20, 40, 80, 160, 320];
+/// Block time to the millisecond. Since BEP-520 a BSC header keeps the millisecond
+/// part of its timestamp in `mixHash`. Any other value there means whole seconds.
+pub(super) fn block_ms(r: &Value, seconds: u64) -> i64 {
+    let millis = r["mixHash"]
+        .as_str()
+        .and_then(|h| h.strip_prefix("0x"))
+        .filter(|h| h.len() == 64 && h[..61].bytes().all(|b| b == b'0'))
+        .and_then(|h| u16::from_str_radix(&h[61..], 16).ok())
+        .filter(|ms| *ms < 1000)
+        .unwrap_or(0);
+    seconds as i64 * 1000 + i64::from(millis)
+}
+/// The header of a block that a WebSocket log has just announced.
+#[derive(Debug)]
+pub(super) struct Announced {
+    pub head: Head,
+    /// Block time to the millisecond, see `block_ms`. `head.time` keeps whole seconds.
+    pub block_ms: i64,
+    /// Local time once the header had been checked.
+    pub ready_ms: i64,
+    /// Asks that came back empty because the HTTPS node had not seen the block yet.
+    pub misses: u32,
+}
+/// When one realtime log reached the bot, kept with the decision for later review.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Seen {
+    /// Local time the WebSocket message arrived.
+    pub at: i64,
+    /// Block time to the millisecond.
+    pub block_ms: i64,
+    /// Local time the block header had been checked, never before `at`.
+    pub header_ms: i64,
+}
 impl ReadClients {
     pub async fn check_chain(&self) -> Result<()> {
         ensure!(
@@ -47,6 +80,10 @@ impl ReadClients {
     }
     /// `None` while the node has not seen block `n` yet.
     async fn header_opt(&self, n: u64) -> Result<Option<Head>> {
+        Ok(self.header_timed(n).await?.map(|(head, _)| head))
+    }
+    /// Like `header_opt`, with the block time to the millisecond.
+    async fn header_timed(&self, n: u64) -> Result<Option<(Head, i64)>> {
         let Some(r) = self
             .rpc_opt("eth_getBlockByNumber", json!([height(n), false]))
             .await?
@@ -60,11 +97,40 @@ impl ReadClients {
         );
         let time = hex_height(&scalar(&r["timestamp"])?)?;
         ensure!(time < 100_000_000_000, "区块时间错误");
-        Ok(Some(Head {
+        let head = Head {
             height: n,
             hash,
             time: time as i64 * 1000,
-        }))
+        };
+        Ok(Some((head, block_ms(&r, time))))
+    }
+    /// The HTTPS node can be a moment behind the WebSocket. Giving up at once would end
+    /// the session, and the fills of this block would only come back as history, too
+    /// late to copy.
+    pub(super) async fn announced(&self, n: u64) -> Result<Announced> {
+        let mut misses = 0;
+        for wait in ANNOUNCED_RETRY_MS {
+            if let Some((head, block_ms)) = self.header_timed(n).await? {
+                return Ok(Announced {
+                    head,
+                    block_ms,
+                    ready_ms: now(),
+                    misses,
+                });
+            }
+            misses += 1;
+            sleep(Duration::from_millis(wait)).await;
+        }
+        let (head, block_ms) = self
+            .header_timed(n)
+            .await?
+            .context("RPC eth_getBlockByNumber 返回空或不匹配的结果")?;
+        Ok(Announced {
+            head,
+            block_ms,
+            ready_ms: now(),
+            misses,
+        })
     }
     pub(super) async fn balance(&self, a: &str, n: u64) -> Result<Amount> {
         let selector = format!("0x70a08231{}", &topic_address(&address(a)?)[2..]);
@@ -428,7 +494,7 @@ impl Network {
 }
 
 impl Network {
-    async fn flush_burst(&self, pending: &mut Vec<(Log, i64)>) -> Result<()> {
+    async fn flush_burst(&self, pending: &mut Vec<(Log, Seen)>) -> Result<()> {
         if pending.is_empty() {
             return Ok(());
         }
@@ -440,10 +506,12 @@ impl Network {
         }
         Ok(())
     }
-    async fn realtime(&self, events: Vec<(Log, i64)>) -> Result<()> {
+    async fn realtime(&self, events: Vec<(Log, Seen)>) -> Result<()> {
         let Some((log, _)) = events.first() else {
             return Ok(());
         };
+        // Handed to the writer. After a sell's collection window, or at once for a buy.
+        let flushed = now();
         let owner = log.owner()?;
         let cache = self.cache.read().await;
         if !cache.targets.contains(&owner) {
@@ -461,8 +529,8 @@ impl Network {
             return self
                 .db
                 .atomic(move |c| {
-                    for (log, observed) in events {
-                        engine.unmapped(c, &log, observed)?;
+                    for (log, seen) in events {
+                        engine.unmapped(c, &log, seen.at)?;
                     }
                     Ok(())
                 })
@@ -480,7 +548,8 @@ impl Network {
                 }
                 let checkpoint = db::get::<Head>(c, "head")?.context("尚无基线")?;
                 let mut rows = Vec::with_capacity(events.len());
-                for (log, observed) in events {
+                let mut first: Option<Seen> = None;
+                for (log, seen) in events {
                     let f = log.decode(&m)?;
                     ensure!(f.wallet == owner, "合并记录钱包不一致");
                     if f.block <= checkpoint.height {
@@ -494,7 +563,22 @@ impl Network {
                     ensure!(hex(&block_hash, 32), "非法区块哈希");
                     c.prepare_cached("INSERT OR IGNORE INTO provisional VALUES(?,?,?)")?
                         .execute(rusqlite::params![f.id, f.block as i64, block_hash])?;
-                    rows.push((f, log, observed));
+                    first.get_or_insert(seen);
+                    rows.push((f, log, seen.at));
+                }
+                // One decision covers the whole burst and takes the id of one of its fills.
+                // Each fill gets the stages of the first, the log the decision counts from.
+                if let Some(first) = first {
+                    let mut timing =
+                        c.prepare_cached("INSERT OR IGNORE INTO timings VALUES(?,?,?,?)")?;
+                    for (f, _, _) in &rows {
+                        timing.execute(rusqlite::params![
+                            f.id,
+                            first.block_ms,
+                            first.header_ms,
+                            flushed
+                        ])?;
+                    }
                 }
                 let t = now();
                 let recent = |ms: i64| (0..=engine.cfg.reconcile_ms).contains(&(t - ms));
@@ -574,8 +658,8 @@ impl Network {
         let start = self.http.tip().await?;
         self.wake.notify_one();
         self.health("BSC WS", true).await?;
-        let mut prev: Option<Head> = None;
-        let mut burst: Vec<(Log, i64)> = Vec::new();
+        let mut prev: Option<Announced> = None;
+        let mut burst: Vec<(Log, Seen)> = Vec::new();
         let mut deadline = tokio::time::Instant::now();
         let mut refresh = interval(Duration::from_secs(10));
         refresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -623,10 +707,11 @@ impl Network {
             if n <= start {
                 continue;
             }
-            if prev.as_ref().is_none_or(|b| b.height != n) {
-                prev = Some(self.announced(n).await?);
+            if prev.as_ref().is_none_or(|b| b.head.height != n) {
+                prev = Some(self.http.announced(n).await?);
             }
-            let head = prev.as_ref().unwrap();
+            let block = prev.as_ref().unwrap();
+            let head = &block.head;
             if !log
                 .block_hash
                 .as_ref()
@@ -644,8 +729,8 @@ impl Network {
                     || log.topics[1] != first.topics[1]
                     || log.topics[2] != first.topics[2]
                     || log.address != first.address
-                    || seen < *arrival
-                    || seen - arrival > self.cfg.sell_batch_ms as i64
+                    || seen < arrival.at
+                    || seen - arrival.at > self.cfg.sell_batch_ms as i64
                     || burst.len() >= 4096)
             {
                 self.flush_burst(&mut burst).await?;
@@ -655,23 +740,16 @@ impl Network {
                     (self.cfg.sell_batch_ms as i64 - (now() - seen).max(0)).max(0) as u64;
                 deadline = tokio::time::Instant::now() + Duration::from_millis(remaining);
             }
-            burst.push((log, seen));
+            let stages = Seen {
+                at: seen,
+                block_ms: block.block_ms,
+                header_ms: block.ready_ms.max(seen),
+            };
+            burst.push((log, stages));
             if !sale || tokio::time::Instant::now() >= deadline {
                 self.flush_burst(&mut burst).await?;
             }
         }
-    }
-    /// The header of a block that a WebSocket log has just announced. The HTTPS node can
-    /// be a moment behind. Giving up at once would end the session, and the fills of this
-    /// block would only come back as history, too late to copy.
-    pub(super) async fn announced(&self, n: u64) -> Result<Head> {
-        for wait in ANNOUNCED_RETRY_MS {
-            if let Some(head) = self.http.header_opt(n).await? {
-                return Ok(head);
-            }
-            sleep(Duration::from_millis(wait)).await;
-        }
-        self.http.header(n).await
     }
     pub async fn chain_loop(&self) -> Result<()> {
         let mut failures = 0;

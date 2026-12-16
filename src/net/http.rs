@@ -145,6 +145,40 @@ impl ReadClients {
     pub fn has_api(&self) -> bool {
         self.key.is_some()
     }
+    /// Host names only. A node URL can carry an access key in its path or query.
+    pub(crate) fn hosts(&self) -> Value {
+        let host = |u: &Url| u.host_str().unwrap_or_default().to_owned();
+        json!({"rpc":host(&self.rpc),"wss":host(&self.bsc_ws),"api":host(&self.api)})
+    }
+    /// One HTTPS round trip to the Predict API, for the latency test. Any HTTP answer
+    /// counts. Without a key the API answers 401 over the same network path.
+    pub(crate) async fn api_round_trip(&self) -> Result<(u16, Duration)> {
+        throttle(&self.next_rest).await;
+        let mut ask = self
+            .client
+            .get(self.api.join("markets")?)
+            .query(&[("first", "1")]);
+        if let Some(key) = &self.key {
+            ask = ask.header("x-api-key", key.clone());
+        }
+        let started = std::time::Instant::now();
+        let mut res = ask
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("Predict 接口请求失败"))?;
+        backoff(&res, &self.next_rest);
+        // The answer has to arrive in full, as an order acknowledgement would.
+        let mut size = 0;
+        while let Some(b) = res
+            .chunk()
+            .await
+            .map_err(|_| anyhow::anyhow!("响应读取失败"))?
+        {
+            size += b.len();
+            ensure!(size <= 1024 * 1024, "响应过大");
+        }
+        Ok((res.status().as_u16(), started.elapsed()))
+    }
     pub async fn rpc(&self, method: &str, params: Value) -> Result<Value> {
         self.rpc_opt(method, params)
             .await?

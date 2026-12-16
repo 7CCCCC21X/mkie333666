@@ -2,6 +2,7 @@
 #[cfg(feature = "exchange")]
 pub mod exchange;
 pub mod http;
+pub mod latency;
 pub mod socket;
 
 use self::http::ReadClients;

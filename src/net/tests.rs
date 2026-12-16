@@ -123,8 +123,10 @@ pub(super) fn market() -> Result<Market> {
 pub(super) fn amount(v: &str) -> Amount {
     v.parse().unwrap()
 }
+/// A header as BSC serves it since BEP-520, with the milliseconds of `t` in mixHash.
 pub(super) fn block(n: u64, t: i64) -> Value {
-    json!({"number":format!("0x{n:x}"),"hash":keccak(n.to_string()),"timestamp":format!("0x{:x}",t/1000)})
+    json!({"number":format!("0x{n:x}"),"hash":keccak(n.to_string()),"timestamp":format!("0x{:x}",t/1000),
+        "mixHash":format!("0x{:064x}",t%1000)})
 }
 pub(super) fn rpc(v: Value) -> (u16, Value) {
     (200, json!({"jsonrpc":"2.0","id":1,"result":v}))
@@ -623,6 +625,38 @@ async fn wss_fill_followed_by_confirmed_logs_executes_once_and_detects_reorg() -
         )?,
         1
     );
+    // Each realtime fill keeps its stages for review: the block time to the millisecond,
+    // the header check and the hand-off to the decision, in that order.
+    let mut q = c.prepare(
+        "SELECT d.observed_ms,d.decided_ms,t.block_ms,t.header_ms,t.flush_ms
+         FROM decisions d JOIN timings t ON t.id=d.id WHERE d.history=0",
+    )?;
+    let stages = q
+        .query_map([], |r| {
+            Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?])
+        })?
+        .collect::<rusqlite::Result<Vec<[i64; 5]>>>()?;
+    // The buy, the sell made of two fills, and the later fill in block 12.
+    assert_eq!(stages.len(), 3);
+    for [observed, decided, block, header, flushed] in stages {
+        assert_eq!(block, t);
+        assert!(observed <= header && header <= flushed && flushed <= decided);
+    }
+    // The two fills of one sell share the stages of the first, whichever id the decision took.
+    let parts = [
+        format!("56:{}:2", keccak("sale-2")),
+        format!("56:{}:3", keccak("sale-3")),
+    ];
+    let mut q = c.prepare("SELECT block_ms,header_ms,flush_ms FROM timings WHERE id=?")?;
+    let shared = parts
+        .iter()
+        .map(|id| q.query_row([id], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?])))
+        .collect::<rusqlite::Result<Vec<[i64; 3]>>>()?;
+    assert_eq!(shared[0], shared[1]);
+    assert_eq!(
+        c.query_row("SELECT count(*) FROM timings", [], |r| r.get::<_, i64>(0))?,
+        4
+    );
     n.store(14, SeqCst);
     net.sync_once(1).await?;
     assert_eq!(count()?, 2);
@@ -645,7 +679,7 @@ async fn announced_block_waits_briefly_for_a_lagging_https_node() -> Result<()> 
         if calls.fetch_add(1, SeqCst) < lag.load(SeqCst) {
             return rpc(Value::Null);
         }
-        rpc(block(number, 7_000))
+        rpc(block(number, 7_250))
     })
     .await?;
     let tmp = tempfile::tempdir()?;
@@ -656,18 +690,56 @@ async fn announced_block_waits_briefly_for_a_lagging_https_node() -> Result<()> 
         ReadClients::local(mock.url.clone(), local_ws().await?.1)?,
         vec![],
     )?;
-    let head = net.announced(21).await?;
-    assert_eq!((head.height, head.time), (21, 7_000));
+    let before = now();
+    let block = net.http.announced(21).await?;
+    assert_eq!((block.head.height, block.head.time), (21, 7_000));
+    assert_eq!((block.block_ms, block.misses), (7_250, 2));
+    assert!(block.ready_ms >= before + 60, "two waits of 20 and 40 ms");
     assert_eq!(asked.load(SeqCst), 3);
     // A node that never sees the block still ends the session, after 620 ms of waits.
     asked.store(0, SeqCst);
     unseen.store(u64::MAX, SeqCst);
     let started = std::time::Instant::now();
-    let err = net.announced(22).await.unwrap_err();
+    let err = net.http.announced(22).await.unwrap_err();
     assert!(err.to_string().contains("返回空或不匹配"), "{err:#}");
     assert_eq!(asked.load(SeqCst), 6);
     assert!(started.elapsed() >= Duration::from_millis(620));
     Ok(())
+}
+
+#[test]
+fn block_time_takes_milliseconds_from_mix_hash_only_when_they_fit() {
+    let header = |mix: Value| json!({"timestamp":"0x6b2c4f3a","mixHash":mix});
+    let seconds = 0x6b2c4f3a_u64;
+    let base = seconds as i64 * 1000;
+    assert_eq!(
+        chain::block_ms(&header(json!(format!("0x{:064x}", 900))), seconds),
+        base + 900
+    );
+    assert_eq!(
+        chain::block_ms(&header(json!(format!("0x{:064x}", 0))), seconds),
+        base
+    );
+    assert_eq!(
+        chain::block_ms(&header(json!(format!("0x{:064x}", 999))), seconds),
+        base + 999
+    );
+    // Before BEP-520 mixHash was a hash. Anything that is not a millisecond count is ignored.
+    for other in [
+        json!(format!("0x{:064x}", 1000)),
+        json!(format!("0x{:064x}", 1u128 << 64)),
+        json!(keccak("random")),
+        json!("0x384"),
+        json!(format!("0X{:064x}", 900)),
+        json!(900),
+        Value::Null,
+    ] {
+        assert_eq!(
+            chain::block_ms(&header(other.clone()), seconds),
+            base,
+            "{other}"
+        );
+    }
 }
 
 #[test]
@@ -727,5 +799,151 @@ fn nested_market_fee_and_wei_price_reject_contradictory_legs() -> Result<()> {
     row["taker"]["fee"]["type"] = json!("COLLATERAL");
     row["taker"].as_object_mut().unwrap().remove("hash");
     assert!(parse(&row).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn latency_test_times_each_block_alone_and_saves_hosts_only() -> Result<()> {
+    let (cfg, _) = settings()?;
+    let base = now();
+    // Block 100 is served at once, 101 after one empty answer, 102 under another hash,
+    // and 103 never: the bot would have dropped its session for that one.
+    let time = move |n: u64| base - 1000 + (n as i64 - 100) * 100;
+    let asked = Arc::new(AtomicU64::new(0));
+    let lag = asked.clone();
+    let mock = Mock::start(move |line, v| {
+        if line.starts_with("GET ") {
+            assert!(line.contains("/v1/markets?first=1 "), "{line}");
+            return (200, json!({"success":true,"data":[]}));
+        }
+        match v["method"].as_str().unwrap() {
+            "eth_chainId" => rpc(json!("0x38")),
+            "eth_getBlockByNumber" => {
+                let n = hex_height(v["params"][0].as_str().unwrap()).unwrap();
+                match n {
+                    101 if lag.fetch_add(1, SeqCst) == 0 => rpc(Value::Null),
+                    103 => rpc(Value::Null),
+                    _ => rpc(block(n, time(n))),
+                }
+            }
+            other => panic!("unexpected {other}"),
+        }
+    })
+    .await?;
+    let (listener, ws) = local_ws().await?;
+    // A node URL can carry an access key. Only host names may reach the ledger.
+    let rpc_url = mock.url.join("secret-path-key/")?;
+    let mut ws_url = ws.clone();
+    ws_url.set_query(Some("apikey=secret-query-key"));
+    let http = ReadClients::local(rpc_url, ws_url)?;
+    let fill = |n: u64, index: u64, hash: String| {
+        json!({"blockNumber":format!("0x{n:x}"),"logIndex":format!("0x{index:x}"),"address":EXCHANGES[0],
+            "blockHash":hash,"transactionHash":keccak(format!("t{n}-{index}")),"topics":[*FILLED],"data":"0x"})
+    };
+    let mut removed = fill(104, 1, keccak("104"));
+    removed["removed"] = json!(true);
+    let pushes = [
+        ("sub", fill(100, 1, keccak("100"))),
+        ("sub", fill(100, 2, keccak("100"))),
+        ("other", fill(100, 3, keccak("100"))),
+        ("sub", fill(101, 1, keccak("101"))),
+        ("sub", fill(102, 1, keccak("not 102"))),
+        ("sub", fill(103, 1, keccak("103"))),
+        ("sub", fill(103, 2, keccak("103"))),
+        ("sub", removed),
+    ];
+    let server = tokio::spawn(async move {
+        let mut s = upgrade(&listener, false).await?;
+        for (id, result) in [(1, json!("0x38")), (2, json!("sub"))] {
+            let req: Value = serde_json::from_slice(s.next_frame().await?.payload())?;
+            assert_eq!(req["id"], id);
+            if id == 2 {
+                assert_eq!(req["params"][1]["topics"], json!([*FILLED]));
+            }
+            s.send(Frame::text(json!({"id":id,"result":result}).to_string()))
+                .await?;
+        }
+        for (sub, row) in pushes {
+            let note =
+                json!({"method":"eth_subscription","params":{"subscription":sub,"result":row}});
+            s.send(Frame::text(note.to_string())).await?;
+        }
+        // Stay open past the end of the test. The client leaves when its time is up.
+        sleep(Duration::from_secs(5)).await;
+        Ok::<_, anyhow::Error>(())
+    });
+    let tmp = tempfile::tempdir()?;
+    let mut c = db::open(tmp.path().join("ledger.sqlite"))?;
+    // Two realtime decisions count. A history decision does not.
+    for (id, history, us) in [("a", false, 40), ("b", false, 40), ("c", true, 999_999)] {
+        c.execute(
+            "INSERT INTO decisions VALUES(?,'77','w','BUY','UP',0,0,0,?,'BUY',?,10,NULL,NULL)",
+            rusqlite::params![id, history, us],
+        )?;
+    }
+    let report = latency::run(&mut c, tmp.path(), &cfg, &http, 2).await?;
+    server.abort();
+    let k = &report["counts"];
+    assert_eq!(k["logs"], 7, "{report:#}");
+    assert_eq!(k["blocks"], 3);
+    assert_eq!(k["header_misses"], 1);
+    assert_eq!(k["header_late"], 1);
+    assert_eq!(k["hash_mismatch"], 1);
+    assert_eq!(k["removed"], 1);
+    assert_eq!(k["reconnects"], 0);
+    let s = &report["stages"];
+    // Blocks 100 to 102 were 1000, 900 and 800 ms old when their first logs arrived.
+    let push = s["push"]["p50"].as_f64().unwrap();
+    assert!((900.0..3000.0).contains(&push), "{push}");
+    assert!(s["push"]["max"].as_f64().unwrap() >= 1000.0);
+    assert_eq!(s["header"]["n"], 3);
+    // Only the second log of block 100 counts. Block 103 never got a time.
+    assert_eq!(s["later"]["n"], 1);
+    assert_eq!(
+        (s["decision"]["n"].clone(), s["decision"]["p50"].clone()),
+        (json!(2), json!(0.04))
+    );
+    assert_eq!(
+        (s["order"]["n"].clone(), s["order"]["p50"].clone()),
+        (json!(2), json!(0.01))
+    );
+    assert_eq!(s["commit"]["n"], 40);
+    assert_eq!(
+        (s["api"]["n"].clone(), s["api_status"].clone()),
+        (json!(10), json!(200))
+    );
+    assert!(s["api_first"].as_f64().is_some());
+    let e = &report["estimates"];
+    let p50 = |v: &Value| v["p50"].as_f64().unwrap();
+    let local = p50(&s["decision"]) + p50(&s["order"]) + p50(&s["commit"]);
+    assert!((p50(&e["paper_buy"]) - p50(&s["ready"]) - local).abs() < 0.02);
+    assert!(p50(&e["paper_sell"]) >= p50(&e["paper_buy"]));
+    assert!(p50(&e["live_ack"]) > p50(&e["live_sent"]));
+    // Saved for review, with host names and nothing of the paths or queries.
+    let (id, stored): (i64, String) =
+        c.query_row("SELECT id,report FROM latency_runs", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+    assert_eq!((report["id"].as_i64(), id), (Some(1), 1));
+    assert!(!stored.contains("secret"), "{stored}");
+    assert_eq!(report["nodes"]["rpc"], "127.0.0.1");
+    assert_eq!(report["nodes"]["wss"], "127.0.0.1");
+    // The scratch database for the commit test is gone.
+    let mut left = std::fs::read_dir(tmp.path())?
+        .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<Vec<_>>>()?;
+    left.sort();
+    assert_eq!(
+        left,
+        ["ledger.sqlite", "ledger.sqlite-shm", "ledger.sqlite-wal"]
+    );
+    let text = latency::text(&report);
+    for part in [
+        "出块 → 可以决策",
+        "等满 620 毫秒仍未核对成功 1 个区块",
+        "第 1 次测速",
+    ] {
+        assert!(text.contains(part), "{part}\n{text}");
+    }
     Ok(())
 }

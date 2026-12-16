@@ -44,6 +44,7 @@
     <button type="button" role="tab" id="t-positions" data-tab="positions" aria-controls="tab-positions" aria-selected="false">持仓与订单</button>
     <button type="button" role="tab" id="t-alerts" data-tab="alerts" aria-controls="tab-alerts" aria-selected="false">提醒</button>
     <button type="button" role="tab" id="t-watch" data-tab="watch" aria-controls="tab-watch" aria-selected="false">集群</button>
+    <button type="button" role="tab" id="t-latency" data-tab="latency" aria-controls="tab-latency" aria-selected="false">测速</button>
   </nav>
 
   <main id="main">
@@ -77,6 +78,7 @@
           <div class="card">
             <h2>延迟分位数</h2>
             <div id="latency" class="scroll"></div>
+            <p class="muted small">按毫秒拆分的各阶段耗时和测速记录见“测速”页。</p>
           </div>
           <div class="card">
             <h2>数据源与冻结</h2>
@@ -135,6 +137,33 @@
           <div class="card-head pad"><h2>余额与持仓估值</h2></div>
           <div id="w-marks" class="scroll"></div>
         </div>
+      </div>
+    </section>
+
+    <section id="tab-latency" class="tab" role="tabpanel" aria-labelledby="t-latency" hidden>
+      <div class="card">
+        <div class="card-head"><h2>最近一次测速：出块到下单</h2><span id="l-when" class="muted small"></span></div>
+        <p id="l-sub" class="muted small"></p>
+        <div id="l-estimates" class="scroll"></div>
+        <h3>各阶段</h3>
+        <div id="l-stages" class="scroll"></div>
+        <ul id="l-notes" class="notes"></ul>
+      </div>
+      <div class="card flush">
+        <div class="card-head pad">
+          <h2>实际信号的各阶段耗时</h2>
+          <span id="s-sub" class="muted small"></span>
+        </div>
+        <div id="s-stages" class="scroll"></div>
+        <div class="filters pad">
+          <label class="check"><input id="s-orders" type="checkbox"> 只看下单</label>
+          <span id="s-count" class="muted small"></span>
+        </div>
+        <div id="s-recent" class="scroll"></div>
+      </div>
+      <div class="card flush">
+        <div class="card-head pad"><h2>测速记录</h2><span id="r-sub" class="muted small"></span></div>
+        <div id="r-table" class="scroll"></div>
       </div>
     </section>
   </main>

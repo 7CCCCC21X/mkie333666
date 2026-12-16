@@ -257,6 +257,7 @@ async fn every_view_needs_the_token_and_a_wrong_one_is_slow() -> Result<()> {
         "/api/decisions",
         "/api/alerts",
         "/api/watch",
+        "/api/latency",
     ] {
         let a = s.get(path, Some(TOKEN)).await?;
         assert!(a.status == 200 && a.hardened(), "{path}");
@@ -432,6 +433,111 @@ async fn views_show_recorded_data_without_display_tricks() -> Result<()> {
         "{text:?}"
     );
     assert_eq!(a[0]["time_ms"], 5000);
+    Ok(())
+}
+
+#[tokio::test]
+async fn latency_view_splits_each_signal_into_stages_and_lists_saved_tests() -> Result<()> {
+    let s = Console::start(false).await?;
+    let w = Watchlist::load("watchlist.json")?;
+    let leader = &w.accounts[0].address;
+    let c = db::open(&s.path)?;
+    // A paper buy: block at 1000, pushed at 1150, header checked at 1230, handed over at
+    // 1231, decided from 1233 in 40 us, reserved in 10 us.
+    c.execute(
+        "INSERT INTO decisions VALUES('56:tx:1','7',?,'Buy','U',1000,1150,1233,0,'BUY',40,10,5,'h1')",
+        [leader],
+    )?;
+    c.execute("INSERT INTO timings VALUES('56:tx:1',1000,1230,1231)", [])?;
+    // A skipped fill in another block, and a history fill that has no stages.
+    c.execute(
+        "INSERT INTO decisions VALUES('56:tx:2','7',?,'Buy','U',2000,2300,2400,0,'未首次跨线',20,NULL,NULL,NULL)",
+        [leader],
+    )?;
+    c.execute("INSERT INTO timings VALUES('56:tx:2',2000,2300,2390)", [])?;
+    c.execute(
+        "INSERT INTO decisions VALUES('56:tx:3','7',?,'Buy','U',3000,9000,9100,1,'仅观察',20,NULL,NULL,NULL)",
+        [leader],
+    )?;
+    for (time, p50) in [(100, 210.0), (200, 190.0)] {
+        c.execute(
+            "INSERT INTO latency_runs(started_ms,report) VALUES(?,?)",
+            rusqlite::params![
+                time,
+                json!({"started_ms":time,"estimates":{"paper_buy":{"p50":p50}}}).to_string()
+            ],
+        )?;
+    }
+    let v = s.get("/api/latency", Some(TOKEN)).await?.body;
+    // Newest test first, with the id it was saved under.
+    assert_eq!(
+        (&v["runs"][0]["id"], &v["runs"][0]["started_ms"]),
+        (&json!(2), &json!(200))
+    );
+    assert_eq!(v["runs"].as_array().map(Vec::len), Some(2));
+    let recent = &v["signals"]["recent"];
+    assert_eq!(recent.as_array().map(Vec::len), Some(2));
+    let skip = &recent[0];
+    assert_eq!(
+        [
+            &skip["push"],
+            &skip["header"],
+            &skip["wait"],
+            &skip["queue"],
+            &skip["order"]
+        ],
+        [
+            &json!(300.0),
+            &json!(0.0),
+            &json!(90.0),
+            &json!(10.0),
+            &Value::Null
+        ]
+    );
+    let buy = &recent[1];
+    assert_eq!(
+        (&buy["name"], &buy["ordered"]),
+        (&json!(w.accounts[0].name), &json!(true))
+    );
+    assert_eq!(
+        [
+            &buy["push"],
+            &buy["header"],
+            &buy["wait"],
+            &buy["queue"],
+            &buy["decision"],
+            &buy["order"],
+            &buy["total"]
+        ],
+        [
+            &json!(150.0),
+            &json!(80.0),
+            &json!(1.0),
+            &json!(2.0),
+            &json!(0.04),
+            &json!(0.01),
+            &json!(233.05)
+        ]
+    );
+    let stages = &v["signals"]["stages"];
+    assert_eq!(
+        (&stages["push"]["n"], &stages["order"]["n"]),
+        (&json!(2), &json!(1))
+    );
+    assert_eq!(v["signals"]["orders"]["p50"], 233.05);
+    // A live order counts from the decision until the venue answered.
+    db::put(&c, "live", &true)?;
+    db::put(&c, "transmit:h1", &1250_i64)?;
+    c.execute(
+        "UPDATE decisions SET submit_us=180000 WHERE id='56:tx:1'",
+        [],
+    )?;
+    let live = report::latency(&c, &w, 10, 10)?;
+    let buy = &live["signals"]["recent"][1];
+    assert_eq!(
+        (&buy["order"], &buy["total"]),
+        (&json!(196.96), &json!(430.0))
+    );
     Ok(())
 }
 

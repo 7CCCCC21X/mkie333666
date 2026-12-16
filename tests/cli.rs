@@ -193,3 +193,40 @@ fn web_console_serves_the_ledger_with_a_private_token() -> Result<()> {
     );
     Ok(())
 }
+#[test]
+fn latency_test_needs_both_nodes_and_never_prints_their_addresses() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let out = bot(dir.path()).arg("latency").output()?;
+    assert!(!out.status.success());
+    assert!(String::from_utf8(out.stderr)?.contains("请配置 BSC_RPC"));
+    let secret = "node-key-for-redaction-test";
+    for (rpc, wss, error) in [
+        (
+            format!("https://127.0.0.1:9/{secret}"),
+            None,
+            "请配置 BSC_WSS",
+        ),
+        (
+            format!("http://127.0.0.1:9/{secret}"),
+            Some(format!("wss://127.0.0.1:9/{secret}")),
+            "须使用 https",
+        ),
+    ] {
+        let mut cmd = bot(dir.path());
+        cmd.env("BSC_RPC", rpc).arg("latency");
+        if let Some(wss) = wss {
+            cmd.env("BSC_WSS", wss);
+        }
+        let out = cmd.output()?;
+        assert!(!out.status.success());
+        let text = String::from_utf8(out.stderr)? + &String::from_utf8(out.stdout)?;
+        assert!(text.contains(error), "{text}");
+        assert!(!text.contains(secret), "{text}");
+    }
+    // A test shorter than 10 seconds sees too few blocks to report anything.
+    let out = bot(dir.path())
+        .args(["latency", "--seconds", "5"])
+        .output()?;
+    assert!(!out.status.success());
+    Ok(())
+}

@@ -14,6 +14,15 @@ case $1 in
       -p EnvironmentFile=/etc/predict-paper/bot.env -p LimitCORE=0 -p NoNewPrivileges=true \
       -p WorkingDirectory=/opt/predict-paper/current /opt/predict-paper/current/predict-cluster \
       --config /etc/predict-paper/config.json tg-chats ;;
+  latency)
+    # Same as tg-chats: systemd reads the node addresses and the API key from the env file.
+    # Runs beside the service. It only adds one saved row to the ledger.
+    exec systemd-run --quiet --collect --pipe --wait --uid=predict-paper --gid=predict-paper \
+      -p EnvironmentFile=/etc/predict-paper/bot.env -p LimitCORE=0 -p NoNewPrivileges=true \
+      -p UMask=0077 -p RuntimeMaxSec=300 \
+      -p WorkingDirectory=/opt/predict-paper/current /opt/predict-paper/current/predict-cluster \
+      --data-dir /var/lib/predict-paper --config /etc/predict-paper/config.json \
+      --markets /etc/predict-paper/markets.json latency ;;
   status|health|watch|balances|alerts|pause|emergency|resume|replay|compare|tg-test)
     exec runuser -u predict-paper -- env -i MODE=paper TELEGRAM_SEND=no FEED=offline \
       ./predict-cluster --data-dir /var/lib/predict-paper --config /etc/predict-paper/config.json \

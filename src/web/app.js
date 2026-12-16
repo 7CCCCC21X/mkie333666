@@ -11,6 +11,7 @@
   let again = false;
   let live = false;
   let decisionRows = [];
+  let signalRows = [];
   // Unchanged data is not drawn again, so focus, selection and hover survive a poll.
   const drawn = new Map();
   function changed(key, data) {
@@ -457,6 +458,126 @@
     ], marks, { empty: '还没有余额估值' }));
   }
 
+  // ---------- latency ----------
+  // Milliseconds as people read them: whole above 10, finer below.
+  function ms(v) {
+    if (v === null || v === undefined) return '—';
+    const n = Number(v);
+    if (!Number.isFinite(n)) return '—';
+    return num(n, Math.abs(n) >= 10 ? 0 : Math.abs(n) >= 1 ? 1 : 2);
+  }
+  const spreadCols = (label, extra = []) => [
+    { label, cell: (r) => r[0] },
+    ...['p50', 'p90', 'p99', 'max'].map((k) => ({ label: k === 'max' ? '最大' : k.toUpperCase(), num: true, cell: (r) => ms(r[1] && r[1][k]) })),
+    ...extra,
+  ];
+  const samples = { label: '样本', num: true, cell: (r) => (r[1] ? num(r[1].n, 0) : '—') };
+  const HOWTO = [
+    ['本机', 'predict-cluster latency'],
+    ['Docker', 'docker compose exec bot predict-cluster latency'],
+    ['谷歌云', 'bash google-cloud.sh latency'],
+  ];
+  function howto() {
+    return h('div', { class: 'howto' },
+      h('p', { class: 'empty', text: '还没有测速记录。在运行机器人的机器上执行下面任一命令，约 70 秒后刷新本页：' }),
+      h('ul', { class: 'notes' }, HOWTO.map(([where, cmd]) => h('li', null, where + '：', h('code', { text: cmd })))));
+  }
+  function renderLatencyTab(v) {
+    const runs = v.runs || [];
+    const r = runs[0];
+    if (!r) {
+      $('l-when').textContent = '';
+      $('l-sub').textContent = '';
+      put('l-estimates', howto());
+      put('l-stages');
+      put('l-notes');
+    } else {
+      const s = r.stages || {};
+      const e = r.estimates || {};
+      const k = r.counts || {};
+      const n = r.nodes || {};
+      const batch = (r.settings || {}).sell_batch_ms;
+      $('l-when').textContent = when(r.started_ms) + '，测 ' + num(r.seconds, 0) + ' 秒';
+      $('l-sub').textContent = '收到 ' + num(k.logs, 0) + ' 条成交日志，来自 ' + num(k.blocks, 0) + ' 个区块。单位：毫秒。BSC 节点 ' + (n.rpc || '—') + '，Predict 接口 ' + (n.api || '—') + '。';
+      put('l-estimates', table(spreadCols('预估：出块 → 下单'), [
+        ['模拟买入', e.paper_buy],
+        ['模拟卖出，含 ' + num(batch, 0) + ' 毫秒合并等待', e.paper_sell],
+        ['实盘：订单请求发出', e.live_sent],
+        ['实盘：收到接口回复', e.live_ack],
+      ]));
+      put('l-stages', table(spreadCols('阶段', [samples]), [
+        ['出块 → 收到推送，每个区块的第一条日志', s.push],
+        ['收到推送 → 区块头核对完成', s.header],
+        ['出块 → 可以决策', s.ready],
+        ['出块 → 收到推送，同一区块的其余日志', s.later],
+        ['决策，本账本最近的实时决策', s.decision],
+        ['模拟下单：预留并记账', s.order],
+        ['落盘一次，数据目录所在磁盘', s.commit],
+        ['Predict 接口往返', s.api],
+      ]));
+      const notes = [
+        '卖出的合并等待从收到推送时开始计，与区块头核对同时进行。',
+        '区块头第一次没查到 ' + num(k.header_misses, 0) + ' 次；等满 ' + num((r.settings || {}).header_wait_ms, 0) + ' 毫秒仍未核对成功 ' + num(k.header_late, 0) + ' 个区块，常驻进程遇到这种区块会断开重连，其中的成交来不及跟单。',
+        '区块哈希不一致 ' + num(k.hash_mismatch, 0) + ' 次；WebSocket 重连 ' + num(k.reconnects, 0) + ' 次。',
+      ];
+      if (!s.decision) notes.push('该账本当时还没有实时决策，决策和模拟下单按 0 计，平时只有几十微秒。');
+      if (r.api_key !== true) notes.push('当时未配置 PREDICT_API_KEY，接口回复 HTTP ' + (s.api_status ?? '—') + '，只测了网络往返。');
+      notes.push('实盘两行用接口往返估算，默认构建不含实盘组件。');
+      put('l-notes', ...notes.map((t) => h('li', { text: t })));
+    }
+    // Real signals
+    const sig = v.signals || {};
+    const st = sig.stages || {};
+    $('s-sub').textContent = st.push ? '最近 ' + num(st.push.n, 0) + ' 次实时决策，单位：毫秒' : '';
+    put('s-stages', st.push ? table(spreadCols('阶段', [samples]), [
+      ['出块 → 收到推送', st.push],
+      ['收到推送 → 区块头核对完成', st.header],
+      ['卖出合并等待', st.wait],
+      ['等待写入线程', st.queue],
+      ['决策', st.decision],
+      [v.live ? '下单：决策后到接口回复' : '模拟下单：预留并记账', st.order],
+      ['出块 → 决策完成或下单完成', st.total],
+      ['其中下单的信号：出块 → 下单完成', sig.orders],
+    ]) : h('p', { class: 'empty', text: '还没有实时信号。常驻进程以 FEED=network 运行并收到跟踪账号的成交后，这里会按阶段列出耗时。' }));
+    signalRows = sig.recent || [];
+    drawSignals();
+    // History
+    $('r-sub').textContent = runs.length ? '最近 ' + runs.length + ' 次，单位：毫秒' : '';
+    const p = (x, key = 'p50') => ms(x && x[key]);
+    put('r-table', table([
+      { label: '时间', cell: (x) => when(x.started_ms) },
+      { label: '秒数', num: true, cell: (x) => num(x.seconds, 0) },
+      { label: 'BSC 节点', cell: (x) => (x.nodes || {}).rpc || '—' },
+      { label: '区块', num: true, cell: (x) => num((x.counts || {}).blocks, 0) },
+      { label: '可以决策 P50', num: true, cell: (x) => p((x.stages || {}).ready) },
+      { label: '可以决策 P90', num: true, cell: (x) => p((x.stages || {}).ready, 'p90') },
+      { label: '模拟买入 P50', num: true, cell: (x) => p((x.estimates || {}).paper_buy) },
+      { label: '实盘回复 P50', num: true, cell: (x) => p((x.estimates || {}).live_ack) },
+      { label: '接口往返 P50', num: true, cell: (x) => p((x.stages || {}).api) },
+      { label: '落盘 P50', num: true, cell: (x) => p((x.stages || {}).commit) },
+      { label: '未核对区块', num: true, cell: (x) => num((x.counts || {}).header_late, 0) },
+    ], runs, { empty: '暂无' }));
+  }
+  function drawSignals() {
+    const only = $('s-orders').checked;
+    const rows = signalRows.filter((d) => !only || d.ordered);
+    $('s-count').textContent = signalRows.length ? '显示 ' + rows.length + ' / ' + signalRows.length + ' 条（最新 200 条）' : '';
+    put('s-recent', signalRows.length ? table([
+      { label: '收到时间', cell: (d) => when(d.observed_ms) },
+      { label: '账号', cell: (d) => who(d.wallet, d.name) },
+      { label: '市场', cell: (d) => d.market },
+      { label: '买卖', cell: (d) => (SIDE[d.side] || d.side) + (DIR[d.dir] || d.dir) },
+      { label: '结果', cell: (d) => (d.ordered ? h('strong', { text: reasonLabel(d.reason) }) : reasonLabel(d.reason)) },
+      { label: '出块→收到', num: true, cell: (d) => ms(d.push) },
+      { label: '区块头', num: true, cell: (d) => ms(d.header) },
+      { label: '合并等待', num: true, cell: (d) => ms(d.wait) },
+      { label: '排队', num: true, cell: (d) => ms(d.queue) },
+      { label: '决策', num: true, cell: (d) => ms(d.decision) },
+      { label: '下单', num: true, cell: (d) => ms(d.order) },
+      { label: '合计', num: true, cell: (d) => h('strong', { text: ms(d.total) }) },
+    ], rows, { empty: '没有下单的信号' }) : null);
+  }
+
   // ---------- polling ----------
   const VIEWS = {
     overview: null,
@@ -464,6 +585,7 @@
     positions: ['/api/positions', renderPositions],
     alerts: ['/api/alerts', renderAlerts],
     watch: ['/api/watch', renderWatch],
+    latency: ['/api/latency', renderLatencyTab],
   };
   function banner(text, kind) {
     const b = $('banner');
@@ -548,6 +670,7 @@
   }
   $('d-reason').addEventListener('change', drawDecisions);
   $('d-history').addEventListener('change', drawDecisions);
+  $('s-orders').addEventListener('change', drawSignals);
   $('reasons-toggle').addEventListener('click', () => {
     const table = $('reasons-table').hidden;
     $('reasons-table').hidden = !table;

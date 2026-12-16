@@ -12,7 +12,9 @@ services:
       TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
       TELEGRAM_USER_IDS: ${TELEGRAM_USER_IDS:-}
       TELEGRAM_SEND: ${TELEGRAM_SEND:-no}
-      TELEGRAM_POLL: ${TELEGRAM_POLL:-no}
+      # Its own switch: with live trading on the same bot, only the live service may take
+      # /pause and /emergency. Telegram hands each command to one of the programs polling.
+      TELEGRAM_POLL: ${PAPER_TELEGRAM_POLL:-no}
     volumes:
       - bot-data:/data
       - ./config.json:/app/config.json:ro
@@ -82,6 +84,9 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    # A crash must not write the process memory, which holds the key, to a core file.
+    ulimits:
+      core: 0
     healthcheck:
       test: ["CMD", "predict-cluster", "health"]
       interval: 10s

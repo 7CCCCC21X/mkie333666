@@ -189,6 +189,11 @@ async fn serve(
             db::put(c, "live_allowlist", &w.live_allowlist)?;
         }
         bot.install(c)?;
+        if let Some(change) = Portfolio::adopt_capital(c, &cfg, now())? {
+            let t = now();
+            db::audit(c, "capital", &change)?;
+            db::emit(c, &format!("capital:{t}"), "本金上限", t, &change)?;
+        }
         db::put(c, "heartbeat", &now())?;
         db::put(c, "feed", &feed)?;
         c.execute("DELETE FROM kv WHERE key LIKE 'health:%'", [])?;
@@ -232,6 +237,73 @@ async fn serve(
     result.and(archived)
 }
 
+type Settings = (Config, Watchlist, Option<String>);
+/// What every command but the live kill switch needs. In live mode this includes the
+/// separate risk file, the local confirmation and the allowlist.
+fn settings(config: &Path, watchlist: &Path, live: bool) -> Result<Settings> {
+    let cfg = Config::load(config)?;
+    let w = Watchlist::checked(watchlist, live)?;
+    #[cfg(feature = "exchange")]
+    if live {
+        let mut cfg = cfg;
+        let address = net::exchange::configure(&mut cfg, &w)?;
+        return Ok((cfg, w, Some(address)));
+    }
+    Ok((cfg, w, None))
+}
+const LIVE_DATABASE: &str = "predict-rust-live.sqlite";
+/// Live pause, emergency stop and the health check act on the live ledger alone. A risk
+/// file, allowlist or confirmation that no longer loads must not keep the local kill
+/// switch or the container health check from working while the resident process trades
+/// with the settings it started with. Resume still needs every setting.
+fn live_control(dir: &Path, command: &Command, settings: Result<Settings>) -> Result<()> {
+    let path = dir.join(LIVE_DATABASE);
+    ensure!(path.is_file(), "未初始化实盘账本");
+    let mut c = db::open(&path)?;
+    ensure!(db::flag(&c, "live")?, "账本模式不符");
+    let (action, title) = match command {
+        Command::Pause => (Control::Pause, "暂停新开仓"),
+        Command::Emergency => (Control::Emergency, "紧急停止"),
+        _ => {
+            ensure!(
+                db::get::<i64>(&c, "heartbeat")?
+                    .is_some_and(|t| t > 0 && (0..15000).contains(&(now() - t))),
+                "运行心跳失效"
+            );
+            return Ok(());
+        }
+    };
+    db::write(&mut c, |c| {
+        db::control(c, action)?;
+        let time = now();
+        let summary = match &settings {
+            Ok((cfg, ..)) => Portfolio::load(c, cfg, time).ok().map(|p| p.summary()),
+            Err(_) => None,
+        };
+        db::emit(
+            c,
+            &format!("control:{action:?}:{time}"),
+            title,
+            time,
+            summary
+                .as_deref()
+                .unwrap_or("实盘配置当前无法读取，本条提醒不含持仓摘要。"),
+        )?;
+        Ok(())
+    })?;
+    match settings {
+        Ok((cfg, w, _)) => print(status(&c, &cfg, &w)?),
+        Err(e) => {
+            eprintln!("已{title}。实盘配置当前无法读取，修复前不能启动或恢复：{e:#}");
+            print(json!({
+                "mode": "live",
+                "paused": db::flag(&c, "pause")?,
+                "emergency": db::flag(&c, "emergency")?,
+            }))
+        }
+    }
+}
+
 #[tokio::main(worker_threads = 4)]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -252,18 +324,21 @@ async fn main() -> Result<()> {
             ),
         "回放、延迟对比和通知调试只能使用 MODE=paper"
     );
-    let cfg = Config::load(cli.config)?;
-    let w = Watchlist::checked(cli.watchlist, live)?;
-    #[cfg(feature = "exchange")]
-    let (cfg, executor) = if live {
-        let mut cfg = cfg;
-        let address = net::exchange::configure(&mut cfg, &w)?;
-        (cfg, Some(address))
-    } else {
-        (cfg, None)
-    };
-    #[cfg(not(feature = "exchange"))]
-    let executor = None;
+    let dir = cli
+        .data_dir
+        .clone()
+        .or_else(|| env::var_os("DATA_DIR").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("data"));
+    if live
+        && matches!(
+            command,
+            Command::Pause | Command::Emergency | Command::Health
+        )
+    {
+        let loaded = settings(&cli.config, &cli.watchlist, true);
+        return live_control(&dir, &command, loaded);
+    }
+    let (cfg, w, executor) = settings(&cli.config, &cli.watchlist, live)?;
     if let Command::Replay {
         fixtures,
         simulation,
@@ -315,10 +390,6 @@ async fn main() -> Result<()> {
         }
         anyhow::bail!("实盘预检需要 exchange 构建和 MODE=live");
     }
-    let dir = cli
-        .data_dir
-        .or_else(|| env::var_os("DATA_DIR").map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("data"));
     if let Command::Compare { market } = command {
         return print(predict_cluster::study::compare(
             &dir.join(db::DATABASE),
@@ -328,11 +399,7 @@ async fn main() -> Result<()> {
         )?);
     }
     private_dir(&dir)?;
-    let path = dir.join(if live {
-        "predict-rust-live.sqlite"
-    } else {
-        db::DATABASE
-    });
+    let path = dir.join(if live { LIVE_DATABASE } else { db::DATABASE });
     if matches!(command, Command::Run) {
         return serve(&path, cfg, w, &cli.markets, executor).await;
     }

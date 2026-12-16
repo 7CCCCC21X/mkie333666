@@ -27,6 +27,10 @@ struct Calls {
     status: Mutex<String>,
     owner: Mutex<Option<String>>,
     open: AtomicBool,
+    /// Order lookups answer 404, as for an order the venue never recorded.
+    missing: AtomicBool,
+    /// Added to every block time, to move the chain past an order's expiration.
+    clock: std::sync::atomic::AtomicI64,
 }
 async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
     Mock::start(move|line,b|{
@@ -53,13 +57,14 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
                 calls.cancels.fetch_add(1,SeqCst);
                 ok(json!({}))
             },
+            s if s.starts_with("/v1/orders/0x") && calls.missing.load(SeqCst)=>(404,json!({})),
             s if s.starts_with("/v1/orders/0x")=>{
                 let order=calls.order.lock().unwrap().clone();
                 let status=calls.status.lock().unwrap().clone();
                 ok(json!({"marketId":77,"strategy":"MARKET","order":order,"status":status,
                   "amountFilled":if status=="FILLED"{"10000000000000000000"}else{"0"}}))
             },
-            "/" if b["method"]=="eth_getBlockByNumber"=>rpc(block(hex_height(&scalar(&b["params"][0]).unwrap()).unwrap(),now())),
+            "/" if b["method"]=="eth_getBlockByNumber"=>rpc(block(hex_height(&scalar(&b["params"][0]).unwrap()).unwrap(),now()+calls.clock.load(SeqCst))),
             "/" if b["method"]=="eth_chainId"=>rpc(json!("0x38")),
             "/" if b["method"]=="eth_blockNumber"=>rpc(json!("0x36")),
             "/" if b["method"]=="eth_getCode"=>rpc(json!(if calls.owner.lock().unwrap().is_some(){"0x6012"}else{"0x"})),
@@ -417,5 +422,107 @@ async fn compressed_authenticated_wallet_updates_only_wake_reconciliation() -> R
     client.abort();
     outcome??;
     assert_eq!(t.calls.submits.load(SeqCst), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_order_that_never_left_is_voided_instead_of_blocking_all_trading() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    let h = t.plan(amount("10"))?.unwrap();
+    let j = t.take()?.unwrap();
+    // Logged in, then rate limited: the order is refused before it is sent.
+    t.x.api.jwt().await?;
+    t.x.api.back_off_until(now() + 60_000);
+    assert!(t.x.dispatch(&t.net, &j).await.is_err());
+    let c = db::open(&t.path)?;
+    assert_eq!(Intent::by_hash(&c, &h)?.unwrap().status, Status::Cancelled);
+    assert_eq!(t.calls.submits.load(SeqCst), 0);
+    // Nothing is left unknown, so new orders and a local resume are possible again.
+    assert!(!db::pending(&c, None)? && db::flag(&c, "pause")?);
+    let alert: String = c.query_row(
+        "SELECT body FROM alerts WHERE kind='暂停新开仓' ORDER BY rowid DESC LIMIT 1",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(alert.contains("订单未发出（交易接口退避中）"), "{alert}");
+    assert!(t.take()?.is_none());
+    db::control(&c, db::Control::Resume)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unanswered_order_is_voided_only_once_the_chain_passes_its_expiration() -> Result<()> {
+    for filled in [false, true] {
+        // The POST reached the venue and got no clear answer.
+        let t = TestRun::init(true).await?;
+        let h = t.plan(amount("50"))?.unwrap();
+        let j = t.take()?.unwrap();
+        assert!(t.x.dispatch(&t.net, &j).await.is_err());
+        assert_eq!(t.calls.submits.load(SeqCst), 1);
+        let c = db::open(&t.path)?;
+        assert_eq!(Intent::by_hash(&c, &h)?.unwrap().status, Status::Unknown);
+        // The venue has no record of it, and the chain shows a fill or none at all.
+        t.calls.missing.store(true, SeqCst);
+        if !filled {
+            *t.calls.status.lock().unwrap() = "NONE".to_owned();
+        }
+        // Before the signed expiration the order could still fill: it stays unknown.
+        let j = t.take()?.unwrap();
+        assert!(t.x.poll(&t.net, &j).await.is_err());
+        assert_eq!(Intent::by_hash(&c, &h)?.unwrap().status, Status::Unknown);
+        // The next confirmed block lies past the expiration plus the margin.
+        t.calls
+            .clock
+            .store(1000 * (300 + EXPIRY_MARGIN_S + 5), SeqCst);
+        db::put(
+            &c,
+            "head",
+            &Head {
+                height: 52,
+                hash: keccak("52"),
+                time: now(),
+            },
+        )?;
+        let j = t.take()?.unwrap();
+        let result = t.x.poll(&t.net, &j).await;
+        let status = Intent::by_hash(&c, &h)?.unwrap().status;
+        if filled {
+            // The chain shows a fill the venue does not know: left for a person to check.
+            assert!(result.is_err());
+            assert_eq!(status, Status::Unknown);
+            assert!(db::pending(&c, None)?);
+        } else {
+            result?;
+            assert_eq!(status, Status::Cancelled);
+            assert!(!db::pending(&c, None)?);
+            let alert: String = c.query_row(
+                "SELECT body FROM alerts WHERE id LIKE 'receipt:%:expired'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert!(alert.contains("签名已过期且链上没有成交"), "{alert}");
+        }
+        assert_eq!(t.calls.submits.load(SeqCst), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_exit_needs_no_place_on_the_list_but_an_entry_does() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    t.plan(amount("10"))?.unwrap();
+    let j = t.take()?.unwrap();
+    let c = db::open(&t.path)?;
+    let time = now();
+    assert!(allowed(&c, &j.intent, &j.submission, time)?);
+    // The leader was taken off the list after the position was opened.
+    db::put(&c, "live_allowlist", &Vec::<String>::new())?;
+    assert!(!allowed(&c, &j.intent, &j.submission, time)?);
+    let mut exit = j.submission.clone();
+    exit.plan.buy = false;
+    assert!(allowed(&c, &j.intent, &exit, time)?);
+    // Every other guard still holds an exit back.
+    db::control(&c, db::Control::Emergency)?;
+    assert!(!allowed(&c, &j.intent, &exit, time)?);
     Ok(())
 }

@@ -112,6 +112,8 @@ fn command(text: &str) -> Option<&str> {
 }
 /// Commands already handled, kept to skip a repeat delivery after a restart.
 const SEEN_COMMANDS: usize = 1000;
+/// Shown with the other sources: false while another program takes this bot's commands.
+const POLL_HEALTH: &str = "health:Telegram 指令";
 
 impl Bot {
     pub fn load(cfg: &Config) -> Result<Self> {
@@ -431,6 +433,7 @@ impl Bot {
         // between batches, it would also delete an update whose id restarted below it.
         // So it is sent once, to confirm the batch just handled, and then dropped.
         let mut confirm: Option<i64> = None;
+        let mut conflict = false;
         loop {
             let mut ask = json!({"timeout":8,"allowed_updates":["message"]});
             if let Some(offset) = confirm {
@@ -438,6 +441,10 @@ impl Bot {
             }
             match self.call("getUpdates", ask).await {
                 Ok(Value::Array(items)) => {
+                    if conflict {
+                        conflict = false;
+                        db::write(&mut c, |c| db::put(c, POLL_HEALTH, &true))?;
+                    }
                     confirm = items
                         .iter()
                         .filter_map(|u| u["update_id"].as_i64())
@@ -448,6 +455,25 @@ impl Bot {
                     }
                 }
                 Err(SendResult::Retry(delay, _)) => sleep(Duration::from_secs(delay.max(3))).await,
+                Err(SendResult::Rejected(409)) => {
+                    // Another program polls this token, or a webhook is set. A /pause or
+                    // /emergency can then reach that program instead of this one.
+                    conflict = true;
+                    db::write(&mut c, |c| {
+                        db::put(c, POLL_HEALTH, &false)?;
+                        let t = now();
+                        // One alert an hour while it lasts.
+                        db::emit(
+                            c,
+                            &format!("tg_conflict:{}", t / 3_600_000),
+                            "机器人状态",
+                            t,
+                            "Telegram 指令冲突：另一个程序正在用同一个机器人接收指令，/pause 和 /emergency 可能被它收走。请只让一个服务接收指令，例如停止模拟服务。",
+                        )?;
+                        Ok(())
+                    })?;
+                    sleep(Duration::from_secs(3)).await
+                }
                 _ => {
                     eprintln!("Telegram 指令轮询失败，请检查 Bot 配置");
                     sleep(Duration::from_secs(30)).await
@@ -676,6 +702,37 @@ mod tests {
             {"update_id":1,"message":{"message_id":1,"chat":{"id":42},"from":{"id":7},"text":"/start@Predict_Bot","date":1}}
         ]));
         assert_eq!(found["candidates"][0]["chat_id"], 42);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn a_second_program_polling_the_same_bot_raises_an_alert() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("commands.sqlite");
+        let mut bot = test_bot()?;
+        let conflict = (
+            409,
+            json!({"ok":false,"error_code":409,"description":"Conflict"}),
+        );
+        let empty = (200, json!({"ok":true,"result":[]}));
+        let (base, task) = api_server(
+            "getupdates",
+            vec![conflict.clone(), conflict, empty.clone(), empty],
+        )
+        .await?;
+        bot.base = base;
+        bot.install(&db::open(&path)?)?;
+        let polling = tokio::spawn(async move { bot.run_commands(&path).await });
+        tokio::time::timeout(Duration::from_secs(20), task).await??;
+        polling.abort();
+        let c = db::open(tmp.path().join("commands.sqlite"))?;
+        // Two conflicts within the hour raise one alert, and polling recovers after.
+        let alerts: Vec<String> = c
+            .prepare("SELECT body FROM alerts WHERE id LIKE 'tg_conflict:%'")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert_eq!(alerts.len(), 1);
+        assert!(alerts[0].contains("指令冲突"));
+        assert_eq!(db::get::<bool>(&c, POLL_HEALTH)?, Some(true));
         Ok(())
     }
     #[tokio::test]

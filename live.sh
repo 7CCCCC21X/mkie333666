@@ -211,7 +211,7 @@ telegram() {
   say "4. 发送一条测试消息……"
   compose run --rm -T bot tg-test >/dev/null || die "测试消息没有发出，请检查网络和令牌"
   say "已发送，请在 Telegram 里查看。实盘启动后可在 Telegram 发送 /status、/pause、/emergency。"
-  say "注意：同一个机器人只能有一个程序接收指令，模拟盘和实盘不要同时开着。"
+  say "只有实盘接收指令。每条消息开头的【实盘】或【模拟】表示是哪一边发的。"
 }
 
 check() {
@@ -224,10 +224,11 @@ start() {
   check || die "预检没有通过，请按上面 problems 里的提示处理后再试"
   if running bot; then
     compose stop bot
-    say "已停止模拟盘，避免和实盘抢节点额度与 Telegram 指令"
+    say "已停止模拟盘，避免和实盘抢公开节点的额度"
   fi
   compose up -d --wait --wait-timeout 120 live || die "实盘没有正常启动，请执行 sudo bash live.sh logs 查看原因"
-  say "实盘已启动。"
+  say "实盘已启动。以后更新请用 sudo bash live.sh update。"
+  say "不要再执行不带服务名的 docker compose up -d，那会把模拟盘也启动起来。"
   cli status
 }
 

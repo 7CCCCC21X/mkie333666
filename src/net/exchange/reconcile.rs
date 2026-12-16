@@ -1,5 +1,5 @@
 //! Durable dispatch and hash-based reconciliation. A successful POST is never a fill.
-use super::{Exchange, Submission};
+use super::{Exchange, Submission, venue::NotSent};
 use crate::{
     config::Config,
     db,
@@ -17,6 +17,10 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::time::sleep;
+
+/// A block whose time equals the signed expiration can still fill the order. Settling
+/// an unanswered order waits for a checkpoint this many seconds past it.
+const EXPIRY_MARGIN_S: i64 = 30;
 
 #[derive(Serialize, Deserialize, Default)]
 struct Evidence {
@@ -37,7 +41,8 @@ fn allowed(c: &Connection, i: &Intent, sub: &Submission, t: i64) -> Result<bool>
         && !db::flag(c, "reorg")?
         && !db::flag(c, &format!("lock:{}", i.market))?
         && db::flag(c, "wallet_ready")?
-        && whitelist.contains(&i.leader)
+        // An exit only reduces a position the engine opened after an allowed account.
+        && (whitelist.contains(&i.leader) || !sub.plan.buy)
         && (!sub.plan.buy || !db::flag(c, "pause")?))
 }
 
@@ -355,13 +360,83 @@ impl Exchange {
                 Ok(())
             })
             .await?;
-        if result.is_err() {
-            self.unknown(net, &j.hash).await?;
+        if let Err(e) = &result {
+            match e.downcast_ref::<NotSent>() {
+                Some(why) => self.not_sent(net, &j.hash, why.0).await?,
+                None => self.unknown(net, &j.hash).await?,
+            }
         }
         result
     }
+    /// Nothing of the order left this process, so the venue cannot hold or fill it.
+    async fn not_sent(&self, net: &Network, h: &str, why: &'static str) -> Result<()> {
+        let key = h.to_owned();
+        let cfg = net.cfg.clone();
+        net.db
+            .atomic(move |c| {
+                let i = Intent::by_hash(c, &key)?.context("缺少未决订单")?;
+                if i.status == Status::Pending {
+                    let t = now();
+                    orders::reconcile(c, &cfg, &key, Status::Cancelled, Receipt::default(), t)?;
+                    db::pause(c, &key, &format!("订单未发出（{why}），已作废"))?;
+                }
+                Ok(())
+            })
+            .await
+    }
+    /// The venue gives no answer for this order: it never received it, dropped it without
+    /// a record, or is down. The signed expiration bounds every fill on chain, so once the
+    /// canonical checkpoint lies past it, the chain logs are the complete receipt. Only an
+    /// order without any fill is settled this way. Anything else stays unknown.
+    async fn unanswered(&self, net: &Network, job: &Job, error: anyhow::Error) -> Result<()> {
+        let r = self.evidence(net, job).await?;
+        let hash = job.hash.clone();
+        let expiration = job.submission.plan.expiration;
+        let cfg = net.cfg.clone();
+        let settled = net
+            .db
+            .atomic(move |c| {
+                let proof = db::get::<Evidence>(c, &format!("proof:{hash}"))?;
+                let past = proof
+                    .and_then(|e| e.checkpoint)
+                    .is_some_and(|h| h.time / 1000 > expiration + EXPIRY_MARGIN_S);
+                let current = Intent::by_hash(c, &hash)?.context("订单丢失")?;
+                if !past
+                    || r != Receipt::default()
+                    || !matches!(current.status, Status::Pending | Status::Unknown)
+                {
+                    return Ok(false);
+                }
+                let t = now();
+                orders::reconcile(c, &cfg, &hash, Status::Cancelled, r, t)?;
+                db::put(c, "funds_ready", &false)?;
+                if current.side == Side::Sell {
+                    db::pause(c, &format!("dust:{hash}"), "退出订单未成交，暂停反手")?;
+                }
+                let portfolio = Portfolio::load(c, &cfg, t)?;
+                db::emit(
+                    c,
+                    &format!("receipt:{hash}:expired"),
+                    "本人订单核对",
+                    t,
+                    &format!(
+                        "市场 {} · {}{} · 交易所查不到此订单，签名已过期且链上没有成交，已作废\n订单 {hash}\n{}",
+                        current.market,
+                        current.side.cn(),
+                        current.dir.cn(),
+                        portfolio.summary()
+                    ),
+                )?;
+                Ok(true)
+            })
+            .await?;
+        if settled { Ok(()) } else { Err(error) }
+    }
     async fn poll(&self, net: &Network, job: &Job) -> Result<()> {
-        let lookup = self.api.lookup(&job.hash).await?;
+        let lookup = match self.api.lookup(&job.hash).await {
+            Ok(v) => v,
+            Err(e) => return self.unanswered(net, job, e).await,
+        };
         let (state, remote) = verify_lookup(&lookup, job)?;
         let hash = job.hash.clone();
         let cfg = net.cfg.clone();

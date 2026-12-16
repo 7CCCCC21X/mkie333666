@@ -48,8 +48,11 @@ sudo bash live.sh update     # 拉取新代码并重新编译两个镜像
 
 - **预检**：核对私钥文件、钱包类型、USDT 余额是否不低于单笔上限、交易合约的 USDT 额度和份额授权、交易所登录，以及有没有未成交挂单。Predict 账户还会核对链上签名人。授权只核对当前 BTC 场次用到的交易合约。程序不会替你授权或转账，缺授权时请用这个钱包在 Predict 网页完成一次交易授权。
 - **写入的内容**：`setup` 要求输入钱包地址最后 4 位确认，之后才写入任何文件。私钥不进 `.env`、命令行参数、日志或 Git。其余设置写入 `.env`：`EXECUTION_KIND`、`EXECUTION_ADDRESS`、`LIVE_ALLOWLIST`、`LIVE_CONFIRM`。`LIVE_ALLOWLIST` 为 `all` 表示全部 12 个信号账号，也可以填用逗号分隔的地址。
-- **风控**：`/etc/predict-live/risk.json` 初始取自 `deploy/live/risk.json`：本金上限 50 U、单笔 5 U、单场 10 U、同时 1 场，当日亏损 10 U 后停止开仓。修改后执行 `sudo bash live.sh start` 生效。字段说明见[交易适配器说明](docs/exchange.md)。
-- **Telegram**：同一个机器人只能有一个进程接收指令，模拟盘和实盘不要同时开着。`start` 会先停止模拟盘。
+- **风控**：`/etc/predict-live/risk.json` 初始取自 `deploy/live/risk.json`：本金上限 50 U、单笔 5 U、单场 10 U、同时 1 场，当日亏损 10 U 后停止开仓。修改后执行 `sudo bash live.sh start` 生效。改本金上限时，策略现金按差额增减，不能调到低于持仓已占用的资金。实盘还要求 `config.json` 里至少 2 个确认区块、订单核对时限不超过 120 秒。字段说明见[交易适配器说明](docs/exchange.md)。
+- **Telegram**：Telegram 只把每条指令交给一个正在接收的程序，所以只让实盘接收。模拟盘的指令开关是单独的 `PAPER_TELEGRAM_POLL`，默认关闭。若另有程序在用同一个机器人接收指令，实盘会发“指令冲突”提醒。每条消息开头的【实盘】或【模拟】表示来源。
+- **停止开仓**：`pause`、`emergency` 和健康检查只读写实盘账本，风控文件或其他设置写错时也能用。`resume` 和 `start` 仍要求全部设置有效。
+- **订单状态**：订单因限流、连不上交易所等原因根本没有发出时，直接作废并暂停开仓。已经发出但交易所查不到的订单，等链上确认区块超过订单签名的有效期且没有成交后作废。链上有成交但交易所查不到的，保持“未知”并暂停，等你核对。
+- **停止模拟盘**：`start` 会先停止模拟盘，避免两边同时占用公开节点的额度。之后请用 `live.sh update` 更新，不要执行不带服务名的 `docker compose up -d`，它会把模拟盘也启动起来。
 - **尚未验证**：实盘下单路径还没有在真实撮合服务上跑过。建议使用只放小额资金的专用钱包，先观察几天。
 
 ## 配置 Telegram
@@ -69,7 +72,7 @@ sudo bash live.sh update     # 拉取新代码并重新编译两个镜像
    docker compose run --rm bot tg-chats
    ```
 
-4. 核对 ID 后将 `TELEGRAM_CHAT_ID` 设为允许接收提醒的数字 ID，多个用逗号隔开，群 ID 保留负号。将 `TELEGRAM_SEND` 改为 `yes`。如需远程控制，再设置 `TELEGRAM_POLL=yes` 和数字用户白名单 `TELEGRAM_USER_IDS`。只需提醒时保持轮询关闭。
+4. 核对 ID 后将 `TELEGRAM_CHAT_ID` 设为允许接收提醒的数字 ID，多个用逗号隔开，群 ID 保留负号。将 `TELEGRAM_SEND` 改为 `yes`。如需远程控制，再设置数字用户白名单 `TELEGRAM_USER_IDS`，并打开指令轮询：Compose 的模拟盘用 `PAPER_TELEGRAM_POLL=yes`，实盘和其他运行方式用 `TELEGRAM_POLL=yes`。只需提醒时保持轮询关闭。同一个机器人只让一个程序接收指令。
 5. 以下第一条命令会在开启发送后向白名单发出一条**真实测试消息**。第二条会重新加载配置。
 
    ```sh

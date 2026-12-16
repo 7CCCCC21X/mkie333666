@@ -430,7 +430,10 @@ impl Engine {
             }
             return Ok(Decision::skip("历史补账"));
         }
-        if !self.allowed.contains(&f.wallet) {
+        // The list decides whom to follow into a position. A position already opened
+        // after an account that has since left the list still follows its exit.
+        let exits_ours = f.side == Side::Sell && follows;
+        if !(self.allowed.contains(&f.wallet) || exits_ours) {
             return Ok(Decision::skip("仅观察"));
         }
         if m.asset != cfg.asset

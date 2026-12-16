@@ -261,7 +261,7 @@ impl Exchange {
     }
     async fn event_session(&self, net: &Network) -> Result<()> {
         let s = self.api.jwt().await?;
-        let mut ws = socket::connect(net.http.predict_ws.clone(), true).await?;
+        let mut ws = net.http.predict_socket().await?;
         let topic = format!("predictWalletEvents/{}", s.token.as_str());
         socket::send(
             &mut ws,

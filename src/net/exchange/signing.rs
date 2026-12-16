@@ -288,10 +288,11 @@ impl Plan {
             maker > ZERO && taker > ZERO && maker <= i.requested,
             "签名支出超出上限"
         );
+        // Only a buy has a value minimum (1 USDT). A market sell needs 0.01 share.
         let allowed = if buy {
             maker >= m.min_value && worst <= i.limit && maker <= taker.cost(i.limit)?
         } else {
-            taker >= m.min_value && worst >= i.limit && taker >= maker.ceil_ratio(i.limit, ONE)?
+            worst >= i.limit && taker >= maker.ceil_ratio(i.limit, ONE)?
         };
         ensure!(allowed, "签名整数比无法保证价格和起订门槛");
         let mut seed = [0u8; 4];

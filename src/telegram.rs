@@ -226,8 +226,25 @@ fn report(c: &Connection, head: &str) -> Result<String> {
         .and_then(|v| v["height"].as_u64())
         .map_or_else(|| "未知".to_owned(), |n| n.to_string());
     let yes = |flag: bool| if flag { "是" } else { "否" };
+    // Sources that are down, each with its reason when one was recorded.
+    let mut down = vec![];
+    let mut q = c.prepare_cached(
+        "SELECT substr(key,8) FROM kv WHERE key LIKE 'health:%' AND value='false' ORDER BY key",
+    )?;
+    for name in q.query_map([], |r| r.get::<_, String>(0))? {
+        let name = name?;
+        down.push(match db::get::<String>(c, &format!("why:{name}"))? {
+            Some(why) => format!("{name}（{why}）"),
+            None => name,
+        });
+    }
+    let sources = if down.is_empty() {
+        String::new()
+    } else {
+        format!("\n异常数据源：{}", down.join("；"))
+    };
     Ok(format!(
-        "{head}\n数据源 {feed}，已确认区块 {height}\n暂停开仓：{}，紧急停止：{}\n{summary}",
+        "{head}\n数据源 {feed}，已确认区块 {height}{sources}\n暂停开仓：{}，紧急停止：{}\n{summary}",
         yes(db::flag(c, "pause")?),
         yes(db::flag(c, "emergency")?)
     ))
@@ -1010,6 +1027,24 @@ mod tests {
             c.query_row("SELECT count(*) FROM delivery WHERE chat!=42", [], |r| r
                 .get::<_, i64>(0))?,
             0
+        );
+        Ok(())
+    }
+    #[test]
+    fn status_names_the_sources_that_are_down_and_why() -> Result<()> {
+        let mut c = db::memory()?;
+        let bot = test_bot()?;
+        bot.install(&c)?;
+        let (reply, _) = tap(&bot, &mut c, 1, 7, "/status")?.unwrap();
+        assert!(!reply.contains("异常数据源"), "{reply}");
+        db::put(&c, "health:BSC RPC", &true)?;
+        db::put(&c, "health:Predict WS", &false)?;
+        db::put(&c, "health:市场发现", &false)?;
+        db::put(&c, "why:市场发现", "没有找到当前 BTC 5 分钟场次")?;
+        let (reply, _) = tap(&bot, &mut c, 2, 7, "/status")?.unwrap();
+        assert!(
+            reply.contains("\n异常数据源：Predict WS；市场发现（没有找到当前 BTC 5 分钟场次）\n"),
+            "{reply}"
         );
         Ok(())
     }

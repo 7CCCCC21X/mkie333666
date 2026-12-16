@@ -599,7 +599,7 @@ impl Network {
     /// A reconnect is an epoch boundary. Do not act until the confirmed scanner
     /// has reached the block at which subscriptions were established.
     pub(super) async fn chain_session(&self) -> Result<()> {
-        let mut ws = socket::connect(self.http.bsc_ws.clone(), false).await?;
+        let mut ws = socket::connect(self.http.bsc_ws.clone(), false, None).await?;
         socket::send(
             &mut ws,
             json!({"id":1,"method":"eth_chainId","params":[],"jsonrpc":"2.0"}),

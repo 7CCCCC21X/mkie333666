@@ -2,7 +2,7 @@
 use crate::{
     config::QuantityUnit,
     db,
-    protocol::{Direction, Fill, Market, Side, keccak, scalar},
+    protocol::{Direction, Fill, Market, Side, keccak, outcome_id, scalar},
     units::*,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -25,13 +25,8 @@ pub struct Leg {
     pub fee_type: Option<String>,
 }
 pub fn direction(m: &Market, outcome: &Value) -> Result<Direction> {
-    let token = outcome.get("onChainId").or_else(|| outcome.get("tokenId"));
-    let by_token = if let Some(id) = token {
-        Some(
-            *m.tokens
-                .get(&scalar(id)?)
-                .context("成交 token 不属于该市场")?,
-        )
+    let by_token = if let Some(id) = outcome_id(outcome)? {
+        Some(*m.tokens.get(&id).context("成交 token 不属于该市场")?)
     } else if !outcome.is_object() {
         scalar(outcome)
             .ok()

@@ -562,9 +562,11 @@ impl Engine {
             return Ok(Decision::skip("盘口过期"));
         };
         let q = orders::quote(m, book, f.dir, f.side, budget, limit)?;
+        // The venue's value minimum is for buys. A sell only has to reach the size minimum,
+        // so a position that has lost most of its value can still be closed.
         if (buy && !q.full)
             || q.qty < m.min_qty
-            || q.cash < m.min_value
+            || (buy && q.cash < m.min_value)
             || q.fee_in_received_asset >= if buy { q.qty } else { q.cash }
         {
             if !buy && target.get(f.dir) == ZERO {

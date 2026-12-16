@@ -154,9 +154,13 @@ pub fn hex_height(s: &str) -> Result<u64> {
     Ok(u64::from_str_radix(&s[2..], 16)?)
 }
 pub fn clean(s: &str) -> String {
+    clip(s, 64)
+}
+/// At most `n` characters, without control or bidirectional override characters.
+pub fn clip(s: &str, n: usize) -> String {
     s.chars()
         .filter(|c| !c.is_control() && !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
-        .take(64)
+        .take(n)
         .collect()
 }
 

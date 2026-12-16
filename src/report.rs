@@ -17,7 +17,7 @@ pub fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
     let beat = db::get::<i64>(c, "heartbeat")?;
     let mut health = serde_json::Map::new();
     let mut q =
-        c.prepare("SELECT key,value FROM kv WHERE key LIKE 'health:%' OR key LIKE 'lock:%'")?;
+        c.prepare("SELECT key,value FROM kv WHERE key LIKE 'health:%' OR key LIKE 'why:%' OR key LIKE 'lock:%'")?;
     for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
         let (key, v) = row?;
         health.insert(key, serde_json::from_str(&v)?);

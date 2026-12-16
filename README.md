@@ -46,7 +46,7 @@ sudo bash live.sh status     # 另有 pause、emergency、resume、stop、logs
 sudo bash live.sh update     # 拉取新代码并重新编译两个镜像
 ```
 
-- **预检**：核对私钥文件、钱包类型、USDT 余额是否不低于单笔上限、交易合约的 USDT 额度和份额授权、交易所登录，以及有没有未成交挂单。Predict 账户还会核对链上签名人。授权只核对当前 BTC 场次用到的交易合约。程序不会替你授权或转账，缺授权时请用这个钱包在 Predict 网页完成一次交易授权。
+- **预检**：核对私钥文件、钱包类型、USDT 余额是否不低于单笔上限、交易合约的 USDT 额度和份额授权、交易所登录，以及有没有未成交挂单。Predict 账户还会核对链上签名人。授权只核对当前 BTC 场次用到的交易合约。程序不会替你授权或转账，缺授权时请用这个钱包在 Predict 网页完成一次交易授权。预检还会在 `markets` 里列出找到的当前和下一期场次，`order_delay_ms` 是该市场的下单延迟。暂时找不到当前场次时写在 `notes` 里，不算预检失败，启动后程序会继续查找。
 - **写入的内容**：`setup` 要求输入钱包地址最后 4 位确认，之后才写入任何文件。私钥不进 `.env`、命令行参数、日志或 Git。其余设置写入 `.env`：`EXECUTION_KIND`、`EXECUTION_ADDRESS`、`LIVE_ALLOWLIST`、`LIVE_CONFIRM`。`LIVE_ALLOWLIST` 为 `all` 表示全部 12 个信号账号，也可以填用逗号分隔的地址。
 - **风控**：`/etc/predict-live/risk.json` 初始取自 `deploy/live/risk.json`：本金上限 50 U、单笔 5 U、单场 10 U、同时 1 场，当日亏损 10 U 后停止开仓。修改后执行 `sudo bash live.sh start` 生效。改本金上限时，策略现金按差额增减，不能调到低于持仓已占用的资金。实盘还要求 `config.json` 里至少 2 个确认区块、订单核对时限不超过 120 秒。字段说明见[交易适配器说明](docs/exchange.md)。
 - **Telegram**：Telegram 只把每条指令交给一个正在接收的程序，所以只让实盘接收。模拟盘的指令开关是单独的 `PAPER_TELEGRAM_POLL`，默认关闭。若另有程序在用同一个机器人接收指令，实盘会发“指令冲突”提醒。每条消息开头的【实盘】或【模拟】表示来源。
@@ -85,7 +85,7 @@ Telegram 在模拟模式下也能独立工作。要收到新资金和新成交�
 | Telegram 指令或按钮 | 作用 |
 | --- | --- |
 | `/menu`、`/start` | 在输入框下方显示按钮：状态、暂停开仓、紧急停止 |
-| `/status`、按钮“状态” | 查询数据源、确认高度、暂停状态和策略仓位 |
+| `/status`、按钮“状态” | 查询数据源、确认高度、暂停状态和策略仓位。数据源异常时列出名称和原因 |
 | `/pause`、`/stop_open` | 立即暂停开仓，保留风控减仓 |
 | `/emergency` | 立即冻结全部自动动作并报告剩余仓位 |
 | 按钮“暂停开仓”“紧急停止” | 先回复确认按钮。60 秒内点“确认暂停开仓”或“确认紧急停止”才执行，点“取消”放弃 |
@@ -155,7 +155,7 @@ bash google-cloud.sh web-token            # 谷歌云：显示令牌
 bash google-cloud.sh web                  # 谷歌云：经 IAP 隧道转到本机 8787 端口
 ```
 
-- **页面**：总览页有现金、当日亏损、持仓、订单、当日风险额度、决策原因分布、延迟分位数、数据源和风控参数。另有决策（最新 200 条）、持仓与订单、提醒（最新 100 条）和集群页面。页面每 3 秒刷新当前标签，标签页在后台时暂停。
+- **页面**：总览页有现金、当日亏损、持仓、订单、当日风险额度、决策原因分布、延迟分位数、数据源（异常时附原因）和风控参数。另有决策（最新 200 条）、持仓与订单、提醒（最新 100 条）和集群页面。页面每 3 秒刷新当前标签，标签页在后台时暂停。
 - **令牌**：首次启动在数据目录生成 `web-token`，仅运行账号可读写。也可用 `WEB_TOKEN` 或 `WEB_TOKEN_FILE` 指定 16 至 256 个可见 ASCII 字符。所有接口都要令牌，令牌错误时延迟 1 秒才返回。浏览器只在当前标签页保存令牌。
 - **主机名**：只接受 `127.0.0.1`、`localhost`、`[::1]` 和 `--bind` 指定的具体 IP，用来防止外部网页借 DNS 重绑定访问控制台。经反向代理用域名访问时，把域名写入 `WEB_HOSTS`，多个用逗号分隔，不带端口。
 - **控制**：按钮只接受本页面发出的 JSON 请求。实盘账本不能在网页上解除暂停。出现链重组或订单未知时，网页也不能恢复。每次操作都写入审计记录并发出提醒。
@@ -246,9 +246,10 @@ docker compose exec -T bot predict-cluster compare
 
 ### 接口检查与限制
 
-2026-12-14 按官方 @predictdotfun/sdk 1.3.8 核对 BSC 56 的 USDT、交易合约、条件代币合约，以及 OrderFilled 和 ERC-1155 ABI。Rust 直接解析协议。官方文档与 OpenAPI 在当前云环境返回 403。已辅助检查[第三方保存的旧版 REST 规范](https://github.com/influenzETH/predict-client-rs/blob/05eed7838cfc9179deefd29b0121c2469b7f13a9/openapi/openapi.json)，其字段与任务中的新接口存在差异，特别是账号查询、成交腿哈希、最小订单和费用指数。没有用主网凭证进行验证，也没有向 Telegram 发送真实消息。API 响应字段、限流、心跳、最小订单、费用模型及主页链接仍需联网核验。
+2026-12-14 按官方 @predictdotfun/sdk 1.3.8 核对 BSC 56 的 USDT、交易合约、条件代币合约，以及 OrderFilled 和 ERC-1155 ABI。Rust 直接解析协议。官方文档与 OpenAPI 在当前云环境返回 403。已辅助检查[第三方保存的旧版 REST 规范](https://github.com/influenzETH/predict-client-rs/blob/05eed7838cfc9179deefd29b0121c2469b7f13a9/openapi/openapi.json)，其字段与任务中的新接口存在差异，特别是账号查询、成交腿哈希、最小订单和费用指数。没有用主网凭证进行验证，也没有向 Telegram 发送真实消息。API 响应字段、限流、心跳、最小订单、费用模型及主页链接仍需联网核验。2026-12-16 起官方文档可以访问，市场发现、盘口订阅和下单门槛已按现行 OpenAPI 改写，见[验证记录](docs/validation.md)。
 
 - BSC 仅用 eth_chainId、eth_blockNumber、eth_getBlockByNumber、eth_subscribe logs、eth_getLogs、eth_getCode 及只读 eth_call。USDT 合约为 `0x55d398326f99059ff775485246999027b3197955`。目标持仓按映射场次的 ERC-1155 balanceOfBatch 核验，不覆盖所有未映射历史市场。
 - `GET /v1/account/{address}` 核验智能钱包地址。`GET /v1/orders/matches` 使用 marketId 或 signerAddress、first、after，按页重叠扫描。同毫秒和迟到数据按稳定键归并，逐腿读取买卖、结果、份额、价格和费用。restAmountUnit 默认为 wei，只有确认接口使用十进制份额时才改为 shares。冲突会冻结该场次。
-- `GET /v1/markets`、`/v1/markets/{id}` 和 `/v1/markets/{id}/orderbook` 读取市场及快照。同时支持按 `marketVariant=CRYPTO_UP_DOWN` 查 `/v1/categories`。自动匹配要求明确 asset 或价格源 symbol、开始与结束时间、Up/Down 结果及费用和门槛字段。缺失时需经核实的手动映射，缺少必要实时校验时跳过。
-- `wss://ws.predict.fun/ws` 使用 predictOrderbook/{marketId}，要求 permessage-deflate。断线清缓存，重连后重新订阅。确认扫描和 REST 只补账，未决订单、补漏错过退出和重组会告警。默认发布版不认证执行钱包。单独编译的可选适配器仅订阅自己的 predictWalletEvents，收到事件后按订单哈希和规范链重新核对。
+- 自动发现按官方的系列接口找场次。`GET /v1/series?marketVariant=CRYPTO_UP_DOWN` 找出与 `asset` 和 `seconds` 相符的涨跌系列，`GET /v1/series/{slug}/rounds` 读取尚未结束的场次，第一个是当前场次，其后是下一期。市场对象本身不带起止时间，起止时间、价格源和系列都取自场次，与市场自带的字段冲突时整个场次不用。每个市场要求 Up/Down 两个结果、结果 ID（positionId）和费用字段。`GET /v1/markets/{id}` 刷新状态与费率，`/v1/markets/{id}/orderbook` 读取盘口快照。手动映射（`autoMarkets=false`）读取 `markets.json`。
+- 官方市场没有最小下单字段，门槛按交易规则固定：买入至少 1 USDT，市价卖出至少 0.01 份，卖出没有金额下限。涨跌市场有下单延迟（`speedBump.delayMs`），非只挂单的订单要等这段时间才进盘口，期间盘口变化超过签名的最差价格时，全部成交否则取消的市价单会被取消。
+- `wss://ws.predict.fun/ws` 握手时带 `x-api-key`，每个市场单独订阅一次 predictOrderbook/{marketId}（服务端只读取订阅参数里的第一个主题），要求 permessage-deflate。断线清缓存，重连后重新订阅。确认扫描和 REST 只补账，未决订单、补漏错过退出和重组会告警。默认发布版不认证执行钱包。单独编译的可选适配器仅订阅自己的 predictWalletEvents，收到事件后按订单哈希和规范链重新核对。

@@ -1,11 +1,11 @@
 //! Predict's public read API. Unknown/missing wire fields never imply permission to trade.
-use super::{Network, backoff, socket};
+use super::{Network, backoff, http::ReadClients, socket};
 use crate::{
     config::Config,
     db, matches,
     monitor::Graph,
     orders,
-    protocol::{Book, Direction, Market, keccak, mark, scalar, timestamp},
+    protocol::{Book, Direction, Market, keccak, mark, outcome_id, scalar, timestamp},
     units::*,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -43,7 +43,7 @@ fn outcome_map(v: &Value) -> Result<BTreeMap<String, Direction>> {
                 "YES 与涨方向不一致"
             );
         }
-        out.insert(scalar(&row["onChainId"])?, dir);
+        out.insert(outcome_id(row)?.context("缺少结果 ID")?, dir);
     }
     ensure!(out.len() == 2, "重复 token ID");
     Ok(out)
@@ -56,16 +56,38 @@ fn is_open(v: &Value) -> bool {
         && v["isPaused"] != true
         && v["isVisible"] != false
 }
+/// A price feed names the asset in dollars: `BTCUSDT` on Binance, `BTC_USD` on Pyth,
+/// also `BTC/USD` or `Crypto.BTC/USD`. Another base, such as `WBTCUSDT`, never matches.
 fn symbol_matches(symbol: &str, asset: &str) -> bool {
-    ["USDT", "_USD", "/USD", "/USDT"]
-        .iter()
-        .any(|suffix| symbol.strip_suffix(suffix) == Some(asset))
+    let symbol = symbol.to_ascii_uppercase();
+    let symbol = symbol.strip_prefix("CRYPTO.").unwrap_or(&symbol);
+    let base = match symbol.split_once(['/', '_', '-']) {
+        Some((base, quote)) => matches!(quote, "USD" | "USDT" | "USDC").then_some(base),
+        None => ["USDT", "USDC", "USD"]
+            .iter()
+            .find_map(|quote| symbol.strip_suffix(quote)),
+    };
+    base.is_some_and(|base| base.eq_ignore_ascii_case(asset))
+}
+/// The API's own minimums, the same in every market: a buy is worth at least 1 USDT
+/// and a market sell is at least 0.01 share (dev.predict.fun/trading/place-orders).
+/// Markets carry no minimum fields. A larger one, if a response ever has it, applies.
+const MIN_SHARES: Amount = Amount(SCALE / 100);
+const MIN_BUY: Amount = ONE;
+/// Rounds asked for per series: the live one, the next, and one spare for a page
+/// that still lists a round that has just ended.
+const ROUNDS: usize = 4;
+/// More matching series than this is not a configuration the bot can trust.
+const MAX_SERIES: usize = 4;
+/// Optional text fields are often sent as `null`.
+fn present<'a>(v: &'a Value, name: &str) -> Option<&'a Value> {
+    v.get(name).filter(|x| !x.is_null())
 }
 fn parameters(info: &Value, mut market: Market, ttl: i64) -> Result<Market> {
-    if let Some(variant) = info.get("marketVariant") {
+    if let Some(variant) = present(info, "marketVariant") {
         ensure!(variant == "CRYPTO_UP_DOWN", "市场类型冲突");
     }
-    if let Some(symbol) = info["variantData"].get("priceFeedSymbol") {
+    if let Some(symbol) = present(&info["variantData"], "priceFeedSymbol") {
         ensure!(
             symbol_matches(&scalar(symbol)?, &market.asset),
             "行情标的不符"
@@ -80,7 +102,7 @@ fn parameters(info: &Value, mut market: Market, ttl: i64) -> Result<Market> {
             && info["isYieldBearing"] == market.is_yield_bearing,
         "市场合约标志冲突"
     );
-    if let Some(asset) = info.get("asset") {
+    if let Some(asset) = present(info, "asset") {
         ensure!(asset.as_str() == Some(market.asset.as_str()), "标的不符")
     }
     if let Ok(t) = field(info, &["startTime", "startDate", "startsAt"]) {
@@ -93,10 +115,10 @@ fn parameters(info: &Value, mut market: Market, ttl: i64) -> Result<Market> {
     market.fee_rate_bps = scalar(&info["feeRateBps"])?.parse()?;
     market.fee_exponent = scalar(&info["feeExponent"])?.parse()?;
     if let Ok(n) = field(info, &["minOrderSize", "minQuantity"]) {
-        market.min_qty = scalar(n)?.parse()?;
+        market.min_qty = scalar(n)?.parse::<Amount>()?.max(MIN_SHARES);
     }
     if let Ok(n) = field(info, &["minOrderValue", "minOrderAmount"]) {
-        market.min_value = scalar(n)?.parse()?;
+        market.min_value = scalar(n)?.parse::<Amount>()?.max(MIN_BUY);
     }
     market.valid_until = if is_open(info) { ttl } else { 0 };
     market.validate()?;
@@ -133,29 +155,86 @@ pub fn discover(info: &Value, cfg: &Config, t: i64) -> Result<Market> {
         precision: 0,
         fee_rate_bps: 0,
         fee_exponent: 0,
-        min_qty: scalar(field(info, &["minOrderSize", "minQuantity"])?)?.parse()?,
-        min_value: scalar(field(info, &["minOrderValue", "minOrderAmount"])?)?.parse()?,
+        min_qty: MIN_SHARES,
+        min_value: MIN_BUY,
         is_neg_risk,
         is_yield_bearing,
         valid_until: 0,
     };
     parameters(info, market, 0)
 }
-/// Category times and feed symbols supplement market metadata; disagreement is never ignored.
-pub(super) fn category_markets(category: &Value, cfg: &Config, t: i64) -> Result<Vec<Market>> {
+/// A slug ends up in a request path. 256 is the API's own limit.
+fn valid_slug(slug: &str) -> bool {
+    (1..=256).contains(&slug.len())
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+/// "BTC 5 分钟", the configured market in messages.
+pub(crate) fn period(cfg: &Config) -> String {
+    if cfg.seconds % 60 == 0 {
+        format!("{} {} 分钟", cfg.asset, cfg.seconds / 60)
+    } else {
+        format!("{} {} 秒", cfg.asset, cfg.seconds)
+    }
+}
+/// The series whose rounds are the configured market: up/down rounds of the asset, one
+/// every `seconds`. The list also has retired series, whose rounds simply never come.
+pub(crate) fn matching_series(page: &Value, cfg: &Config) -> Result<Vec<String>> {
+    let mut slugs = vec![];
+    for s in page["data"].as_array().context("系列列表响应格式错误")? {
+        let asset = s["symbol"]
+            .as_str()
+            .is_some_and(|x| x.eq_ignore_ascii_case(&cfg.asset));
+        if asset
+            && s["marketVariant"] == "CRYPTO_UP_DOWN"
+            && s["intervalSeconds"].as_i64() == Some(cfg.seconds)
+        {
+            let slug = s["slug"]
+                .as_str()
+                .filter(|x| valid_slug(x))
+                .context("系列标识无效")?;
+            slugs.push(slug.to_owned());
+        }
+    }
+    ensure!(!slugs.is_empty(), "Predict 没有 {}涨跌系列", period(cfg));
+    ensure!(slugs.len() <= MAX_SERIES, "{}涨跌系列过多", period(cfg));
+    Ok(slugs)
+}
+/// One round of a series already matched to the configured asset and length. A round
+/// is a category: its times, variant and feed fill in what its markets leave out, and
+/// any disagreement rejects the round. A round that is neither live nor next gives
+/// nothing. Each market comes with its speed bump, the delay in milliseconds before a
+/// new order reaches the book.
+pub(crate) fn round_markets(
+    round: &Value,
+    series: &str,
+    cfg: &Config,
+    t: i64,
+) -> Result<Vec<(Market, Option<i64>)>> {
+    if let Some(slug) = present(round, "seriesSlug") {
+        ensure!(slug == series, "场次不属于该系列");
+    }
     ensure!(
-        category["marketVariant"] == "CRYPTO_UP_DOWN" && category["isVisible"] != false,
-        "非公开涨跌分类"
+        round["marketVariant"] == "CRYPTO_UP_DOWN" && round["isVisible"] != false,
+        "非公开涨跌场次"
     );
-    let symbol = scalar(&category["variantData"]["priceFeedSymbol"])?;
-    ensure!(symbol_matches(&symbol, &cfg.asset), "分类标的错误");
+    let symbol = present(&round["variantData"], "priceFeedSymbol");
+    if let Some(symbol) = symbol {
+        ensure!(symbol_matches(&scalar(symbol)?, &cfg.asset), "场次标的错误");
+    }
+    let start = timestamp(&round["startsAt"])?;
+    let end = timestamp(present(round, "endsAt").context("场次缺少截止时间")?)?;
+    if end <= t || start > t + cfg.seconds * 1000 {
+        return Ok(vec![]);
+    }
     let mut markets = vec![];
-    for row in category["markets"].as_array().context("分类缺少市场")? {
+    for row in round["markets"].as_array().context("场次缺少市场")? {
+        ensure!(row.is_object(), "市场结构错误");
         let mut info = row.clone();
-        ensure!(info.is_object(), "市场结构错误");
         for name in ["startsAt", "endsAt", "marketVariant", "variantData"] {
             if info[name].is_null() {
-                info[name] = category[name].clone();
+                info[name] = round[name].clone();
             }
         }
         for (k, names) in [
@@ -163,19 +242,82 @@ pub(super) fn category_markets(category: &Value, cfg: &Config, t: i64) -> Result
             ("endsAt", ["endTime", "endDate", "endsAt"]),
         ] {
             ensure!(
-                timestamp(&category[k])? == timestamp(field(&info, &names)?)?,
-                "分类与场次时间冲突"
+                timestamp(&round[k])? == timestamp(field(&info, &names)?)?,
+                "场次与市场时间冲突"
             );
         }
-        ensure!(
-            info["variantData"]["priceFeedSymbol"] == symbol,
-            "分类与市场预言机不符"
-        );
-        if let Ok(m) = discover(&info, cfg, t) {
-            markets.push(m);
+        if let Some(symbol) = symbol {
+            ensure!(
+                present(&info["variantData"], "priceFeedSymbol").is_none_or(|s| s == symbol),
+                "场次与市场预言机不符"
+            );
+        }
+        if let Some(slug) = present(&info, "seriesSlug") {
+            ensure!(slug == series, "市场不属于该系列");
+        }
+        // The series says which asset this is, not a title or a feed symbol.
+        if present(&info, "asset").is_none() {
+            info["asset"] = json!(cfg.asset);
+        }
+        let delay = info["speedBump"]["delayMs"].as_i64();
+        markets.push((discover(&info, cfg, t)?, delay));
+    }
+    ensure!(!markets.is_empty(), "场次没有市场");
+    Ok(markets)
+}
+/// The configured series, from the list of every up/down series.
+pub(crate) async fn find_series(http: &ReadClients, cfg: &Config) -> Result<Vec<String>> {
+    let page = http
+        .get("series", &[("marketVariant", "CRYPTO_UP_DOWN".to_owned())])
+        .await?
+        .context("系列列表不可用")?;
+    matching_series(&page, cfg)
+}
+/// What the rounds of a series gave: the live and next markets, and why the last
+/// rejected round was rejected.
+pub(crate) struct Rounds {
+    pub markets: Vec<(Market, Option<i64>)>,
+    pub rejected: Option<anyhow::Error>,
+}
+impl Rounds {
+    /// Why no market is live at `t`, or `None` when one is.
+    pub fn missing(self, cfg: &Config, t: i64) -> Option<anyhow::Error> {
+        if self.markets.iter().any(|(m, _)| m.start <= t && m.end > t) {
+            return None;
+        }
+        Some(match self.rejected {
+            Some(e) => e.context(format!("当前 {}场次未通过校验", period(cfg))),
+            None => anyhow::anyhow!("没有找到当前 {}场次", period(cfg)),
+        })
+    }
+}
+/// Up/down markets come as series of rounds (dev.predict.fun/api/series). Market
+/// objects carry no times, so only a round says when its market trades. Rounds that
+/// have not ended come in start order: the first is live, the next follow.
+pub(crate) async fn find_rounds(
+    http: &ReadClients,
+    cfg: &Config,
+    slugs: &[String],
+    t: i64,
+) -> Result<Rounds> {
+    let mut rounds = Rounds {
+        markets: vec![],
+        rejected: None,
+    };
+    for slug in slugs {
+        let path = format!("series/{slug}/rounds");
+        // A series that has gone since the list was read is simply skipped.
+        let Some(page) = http.get(&path, &[("first", ROUNDS.to_string())]).await? else {
+            continue;
+        };
+        for round in page["data"].as_array().context("系列场次响应格式错误")? {
+            match round_markets(round, slug, cfg, t) {
+                Ok(markets) => rounds.markets.extend(markets),
+                Err(e) => rounds.rejected = Some(e),
+            }
         }
     }
-    Ok(markets)
+    Ok(rounds)
 }
 fn cursor(page: &Value) -> Result<Option<String>> {
     let Some(v) = page.get("cursor").or_else(|| page.get("nextCursor")) else {
@@ -189,66 +331,56 @@ fn cursor(page: &Value) -> Result<Option<String>> {
     Ok(Some(s))
 }
 impl Network {
-    async fn auto_markets(&self, t: i64) -> Result<()> {
-        // Most current markets are reachable with the variant filter. Include upcoming categories.
-        let direct = self.discovery_pages("markets", t).await;
-        let complete = {
-            let cache = self.cache.read().await;
-            let active = cache.markets.values().any(|m| m.start <= t && m.end > t);
-            let next = cache
-                .markets
-                .values()
-                .any(|m| m.start > t && m.start <= t + self.cfg.seconds * 1000);
-            active && next
+    /// Installs the live and next rounds. Fails, with the reason, while no market is live.
+    pub(super) async fn auto_markets(&self, t: i64) -> Result<()> {
+        let found = match self.series_slugs(t).await {
+            Ok(slugs) => find_rounds(&self.http, &self.cfg, &slugs, t).await,
+            Err(e) => Err(e),
         };
-        if complete {
-            return direct;
-        }
-        let categories = self.discovery_pages("categories", t).await;
-        if direct.is_err() {
-            return categories;
-        }
-        Ok(())
-    }
-    async fn discovery_pages(&self, path: &str, t: i64) -> Result<()> {
-        let mut query = vec![
-            ("first", "100".to_string()),
-            ("marketVariant", "CRYPTO_UP_DOWN".to_owned()),
-        ];
-        let mut seen = BTreeSet::new();
-        for _ in 0..3 {
-            let page = self
-                .http
-                .get(path, &query)
-                .await?
-                .context("市场列表不可用")?;
-            for info in page["data"].as_array().context("市场列表响应格式错误")? {
-                let ms = if path == "categories" {
-                    category_markets(info, &self.cfg, t).unwrap_or_default()
-                } else {
-                    discover(info, &self.cfg, t).into_iter().collect()
-                };
-                for m in ms {
-                    let mut cache = self.cache.write().await;
-                    if let Some(prev) = cache.markets.get(&m.id) {
-                        ensure!(
-                            prev.exchange == m.exchange
-                                && prev.tokens == m.tokens
-                                && prev.start == m.start
-                                && prev.end == m.end,
-                            "市场发现映射冲突"
-                        );
-                    } else {
-                        cache.install(m)?;
-                    }
-                }
+        let rounds = match found {
+            Ok(rounds) => rounds,
+            Err(e) => {
+                self.cache.write().await.series_at = 0;
+                return Err(e);
             }
-            let Some(next) = cursor(&page)? else { break };
-            ensure!(seen.insert(next.clone()), "重复市场游标");
-            query.truncate(2);
-            query.push(("after", next));
+        };
+        for (m, _) in &rounds.markets {
+            let mut cache = self.cache.write().await;
+            if let Some(prev) = cache.markets.get(&m.id) {
+                ensure!(
+                    prev.exchange == m.exchange
+                        && prev.tokens == m.tokens
+                        && prev.start == m.start
+                        && prev.end == m.end,
+                    "市场发现映射冲突"
+                );
+            } else {
+                cache.install(m.clone())?;
+            }
         }
-        Ok(())
+        match rounds.missing(&self.cfg, t) {
+            None => Ok(()),
+            Some(e) => {
+                // Read the series list again next time: it may have changed.
+                self.cache.write().await.series_at = 0;
+                Err(e)
+            }
+        }
+    }
+    /// The series list changes rarely. It is read again every ten minutes, and after
+    /// any round lookup that found no live market.
+    async fn series_slugs(&self, t: i64) -> Result<Vec<String>> {
+        {
+            let cache = self.cache.read().await;
+            if !cache.series.is_empty() && cache.series_at > 0 && t - cache.series_at < 600_000 {
+                return Ok(cache.series.clone());
+            }
+        }
+        let slugs = find_series(&self.http, &self.cfg).await?;
+        let mut cache = self.cache.write().await;
+        cache.series = slugs.clone();
+        cache.series_at = t;
+        Ok(slugs)
     }
     pub(super) async fn snapshot_book(&self, id: &str, b: Book) -> Result<()> {
         let observed = now();
@@ -383,12 +515,24 @@ impl Network {
         loop {
             let t = now();
             if self.cfg.auto_markets && t - last_refresh >= self.cfg.refresh_ms as i64 {
-                let ok = self.auto_markets(t).await.is_ok();
-                self.health("市场发现", ok).await?;
+                let found = self.auto_markets(t).await.map_err(|e| format!("{e:#}"));
+                self.health_of("市场发现", found).await?;
                 last_refresh = t;
             }
             let mut ms = self.relevant(t).await;
-            let mut ok = !ms.is_empty();
+            let mut state = if !ms.is_empty() {
+                Ok(())
+            } else if self.cfg.auto_markets {
+                Err(format!(
+                    "没有当前或下一期 {}市场，原因见“市场发现”",
+                    period(&self.cfg)
+                ))
+            } else {
+                Err(format!(
+                    "markets.json 里没有当前或下一期 {}市场",
+                    period(&self.cfg)
+                ))
+            };
             // Keep querying expired paper exposure until the venue gives an unambiguous result.
             let cfg = self.cfg.clone();
             let open = self
@@ -412,26 +556,26 @@ impl Network {
                 );
             }
             for m in ms {
-                if self.refresh_one(m.clone()).await.is_err() {
-                    ok = false;
+                if let Err(e) = self.refresh_one(m.clone()).await {
+                    state = Err(format!("市场 {} 刷新失败：{e:#}", m.id));
                     self.invalidate(&m.id).await?;
                 }
             }
-            self.health("市场参数", ok).await?;
+            self.health_of("市场参数", state).await?;
             sleep(Duration::from_millis(self.cfg.rest_ms)).await;
         }
     }
     pub(super) async fn book_session(&self, ids: &BTreeSet<String>) -> Result<()> {
-        let mut ws = socket::connect(self.http.predict_ws.clone(), true).await?;
-        let topics = ids
-            .iter()
-            .map(|id| format!("predictOrderbook/{id}"))
-            .collect::<Vec<_>>();
-        socket::send(
-            &mut ws,
-            json!({"method":"subscribe","requestId":1,"params":topics}),
-        )
-        .await?;
+        let mut ws = self.http.predict_socket().await?;
+        // The server reads only the first topic of a subscribe, so each market gets its own.
+        // A refused one arrives as an error reply and ends the session.
+        for (n, id) in ids.iter().enumerate() {
+            socket::send(
+                &mut ws,
+                json!({"method":"subscribe","requestId":n + 1,"params":[format!("predictOrderbook/{id}")]}),
+            )
+            .await?;
+        }
         let mut refresh = interval(Duration::from_secs(5));
         refresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut ready = false;
@@ -488,8 +632,8 @@ impl Network {
             let start = now();
             let result = self.book_session(&ids).await;
             self.cache.write().await.books.clear();
-            if result.is_err() {
-                self.health("Predict WS", false).await?;
+            if let Err(e) = result {
+                self.health_of("Predict WS", Err(format!("{e:#}"))).await?;
                 if now() - start > 30000 {
                     failures = 0
                 }

@@ -81,7 +81,7 @@ async fn listen(
 /// The bot's own steps: connect, check the chain, subscribe, and check the header of each
 /// new block before anything can be decided.
 async fn session(http: &ReadClients, s: &mut Chain, lookups: &mut JoinSet<Lookup>) -> Result<()> {
-    let mut ws = socket::connect(http.bsc_ws.clone(), false).await?;
+    let mut ws = socket::connect(http.bsc_ws.clone(), false, None).await?;
     socket::send(
         &mut ws,
         json!({"id":1,"method":"eth_chainId","params":[],"jsonrpc":"2.0"}),

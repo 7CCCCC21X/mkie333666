@@ -110,6 +110,128 @@ fn command(text: &str) -> Option<&str> {
             .all(|b| b.is_ascii_lowercase() || b == b'_'))
     .then_some(name)
 }
+/// Reply keyboard labels. A tap sends the label as an ordinary message.
+const STATUS_BUTTON: &str = "状态";
+const CANCEL_BUTTON: &str = "取消";
+/// A confirmation counts only this soon after the tap that asked for it.
+const CONFIRM_MS: i64 = 60_000;
+/// The list behind Telegram's menu button. Picking one sends it at once, like typing it.
+const MENU: [(&str, &str); 4] = [
+    ("status", "查看数据源、暂停状态和持仓"),
+    ("pause", "暂停开仓，仍会跟随减仓（立即执行）"),
+    ("emergency", "紧急停止全部自动交易，包括减仓（立即执行）"),
+    ("menu", "显示按钮"),
+];
+const MENU_TEXT: &str = "按钮在输入框下方：
+状态：查看数据源、暂停状态和持仓
+暂停开仓：不再开新仓，仍会跟随减仓
+紧急停止：冻结全部自动交易，包括减仓
+暂停开仓和紧急停止要在 60 秒内再点一次确认。解除只能在服务器上操作。
+输入框旁的“菜单”里也有这些指令，选中后立即执行，不再确认。";
+
+/// The two risk-reducing actions a chat can take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Act {
+    Pause,
+    Emergency,
+}
+impl Act {
+    const ALL: [Self; 2] = [Self::Pause, Self::Emergency];
+    fn control(self) -> Control {
+        match self {
+            Self::Pause => Control::Pause,
+            Self::Emergency => Control::Emergency,
+        }
+    }
+    fn button(self) -> &'static str {
+        match self {
+            Self::Pause => "暂停开仓",
+            Self::Emergency => "紧急停止",
+        }
+    }
+    fn confirm_button(self) -> &'static str {
+        match self {
+            Self::Pause => "确认暂停开仓",
+            Self::Emergency => "确认紧急停止",
+        }
+    }
+    /// Ends the id of the reply that asks for a confirmation, and names the request.
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Pause => "confirm_pause",
+            Self::Emergency => "confirm_emergency",
+        }
+    }
+    fn question(self) -> &'static str {
+        match self {
+            Self::Pause => {
+                "确认暂停开仓？暂停后不再开新仓，仍会跟随减仓。解除只能在服务器上操作。\n60 秒内点“确认暂停开仓”执行，点“取消”放弃。"
+            }
+            Self::Emergency => {
+                "确认紧急停止？这会冻结全部自动交易，包括减仓，持仓会一直保留到你在服务器上解除。\n60 秒内点“确认紧急停止”执行，点“取消”放弃。"
+            }
+        }
+    }
+    fn done(self) -> &'static str {
+        match self {
+            Self::Pause => "已暂停新开仓，仍可按策略减仓。解除只能在服务器上操作",
+            Self::Emergency => "紧急停止，已冻结全部自动动作。解除只能在服务器上操作",
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ask {
+    Status,
+    Menu,
+    /// A typed command, or one picked from the menu list: runs at once.
+    Now(Act),
+    /// A keyboard button: a stray tap must not stop trading, so it asks first.
+    Confirm(Act),
+    Confirmed(Act),
+    Cancel,
+}
+fn ask(text: &str) -> Option<Ask> {
+    Some(match command(text) {
+        Some("/status") => Ask::Status,
+        Some("/start" | "/menu") => Ask::Menu,
+        Some("/pause" | "/stop_open") => Ask::Now(Act::Pause),
+        Some("/emergency") => Ask::Now(Act::Emergency),
+        Some(_) => return None,
+        None => match text.trim() {
+            STATUS_BUTTON => Ask::Status,
+            CANCEL_BUTTON => Ask::Cancel,
+            text => Act::ALL.into_iter().find_map(|act| {
+                if text == act.button() {
+                    Some(Ask::Confirm(act))
+                } else if text == act.confirm_button() {
+                    Some(Ask::Confirmed(act))
+                } else {
+                    None
+                }
+            })?,
+        },
+    })
+}
+fn buttons(rows: &[&[&str]]) -> Value {
+    rows.iter()
+        .map(|row| Value::Array(row.iter().map(|text| json!({ "text": text })).collect()))
+        .collect()
+}
+/// Status lines shared by every reply that reports the state.
+fn report(c: &Connection, head: &str) -> Result<String> {
+    let summary =
+        db::get::<String>(c, "portfolio_summary")?.unwrap_or_else(|| "暂无策略持仓".into());
+    let feed = db::get::<String>(c, "feed")?.unwrap_or_else(|| "offline".to_owned());
+    let height = db::get::<Value>(c, "head")?
+        .and_then(|v| v["height"].as_u64())
+        .map_or_else(|| "未知".to_owned(), |n| n.to_string());
+    let yes = |flag: bool| if flag { "是" } else { "否" };
+    Ok(format!(
+        "{head}\n数据源 {feed}，已确认区块 {height}\n暂停开仓：{}，紧急停止：{}\n{summary}",
+        yes(db::flag(c, "pause")?),
+        yes(db::flag(c, "emergency")?)
+    ))
+}
 /// Commands already handled, kept to skip a repeat delivery after a restart.
 const SEEN_COMMANDS: usize = 1000;
 /// Shown with the other sources: false while another program takes this bot's commands.
@@ -294,6 +416,25 @@ impl Bot {
             },
         )
     }
+    /// The keyboard a reply to a command carries, read from its alert id. A chat keeps
+    /// showing the last keyboard it received, so other alerts carry none.
+    fn keyboard(&self, alert: &str) -> Option<Value> {
+        let reply = alert.strip_prefix(self.scope.as_str())?.strip_prefix(':')?;
+        let tag = reply.rsplit(':').next();
+        if let Some(act) = Act::ALL.into_iter().find(|act| tag == Some(act.tag())) {
+            return Some(json!({
+                "keyboard": buttons(&[&[act.confirm_button()], &[CANCEL_BUTTON]]),
+                "resize_keyboard": true,
+                "one_time_keyboard": true,
+            }));
+        }
+        Some(json!({
+            "keyboard": buttons(&[&[STATUS_BUTTON], &[Act::Pause.button(), Act::Emergency.button()]]),
+            "resize_keyboard": true,
+            "is_persistent": true,
+            "input_field_placeholder": "点下方按钮，或发送 /status",
+        }))
+    }
     pub async fn send(&self, job: &Delivery) -> SendResult {
         if job.chat == 0 {
             println!("Telegram 预览\n{}", job.text);
@@ -303,13 +444,12 @@ impl Bot {
             return SendResult::Rejected(403);
         }
         let text: String = job.text.chars().take(2000).collect();
-        match self
-            .call(
-                "sendMessage",
-                json!({"chat_id":job.chat,"text":text,"link_preview_options":{"is_disabled":true}}),
-            )
-            .await
-        {
+        let mut message =
+            json!({"chat_id":job.chat,"text":text,"link_preview_options":{"is_disabled":true}});
+        if let Some(keyboard) = self.keyboard(&job.id) {
+            message["reply_markup"] = keyboard;
+        }
+        match self.call("sendMessage", message).await {
             Ok(v) if v["message_id"].is_i64() => SendResult::Sent,
             Ok(_) => SendResult::Retry(0, 200),
             Err(e) => e,
@@ -379,11 +519,8 @@ impl Bot {
         {
             return Ok(false);
         }
-        let action = match command(text) {
-            Some("/status") => None,
-            Some("/pause" | "/stop_open") => Some((Control::Pause, "已暂停新开仓，仍可按策略减仓")),
-            Some("/emergency") => Some((Control::Emergency, "紧急停止，已冻结全部自动动作")),
-            _ => return Ok(false),
+        let Some(asked) = ask(text) else {
+            return Ok(false);
         };
         db::write(db, |c| {
             // A repeat delivery is recognised by the message, whose id never repeats
@@ -397,27 +534,42 @@ impl Bot {
             let extra = seen.len().saturating_sub(SEEN_COMMANDS);
             seen.drain(..extra);
             db::put(c, &seen_key, &seen)?;
-            let reply = match action {
-                None => "当前状态",
-                Some((control, reply)) => {
-                    db::control(c, control)?;
-                    reply
+            let time = now();
+            // A button that asks for a confirmation waits here, for this person in this
+            // chat only. The next command or button they send ends the wait, so only
+            // that one can confirm it. Other text never reaches this point.
+            let waiting_key = format!("{}:confirm:{chat}:{user}", self.scope);
+            let waiting = db::get::<(String, i64)>(c, &waiting_key)?;
+            c.execute("DELETE FROM kv WHERE key=?", [&waiting_key])?;
+            let mut key = format!("{}:{chat}:{message}", self.scope);
+            let text = match asked {
+                Ask::Status => report(c, "当前状态")?,
+                Ask::Menu => MENU_TEXT.to_owned(),
+                Ask::Cancel => "已取消，没有执行任何操作。".to_owned(),
+                Ask::Confirm(act) => {
+                    db::put(c, &waiting_key, &(act.tag(), time))?;
+                    key = format!("{key}:{}", act.tag());
+                    act.question().to_owned()
+                }
+                Ask::Confirmed(act)
+                    if waiting.as_ref().is_some_and(|(tag, asked_at)| {
+                        tag == act.tag() && (0..=CONFIRM_MS).contains(&(time - asked_at))
+                    }) =>
+                {
+                    db::control(c, act.control())?;
+                    report(c, act.done())?
+                }
+                Ask::Confirmed(act) => format!(
+                    "没有执行：要先点“{}”，再在 60 秒内点确认。需要的话请重新点按钮。",
+                    act.button()
+                ),
+                Ask::Now(act) => {
+                    db::control(c, act.control())?;
+                    report(c, act.done())?
                 }
             };
-            let summary =
-                db::get::<String>(c, "portfolio_summary")?.unwrap_or_else(|| "暂无策略持仓".into());
-            let feed = db::get::<String>(c, "feed")?.unwrap_or_else(|| "offline".to_owned());
-            let height = db::get::<Value>(c, "head")?
-                .and_then(|v| v["height"].as_u64())
-                .map_or_else(|| "未知".to_owned(), |n| n.to_string());
-            let report = format!(
-                "{reply}\n数据源 {feed}，已确认区块 {height}\n暂停开仓 {}，紧急停止 {}\n{summary}",
-                db::flag(c, "pause")?,
-                db::flag(c, "emergency")?
-            );
-            let key = format!("{}:{chat}:{message}", self.scope);
             // Reply only to the chat issuing the command.
-            if db::emit(c, &key, "机器人状态", now(), &report)? {
+            if db::emit(c, &key, "机器人状态", time, &text)? {
                 c.execute(
                     "DELETE FROM delivery WHERE alert=? AND chat!=?",
                     params![key, chat],
@@ -426,9 +578,30 @@ impl Bot {
             Ok(true)
         })
     }
+    /// Fill the menu button's list, for the allowed chats only. Telegram keeps the list,
+    /// so a failure here only waits for the next start; typed commands work regardless.
+    async fn publish_menu(&self) {
+        let commands: Vec<Value> = MENU
+            .iter()
+            .map(|(command, description)| json!({"command":command,"description":description}))
+            .collect();
+        let mut failed = 0;
+        for chat in &self.chats {
+            let list = json!({"commands":commands,"scope":{"type":"chat","chat_id":chat}});
+            if self.call("setMyCommands", list).await.is_err() {
+                failed += 1;
+            }
+        }
+        if failed > 0 {
+            eprintln!("Telegram 菜单有 {failed} 个聊天没有设置成功，直接发送指令不受影响");
+        }
+    }
     pub async fn run_commands(&self, path: &Path) -> Result<()> {
         ensure!(self.poll, "Telegram 指令没有启用");
         let mut c = db::open(path)?;
+        // Apart from the polling loop, which must not wait for it.
+        let menu = self.clone();
+        tokio::spawn(async move { menu.publish_menu().await });
         // An offset confirms every update below it, and Telegram then deletes them. Kept
         // between batches, it would also delete an update whose id restarted below it.
         // So it is sent once, to confirm the batch just handled, and then dropped.
@@ -487,6 +660,7 @@ impl Bot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::{BTreeMap, VecDeque};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
@@ -545,43 +719,76 @@ mod tests {
     async fn server(
         responses: Vec<(u16, Value)>,
     ) -> Result<(String, tokio::task::JoinHandle<Vec<Value>>)> {
-        api_server("sendmessage", responses).await
+        let (url, task) = api_server(
+            responses
+                .into_iter()
+                .map(|(code, body)| ("sendmessage", code, body))
+                .collect(),
+        )
+        .await?;
+        let bodies = tokio::spawn(async move {
+            let requests = task.await.unwrap();
+            requests.into_iter().map(|(_, body)| body).collect()
+        });
+        Ok((url, bodies))
     }
+    /// A stand-in for the Bot API. Each method answers from its own queue, in order.
+    /// A request for a method whose queue has run out waits unanswered, so calls made
+    /// side by side may arrive in any order. Any other method fails the test. Returns
+    /// the answered requests, as (method, body) in arrival order, once all are answered.
     async fn api_server(
-        method: &'static str,
-        responses: Vec<(u16, Value)>,
-    ) -> Result<(String, tokio::task::JoinHandle<Vec<Value>>)> {
+        responses: Vec<(&'static str, u16, Value)>,
+    ) -> Result<(String, tokio::task::JoinHandle<Vec<(String, Value)>>)> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let url = format!("http://{}/local", listener.local_addr()?);
+        let mut queues: BTreeMap<String, VecDeque<(u16, Value)>> = BTreeMap::new();
+        for (method, code, body) in responses {
+            queues
+                .entry(method.into())
+                .or_default()
+                .push_back((code, body));
+        }
         let task = tokio::spawn(async move {
             let mut requests = Vec::new();
-            for (code, body) in responses {
+            let mut unanswered = Vec::new();
+            while queues.values().any(|queue| !queue.is_empty()) {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut data = vec![];
-                loop {
+                let (method, body) = loop {
                     let mut buf = [0; 2048];
                     let len = stream.read(&mut buf).await.unwrap();
                     assert!(len > 0);
                     data.extend_from_slice(&buf[..len]);
-                    if let Some(end) = data.windows(4).position(|x| x == b"\r\n\r\n") {
-                        let headers = std::str::from_utf8(&data[..end])
+                    let Some(end) = data.windows(4).position(|x| x == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let headers = std::str::from_utf8(&data[..end])
+                        .unwrap()
+                        .to_ascii_lowercase();
+                    let n: usize = headers
+                        .lines()
+                        .find_map(|h| h.strip_prefix("content-length: "))
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    if data.len() >= end + 4 + n {
+                        let method = headers
+                            .strip_prefix("post /local/")
+                            .and_then(|rest| rest.split_once(' '))
                             .unwrap()
-                            .to_ascii_lowercase();
-                        assert!(headers.starts_with(&format!("post /local/{method} ")));
-                        let n: usize = headers
-                            .lines()
-                            .find_map(|h| h.strip_prefix("content-length: "))
-                            .unwrap()
-                            .parse()
-                            .unwrap();
-                        if data.len() >= end + 4 + n {
-                            requests.push(serde_json::from_slice(&data[end + 4..]).unwrap());
-                            break;
-                        }
+                            .0
+                            .to_owned();
+                        break (method, serde_json::from_slice(&data[end + 4..]).unwrap());
                     }
-                }
-                let body = body.to_string();
-                stream.write_all(format!("HTTP/1.1 {code} test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+                };
+                let queue = queues.get_mut(&method).expect("unexpected Bot API method");
+                let Some((code, answer)) = queue.pop_front() else {
+                    unanswered.push(stream);
+                    continue;
+                };
+                requests.push((method, body));
+                let answer = answer.to_string();
+                stream.write_all(format!("HTTP/1.1 {code} test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",answer.len()).as_bytes()).await.unwrap();
             }
             requests
         });
@@ -704,6 +911,145 @@ mod tests {
         assert_eq!(found["candidates"][0]["chat_id"], 42);
         Ok(())
     }
+    /// Sends `text` from `user` in chat 42 as message `id`. Returns the reply and the
+    /// labels of the buttons it carries, or None when the bot ignores the message.
+    fn tap(
+        bot: &Bot,
+        c: &mut Connection,
+        id: i64,
+        user: i64,
+        text: &str,
+    ) -> Result<Option<(String, Vec<String>)>> {
+        let update = json!({"update_id":id,"message":{"message_id":id,"chat":{"id":42},"from":{"id":user},"text":text}});
+        if !bot.handle(c, &update)? {
+            return Ok(None);
+        }
+        let reply = format!("{}:42:{id}", bot.scope);
+        let (alert, body): (String, String) = c.query_row(
+            "SELECT id,body FROM alerts WHERE id=?1 OR substr(id,1,length(?1)+1)=?1||':'",
+            [&reply],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let keyboard = bot.keyboard(&alert).context("命令回复应带按钮")?;
+        let labels = keyboard["keyboard"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|row| row.as_array().unwrap())
+            .map(|button| button["text"].as_str().unwrap().to_owned())
+            .collect();
+        Ok(Some((body, labels)))
+    }
+    #[test]
+    fn menu_buttons_ask_once_more_before_stopping() -> Result<()> {
+        let mut c = db::memory()?;
+        let mut bot = test_bot()?;
+        bot.users = vec![7, 8];
+        bot.install(&c)?;
+        let main = ["状态", "暂停开仓", "紧急停止"];
+        let stopped = |c: &Connection| -> Result<(bool, bool)> {
+            Ok((db::flag(c, "pause")?, db::flag(c, "emergency")?))
+        };
+        for (id, text) in [(1, "/menu"), (2, "/start@Predict_Bot")] {
+            let (reply, keys) = tap(&bot, &mut c, id, 7, text)?.unwrap();
+            assert!(reply.contains("按钮在输入框下方"), "{text}");
+            assert_eq!(keys, main);
+        }
+        let (reply, keys) = tap(&bot, &mut c, 3, 7, " 状态 ")?.unwrap();
+        assert!(reply.contains("当前状态") && reply.contains("暂停开仓：否，紧急停止：否"));
+        assert_eq!(keys, main);
+        // A button only asks.
+        let (reply, keys) = tap(&bot, &mut c, 4, 7, "暂停开仓")?.unwrap();
+        assert!(reply.starts_with("【模拟 · 机器人状态】") && reply.contains("确认暂停开仓？"));
+        assert_eq!(keys, ["确认暂停开仓", "取消"]);
+        assert_eq!(stopped(&c)?, (false, false));
+        let (reply, keys) = tap(&bot, &mut c, 5, 7, "取消")?.unwrap();
+        assert!(reply.contains("已取消"));
+        assert_eq!(keys, main);
+        // Nothing waits after a cancel, and a confirmation needs its own button first.
+        let (reply, _) = tap(&bot, &mut c, 6, 7, "确认暂停开仓")?.unwrap();
+        assert!(reply.contains("没有执行"));
+        tap(&bot, &mut c, 7, 7, "暂停开仓")?.unwrap();
+        let (reply, _) = tap(&bot, &mut c, 8, 7, "确认紧急停止")?.unwrap();
+        assert!(reply.contains("没有执行"));
+        // That wrong confirmation also ended the wait.
+        let (reply, _) = tap(&bot, &mut c, 9, 7, "确认暂停开仓")?.unwrap();
+        assert!(reply.contains("没有执行"));
+        assert_eq!(stopped(&c)?, (false, false));
+        // A confirmation after 60 seconds is too late.
+        tap(&bot, &mut c, 10, 7, "暂停开仓")?.unwrap();
+        let waiting = "tg_cmd:local:confirm:42:7";
+        let (tag, at) = db::get::<(String, i64)>(&c, waiting)?.unwrap();
+        assert_eq!(tag, "confirm_pause");
+        db::put(&c, waiting, &(tag, at - CONFIRM_MS - 1))?;
+        let (reply, _) = tap(&bot, &mut c, 11, 7, "确认暂停开仓")?.unwrap();
+        assert!(reply.contains("没有执行"));
+        assert_eq!(stopped(&c)?, (false, false));
+        tap(&bot, &mut c, 12, 7, "暂停开仓")?.unwrap();
+        let (reply, keys) = tap(&bot, &mut c, 13, 7, "确认暂停开仓")?.unwrap();
+        assert!(reply.contains("已暂停新开仓") && reply.contains("暂停开仓：是，紧急停止：否"));
+        assert_eq!(keys, main);
+        assert_eq!(stopped(&c)?, (true, false));
+        // A confirmation counts only from the person who asked.
+        let (_, keys) = tap(&bot, &mut c, 14, 7, "紧急停止")?.unwrap();
+        assert_eq!(keys, ["确认紧急停止", "取消"]);
+        let (reply, _) = tap(&bot, &mut c, 15, 8, "确认紧急停止")?.unwrap();
+        assert!(reply.contains("没有执行"));
+        assert!(tap(&bot, &mut c, 16, 77, "确认紧急停止")?.is_none());
+        // Other text is not a button and leaves the wait alone.
+        assert!(tap(&bot, &mut c, 17, 7, "紧急")?.is_none());
+        assert_eq!(stopped(&c)?, (true, false));
+        let (reply, keys) = tap(&bot, &mut c, 18, 7, "确认紧急停止")?.unwrap();
+        assert!(reply.contains("已冻结全部自动动作") && reply.contains("紧急停止：是"));
+        assert_eq!(keys, main);
+        assert_eq!(stopped(&c)?, (true, true));
+        // A repeat delivery runs nothing twice, and nothing is left waiting.
+        assert!(tap(&bot, &mut c, 18, 7, "确认紧急停止")?.is_none());
+        assert!(db::get::<(String, i64)>(&c, waiting)?.is_none());
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM delivery WHERE chat!=42", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        Ok(())
+    }
+    #[tokio::test]
+    async fn only_replies_to_commands_carry_buttons() -> Result<()> {
+        let mut c = db::memory()?;
+        let mut bot = test_bot()?;
+        bot.chats = vec![42];
+        let ok = (200, json!({"ok":true,"result":{"message_id":1}}));
+        let (base, task) = server(vec![ok.clone(), ok.clone(), ok]).await?;
+        bot.base = base;
+        bot.install(&c)?;
+        db::emit(&c, "notice", "余额超线", 0, "充值超过 1000 U")?;
+        let msg = |id: i64, text: &str| json!({"update_id":id,"message":{"message_id":id,"chat":{"id":42},"from":{"id":7},"text":text}});
+        assert!(bot.handle(&mut c, &msg(1, "/menu"))?);
+        assert!(bot.handle(&mut c, &msg(2, "紧急停止"))?);
+        while bot.deliver(&mut c).await? {}
+        let sent = task.await?;
+        let find = |needle: &str| {
+            sent.iter()
+                .find(|m| m["text"].as_str().unwrap().contains(needle))
+                .unwrap()
+        };
+        // An alert leaves the chat's keyboard as it is.
+        assert!(find("充值超过").get("reply_markup").is_none());
+        let menu = &find("按钮在输入框下方")["reply_markup"];
+        assert_eq!(
+            menu["keyboard"],
+            json!([[{"text":"状态"}],[{"text":"暂停开仓"},{"text":"紧急停止"}]])
+        );
+        assert_eq!(menu["is_persistent"], true);
+        let confirm = &find("确认紧急停止？")["reply_markup"];
+        assert_eq!(
+            confirm["keyboard"],
+            json!([[{"text":"确认紧急停止"}],[{"text":"取消"}]])
+        );
+        assert_eq!(confirm["one_time_keyboard"], true);
+        assert_eq!(sent.len(), 3);
+        Ok(())
+    }
     #[tokio::test]
     async fn a_second_program_polling_the_same_bot_raises_an_alert() -> Result<()> {
         let tmp = tempfile::tempdir()?;
@@ -714,11 +1060,13 @@ mod tests {
             json!({"ok":false,"error_code":409,"description":"Conflict"}),
         );
         let empty = (200, json!({"ok":true,"result":[]}));
-        let (base, task) = api_server(
-            "getupdates",
-            vec![conflict.clone(), conflict, empty.clone(), empty],
-        )
-        .await?;
+        let menu = ("setmycommands", 200, json!({"ok":true,"result":true}));
+        let mut answers: Vec<_> = [conflict.clone(), conflict, empty.clone(), empty]
+            .into_iter()
+            .map(|(code, body)| ("getupdates", code, body))
+            .collect();
+        answers.extend([menu.clone(), menu]);
+        let (base, task) = api_server(answers).await?;
         bot.base = base;
         bot.install(&db::open(&path)?)?;
         let polling = tokio::spawn(async move { bot.run_commands(&path).await });
@@ -741,23 +1089,47 @@ mod tests {
         let path = tmp.path().join("commands.sqlite");
         let mut bot = test_bot()?;
         let update = |update: i64, message: i64, text: &str| json!({"update_id":update,"message":{"message_id":message,"chat":{"id":42},"from":{"id":7},"text":text}});
-        let batch = |items: Vec<Value>| (200, json!({"ok":true,"result":items}));
-        let (base, task) = api_server(
-            "getupdates",
-            vec![
-                batch(vec![update(50, 1, "/status"), update(51, 2, "/status")]),
-                batch(vec![]),
-                // After a quiet week the next update id is random and may be lower.
-                batch(vec![update(3, 3, "/pause")]),
-                batch(vec![]),
-            ],
-        )
+        let batch = |items: Vec<Value>| ("getupdates", 200, json!({"ok":true,"result":items}));
+        let menu = ("setmycommands", 200, json!({"ok":true,"result":true}));
+        let (base, task) = api_server(vec![
+            batch(vec![update(50, 1, "/status"), update(51, 2, "/status")]),
+            batch(vec![]),
+            // After a quiet week the next update id is random and may be lower.
+            batch(vec![update(3, 3, "/pause")]),
+            batch(vec![]),
+            menu.clone(),
+            menu,
+        ])
         .await?;
         bot.base = base;
         bot.install(&db::open(&path)?)?;
         let polling = tokio::spawn(async move { bot.run_commands(&path).await });
-        let asked = tokio::time::timeout(Duration::from_secs(20), task).await??;
+        let requests = tokio::time::timeout(Duration::from_secs(20), task).await??;
         polling.abort();
+        let sent = |method: &str| -> Vec<Value> {
+            requests
+                .iter()
+                .filter(|(m, _)| m == method)
+                .map(|(_, body)| body.clone())
+                .collect()
+        };
+        // The menu button lists the commands, in each allowed chat only.
+        let lists = sent("setmycommands");
+        let chats: Vec<&Value> = lists.iter().map(|l| &l["scope"]["chat_id"]).collect();
+        assert_eq!(chats, [&json!(-17), &json!(42)]);
+        for list in &lists {
+            assert_eq!(list["scope"]["type"], "chat");
+            let names: Vec<&str> = list["commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c["command"].as_str().unwrap())
+                .collect();
+            assert_eq!(names, ["status", "pause", "emergency", "menu"]);
+            // Each listed command is one the bot answers.
+            assert!(names.iter().all(|name| ask(&format!("/{name}")).is_some()));
+        }
+        let asked = sent("getupdates");
         let offsets: Vec<Value> = asked.iter().map(|a| a["offset"].clone()).collect();
         assert_eq!(offsets, [Value::Null, json!(52), Value::Null, json!(4)]);
         assert!(

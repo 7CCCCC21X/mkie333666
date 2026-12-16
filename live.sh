@@ -178,6 +178,11 @@ telegram() {
   if running live; then
     die "实盘正在运行，会和设置过程抢 Telegram 消息。请先 sudo bash live.sh stop，设置完再 start"
   fi
+  # An older paper container may still poll this bot and would take the /start below.
+  if running bot; then
+    compose stop bot
+    say "已停止模拟盘，免得它收走你发给机器人的消息。实盘启动时本来也会停止它。"
+  fi
   say "1. 在 Telegram 里找 @BotFather，发送 /newbot，按提示起名，最后它会给出一串令牌"
   say "   （形如 123456789:AA...）。已有机器人可以继续用它的令牌。"
   local token
@@ -210,7 +215,9 @@ telegram() {
   env_set TELEGRAM_POLL yes
   say "4. 发送一条测试消息……"
   compose run --rm -T bot tg-test >/dev/null || die "测试消息没有发出，请检查网络和令牌"
-  say "已发送，请在 Telegram 里查看。实盘启动后可在 Telegram 发送 /status、/pause、/emergency。"
+  say "已发送，请在 Telegram 里查看。"
+  say "实盘启动后，在 Telegram 里发送 /menu 打开按钮：状态、暂停开仓、紧急停止。"
+  say "暂停开仓和紧急停止要在 60 秒内再点一次确认。输入框旁菜单按钮里的指令选中后立即执行。"
   say "只有实盘接收指令。每条消息开头的【实盘】或【模拟】表示是哪一边发的。"
 }
 

@@ -11,7 +11,7 @@ use crate::{
         Network,
         http::ReadClients,
         positions::{conditional_tokens, tokens_for},
-        predict::discover,
+        predict::{find_rounds, find_series, period},
     },
     protocol::{Market, keccak, scalar, topic_address},
     units::*,
@@ -77,18 +77,36 @@ async fn inspect(cfg: &Config, http: &ReadClients, venue: Venue) -> Result<Value
     if cash < cfg.max_order {
         problems.push(format!("USDT 余额 {cash} 低于单笔上限 {}", cfg.max_order));
     }
-    // Exchanges of the markets listed now. If none can be read, all four count.
-    let query = [
-        ("first", "100".to_owned()),
-        ("marketVariant", "CRYPTO_UP_DOWN".to_owned()),
-    ];
+    // The rounds the resident process trades: the live one and the next. If none can be
+    // read, all four exchanges count. Not finding one is reported, but does not block a
+    // start: the process keeps looking, and it must run to manage what it holds.
+    let t = now();
+    let mut notes: Vec<String> = vec![];
     let mut listed = BTreeSet::new();
-    if let Ok(Some(page)) = http.get("markets", &query).await {
-        for info in page["data"].as_array().into_iter().flatten() {
-            if let Ok(m) = discover(info, cfg, now()) {
-                listed.insert(m.exchange);
+    let mut markets = vec![];
+    let found = match find_series(http, cfg).await {
+        Ok(slugs) => find_rounds(http, cfg, &slugs, t).await,
+        Err(e) => Err(e),
+    };
+    match found {
+        Ok(rounds) => {
+            for (m, delay) in &rounds.markets {
+                listed.insert(m.exchange.clone());
+                let slot = EXCHANGES.iter().position(|e| *e == m.exchange);
+                markets.push(json!({
+                    "id": m.id,
+                    "live": m.start <= t && m.end > t,
+                    "start": bjt(m.start),
+                    "end": bjt(m.end),
+                    "markets": slot.map(|i| KINDS[i]),
+                    "order_delay_ms": delay,
+                }));
+            }
+            if let Some(e) = rounds.missing(cfg, t) {
+                notes.push(format!("{e:#}"));
             }
         }
+        Err(e) => notes.push(format!("找不到 {}市场：{e:#}", period(cfg))),
     }
     let mut approvals = vec![];
     for (slot, exchange) in EXCHANGES.into_iter().enumerate() {
@@ -154,6 +172,8 @@ async fn inspect(cfg: &Config, http: &ReadClients, venue: Venue) -> Result<Value
         "approvals": approvals,
         "venue_login": login.is_ok(),
         "open_orders": open_orders,
+        "markets": markets,
+        "notes": notes,
         "ready": problems.is_empty(),
         "problems": problems,
     }))
@@ -308,7 +328,7 @@ impl Exchange {
 mod tests {
     //! Loopback only: a fake node and venue. Nothing leaves the machine.
     use super::*;
-    use crate::net::tests::{Mock, amount, block, rpc, settings};
+    use crate::net::tests::{Mock, amount, block, round, rpc, series_list, settings};
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use std::sync::{Arc, Mutex};
     use url::Url;
@@ -326,14 +346,9 @@ mod tests {
     fn argument(data: &str, i: usize) -> String {
         format!("0x{}", &data[10 + 64 * i + 24..10 + 64 * (i + 1)])
     }
+    /// The live round of the BTC five-minute series, as the API lists it.
     fn listing(t: i64) -> Value {
-        json!({"id":77,"marketVariant":"CRYPTO_UP_DOWN",
-            "variantData":{"type":"CRYPTO_UP_DOWN","priceFeedSymbol":"BTCUSDT"},
-            "startsAt":t-5000,"endsAt":t+295000,"isNegRisk":false,"isYieldBearing":false,
-            "feeRateBps":100,"feeExponent":1,"decimalPrecision":2,"minOrderSize":"0.01",
-            "minOrderValue":"1","status":"OPEN",
-            "outcomes":[{"name":"Up","indexSet":1,"onChainId":"100"},
-                        {"name":"Down","indexSet":2,"onChainId":"200"}]})
+        round(t - t % 300_000, 77)
     }
     async fn server(state: Arc<Mutex<Chain>>) -> Result<Mock> {
         Mock::start(move |line, b| {
@@ -352,7 +367,8 @@ mod tests {
                 } else {
                     json!([])
                 }),
-                p if p.starts_with("/v1/markets?") => ok(json!(s.listed)),
+                "/v1/series?marketVariant=CRYPTO_UP_DOWN" => (200, series_list()),
+                "/v1/series/btc-updown-5m/rounds?first=4" => ok(json!(s.listed)),
                 "/" => match method {
                     "eth_chainId" => rpc(json!("0x38")),
                     "eth_blockNumber" => rpc(json!("0x36")),
@@ -428,6 +444,20 @@ mod tests {
         assert_eq!(r["approvals"][0]["usdt_allowance"], true);
         assert_eq!(r["approvals"][0]["shares_approved"], true);
         assert_eq!(r["approvals"][3]["shares_approved"], false);
+        // The live round, found the way the resident process finds it.
+        assert_eq!(r["notes"], json!([]));
+        assert_eq!(r["markets"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            (&r["markets"][0]["id"], &r["markets"][0]["live"]),
+            (&json!("77"), &json!(true))
+        );
+        assert_eq!(
+            (
+                &r["markets"][0]["markets"],
+                &r["markets"][0]["order_delay_ms"]
+            ),
+            (&json!("普通市场"), &json!(500))
+        );
 
         // Short of funds, a manual order open, and no market list: all four types count.
         {
@@ -450,6 +480,9 @@ mod tests {
             );
         }
         assert!(problems[4].as_str().unwrap().contains("挂单"));
+        // No live round is a note, not a problem: the process keeps looking once started.
+        assert_eq!(r["markets"], json!([]));
+        assert_eq!(r["notes"], json!(["没有找到当前 BTC 5 分钟场次"]));
 
         // A Predict Account: the wallet has to be a contract and the key its signer.
         {

@@ -35,6 +35,23 @@ pub fn scalar(v: &Value) -> Result<String> {
         _ => bail!("字段应为字符串或整数"),
     }
 }
+/// An outcome's on-chain token id. The API names it `positionId` and still sends the
+/// deprecated `onChainId` beside it; fills may say `tokenId`. Every name present has
+/// to give the same id.
+pub fn outcome_id(row: &Value) -> Result<Option<String>> {
+    let mut id: Option<String> = None;
+    for name in ["positionId", "onChainId", "tokenId"] {
+        let Some(v) = row.get(name).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let v = scalar(v)?;
+        match &id {
+            Some(seen) => ensure!(*seen == v, "结果 ID 不一致"),
+            None => id = Some(v),
+        }
+    }
+    Ok(id)
+}
 /// Same result as `scalar(v)?.parse()`, read in place. A book has hundreds of these.
 fn decimal(v: &Value) -> Result<Amount> {
     match v {
@@ -114,7 +131,9 @@ pub struct Market {
     pub precision: u32,
     pub fee_rate_bps: u32,
     pub fee_exponent: u32,
+    /// The smallest order in shares, on either side.
     pub min_qty: Amount,
+    /// The smallest buy in USDT. Sells have no value minimum.
     pub min_value: Amount,
     pub is_neg_risk: bool,
     pub is_yield_bearing: bool,

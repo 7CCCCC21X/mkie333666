@@ -196,7 +196,10 @@ async fn serve(
         }
         db::put(c, "heartbeat", &now())?;
         db::put(c, "feed", &feed)?;
-        c.execute("DELETE FROM kv WHERE key LIKE 'health:%'", [])?;
+        c.execute(
+            "DELETE FROM kv WHERE key LIKE 'health:%' OR key LIKE 'why:%'",
+            [],
+        )?;
         if cfg.telegram_notify_startup {
             let t = now();
             db::emit(

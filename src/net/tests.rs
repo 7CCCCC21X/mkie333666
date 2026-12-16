@@ -83,6 +83,13 @@ pub(super) async fn upgrade(
     listener: &TcpListener,
     compressed: bool,
 ) -> Result<WebSocket<TcpStream>> {
+    Ok(upgrade_seen(listener, compressed).await?.0)
+}
+/// Like `upgrade`, and also gives the client's handshake headers, names in lower case.
+pub(super) async fn upgrade_seen(
+    listener: &TcpListener,
+    compressed: bool,
+) -> Result<(WebSocket<TcpStream>, String)> {
     let (mut s, _) = listener.accept().await?;
     let (h, _) = request(&mut s).await?;
     let key = h
@@ -99,12 +106,8 @@ pub(super) async fn upgrade(
         .map(|v| format!("Sec-WebSocket-Extensions: {v}\r\n"))
         .unwrap_or_default();
     s.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {}\r\n{ext}\r\n",socket::accept(key)).as_bytes()).await?;
-    Ok(WebSocket::from_stream_with_extensions(
-        s,
-        Role::Server,
-        extension,
-        options,
-    )?)
+    let ws = WebSocket::from_stream_with_extensions(s, Role::Server, extension, options)?;
+    Ok((ws, h))
 }
 pub(super) fn settings() -> Result<(Config, Watchlist)> {
     Ok((
@@ -305,7 +308,7 @@ async fn compressed_reconnect_heartbeat_and_resubscribe() -> Result<()> {
         }
         Ok::<_, anyhow::Error>(())
     });
-    assert!(socket::connect(ws, true).await.is_err());
+    assert!(socket::connect(ws, true, None).await.is_err());
     let client = net.clone();
     let handle = tokio::spawn(async move { client.book_loop().await });
     timeout(Duration::from_secs(8), srv).await???;
@@ -316,6 +319,65 @@ async fn compressed_reconnect_heartbeat_and_resubscribe() -> Result<()> {
         conn.query_row("SELECT count(*) FROM books", [], |r| r.get::<_, i64>(0))?,
         2
     );
+    Ok(())
+}
+/// The docs ask for the API key in the handshake, and the server reads only the first
+/// topic of a subscribe, so every market needs a subscribe of its own.
+#[tokio::test]
+async fn book_feed_sends_the_key_and_subscribes_each_market_alone() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let tmp = tempfile::tempdir()?;
+    let (listener, ws) = local_ws().await?;
+    let live = market()?;
+    let mut next = live.clone();
+    next.id = "78".into();
+    (next.start, next.end) = (live.end, live.end + 300_000);
+    next.tokens = [("781", Direction::U), ("782", Direction::D)]
+        .into_iter()
+        .map(|(token, d)| (token.to_owned(), d))
+        .collect();
+    let net = Network::new(
+        &tmp.path().join("test.sqlite"),
+        cfg,
+        w,
+        ReadClients::local("http://127.0.0.1/".parse()?, ws)?,
+        vec![live, next],
+    )?;
+    let srv = tokio::spawn(async move {
+        let (mut server, handshake) = upgrade_seen(&listener, true).await?;
+        assert!(
+            handshake.lines().any(|l| l == "x-api-key: local-only"),
+            "{handshake}"
+        );
+        let mut subscribed = vec![];
+        for _ in 0..2 {
+            let frame = server.next_frame().await?;
+            let sub: Value = serde_json::from_slice(frame.payload())?;
+            assert_eq!(sub["method"], "subscribe");
+            subscribed.push((sub["requestId"].clone(), sub["params"].clone()));
+        }
+        assert_eq!(
+            subscribed,
+            [
+                (json!(1), json!(["predictOrderbook/77"])),
+                (json!(2), json!(["predictOrderbook/78"]))
+            ]
+        );
+        let data = json!({"marketId":78,"updateTimestampMs":now(),"asks":[[0.51,200]],"bids":[[0.49,100]]});
+        for msg in [
+            json!({"type":"M","topic":"predictOrderbook/78","data":data}),
+            // A refused subscribe ends the session.
+            json!({"type":"R","requestId":2,"success":false,"error":{"code":"invalid_topic"}}),
+        ] {
+            server.send(Frame::text(msg.to_string())).await?;
+        }
+        Ok::<_, anyhow::Error>(server)
+    });
+    let ids = BTreeSet::from(["77".to_owned(), "78".to_owned()]);
+    let ended = timeout(Duration::from_secs(8), net.book_session(&ids)).await?;
+    assert!(format!("{:#}", ended.unwrap_err()).contains("订阅被拒绝"));
+    let _server = timeout(Duration::from_secs(8), srv).await???;
+    assert!(net.cache.read().await.books.contains_key("78"));
     Ok(())
 }
 #[tokio::test]
@@ -742,28 +804,253 @@ fn block_time_takes_milliseconds_from_mix_hash_only_when_they_fit() {
     }
 }
 
+/// The series list as `GET /v1/series` sends it: ours is the BTC five-minute one.
+pub(super) fn series_list() -> Value {
+    json!({"success":true,"data":[
+        {"slug":"btc-updown-15m","symbol":"BTC","marketVariant":"CRYPTO_UP_DOWN","intervalSeconds":900},
+        {"slug":"eth-updown-5m","symbol":"ETH","marketVariant":"CRYPTO_UP_DOWN","intervalSeconds":300},
+        {"slug":"btc-updown-5m","symbol":"BTC","marketVariant":"CRYPTO_UP_DOWN","intervalSeconds":300}]})
+}
+/// A round as `GET /v1/series/{slug}/rounds` sends it, with the fields the bot reads and
+/// some it must ignore. Like the real API, its market has no times and no order minimums,
+/// and both `positionId` and the deprecated `onChainId` name each outcome.
+pub(super) fn round(start: i64, id: u64) -> Value {
+    let iso = |t: i64| {
+        chrono::DateTime::from_timestamp_millis(t)
+            .unwrap()
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    };
+    let outcome = |name: &str, index: u64| {
+        json!({"name":name,"indexSet":index,"onChainId":format!("{id}{index}"),
+            "positionId":format!("{id}{index}"),"status":null,"bestBid":null,"bestAsk":null})
+    };
+    json!({"id":9000 + id,"slug":format!("btc-updown-5m-{start}"),"title":"BTC Up or Down",
+        "seriesSlug":"btc-updown-5m","protocol":"PREDICT","isNegRisk":false,"isYieldBearing":false,
+        "marketVariant":"CRYPTO_UP_DOWN","variantData":{"type":"CRYPTO_UP_DOWN",
+            "priceFeedProvider":"BINANCE","priceFeedSymbol":"BTCUSDT","startPrice":null,"endPrice":null},
+        "startsAt":iso(start),"endsAt":iso(start + 300_000),"status":"OPEN","isVisible":true,
+        "markets":[{"id":id,"title":"BTC Up or Down","question":"?","tradingStatus":"OPEN",
+            "status":"REGISTERED","isVisible":true,"isNegRisk":false,"isYieldBearing":false,
+            "feeRateBps":200,"makerFeeBps":0,"feeExponent":1,"decimalPrecision":2,
+            "marketVariant":"CRYPTO_UP_DOWN","variantData":null,"seriesSlug":"btc-updown-5m",
+            "categorySlug":format!("btc-updown-5m-{start}"),"resolvedAt":null,
+            "speedBump":{"delayMs":500,"liveDelayMs":null,"liveFrom":null,"isRemovalLocked":true},
+            "outcomes":[outcome("Up", 1), outcome("Down", 2)]}]})
+}
+
 #[test]
-fn crypto_categories_verify_exact_symbol_interval_and_direction() -> Result<()> {
+fn series_rounds_give_the_live_and_next_markets_from_official_fields() -> Result<()> {
     let (cfg, _) = settings()?;
     let t = now();
-    let mut category = json!({
-        "marketVariant":"CRYPTO_UP_DOWN", "variantData":{"type":"CRYPTO_UP_DOWN","priceFeedSymbol":"BTCUSDT"},
-        "startsAt":t-5000, "endsAt":t+295000, "isVisible":true,
-        "markets":[{"id":77,"isNegRisk":false,"isYieldBearing":false,"feeRateBps":100,
-           "feeExponent":1,"decimalPrecision":2,"minOrderSize":"0.01","minOrderValue":"1",
-           "outcomes":[{"name":"Up","indexSet":1,"onChainId":"100"},{"name":"Down","indexSet":2,"onChainId":"200"}]}]});
-    let ms = predict::category_markets(&category, &cfg, t)?;
-    assert_eq!(ms.len(), 1);
-    assert_eq!(ms[0].tokens["100"], Direction::U);
-    assert_eq!(ms[0].valid_until, 0);
-    category["variantData"]["priceFeedSymbol"] = json!("WBTCUSDT");
-    assert!(predict::category_markets(&category, &cfg, t).is_err());
-    category["variantData"]["priceFeedSymbol"] = json!("BTC_USD");
-    category["markets"][0]["startTime"] = json!(t - 1000);
-    assert!(predict::category_markets(&category, &cfg, t).is_err());
-    category["markets"][0]["startTime"] = json!(t - 5000);
-    category["markets"][0]["feeExponent"] = Value::Null;
-    assert!(predict::category_markets(&category, &cfg, t)?.is_empty());
+    let start = t - t % 300_000;
+    assert_eq!(
+        predict::matching_series(&series_list(), &cfg)?,
+        ["btc-updown-5m"]
+    );
+    // A slug goes into a request path, so anything but lowercase, digits and hyphens is refused.
+    let mut odd = series_list();
+    odd["data"][2]["slug"] = json!("../markets");
+    assert!(predict::matching_series(&odd, &cfg).is_err());
+    odd["data"].as_array_mut().unwrap().truncate(2);
+    let none = predict::matching_series(&odd, &cfg).unwrap_err();
+    assert_eq!(none.to_string(), "Predict 没有 BTC 5 分钟涨跌系列");
+
+    let slug = "btc-updown-5m";
+    let live = predict::round_markets(&round(start, 77), slug, &cfg, t)?;
+    assert_eq!(live.len(), 1);
+    let (m, delay) = &live[0];
+    assert_eq!(
+        (m.id.as_str(), m.start, m.end, *delay),
+        ("77", start, start + 300_000, Some(500))
+    );
+    assert_eq!(
+        (m.tokens["771"], m.tokens["772"]),
+        (Direction::U, Direction::D)
+    );
+    // The API's own minimums, since markets carry none.
+    assert_eq!(
+        (m.min_qty, m.min_value, m.fee_rate_bps, m.precision),
+        (amount("0.01"), amount("1"), 200, 2)
+    );
+    assert_eq!((m.exchange.as_str(), m.valid_until), (EXCHANGES[0], 0));
+    // The next round is listed too. Later rounds and ended rounds give nothing.
+    assert_eq!(
+        predict::round_markets(&round(start + 300_000, 78), slug, &cfg, t)?.len(),
+        1
+    );
+    for later in [start + 600_000, start - 300_000] {
+        assert!(predict::round_markets(&round(later, 79), slug, &cfg, t)?.is_empty());
+    }
+    // Feed symbols as Binance and Pyth spell them pass. Another base or quote does not.
+    for (symbol, ok) in [
+        ("BTC_USD", true),
+        ("Crypto.BTC/USD", true),
+        ("btcusdt", true),
+        ("BTC-USDC", true),
+        ("WBTCUSDT", false),
+        ("BTCDOMUSDT", false),
+        ("BTC_EUR", false),
+        ("ETHUSDT", false),
+    ] {
+        let mut r = round(start, 77);
+        r["variantData"]["priceFeedSymbol"] = json!(symbol);
+        assert_eq!(
+            predict::round_markets(&r, slug, &cfg, t).is_ok(),
+            ok,
+            "{symbol}"
+        );
+    }
+    // Any contradiction rejects the round.
+    let rejected = |edit: &dyn Fn(&mut Value)| {
+        let mut r = round(start, 77);
+        edit(&mut r);
+        predict::round_markets(&r, slug, &cfg, t).is_err()
+    };
+    assert!(!rejected(&|_| ()));
+    assert!(rejected(&|r| r["seriesSlug"] = json!("eth-updown-5m")));
+    assert!(rejected(
+        &|r| r["markets"][0]["seriesSlug"] = json!("btc-updown-15m")
+    ));
+    assert!(rejected(&|r| r["endsAt"] = Value::Null));
+    assert!(rejected(&|r| r["marketVariant"] = json!("DEFAULT")));
+    assert!(rejected(
+        &|r| r["markets"][0]["startsAt"] = json!(start + 1000)
+    ));
+    assert!(rejected(
+        &|r| r["markets"][0]["marketVariant"] = json!("DEFAULT")
+    ));
+    assert!(rejected(&|r| r["markets"][0]["variantData"] =
+        json!({"type":"CRYPTO_UP_DOWN","priceFeedSymbol":"ETHUSDT"})));
+    assert!(rejected(
+        &|r| r["markets"][0]["outcomes"][0]["positionId"] = json!("999")
+    ));
+    assert!(rejected(
+        &|r| r["markets"][0]["outcomes"][0]["name"] = json!("Yes")
+    ));
+    assert!(rejected(&|r| r["markets"][0]["feeExponent"] = Value::Null));
+    assert!(rejected(&|r| r["markets"][0]["asset"] = json!("ETH")));
+    assert!(rejected(&|r| r["markets"] = json!([])));
+    // `positionId` alone is enough. `onChainId` is deprecated.
+    let mut r = round(start, 77);
+    for o in r["markets"][0]["outcomes"].as_array_mut().unwrap() {
+        o.as_object_mut().unwrap().remove("onChainId");
+    }
+    let only = predict::round_markets(&r, slug, &cfg, t)?;
+    assert_eq!(only[0].0.tokens["771"], Direction::U);
+    Ok(())
+}
+
+#[tokio::test]
+async fn discovery_follows_the_series_and_says_why_nothing_is_live() -> Result<()> {
+    let (cfg, w) = settings()?;
+    assert!(cfg.auto_markets);
+    let t = now();
+    let start = t - t % 300_000;
+    let rounds = Arc::new(Mutex::new(vec![
+        round(start, 77),
+        round(start + 300_000, 78),
+    ]));
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (listed, log) = (rounds.clone(), seen.clone());
+    let mock = Mock::start(move |line, _| {
+        let path = line
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or_default()
+            .to_owned();
+        log.lock().unwrap().push(path.clone());
+        match path.as_str() {
+            "/v1/series?marketVariant=CRYPTO_UP_DOWN" => (200, series_list()),
+            "/v1/series/btc-updown-5m/rounds?first=4" => {
+                (200, json!({"success":true,"data":*listed.lock().unwrap()}))
+            }
+            other => panic!("unexpected request {other}"),
+        }
+    })
+    .await?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("state");
+    let net = Network::new(
+        &path,
+        cfg,
+        w,
+        ReadClients::local(mock.url.clone(), local_ws().await?.1)?,
+        vec![],
+    )?;
+    net.auto_markets(t).await?;
+    {
+        let cache = net.cache.read().await;
+        assert_eq!(cache.markets.keys().collect::<Vec<_>>(), ["77", "78"]);
+        assert_eq!(cache.tokens["781"], "78");
+    }
+    // The series list is read once and kept.
+    net.auto_markets(t).await?;
+    let reads = |p: &str| {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|x| x.as_str() == p)
+            .count()
+    };
+    assert_eq!(reads("/v1/series?marketVariant=CRYPTO_UP_DOWN"), 1);
+    assert_eq!(reads("/v1/series/btc-updown-5m/rounds?first=4"), 2);
+    // A live round that fails its checks gives the reason, and the list is read again.
+    {
+        let mut r = rounds.lock().unwrap();
+        r[0]["markets"][0]["feeExponent"] = Value::Null;
+        r[0]["markets"][0]["id"] = json!(80);
+    }
+    let why = net.auto_markets(t).await.unwrap_err();
+    assert_eq!(
+        format!("{why:#}"),
+        "当前 BTC 5 分钟场次未通过校验: 字段应为字符串或整数"
+    );
+    rounds.lock().unwrap().clear();
+    let why = net.auto_markets(t).await.unwrap_err();
+    assert_eq!(format!("{why:#}"), "没有找到当前 BTC 5 分钟场次");
+    assert_eq!(reads("/v1/series?marketVariant=CRYPTO_UP_DOWN"), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn health_reasons_are_kept_shown_and_cleared() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("state");
+    let net = Network::new(
+        &path,
+        cfg.clone(),
+        w.clone(),
+        ReadClients::local("http://127.0.0.1/".parse()?, local_ws().await?.1)?,
+        vec![],
+    )?;
+    let conn = db::open(&path)?;
+    let alerts = |c: &rusqlite::Connection| -> Result<Vec<String>> {
+        let mut q = c.prepare("SELECT body FROM alerts WHERE kind='数据源状态' ORDER BY rowid")?;
+        Ok(q.query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    };
+    net.health_of("市场发现", Err("没有找到当前 BTC 5 分钟场次".into()))
+        .await?;
+    // A new reason while the source stays down is kept, without a second alert.
+    net.health_of("市场发现", Err("系列列表不可用\u{202e}\n".into()))
+        .await?;
+    let status = crate::report::status(&conn, &cfg, &w)?;
+    assert_eq!(status["sources"]["health:市场发现"], false);
+    assert_eq!(status["sources"]["why:市场发现"], "系列列表不可用");
+    let body = &alerts(&conn)?[0];
+    assert!(
+        body.contains("市场发现 不可用：没有找到当前 BTC 5 分钟场次。等待退避重试"),
+        "{body}"
+    );
+    assert_eq!(alerts(&conn)?.len(), 1);
+    net.health("市场发现", true).await?;
+    let status = crate::report::status(&conn, &cfg, &w)?;
+    assert_eq!(status["sources"]["health:市场发现"], true);
+    assert!(status["sources"].get("why:市场发现").is_none());
+    let all = alerts(&conn)?;
+    assert_eq!(all.len(), 2);
+    assert!(all[1].contains("市场发现 已恢复"), "{all:?}");
     Ok(())
 }
 

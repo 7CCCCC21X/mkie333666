@@ -282,7 +282,8 @@
     for (const [k, v] of Object.entries(o.sources || {}).sort()) {
       if (k.startsWith('health:')) {
         const name = k.slice(7);
-        items.push(h('li', null, v === true ? chip('good', name + ' 正常') : chip('critical', name + ' 不可用')));
+        const why = typeof o.sources['why:' + name] === 'string' ? '：' + o.sources['why:' + name] : '';
+        items.push(h('li', null, v === true ? chip('good', name + ' 正常') : chip('critical', name + ' 不可用' + why)));
       } else if (k.startsWith('lock:') && v === true) {
         items.push(h('li', null, chip('serious', '市场 ' + k.slice(5) + ' 已冻结')));
       }

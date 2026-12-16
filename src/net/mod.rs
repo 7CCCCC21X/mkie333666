@@ -12,7 +12,7 @@ use crate::{
     engine::Engine,
     monitor::Graph,
     protocol::{Book, Market},
-    units::now,
+    units::{clip, now},
 };
 use anyhow::{Result, ensure};
 use std::{
@@ -33,6 +33,9 @@ struct Cache {
     addresses: BTreeSet<String>,
     checkpoint: u64,
     first_snapshot: i64,
+    /// Slugs of the up/down series that are the configured market, and when they were read.
+    series: Vec<String>,
+    series_at: i64,
 }
 impl Cache {
     fn install(&mut self, m: Market) -> Result<()> {
@@ -156,21 +159,49 @@ impl Network {
         })
     }
     async fn health(&self, source: &'static str, ok: bool) -> Result<()> {
+        self.health_of(source, if ok { Ok(()) } else { Err(String::new()) })
+            .await
+    }
+    /// Records whether a source works and, when it does not, why: `Err` holds the reason,
+    /// empty when there is none. A change of state is logged and alerted. A new reason
+    /// while the source stays down replaces the stored one and is logged, not alerted.
+    async fn health_of(
+        &self,
+        source: &'static str,
+        state: std::result::Result<(), String>,
+    ) -> Result<()> {
+        let ok = state.is_ok();
+        let reason = state.err().map(|e| clip(&e, 160)).filter(|w| !w.is_empty());
         self.db
             .atomic(move |c| {
                 let key = format!("health:{source}");
+                let why_key = format!("why:{source}");
                 let previous = db::get::<bool>(c, &key)?;
+                if let Some(w) = &reason {
+                    if db::get::<String>(c, &why_key)?.as_ref() != Some(w) {
+                        db::put(c, &why_key, w)?;
+                        if previous == Some(false) {
+                            eprintln!("{source} 仍不可用：{w}");
+                        }
+                    }
+                } else if previous != Some(true) {
+                    c.execute("DELETE FROM kv WHERE key=?", [&why_key])?;
+                }
                 if previous == Some(ok) {
                     return Ok(());
                 }
                 let t = now();
                 db::put(c, &key, &ok)?;
-                db::audit(c, "health", serde_json::json!({"source":source,"ok":ok}))?;
+                db::audit(
+                    c,
+                    "health",
+                    serde_json::json!({"source":source,"ok":ok,"why":reason}),
+                )?;
                 if !ok || previous == Some(false) {
-                    let note = if ok {
-                        "已恢复"
-                    } else {
-                        "不可用，等待退避重试"
+                    let note = match &reason {
+                        _ if ok => "已恢复".to_owned(),
+                        Some(w) => format!("不可用：{w}。等待退避重试"),
+                        None => "不可用，等待退避重试".to_owned(),
                     };
                     eprintln!("{source} {note}");
                     db::emit(

@@ -6,15 +6,15 @@
 
 2026-12-14 使用 `@predictdotfun/sdk` 1.3.8 对照部署地址、OrderFilled ABI、EOA 与 Predict Account 的签名流程、EIP-712 摘要和市价单整数参数。项目以 Rust 实现协议，运行时无需 Node.js。SDK 的计算结果作为离线测试向量保存在 `src/net/exchange/signing.rs`。测试用临时随机签名人校验签名恢复，不记录私钥、JWT 或签名值。
 
-当前环境访问 [官方文档](https://dev.predict.fun/llms.txt) 和 [OpenAPI](https://dev.predict.fun/openapi/rest.json) 得到 HTTP 403。辅助对照的是 [第三方保存的 REST 规范副本](https://github.com/influenzETH/predict-client-rs/blob/05eed7838cfc9179deefd29b0121c2469b7f13a9/openapi/openapi.json)，文件 SHA-256 为 `f76d9f6be92b77ca1b3f28e49c384537bc35027ffb7f9fc2ba52768d13d3c890`。副本没有覆盖任务要求的全部新字段。联网前需核对以下项目。
+最初访问 [官方文档](https://dev.predict.fun/llms.txt) 和 [OpenAPI](https://dev.predict.fun/openapi/rest.json) 得到 HTTP 403。2026-12-16 起可以访问，市场发现、盘口订阅和下单门槛已按现行 OpenAPI 改写，见[验证记录](validation.md)。辅助对照的是 [第三方保存的 REST 规范副本](https://github.com/influenzETH/predict-client-rs/blob/05eed7838cfc9179deefd29b0121c2469b7f13a9/openapi/openapi.json)，文件 SHA-256 为 `f76d9f6be92b77ca1b3f28e49c384537bc35027ffb7f9fc2ba52768d13d3c890`。副本没有覆盖任务要求的全部新字段。联网前需核对以下项目。
 
 | 接口或数据 | 本实现读取或提交的内容 | 未验证的情况 |
 | --- | --- | --- |
 | GET /v1/account/{address} | 目标智能钱包地址、用户名，404 保留候选 | 此路径来自开发要求，旧规范仅列出 /account。须确认公开查询权限和新号数据结构 |
 | GET /v1/orders/matches | marketId 或 signerAddress，first、after，分页重叠。交易哈希、订单哈希、方向、signer、逐腿数量、价格、费用 | 旧规范未覆盖腿哈希等信息。字段不足或无法归并会冻结市场 |
-| GET /v1/markets、/v1/categories、/v1/markets/{id} | 状态、场次起止、标的、风险类型、代币、价格精度、feeRateBps、feeExponent、门槛 | 旧规范缺少部分门槛和费用字段。手动映射也要从行情刷新状态、映射、费率与指数 |
+| GET /v1/series、/v1/series/{slug}/rounds、/v1/markets/{id} | 系列、场次起止、价格源、结果 ID（positionId）、风险类型、价格精度、feeRateBps、feeExponent、下单延迟 speedBump | 字段已按现行 OpenAPI 核对。市场没有门槛字段，按交易规则固定为买入 1 USDT、市价卖出 0.01 份。尚未用真实凭证读到线上数据。手动映射也要从行情刷新状态、映射、费率与指数 |
 | GET /v1/markets/{id}/orderbook | 全量 YES 盘口，时间为毫秒，价量按十进制读取 | 需核验线上心跳、深度更新和小数位 |
-| Predict WebSocket | predictOrderbook/{marketId}、predictWalletEvents/{jwt}，permessage-deflate | 只订阅本人钱包。收到事件后唤醒查单，事件本身不增加仓位。交易状态由 REST 定期刷新 |
+| Predict WebSocket | 握手带 x-api-key，每个主题单独订阅：predictOrderbook/{marketId}、predictWalletEvents/{jwt}，permessage-deflate | 只订阅本人钱包。收到事件后唤醒查单，事件本身不增加仓位。交易状态由 REST 定期刷新 |
 | GET /v1/auth/message、POST /v1/auth | 动态挑战、signer、message、signature，令牌到期前刷新 | 测试只使用回环 HTTP 与 WS 服务器 |
 | POST /v1/orders | MARKET，isFillOrKill、isMinAmountOut、slippageBps、自成交与冻结余额策略、带哈希签名订单 | 必须再次确认生产接口对最小收到量、买卖价格限制、精度截断和费用的定义 |
 | GET /v1/orders、GET /v1/orders/{hash} | OPEN 订单、按签名哈希返回的市场、订单主体、状态和累计份数 | 需要核验最新状态枚举和结算时序 |
@@ -39,7 +39,7 @@ cargo build --locked --offline --release --features exchange --target-dir target
 2. 使用受限的本地环境文件设置 `EXECUTION_ADDRESS`、`EXECUTION_KIND`（eoa 或 predict）和 `EXECUTION_KEY_FILE`。最后一项只接受本机受保护的文件路径，文件须为普通文件且仅所有人可读写。执行钱包不能是目标、资金路径或公共合约地址。Predict Account 会核对 ECDSA 验证器中的实际所有者。
 3. 将 `LIVE_RISK_FILE` 设为独立的风控 JSON 文件路径，全部字段必须提供，不能直接使用模拟配置。以下表格列出单位。实盘启用前应单独评估本金、费用、最坏亏损与可承受风险。
 4. 必须配置 HTTPS 的 `BSC_RPC`、WSS 的 `BSC_WSS`、`PREDICT_API_KEY` 或相应的 `_FILE` 路径。最后由本人明确选择 `FEED=network`、`MODE=live`，并将 `LIVE_CONFIRM` 设置为 `I_ACCEPT_REAL_ORDERS_FOR_` 后拼接完整小写执行地址。任何缺项都会拒绝初始化或阻断发送。
-5. 先运行 `live-check` 做只读预检。它核对私钥文件、钱包类型和签名人、USDT 余额、当前场次所用交易合约的额度与份额授权、交易所登录和未成交挂单，不签链上交易，不下单。全部通过才返回成功。
+5. 先运行 `live-check` 做只读预检。它核对私钥文件、钱包类型和签名人、USDT 余额、当前场次所用交易合约的额度与份额授权、交易所登录和未成交挂单，不签链上交易，不下单。全部通过才返回成功。输出的 `markets` 列出找到的当前和下一期场次及下单延迟 `order_delay_ms`。找不到当前场次只写进 `notes`，不算失败。
 6. 由本人自行选择启动 `run`。查看 `status`、`pause`、`emergency`、`resume` 时使用相同模式、配置、名单和数据目录。实盘独立使用 `predict-rust-live.sqlite`，绑定执行地址，不复用模拟账本。
 
 | 风控文件必填字段 | 类型与单位 |

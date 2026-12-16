@@ -11,13 +11,18 @@ use tokio::time::timeout;
 use url::Url;
 use yawc::{Frame, OpCode, Options, Role, WebSocket};
 
-type Socket = WebSocket<Upgraded>;
+pub type Socket = WebSocket<Upgraded>;
 pub(super) fn accept(key: &str) -> String {
     STANDARD.encode(Sha1::digest(format!(
         "{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
     )))
 }
-pub async fn connect(mut url: Url, compression_required: bool) -> Result<Socket> {
+/// `api_key` goes in the `x-api-key` handshake header. Predict checks it there, once.
+pub async fn connect(
+    mut url: Url,
+    compression_required: bool,
+    api_key: Option<&HeaderValue>,
+) -> Result<Socket> {
     let scheme = match url.scheme() {
         "wss" => "https",
         "ws" if cfg!(test) && url.host_str() == Some("127.0.0.1") => "http",
@@ -28,8 +33,11 @@ pub async fn connect(mut url: Url, compression_required: bool) -> Result<Socket>
     let mut nonce = [0u8; 16];
     getrandom::getrandom(&mut nonce).map_err(|_| anyhow::anyhow!("握手随机数不可用"))?;
     let key = STANDARD.encode(nonce);
-    let res = client()?
-        .get(url)
+    let mut req = client()?.get(url);
+    if let Some(api_key) = api_key {
+        req = req.header("x-api-key", api_key.clone());
+    }
+    let res = req
         .header(CONNECTION, "Upgrade")
         .header(UPGRADE, "websocket")
         .header(SEC_WEBSOCKET_KEY, &key)

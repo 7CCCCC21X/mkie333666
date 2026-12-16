@@ -323,7 +323,8 @@ fn equal_block_seconds_share_a_window_point_without_moving_any_crossing() -> Res
 #[test]
 fn small_exits_accumulate_and_stale_exit_freezes_opening() -> Result<()> {
     let mut s = Sim::new()?;
-    s.m.min_value = ONE;
+    // About 9.8 shares held: a tenth of them is under the size minimum, three tenths are not.
+    s.m.min_qty = a("2");
     s.apply(s.f(1, 0, U, Buy, "1000"))?;
     assert_eq!(s.apply(s.f(2, 0, U, Sell, "100"))?, "深度、限价或起订量");
     assert_eq!(s.apply(s.f(3, 0, U, Sell, "200"))?, "SELL");
@@ -331,6 +332,25 @@ fn small_exits_accumulate_and_stale_exit_freezes_opening() -> Result<()> {
     f.time -= 4000;
     assert_eq!(s.apply(f)?, "卖出信号过期");
     assert!(db::flag(&s.c, "pause")?);
+    Ok(())
+}
+#[test]
+fn a_sell_under_the_buy_minimum_still_closes_the_position() -> Result<()> {
+    let mut s = Sim::new()?;
+    // The venue wants a buy worth 1 USDT. A market sell only has to be 0.01 share.
+    s.m.min_value = ONE;
+    s.m.min_qty = a("0.01");
+    assert_eq!(s.apply(s.f(1, 0, U, Buy, "1000"))?, "BUY");
+    let held = s.p()?.positions[&s.m.id].qty;
+    // The position has lost most of its value when the leader leaves.
+    s.advance(1000);
+    s.b.bids = vec![(a("0.05"), a("1000"))];
+    let mut exit = s.f(2, 0, U, Sell, "1000");
+    exit.cash = exit.qty.cost(a("0.05"))?;
+    assert!(held.cost(a("0.05"))? < ONE);
+    assert_eq!(s.apply(exit)?, "SELL");
+    assert!(!db::flag(&s.c, "pause")?);
+    // A buy under the minimum value is still refused: exact_price_protection_and_no_bump_to_meet_minimum.
     Ok(())
 }
 #[test]

@@ -69,9 +69,8 @@ fn claim(c: &Connection, cfg: &Config, time: i64) -> Result<Option<Job>> {
             && p.maker <= p.taker.cost(intent.limit)?
             && p.maker >= sub.market.min_value
     } else {
-        p.maker == p.amount
-            && p.taker >= p.maker.ceil_ratio(intent.limit, ONE)?
-            && p.taker >= sub.market.min_value
+        // A sell has no value minimum, only the size minimum checked below.
+        p.maker == p.amount && p.taker >= p.maker.ceil_ratio(intent.limit, ONE)?
     };
     ensure!(
         protected

@@ -145,6 +145,10 @@ impl ReadClients {
     pub fn has_api(&self) -> bool {
         self.key.is_some()
     }
+    /// Predict's WebSocket, with the API key in the handshake as the docs ask.
+    pub(crate) async fn predict_socket(&self) -> Result<super::socket::Socket> {
+        super::socket::connect(self.predict_ws.clone(), true, self.key.as_ref()).await
+    }
     /// Host names only. A node URL can carry an access key in its path or query.
     pub(crate) fn hosts(&self) -> Value {
         let host = |u: &Url| u.host_str().unwrap_or_default().to_owned();
@@ -219,8 +223,11 @@ impl ReadClients {
         Ok((!result.is_null()).then_some(result))
     }
     pub async fn get(&self, path: &str, params: &[(&str, String)]) -> Result<Option<Value>> {
+        // Series slugs have hyphens. No dots, so a path cannot climb out of the API root.
         ensure!(
-            path.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'/') && !path.starts_with('/'),
+            path.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'/' || b == b'-')
+                && !path.starts_with('/'),
             "只读路径无效"
         );
         let key = self.key.as_ref().context("未配置 Predict 只读凭证")?;

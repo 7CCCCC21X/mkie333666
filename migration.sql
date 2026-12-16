@@ -48,5 +48,16 @@ CREATE TABLE IF NOT EXISTS market_frames(
   market TEXT NOT NULL, observed_ms INTEGER NOT NULL, valid_until INTEGER NOT NULL,
   metadata TEXT NOT NULL, PRIMARY KEY(market,observed_ms)
 ) WITHOUT ROWID;
+-- When each realtime fill reached each stage, for review. Older versions leave it intact.
+-- block_ms is the block time to the millisecond, header_ms when its header had been checked,
+-- flush_ms when the fill was handed to the decision. Arrival is decisions.observed_ms.
+CREATE TABLE IF NOT EXISTS timings(
+  id TEXT PRIMARY KEY, block_ms INTEGER NOT NULL, header_ms INTEGER NOT NULL,
+  flush_ms INTEGER NOT NULL
+) WITHOUT ROWID;
+-- Saved latency tests, newest last. Older versions leave this table intact.
+CREATE TABLE IF NOT EXISTS latency_runs(
+  id INTEGER PRIMARY KEY, started_ms INTEGER NOT NULL, report TEXT NOT NULL
+);
 PRAGMA user_version=1;
 COMMIT;

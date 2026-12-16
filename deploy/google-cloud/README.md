@@ -70,6 +70,7 @@ bash google-cloud.sh alerts
 | `bash google-cloud.sh shell` | 通过 IAP 登录虚拟机 |
 | `bash google-cloud.sh web-token` | 显示网页控制台的访问令牌 |
 | `bash google-cloud.sh web` | 在虚拟机上临时启动网页控制台，经 IAP 隧道转到本机 http://127.0.0.1:8787 ，按 Ctrl+C 结束 |
+| `bash google-cloud.sh latency` | 在虚拟机上测速约 1 分钟，可与常驻进程同时运行。需要 `bot.env` 里的 `BSC_RPC` 和 `BSC_WSS`。结果存入账本，网页控制台的“测速”页可复盘 |
 
 网页控制台只在 `web` 会话期间运行，只监听虚拟机本机，不新增防火墙规则或公网端口。`web` 需在装有 Google Cloud CLI 和浏览器的电脑上运行，经 Cloud Shell 网页预览访问未经测试。页面和安全规则见仓库中文 README。
 

@@ -76,6 +76,12 @@ enum Command {
     Emergency,
     /// 本地解除人工暂停，不解锁链重组和冲突市场
     Resume,
+    /// 测速：实测出块到下单各阶段的耗时，结果存入账本以便复盘。需要 BSC_RPC 和 BSC_WSS
+    Latency {
+        /// 监听链上成交的秒数
+        #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(10..=600))]
+        seconds: u64,
+    },
     /// 启动网页控制台：看板、暂停和紧急停止，默认只接受本机连接
     Web {
         /// 监听地址
@@ -368,6 +374,13 @@ async fn main() -> Result<()> {
             print(status(&c, &cfg, &w)?)
         }
         Command::Status => print(status(&c, &cfg, &w)?),
+        Command::Latency { seconds } => {
+            let http = ReadClients::load()?;
+            println!("测速中，约需 {} 秒……", seconds + 5);
+            let report = net::latency::run(&mut c, &dir, &cfg, &http, seconds).await?;
+            print!("{}", net::latency::text(&report));
+            Ok(())
+        }
         Command::Web { bind, print_token } => {
             let (token, file) = web::token(&dir)?;
             if print_token {

@@ -214,3 +214,94 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist, live: bool) -> Result<
         "marks":db::get::<Value>(c,"balance_report")?,
     }))
 }
+
+/// Nearest-rank percentiles, the rule the ledger metrics use. Null without samples.
+pub fn spread(mut v: Vec<f64>) -> Value {
+    if v.is_empty() {
+        return Value::Null;
+    }
+    v.sort_by(f64::total_cmp);
+    let round = |x: f64| (x * 100.0).round() / 100.0;
+    let at = |p: usize| round(v[(p * v.len()).div_ceil(100) - 1]);
+    json!({"n":v.len(),"p50":at(50),"p90":at(90),"p99":at(99),"max":round(v[v.len() - 1])})
+}
+
+/// Saved latency tests, newest first, and how long recent realtime signals spent in
+/// each stage, from the block time to our order.
+pub fn latency(c: &Connection, w: &Watchlist, runs: usize, recent: usize) -> Result<Value> {
+    let mut q = c.prepare("SELECT id,report FROM latency_runs ORDER BY id DESC LIMIT ?")?;
+    let mut rows = q.query([runs as i64])?;
+    let mut saved = vec![];
+    while let Some(r) = rows.next()? {
+        let mut report: Value = serde_json::from_str(r.get_ref(1)?.as_str()?)?;
+        report["id"] = json!(r.get::<_, i64>(0)?);
+        saved.push(report);
+    }
+    let live = db::flag(c, "live")?;
+    let g = Graph::load(c, w)?;
+    let names = names(&g);
+    let mut q = c.prepare(
+        "SELECT d.id,d.market,d.wallet,d.side,d.outcome,d.reason,d.observed_ms,d.decided_ms,d.decision_us,
+           d.submit_us,d.intent,t.block_ms,t.header_ms,t.flush_ms
+         FROM decisions d JOIN timings t ON t.id=d.id WHERE d.history=0 ORDER BY d.rowid DESC LIMIT 1000",
+    )?;
+    let mut rows = q.query([])?;
+    let mut list = vec![];
+    let keys = [
+        "push", "header", "wait", "queue", "decision", "order", "total",
+    ];
+    let mut all: BTreeMap<&str, Vec<f64>> = keys.iter().map(|k| (*k, vec![])).collect();
+    let mut placed = vec![];
+    while let Some(r) = rows.next()? {
+        let (observed, decided, decision_us): (i64, i64, i64) = (r.get(6)?, r.get(7)?, r.get(8)?);
+        let (submit_us, intent): (Option<i64>, Option<String>) = (r.get(9)?, r.get(10)?);
+        let (block, header, flushed): (i64, i64, i64) = (r.get(11)?, r.get(12)?, r.get(13)?);
+        let decision = decision_us as f64 / 1000.0;
+        let done = decided as f64 + decision;
+        // Paper: the reservation in the same commit. Live: from the decision until the
+        // venue answered, through the commits before the request leaves.
+        let order = match (&intent, submit_us) {
+            (Some(_), Some(us)) if !live => Some(us as f64 / 1000.0),
+            (Some(hash), Some(us)) => db::get::<i64>(c, &format!("transmit:{hash}"))?
+                .map(|sent| sent as f64 + us as f64 / 1000.0 - done),
+            _ => None,
+        };
+        let stages = [
+            ("push", Some((observed - block) as f64)),
+            ("header", Some((header - observed) as f64)),
+            ("wait", Some((flushed - header) as f64)),
+            ("queue", Some((decided - flushed) as f64)),
+            ("decision", Some(decision)),
+            ("order", order),
+            ("total", Some(done + order.unwrap_or(0.0) - block as f64)),
+        ];
+        for (k, v) in stages {
+            if let Some(v) = v {
+                all.get_mut(k).expect("known stage").push(v);
+            }
+        }
+        if order.is_some() {
+            placed.push(done + order.unwrap_or(0.0) - block as f64);
+        }
+        if list.len() < recent {
+            let wallet: String = r.get(2)?;
+            let mut row = json!({
+                "id":r.get::<_,String>(0)?,"market":r.get::<_,String>(1)?,"name":names.get(wallet.as_str()),
+                "wallet":wallet,"side":r.get::<_,String>(3)?,"dir":r.get::<_,String>(4)?,
+                "reason":r.get::<_,String>(5)?,"block_ms":block,"observed_ms":observed,"ordered":intent.is_some(),
+            });
+            for (k, v) in stages {
+                row[k] = json!(v.map(|v| (v * 100.0).round() / 100.0));
+            }
+            list.push(row);
+        }
+    }
+    let mut stages = Map::new();
+    for (k, v) in all {
+        stages.insert(k.to_owned(), spread(v));
+    }
+    Ok(json!({
+        "runs":saved,"live":live,
+        "signals":{"stages":stages,"orders":spread(placed),"recent":list},
+    }))
+}

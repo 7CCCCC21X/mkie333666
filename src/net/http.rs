@@ -208,11 +208,11 @@ impl ReadClients {
         super::socket::connect(self.predict_ws.clone(), true, self.key.as_ref()).await
     }
     /// Host names only. A node URL can carry an access key in its path or query.
-    /// Several nodes are listed in order, separated by commas.
+    /// Several nodes are listed in order.
     pub(crate) fn hosts(&self) -> Value {
         let rpc = self.rpc.iter().map(|n| host(&n.url)).collect::<Vec<_>>();
         let wss = self.bsc_ws.iter().map(host).collect::<Vec<_>>();
-        json!({"rpc":rpc.join(","),"wss":wss.join(","),"api":host(&self.api)})
+        json!({"rpc":rpc.join("、"),"wss":wss.join("、"),"api":host(&self.api)})
     }
     /// One HTTPS round trip to the Predict API, for the latency test. Any HTTP answer
     /// counts. Without a key the API answers 401 over the same network path.

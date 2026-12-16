@@ -322,7 +322,8 @@ pub mod predict;
 impl Network {
     async fn predict_loop(&self) -> Result<()> {
         if !self.http.has_api() {
-            self.health("Predict 只读凭证", false).await?;
+            let why = "未配置 PREDICT_API_KEY".to_owned();
+            self.health_of("Predict 只读凭证", Err(why)).await?;
             return std::future::pending().await;
         }
         self.health("Predict 只读凭证", true).await?;

@@ -377,12 +377,16 @@ async fn main() -> Result<()> {
         if let Some(wallet) = executor.as_deref() {
             let mut report = net::exchange::check(&cfg, &w, wallet).await?;
             report["signals"] = json!(w.live_allowlist.len());
+            // With the amounts, so that an edited risk file can be checked before start.
             report["limits"] = json!({
                 "capital": cfg.cash,
                 "max_order": cfg.max_order,
                 "max_market": cfg.max_market,
                 "max_markets": cfg.max_markets,
                 "daily_loss": cfg.loss,
+                "trigger": cfg.trigger,
+                "fixed": cfg.fixed,
+                "ratio": cfg.ratio,
             });
             print(report.clone())?;
             ensure!(

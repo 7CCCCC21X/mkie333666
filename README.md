@@ -50,7 +50,7 @@ sudo bash live.sh latency    # 测速约 1 分钟，结果在控制台“测速�
 
 - **预检**：核对私钥文件、钱包类型、USDT 余额是否不低于单笔上限、交易合约的 USDT 额度和份额授权、交易所登录，以及有没有未成交挂单。Predict 账户还会核对链上签名人。授权只核对当前 BTC 场次用到的交易合约。程序不会替你授权或转账，缺授权时请用这个钱包在 Predict 网页完成一次交易授权。预检还会在 `markets` 里列出找到的当前和下一期场次，`order_delay_ms` 是该市场的下单延迟。暂时找不到当前场次时写在 `notes` 里，不算预检失败，启动后程序会继续查找。
 - **写入的内容**：`setup` 要求输入钱包地址最后 4 位确认，之后才写入任何文件。私钥不进 `.env`、命令行参数、日志或 Git。其余设置写入 `.env`：`EXECUTION_KIND`、`EXECUTION_ADDRESS`、`LIVE_ALLOWLIST`、`LIVE_CONFIRM`。`LIVE_ALLOWLIST` 为 `all` 表示全部 12 个信号账号，也可以填用逗号分隔的地址。
-- **风控**：`/etc/predict-live/risk.json` 初始取自 `deploy/live/risk.json`：本金上限 50 U、单笔 5 U、单场 10 U、同时 1 场，当日亏损 10 U 后停止开仓。修改后执行 `sudo bash live.sh start` 生效。改本金上限时，策略现金按差额增减，不能调到低于持仓已占用的资金。实盘还要求 `config.json` 里至少 2 个确认区块、订单核对时限不超过 120 秒。字段说明见[交易适配器说明](docs/exchange.md)。
+- **风控**：`/etc/predict-live/risk.json` 初始取自 `deploy/live/risk.json`：本金上限 50 U、单笔 5 U、单场 10 U、同时 1 场，当日亏损 10 U 后停止开仓。修改后执行 `sudo bash live.sh start` 生效：预检的 `limits` 显示读到的新值，包括跟单金额 `trigger`、`fixed`、`ratio`；预检通过后重启实盘，约几秒；没通过时正在运行的实盘不受影响。重启期间目标若减仓，重启后会暂停开仓并提醒核对持仓，所以最好在没有持仓时修改。改本金上限时，策略现金按差额增减，不能调到低于持仓已占用的资金。实盘还要求 `config.json` 里至少 2 个确认区块、订单核对时限不超过 120 秒。字段说明见[交易适配器说明](docs/exchange.md)。
 - **Telegram**：Telegram 只把每条指令交给一个正在接收的程序，所以只让实盘接收。模拟盘的指令开关是单独的 `PAPER_TELEGRAM_POLL`，默认关闭。若另有程序在用同一个机器人接收指令，实盘会发“指令冲突”提醒。每条消息开头的【实盘】或【模拟】表示来源。
 - **停止开仓**：`pause`、`emergency` 和健康检查只读写实盘账本，风控文件或其他设置写错时也能用。`resume` 和 `start` 仍要求全部设置有效。
 - **订单状态**：订单因限流、连不上交易所等原因根本没有发出时，直接作废并暂停开仓。已经发出但交易所查不到的订单，等链上确认区块超过订单签名的有效期且没有成交后作废。链上有成交但交易所查不到的，保持“未知”并暂停，等你核对。
@@ -205,9 +205,9 @@ bash google-cloud.sh latency                  # 谷歌云：在虚拟机上测
 | trigger、windowMs | 单账号主动买入 3 秒首次累计到 500 U |
 | sellBatchMs | 同一订单连续卖出合并窗口，默认 50 毫秒，可设 0 关闭，最多 250 毫秒 |
 | confirmations、confirmMs | 单号触发。设为 2 时需两个不同账号在确认窗口同向 |
-| fixed、ratio | 固定 5 U。ratio 非零按目标成交额比例，仍受单笔上限约束 |
+| fixed、ratio | 固定 5 U。ratio 大于 0 时改按比例：目标 3 秒内主动买入首次超过 trigger 那一刻的累计额乘以 ratio，0.01 即 1%。两种都受单笔上限约束，买入不足 1 U 不下单 |
 | chase、maxPrice、sellSlip | 绝对追价 0.01 U、最高买价 0.99、卖出允许折让 0.03 |
-| maxOrder、maxMarket、maxMarkets、loss | 单笔 5 U、每期累计买入 10 U、同时一个市场、北京日已实现亏损加持仓成本不超过 20 U |
+| maxOrder、maxMarket、maxMarkets、loss | 单笔 5 U、每期累计买入 10 U、同时一个市场、北京日已实现亏损加持仓成本不超过 20 U。超过单笔上限的按上限下单，超过其余限额的整单跳过 |
 | expiry、bookAge、cutoff | 信号 3 秒、盘口 1 秒、收盘前 20 秒不开仓 |
 | reversals | 每期最多额外反手一次 |
 | blocks、auditBlocks、maxBlockRange | 确认深度、校验快照间隔、补漏区块范围上限 |

@@ -45,7 +45,7 @@ cargo build --locked --offline --release --features exchange --target-dir target
 | 风控文件必填字段 | 类型与单位 |
 | --- | --- |
 | capital、maxOrder、maxMarket、loss、trigger、fixed | 十进制字符串，单位 U，分别为分配本金、单笔、单期、当日亏损、触发额和固定金额 |
-| ratio | 十进制字符串，目标成交额的倍数。非零时优先按比例并受单笔限额约束 |
+| ratio | 十进制字符串。大于 0 时优先于 fixed：目标 windowMs 内主动买入首次超过 trigger 时的累计额乘以此值，0.01 即 1%。仍受单笔限额约束 |
 | chase、maxPrice、sellSlip | 十进制字符串，单位 U/份，绝对追价上限、最高买价和卖出折让 |
 | expiry、bookAge、cutoff、windowMs、confirmMs、sellBatchMs | 整数毫秒，信号有效期、盘口有效期、收盘前保护期、成交窗口、多人确认窗口和卖单合并窗口 |
 | maxMarkets、reversals、confirmations | 整数，同时持有市场数、每期额外反手上限、所需同向人数 |

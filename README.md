@@ -57,7 +57,7 @@ docker compose exec -T bot predict-cluster status
    docker compose up -d --force-recreate --wait
    ```
 
-Telegram 在模拟模式下也能独立工作。要收到新资金和新成交提醒，还需配置联网数据源。默认只预览，预览过的历史消息不会在切换后重新发送。可选项见 `config.json` 中的 `telegramNotifyStartup`、`telegramNotifyTrades`、`telegramNotifyFirstFill`、`telegramNotifySkips`。部署环境支持受限文件时可通过 `TELEGRAM_BOT_TOKEN_FILE` 注入进程，需自行将只读文件挂载到容器并传入该变量，避免同时提供明文环境变量。Compose 模板使用 `.env`。不要共享含凭证的 `docker compose config` 或容器检查输出。
+Telegram 在模拟模式下也能独立工作。要收到新资金和新成交提醒，还需配置联网数据源。默认只预览，预览过的历史消息不会在切换后重新发送。可选项见 `config.json` 中的 `telegramNotifyStartup`、`telegramNotifyTrades`、`telegramNotifyFirstFill`、`telegramNotifySkips`。部署环境支持受限文件时可通过 `TELEGRAM_BOT_TOKEN_FILE` 注入进程，需自行将只读文件挂载到容器并传入该变量，避免同时提供明文环境变量。各 `_FILE` 文件不超过 4096 字节。Compose 模板使用 `.env`。不要共享含凭证的 `docker compose config` 或容器检查输出。
 
 | Telegram 指令 | 权限与作用 |
 | --- | --- |
@@ -115,7 +115,7 @@ docker compose down
 
 `pause`、`emergency`、`resume` 是独立命令。出现订单未知或链重组，恢复会被拒绝。重组时保留原库和事件证据，人工核对后使用新的数据目录或新命名卷重建确认基线，旧仓不会自动迁移。单市场锁不会通过 resume 清除。down 保留卷，切勿随意加 `-v`。
 
-容器以非 root 用户运行，根目录只读。SQLite WAL 文件在命名卷的 `/data/predict-rust-paper.sqlite`，Rust 版不读取旧版数据库。主机直跑默认用 `data/`，可用 `DATA_DIR` 或 `--data-dir` 改目录。同一目录只允许一个常驻实例。先停服务再连同 WAL 文件备份。历史快照和原始日志会持续占用空间，请监控数据卷。
+容器以非 root 用户运行，根目录只读。SQLite WAL 文件在命名卷的 `/data/predict-rust-paper.sqlite`，Rust 版不读取旧版数据库。主机直跑默认用 `data/`，可用 `DATA_DIR` 或 `--data-dir` 改目录。程序新建的数据目录仅运行账号可访问，新建的账本及其 WAL 文件仅运行账号可读写，已有目录和文件保持原权限。同一目录只允许一个常驻实例。先停服务再连同 WAL 文件备份。历史快照和原始日志会持续占用空间，请监控数据卷。
 
 ## 模拟策略
 

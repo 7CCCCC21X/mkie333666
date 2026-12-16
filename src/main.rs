@@ -104,6 +104,15 @@ fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
         "delivery":db::notifications(c)?,"metrics":db::metrics(c,false)?,"sources":health,
     }))
 }
+/// A new data directory is private to the account that runs the bot, as the systemd
+/// unit already ensures with UMask=0077. An existing one keeps its mode.
+fn private_dir(dir: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    Ok(builder.create(dir)?)
+}
 async fn shutdown() -> Result<()> {
     #[cfg(unix)]
     {
@@ -135,12 +144,11 @@ async fn serve(
     } else {
         w.signals().len()
     };
-    let instance = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path.with_extension("lock"))?;
+    let mut lock = File::options();
+    lock.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut lock, 0o600);
+    let instance = lock.open(path.with_extension("lock"))?;
     instance.try_lock().context("数据目录已有运行实例")?;
     let bot = Bot::load(&cfg)?;
     let feed = env::var("FEED").unwrap_or_else(|_| "offline".into());
@@ -221,8 +229,13 @@ async fn serve(
         res=bot.run_commands(path),if bot.polls()=>res,
         res=async{match &service{Some(net)=>net.run().await,None=>std::future::pending().await}}=>res
     };
+    // Book snapshots wait a moment to share a commit. Keep the last ones on the way out.
+    let archived = match &service {
+        Some(net) => net.flush_books().await,
+        None => Ok(()),
+    };
     db::put(&c, "heartbeat", &0)?;
-    result
+    result.and(archived)
 }
 
 #[tokio::main(worker_threads = 4)]
@@ -299,7 +312,7 @@ async fn main() -> Result<()> {
             market.as_deref(),
         )?);
     }
-    fs::create_dir_all(&dir)?;
+    private_dir(&dir)?;
     let path = dir.join(if live {
         "predict-rust-live.sqlite"
     } else {

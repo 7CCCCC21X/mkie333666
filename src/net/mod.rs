@@ -17,7 +17,7 @@ use anyhow::{Result, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 use tokio::sync::{Notify, RwLock};
@@ -77,6 +77,24 @@ impl Cache {
         true
     }
 }
+/// Book snapshots on their way to the `books` table, which only `compare` reads.
+/// Decisions use the books in memory, so the feed never waits for the disk.
+#[derive(Default)]
+struct Archive {
+    rows: Mutex<Vec<(String, i64, i64, String)>>,
+    ready: Notify,
+}
+impl Archive {
+    /// Queues one row and returns how many are waiting.
+    fn push(&self, row: (String, i64, i64, String)) -> usize {
+        let mut rows = self.rows.lock().unwrap_or_else(PoisonError::into_inner);
+        rows.push(row);
+        rows.len()
+    }
+    fn take(&self) -> Vec<(String, i64, i64, String)> {
+        std::mem::take(&mut *self.rows.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
 #[derive(Clone)]
 pub struct Network {
     http: ReadClients,
@@ -86,6 +104,7 @@ pub struct Network {
     watch: Arc<Watchlist>,
     cache: Arc<RwLock<Cache>>,
     wake: Arc<Notify>,
+    archive: Arc<Archive>,
 }
 pub fn load_markets(path: &Path) -> Result<Vec<Market>> {
     let ms: Vec<Market> = read_json(path)?;
@@ -132,6 +151,7 @@ impl Network {
             watch: Arc::new(watch),
             cache: Arc::new(RwLock::new(cache)),
             wake: Arc::new(Notify::new()),
+            archive: Arc::default(),
         })
     }
     async fn health(&self, source: &'static str, ok: bool) -> Result<()> {
@@ -184,6 +204,7 @@ impl Network {
             self.review_loop(),
             self.market_loop(),
             self.book_loop(),
+            self.archive_loop(),
             self.matches_loop(),
             self.signer_loop()
         )?;

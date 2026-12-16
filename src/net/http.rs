@@ -146,6 +146,12 @@ impl ReadClients {
         self.key.is_some()
     }
     pub async fn rpc(&self, method: &str, params: Value) -> Result<Value> {
+        self.rpc_opt(method, params)
+            .await?
+            .with_context(|| format!("RPC {method} 返回空或不匹配的结果"))
+    }
+    /// Like `rpc`, but a null result is `None`, as for a block the node has not seen yet.
+    pub async fn rpc_opt(&self, method: &str, params: Value) -> Result<Option<Value>> {
         ensure!(
             matches!(
                 method,
@@ -174,11 +180,9 @@ impl ReadClients {
             }
             bail!("RPC {method} 错误 {code}")
         }
-        ensure!(
-            data["id"] == 1 && !data["result"].is_null(),
-            "RPC {method} 返回空或不匹配的结果"
-        );
-        Ok(data["result"].take())
+        ensure!(data["id"] == 1, "RPC {method} 返回空或不匹配的结果");
+        let result = data["result"].take();
+        Ok((!result.is_null()).then_some(result))
     }
     pub async fn get(&self, path: &str, params: &[(&str, String)]) -> Result<Option<Value>> {
         ensure!(

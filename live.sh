@@ -3,7 +3,7 @@
 #   setup      首次设置：钱包、私钥（隐藏输入）、跟随名单、风控，可接着设置 Telegram
 #   telegram   设置或更换 Telegram 机器人
 #   check      只读预检：私钥、钱包类型、余额、授权和交易所登录，不下单
-#   start      预检通过后启动实盘，同时停止模拟盘
+#   start      预检通过后启动或重启实盘，读入改过的风控；同时停止模拟盘
 #   status     查看状态              logs       查看最近日志
 #   pause      暂停新开仓            emergency  紧急停止
 #   resume     解除暂停              stop       停止实盘进程
@@ -141,8 +141,8 @@ setup() {
     cat "$SECRETS/risk.json"
   else
     say "将使用保守的初始风控（单位 USDT）：本金上限 50，单笔 5，单场 10，同时 1 场，当日亏损 10 后停止开仓"
-    say "以后可用 sudo nano $SECRETS/risk.json 修改，改完执行 sudo bash live.sh start 生效"
   fi
+  say "以后可用 sudo nano $SECRETS/risk.json 修改，改完执行 sudo bash live.sh start 生效"
 
   say ""
   say "即将用真实资金下单："
@@ -238,10 +238,14 @@ start() {
     compose stop bot
     say "已停止模拟盘，避免和实盘抢公开节点的额度"
   fi
-  compose up -d --wait --wait-timeout 120 live || die "实盘没有正常启动，请执行 sudo bash live.sh logs 查看原因"
-  # An open console moves to the new image along with the bot.
+  # The bot reads the risk and key files once, at start. Compose only recreates a container
+  # whose own settings changed, and a mounted file's content is not one of them, so an
+  # edited risk.json would pass the check above and then never reach the running bot.
+  compose up -d --wait --wait-timeout 120 --force-recreate live ||
+    die "实盘没有正常启动，请执行 sudo bash live.sh logs 查看原因"
+  # An open console shows the limits it read at start too, and moves to a new image.
   if running live-web; then
-    compose up -d live-web
+    compose up -d --force-recreate live-web
   fi
   say "实盘已启动。以后更新请用 sudo bash live.sh update。"
   say "不要再执行不带服务名的 docker compose up -d，那会把模拟盘也启动起来。"

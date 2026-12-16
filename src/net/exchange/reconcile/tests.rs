@@ -526,3 +526,26 @@ async fn an_exit_needs_no_place_on_the_list_but_an_entry_does() -> Result<()> {
     assert!(!allowed(&c, &j.intent, &exit, time)?);
     Ok(())
 }
+
+#[test]
+fn rounding_a_sell_is_not_a_missed_exit_but_missing_depth_is() -> Result<()> {
+    let held: Amount = "9.876543210987654321".parse()?;
+    // The plan keeps five significant digits of the size.
+    let step = size_step(held);
+    let sent = Amount(held.0 / step * step);
+    assert_eq!(sent, "9.8765".parse()?);
+    assert!(!missed_exit(Status::Filled, held, sent));
+    // Large positions round in bigger steps, still not an exit left undone.
+    let big: Amount = "12345.678901".parse()?;
+    let step = size_step(big);
+    assert!(!missed_exit(
+        Status::Filled,
+        big,
+        Amount(big.0 / step * step)
+    ));
+    // Less depth than the position, or no fill at all, is.
+    assert!(missed_exit(Status::Filled, held, "5".parse()?));
+    assert!(missed_exit(Status::Cancelled, held, sent));
+    assert!(missed_exit(Status::PartialCancelled, held, sent));
+    Ok(())
+}

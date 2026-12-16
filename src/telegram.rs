@@ -9,7 +9,14 @@ use anyhow::{Context, Result, bail, ensure};
 use reqwest::Client;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, env, fs, io::Read, path::Path, time::Duration};
+use std::{
+    collections::BTreeSet,
+    env, fs,
+    io::Read,
+    path::Path,
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
 use tokio::time::sleep;
 
 #[derive(Clone)]
@@ -23,6 +30,9 @@ pub struct Bot {
     client: Client,
     /// Prefix of this bot's keys in the ledger: handled commands and their replies.
     scope: String,
+    /// This bot's username, once Telegram has told it. Until then a command with any
+    /// `@name` counts, which at worst pauses this bot for a command meant for another.
+    name: OnceLock<String>,
 }
 #[derive(Debug)]
 pub struct Delivery {
@@ -91,13 +101,18 @@ fn secret_file(path: &Path, key: &str) -> Result<String> {
 }
 
 /// The command in a message, without the `@botname` that clients add in groups.
-/// Anything else, such as arguments or a malformed name, is not a command.
-fn command(text: &str) -> Option<&str> {
+/// Anything else, such as arguments or a malformed name, is not a command. Nor is a
+/// command for another bot in the same group, once `me` is known.
+fn command<'a>(text: &'a str, me: Option<&str>) -> Option<&'a str> {
     let text = text.trim();
     let name = match text.split_once('@') {
         Some((name, bot))
             if !bot.is_empty() && bot.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') =>
         {
+            // Telegram usernames ignore letter case.
+            if me.is_some_and(|me| !me.eq_ignore_ascii_case(bot)) {
+                return None;
+            }
             name
         }
         Some(_) => return None,
@@ -190,8 +205,8 @@ enum Ask {
     Confirmed(Act),
     Cancel,
 }
-fn ask(text: &str) -> Option<Ask> {
-    Some(match command(text) {
+fn ask(text: &str, me: Option<&str>) -> Option<Ask> {
+    Some(match command(text, me) {
         Some("/status") => Ask::Status,
         Some("/start" | "/menu") => Ask::Menu,
         Some("/pause" | "/stop_open") => Ask::Now(Act::Pause),
@@ -344,7 +359,7 @@ impl Bot {
         for update in data.as_array().into_iter().flatten().rev() {
             let m = &update["message"];
             if !matches!(
-                m["text"].as_str().and_then(command),
+                m["text"].as_str().and_then(|text| command(text, None)),
                 Some("/start" | "/status")
             ) || m["from"]["is_bot"] == true
                 || m.get("forward_origin").is_some()
@@ -367,6 +382,7 @@ impl Bot {
             users: vec![],
             poll: false,
             scope: "preview".into(),
+            name: OnceLock::new(),
             retry_seconds: cfg.telegram_retry_seconds,
             max_attempts: cfg.telegram_max_attempts,
             client: Client::builder()
@@ -386,18 +402,29 @@ impl Bot {
         db::put(con, "routes", &self.chats)
     }
     pub fn claim(&self, db: &mut Connection, time: i64) -> Result<Option<Delivery>> {
+        let mut routes = self.chats.clone();
+        routes.push(0);
+        let routes = serde_json::to_string(&routes)?;
+        // Polled four times a second, and most polls find nothing due. Look without the
+        // write lock first, so that an idle queue never holds up a decision.
+        let due: bool = db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM delivery WHERE state='queued' AND due_ms<=?1
+                    AND lease_until<=?1 AND chat IN (SELECT value FROM json_each(?2)))",
+            )?
+            .query_row(params![time, routes], |r| r.get(0))?;
+        if !due {
+            return Ok(None);
+        }
         db::write(db, |c| {
-            // Polled four times a second while holding the write lock. Keep it prepared.
             let mut statement=c.prepare_cached("SELECT d.alert,d.chat,a.body,d.attempts FROM delivery d JOIN alerts a ON a.id=d.alert
                 WHERE d.state='queued' AND d.due_ms<=? AND d.lease_until<=?
                 AND d.chat IN (SELECT value FROM json_each(?)) ORDER BY CASE
                     WHEN a.kind IN ('紧急停止','暂停新开仓','市场已冻结','机器人状态') THEN 0
                     WHEN a.kind IN ('余额超线','新关联账号','数据源状态') THEN 1
                     ELSE 2 END,d.rowid LIMIT 1")?;
-            let mut routes = self.chats.clone();
-            routes.push(0);
             let job = statement
-                .query_row(params![time, time, serde_json::to_string(&routes)?], |r| {
+                .query_row(params![time, time, routes], |r| {
                     Ok(Delivery {
                         id: r.get(0)?,
                         chat: r.get(1)?,
@@ -523,16 +550,15 @@ impl Bot {
     }
     pub async fn run_sender(&self, path: &Path) -> Result<()> {
         let mut db = db::open(path)?;
+        let mut retry = db::Retry::new("Telegram 发送队列");
         loop {
-            let sent = self.deliver(&mut db).await?;
-            sleep(Duration::from_millis(if sent && self.enabled() {
-                1100
-            } else if sent {
-                5
-            } else {
-                250
-            }))
-            .await
+            let pause = match retry.step(self.deliver(&mut db).await)? {
+                Some(true) if self.enabled() => 1100,
+                Some(true) => 5,
+                Some(false) => 250,
+                None => 1000,
+            };
+            sleep(Duration::from_millis(pause)).await
         }
     }
     pub fn handle(&self, db: &mut Connection, update: &Value) -> Result<bool> {
@@ -554,7 +580,7 @@ impl Bot {
         {
             return Ok(false);
         }
-        let Some(asked) = ask(text) else {
+        let Some(asked) = ask(text, self.name.get().map(String::as_str)) else {
             return Ok(false);
         };
         db::write(db, |c| {
@@ -633,7 +659,9 @@ impl Bot {
     }
     pub async fn run_commands(&self, path: &Path) -> Result<()> {
         ensure!(self.poll, "Telegram 指令没有启用");
-        let mut c = db::open(path)?;
+        self.poll_commands(db::open(path)?).await
+    }
+    async fn poll_commands(&self, mut c: Connection) -> Result<()> {
         // Apart from the polling loop, which must not wait for it.
         let menu = self.clone();
         tokio::spawn(async move { menu.publish_menu().await });
@@ -642,24 +670,51 @@ impl Bot {
         // So it is sent once, to confirm the batch just handled, and then dropped.
         let mut confirm: Option<i64> = None;
         let mut conflict = false;
+        let mut retry = db::Retry::new("Telegram 指令");
+        let mut named: Option<Instant> = None;
         loop {
+            if self.name.get().is_none()
+                && named.is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+            {
+                named = Some(Instant::now());
+                if let Ok(me) = self.call("getMe", json!({})).await
+                    && let Some(name) = me["username"].as_str()
+                {
+                    let _ = self.name.set(name.to_owned());
+                }
+            }
             let mut ask = json!({"timeout":8,"allowed_updates":["message"]});
             if let Some(offset) = confirm {
                 ask["offset"] = json!(offset);
             }
             match self.call("getUpdates", ask).await {
                 Ok(Value::Array(items)) => {
-                    if conflict {
+                    // The offset just sent has confirmed the batch before.
+                    confirm = None;
+                    if conflict
+                        && retry
+                            .step(db::write(&mut c, |c| db::put(c, POLL_HEALTH, &true)))?
+                            .is_some()
+                    {
                         conflict = false;
-                        db::write(&mut c, |c| db::put(c, POLL_HEALTH, &true))?;
                     }
-                    confirm = items
-                        .iter()
-                        .filter_map(|u| u["update_id"].as_i64())
-                        .max()
-                        .map(|id| id.saturating_add(1));
-                    for update in items {
-                        self.handle(&mut c, &update)?;
+                    let mut handled = true;
+                    for update in &items {
+                        if retry.step(self.handle(&mut c, update))?.is_none() {
+                            handled = false;
+                            break;
+                        }
+                    }
+                    // Confirm a batch only once all of it was handled. Otherwise Telegram
+                    // sends it again, and `handle` knows the commands it already ran.
+                    if handled {
+                        confirm = items
+                            .iter()
+                            .filter_map(|u| u["update_id"].as_i64())
+                            .max()
+                            .map(|id| id.saturating_add(1));
+                    } else {
+                        sleep(Duration::from_secs(1)).await
                     }
                 }
                 Err(SendResult::Retry(delay, _)) => sleep(Duration::from_secs(delay.max(3))).await,
@@ -667,7 +722,7 @@ impl Bot {
                     // Another program polls this token, or a webhook is set. A /pause or
                     // /emergency can then reach that program instead of this one.
                     conflict = true;
-                    db::write(&mut c, |c| {
+                    retry.step(db::write(&mut c, |c| {
                         db::put(c, POLL_HEALTH, &false)?;
                         let t = now();
                         // One alert an hour while it lasts.
@@ -679,7 +734,7 @@ impl Bot {
                             "Telegram 指令冲突：另一个程序正在用同一个机器人接收指令，/pause 和 /emergency 可能被它收走。请只让一个服务接收指令，例如停止模拟服务。",
                         )?;
                         Ok(())
-                    })?;
+                    }))?;
                     sleep(Duration::from_secs(3)).await
                 }
                 _ => {
@@ -1128,7 +1183,7 @@ mod tests {
             .into_iter()
             .map(|(code, body)| ("getupdates", code, body))
             .collect();
-        answers.extend([menu.clone(), menu]);
+        answers.extend([menu.clone(), menu, me()]);
         let (base, task) = api_server(answers).await?;
         bot.base = base;
         bot.install(&db::open(&path)?)?;
@@ -1158,10 +1213,15 @@ mod tests {
             batch(vec![update(50, 1, "/status"), update(51, 2, "/status")]),
             batch(vec![]),
             // After a quiet week the next update id is random and may be lower.
-            batch(vec![update(3, 3, "/pause")]),
+            // A command for another bot in the group is not for this one.
+            batch(vec![
+                update(3, 3, "/pause"),
+                update(4, 4, "/emergency@Other_Bot"),
+            ]),
             batch(vec![]),
             menu.clone(),
             menu,
+            me(),
         ])
         .await?;
         bot.base = base;
@@ -1190,11 +1250,18 @@ mod tests {
                 .collect();
             assert_eq!(names, ["status", "pause", "emergency", "menu"]);
             // Each listed command is one the bot answers.
-            assert!(names.iter().all(|name| ask(&format!("/{name}")).is_some()));
+            assert!(
+                names
+                    .iter()
+                    .all(|name| ask(&format!("/{name}"), Some("Predict_Bot")).is_some())
+            );
         }
         let asked = sent("getupdates");
         let offsets: Vec<Value> = asked.iter().map(|a| a["offset"].clone()).collect();
-        assert_eq!(offsets, [Value::Null, json!(52), Value::Null, json!(4)]);
+        assert_eq!(offsets, [Value::Null, json!(52), Value::Null, json!(5)]);
+        // The bot asked for its own name before the first poll.
+        let position = |method: &str| requests.iter().position(|(m, _)| m == method).unwrap();
+        assert!(position("getme") < position("getupdates"));
         assert!(
             asked
                 .iter()
@@ -1202,7 +1269,90 @@ mod tests {
         );
         let c = db::open(tmp.path().join("commands.sqlite"))?;
         assert!(db::flag(&c, "pause")?);
+        assert!(!db::flag(&c, "emergency")?);
         assert_eq!(db::notifications(&c)?, json!({"queued":3}));
+        Ok(())
+    }
+    fn me() -> (&'static str, u16, Value) {
+        let bot = json!({"id":1,"is_bot":true,"first_name":"Predict","username":"Predict_Bot"});
+        ("getme", 200, json!({"ok":true,"result":bot}))
+    }
+    #[test]
+    fn a_command_for_another_bot_in_the_group_is_ignored() -> Result<()> {
+        let mut c = db::memory()?;
+        let bot = test_bot()?;
+        bot.install(&c)?;
+        bot.name.set("Predict_Bot".into()).unwrap();
+        let msg = |message: i64, text: &str| json!({"update_id":message,"message":{"message_id":message,"chat":{"id":-17},"from":{"id":7},"text":text}});
+        assert!(!bot.handle(&mut c, &msg(1, "/emergency@Other_Bot"))?);
+        assert!(!bot.handle(&mut c, &msg(2, "/pause@Predict_Bot_2"))?);
+        assert!(!db::flag(&c, "emergency")? && !db::flag(&c, "pause")?);
+        // Telegram usernames ignore letter case.
+        assert!(bot.handle(&mut c, &msg(3, "/pause@predict_bot"))?);
+        assert!(bot.handle(&mut c, &msg(4, "/status"))?);
+        assert!(db::flag(&c, "pause")?);
+        Ok(())
+    }
+    #[test]
+    fn an_empty_queue_never_waits_for_the_write_lock() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("queue.sqlite");
+        let mut c = db::open(&path)?;
+        let mut bot = test_bot()?;
+        bot.chats = vec![42];
+        bot.install(&c)?;
+        db::emit(&c, "later", "告警", 0, "稍后")?;
+        let time = now();
+        c.execute("UPDATE delivery SET due_ms=?", [time + 60_000])?;
+        c.busy_timeout(Duration::ZERO)?;
+        // Another connection, such as the decision writer, holds the write lock.
+        let other = db::open(&path)?;
+        other.execute_batch("BEGIN IMMEDIATE")?;
+        assert!(bot.claim(&mut c, time)?.is_none());
+        // Due work still needs the lock, and waits for it.
+        assert!(bot.claim(&mut c, time + 60_000).is_err());
+        other.execute_batch("ROLLBACK")?;
+        assert_eq!(
+            bot.claim(&mut c, time + 60_000)?.map(|d| d.id),
+            Some("later".into())
+        );
+        Ok(())
+    }
+    #[tokio::test]
+    async fn a_batch_that_could_not_be_handled_is_asked_for_again() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("commands.sqlite");
+        let mut bot = test_bot()?;
+        let pause = json!({"ok":true,"result":[{"update_id":50,"message":{"message_id":1,"chat":{"id":42},"from":{"id":7},"text":"/pause"}}]});
+        let menu = ("setmycommands", 200, json!({"ok":true,"result":true}));
+        let (base, task) = api_server(vec![
+            ("getupdates", 200, pause.clone()),
+            ("getupdates", 200, pause),
+            menu.clone(),
+            menu,
+            me(),
+        ])
+        .await?;
+        bot.base = base;
+        let c = db::open(&path)?;
+        bot.install(&c)?;
+        c.busy_timeout(Duration::ZERO)?;
+        // The ledger stays locked by another connection for the whole test.
+        let other = db::open(&path)?;
+        other.execute_batch("BEGIN IMMEDIATE")?;
+        let polling = tokio::spawn(async move { bot.poll_commands(c).await });
+        let requests = tokio::time::timeout(Duration::from_secs(20), task).await??;
+        // A failed command does not stop polling, and its batch is never confirmed.
+        assert!(!polling.is_finished());
+        polling.abort();
+        let offsets: Vec<&Value> = requests
+            .iter()
+            .filter(|(m, _)| m == "getupdates")
+            .map(|(_, body)| &body["offset"])
+            .collect();
+        assert_eq!(offsets, [&Value::Null, &Value::Null]);
+        other.execute_batch("ROLLBACK")?;
+        assert!(!db::flag(&db::open(&path)?, "pause")?);
         Ok(())
     }
 }

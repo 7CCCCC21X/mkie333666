@@ -212,6 +212,12 @@ impl Signer {
     }
 }
 
+/// Order sizes keep five significant digits, as the venue's SDK does. A size rounded down
+/// to them falls short of `qty` by less than this step.
+pub(super) fn size_step(qty: Amount) -> u128 {
+    10u128.pow(qty.0.max(1).ilog10().saturating_sub(4))
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Plan {
     pub wallet: String,
@@ -251,7 +257,7 @@ impl Plan {
         let buy = i.side == Side::Buy;
         let raw = i.expected.qty.0;
         ensure!(raw > 0, "订单份额为零");
-        let step = 10u128.pow(raw.ilog10().saturating_sub(4));
+        let step = size_step(i.expected.qty);
         let amount = Amount(raw / step * step);
         // Additional SDK validation. The market's own limits still apply.
         ensure!(

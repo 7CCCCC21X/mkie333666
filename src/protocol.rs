@@ -118,6 +118,9 @@ impl fmt::Display for Side {
     }
 }
 
+/// The smallest order the venue and its SDK take, 0.01 share. Fewer shares can never be sold.
+pub const MIN_SHARES: Amount = Amount(SCALE / 100);
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Market {
@@ -183,6 +186,12 @@ impl Market {
     }
     pub fn tick(&self) -> u128 {
         10u128.pow(18 - self.precision)
+    }
+    /// Fewer shares than this on one side are worth less than the smallest buy the venue
+    /// takes, even at the top price of 1. A trader's own order rounding leaves such rests.
+    /// They are not a position: not an exit to wait for and not a second side.
+    pub fn leftover(&self) -> Amount {
+        self.min_value
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -265,6 +274,28 @@ impl Log {
     }
     pub fn owner(&self) -> Result<String> {
         indexed(self.topics.get(2).context("缺少交易者地址")?)
+    }
+    /// The aggregate leg of a taker: the exchange itself is the counterparty. `decode`
+    /// sets `Fill::taker` by the same comparison.
+    pub fn taker_leg(&self) -> bool {
+        self.topics
+            .get(3)
+            .and_then(|t| indexed(t).ok())
+            .is_some_and(|t| t.eq_ignore_ascii_case(&self.address))
+    }
+    /// Fragments of one sale that may share a decision: the same order and owner, in the
+    /// same role. An order that took liquidity first can rest and be filled as a maker,
+    /// by other traders, a moment later.
+    pub fn same_sale(&self, other: &Self) -> bool {
+        self.topics.len() == 4
+            && other.topics.len() == 4
+            && self.topics[1].eq_ignore_ascii_case(&other.topics[1])
+            && self.topics[2].eq_ignore_ascii_case(&other.topics[2])
+            && self.address.eq_ignore_ascii_case(&other.address)
+            && self.taker_leg() == other.taker_leg()
+            && self
+                .asset()
+                .is_ok_and(|a| other.asset().is_ok_and(|b| a == b))
     }
     pub fn transfer(&self) -> Result<Transfer> {
         ensure!(

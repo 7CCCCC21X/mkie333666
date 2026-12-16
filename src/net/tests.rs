@@ -60,14 +60,24 @@ impl Mock {
     pub(super) async fn start(
         f: impl Fn(&str, &Value) -> (u16, Value) + Send + Sync + 'static,
     ) -> Result<Self> {
+        Self::start_with_headers(move |line, body| {
+            let (code, body) = f(line, body);
+            (code, body, "")
+        })
+        .await
+    }
+    /// Like `start`. The answer also gives extra header lines, each ending in CRLF.
+    pub(super) async fn start_with_headers(
+        f: impl Fn(&str, &Value) -> (u16, Value, &'static str) + Send + Sync + 'static,
+    ) -> Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let url = Url::parse(&format!("http://{}/", listener.local_addr()?))?;
         let task = tokio::spawn(async move {
             while let Ok((mut s, _)) = listener.accept().await {
                 if let Ok((h, b)) = request(&mut s).await {
-                    let (code, body) = f(h.lines().next().unwrap_or_default(), &b);
+                    let (code, body, extra) = f(h.lines().next().unwrap_or_default(), &b);
                     let body = body.to_string();
-                    let _=s.write_all(format!("HTTP/1.1 {code} test\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await;
+                    let _=s.write_all(format!("HTTP/1.1 {code} test\r\nContent-Length: {}\r\nContent-Type: application/json\r\n{extra}Connection: close\r\n\r\n{body}",body.len()).as_bytes()).await;
                 }
             }
         });
@@ -184,6 +194,8 @@ async fn confirmed_range_finds_forwarded_funds_retries_404_and_reports_transient
     let changed = Arc::new(AtomicBool::new(false));
     let reorg = changed.clone();
     let a = candidate.clone();
+    // Recent blocks: candidates are only checked for a week after their funding.
+    let base = now() - 600_000;
     let mock = Mock::start(move |path, v| {
         if path.contains("/v1/account/") {
             return if path.contains(&a) && online.load(SeqCst) {
@@ -200,7 +212,7 @@ async fn confirmed_range_finds_forwarded_funds_retries_404_and_reports_transient
             "eth_blockNumber" => rpc(json!(format!("0x{:x}", height.load(SeqCst)))),
             "eth_getBlockByNumber" => {
                 let num = hex_height(p[0].as_str().unwrap()).unwrap();
-                let mut header = block(num, 1000 * num as i64);
+                let mut header = block(num, base + 1000 * num as i64);
                 if reorg.load(SeqCst) {
                     header["hash"] = json!(keccak("replacement"))
                 }
@@ -252,6 +264,20 @@ async fn confirmed_range_finds_forwarded_funds_retries_404_and_reports_transient
     let mut g = Graph::load(&c, &w)?;
     assert_eq!(g.candidates[&candidate].attempts, 1);
     g.candidates.get_mut(&candidate).unwrap().next_ms = 0;
+    let fresh = g.candidates[&candidate].clone();
+    // Still no Predict account a week after its funding: dropped, with an audit entry.
+    let funding = g.candidates.get_mut(&candidate).unwrap().path.last_mut();
+    funding.unwrap().time -= crate::monitor::CANDIDATE_TTL_MS;
+    g.save(&c)?;
+    net.review_once().await?;
+    let mut g = Graph::load(&c, &w)?;
+    assert!(!g.candidates.contains_key(&candidate));
+    let audit: String = c.query_row("SELECT data FROM audit WHERE kind='expired'", [], |r| {
+        r.get(0)
+    })?;
+    assert!(audit.contains(&candidate));
+    // Funded again, it is a candidate again.
+    g.candidates.insert(candidate.clone(), fresh);
     g.save(&c)?;
     exists.store(true, SeqCst);
     net.review_once().await?;
@@ -524,6 +550,52 @@ async fn rest_overlap_same_millisecond_late_pages_and_dynamic_market_metadata() 
     Ok(())
 }
 
+/// A page of matches is written in one commit. A row that cannot be recorded stops the
+/// scan there: rows before it are kept, it leaves only its archive and the market lock.
+#[tokio::test]
+async fn a_rest_page_keeps_the_rows_before_an_unmappable_one() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let m = market()?;
+    let trader = w.accounts[0].address.clone();
+    let time = now();
+    let mock = Mock::start(move |path, _| {
+        assert!(path.contains("marketId=77"), "{path}");
+        let row = |id: u64, tx: u64, amount: &str| json!({"marketId":77,"id":id,"createdAt":time,"transactionHash":keccak(format!("tx{tx}")),
+            "taker":{"signer":trader,"quoteType":"Bid","outcome":"Up","amount":amount,"hash":keccak(format!("o{tx}")),"price":"0.57","fee":"0"},"makers":[]});
+        // The third row repeats the order of the second. Its leg is archived before the
+        // total overflows, and must not stay behind.
+        let page = [row(1, 1, "100"), row(2, 2, "100"), row(3, 2, &u128::MAX.to_string()), row(4, 4, "100")];
+        (200, json!({"data":page}))
+    })
+    .await?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("state");
+    let net = Network::new(
+        &path,
+        cfg,
+        w,
+        ReadClients::local(mock.url.clone(), local_ws().await?.1)?,
+        vec![m.clone()],
+    )?;
+    let e = net.scan(Some(&m), None).await.unwrap_err();
+    assert_eq!(e.to_string(), "成交腿字段不可验证");
+    let db = db::open(&path)?;
+    let count = |source: &str| {
+        db.query_row("SELECT count(*) FROM raw WHERE source=?", [source], |r| {
+            r.get::<_, i64>(0)
+        })
+    };
+    assert_eq!((count("rest")?, count("unverified")?), (2, 1));
+    let totals: Vec<String> = db
+        .prepare("SELECT rest_qty FROM totals ORDER BY rest_qty")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    assert_eq!(totals, ["100", "100"]);
+    assert!(db::flag(&db, "lock:77")?);
+    assert_eq!(db::get::<i64>(&db, "cursor:marketId:77")?, None);
+    Ok(())
+}
+
 #[tokio::test]
 async fn wss_fill_followed_by_confirmed_logs_executes_once_and_detects_reorg() -> Result<()> {
     let (mut cfg, w) = settings()?;
@@ -726,6 +798,217 @@ async fn wss_fill_followed_by_confirmed_logs_executes_once_and_detects_reorg() -
     n.store(15, SeqCst);
     assert!(net.sync_once(1).await.is_err());
     assert!(db::flag(&c, "reorg")?);
+    Ok(())
+}
+
+/// One sale may share a decision only with fills of the same order, owner, role and
+/// token. `ingest_burst` rejects a burst that mixes taker and maker legs.
+#[test]
+fn a_sale_groups_one_order_in_one_role() -> Result<()> {
+    let (_, w) = settings()?;
+    let m = market()?;
+    let token = |d: Direction| -> Result<ethnum::U256> {
+        let (id, _) = m.tokens.iter().find(|(_, x)| **x == d).unwrap();
+        Ok(id.parse()?)
+    };
+    let (up, down) = (token(Direction::U)?, token(Direction::D)?);
+    let owner = w.accounts[0].address.as_str();
+    let others = [
+        w.accounts[1].address.as_str(),
+        w.accounts[2].address.as_str(),
+    ];
+    let leg = |order: &str,
+               owner: &str,
+               taker: &str,
+               token: ethnum::U256|
+     -> Result<crate::protocol::Log> {
+        Ok(serde_json::from_value(json!({
+            "blockNumber":"0xb","logIndex":"0x1","address":EXCHANGES[0],"blockHash":keccak("11"),
+            "blockTimestamp":"0x6553f100","transactionHash":keccak("t"),
+            "topics":[*FILLED,keccak(order),topic_address(owner),topic_address(taker)],
+            "data":format!("0x{token:064x}{:064x}{:064x}{:064x}{:064x}",0,amount("200").0,amount("100").0,0)
+        }))?)
+    };
+    let taken = leg("sell", owner, EXCHANGES[0], up)?;
+    let rested = leg("sell", owner, others[0], up)?;
+    assert!(taken.taker_leg() && !rested.taker_leg());
+    // The decoded fill agrees with the grouping on the role.
+    assert!(taken.decode(&m)?.taker && !rested.decode(&m)?.taker);
+    assert!(taken.same_sale(&leg("sell", owner, EXCHANGES[0], up)?));
+    // A resting order filled by two traders is still one sale.
+    assert!(rested.same_sale(&leg("sell", owner, others[1], up)?));
+    // An order that took liquidity and then rested is two sales.
+    assert!(!taken.same_sale(&rested) && !rested.same_sale(&taken));
+    assert!(!taken.same_sale(&leg("another", owner, EXCHANGES[0], up)?));
+    assert!(!taken.same_sale(&leg("sell", others[0], EXCHANGES[0], up)?));
+    assert!(!taken.same_sale(&leg("sell", owner, EXCHANGES[0], down)?));
+    // Hex digits may come in either case.
+    let upper = |h: &str| format!("0x{}", h[2..].to_ascii_uppercase());
+    let mut shouted = taken.clone();
+    shouted.address = upper(&shouted.address);
+    for topic in &mut shouted.topics {
+        *topic = upper(topic);
+    }
+    assert!(shouted.taker_leg() && taken.same_sale(&shouted) && shouted.same_sale(&taken));
+    let mut short = taken.clone();
+    short.topics.pop();
+    assert!(!short.taker_leg() && !short.same_sale(&taken) && !taken.same_sale(&short));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_session_that_ends_hands_on_the_waiting_sale_in_its_roles() -> Result<()> {
+    let (mut cfg, w) = settings()?;
+    cfg.expiry = 30_000;
+    cfg.book_age = 30_000;
+    // Longer than the test. Only the end of the session can hand on the last sale.
+    cfg.sell_batch_ms = 60_000;
+    let m = market()?;
+    let t = now();
+    let up = m
+        .tokens
+        .iter()
+        .find(|(_, d)| **d == Direction::U)
+        .unwrap()
+        .0
+        .parse::<ethnum::U256>()?;
+    let owner = w.accounts[0].address.clone();
+    let row = |index: u64, order: &str, taker: &str, data: String| {
+        json!({
+            "blockNumber":"0xb","logIndex":format!("0x{index:x}"),"address":EXCHANGES[0],"blockHash":keccak("11"),
+            "transactionHash":keccak(format!("tx-{index}")),
+            "topics":[*FILLED,keccak(order),topic_address(&owner),topic_address(taker)],"data":data
+        })
+    };
+    let words = |a: ethnum::U256, b: ethnum::U256, c: &str, d: &str| {
+        format!(
+            "0x{a:064x}{b:064x}{:064x}{:064x}{:064x}",
+            amount(c).0,
+            amount(d).0,
+            0
+        )
+    };
+    let zero = ethnum::U256::ZERO;
+    let trade = row(1, "buy", EXCHANGES[0], words(zero, up, "500", "1000"));
+    // One sell order: first it takes liquidity, then the rest of it is taken by another trader.
+    let taken = row(2, "sell", EXCHANGES[0], words(up, zero, "200", "100"));
+    let rested = row(
+        3,
+        "sell",
+        &w.accounts[1].address,
+        words(up, zero, "200", "100"),
+    );
+    // A fill in a market nobody follows, in a later block. It is archived from confirmed
+    // blocks and must neither cost a header now nor end the waiting sale.
+    let mut elsewhere = row(
+        4,
+        "elsewhere",
+        EXCHANGES[0],
+        words(zero, 99u8.into(), "5", "10"),
+    );
+    elsewhere["blockNumber"] = json!("0xc");
+    elsewhere["blockHash"] = json!(keccak("12"));
+    let headers = Arc::new(Mutex::new(vec![]));
+    let asked = headers.clone();
+    let mock = Mock::start(move |_, v| {
+        let p = &v["params"];
+        match v["method"].as_str().unwrap() {
+            "eth_blockNumber" => rpc(json!("0xa")),
+            "eth_getBlockByNumber" => {
+                let number = hex_height(p[0].as_str().unwrap()).unwrap();
+                asked.lock().unwrap().push(number);
+                rpc(block(number, t))
+            }
+            "eth_getLogs" => rpc(json!([])),
+            "eth_call" if p[0]["data"].as_str().unwrap().starts_with("0x4e1273f4") => rpc(json!(
+                format!("0x{:064x}{:064x}{}", 32, 26, "0".repeat(26 * 64))
+            )),
+            "eth_call" => rpc(json!(format!("0x{:064x}", 0))),
+            _ => panic!("unexpected read"),
+        }
+    })
+    .await?;
+    let (listener, ws) = local_ws().await?;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("test.sqlite");
+    let net = Network::new(
+        &path,
+        cfg,
+        w,
+        ReadClients::local(mock.url.clone(), ws)?,
+        vec![m.clone()],
+    )?;
+    let initial = Head {
+        height: 10,
+        hash: keccak("10"),
+        time: t - 120_000,
+    };
+    let c = db::open(&path)?;
+    db::put(&c, "head", &initial)?;
+    db::put(&c, "cursor:marketId:77", &t)?;
+    net.positions_once().await?;
+    net.mark_once().await?;
+    db::put(&c, "health:BSC RPC", &true)?;
+    {
+        let mut cache = net.cache.write().await;
+        cache.checkpoint = 10;
+        cache.first_snapshot = initial.time;
+        cache.book(
+            "77",
+            crate::protocol::Book {
+                time: t,
+                bids: vec![(amount("0.49"), amount("20"))],
+                asks: vec![(amount("0.51"), amount("20"))],
+            },
+        );
+    }
+    let srv = tokio::spawn(async move {
+        let mut s = upgrade(&listener, false).await?;
+        for i in 1..=4 {
+            let req: Value = serde_json::from_slice(s.next_frame().await?.payload())?;
+            let result = if i == 1 {
+                "0x38".into()
+            } else {
+                format!("sub{i}")
+            };
+            s.send(Frame::text(
+                json!({"id":req["id"],"result":result}).to_string(),
+            ))
+            .await?;
+        }
+        for row in [&trade, &taken, &rested, &elsewhere] {
+            s.send(Frame::text(
+                json!({"method":"eth_subscription","params":{"subscription":"sub2","result":row}})
+                    .to_string(),
+            ))
+            .await?;
+        }
+        // The connection drops while the last sale waits for more of its fills.
+        Ok::<_, anyhow::Error>(())
+    });
+    let ended = timeout(Duration::from_secs(8), net.chain_session(0)).await?;
+    srv.await??;
+    let e = ended.expect_err("the dropped connection ends the session");
+    assert!(e.downcast_ref::<chain::WsFault>().is_some(), "{e:#}");
+    let decided = |index: u64| {
+        c.query_row(
+            "SELECT reason FROM decisions WHERE id=?",
+            [format!("56:{}:{index}", keccak(format!("tx-{index}")))],
+            |r| r.get::<_, String>(0),
+        )
+    };
+    assert_eq!(decided(1)?, "BUY");
+    assert_eq!(decided(2)?, "SELL");
+    // Decided on its own, and before the session ended.
+    assert_eq!(decided(3)?, "SELL");
+    assert!(!db::flag(&c, "pause")?);
+    let header_reads = headers.lock().unwrap().clone();
+    assert_eq!(
+        header_reads.iter().filter(|n| **n == 12).count(),
+        0,
+        "{header_reads:?}"
+    );
+    assert!(decided(4).is_err());
     Ok(())
 }
 
@@ -1056,109 +1339,204 @@ async fn health_reasons_are_kept_shown_and_cleared() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn short_outages_are_counted_and_long_ones_alerted_once() -> Result<()> {
+/// The alerts about data sources, oldest first, without their heading line.
+fn source_alerts(c: &rusqlite::Connection) -> Result<Vec<String>> {
+    let mut q = c.prepare("SELECT body FROM alerts WHERE kind='数据源状态' ORDER BY rowid")?;
+    let bodies = q
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(bodies
+        .into_iter()
+        .map(|b| {
+            b.split_once('\n')
+                .map_or(b.clone(), |(_, text)| text.to_owned())
+        })
+        .collect())
+}
+
+#[test]
+fn short_outages_are_counted_and_long_ones_alerted_once() -> Result<()> {
     let (cfg, w) = settings()?;
     let grace = cfg.health_alert_ms;
-    assert_eq!(grace, 30_000);
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("state");
-    let net = Network::new(
-        &path,
-        cfg.clone(),
-        w.clone(),
-        ReadClients::local("http://127.0.0.1/".parse()?, local_ws().await?.1)?,
-        vec![],
-    )?;
-    let conn = db::open(&path)?;
-    let alerts = |c: &rusqlite::Connection| -> Result<Vec<String>> {
-        let mut q = c.prepare("SELECT body FROM alerts WHERE kind='数据源状态' ORDER BY rowid")?;
-        Ok(q.query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?)
+    assert_eq!(grace, 30_000, "the default, with no key in config.json");
+    let c = db::memory()?;
+    let health = |ok: bool, why: &str, t: i64| {
+        let state = if ok { Ok(()) } else { Err(why.to_owned()) };
+        record_health(&c, "BSC WS", state, grace, t)
     };
-    let since = |c: &rusqlite::Connection| -> Result<i64> {
-        Ok(
-            db::get::<Value>(c, "outage:BSC WS")?.context("没有记下中断")?["since"]
-                .as_i64()
-                .unwrap(),
-        )
+    let brief = || -> Result<Value> {
+        Ok(crate::report::status(&c, &cfg, &w)?["sources"]["brief:BSC WS"].clone())
     };
-    net.health("BSC WS", true).await?;
-    // Down and back within the grace period: no alert, one short outage today.
-    net.health_of("BSC WS", Err("Connection is closed".into()))
-        .await?;
-    let status = crate::report::status(&conn, &cfg, &w)?;
+    let t = now();
+    health(true, "", t)?;
+    // Down and back within the grace period: nothing is sent. The outage is watched
+    // until the source has stayed up for the grace period, then counted as short.
+    health(false, "Connection is closed", t + 1_000)?;
+    let status = crate::report::status(&c, &cfg, &w)?;
     assert_eq!(status["sources"]["health:BSC WS"], false);
     assert_eq!(status["sources"]["why:BSC WS"], "Connection is closed");
-    net.health("BSC WS", true).await?;
-    assert!(alerts(&conn)?.is_empty());
-    assert!(db::get::<Value>(&conn, "outage:BSC WS")?.is_none());
-    let status = crate::report::status(&conn, &cfg, &w)?;
-    assert_eq!(status["sources"]["health:BSC WS"], true);
-    assert_eq!(status["sources"]["brief:BSC WS"], 1);
-    // Down long enough: one alert when the grace period is over, one when it is back.
-    net.health_of("BSC WS", Err("invalid type: null".into()))
-        .await?;
-    let t = since(&conn)?;
-    assert_eq!(overdue_outages(&conn, grace, t + grace - 1)?, 0);
-    assert!(alerts(&conn)?.is_empty());
-    assert_eq!(overdue_outages(&conn, grace, t + grace)?, 1);
-    assert_eq!(overdue_outages(&conn, grace, t + grace * 2)?, 0);
-    let all = alerts(&conn)?;
-    assert_eq!(all.len(), 1);
-    assert!(
-        all[0].contains("BSC WS 不可用：invalid type: null。已持续 30 秒，等待退避重试"),
-        "{all:?}"
-    );
-    net.health("BSC WS", true).await?;
-    let all = alerts(&conn)?;
-    assert_eq!(all.len(), 2);
-    assert!(all[1].contains("BSC WS 已恢复，中断 "), "{all:?}");
-    let status = crate::report::status(&conn, &cfg, &w)?;
+    health(true, "", t + 3_000)?;
+    assert_eq!(overdue_outages(&c, grace, t + 3_000 + grace - 1)?, 0);
+    assert!(db::get::<Value>(&c, "outage:BSC WS")?.is_some());
+    assert_eq!(brief()?, Value::Null);
+    assert_eq!(overdue_outages(&c, grace, t + 3_000 + grace)?, 0);
+    assert!(db::get::<Value>(&c, "outage:BSC WS")?.is_none());
+    assert!(source_alerts(&c)?.is_empty());
+    assert_eq!(brief()?, 1);
+    // Down long enough: one alert when the grace period is over, and one once the
+    // source has stayed up for the grace period again.
+    let t = t + 100_000;
+    health(false, "invalid type: null", t)?;
+    assert_eq!(overdue_outages(&c, grace, t + grace - 1)?, 0);
+    assert_eq!(overdue_outages(&c, grace, t + grace)?, 1);
+    assert_eq!(overdue_outages(&c, grace, t + grace * 2)?, 0);
+    let all = source_alerts(&c)?;
     assert_eq!(
-        status["sources"]["brief:BSC WS"], 1,
-        "an alerted outage is not short"
+        all,
+        ["BSC WS 不可用：invalid type: null。已持续 30 秒，等待退避重试"]
     );
-    // An outage that ended before the check, and a record left behind by a source
-    // that is up again, are never alerted.
-    net.health_of("BSC RPC", Err("RPC eth_getLogs 错误 -32602".into()))
-        .await?;
-    net.health("BSC RPC", true).await?;
+    health(true, "", t + 75_000)?;
+    assert_eq!(overdue_outages(&c, grace, t + 75_000 + grace - 1)?, 0);
+    assert_eq!(overdue_outages(&c, grace, t + 75_000 + grace)?, 1);
+    assert_eq!(source_alerts(&c)?[1], "BSC WS 已恢复，中断 1 分 15 秒");
+    assert_eq!(brief()?, 1, "an alerted outage is not short");
+    // A source that keeps dropping is not working, even when no drop lasts the grace
+    // period: drops within the grace period of the last recovery are one outage, and
+    // it is alerted once their downtime adds up to the grace period.
+    let t = t + 200_000;
+    for k in 0..3 {
+        health(false, "订阅推送的日志无效", t + k * 20_000)?;
+        health(true, "", t + k * 20_000 + 9_000)?;
+        assert_eq!(overdue_outages(&c, grace, t + k * 20_000 + 9_500)?, 0);
+    }
+    health(false, "WebSocket 连接断开", t + 60_000)?;
+    assert_eq!(overdue_outages(&c, grace, t + 62_000)?, 0, "27 + 2 seconds");
+    assert_eq!(overdue_outages(&c, grace, t + 64_000)?, 1);
+    assert_eq!(
+        source_alerts(&c)?[2],
+        "BSC WS 反复中断：1 分 4 秒内断开 4 次，累计不可用 31 秒。最近原因：WebSocket 连接断开"
+    );
+    health(true, "", t + 66_000)?;
+    assert_eq!(overdue_outages(&c, grace, t + 66_000 + grace)?, 1);
+    assert_eq!(
+        source_alerts(&c)?[3],
+        "BSC WS 已恢复，1 分 6 秒内断开 4 次，累计不可用 33 秒"
+    );
+    // The same drops spread wider are separate short outages.
+    let t = t + 200_000;
+    for k in 0..3 {
+        health(false, "Connection is closed", t + k * 40_000)?;
+        health(true, "", t + k * 40_000 + 9_000)?;
+        overdue_outages(&c, grace, t + k * 40_000 + 39_000)?;
+    }
+    assert_eq!(source_alerts(&c)?.len(), 4);
+    assert_eq!(brief()?, 4);
+    // Short drops in a row that end before the downtime adds up are counted one by one.
+    let t = t + 200_000;
+    health(false, "Connection is closed", t)?;
+    health(true, "", t + 1_000)?;
+    health(false, "Connection is closed", t + 5_000)?;
+    health(true, "", t + 6_000)?;
+    assert_eq!(overdue_outages(&c, grace, t + 6_000 + grace)?, 0);
+    assert_eq!(brief()?, 6);
+    assert_eq!(source_alerts(&c)?.len(), 4);
+    // Drops whose downtime adds up while the source is back are alerted at the next check.
+    let t = t + 200_000;
+    health(false, "Connection is closed", t)?;
+    health(true, "", t + 20_000)?;
+    health(false, "Connection is closed", t + 21_000)?;
+    health(true, "", t + 32_000)?;
+    assert_eq!(overdue_outages(&c, grace, t + 33_000)?, 1);
+    assert_eq!(
+        source_alerts(&c)?[4],
+        "BSC WS 反复中断：32 秒内断开 2 次，累计不可用 31 秒"
+    );
+    assert_eq!(overdue_outages(&c, grace, t + 61_000)?, 0);
+    assert_eq!(overdue_outages(&c, grace, t + 62_000)?, 1);
+    assert_eq!(
+        source_alerts(&c)?[5],
+        "BSC WS 已恢复，32 秒内断开 2 次，累计不可用 31 秒"
+    );
+    // A record that a source left behind while up, and one that cannot be read, are
+    // dropped and never alerted.
     db::put(
-        &conn,
+        &c,
         "outage:持仓核对",
         &json!({"since": 0, "alerted": false}),
     )?;
-    db::put(&conn, "health:持仓核对", &true)?;
-    assert_eq!(overdue_outages(&conn, grace, now() + grace * 10)?, 0);
-    assert!(db::get::<Value>(&conn, "outage:持仓核对")?.is_none());
-    assert_eq!(alerts(&conn)?.len(), 2);
+    db::put(&c, "health:持仓核对", &true)?;
+    db::put(&c, "outage:市场参数", &json!("garbage"))?;
+    db::put(&c, "health:市场参数", &false)?;
+    assert_eq!(overdue_outages(&c, grace, now() + grace * 10)?, 0);
+    assert!(db::get::<Value>(&c, "outage:持仓核对")?.is_none());
+    assert!(db::get::<Value>(&c, "outage:市场参数")?.is_none());
     // A source that starts out down is alerted after the grace period too.
-    net.health("Predict 只读凭证", false).await?;
-    let t = db::get::<Value>(&conn, "outage:Predict 只读凭证")?.unwrap()["since"]
-        .as_i64()
-        .unwrap();
-    assert_eq!(overdue_outages(&conn, grace, t + grace)?, 1);
-    assert!(alerts(&conn)?[2].contains("Predict 只读凭证 不可用，已持续 30 秒"));
+    let t = now();
+    record_health(&c, "Predict 只读凭证", Err(String::new()), grace, t)?;
+    assert_eq!(overdue_outages(&c, grace, t + grace)?, 1);
+    assert_eq!(
+        source_alerts(&c)?[6],
+        "Predict 只读凭证 不可用，已持续 30 秒，等待退避重试"
+    );
+    Ok(())
+}
+
+/// The chain check runs before anything else. Its outage is alerted like any other.
+#[tokio::test]
+async fn an_outage_at_startup_is_alerted() -> Result<()> {
+    let (mut cfg, w) = settings()?;
+    cfg.health_alert_ms = 1;
+    let mock = Mock::start(|_, _| (500, json!({}))).await?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("state");
+    let net = Arc::new(Network::new(
+        &path,
+        cfg,
+        w,
+        ReadClients::local(mock.url.clone(), local_ws().await?.1)?,
+        vec![],
+    )?);
+    let running = net.clone();
+    let task = tokio::spawn(async move { running.run().await });
+    let conn = db::open(&path)?;
+    let mut alerts = vec![];
+    for _ in 0..50 {
+        sleep(Duration::from_millis(100)).await;
+        alerts = source_alerts(&conn)?;
+        if !alerts.is_empty() {
+            break;
+        }
+    }
+    task.abort();
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    assert!(
+        alerts[0].starts_with("BSC 链校验 不可用：只读请求 HTTP 500。已持续 "),
+        "{alerts:?}"
+    );
     Ok(())
 }
 
 /// A node for the failover tests: answers as `mode` says and counts what it was asked.
 /// Modes: 0 current, 1 lagging (null headers, logs beyond its head), 2 HTTP 500, 3 rate
-/// limited, 4 another chain.
+/// limited, 4 another chain, 5 rate limited for 1 s, 6 current but its chain ID answer
+/// asks to wait 5 s, 7 rate limited for 60 s, 8 lagging and cutting log ranges short
+/// to its head without a word, as some nodes do.
 async fn node(mode: Arc<AtomicU64>, asked: Arc<Mutex<Vec<String>>>) -> Result<Mock> {
-    Mock::start(move |_, v| {
+    Mock::start_with_headers(move |_, v| {
         let method = v["method"].as_str().unwrap_or_default().to_owned();
         asked.lock().unwrap().push(method.clone());
         let mode = mode.load(SeqCst);
-        match (mode, method.as_str()) {
+        let (code, body) = match (mode, method.as_str()) {
             (2, _) => (500, json!({})),
             (3, _) => (429, json!({})),
+            (5, _) => return (429, json!({}), "Retry-After: 1\r\n"),
+            (7, _) => return (429, json!({}), "Retry-After: 60\r\n"),
             (4, "eth_chainId") => rpc(json!("0x61")),
+            (6, "eth_chainId") => return (200, rpc(json!("0x38")).1, "Retry-After: 5\r\n"),
             (_, "eth_chainId") => rpc(json!("0x38")),
-            (1, "eth_blockNumber") => rpc(json!("0x64")),
+            (1 | 8, "eth_blockNumber") => rpc(json!("0x64")),
             (_, "eth_blockNumber") => rpc(json!("0x80")),
-            (1, "eth_getBlockByNumber") => rpc(Value::Null),
+            (1 | 8, "eth_getBlockByNumber") => rpc(Value::Null),
             (_, "eth_getBlockByNumber") => rpc(block(0x7f, 7_000)),
             (1, "eth_getLogs") => (
                 200,
@@ -1166,9 +1544,25 @@ async fn node(mode: Arc<AtomicU64>, asked: Arc<Mutex<Vec<String>>>) -> Result<Mo
             ),
             (_, "eth_getLogs") => rpc(json!([])),
             _ => (400, json!({})),
-        }
+        };
+        (code, body, "")
     })
     .await
+}
+/// Two nodes for the failover tests, with their modes and what each was asked.
+type Nodes = ([Arc<AtomicU64>; 2], [Arc<Mutex<Vec<String>>>; 2], [Mock; 2]);
+async fn two_nodes(a: u64, b: u64) -> Result<(ReadClients, Nodes)> {
+    let modes = [Arc::new(AtomicU64::new(a)), Arc::new(AtomicU64::new(b))];
+    let asked = [Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![]))];
+    let mocks = [
+        node(modes[0].clone(), asked[0].clone()).await?,
+        node(modes[1].clone(), asked[1].clone()).await?,
+    ];
+    let http = ReadClients::local_nodes(
+        vec![mocks[0].url.clone(), mocks[1].url.clone()],
+        vec![local_ws().await?.1],
+    )?;
+    Ok((http, (modes, asked, mocks)))
 }
 
 #[tokio::test]
@@ -1184,9 +1578,13 @@ async fn several_rpc_nodes_hand_over_lagging_failing_and_rate_limited_requests()
     let take = |i: usize| std::mem::take(&mut *asked[i].lock().unwrap());
     let logs = json!([{"fromBlock":"0x70","toBlock":"0x7d"}]);
     // The first node lags: its error hands the request to the second, which then leads.
+    // The second gives logs only once it has shown it has the last block of the range.
     assert_eq!(http.rpc("eth_getLogs", logs.clone()).await?, json!([]));
     assert_eq!(take(0), ["eth_chainId", "eth_getLogs"]);
-    assert_eq!(take(1), ["eth_chainId", "eth_getLogs"]);
+    assert_eq!(
+        take(1),
+        ["eth_chainId", "eth_getBlockByNumber", "eth_getLogs"]
+    );
     assert_eq!(http.rpc("eth_blockNumber", json!([])).await?, "0x80");
     assert!(take(0).is_empty(), "the node that answered is asked first");
     assert_eq!(take(1), ["eth_blockNumber"]);
@@ -1217,25 +1615,122 @@ async fn several_rpc_nodes_hand_over_lagging_failing_and_rate_limited_requests()
         http.rpc("eth_blockNumber", json!([])).await.unwrap_err()
     );
     assert_eq!(e, "只读请求 HTTP 500（127.0.0.1）");
-    // A rate limited node is passed over at once while the other answers, and is not
-    // asked again, or waited for, while its limit lasts.
-    modes[0].store(3, SeqCst);
+    // A rate limited node is passed over at once while the other answers.
+    modes[0].store(5, SeqCst);
     modes[1].store(0, SeqCst);
     take(0);
     take(1);
     assert_eq!(http.rpc("eth_blockNumber", json!([])).await?, "0x80");
+    assert_eq!(take(0).len(), 1);
+    assert_eq!(take(1).len(), 1);
+    // When the other node fails, the request waits for the limit to end, which a single
+    // node does too, and asks the limited node once more.
+    modes[0].store(0, SeqCst);
     modes[1].store(2, SeqCst);
+    let started = std::time::Instant::now();
+    assert_eq!(http.rpc("eth_blockNumber", json!([])).await?, "0x80");
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_eq!(take(0), ["eth_blockNumber"]);
+    assert_eq!(take(1), ["eth_blockNumber"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn nodes_that_wait_out_a_rate_limit_are_waited_for_unless_it_is_long() -> Result<()> {
+    let (http, (modes, asked, _mocks)) = two_nodes(5, 5).await?;
+    let take = |i: usize| std::mem::take(&mut *asked[i].lock().unwrap());
+    // Both answer that they are rate limited for a second.
+    let e = format!(
+        "{:#}",
+        http.rpc("eth_blockNumber", json!([])).await.unwrap_err()
+    );
+    assert_eq!(e, "只读请求 HTTP 429（127.0.0.1）");
+    // Both wait out their limit now. The request waits for the one free first, which
+    // a single node always did, rather than fail at once and end a WebSocket session.
+    modes[0].store(0, SeqCst);
+    modes[1].store(0, SeqCst);
+    take(0);
+    take(1);
+    let started = std::time::Instant::now();
+    assert_eq!(http.rpc("eth_blockNumber", json!([])).await?, "0x80");
+    let waited = started.elapsed();
+    assert!(
+        waited > Duration::from_millis(500) && waited < Duration::from_secs(3),
+        "{waited:?}"
+    );
+    // The chain ID check that the limit cut short comes first.
+    assert_eq!(take(0), ["eth_chainId", "eth_blockNumber"]);
+    assert!(take(1).is_empty());
+    // A limit of a minute is not waited for: the caller hears of it at once, retries
+    // later, and the outage can be reported. Neither node is asked meanwhile.
+    modes[0].store(7, SeqCst);
+    modes[1].store(7, SeqCst);
+    assert!(http.rpc("eth_blockNumber", json!([])).await.is_err());
+    take(0);
+    take(1);
     let started = std::time::Instant::now();
     let e = format!(
         "{:#}",
         http.rpc("eth_blockNumber", json!([])).await.unwrap_err()
     );
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(e, "节点限流中，约 60 秒后可再请求（127.0.0.1）");
+    assert!(take(0).is_empty() && take(1).is_empty());
+    // A single node waits for a short limit too.
+    let mode = Arc::new(AtomicU64::new(5));
+    let one = node(mode.clone(), Arc::new(Mutex::new(vec![]))).await?;
+    let http = ReadClients::local(one.url.clone(), local_ws().await?.1)?;
+    let e = format!(
+        "{:#}",
+        http.rpc("eth_blockNumber", json!([])).await.unwrap_err()
+    );
+    assert_eq!(e, "只读请求 HTTP 429");
+    mode.store(0, SeqCst);
+    let started = std::time::Instant::now();
+    assert_eq!(http.rpc("eth_blockNumber", json!([])).await?, "0x80");
+    assert!(started.elapsed() > Duration::from_millis(500));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_rate_limit_from_the_chain_check_hands_the_request_on() -> Result<()> {
+    let (http, (_, asked, _mocks)) = two_nodes(6, 0).await?;
+    let started = std::time::Instant::now();
+    assert_eq!(http.rpc("eth_blockNumber", json!([])).await?, "0x80");
     assert!(
         started.elapsed() < Duration::from_secs(1),
-        "never waits for a limit"
+        "the request did not wait 5 s for the node that asked"
     );
-    assert!(e.starts_with("只读请求 HTTP 500"), "{e}");
-    assert_eq!(take(0).len(), 1, "asked once, then passed over");
+    assert_eq!(*asked[0].lock().unwrap(), ["eth_chainId"]);
+    assert_eq!(
+        *asked[1].lock().unwrap(),
+        ["eth_chainId", "eth_blockNumber"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_node_behind_the_range_never_gives_the_logs() -> Result<()> {
+    let (http, (modes, asked, _mocks)) = two_nodes(2, 8).await?;
+    let take = |i: usize| std::mem::take(&mut *asked[i].lock().unwrap());
+    let logs = json!([{"fromBlock":"0x70","toBlock":"0x7d"}]);
+    // The second node would answer with the logs up to its head, as if that were all.
+    // It is asked for the last block of the range first, and has not seen it.
+    let e = format!(
+        "{:#}",
+        http.rpc("eth_getLogs", logs.clone()).await.unwrap_err()
+    );
+    assert_eq!(e, "只读请求 HTTP 500（127.0.0.1）");
+    assert_eq!(take(1), ["eth_chainId", "eth_getBlockByNumber"]);
+    // Once it has the block, its logs are used and it leads.
+    modes[1].store(0, SeqCst);
+    assert_eq!(http.rpc("eth_getLogs", logs.clone()).await?, json!([]));
+    assert_eq!(take(1), ["eth_getBlockByNumber", "eth_getLogs"]);
+    // The leader answered the latest height, so it is not asked first.
+    take(0);
+    assert_eq!(http.rpc("eth_getLogs", logs).await?, json!([]));
+    assert_eq!(take(1), ["eth_getLogs"]);
+    assert!(take(0).is_empty());
     Ok(())
 }
 
@@ -1355,13 +1850,127 @@ async fn a_failed_websocket_session_hands_over_to_the_next_node() -> Result<()> 
 }
 
 #[test]
+fn only_a_websocket_node_that_failed_before_settling_is_left() {
+    use super::chain::next_ws_node;
+    assert_eq!(next_ws_node(0, 2, true, false), 1);
+    assert_eq!(next_ws_node(1, 2, true, false), 0);
+    assert_eq!(next_ws_node(2, 3, true, false), 0);
+    // A session that worked for a while and dropped starts again where it was.
+    assert_eq!(next_ws_node(1, 2, true, true), 1);
+    // So does one that an HTTPS or processing error ended.
+    assert_eq!(next_ws_node(0, 2, false, false), 0);
+    assert_eq!(next_ws_node(0, 1, true, false), 0);
+}
+
+/// Answers the chain ID and every subscription. Once the client is quiet, sends `push`
+/// if there is one. Returns when the client goes away.
+async fn serve_subscriptions(listener: &TcpListener, mut push: Option<Value>) -> Result<()> {
+    let mut s = upgrade(listener, false).await?;
+    loop {
+        let frame = match timeout(Duration::from_millis(300), s.next_frame()).await {
+            Ok(Ok(frame)) => frame,
+            Ok(Err(_)) => return Ok(()),
+            Err(_) => {
+                if let Some(message) = push.take() {
+                    s.send(Frame::text(message.to_string())).await?;
+                }
+                continue;
+            }
+        };
+        let req: Value = serde_json::from_slice(frame.payload())?;
+        let result = match req["method"].as_str() {
+            Some("eth_chainId") => json!("0x38"),
+            _ => json!(format!("sub{}", req["id"])),
+        };
+        s.send(Frame::text(
+            json!({"id":req["id"],"result":result}).to_string(),
+        ))
+        .await?;
+    }
+}
+
+#[tokio::test]
+async fn an_https_error_in_a_session_keeps_the_websocket_node() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let (first, first_url) = local_ws().await?;
+    let (second, second_url) = local_ws().await?;
+    let rpc = Mock::start(|_, _| (500, json!({}))).await?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("state");
+    let net = Arc::new(Network::new(
+        &path,
+        cfg,
+        w,
+        ReadClients::local_nodes(vec![rpc.url.clone()], vec![first_url, second_url])?,
+        vec![],
+    )?);
+    let running = net.clone();
+    let task = tokio::spawn(async move { running.chain_loop().await });
+    // The session subscribes, then cannot read the height over HTTPS. It is the HTTPS
+    // node that failed, so the same WebSocket node is used again.
+    let served = timeout(Duration::from_secs(5), async {
+        serve_subscriptions(&first, None).await?;
+        serve_subscriptions(&first, None).await
+    })
+    .await;
+    let second_asked = timeout(Duration::from_millis(300), second.accept()).await;
+    task.abort();
+    served??;
+    assert!(second_asked.is_err(), "the second node was never asked");
+    let conn = db::open(&path)?;
+    assert_eq!(db::get::<bool>(&conn, "health:BSC WS")?, Some(false));
+    let why = db::get::<String>(&conn, "why:BSC WS")?.unwrap();
+    assert_eq!(why, "只读请求 HTTP 500", "names no WebSocket node");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_websocket_node_that_drops_its_subscription_at_once_is_left() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let (first, first_url) = local_ws().await?;
+    let (second, second_url) = local_ws().await?;
+    let rpc = Mock::start(|_, v| match v["method"].as_str() {
+        Some("eth_blockNumber") => rpc(json!("0x10")),
+        _ => (500, json!({})),
+    })
+    .await?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("state");
+    let net = Arc::new(Network::new(
+        &path,
+        cfg,
+        w,
+        ReadClients::local_nodes(vec![rpc.url.clone()], vec![first_url, second_url])?,
+        vec![],
+    )?);
+    let running = net.clone();
+    let task = tokio::spawn(async move { running.chain_loop().await });
+    // PublicNode pushes an empty result when it drops a subscription. The node failed
+    // itself, seconds after connecting, so the next node is used.
+    let dropped = json!({"jsonrpc":"2.0","method":"eth_subscription","params":{"subscription":"sub2","result":null}});
+    let served = timeout(
+        Duration::from_secs(5),
+        serve_subscriptions(&first, Some(dropped)),
+    )
+    .await;
+    let second_asked = timeout(Duration::from_secs(5), second.accept()).await;
+    task.abort();
+    served??;
+    second_asked??;
+    let conn = db::open(&path)?;
+    let why = db::get::<String>(&conn, "why:BSC WS")?.unwrap();
+    assert_eq!(why, "订阅推送的日志无效（127.0.0.1）");
+    Ok(())
+}
+
+#[test]
 fn short_outage_counts_start_again_each_day_and_durations_read_well() -> Result<()> {
     let c = db::memory()?;
     let day = 20_803 * 86_400_000 - 8 * 3_600_000;
-    assert_eq!(brief_outage(&c, "BSC WS", day)?, 1);
-    assert_eq!(brief_outage(&c, "BSC WS", day + 86_399_999)?, 2);
-    assert_eq!(brief_outage(&c, "BSC RPC", day)?, 1);
-    assert_eq!(brief_outage(&c, "BSC WS", day + 86_400_000)?, 1);
+    assert_eq!(brief_outage(&c, "BSC WS", day, 1)?, 1);
+    assert_eq!(brief_outage(&c, "BSC WS", day + 86_399_999, 3)?, 4);
+    assert_eq!(brief_outage(&c, "BSC RPC", day, 1)?, 1);
+    assert_eq!(brief_outage(&c, "BSC WS", day + 86_400_000, 1)?, 1);
     assert_eq!(lasted(-5), "0.0 秒");
     assert_eq!(lasted(1_234), "1.2 秒");
     assert_eq!(lasted(30_000), "30 秒");

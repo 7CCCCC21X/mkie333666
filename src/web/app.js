@@ -77,7 +77,8 @@
     }
     return e;
   }
-  const put = (id, ...nodes) => $(id).replaceChildren(...nodes);
+  // Like h(), skips null, undefined and false: replaceChildren would print them as text.
+  const put = (id, ...nodes) => $(id).replaceChildren(...nodes.flat().filter((n) => n !== null && n !== undefined && n !== false).map((n) => (n instanceof Node ? n : String(n))));
   const ICON = { good: '✓', warning: '!', serious: '!', critical: '✕', neutral: '·' };
   // Status color always comes with an icon and words.
   function chip(level, label) {
@@ -86,7 +87,7 @@
   function address(addr) {
     if (typeof addr !== 'string' || !ADDRESS.test(addr)) return h('span', { class: 'mono', text: addr || '—' });
     return h('a', {
-      class: 'mono', href: 'https://bscscan.com/address/' + addr, target: '_blank',
+      class: 'mono', href: 'https://bscscan.com/address/' + encodeURIComponent(addr), target: '_blank',
       rel: 'noopener noreferrer', title: addr, text: short(addr),
     });
   }
@@ -168,7 +169,8 @@
     else pills.push(chip('critical', '常驻进程未运行'));
     if (o.emergency) pills.push(chip('critical', '紧急停止'));
     else if (o.paused) pills.push(chip('warning', '已暂停新开仓'));
-    else pills.push(chip('good', '允许开新仓'));
+    // Only the manual switches. The daily risk budget has its own meter, which can still refuse.
+    else pills.push(chip('good', '未暂停开仓'));
     if (o.reorg) pills.push(chip('critical', '链重组待核对'));
     if (o.pending) pills.push(chip('warning', '有未决订单'));
     const sources = o.sources || {};
@@ -303,12 +305,18 @@
     const parts = Object.entries(d || {}).map(([k, n]) => (names[k] || k) + ' ' + n);
     return parts.length ? parts.join('，') : '无';
   }
+  // The ledger keeps the confirmed head as {height, hash, time}.
+  function blockText(head) {
+    const height = head && typeof head === 'object' ? head.height : head;
+    if (typeof height !== 'number') return null;
+    return String(height) + (head && head.time > 0 ? '（' + when(head.time) + '）' : '');
+  }
   function renderRuntime(o) {
     const pairs = [
       ['账本', (o.live ? '实盘' : '模拟') + (o.exchange_compiled ? '，已编入交易组件' : '，未编入交易组件')],
       ['数据源', { offline: '离线', network: '联网' }[o.feed] || '尚未运行'],
       ['心跳', o.heartbeat ? o.heartbeat + '（' + ago(o.now - o.heartbeat_ms) + '）' : '无'],
-      ['最新确认区块', o.head === null || o.head === undefined ? '—' : String(o.head)],
+      ['最新确认区块', blockText(o.head) || '—'],
       ['Telegram', (o.telegram === 'enabled' ? '已启用发送' : '仅预览') + '；投递 ' + delivery(o.delivery)],
       ['观察范围', '初始钱包 ' + o.wallets + '，信号账号 ' + o.signals + '，图谱账号 ' + o.accounts + '，待复核 ' + o.candidates],
     ];
@@ -427,7 +435,8 @@
 
   // ---------- watch ----------
   function renderWatch(w) {
-    const head = w.head === null || w.head === undefined ? '' : '，截至区块 ' + w.head;
+    const block = blockText(w.head);
+    const head = block ? '，截至区块 ' + block : '';
     $('w-sub').textContent = '图谱账号 ' + w.accounts.length + ' 个，待复核 ' + w.candidates.length + ' 个，公共路径地址 ' + w.public + ' 个，合约 ' + w.contracts + ' 个，外部大额阈值 ' + usd(w.threshold) + head;
     const accounts = [...w.accounts].sort((a, b) => Number(b.signal) - Number(a.signal) || String(a.name).localeCompare(String(b.name)));
     put('w-accounts', table([
@@ -566,6 +575,7 @@
   function drawSignals() {
     const only = $('s-orders').checked;
     const rows = signalRows.filter((d) => !only || d.ordered);
+    $('s-filters').hidden = !signalRows.length;
     $('s-count').textContent = signalRows.length ? '显示 ' + rows.length + ' / ' + signalRows.length + ' 条（最新 200 条）' : '';
     put('s-recent', signalRows.length ? table([
       { label: '收到时间', cell: (d) => when(d.observed_ms) },

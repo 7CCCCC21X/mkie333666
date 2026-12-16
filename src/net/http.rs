@@ -18,6 +18,18 @@ use url::Url;
 
 /// At most this many nodes in `BSC_RPC` or in `BSC_WSS`.
 pub const MAX_NODES: usize = 4;
+/// When no node can answer at once, the longest a request waits for a rate limit to end.
+/// A longer limit fails the request at once: its caller retries later and reports the
+/// outage, rather than stalling without a word.
+const RATE_WAIT_MS: i64 = 10_000;
+/// What one node made of one request.
+enum Answer {
+    Data(Value),
+    /// A null result, as for a block that the node has not seen yet.
+    Empty,
+    /// The node waits out a rate limit until this time and was not asked.
+    Busy(i64),
+}
 /// A BSC HTTPS node, when it may be asked again after a rate limit, and whether it has
 /// shown that it serves BSC mainnet: 0 not yet, 1 yes, 2 another chain.
 struct Node {
@@ -121,6 +133,10 @@ fn backoff(res: &Response, next: &AtomicI64) {
         );
     }
 }
+/// Why a node was not asked: it waits out a rate limit for `ms` more.
+fn limited(ms: i64) -> anyhow::Error {
+    anyhow::anyhow!("节点限流中，约 {} 秒后可再请求", (ms.max(0) + 999) / 1000)
+}
 async fn payload(mut res: Response) -> Result<Value> {
     ensure!(
         res.status().is_success(),
@@ -208,11 +224,11 @@ impl ReadClients {
         super::socket::connect(self.predict_ws.clone(), true, self.key.as_ref()).await
     }
     /// Host names only. A node URL can carry an access key in its path or query.
-    /// Several nodes are listed in order, separated by commas.
+    /// Several nodes are listed in order.
     pub(crate) fn hosts(&self) -> Value {
         let rpc = self.rpc.iter().map(|n| host(&n.url)).collect::<Vec<_>>();
         let wss = self.bsc_ws.iter().map(host).collect::<Vec<_>>();
-        json!({"rpc":rpc.join(","),"wss":wss.join(","),"api":host(&self.api)})
+        json!({"rpc":rpc.join("、"),"wss":wss.join("、"),"api":host(&self.api)})
     }
     /// One HTTPS round trip to the Predict API, for the latency test. Any HTTP answer
     /// counts. Without a key the API answers 401 over the same network path.
@@ -249,9 +265,11 @@ impl ReadClients {
             .with_context(|| format!("RPC {method} 返回空或不匹配的结果"))
     }
     /// Like `rpc`, but a null result is `None`, as for a block the node has not seen yet.
-    /// With several nodes, a node that fails or answers null passes the request on.
-    /// `None` means no node had the data and at least one answered. Otherwise the first
-    /// node's error is returned, with its host name.
+    /// With several nodes, a node that fails or answers null passes the request on, and
+    /// one that waits out a rate limit is passed over. `None` means no node had the data
+    /// and at least one answered. When no node can answer now, the request waits for the
+    /// rate limit that ends first, as a single node does, if it ends within `RATE_WAIT_MS`.
+    /// Otherwise the first node's error is returned, with its host name.
     pub async fn rpc_opt(&self, method: &str, params: Value) -> Result<Option<Value>> {
         ensure!(
             matches!(
@@ -269,35 +287,35 @@ impl ReadClients {
         let count = self.rpc.len();
         let first = self.rpc_in_use.load(Ordering::Relaxed) % count;
         let (mut empty, mut failure) = (false, None::<anyhow::Error>);
+        // What became of the leader, for the log line when another node takes over.
+        let mut leader = String::new();
+        // The node whose rate limit ends first.
+        let mut soonest = None::<(i64, usize)>;
         for step in 0..count {
             let i = (first + step) % count;
-            let node = &self.rpc[i];
-            // With other nodes to ask, one waiting out a rate limit is passed over, never
-            // waited for. A single node is waited for, as before.
-            if count > 1 && node.next.load(Ordering::Relaxed) > now() {
-                failure.get_or_insert_with(|| anyhow::anyhow!("节点限流中"));
-                continue;
-            }
-            let answer = self.ask(node, method, &body).await;
-            let answer = if count > 1 {
-                answer.map_err(|e| anyhow::anyhow!("{e:#}（{}）", host(&node.url)))
-            } else {
-                answer
-            };
-            match answer {
-                Ok(Some(v)) => {
-                    if i != first {
-                        self.rpc_in_use.store(i, Ordering::Relaxed);
-                        let why = failure.as_ref().map_or_else(
-                            || format!("{} 未见数据", host(&self.rpc[first].url)),
-                            |e| format!("{e:#}"),
-                        );
-                        eprintln!("BSC RPC 改用 {}：{why}", host(&node.url));
-                    }
+            match self.answer(i, first, method, &body).await {
+                Ok(Answer::Data(v)) => {
+                    self.lead(i, first, &leader);
                     return Ok(Some(v));
                 }
-                Ok(None) => empty = true,
+                Ok(Answer::Empty) => {
+                    empty = true;
+                    if step == 0 {
+                        leader = format!("{} 未见数据", host(&self.rpc[i].url));
+                    }
+                }
+                Ok(Answer::Busy(until)) => {
+                    if soonest.is_none_or(|(t, _)| until < t) {
+                        soonest = Some((until, i));
+                    }
+                    if step == 0 {
+                        leader = format!("{} 限流中", host(&self.rpc[i].url));
+                    }
+                }
                 Err(e) => {
+                    if step == 0 {
+                        leader = format!("{e:#}");
+                    }
                     failure.get_or_insert(e);
                 }
             }
@@ -305,35 +323,104 @@ impl ReadClients {
         if empty {
             return Ok(None);
         }
-        Err(failure.unwrap_or_else(|| anyhow::anyhow!("BSC 节点请求失败")))
-    }
-    /// One JSON-RPC call to one node. With several nodes, a node answers nothing else until
-    /// it has shown that it serves BSC mainnet: data from another chain must never mix
-    /// with the others. A single node is checked once at startup by `check_chain`.
-    async fn ask(&self, node: &Node, method: &str, body: &Value) -> Result<Option<Value>> {
-        if self.rpc.len() == 1 {
-            return self.send(node, method, body).await;
+        let Some((until, i)) = soonest else {
+            return Err(failure.unwrap_or_else(|| anyhow::anyhow!("BSC 节点请求失败")));
+        };
+        let wait = until - now();
+        if wait > RATE_WAIT_MS {
+            return Err(failure.unwrap_or_else(|| self.named(i, limited(wait))));
         }
-        match node.chain.load(Ordering::Relaxed) {
-            1 => {}
-            2 => bail!("节点不是 BSC 主网，已停用"),
-            _ if method == "eth_chainId" => {}
-            _ => {
-                let id = json!({"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]});
-                let chain = self
-                    .send(node, "eth_chainId", &id)
-                    .await?
-                    .context("RPC eth_chainId 返回空或不匹配的结果")?;
-                self.settle_chain(node, &chain)?;
+        sleep(Duration::from_millis(wait.max(0) as u64)).await;
+        match self.answer(i, first, method, &body).await {
+            Ok(Answer::Data(v)) => {
+                self.lead(i, first, &leader);
+                Ok(Some(v))
+            }
+            Ok(Answer::Empty) => Ok(None),
+            Ok(Answer::Busy(until)) => {
+                Err(failure.unwrap_or_else(|| self.named(i, limited(until - now()))))
+            }
+            Err(e) => Err(failure.unwrap_or(e)),
+        }
+    }
+    /// Node `i` answered for `first`: it is asked first from now on.
+    fn lead(&self, i: usize, first: usize, why: &str) {
+        if i != first {
+            self.rpc_in_use.store(i, Ordering::Relaxed);
+            eprintln!("BSC RPC 改用 {}：{why}", host(&self.rpc[i].url));
+        }
+    }
+    /// With several nodes, an error names the node it came from.
+    fn named(&self, i: usize, e: anyhow::Error) -> anyhow::Error {
+        if self.rpc.len() > 1 {
+            anyhow::anyhow!("{e:#}（{}）", host(&self.rpc[i].url))
+        } else {
+            e
+        }
+    }
+    /// Asks node `i` once and never waits for its rate limit. A node other than the
+    /// leader `first` gives logs only once it has the last block of the range: a node
+    /// that is behind can answer with the logs it has seen so far and leave out the rest.
+    async fn answer(&self, i: usize, first: usize, method: &str, body: &Value) -> Result<Answer> {
+        let node = &self.rpc[i];
+        let to = body["params"][0].get("toBlock").filter(|_| i != first);
+        let checked = match to {
+            Some(to) if method == "eth_getLogs" => {
+                let head = json!({"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":[to,false]});
+                match self.ask(node, "eth_getBlockByNumber", &head).await {
+                    Ok(Answer::Data(_)) => None,
+                    Ok(Answer::Empty) => Some(Err(anyhow::anyhow!("节点尚未同步到所查区块"))),
+                    other => Some(other),
+                }
+            }
+            _ => None,
+        };
+        let answer = match checked {
+            Some(answer) => answer,
+            None => self.ask(node, method, body).await,
+        };
+        answer.map_err(|e| self.named(i, e))
+    }
+    /// One JSON-RPC call to one node, unless it waits out a rate limit. With several nodes,
+    /// a node answers nothing else until it has shown that it serves BSC mainnet: data
+    /// from another chain must never mix with the others. A single node is checked once
+    /// at startup by `check_chain`.
+    async fn ask(&self, node: &Node, method: &str, body: &Value) -> Result<Answer> {
+        let busy = || {
+            let until = node.next.load(Ordering::Relaxed);
+            (until > now()).then_some(Answer::Busy(until))
+        };
+        if let Some(busy) = busy() {
+            return Ok(busy);
+        }
+        let several = self.rpc.len() > 1;
+        if several {
+            match node.chain.load(Ordering::Relaxed) {
+                1 => {}
+                2 => bail!("节点不是 BSC 主网，已停用"),
+                _ if method == "eth_chainId" => {}
+                _ => {
+                    let id = json!({"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]});
+                    let chain = self
+                        .send(node, "eth_chainId", &id)
+                        .await?
+                        .context("RPC eth_chainId 返回空或不匹配的结果")?;
+                    self.settle_chain(node, &chain)?;
+                    // The check itself can bring a rate limit. It is not waited for here.
+                    if let Some(busy) = busy() {
+                        return Ok(busy);
+                    }
+                }
             }
         }
         let result = self.send(node, method, body).await?;
-        if method == "eth_chainId"
+        if several
+            && method == "eth_chainId"
             && let Some(chain) = &result
         {
             self.settle_chain(node, chain)?;
         }
-        Ok(result)
+        Ok(result.map_or(Answer::Empty, Answer::Data))
     }
     fn settle_chain(&self, node: &Node, chain: &Value) -> Result<()> {
         let id = crate::protocol::scalar(chain)
@@ -352,8 +439,8 @@ impl ReadClients {
             None => bail!("RPC eth_chainId 返回空或不匹配的结果"),
         }
     }
+    /// Sends at once. `ask` keeps a node that waits out a rate limit from being asked.
     async fn send(&self, node: &Node, method: &str, body: &Value) -> Result<Option<Value>> {
-        throttle(&node.next).await;
         let res = self
             .client
             .post(node.url.clone())

@@ -2,7 +2,7 @@
 use crate::{
     config::Config,
     db,
-    protocol::{Book, Direction, Fill, Market, Side, keccak},
+    protocol::{Book, Direction, Fill, MIN_SHARES, Market, Side, keccak},
     units::{Amount, ONE, ZERO, beijing_day, now},
 };
 use anyhow::{Context, Result, ensure};
@@ -168,7 +168,7 @@ impl Portfolio {
         )))
     }
     pub fn can_open(&self, cfg: &Config, id: &str, budget: Amount) -> Result<bool> {
-        let open = self.positions.values().filter(|p| p.qty > ZERO);
+        let open = self.positions.values().filter(|p| p.qty >= MIN_SHARES);
         let active = open.clone().count();
         let worst = open
             .clone()
@@ -185,6 +185,21 @@ impl Portfolio {
     fn realize(&mut self, cost: Amount, credit: Amount) -> Result<()> {
         self.cash = self.cash.plus(credit)?;
         self.loss = self.loss.plus(cost)?.saturating_sub(credit);
+        Ok(())
+    }
+    /// A live sell keeps five significant digits, so selling a whole position leaves a
+    /// rest behind. Under 0.01 share it can never be sold. It is booked as lost, so that
+    /// the position closes and a reversal or the next market need not wait for settlement.
+    fn write_off_leftover(&mut self, market: &str) -> Result<()> {
+        if let Some(p) = self.positions.get_mut(market)
+            && p.qty > ZERO
+            && p.qty < MIN_SHARES
+        {
+            let basis = p.basis;
+            p.qty = ZERO;
+            p.basis = ZERO;
+            self.realize(basis, ZERO)?;
+        }
         Ok(())
     }
 }
@@ -337,6 +352,10 @@ pub fn reconcile(
     if delta > ZERO {
         match intent.side {
             Side::Buy => {
+                if prev.qty == ZERO {
+                    // A ledger from before leftovers were written off can still hold one.
+                    portfolio.write_off_leftover(&intent.market)?;
+                }
                 ensure!(
                     r.cash <= intent.requested
                         && r.cash <= r.qty.ceil_ratio(intent.limit, ONE)?
@@ -389,6 +408,7 @@ pub fn reconcile(
                 p.sold = true;
                 p.seq = intent.seq;
                 portfolio.realize(cost, cash.minus(fee)?)?;
+                portfolio.write_off_leftover(&intent.market)?;
             }
         }
     }
@@ -408,10 +428,18 @@ pub fn reconcile(
             serde_json::to_string(&intent)?,
             hash
         ])?;
+    // A sell cut short by no more than a rest that was written off has nothing left to check.
+    let exited = intent.side == Side::Sell
+        && status == Status::PartialCancelled
+        && portfolio
+            .positions
+            .get(&intent.market)
+            .is_some_and(|p| p.qty == ZERO);
     if matches!(
         status,
         Status::Unknown | Status::Failed | Status::PartialCancelled
-    ) {
+    ) && !exited
+    {
         db::pause(
             c,
             hash,

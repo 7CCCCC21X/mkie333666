@@ -4,7 +4,7 @@
 //! Each run is kept in the ledger for later review.
 use super::{
     chain::{ANNOUNCED_RETRY_MS, Announced},
-    http::ReadClients,
+    http::{ReadClients, host},
     socket,
 };
 use crate::{
@@ -265,8 +265,11 @@ pub async fn run(
         "live_sent":shift(&ready,sent),
         "live_ack":p50(&api).map(|rtt|shift(&ready,sent+rtt)),
     });
+    // Only the first WebSocket node is measured. The others take over after a failure.
+    let mut nodes = http.hosts();
+    nodes["wss"] = json!(host(&http.bsc_ws[0]));
     let mut report = json!({
-        "version":1,"started_ms":started,"seconds":seconds,"nodes":http.hosts(),
+        "version":1,"started_ms":started,"seconds":seconds,"nodes":nodes,
         "api_key":http.has_api(),
         "settings":{"sell_batch_ms":cfg.sell_batch_ms,"header_wait_ms":ANNOUNCED_RETRY_MS.iter().sum::<u64>()},
         "counts":{"logs":chain.logs,"blocks":ready.len(),"header_misses":misses,"header_late":late,

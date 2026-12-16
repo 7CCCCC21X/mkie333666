@@ -1,5 +1,5 @@
 //! Durable dispatch and hash-based reconciliation. A successful POST is never a fill.
-use super::{Exchange, Submission, venue::NotSent};
+use super::{Exchange, Submission, signing::size_step, venue::NotSent};
 use crate::{
     config::Config,
     db,
@@ -158,6 +158,12 @@ fn fold(log: &Log, job: &Job, r: &mut Receipt) -> Result<()> {
         );
     }
     Ok(())
+}
+/// A finished sell that left shares the strategy meant to sell. Rounding the size to five
+/// significant digits does not count: that rest stays in the position, or is written off
+/// under 0.01 share. An order that did not fill, or a size cut by the book's depth, does.
+fn missed_exit(status: Status, requested: Amount, sent: Amount) -> bool {
+    status != Status::Filled || requested.saturating_sub(sent).0 >= size_step(requested)
 }
 fn final_state(status: &str, remote: Amount, chain: Amount, expected: Amount) -> Result<Status> {
     ensure!(chain <= remote && remote <= expected, "回报与确认份额冲突");
@@ -410,7 +416,11 @@ impl Exchange {
                 orders::reconcile(c, &cfg, &hash, Status::Cancelled, r, t)?;
                 db::put(c, "funds_ready", &false)?;
                 if current.side == Side::Sell {
-                    db::pause(c, &format!("dust:{hash}"), "退出订单未成交，暂停反手")?;
+                    db::pause(
+                        c,
+                        &format!("dust:{hash}"),
+                        "退出订单未成交，已暂停开仓，请核对剩余持仓",
+                    )?;
                 }
                 let portfolio = Portfolio::load(c, &cfg, t)?;
                 db::emit(
@@ -510,8 +520,8 @@ impl Exchange {
                 let sent = db::get::<i64>(c, &format!("transmit:{hash}"))?.unwrap_or(attempted);
                 c.execute("UPDATE decisions SET fill_us=max(0,?-coalesce(submit_us,0)) WHERE intent=?",params![(t-sent).max(0)*1000,hash])?;
                 db::put(c,"funds_ready",&false)?;
-                if current.side==Side::Sell && (status!=Status::Filled || expected.amount<current.requested){
-                    db::pause(c,&format!("dust:{hash}"),"退出有未成交份额或精度零头，暂停反手")?;
+                if current.side==Side::Sell && missed_exit(status,current.requested,expected.amount){
+                    db::pause(c,&format!("dust:{hash}"),"退出没有全部成交，已暂停开仓，请核对剩余持仓")?;
                 }
             }
             let portfolio=Portfolio::load(c,&cfg,t)?;

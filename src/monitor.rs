@@ -12,6 +12,9 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub type Balances = BTreeMap<String, Amount>;
+/// A candidate that is still not a Predict account a week after the funding that made
+/// it one is no longer asked about. New funding from a watched account adds it again.
+pub const CANDIDATE_TTL_MS: i64 = 7 * 86_400_000;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Candidate {
     pub path: Vec<Transfer>,
@@ -100,11 +103,19 @@ impl Graph {
         q.sort_by_key(|(_, c)| c.next_ms);
         q.into_iter().take(n).map(|(a, _)| a.clone()).collect()
     }
-    pub fn retry(&mut self, a: &str, time: i64) {
-        if let Some(c) = self.candidates.get_mut(a) {
-            c.attempts = c.attempts.saturating_add(1);
-            c.next_ms = time + (15_000_i64 << c.attempts.min(8)).min(3_600_000);
+    /// After a check that did not confirm `a`. Gives back the candidate if it was
+    /// dropped because its evidence is older than `CANDIDATE_TTL_MS`.
+    pub fn retry(&mut self, a: &str, time: i64) -> Option<Candidate> {
+        let c = self.candidates.get_mut(a)?;
+        if c.path
+            .last()
+            .is_none_or(|h| time - h.time > CANDIDATE_TTL_MS)
+        {
+            return self.candidates.remove(a);
         }
+        c.attempts = c.attempts.saturating_add(1);
+        c.next_ms = time + (15_000_i64 << c.attempts.min(8)).min(3_600_000);
+        None
     }
     pub fn external_above(&self, cfg: &Config) -> Balances {
         self.balances

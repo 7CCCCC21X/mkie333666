@@ -2,7 +2,7 @@ use crate::{
     config::{Config, Watchlist},
     db, matches,
     orders::{self, Intent, Portfolio, Status},
-    protocol::{Book, Direction, Fill, Log, Market, Side},
+    protocol::{Book, Direction, Fill, Log, MIN_SHARES, Market, Side},
     units::*,
 };
 use anyhow::{Result, ensure};
@@ -392,6 +392,15 @@ impl Engine {
         }
         db::put(c, &key, &target)?;
         let buy = f.side == Side::Buy;
+        // A target that has left a side no longer confirms entries on it.
+        if !buy && target.get(f.dir) < m.leftover() {
+            let vote_key = format!("votes:{}:{}", f.market, f.dir);
+            if let Some(mut votes) = db::get::<BTreeMap<String, i64>>(c, &vote_key)?
+                && votes.remove(&f.wallet).is_some()
+            {
+                db::put(c, &vote_key, &votes)?;
+            }
+        }
         // Only a sell has to know up front whether it exits our own position. A buy
         // reads the positions after crossing the trigger, which few fills ever do.
         let ours = if buy {
@@ -419,7 +428,7 @@ impl Engine {
             false
         };
         let follows = pending_entry
-            || held.is_some_and(|p| p.leader == f.wallet && p.dir == f.dir && p.qty > ZERO);
+            || held.is_some_and(|p| p.leader == f.wallet && p.dir == f.dir && p.qty >= MIN_SHARES);
         if o.history {
             if f.side == Side::Sell && follows {
                 db::pause(
@@ -501,7 +510,7 @@ impl Engine {
             {
                 return Ok(Decision::skip("暂停、过期或临近结束"));
             }
-            if target.get(f.dir.opposite()) > ZERO {
+            if target.get(f.dir.opposite()) >= m.leftover() {
                 return Ok(Decision::skip("目标双边持仓"));
             }
             let vote_key = format!("votes:{}:{}", f.market, f.dir);
@@ -518,7 +527,7 @@ impl Engine {
                 if p.leader != f.wallet || p.dir == f.dir || p.opens > cfg.reversals {
                     return Ok(Decision::skip("集群去重或反手次数已满"));
                 }
-                if !p.sold || p.qty > ZERO {
+                if !p.sold || p.qty >= MIN_SHARES {
                     return Ok(Decision::skip("旧仓未确认平仓"));
                 }
             }
@@ -548,7 +557,14 @@ impl Engine {
             // Track the desired remaining size even when one individual reduction is below the venue minimum.
             let goal_key = format!("goal:{}:{}", m.id, f.dir);
             let old_goal = db::get::<Amount>(c, &goal_key)?.unwrap_or(p.qty).min(p.qty);
-            let desired = old_goal.ratio(target.get(f.dir), before)?;
+            let left = target.get(f.dir);
+            let desired = if left < m.leftover() {
+                ZERO
+            } else {
+                old_goal.ratio(left, before)?
+            };
+            // A rest under the size minimum could never be sold later. Sell it now.
+            let desired = if desired < m.min_qty { ZERO } else { desired };
             db::put(c, &goal_key, &desired)?;
             (Some(p), p.qty.minus(desired)?, floor, reference)
         };
@@ -569,7 +585,7 @@ impl Engine {
             || (buy && q.cash < m.min_value)
             || q.fee_in_received_asset >= if buy { q.qty } else { q.cash }
         {
-            if !buy && target.get(f.dir) == ZERO {
+            if !buy && target.get(f.dir) < m.leftover() {
                 db::pause(c, &f.id, "目标已经平仓，本策略未能退出")?;
             }
             return Ok(Decision::skip("深度、限价或起订量"));

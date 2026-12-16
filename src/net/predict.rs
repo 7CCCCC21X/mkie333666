@@ -5,7 +5,7 @@ use crate::{
     db, matches,
     monitor::Graph,
     orders,
-    protocol::{Book, Direction, Market, keccak, mark, outcome_id, scalar, timestamp},
+    protocol::{Book, Direction, MIN_SHARES, Market, keccak, mark, outcome_id, scalar, timestamp},
     units::*,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -72,7 +72,6 @@ fn symbol_matches(symbol: &str, asset: &str) -> bool {
 /// The API's own minimums, the same in every market: a buy is worth at least 1 USDT
 /// and a market sell is at least 0.01 share (dev.predict.fun/trading/place-orders).
 /// Markets carry no minimum fields. A larger one, if a response ever has it, applies.
-const MIN_SHARES: Amount = Amount(SCALE / 100);
 const MIN_BUY: Amount = ONE;
 /// Rounds asked for per series: the live one, the next, and one spare for a page
 /// that still lists a round that has just ended.
@@ -697,7 +696,14 @@ impl Network {
                     if contract {
                         g.contracts.insert(a.clone());
                     }
-                    g.retry(&a, now());
+                    if let Some(old) = g.retry(&a, now()) {
+                        let why = "一周内未核实为 Predict 账号，不再复核";
+                        db::audit(
+                            c,
+                            "expired",
+                            json!({"address":a,"reason":why,"path":old.path}),
+                        )?;
+                    }
                 } else {
                     let current = db::get::<super::chain::Head>(c, "head")?.context("缺少快照")?;
                     if current.height != block {
@@ -768,6 +774,10 @@ impl Network {
                 .context("成交接口不可用")?;
             let rows = page["data"].as_array().context("成交分页格式错误")?;
             let mut all_old = !rows.is_empty();
+            // One commit per page. Rows of the page before one that fails are kept, as
+            // when each row had its own commit, and the scan fails at that row.
+            let mut batch = Vec::with_capacity(rows.len());
+            let mut stop = None;
             for row in rows {
                 let t = field(row, &["executedAt", "createdAt", "timestamp"])
                     .and_then(timestamp)
@@ -779,36 +789,47 @@ impl Network {
                 if t.is_some_and(|ms| ms < from) {
                     continue;
                 }
-                let payload = row.clone();
-                let cfg = self.cfg.clone();
-                let stamp = now();
-                if let Some(m) = market {
-                    if let Some(mid) = payload.get("marketId") {
-                        ensure!(scalar(mid)? == m.id, "成交市场字段冲突");
+                if let Some(m) = market
+                    && let Some(mid) = row.get("marketId")
+                {
+                    match scalar(mid) {
+                        Ok(mid) if mid == m.id => {}
+                        Ok(_) => stop = Some(anyhow::anyhow!("成交市场字段冲突")),
+                        Err(e) => stop = Some(e),
                     }
+                    if stop.is_some() {
+                        break;
+                    }
+                }
+                batch.push(row.clone());
+            }
+            let stamp = now();
+            match market {
+                _ if batch.is_empty() => {}
+                Some(m) => {
                     let m = m.clone();
                     let targets = target_set.clone();
+                    let (unit, grace) = (self.cfg.rest_amount_unit, self.cfg.reconcile_ms);
                     let parsed = self
                         .db
                         .atomic(move |c| {
-                            if matches::record(
-                                c,
-                                &m,
-                                &payload,
-                                &targets,
-                                cfg.rest_amount_unit,
-                                stamp,
-                                cfg.reconcile_ms,
-                            )
-                            .is_err()
-                            {
+                            for payload in &batch {
+                                // A row that cannot be mapped leaves nothing of itself behind.
+                                c.execute_batch("SAVEPOINT row")?;
+                                if matches::record(c, &m, payload, &targets, unit, stamp, grace)
+                                    .is_ok()
+                                {
+                                    c.execute_batch("RELEASE row")?;
+                                    continue;
+                                }
+                                c.execute_batch("ROLLBACK TO row; RELEASE row")?;
                                 db::lock(c, &m.id, "REST 成交腿映射不明确")?;
                                 db::raw(
                                     c,
                                     "unverified",
                                     &keccak(payload.to_string()),
                                     stamp,
-                                    &payload,
+                                    payload,
                                 )?;
                                 return Ok(false);
                             }
@@ -816,25 +837,31 @@ impl Network {
                         })
                         .await?;
                     ensure!(parsed, "成交腿字段不可验证");
-                } else {
+                }
+                None => {
                     let a = id.clone();
                     self.db
-                        .run(move |c| {
-                            let matched = std::iter::once(&payload["taker"])
-                                .chain(payload["makers"].as_array().into_iter().flatten())
-                                .any(|x| {
-                                    x["signer"]
-                                        .as_str()
-                                        .is_some_and(|s| s.eq_ignore_ascii_case(&a))
-                                });
-                            if matched {
-                                let key = keccak(format!("{a}:{payload}"));
-                                db::raw(c, "signer", &key, stamp, &payload)?;
+                        .atomic(move |c| {
+                            for payload in &batch {
+                                let matched = std::iter::once(&payload["taker"])
+                                    .chain(payload["makers"].as_array().into_iter().flatten())
+                                    .any(|x| {
+                                        x["signer"]
+                                            .as_str()
+                                            .is_some_and(|s| s.eq_ignore_ascii_case(&a))
+                                    });
+                                if matched {
+                                    let key = keccak(format!("{a}:{payload}"));
+                                    db::raw(c, "signer", &key, stamp, payload)?;
+                                }
                             }
                             Ok(())
                         })
                         .await?;
                 }
+            }
+            if let Some(e) = stop {
+                return Err(e);
             }
             if all_old {
                 break;

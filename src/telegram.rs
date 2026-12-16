@@ -21,7 +21,8 @@ pub struct Bot {
     retry_seconds: u64,
     max_attempts: u32,
     client: Client,
-    offset_key: String,
+    /// Prefix of this bot's keys in the ledger: handled commands and their replies.
+    scope: String,
 }
 #[derive(Debug)]
 pub struct Delivery {
@@ -89,6 +90,31 @@ fn secret_file(path: &Path, key: &str) -> Result<String> {
     Ok(text)
 }
 
+/// The command in a message, without the `@botname` that clients add in groups.
+/// Anything else, such as arguments or a malformed name, is not a command.
+fn command(text: &str) -> Option<&str> {
+    let text = text.trim();
+    let name = match text.split_once('@') {
+        Some((name, bot))
+            if !bot.is_empty() && bot.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') =>
+        {
+            name
+        }
+        Some(_) => return None,
+        None => text,
+    };
+    (name.len() > 1
+        && name.starts_with('/')
+        && name[1..]
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b == b'_'))
+    .then_some(name)
+}
+/// Commands already handled, kept to skip a repeat delivery after a restart.
+const SEEN_COMMANDS: usize = 1000;
+/// Shown with the other sources: false while another program takes this bot's commands.
+const POLL_HEALTH: &str = "health:Telegram 指令";
+
 impl Bot {
     pub fn load(cfg: &Config) -> Result<Self> {
         let send = match env::var("TELEGRAM_SEND").unwrap_or_default().as_str() {
@@ -137,7 +163,7 @@ impl Bot {
             "Telegram Token 格式无效"
         );
         self.base = format!("https://api.telegram.org/bot{token}");
-        self.offset_key = format!("tg_offset:{bot_id}");
+        self.scope = format!("tg_cmd:{bot_id}");
         Ok(())
     }
     /// Read only recent /start and /status requests. Do not advance the cursor, configure
@@ -160,8 +186,10 @@ impl Bot {
         let mut rows = vec![];
         for update in data.as_array().into_iter().flatten().rev() {
             let m = &update["message"];
-            if !matches!(m["text"].as_str(), Some("/start" | "/status"))
-                || m["from"]["is_bot"] == true
+            if !matches!(
+                m["text"].as_str().and_then(command),
+                Some("/start" | "/status")
+            ) || m["from"]["is_bot"] == true
                 || m.get("forward_origin").is_some()
                 || m.get("sender_chat").is_some()
             {
@@ -181,7 +209,7 @@ impl Bot {
             chats: vec![],
             users: vec![],
             poll: false,
-            offset_key: "preview".into(),
+            scope: "preview".into(),
             retry_seconds: cfg.telegram_retry_seconds,
             max_attempts: cfg.telegram_max_attempts,
             client: Client::builder()
@@ -333,43 +361,48 @@ impl Bot {
         }
     }
     pub fn handle(&self, db: &mut Connection, update: &Value) -> Result<bool> {
-        let Some(id) = update["update_id"].as_i64() else {
+        let m = &update["message"];
+        let (Some(chat), Some(message), Some(user), Some(text)) = (
+            m["chat"]["id"].as_i64(),
+            m["message_id"].as_i64(),
+            m["from"]["id"].as_i64(),
+            m["text"].as_str(),
+        ) else {
             return Ok(false);
         };
+        if !self.poll
+            || !self.chats.contains(&chat)
+            || !self.users.contains(&user)
+            || m["from"]["is_bot"] == true
+            || m.get("sender_chat").is_some()
+            || m.get("forward_origin").is_some()
+        {
+            return Ok(false);
+        }
+        let action = match command(text) {
+            Some("/status") => None,
+            Some("/pause" | "/stop_open") => Some((Control::Pause, "已暂停新开仓，仍可按策略减仓")),
+            Some("/emergency") => Some((Control::Emergency, "紧急停止，已冻结全部自动动作")),
+            _ => return Ok(false),
+        };
         db::write(db, |c| {
-            if id < db::get(c, &self.offset_key)?.unwrap_or(0) {
+            // A repeat delivery is recognised by the message, whose id never repeats
+            // within a chat. Update ids may restart lower after a quiet week.
+            let seen_key = format!("{}:seen", self.scope);
+            let mut seen = db::get::<Vec<(i64, i64)>>(c, &seen_key)?.unwrap_or_default();
+            if seen.contains(&(chat, message)) {
                 return Ok(false);
             }
-            db::put(c, &self.offset_key, &id.saturating_add(1))?;
-            let m = &update["message"];
-            let (Some(chat), Some(user), Some(text)) = (
-                m["chat"]["id"].as_i64(),
-                m["from"]["id"].as_i64(),
-                m["text"].as_str(),
-            ) else {
-                return Ok(false);
-            };
-            if !self.poll
-                || !self.chats.contains(&chat)
-                || !self.users.contains(&user)
-                || m["from"]["is_bot"] == true
-                || m.get("sender_chat").is_some()
-                || m.get("forward_origin").is_some()
-            {
-                return Ok(false);
-            }
-            let command = text.trim();
-            let reply = match command {
-                "/status" => "当前状态",
-                "/pause" | "/stop_open" => {
-                    db::control(c, Control::Pause)?;
-                    "已暂停新开仓，仍可按策略减仓"
+            seen.push((chat, message));
+            let extra = seen.len().saturating_sub(SEEN_COMMANDS);
+            seen.drain(..extra);
+            db::put(c, &seen_key, &seen)?;
+            let reply = match action {
+                None => "当前状态",
+                Some((control, reply)) => {
+                    db::control(c, control)?;
+                    reply
                 }
-                "/emergency" => {
-                    db::control(c, Control::Emergency)?;
-                    "紧急停止，已冻结全部自动动作"
-                }
-                _ => return Ok(false),
             };
             let summary =
                 db::get::<String>(c, "portfolio_summary")?.unwrap_or_else(|| "暂无策略持仓".into());
@@ -382,7 +415,7 @@ impl Bot {
                 db::flag(c, "pause")?,
                 db::flag(c, "emergency")?
             );
-            let key = format!("{}:{id}", self.offset_key);
+            let key = format!("{}:{chat}:{message}", self.scope);
             // Reply only to the chat issuing the command.
             if db::emit(c, &key, "机器人状态", now(), &report)? {
                 c.execute(
@@ -396,21 +429,51 @@ impl Bot {
     pub async fn run_commands(&self, path: &Path) -> Result<()> {
         ensure!(self.poll, "Telegram 指令没有启用");
         let mut c = db::open(path)?;
+        // An offset confirms every update below it, and Telegram then deletes them. Kept
+        // between batches, it would also delete an update whose id restarted below it.
+        // So it is sent once, to confirm the batch just handled, and then dropped.
+        let mut confirm: Option<i64> = None;
+        let mut conflict = false;
         loop {
-            let offset = db::get::<i64>(&c, &self.offset_key)?.unwrap_or(0);
-            match self
-                .call(
-                    "getUpdates",
-                    json!({"offset":offset,"timeout":8,"allowed_updates":["message"]}),
-                )
-                .await
-            {
+            let mut ask = json!({"timeout":8,"allowed_updates":["message"]});
+            if let Some(offset) = confirm {
+                ask["offset"] = json!(offset);
+            }
+            match self.call("getUpdates", ask).await {
                 Ok(Value::Array(items)) => {
+                    if conflict {
+                        conflict = false;
+                        db::write(&mut c, |c| db::put(c, POLL_HEALTH, &true))?;
+                    }
+                    confirm = items
+                        .iter()
+                        .filter_map(|u| u["update_id"].as_i64())
+                        .max()
+                        .map(|id| id.saturating_add(1));
                     for update in items {
                         self.handle(&mut c, &update)?;
                     }
                 }
                 Err(SendResult::Retry(delay, _)) => sleep(Duration::from_secs(delay.max(3))).await,
+                Err(SendResult::Rejected(409)) => {
+                    // Another program polls this token, or a webhook is set. A /pause or
+                    // /emergency can then reach that program instead of this one.
+                    conflict = true;
+                    db::write(&mut c, |c| {
+                        db::put(c, POLL_HEALTH, &false)?;
+                        let t = now();
+                        // One alert an hour while it lasts.
+                        db::emit(
+                            c,
+                            &format!("tg_conflict:{}", t / 3_600_000),
+                            "机器人状态",
+                            t,
+                            "Telegram 指令冲突：另一个程序正在用同一个机器人接收指令，/pause 和 /emergency 可能被它收走。请只让一个服务接收指令，例如停止模拟服务。",
+                        )?;
+                        Ok(())
+                    })?;
+                    sleep(Duration::from_secs(3)).await
+                }
                 _ => {
                     eprintln!("Telegram 指令轮询失败，请检查 Bot 配置");
                     sleep(Duration::from_secs(30)).await
@@ -476,10 +539,16 @@ mod tests {
         bot.users = vec![7];
         bot.chats = vec![-17, 42];
         bot.poll = true;
-        bot.offset_key = "tg_offset:local".into();
+        bot.scope = "tg_cmd:local".into();
         Ok(bot)
     }
     async fn server(
+        responses: Vec<(u16, Value)>,
+    ) -> Result<(String, tokio::task::JoinHandle<Vec<Value>>)> {
+        api_server("sendmessage", responses).await
+    }
+    async fn api_server(
+        method: &'static str,
         responses: Vec<(u16, Value)>,
     ) -> Result<(String, tokio::task::JoinHandle<Vec<Value>>)> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
@@ -498,7 +567,7 @@ mod tests {
                         let headers = std::str::from_utf8(&data[..end])
                             .unwrap()
                             .to_ascii_lowercase();
-                        assert!(headers.starts_with("post /local/sendmessage "));
+                        assert!(headers.starts_with(&format!("post /local/{method} ")));
                         let n: usize = headers
                             .lines()
                             .find_map(|h| h.strip_prefix("content-length: "))
@@ -578,11 +647,11 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn command_authorization_and_offset_are_atomic() -> Result<()> {
+    fn command_authorization_and_repeat_check_are_atomic() -> Result<()> {
         let mut c = db::memory()?;
         let bot = test_bot()?;
         bot.install(&c)?;
-        let msg = |id: i64, user: i64, chat: i64, text: &str| json!({"update_id":id,"message":{"chat":{"id":chat},"from":{"id":user},"text":text}});
+        let msg = |id: i64, user: i64, chat: i64, text: &str| json!({"update_id":id,"message":{"message_id":id,"chat":{"id":chat},"from":{"id":user},"text":text}});
         assert!(!bot.handle(&mut c, &msg(1, 7, 123, "/emergency"))?);
         assert!(!bot.handle(&mut c, &msg(2, 77, 42, "/emergency"))?);
         assert!(!bot.handle(&mut c, &msg(3, 7, 42, "/live"))?);
@@ -601,6 +670,104 @@ mod tests {
                 .get::<_, i64>(0))?,
             0
         );
+        Ok(())
+    }
+    #[test]
+    fn commands_survive_an_update_id_restart_and_accept_the_bot_name() -> Result<()> {
+        let mut c = db::memory()?;
+        let bot = test_bot()?;
+        bot.install(&c)?;
+        let msg = |update: i64, message: i64, text: &str| json!({"update_id":update,"message":{"message_id":message,"chat":{"id":42},"from":{"id":7},"text":text}});
+        assert!(bot.handle(&mut c, &msg(900_000_000, 10, "/status"))?);
+        // A week without updates: Telegram restarts update ids at a random lower number.
+        assert!(bot.handle(&mut c, &msg(5, 11, "/pause@Predict_Bot"))?);
+        assert!(db::flag(&c, "pause")?);
+        // The same message delivered again after a restart is not run twice.
+        assert!(!bot.handle(&mut c, &msg(900_000_000, 10, "/status"))?);
+        assert!(!bot.handle(&mut c, &msg(6, 11, "/pause@Predict_Bot"))?);
+        for text in [
+            "/emergency now",
+            "/emergency@",
+            "/emergency@bad-name",
+            "/Emergency",
+            "emergency",
+        ] {
+            assert!(!bot.handle(&mut c, &msg(7, 12, text))?, "{text}");
+        }
+        assert!(!db::flag(&c, "emergency")?);
+        assert!(bot.handle(&mut c, &msg(8, 13, " /emergency@Predict_Bot "))?);
+        assert!(db::flag(&c, "emergency")?);
+        assert_eq!(db::notifications(&c)?, json!({"queued":3}));
+        let found = Bot::chat_summary(&json!([
+            {"update_id":1,"message":{"message_id":1,"chat":{"id":42},"from":{"id":7},"text":"/start@Predict_Bot","date":1}}
+        ]));
+        assert_eq!(found["candidates"][0]["chat_id"], 42);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn a_second_program_polling_the_same_bot_raises_an_alert() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("commands.sqlite");
+        let mut bot = test_bot()?;
+        let conflict = (
+            409,
+            json!({"ok":false,"error_code":409,"description":"Conflict"}),
+        );
+        let empty = (200, json!({"ok":true,"result":[]}));
+        let (base, task) = api_server(
+            "getupdates",
+            vec![conflict.clone(), conflict, empty.clone(), empty],
+        )
+        .await?;
+        bot.base = base;
+        bot.install(&db::open(&path)?)?;
+        let polling = tokio::spawn(async move { bot.run_commands(&path).await });
+        tokio::time::timeout(Duration::from_secs(20), task).await??;
+        polling.abort();
+        let c = db::open(tmp.path().join("commands.sqlite"))?;
+        // Two conflicts within the hour raise one alert, and polling recovers after.
+        let alerts: Vec<String> = c
+            .prepare("SELECT body FROM alerts WHERE id LIKE 'tg_conflict:%'")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert_eq!(alerts.len(), 1);
+        assert!(alerts[0].contains("指令冲突"));
+        assert_eq!(db::get::<bool>(&c, POLL_HEALTH)?, Some(true));
+        Ok(())
+    }
+    #[tokio::test]
+    async fn polling_confirms_each_batch_once_and_then_drops_the_offset() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("commands.sqlite");
+        let mut bot = test_bot()?;
+        let update = |update: i64, message: i64, text: &str| json!({"update_id":update,"message":{"message_id":message,"chat":{"id":42},"from":{"id":7},"text":text}});
+        let batch = |items: Vec<Value>| (200, json!({"ok":true,"result":items}));
+        let (base, task) = api_server(
+            "getupdates",
+            vec![
+                batch(vec![update(50, 1, "/status"), update(51, 2, "/status")]),
+                batch(vec![]),
+                // After a quiet week the next update id is random and may be lower.
+                batch(vec![update(3, 3, "/pause")]),
+                batch(vec![]),
+            ],
+        )
+        .await?;
+        bot.base = base;
+        bot.install(&db::open(&path)?)?;
+        let polling = tokio::spawn(async move { bot.run_commands(&path).await });
+        let asked = tokio::time::timeout(Duration::from_secs(20), task).await??;
+        polling.abort();
+        let offsets: Vec<Value> = asked.iter().map(|a| a["offset"].clone()).collect();
+        assert_eq!(offsets, [Value::Null, json!(52), Value::Null, json!(4)]);
+        assert!(
+            asked
+                .iter()
+                .all(|a| a["allowed_updates"] == json!(["message"]))
+        );
+        let c = db::open(tmp.path().join("commands.sqlite"))?;
+        assert!(db::flag(&c, "pause")?);
+        assert_eq!(db::notifications(&c)?, json!({"queued":3}));
         Ok(())
     }
 }

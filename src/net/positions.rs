@@ -15,7 +15,11 @@ use std::{collections::BTreeMap, time::Duration};
 use tokio::time::sleep;
 
 pub(super) fn conditional_tokens(m: &Market) -> &'static str {
-    match (m.is_yield_bearing, m.is_neg_risk) {
+    tokens_for(m.is_yield_bearing, m.is_neg_risk)
+}
+/// The conditional token contract of a market type.
+pub(super) fn tokens_for(yield_bearing: bool, neg_risk: bool) -> &'static str {
+    match (yield_bearing, neg_risk) {
         (false, _) => "0x22da1810b194ca018378464a58f6ac2b10c9d244",
         (true, false) => "0x9400f8ad57e9e0f352345935d6d3175975eb1d9f",
         (true, true) => "0xf64b0b318aaf83bd9071110af24d24445719a07f",

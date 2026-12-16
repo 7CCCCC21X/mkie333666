@@ -6,7 +6,7 @@ use predict_cluster::{
     protocol::{Transfer, keccak},
     units::{Amount, ZERO, hex},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn wallet(i: u32) -> String {
     format!("0x{i:040x}")
@@ -213,5 +213,72 @@ fn public_sender_limit_uses_unique_recipients_across_confirmed_ranges_and_restar
     assert!(g.public.contains(source));
     assert!(g.candidates.is_empty());
     assert!(w.live_allowlist.is_empty());
+    Ok(())
+}
+#[test]
+fn live_allowlist_comes_from_the_file_or_the_setting_never_both() -> Result<()> {
+    let file = "watchlist.json";
+    // Paper never reads the setting, and live never assumes a list.
+    assert!(
+        Watchlist::checked_with(file, false, Some("all"))?
+            .live_allowlist
+            .is_empty()
+    );
+    for setting in [None, Some(""), Some("  ")] {
+        assert!(Watchlist::checked_with(file, true, setting).is_err());
+    }
+    if !cfg!(feature = "exchange") {
+        assert!(Watchlist::checked_with(file, true, Some("all")).is_err());
+        return Ok(());
+    }
+    let all = Watchlist::checked_with(file, true, Some(" all "))?;
+    assert_eq!(all.live_allowlist.len(), 12);
+    assert_eq!(
+        all.live_allowlist.iter().cloned().collect::<BTreeSet<_>>(),
+        all.signals()
+    );
+    let (a, b) = (&all.live_allowlist[0], &all.live_allowlist[5]);
+    let two = Watchlist::checked_with(
+        file,
+        true,
+        Some(&format!(" 0x{} ,{b}", a[2..].to_uppercase())),
+    )?;
+    assert_eq!(two.live_allowlist, [a.clone(), b.clone()]);
+    let outside = all
+        .accounts
+        .iter()
+        .find(|x| !x.paper_signal)
+        .map(|x| x.address.clone())
+        .unwrap();
+    for bad in [
+        format!("{a},{a}"),
+        format!("{a},"),
+        outside,
+        "All".to_owned(),
+        "0x1234".to_owned(),
+    ] {
+        assert!(
+            Watchlist::checked_with(file, true, Some(&bad)).is_err(),
+            "{bad}"
+        );
+    }
+    // A list in the file and a setting at the same time is refused.
+    let dir = tempfile::tempdir()?;
+    let listed = dir.path().join("watchlist.json");
+    let text = std::fs::read_to_string(file)?;
+    assert_eq!(text.matches(r#""live_allowlist": []"#).count(), 1);
+    std::fs::write(
+        &listed,
+        text.replace(
+            r#""live_allowlist": []"#,
+            &format!(r#""live_allowlist": ["{a}"]"#),
+        ),
+    )?;
+    assert_eq!(
+        Watchlist::checked_with(&listed, true, None)?.live_allowlist,
+        std::slice::from_ref(a)
+    );
+    assert!(Watchlist::checked_with(&listed, true, Some("all")).is_err());
+    assert!(Watchlist::checked_with(&listed, false, None).is_err());
     Ok(())
 }

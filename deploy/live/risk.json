@@ -1,0 +1,21 @@
+{
+  "capital": "50",
+  "maxOrder": "5",
+  "maxMarket": "10",
+  "maxMarkets": 1,
+  "loss": "10",
+  "trigger": "500",
+  "fixed": "5",
+  "ratio": "0",
+  "chase": "0.01",
+  "maxPrice": "0.99",
+  "sellSlip": "0.03",
+  "expiry": 3000,
+  "bookAge": 1000,
+  "cutoff": 20000,
+  "reversals": 1,
+  "windowMs": 3000,
+  "sellBatchMs": 50,
+  "confirmations": 1,
+  "confirmMs": 3000
+}

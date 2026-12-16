@@ -185,6 +185,53 @@ fn buys_sells_and_one_reversal_symmetrically_with_manual_position_untouched() ->
     Ok(())
 }
 #[test]
+fn an_account_taken_off_the_list_is_still_followed_out_of_our_position() -> Result<()> {
+    let mut s = Sim::new()?;
+    assert_eq!(s.apply(s.f(1, 0, U, Buy, "1000"))?, "BUY");
+    // Account 12 is watched but never a signal.
+    assert_eq!(s.apply(s.f(2, 12, U, Buy, "1000"))?, "仅观察");
+    let held = s.p()?.positions[&s.m.id].qty;
+    // Account 0 leaves the list while our position after it is still open.
+    let mut w = s.w.clone();
+    w.accounts[0].paper_signal = false;
+    s.e = Engine::new(&s.e.cfg, &w);
+    assert_eq!(s.apply(s.f(3, 0, U, Sell, "500"))?, "SELL");
+    assert_eq!(s.p()?.positions[&s.m.id].qty, held.ratio(ONE, a("2"))?);
+    // An exit by an account we did not follow means nothing to us.
+    assert_eq!(s.apply(s.f(4, 12, U, Sell, "500"))?, "仅观察");
+    assert_eq!(s.apply(s.f(5, 0, U, Sell, "500"))?, "SELL");
+    assert_eq!(s.p()?.positions[&s.m.id].qty, ZERO);
+    // With nothing left to exit, the account opens nothing new.
+    assert_eq!(s.apply(s.f(6, 0, U, Buy, "1000"))?, "仅观察");
+    Ok(())
+}
+#[test]
+fn a_changed_capital_moves_the_cash_and_cannot_drop_below_open_positions() -> Result<()> {
+    let mut s = Sim::new()?;
+    let start = s.e.cfg.cash;
+    assert_eq!(Portfolio::adopt_capital(&s.c, &s.e.cfg, s.t)?, None);
+    assert_eq!(s.apply(s.f(1, 0, U, Buy, "1000"))?, "BUY");
+    let p = s.p()?;
+    let used = start.minus(p.cash)?;
+    assert!(used > ZERO);
+    // Raised by 10: ten more to spend.
+    s.e.cfg.cash = start.plus(a("10"))?;
+    assert!(Portfolio::adopt_capital(&s.c, &s.e.cfg, s.t)?.is_some());
+    assert_eq!(s.p()?.cash, p.cash.plus(a("10"))?);
+    assert_eq!(Portfolio::adopt_capital(&s.c, &s.e.cfg, s.t)?, None);
+    // Lowered to exactly what the position uses: nothing left to spend.
+    s.e.cfg.cash = used;
+    assert!(Portfolio::adopt_capital(&s.c, &s.e.cfg, s.t)?.is_some());
+    assert_eq!(s.p()?.cash, ZERO);
+    // Lower than that is refused and changes nothing.
+    s.e.cfg.cash = used.minus(a("0.01"))?;
+    let err = Portfolio::adopt_capital(&s.c, &s.e.cfg, s.t).unwrap_err();
+    assert!(err.to_string().contains("持仓还占用着这部分资金"), "{err}");
+    assert_eq!(s.p()?.cash, ZERO);
+    assert_eq!(db::get::<Amount>(&s.c, "capital")?, Some(used));
+    Ok(())
+}
+#[test]
 fn never_reverse_on_partial_exit_or_dual_position() -> Result<()> {
     let mut s = Sim::new()?;
     s.apply(s.f(1, 0, U, Buy, "1000"))?;

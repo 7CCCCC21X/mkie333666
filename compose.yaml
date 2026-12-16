@@ -12,7 +12,9 @@ services:
       TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
       TELEGRAM_USER_IDS: ${TELEGRAM_USER_IDS:-}
       TELEGRAM_SEND: ${TELEGRAM_SEND:-no}
-      TELEGRAM_POLL: ${TELEGRAM_POLL:-no}
+      # Its own switch: with live trading on the same bot, only the live service may take
+      # /pause and /emergency. Telegram hands each command to one of the programs polling.
+      TELEGRAM_POLL: ${PAPER_TELEGRAM_POLL:-no}
     volumes:
       - bot-data:/data
       - ./config.json:/app/config.json:ro
@@ -43,5 +45,54 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+  # Live trading, only when started by name: sudo bash live.sh start
+  # Its own image (built with the exchange feature) and its own ledger volume. The key,
+  # the risk limits and nothing else come from /etc/predict-live, which only root reads.
+  # The container runs as root without any capability, so a root-only key file is
+  # readable inside and by no other account on this machine.
+  live:
+    build:
+      context: .
+      args:
+        FEATURES: exchange
+    profiles: [live]
+    restart: unless-stopped
+    user: "0:0"
+    environment:
+      MODE: live
+      FEED: network
+      DATA_DIR: /live
+      EXECUTION_KEY_FILE: /run/predict-live/key
+      LIVE_RISK_FILE: /run/predict-live/risk.json
+      EXECUTION_KIND: ${EXECUTION_KIND:-}
+      EXECUTION_ADDRESS: ${EXECUTION_ADDRESS:-}
+      LIVE_CONFIRM: ${LIVE_CONFIRM:-}
+      LIVE_ALLOWLIST: ${LIVE_ALLOWLIST:-}
+      BSC_RPC: ${BSC_RPC:-}
+      BSC_WSS: ${BSC_WSS:-}
+      PREDICT_API_KEY: ${PREDICT_API_KEY:-}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      TELEGRAM_USER_IDS: ${TELEGRAM_USER_IDS:-}
+      TELEGRAM_SEND: ${TELEGRAM_SEND:-no}
+      TELEGRAM_POLL: ${TELEGRAM_POLL:-no}
+    volumes:
+      - live-data:/live
+      - /etc/predict-live:/run/predict-live:ro
+      - ./config.json:/app/config.json:ro
+      - ./markets.json:/app/markets.json:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # A crash must not write the process memory, which holds the key, to a core file.
+    ulimits:
+      core: 0
+    healthcheck:
+      test: ["CMD", "predict-cluster", "health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
 volumes:
   bot-data:
+  live-data:

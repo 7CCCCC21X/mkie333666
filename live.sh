@@ -1,0 +1,265 @@
+#!/usr/bin/env bash
+# 实盘管理（Docker Compose）。在项目目录执行 sudo bash live.sh 加一个动作，不需要任何带横线的参数：
+#   setup      首次设置：钱包、私钥（隐藏输入）、跟随名单、风控，可接着设置 Telegram
+#   telegram   设置或更换 Telegram 机器人
+#   check      只读预检：私钥、钱包类型、余额、授权和交易所登录，不下单
+#   start      预检通过后启动实盘，同时停止模拟盘
+#   status     查看状态              logs       查看最近日志
+#   pause      暂停新开仓            emergency  紧急停止
+#   resume     解除暂停              stop       停止实盘进程
+#   update     拉取新代码并重新编译两个镜像
+#
+# 私钥只写入 /etc/predict-live/key，仅 root 可读，不进 .env、命令行参数、日志或 Git。
+# 其余设置写入项目的 .env，保持原所有者，权限 600。
+set -euo pipefail
+cd "$(dirname "$0")"
+
+SECRETS=/etc/predict-live
+ENV_FILE=.env
+PUBLIC_RPC=https://bsc-rpc.publicnode.com
+PUBLIC_WSS=wss://bsc-rpc.publicnode.com
+
+say() { printf '%s\n' "$*"; }
+die() {
+  printf '错误：%s\n' "$*" >&2
+  exit 1
+}
+compose() { docker compose "$@"; }
+running() { [ -n "$(compose ps --status running -q "$1" 2>/dev/null)" ]; }
+
+[ "$(id -u)" = 0 ] || die "请加 sudo 运行：sudo bash live.sh ${1:-setup}"
+command -v docker >/dev/null || die "没有找到 docker"
+
+# The last value of KEY in .env, without surrounding quotes.
+env_get() {
+  [ -f "$ENV_FILE" ] || return 0
+  sed -n "s/^$1=//p" "$ENV_FILE" | tail -n 1 | sed 's/^"\(.*\)"$/\1/'
+}
+# Replace KEY in .env. The new file keeps the owner and is readable by the owner only.
+env_set() {
+  local key=$1 value=$2 tmp
+  case $value in
+  *[[:space:]\$\"\'\`\\#]*) die "$key 含有不支持的字符" ;;
+  esac
+  [ "$(env_get "$key")" != "$value" ] || return 0
+  tmp=$(mktemp "$ENV_FILE.XXXXXX")
+  grep -v "^$key=" "$ENV_FILE" >"$tmp" || true
+  printf '%s=%s\n' "$key" "$value" >>"$tmp"
+  chown --reference="$ENV_FILE" "$tmp"
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$ENV_FILE"
+}
+ensure_env() {
+  if [ ! -f "$ENV_FILE" ]; then
+    install -m 600 -o "${SUDO_UID:-0}" -g "${SUDO_GID:-0}" .env.example "$ENV_FILE"
+    say "已从 .env.example 新建 .env"
+  fi
+  chmod 600 "$ENV_FILE"
+}
+# Read one line without echoing it. The value never appears in a command line.
+ask_secret() {
+  local __value
+  IFS= read -rs -p "$1" __value || true
+  printf '\n' >&2
+  printf -v "$2" '%s' "${__value//[[:space:]]/}"
+}
+ask() {
+  local __value
+  IFS= read -r -p "$1" __value || true
+  printf -v "$2" '%s' "${__value//[[:space:]]/}"
+}
+
+nodes_and_api() {
+  if [ -z "$(env_get BSC_RPC)" ]; then
+    env_set BSC_RPC "$PUBLIC_RPC"
+    say "BSC_RPC 未设置，已使用公开节点 $PUBLIC_RPC"
+  fi
+  if [ -z "$(env_get BSC_WSS)" ]; then
+    env_set BSC_WSS "$PUBLIC_WSS"
+    say "BSC_WSS 未设置，已使用公开节点 $PUBLIC_WSS"
+  fi
+  env_set FEED network
+  if [ -z "$(env_get PREDICT_API_KEY)" ]; then
+    local api
+    ask_secret "请输入 Predict API Key（输入时不显示，粘贴后按回车）：" api
+    [ -n "$api" ] || die "API Key 为空"
+    env_set PREDICT_API_KEY "$api"
+    api=''
+    say "API Key 已写入 .env"
+  fi
+}
+
+setup() {
+  ensure_env
+  nodes_and_api
+  say ""
+  say "【1/4】钱包类型"
+  say "  1 = Predict 账户：在 predict.fun 网页上的账户地址（充值地址），私钥是登录用钱包（如 MetaMask）的私钥"
+  say "  2 = 普通钱包：账户地址就是这把私钥自己的地址"
+  local choice kind address key list last4 kind_name
+  ask "请输入 1 或 2：" choice
+  case $choice in
+  1) kind=predict kind_name="Predict 账户" ;;
+  2) kind=eoa kind_name="普通钱包" ;;
+  *) die "只能输入 1 或 2，没有改动" ;;
+  esac
+  ask "请输入下单的账户地址（0x 开头，42 位）：" address
+  address=${address,,}
+  [[ $address =~ ^0x[0-9a-f]{40}$ ]] || die "地址格式不对，没有改动"
+
+  say ""
+  say "【2/4】签名私钥"
+  if [ -f "$SECRETS/key" ]; then
+    local replace
+    ask "已有私钥文件。输入 yes 替换，直接回车保留原文件：" replace
+    [ "$replace" = yes ] || say "保留原私钥文件"
+    [ "$replace" = yes ] || key=keep
+  fi
+  if [ "${key:-}" != keep ]; then
+    ask_secret "请粘贴私钥（输入时不显示，按回车结束）：" key
+    key=${key#0x}
+    key=${key#0X}
+    [[ $key =~ ^[0-9a-fA-F]{64}$ ]] || die "私钥应为 64 位十六进制，没有改动"
+  fi
+
+  say ""
+  say "【3/4】跟随哪些账号"
+  ask "直接回车 = 全部 12 个信号账号（和模拟盘相同）；或输入地址，用逗号分隔：" list
+  list=${list,,}
+  [ -n "$list" ] || list=all
+  [[ $list == all || $list =~ ^0x[0-9a-f]{40}(,0x[0-9a-f]{40})*$ ]] || die "地址格式不对，没有改动"
+
+  say ""
+  say "【4/4】风控"
+  if [ -f "$SECRETS/risk.json" ]; then
+    say "沿用已有的 $SECRETS/risk.json："
+    cat "$SECRETS/risk.json"
+  else
+    say "将使用保守的初始风控（单位 USDT）：本金上限 50，单笔 5，单场 10，同时 1 场，当日亏损 10 后停止开仓"
+    say "以后可用 sudo nano $SECRETS/risk.json 修改，改完执行 sudo bash live.sh start 生效"
+  fi
+
+  say ""
+  say "即将用真实资金下单："
+  say "  钱包：$address（$kind_name）"
+  say "  跟随：$([ "$list" = all ] && echo '全部 12 个信号账号' || echo "$list")"
+  ask "确认请输入钱包地址的最后 4 位：" last4
+  [ "${last4,,}" = "${address: -4}" ] || die "未确认，没有改动"
+
+  install -d -m 700 -o root -g root "$SECRETS"
+  if [ "$key" != keep ]; then
+    (
+      umask 077
+      printf '0x%s\n' "$key" >"$SECRETS/key.new"
+    )
+    mv -f "$SECRETS/key.new" "$SECRETS/key"
+  fi
+  key=''
+  if [ ! -f "$SECRETS/risk.json" ]; then
+    install -m 600 -o root -g root deploy/live/risk.json "$SECRETS/risk.json"
+  fi
+  env_set EXECUTION_KIND "$kind"
+  env_set EXECUTION_ADDRESS "$address"
+  env_set LIVE_ALLOWLIST "$list"
+  env_set LIVE_CONFIRM "I_ACCEPT_REAL_ORDERS_FOR_$address"
+  say ""
+  say "已保存。私钥在 $SECRETS/key（仅 root 可读），其余设置在 .env。"
+  if [ -z "$(env_get TELEGRAM_BOT_TOKEN)" ]; then
+    local tg
+    ask "现在设置 Telegram 提醒和远程暂停吗？输入 y 设置，直接回车跳过：" tg
+    [ "$tg" != y ] || telegram
+  fi
+  say ""
+  say "下一步：sudo bash live.sh check（第一次会先编译实盘镜像，约 10 到 20 分钟）"
+}
+
+telegram() {
+  ensure_env
+  if running live; then
+    die "实盘正在运行，会和设置过程抢 Telegram 消息。请先 sudo bash live.sh stop，设置完再 start"
+  fi
+  say "1. 在 Telegram 里找 @BotFather，发送 /newbot，按提示起名，最后它会给出一串令牌"
+  say "   （形如 123456789:AA...）。已有机器人可以继续用它的令牌。"
+  local token
+  ask_secret "2. 请粘贴机器人令牌（输入时不显示）：" token
+  [[ $token =~ ^[0-9]+:[A-Za-z0-9_-]{20,}$ ]] || die "令牌格式不对，没有改动"
+  env_set TELEGRAM_BOT_TOKEN "$token"
+  token=''
+  say "3. 在 Telegram 里打开你的机器人，点开始或发送 /start。"
+  read -r -p "   发完后回到这里按回车：" _ || true
+  local out chats users n chat user pick
+  out=$(compose run --rm -T bot tg-chats) || die "查询失败：请核对令牌，并确认没有别的程序在用这个机器人"
+  mapfile -t chats < <(printf '%s\n' "$out" | grep -oE '"chat_id": -?[0-9]+' | grep -oE '[-]?[0-9]+$')
+  mapfile -t users < <(printf '%s\n' "$out" | grep -oE '"user_id": [0-9]+' | grep -oE '[0-9]+$')
+  n=${#chats[@]}
+  [ "$n" -gt 0 ] && [ "$n" = "${#users[@]}" ] ||
+    die "没有收到 /start。请确认是发给这个机器人的，然后重试：sudo bash live.sh telegram"
+  if [ "$n" = 1 ]; then
+    chat=${chats[0]} user=${users[0]}
+    ask "找到聊天 $chat（用户 $user）。直接回车确认，输入 n 取消：" pick
+    [ -z "$pick" ] || die "已取消"
+  else
+    for i in "${!chats[@]}"; do say "  $((i + 1)) = 聊天 ${chats[$i]}，用户 ${users[$i]}"; done
+    ask "请输入要用的序号：" pick
+    [[ $pick =~ ^[0-9]+$ ]] && [ "$pick" -ge 1 ] && [ "$pick" -le "$n" ] || die "序号不对"
+    chat=${chats[$((pick - 1))]} user=${users[$((pick - 1))]}
+  fi
+  env_set TELEGRAM_CHAT_ID "$chat"
+  env_set TELEGRAM_USER_IDS "$user"
+  env_set TELEGRAM_SEND yes
+  env_set TELEGRAM_POLL yes
+  say "4. 发送一条测试消息……"
+  compose run --rm -T bot tg-test >/dev/null || die "测试消息没有发出，请检查网络和令牌"
+  say "已发送，请在 Telegram 里查看。实盘启动后可在 Telegram 发送 /status、/pause、/emergency。"
+  say "只有实盘接收指令。每条消息开头的【实盘】或【模拟】表示是哪一边发的。"
+}
+
+check() {
+  say "预检中（只读，不会下单）……"
+  compose run --rm -T live live-check
+}
+
+start() {
+  [ -f "$SECRETS/key" ] || die "还没有设置，请先 sudo bash live.sh setup"
+  check || die "预检没有通过，请按上面 problems 里的提示处理后再试"
+  if running bot; then
+    compose stop bot
+    say "已停止模拟盘，避免和实盘抢公开节点的额度"
+  fi
+  compose up -d --wait --wait-timeout 120 live || die "实盘没有正常启动，请执行 sudo bash live.sh logs 查看原因"
+  say "实盘已启动。以后更新请用 sudo bash live.sh update。"
+  say "不要再执行不带服务名的 docker compose up -d，那会把模拟盘也启动起来。"
+  cli status
+}
+
+# Run a command in the live container, or in a one-off one when it is stopped.
+cli() {
+  if running live; then
+    compose exec -T live predict-cluster "$@"
+  else
+    compose run --rm -T live "$@"
+  fi
+}
+
+update() {
+  local user=${SUDO_USER:-root}
+  runuser -u "$user" -- git pull --ff-only
+  compose build bot
+  compose build live
+  say "已更新。实盘运行中的话，执行 sudo bash live.sh start 换上新版本（会先预检）"
+}
+
+case ${1:-} in
+setup) setup ;;
+telegram) telegram ;;
+check) check ;;
+start) start ;;
+stop) compose stop live ;;
+status | pause | emergency | resume) cli "$1" ;;
+logs) compose logs --tail 100 live ;;
+update) update ;;
+*)
+  sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+  exit 1
+  ;;
+esac

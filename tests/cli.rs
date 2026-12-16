@@ -230,3 +230,133 @@ fn latency_test_needs_both_nodes_and_never_prints_their_addresses() -> Result<()
     assert!(!out.status.success());
     Ok(())
 }
+#[test]
+fn live_check_refuses_paper_and_bad_key_files_before_any_network_call() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let out = bot(dir.path()).arg("live-check").output()?;
+    assert!(!out.status.success());
+    assert!(String::from_utf8(out.stderr)?.contains("实盘预检需要"));
+    let secrets = tempfile::tempdir()?;
+    let key = secrets.path().join("key");
+    let value = format!("0x{}", "4f".repeat(32));
+    std::fs::write(&key, format!("{value}\n"))?;
+    std::fs::copy("deploy/live/risk.json", secrets.path().join("risk.json"))?;
+    let wallet = "0x1111111111111111111111111111111111111111";
+    let live = || {
+        let mut cmd = bot(dir.path());
+        cmd.env("MODE", "live")
+            .env("FEED", "network")
+            .env("EXECUTION_KIND", "eoa")
+            .env("EXECUTION_ADDRESS", wallet)
+            .env("EXECUTION_KEY_FILE", &key)
+            .env("LIVE_CONFIRM", format!("I_ACCEPT_REAL_ORDERS_FOR_{wallet}"))
+            .env("LIVE_RISK_FILE", secrets.path().join("risk.json"))
+            .env("LIVE_ALLOWLIST", "all")
+            // Unreachable on purpose: every case below has to stop before the network.
+            .env("BSC_RPC", "https://127.0.0.1:9/")
+            .env("BSC_WSS", "wss://127.0.0.1:9/")
+            .env("PREDICT_API_KEY", "local-only")
+            .arg("live-check");
+        cmd
+    };
+    let mut cases = vec![];
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644))?;
+        cases.push(("执行密钥文件仅可由所有者读取", live().output()?));
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600))?;
+    }
+    // The key belongs to another address than the plain wallet named.
+    cases.push(("签名者与执行钱包类型不匹配", live().output()?));
+    for (expected, out) in cases {
+        let err = String::from_utf8(out.stderr)?;
+        if cfg!(feature = "exchange") {
+            assert!(err.contains(expected), "{err}");
+        } else {
+            assert!(err.contains("不支持该运行模式"), "{err}");
+        }
+        assert!(!out.status.success() && !err.contains(&value[2..]));
+    }
+    assert!(dir.path().read_dir()?.next().is_none());
+    Ok(())
+}
+#[test]
+fn live_kill_switch_and_health_work_when_the_risk_file_no_longer_loads() -> Result<()> {
+    use predict_cluster::{db, units::now};
+    let dir = tempfile::tempdir()?;
+    let secrets = tempfile::tempdir()?;
+    let risk = secrets.path().join("risk.json");
+    std::fs::copy("deploy/live/risk.json", &risk)?;
+    let wallet = "0x1111111111111111111111111111111111111111";
+    let live = |arg: &str| {
+        bot(dir.path())
+            .env("MODE", "live")
+            .env("FEED", "network")
+            .env("EXECUTION_ADDRESS", wallet)
+            .env("LIVE_CONFIRM", format!("I_ACCEPT_REAL_ORDERS_FOR_{wallet}"))
+            .env("LIVE_RISK_FILE", &risk)
+            .env("LIVE_ALLOWLIST", "all")
+            .arg(arg)
+            .output()
+    };
+    if !cfg!(feature = "exchange") {
+        let out = live("pause")?;
+        assert!(!out.status.success());
+        assert!(String::from_utf8(out.stderr)?.contains("不支持该运行模式"));
+        return Ok(());
+    }
+    // No live ledger yet: nothing to stop, and nothing is created.
+    let out = live("pause")?;
+    assert!(String::from_utf8(out.stderr)?.contains("未初始化实盘账本"));
+    assert!(!out.status.success() && dir.path().read_dir()?.next().is_none());
+    let path = dir.path().join("predict-rust-live.sqlite");
+    {
+        let c = db::open(&path)?;
+        db::put(&c, "live", &true)?;
+        db::put(&c, "executor", wallet)?;
+        db::put(&c, "heartbeat", &now())?;
+    }
+    // Every setting loads: the usual full status.
+    let out = live("pause")?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(
+        (report["mode"].as_str(), report["paused"].as_bool()),
+        (Some("live"), Some(true))
+    );
+    assert!(report["portfolio"].is_object());
+    // The risk file is edited by hand while the bot keeps trading with the old one.
+    std::fs::write(&risk, "{\"capital\":")?;
+    for arg in ["status", "resume"] {
+        let out = live(arg)?;
+        assert!(!out.status.success(), "{arg} must still need every setting");
+    }
+    let out = live("emergency")?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8(out.stderr)?.contains("已紧急停止"));
+    let report: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(report["emergency"], true);
+    assert!(live("health")?.status.success());
+    let c = db::open(&path)?;
+    assert!(db::flag(&c, "pause")? && db::flag(&c, "emergency")?);
+    let bodies = c
+        .prepare("SELECT kind,body FROM alerts WHERE id LIKE 'control:%' ORDER BY rowid")?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies[0].0 == "暂停新开仓" && bodies[0].1.contains("策略现金"));
+    assert!(bodies[1].0 == "紧急停止" && bodies[1].1.contains("无法读取"));
+    // A stopped process fails the health check whatever the settings.
+    db::put(&c, "heartbeat", &0)?;
+    assert!(!live("health")?.status.success());
+    Ok(())
+}

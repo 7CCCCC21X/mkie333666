@@ -34,7 +34,30 @@ docker compose exec -T bot predict-cluster status
 
 `replay` 只在内存中执行，不接触服务数据库、网络和 Token。`tg-test` 默认仅在终端显示中文预览。常驻进程默认是 `FEED=offline`，可查询状态和演练风控。尚未联网时，确认区块和真实余额显示为空，初始 100 U 为模拟资金。看到心跳只表示进程在运行。
 
+## 实盘（Docker Compose）
+
+实盘使用单独的 `live` 服务：镜像带下单功能，账本放在单独的数据卷，私钥只存在本机的 `/etc/predict-live/key`，仅 root 可读。普通的 `docker compose up -d` 不会启动它。所有操作都通过 `live.sh` 完成，不需要输入带横线的参数。
+
+```sh
+sudo bash live.sh setup      # 钱包、私钥（隐藏输入）、跟随名单、风控，可接着设置 Telegram
+sudo bash live.sh check      # 只读预检，不下单
+sudo bash live.sh start      # 预检通过后启动实盘，同时停止模拟盘
+sudo bash live.sh status     # 另有 pause、emergency、resume、stop、logs
+sudo bash live.sh update     # 拉取新代码并重新编译两个镜像
+```
+
+- **预检**：核对私钥文件、钱包类型、USDT 余额是否不低于单笔上限、交易合约的 USDT 额度和份额授权、交易所登录，以及有没有未成交挂单。Predict 账户还会核对链上签名人。授权只核对当前 BTC 场次用到的交易合约。程序不会替你授权或转账，缺授权时请用这个钱包在 Predict 网页完成一次交易授权。
+- **写入的内容**：`setup` 要求输入钱包地址最后 4 位确认，之后才写入任何文件。私钥不进 `.env`、命令行参数、日志或 Git。其余设置写入 `.env`：`EXECUTION_KIND`、`EXECUTION_ADDRESS`、`LIVE_ALLOWLIST`、`LIVE_CONFIRM`。`LIVE_ALLOWLIST` 为 `all` 表示全部 12 个信号账号，也可以填用逗号分隔的地址。
+- **风控**：`/etc/predict-live/risk.json` 初始取自 `deploy/live/risk.json`：本金上限 50 U、单笔 5 U、单场 10 U、同时 1 场，当日亏损 10 U 后停止开仓。修改后执行 `sudo bash live.sh start` 生效。改本金上限时，策略现金按差额增减，不能调到低于持仓已占用的资金。实盘还要求 `config.json` 里至少 2 个确认区块、订单核对时限不超过 120 秒。字段说明见[交易适配器说明](docs/exchange.md)。
+- **Telegram**：Telegram 只把每条指令交给一个正在接收的程序，所以只让实盘接收。模拟盘的指令开关是单独的 `PAPER_TELEGRAM_POLL`，默认关闭。若另有程序在用同一个机器人接收指令，实盘会发“指令冲突”提醒。每条消息开头的【实盘】或【模拟】表示来源。
+- **停止开仓**：`pause`、`emergency` 和健康检查只读写实盘账本，风控文件或其他设置写错时也能用。`resume` 和 `start` 仍要求全部设置有效。
+- **订单状态**：订单因限流、连不上交易所等原因根本没有发出时，直接作废并暂停开仓。已经发出但交易所查不到的订单，等链上确认区块超过订单签名的有效期且没有成交后作废。链上有成交但交易所查不到的，保持“未知”并暂停，等你核对。
+- **停止模拟盘**：`start` 会先停止模拟盘，避免两边同时占用公开节点的额度。之后请用 `live.sh update` 更新，不要执行不带服务名的 `docker compose up -d`，它会把模拟盘也启动起来。
+- **尚未验证**：实盘下单路径还没有在真实撮合服务上跑过。建议使用只放小额资金的专用钱包，先观察几天。
+
 ## 配置 Telegram
+
+实盘用户可以直接运行 `sudo bash live.sh telegram`，按提示完成下面的步骤。
 
 1. 在 Telegram 中找到官方 **@BotFather**，执行 `/newbot` 创建机器人。将 Token 保存到部署机器的本地秘密存储。不要把它写进 Git、终端命令或聊天记录。
 2. 若本地还没有 `.env`，执行下方命令并用编辑器填写 `TELEGRAM_BOT_TOKEN`。已有配置请直接编辑，保留已有值。
@@ -49,7 +72,7 @@ docker compose exec -T bot predict-cluster status
    docker compose run --rm bot tg-chats
    ```
 
-4. 核对 ID 后将 `TELEGRAM_CHAT_ID` 设为允许接收提醒的数字 ID，多个用逗号隔开，群 ID 保留负号。将 `TELEGRAM_SEND` 改为 `yes`。如需远程控制，再设置 `TELEGRAM_POLL=yes` 和数字用户白名单 `TELEGRAM_USER_IDS`。只需提醒时保持轮询关闭。
+4. 核对 ID 后将 `TELEGRAM_CHAT_ID` 设为允许接收提醒的数字 ID，多个用逗号隔开，群 ID 保留负号。将 `TELEGRAM_SEND` 改为 `yes`。如需远程控制，再设置数字用户白名单 `TELEGRAM_USER_IDS`，并打开指令轮询：Compose 的模拟盘用 `PAPER_TELEGRAM_POLL=yes`，实盘和其他运行方式用 `TELEGRAM_POLL=yes`。只需提醒时保持轮询关闭。同一个机器人只让一个程序接收指令。
 5. 以下第一条命令会在开启发送后向白名单发出一条**真实测试消息**。第二条会重新加载配置。
 
    ```sh
@@ -61,11 +84,11 @@ Telegram 在模拟模式下也能独立工作。要收到新资金和新成交�
 
 | Telegram 指令 | 权限与作用 |
 | --- | --- |
-| `/status` | 查询数据源、确认高度、暂停状态和模拟仓位 |
+| `/status` | 查询数据源、确认高度、暂停状态和策略仓位 |
 | `/pause`、`/stop_open` | 只暂停开仓，保留风控减仓 |
-| `/emergency` | 冻结全部模拟动作并报告剩余仓位 |
+| `/emergency` | 冻结全部自动动作并报告剩余仓位 |
 
-只有用户和聊天同时在白名单内的直接消息才有效。没有远程恢复、开启实盘、导出凭据或资金操作。通知按事件和聊天分别持久化，收到 429 时遵守 retry_after，网络错误退避重试，永久错误标为 failed。紧急停止、余额和新号提醒优先于常规成交。若远端已收到消息但响应丢失，Telegram 无法保证严格只送达一次。
+群里带机器人名的写法（如 `/pause@机器人名`）同样有效。只有用户和聊天同时在白名单内的直接消息才有效。没有远程恢复、开启实盘、导出凭据或资金操作。通知按事件和聊天分别持久化，收到 429 时遵守 retry_after，网络错误退避重试，永久错误标为 failed。紧急停止、余额和新号提醒优先于常规成交。若远端已收到消息但响应丢失，Telegram 无法保证严格只送达一次。
 
 **历史快照提醒示例**
 

@@ -1,6 +1,6 @@
 # 交易适配器与接口核验记录
 
-本次交付是模拟版。默认的 Rust 二进制、Compose 镜像和 Google Cloud 压缩包均不包含认证签名与交易请求代码。用 `status` 检查 `exchange_compiled=false`、`live=false` 与 `mode=paper`。交易所接口和费率尚未通过当前生产服务核验，请保持模拟。
+默认的 Rust 二进制、Compose 的 `bot` 镜像和 Google Cloud 压缩包均不包含认证签名与交易请求代码，用 `status` 可看到 `exchange_compiled=false`、`live=false` 与 `mode=paper`。只有 Compose 的 `live` 服务会单独编译下单功能，用法见 README 的“实盘（Docker Compose）”。交易所接口和费率尚未通过当前生产服务核验。
 
 ## 核验范围
 
@@ -33,13 +33,14 @@ cargo build --locked --offline --release --features exchange --target-dir target
 
 ## 本地启用条件
 
-仅供本人日后完成生产核验及风险审查后使用。这里不附实盘参数示例、私钥或一键实盘脚本。不要向聊天、Git、日志、命令历史或 Telegram 提供任何凭据。Google Cloud 模拟服务没有切换入口。
+推荐使用 Docker Compose 的 `live` 服务和 `live.sh`，它会替你完成下面各项，私钥通过隐藏输入写入仅 root 可读的文件。仓库只附带保守的初始风控文件 `deploy/live/risk.json`，不附私钥。不要向聊天、Git、日志、命令历史或 Telegram 提供任何凭据。Google Cloud 模拟服务没有切换入口。手动运行时须满足以下条件。
 
-1. 在独立受控主机和数据目录中使用单独编译的 `target/exchange/release/predict-cluster`。为 `--watchlist` 传入单独维护的本地名单，`live_allowlist` 只允许初始 12 个策略账号中的明确子集。自动发现的账号永远无权限。保留原始空白名单。
+1. 在独立受控主机和数据目录中使用单独编译的 `target/exchange/release/predict-cluster`。跟随名单只允许初始 12 个策略账号中的明确子集，有两种写法，只能选一种：在单独维护的本地名单里填写 `live_allowlist` 并通过 `--watchlist` 传入；或者设置 `LIVE_ALLOWLIST`，取值 `all` 表示全部 12 个信号账号，也可以填用逗号分隔的地址。自动发现的账号永远无权限。
 2. 使用受限的本地环境文件设置 `EXECUTION_ADDRESS`、`EXECUTION_KIND`（eoa 或 predict）和 `EXECUTION_KEY_FILE`。最后一项只接受本机受保护的文件路径，文件须为普通文件且仅所有人可读写。执行钱包不能是目标、资金路径或公共合约地址。Predict Account 会核对 ECDSA 验证器中的实际所有者。
 3. 将 `LIVE_RISK_FILE` 设为独立的风控 JSON 文件路径，全部字段必须提供，不能直接使用模拟配置。以下表格列出单位。实盘启用前应单独评估本金、费用、最坏亏损与可承受风险。
 4. 必须配置 HTTPS 的 `BSC_RPC`、WSS 的 `BSC_WSS`、`PREDICT_API_KEY` 或相应的 `_FILE` 路径。最后由本人明确选择 `FEED=network`、`MODE=live`，并将 `LIVE_CONFIRM` 设置为 `I_ACCEPT_REAL_ORDERS_FOR_` 后拼接完整小写执行地址。任何缺项都会拒绝初始化或阻断发送。
-5. 由本人自行选择启动 `run`。查看 `status`、`pause`、`emergency`、`resume` 时使用相同模式、配置、名单和数据目录。实盘独立使用 `predict-rust-live.sqlite`，绑定执行地址，不复用模拟账本。
+5. 先运行 `live-check` 做只读预检。它核对私钥文件、钱包类型和签名人、USDT 余额、当前场次所用交易合约的额度与份额授权、交易所登录和未成交挂单，不签链上交易，不下单。全部通过才返回成功。
+6. 由本人自行选择启动 `run`。查看 `status`、`pause`、`emergency`、`resume` 时使用相同模式、配置、名单和数据目录。实盘独立使用 `predict-rust-live.sqlite`，绑定执行地址，不复用模拟账本。
 
 | 风控文件必填字段 | 类型与单位 |
 | --- | --- |

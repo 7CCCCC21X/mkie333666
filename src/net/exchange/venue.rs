@@ -27,6 +27,18 @@ const RENEW_MARGIN_MS: i64 = 90_000;
 /// but never a token younger than this, so that short-lived tokens do not renew in a loop.
 const RENEW_MIN_AGE_MS: i64 = 30_000;
 
+/// The request failed before any byte of it left this process: refused locally, or no
+/// connection could be opened. The venue cannot hold an order that failed this way.
+/// Every other failure of a submission leaves the order unknown.
+#[derive(Debug)]
+pub(super) struct NotSent(pub &'static str);
+impl std::fmt::Display for NotSent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for NotSent {}
+
 #[derive(Clone)]
 pub(super) struct Session {
     pub token: Zeroizing<String>,
@@ -72,13 +84,20 @@ impl Venue {
     pub fn local(signer: Signer, base: Url) -> Result<Self> {
         Self::build(signer, base, "offline-only")
     }
+    /// What a 429 does to the next request.
+    #[cfg(test)]
+    pub fn back_off_until(&self, time: i64) {
+        self.wait_until.store(time, Ordering::Release);
+    }
     /// No transport retries for side-effecting requests. Rate limits also block new orders.
     async fn request(&self, path: &str, data: Option<Value>, token: Option<&str>) -> Result<Value> {
-        ensure!(
-            now() >= self.wait_until.load(Ordering::Acquire),
-            "交易接口退避中"
-        );
-        let url = self.base.join(path)?;
+        if now() < self.wait_until.load(Ordering::Acquire) {
+            return Err(NotSent("交易接口退避中").into());
+        }
+        let url = self
+            .base
+            .join(path)
+            .map_err(|_| NotSent("交易接口路径无效"))?;
         let mut req = if let Some(body) = data {
             self.client.post(url).json(&body)
         } else {
@@ -92,7 +111,15 @@ impl Venue {
             .timeout(Duration::from_secs(4))
             .send()
             .await
-            .map_err(|_| anyhow::anyhow!("交易请求未确认"))?;
+            .map_err(|e| {
+                // A connect error means DNS, TCP, TLS or the proxy failed before a
+                // connection existed, so no part of the request was written.
+                if e.is_connect() {
+                    anyhow::Error::new(NotSent("交易接口无法连接"))
+                } else {
+                    anyhow::anyhow!("交易请求未确认")
+                }
+            })?;
         let code = res.status().as_u16();
         let delay = res
             .headers()
@@ -224,11 +251,19 @@ impl Venue {
             .await?;
         Ok(open.as_array().is_some_and(Vec::is_empty))
     }
+    /// Every refusal before `request` sends the body is `NotSent`.
     pub async fn submit(&self, plan: &Plan, expires: i64, session: &Session) -> Result<()> {
-        ensure!(session.expires > now() + 5000, "会话即将失效");
-        let expected = plan.hash()?;
-        let body = self.signer.order(plan)?;
-        ensure!(now() <= expires, "请求前信号已过期");
+        if session.expires <= now() + 5000 {
+            return Err(NotSent("会话即将失效").into());
+        }
+        let expected = plan.hash().map_err(|_| NotSent("订单哈希无效"))?;
+        let body = self
+            .signer
+            .order(plan)
+            .map_err(|_| NotSent("订单签名失败"))?;
+        if now() > expires {
+            return Err(NotSent("请求前信号已过期").into());
+        }
         let d = self
             .request("orders", Some(body), Some(&session.token))
             .await?;
@@ -298,6 +333,42 @@ mod tests {
         let mut slot = venue.slot();
         let s = slot.as_mut().unwrap();
         (s.expires, s.obtained) = (now() + left, now() - age);
+    }
+
+    #[tokio::test]
+    async fn only_a_request_that_never_left_counts_as_not_sent() -> Result<()> {
+        let not_sent = |r: Result<Value>| r.is_err_and(|e| e.downcast_ref::<NotSent>().is_some());
+        // Nothing listens on this port: the connection is refused before any byte is sent.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+        let venue = Venue::local(
+            Signer::ephemeral(false)?,
+            format!("http://{closed}/v1/").parse()?,
+        )?;
+        assert!(not_sent(
+            venue.request("orders", Some(json!({})), Some("t")).await
+        ));
+        // A connection that opens and then closes may have carried the order: unknown.
+        let open = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = open.local_addr()?;
+        let server = tokio::spawn(async move {
+            while let Ok((mut s, _)) = open.accept().await {
+                let mut buf = [0u8; 64];
+                let _ = tokio::io::AsyncReadExt::read(&mut s, &mut buf).await;
+            }
+        });
+        let venue = Venue::local(
+            Signer::ephemeral(false)?,
+            format!("http://{address}/v1/").parse()?,
+        )?;
+        let sent = venue.request("orders", Some(json!({})), Some("t")).await;
+        assert!(sent.is_err() && !not_sent(sent));
+        // A rate limit holds every request back before it is built.
+        venue.back_off_until(now() + 60_000);
+        assert!(not_sent(
+            venue.request("orders", Some(json!({})), Some("t")).await
+        ));
+        server.abort();
+        Ok(())
     }
 
     #[tokio::test]

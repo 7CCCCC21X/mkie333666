@@ -285,7 +285,9 @@
       if (k.startsWith('health:')) {
         const name = k.slice(7);
         const why = typeof o.sources['why:' + name] === 'string' ? '：' + o.sources['why:' + name] : '';
-        items.push(h('li', null, v === true ? chip('good', name + ' 正常') : chip('critical', name + ' 不可用' + why)));
+        const brief = o.sources['brief:' + name];
+        const back = typeof brief === 'number' && brief > 0 ? '（今日短暂中断 ' + brief + ' 次，已自动恢复）' : '';
+        items.push(h('li', null, v === true ? chip('good', name + ' 正常' + back) : chip('critical', name + ' 不可用' + why)));
       } else if (k.startsWith('lock:') && v === true) {
         items.push(h('li', null, chip('serious', '市场 ' + k.slice(5) + ' 已冻结')));
       }

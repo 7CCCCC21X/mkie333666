@@ -82,7 +82,7 @@ bash google-cloud.sh alerts
 
 执行 `bash google-cloud.sh shell` 进入机器。用 `sudoedit /etc/predict-paper/bot.env` 在本地编辑。不要将密钥写进命令、部署包、仓库、实例元数据或聊天。该文件默认仅 root 可读，按 systemd EnvironmentFile 语法填写，不使用 export。
 
-- 只读监控需设置 `FEED=network`、`BSC_RPC`、`BSC_WSS` 和 `PREDICT_API_KEY`，节点需支持历史读取与日志订阅。保持 `MODE=paper`。
+- 只读监控需设置 `FEED=network`、`BSC_RPC`、`BSC_WSS` 和 `PREDICT_API_KEY`，节点需支持历史读取与日志订阅。两个节点变量各可填 1 至 4 个地址，用英文逗号分隔，第一个出错时自动改用下一个。保持 `MODE=paper`。
 - 在 Telegram 的 @BotFather 创建机器人，向其发送 /start，先填写 `TELEGRAM_BOT_TOKEN`。在轮询关闭时运行 `sudo predictctl tg-chats` 查询最近的聊天和用户 ID，核对后填写 `TELEGRAM_CHAT_ID`。该查询不会发送任何消息。设置 `TELEGRAM_SEND=yes` 后会实际发送新提醒。多个聊天 ID 用逗号分隔。若启用控制指令，还需填写数字用户白名单 `TELEGRAM_USER_IDS` 并设 `TELEGRAM_POLL=yes`。不需要控制时保持关闭。
 - `sudoedit /etc/predict-paper/config.json` 调整风控与提醒。`markets.json` 为经核实的场次映射。详见仓库中文 README。执行 `sudo predictctl restart`，再看 `sudo predictctl status` 和 `sudo predictctl logs`。检查数据源状态、已确认高度和提醒投递结果，不能只看心跳。
 

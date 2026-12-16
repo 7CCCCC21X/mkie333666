@@ -664,7 +664,7 @@ async fn wss_fill_followed_by_confirmed_logs_executes_once_and_detects_reorg() -
         Ok::<_, anyhow::Error>(())
     });
     assert!(
-        timeout(Duration::from_secs(8), net.chain_session())
+        timeout(Duration::from_secs(8), net.chain_session(0))
             .await?
             .is_err()
     );
@@ -1014,7 +1014,9 @@ async fn discovery_follows_the_series_and_says_why_nothing_is_live() -> Result<(
 
 #[tokio::test]
 async fn health_reasons_are_kept_shown_and_cleared() -> Result<()> {
-    let (cfg, w) = settings()?;
+    let (mut cfg, w) = settings()?;
+    // Zero alerts every outage at once, as before the grace period existed.
+    cfg.health_alert_ms = 0;
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("state");
     let net = Network::new(
@@ -1051,6 +1053,319 @@ async fn health_reasons_are_kept_shown_and_cleared() -> Result<()> {
     let all = alerts(&conn)?;
     assert_eq!(all.len(), 2);
     assert!(all[1].contains("市场发现 已恢复"), "{all:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn short_outages_are_counted_and_long_ones_alerted_once() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let grace = cfg.health_alert_ms;
+    assert_eq!(grace, 30_000);
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("state");
+    let net = Network::new(
+        &path,
+        cfg.clone(),
+        w.clone(),
+        ReadClients::local("http://127.0.0.1/".parse()?, local_ws().await?.1)?,
+        vec![],
+    )?;
+    let conn = db::open(&path)?;
+    let alerts = |c: &rusqlite::Connection| -> Result<Vec<String>> {
+        let mut q = c.prepare("SELECT body FROM alerts WHERE kind='数据源状态' ORDER BY rowid")?;
+        Ok(q.query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    };
+    let since = |c: &rusqlite::Connection| -> Result<i64> {
+        Ok(
+            db::get::<Value>(c, "outage:BSC WS")?.context("没有记下中断")?["since"]
+                .as_i64()
+                .unwrap(),
+        )
+    };
+    net.health("BSC WS", true).await?;
+    // Down and back within the grace period: no alert, one short outage today.
+    net.health_of("BSC WS", Err("Connection is closed".into()))
+        .await?;
+    let status = crate::report::status(&conn, &cfg, &w)?;
+    assert_eq!(status["sources"]["health:BSC WS"], false);
+    assert_eq!(status["sources"]["why:BSC WS"], "Connection is closed");
+    net.health("BSC WS", true).await?;
+    assert!(alerts(&conn)?.is_empty());
+    assert!(db::get::<Value>(&conn, "outage:BSC WS")?.is_none());
+    let status = crate::report::status(&conn, &cfg, &w)?;
+    assert_eq!(status["sources"]["health:BSC WS"], true);
+    assert_eq!(status["sources"]["brief:BSC WS"], 1);
+    // Down long enough: one alert when the grace period is over, one when it is back.
+    net.health_of("BSC WS", Err("invalid type: null".into()))
+        .await?;
+    let t = since(&conn)?;
+    assert_eq!(overdue_outages(&conn, grace, t + grace - 1)?, 0);
+    assert!(alerts(&conn)?.is_empty());
+    assert_eq!(overdue_outages(&conn, grace, t + grace)?, 1);
+    assert_eq!(overdue_outages(&conn, grace, t + grace * 2)?, 0);
+    let all = alerts(&conn)?;
+    assert_eq!(all.len(), 1);
+    assert!(
+        all[0].contains("BSC WS 不可用：invalid type: null。已持续 30 秒，等待退避重试"),
+        "{all:?}"
+    );
+    net.health("BSC WS", true).await?;
+    let all = alerts(&conn)?;
+    assert_eq!(all.len(), 2);
+    assert!(all[1].contains("BSC WS 已恢复，中断 "), "{all:?}");
+    let status = crate::report::status(&conn, &cfg, &w)?;
+    assert_eq!(
+        status["sources"]["brief:BSC WS"], 1,
+        "an alerted outage is not short"
+    );
+    // An outage that ended before the check, and a record left behind by a source
+    // that is up again, are never alerted.
+    net.health_of("BSC RPC", Err("RPC eth_getLogs 错误 -32602".into()))
+        .await?;
+    net.health("BSC RPC", true).await?;
+    db::put(
+        &conn,
+        "outage:持仓核对",
+        &json!({"since": 0, "alerted": false}),
+    )?;
+    db::put(&conn, "health:持仓核对", &true)?;
+    assert_eq!(overdue_outages(&conn, grace, now() + grace * 10)?, 0);
+    assert!(db::get::<Value>(&conn, "outage:持仓核对")?.is_none());
+    assert_eq!(alerts(&conn)?.len(), 2);
+    // A source that starts out down is alerted after the grace period too.
+    net.health("Predict 只读凭证", false).await?;
+    let t = db::get::<Value>(&conn, "outage:Predict 只读凭证")?.unwrap()["since"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(overdue_outages(&conn, grace, t + grace)?, 1);
+    assert!(alerts(&conn)?[2].contains("Predict 只读凭证 不可用，已持续 30 秒"));
+    Ok(())
+}
+
+/// A node for the failover tests: answers as `mode` says and counts what it was asked.
+/// Modes: 0 current, 1 lagging (null headers, logs beyond its head), 2 HTTP 500, 3 rate
+/// limited, 4 another chain.
+async fn node(mode: Arc<AtomicU64>, asked: Arc<Mutex<Vec<String>>>) -> Result<Mock> {
+    Mock::start(move |_, v| {
+        let method = v["method"].as_str().unwrap_or_default().to_owned();
+        asked.lock().unwrap().push(method.clone());
+        let mode = mode.load(SeqCst);
+        match (mode, method.as_str()) {
+            (2, _) => (500, json!({})),
+            (3, _) => (429, json!({})),
+            (4, "eth_chainId") => rpc(json!("0x61")),
+            (_, "eth_chainId") => rpc(json!("0x38")),
+            (1, "eth_blockNumber") => rpc(json!("0x64")),
+            (_, "eth_blockNumber") => rpc(json!("0x80")),
+            (1, "eth_getBlockByNumber") => rpc(Value::Null),
+            (_, "eth_getBlockByNumber") => rpc(block(0x7f, 7_000)),
+            (1, "eth_getLogs") => (
+                200,
+                json!({"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"block range extends beyond current head block"}}),
+            ),
+            (_, "eth_getLogs") => rpc(json!([])),
+            _ => (400, json!({})),
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn several_rpc_nodes_hand_over_lagging_failing_and_rate_limited_requests() -> Result<()> {
+    let modes = [Arc::new(AtomicU64::new(1)), Arc::new(AtomicU64::new(0))];
+    let asked = [Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![]))];
+    let a = node(modes[0].clone(), asked[0].clone()).await?;
+    let b = node(modes[1].clone(), asked[1].clone()).await?;
+    let http = ReadClients::local_nodes(
+        vec![a.url.clone(), b.url.clone()],
+        vec![local_ws().await?.1],
+    )?;
+    let take = |i: usize| std::mem::take(&mut *asked[i].lock().unwrap());
+    let logs = json!([{"fromBlock":"0x70","toBlock":"0x7d"}]);
+    // The first node lags: its error hands the request to the second, which then leads.
+    assert_eq!(http.rpc("eth_getLogs", logs.clone()).await?, json!([]));
+    assert_eq!(take(0), ["eth_chainId", "eth_getLogs"]);
+    assert_eq!(take(1), ["eth_chainId", "eth_getLogs"]);
+    assert_eq!(http.rpc("eth_blockNumber", json!([])).await?, "0x80");
+    assert!(take(0).is_empty(), "the node that answered is asked first");
+    assert_eq!(take(1), ["eth_blockNumber"]);
+    // A header that only one node has seen yet comes from that node.
+    modes[1].store(1, SeqCst);
+    modes[0].store(0, SeqCst);
+    assert!(
+        http.rpc_opt("eth_getBlockByNumber", json!(["0x7f", false]))
+            .await?
+            .is_some()
+    );
+    assert_eq!(take(1), ["eth_getBlockByNumber"]);
+    assert_eq!(take(0), ["eth_getBlockByNumber"]);
+    // Neither has it: no data, no error, and the leader stays.
+    modes[0].store(1, SeqCst);
+    assert!(
+        http.rpc_opt("eth_getBlockByNumber", json!(["0x81", false]))
+            .await?
+            .is_none()
+    );
+    assert_eq!(take(0), ["eth_getBlockByNumber"]);
+    assert_eq!(take(1), ["eth_getBlockByNumber"]);
+    // Both fail: the error is the first node's, with its host name and no address.
+    modes[0].store(2, SeqCst);
+    modes[1].store(2, SeqCst);
+    let e = format!(
+        "{:#}",
+        http.rpc("eth_blockNumber", json!([])).await.unwrap_err()
+    );
+    assert_eq!(e, "只读请求 HTTP 500（127.0.0.1）");
+    // A rate limited node is passed over at once while the other answers, and is not
+    // asked again, or waited for, while its limit lasts.
+    modes[0].store(3, SeqCst);
+    modes[1].store(0, SeqCst);
+    take(0);
+    take(1);
+    assert_eq!(http.rpc("eth_blockNumber", json!([])).await?, "0x80");
+    modes[1].store(2, SeqCst);
+    let started = std::time::Instant::now();
+    let e = format!(
+        "{:#}",
+        http.rpc("eth_blockNumber", json!([])).await.unwrap_err()
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "never waits for a limit"
+    );
+    assert!(e.starts_with("只读请求 HTTP 500"), "{e}");
+    assert_eq!(take(0).len(), 1, "asked once, then passed over");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_node_on_another_chain_is_never_used() -> Result<()> {
+    let modes = [Arc::new(AtomicU64::new(4)), Arc::new(AtomicU64::new(0))];
+    let asked = [Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![]))];
+    let a = node(modes[0].clone(), asked[0].clone()).await?;
+    let b = node(modes[1].clone(), asked[1].clone()).await?;
+    let http = ReadClients::local_nodes(
+        vec![a.url.clone(), b.url.clone()],
+        vec![local_ws().await?.1],
+    )?;
+    let header = http
+        .rpc("eth_getBlockByNumber", json!(["0x7f", false]))
+        .await?;
+    assert_eq!(header["number"], "0x7f");
+    assert_eq!(
+        *asked[0].lock().unwrap(),
+        ["eth_chainId"],
+        "its data is never asked for"
+    );
+    // Once found out, it is not even asked again.
+    modes[1].store(2, SeqCst);
+    let e = format!(
+        "{:#}",
+        http.rpc("eth_blockNumber", json!([])).await.unwrap_err()
+    );
+    assert!(e.starts_with("只读请求 HTTP 500"), "{e}");
+    assert_eq!(asked[0].lock().unwrap().len(), 1);
+    // The startup check fails over to a mainnet node too.
+    modes[1].store(0, SeqCst);
+    http.check_chain().await?;
+    Ok(())
+}
+
+#[test]
+fn node_lists_are_parsed_in_order_and_errors_never_show_an_address() -> Result<()> {
+    use super::http::parse_endpoints;
+    let urls = parse_endpoints(
+        "BSC_RPC",
+        "https",
+        " https://a.example/key-one , https://b.example/key-two,",
+    )?;
+    assert_eq!(
+        urls.iter().map(|u| u.as_str()).collect::<Vec<_>>(),
+        ["https://a.example/key-one", "https://b.example/key-two"]
+    );
+    // A Chinese input method types a full-width comma. It separates nodes just the same.
+    let urls = parse_endpoints("BSC_WSS", "wss", "wss://a.example/ws，wss://b.example/ws/")?;
+    assert_eq!(
+        urls.iter().map(|u| u.as_str()).collect::<Vec<_>>(),
+        ["wss://a.example/ws", "wss://b.example/ws/"]
+    );
+    for (text, error) in [
+        ("", "须填 1 至 4 个地址"),
+        (" , ", "须填 1 至 4 个地址"),
+        (
+            "https://a.example/key-one,https://a.example/key-one",
+            "有重复的地址",
+        ),
+        (
+            "https://a.example/key-one,http://b.example/key-two",
+            "须使用 https",
+        ),
+        (
+            "https://a.example/key-one,not a url key-two",
+            "第 2 个地址无效",
+        ),
+        ("https://user:key-two@b.example/", "不能含 URL 用户名"),
+        (
+            "https://a.example/key-1,https://b.example/key-2,https://c.example/key-3,https://d.example/key-4,https://e.example/key-5",
+            "须填 1 至 4 个地址",
+        ),
+    ] {
+        let e = format!(
+            "{:#}",
+            parse_endpoints("BSC_RPC", "https", text).unwrap_err()
+        );
+        assert!(e.contains(error), "{text}: {e}");
+        assert!(!e.contains("key-") && !e.contains(".example"), "{e}");
+    }
+    assert_eq!(
+        parse_endpoints("BSC_WSS", "wss", "wss://a.example/ws")?.len(),
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_websocket_session_hands_over_to_the_next_node() -> Result<()> {
+    let (cfg, w) = settings()?;
+    // Nothing listens on the first node's port any more.
+    let closed = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let dead = Url::parse(&format!("ws://{}/ws", closed.local_addr()?))?;
+    drop(closed);
+    let (listener, live) = local_ws().await?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("state");
+    let net = Arc::new(Network::new(
+        &path,
+        cfg,
+        w,
+        ReadClients::local_nodes(vec!["http://127.0.0.1/".parse()?], vec![dead, live])?,
+        vec![],
+    )?);
+    let running = net.clone();
+    let task = tokio::spawn(async move { running.chain_loop().await });
+    let accepted = timeout(Duration::from_secs(5), listener.accept()).await;
+    task.abort();
+    accepted??;
+    let conn = db::open(&path)?;
+    assert_eq!(db::get::<bool>(&conn, "health:BSC WS")?, Some(false));
+    let why = db::get::<String>(&conn, "why:BSC WS")?.unwrap();
+    assert!(why.ends_with("（127.0.0.1）"), "{why}");
+    Ok(())
+}
+
+#[test]
+fn short_outage_counts_start_again_each_day_and_durations_read_well() -> Result<()> {
+    let c = db::memory()?;
+    let day = 20_803 * 86_400_000 - 8 * 3_600_000;
+    assert_eq!(brief_outage(&c, "BSC WS", day)?, 1);
+    assert_eq!(brief_outage(&c, "BSC WS", day + 86_399_999)?, 2);
+    assert_eq!(brief_outage(&c, "BSC RPC", day)?, 1);
+    assert_eq!(brief_outage(&c, "BSC WS", day + 86_400_000)?, 1);
+    assert_eq!(lasted(-5), "0.0 秒");
+    assert_eq!(lasted(1_234), "1.2 秒");
+    assert_eq!(lasted(30_000), "30 秒");
+    assert_eq!(lasted(125_000), "2 分 5 秒");
     Ok(())
 }
 

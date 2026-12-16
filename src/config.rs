@@ -212,6 +212,10 @@ pub struct Config {
     pub review_ms: u64,
     pub refresh_ms: u64,
     pub max_block_range: u64,
+    /// A data source must stay down this long before its outage is alerted. Shorter
+    /// outages are only counted. Zero alerts every outage at once.
+    #[serde(default = "default_health_alert_ms")]
+    pub health_alert_ms: i64,
     pub rest_amount_unit: QuantityUnit,
     pub auto_markets: bool,
     pub telegram_users: Vec<String>,
@@ -223,6 +227,9 @@ pub struct Config {
     pub telegram_poll: bool,
     pub telegram_max_attempts: u32,
     pub telegram_retry_seconds: u64,
+}
+fn default_health_alert_ms() -> i64 {
+    30_000
 }
 impl Config {
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
@@ -267,7 +274,8 @@ impl Config {
                 && c.sell_batch_ms <= 250
                 && (c.sell_batch_ms as i64) < c.expiry
                 && c.cutoff >= 0
-                && c.cutoff < c.seconds * 1000,
+                && c.cutoff < c.seconds * 1000
+                && (0..=600_000).contains(&c.health_alert_ms),
             "时间窗口无效"
         );
         ensure!(

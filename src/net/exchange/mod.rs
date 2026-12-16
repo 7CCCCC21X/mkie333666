@@ -301,8 +301,8 @@ impl Exchange {
             net.db
                 .atomic(|c| db::put(c, "wallet_ready", &false))
                 .await?;
-            if result.is_err() {
-                net.health("执行钱包 WS", false).await?;
+            if let Err(e) = result {
+                net.health_of("执行钱包 WS", Err(format!("{e:#}"))).await?;
                 backoff(&mut n).await;
             } else {
                 n = 0

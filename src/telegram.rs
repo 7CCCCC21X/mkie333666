@@ -3,7 +3,7 @@
 use crate::{
     config::Config,
     db::{self, Control},
-    units::now,
+    units::{beijing_day, now},
 };
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::Client;
@@ -238,11 +238,29 @@ fn report(c: &Connection, head: &str) -> Result<String> {
             None => name,
         });
     }
-    let sources = if down.is_empty() {
+    let mut sources = if down.is_empty() {
         String::new()
     } else {
         format!("\n异常数据源：{}", down.join("；"))
     };
+    // Outages too short to be alerted, today.
+    let today = beijing_day(now());
+    let mut brief = vec![];
+    let mut q = c.prepare_cached(
+        "SELECT substr(key,7),value FROM kv WHERE key LIKE 'brief:%' ORDER BY key",
+    )?;
+    for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (name, value) = row?;
+        let v: Value = serde_json::from_str(&value)?;
+        if v["day"].as_i64() == Some(today)
+            && let Some(n) = v["count"].as_u64()
+        {
+            brief.push(format!("{name} {n} 次"));
+        }
+    }
+    if !brief.is_empty() {
+        sources += &format!("\n今日短暂中断（已自动恢复）：{}", brief.join("；"));
+    }
     Ok(format!(
         "{head}\n数据源 {feed}，已确认区块 {height}{sources}\n暂停开仓：{}，紧急停止：{}\n{summary}",
         yes(db::flag(c, "pause")?),
@@ -1044,6 +1062,16 @@ mod tests {
         let (reply, _) = tap(&bot, &mut c, 2, 7, "/status")?.unwrap();
         assert!(
             reply.contains("\n异常数据源：Predict WS；市场发现（没有找到当前 BTC 5 分钟场次）\n"),
+            "{reply}"
+        );
+        assert!(!reply.contains("短暂中断"), "{reply}");
+        // Short outages of today are listed, older days are not.
+        let today = beijing_day(now());
+        db::put(&c, "brief:BSC WS", &json!({"day": today, "count": 3}))?;
+        db::put(&c, "brief:BSC RPC", &json!({"day": today - 1, "count": 9}))?;
+        let (reply, _) = tap(&bot, &mut c, 3, 7, "/status")?.unwrap();
+        assert!(
+            reply.contains("\n今日短暂中断（已自动恢复）：BSC WS 3 次\n"),
             "{reply}"
         );
         Ok(())

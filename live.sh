@@ -10,6 +10,7 @@
 #   web        启动实盘网页控制台并显示访问令牌，在 Cloud Shell 里用 console.sh 打开
 #   web-stop   关闭网页控制台
 #   latency    测速约 1 分钟：出块到下单各阶段耗时，结果存入实盘账本供控制台复盘
+#   nodes      BSC 节点改用两个公开节点，一个出错时自动改用另一个
 #   update     拉取新代码并重新编译镜像
 #
 # 私钥只写入 /etc/predict-live/key，仅 root 可读，不进 .env、命令行参数、日志或 Git。
@@ -19,8 +20,9 @@ cd "$(dirname "$0")"
 
 SECRETS=/etc/predict-live
 ENV_FILE=.env
-PUBLIC_RPC=https://bsc-rpc.publicnode.com
-PUBLIC_WSS=wss://bsc-rpc.publicnode.com
+# PublicNode first, 48 Club when it fails. The bot takes up to four of each, comma separated.
+PUBLIC_RPC=https://bsc-rpc.publicnode.com,https://rpc-bsc.48.club
+PUBLIC_WSS=wss://bsc-rpc.publicnode.com,wss://rpc-bsc.48.club/ws/
 
 say() { printf '%s\n' "$*"; }
 die() {
@@ -297,6 +299,27 @@ latency() {
   cli latency
 }
 
+# Host names in a node list. A node address can carry an access key, so the rest is never shown.
+hosts() {
+  local out='' part IFS=,
+  for part in $1; do
+    part=${part#*://}
+    part=${part%%[/?#]*}
+    part=${part##*@}
+    out+="${out:+、}$part"
+  done
+  printf '%s' "${out:-未设置}"
+}
+
+nodes() {
+  ensure_env
+  say "原来的节点：HTTPS $(hosts "$(env_get BSC_RPC)")；WSS $(hosts "$(env_get BSC_WSS)")"
+  env_set BSC_RPC "$PUBLIC_RPC"
+  env_set BSC_WSS "$PUBLIC_WSS"
+  say "现在的节点：HTTPS $(hosts "$PUBLIC_RPC")；WSS $(hosts "$PUBLIC_WSS")"
+  say "先用第一个，出错时自动改用下一个。执行 sudo bash live.sh start 生效（会先预检）。"
+}
+
 case ${1:-} in
 setup) setup ;;
 telegram) telegram ;;
@@ -308,9 +331,10 @@ logs) compose logs --tail 100 live ;;
 web) web ;;
 web-stop) compose stop live-web ;;
 latency) latency ;;
+nodes) nodes ;;
 update) update ;;
 *)
-  sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
   exit 1
   ;;
 esac

@@ -4,7 +4,7 @@ use crate::{
     db,
     monitor::Graph,
     orders::Portfolio,
-    units::{ZERO, bjt, clean, now},
+    units::{ZERO, beijing_day, bjt, clean, now},
 };
 use anyhow::Result;
 use rusqlite::Connection;
@@ -21,6 +21,16 @@ pub fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
     for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
         let (key, v) = row?;
         health.insert(key, serde_json::from_str(&v)?);
+    }
+    // Outages that ended before they were alerted, counted for today only.
+    let today = beijing_day(now());
+    let mut q = c.prepare("SELECT key,value FROM kv WHERE key LIKE 'brief:%'")?;
+    for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (key, v) = row?;
+        let brief: Value = serde_json::from_str(&v)?;
+        if brief["day"].as_i64() == Some(today) {
+            health.insert(key, brief["count"].clone());
+        }
     }
     Ok(json!({
         "mode":if live{"live"}else{"paper"},"live":live,

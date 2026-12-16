@@ -16,6 +16,11 @@ use std::{
 };
 use tokio::time::{MissedTickBehavior, interval, sleep};
 
+/// How long book snapshots wait to share one commit. Only `compare` reads them.
+const ARCHIVE_MS: u64 = 100;
+/// Queued snapshots beyond this make the feed wait for the writer.
+pub(super) const ARCHIVE_BACKLOG: usize = 4096;
+
 fn field<'a>(v: &'a Value, names: &[&str]) -> Result<&'a Value> {
     names
         .iter()
@@ -245,23 +250,50 @@ impl Network {
         }
         Ok(())
     }
-    async fn snapshot_book(&self, id: &str, b: Book) -> Result<()> {
+    pub(super) async fn snapshot_book(&self, id: &str, b: Book) -> Result<()> {
         let observed = now();
         ensure!(b.time <= observed + 1000, "未来盘口");
         if self.cache.write().await.book(id, b.clone()) {
-            let market = id.to_owned();
-            // Books are the busiest feed. Encode here so the one writer thread,
-            // which also takes every fill decision, only has to insert the row.
-            let snapshot = serde_json::to_string(&b)?;
-            self.db
-                .run(move |c| {
-                    c.prepare_cached("INSERT OR IGNORE INTO books VALUES(?,?,?,?)")?
-                        .execute(rusqlite::params![market, b.time, observed, snapshot])?;
-                    Ok(())
-                })
-                .await?;
+            // Books are the busiest feed. One commit per update made the socket wait for
+            // the disk and queued fill decisions behind each sync on the one writer thread.
+            let row = (id.to_owned(), b.time, observed, serde_json::to_string(&b)?);
+            if self.archive.push(row) >= ARCHIVE_BACKLOG {
+                // The writer is far behind. Wait for it rather than hold rows without bound.
+                self.flush_books().await?;
+            } else {
+                self.archive.ready.notify_one();
+            }
         }
         Ok(())
+    }
+    /// Commits every queued book snapshot in one transaction. The writer thread takes
+    /// the queue when the job runs, so rows reach the table in the order observed.
+    pub async fn flush_books(&self) -> Result<()> {
+        let archive = self.archive.clone();
+        self.db
+            .run(move |c| {
+                let rows = archive.take();
+                if rows.is_empty() {
+                    return Ok(());
+                }
+                db::write(c, |c| {
+                    let mut insert =
+                        c.prepare_cached("INSERT OR IGNORE INTO books VALUES(?,?,?,?)")?;
+                    for (market, time, observed, snapshot) in &rows {
+                        insert.execute(rusqlite::params![market, time, observed, snapshot])?;
+                    }
+                    Ok(())
+                })
+            })
+            .await
+    }
+    pub(super) async fn archive_loop(&self) -> Result<()> {
+        loop {
+            self.archive.ready.notified().await;
+            // Let the updates of the next moment join the same commit.
+            sleep(Duration::from_millis(ARCHIVE_MS)).await;
+            self.flush_books().await?;
+        }
     }
     pub(super) async fn refresh_one(&self, m: Market) -> Result<()> {
         let id = m.id.clone();

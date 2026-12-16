@@ -27,6 +27,8 @@ pub struct Head {
 fn height(n: u64) -> String {
     format!("0x{n:x}")
 }
+/// Waits between asks for an announced block the HTTPS node has not seen yet, 620 ms in all.
+const ANNOUNCED_RETRY_MS: [u64; 5] = [20, 40, 80, 160, 320];
 impl ReadClients {
     pub async fn check_chain(&self) -> Result<()> {
         ensure!(
@@ -39,9 +41,18 @@ impl ReadClients {
         hex_height(&scalar(&self.rpc("eth_blockNumber", json!([])).await?)?)
     }
     pub(super) async fn header(&self, n: u64) -> Result<Head> {
-        let r = self
-            .rpc("eth_getBlockByNumber", json!([height(n), false]))
-            .await?;
+        self.header_opt(n)
+            .await?
+            .context("RPC eth_getBlockByNumber 返回空或不匹配的结果")
+    }
+    /// `None` while the node has not seen block `n` yet.
+    async fn header_opt(&self, n: u64) -> Result<Option<Head>> {
+        let Some(r) = self
+            .rpc_opt("eth_getBlockByNumber", json!([height(n), false]))
+            .await?
+        else {
+            return Ok(None);
+        };
         let hash = scalar(&r["hash"])?.to_ascii_lowercase();
         ensure!(
             hex_height(&scalar(&r["number"])?)? == n && hex(&hash, 32),
@@ -49,11 +60,11 @@ impl ReadClients {
         );
         let time = hex_height(&scalar(&r["timestamp"])?)?;
         ensure!(time < 100_000_000_000, "区块时间错误");
-        Ok(Head {
+        Ok(Some(Head {
             height: n,
             hash,
             time: time as i64 * 1000,
-        })
+        }))
     }
     pub(super) async fn balance(&self, a: &str, n: u64) -> Result<Amount> {
         let selector = format!("0x70a08231{}", &topic_address(&address(a)?)[2..]);
@@ -613,7 +624,7 @@ impl Network {
                 continue;
             }
             if prev.as_ref().is_none_or(|b| b.height != n) {
-                prev = Some(self.http.header(n).await?);
+                prev = Some(self.announced(n).await?);
             }
             let head = prev.as_ref().unwrap();
             if !log
@@ -649,6 +660,18 @@ impl Network {
                 self.flush_burst(&mut burst).await?;
             }
         }
+    }
+    /// The header of a block that a WebSocket log has just announced. The HTTPS node can
+    /// be a moment behind. Giving up at once would end the session, and the fills of this
+    /// block would only come back as history, too late to copy.
+    pub(super) async fn announced(&self, n: u64) -> Result<Head> {
+        for wait in ANNOUNCED_RETRY_MS {
+            if let Some(head) = self.http.header_opt(n).await? {
+                return Ok(head);
+            }
+            sleep(Duration::from_millis(wait)).await;
+        }
+        self.http.header(n).await
     }
     pub async fn chain_loop(&self) -> Result<()> {
         let mut failures = 0;

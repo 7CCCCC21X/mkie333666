@@ -8,6 +8,10 @@ use std::{path::Path, time::Duration};
 pub const DATABASE: &str = "predict-rust-paper.sqlite";
 
 pub fn open(path: impl AsRef<Path>) -> Result<Connection> {
+    let path = path.as_ref();
+    if path != Path::new(":memory:") {
+        create_private(path)?;
+    }
     let con = Connection::open(path)?;
     con.busy_timeout(Duration::from_secs(5))?;
     // One fill touches more distinct statements than rusqlite's default of 16 keeps prepared.
@@ -16,6 +20,18 @@ pub fn open(path: impl AsRef<Path>) -> Result<Connection> {
     ensure!(version <= 1, "数据库来自更新版本，请先备份并检查迁移");
     con.execute_batch(include_str!("../migration.sql"))?;
     Ok(con)
+}
+/// A new ledger is readable by its owner only, and SQLite gives its `-wal` and `-shm`
+/// files the same mode. An existing file keeps its mode.
+fn create_private(path: &Path) -> Result<()> {
+    let mut options = std::fs::File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    match options.open(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(e.into()),
+        _ => Ok(()),
+    }
 }
 pub fn memory() -> Result<Connection> {
     open(":memory:")
@@ -222,5 +238,49 @@ impl Writer {
         f: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         self.run(move |c| write(c, f)).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn a_job_that_panics_fails_queued_and_later_calls_instead_of_hanging() -> Result<()> {
+        let writer = Writer::start(Path::new(":memory:"))?;
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let w = writer.clone();
+        let failing = tokio::spawn(async move {
+            w.run(move |_| -> Result<()> {
+                held.recv()?;
+                panic!("job failed on the writer thread")
+            })
+            .await
+        });
+        let queued = (0..3i64)
+            .map(|i| {
+                let w = writer.clone();
+                tokio::spawn(async move {
+                    w.run(move |c| Ok(c.query_row("SELECT ?", [i], |r| r.get::<_, i64>(0))?))
+                        .await
+                })
+            })
+            .collect::<Vec<_>>();
+        // Three jobs wait in the queue behind the one that runs.
+        timeout(Duration::from_secs(5), async {
+            while writer.0.capacity() > writer.0.max_capacity() - 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        release.send(())?;
+        assert!(timeout(Duration::from_secs(5), failing).await??.is_err());
+        for job in queued {
+            assert!(timeout(Duration::from_secs(5), job).await??.is_err());
+        }
+        let after = writer.run(|_| Ok(())).await.unwrap_err();
+        assert_eq!(after.to_string(), "数据库线程不可用");
+        Ok(())
     }
 }

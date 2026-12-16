@@ -12,7 +12,7 @@ use k256::ecdsa::SigningKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha3::{Digest, Keccak256};
-use std::{fs, path::Path};
+use std::{fs, io::Read, path::Path};
 use zeroize::Zeroizing;
 
 pub(super) const VALIDATOR: &str = "0x845adb2c711129d4f3966735ed98a9f09fc4ce57";
@@ -75,24 +75,59 @@ pub(super) struct Signer {
     pub owner: String,
     pub smart: bool,
 }
-impl Signer {
-    pub fn load(file: &Path, wallet: &str, smart: bool) -> Result<Self> {
-        let meta = fs::symlink_metadata(file).map_err(|_| anyhow::anyhow!("执行密钥文件不可用"))?;
+/// Longest key file accepted: 64 hex digits with prefix, spaces and line ends.
+const KEY_FILE_LIMIT: u64 = 128;
+fn read_key(file: &Path) -> Result<Zeroizing<String>> {
+    let unavailable = || anyhow::anyhow!("执行密钥文件不可用");
+    // Refuse a link or a pipe before opening anything.
+    let named = fs::symlink_metadata(file).map_err(|_| unavailable())?;
+    ensure!(
+        named.is_file() && named.len() <= KEY_FILE_LIMIT,
+        "请使用受保护的本地密钥文件"
+    );
+    let opened = fs::File::open(file).map_err(|_| unavailable())?;
+    read_opened(&named, opened)
+}
+/// Every check applies to the file that was opened, and the key is read from it.
+/// A path swapped for another file after the first look is refused.
+fn read_opened(named: &fs::Metadata, opened: fs::File) -> Result<Zeroizing<String>> {
+    let meta = opened
+        .metadata()
+        .map_err(|_| anyhow::anyhow!("执行密钥文件不可用"))?;
+    ensure!(
+        meta.is_file() && meta.len() <= KEY_FILE_LIMIT,
+        "请使用受保护的本地密钥文件"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         ensure!(
-            meta.is_file() && meta.len() <= 128,
+            (meta.dev(), meta.ino()) == (named.dev(), named.ino()),
             "请使用受保护的本地密钥文件"
         );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            ensure!(
-                meta.permissions().mode() & 0o077 == 0,
-                "执行密钥文件仅可由所有者读取"
-            );
-        }
-        let raw = Zeroizing::new(
-            fs::read_to_string(file).map_err(|_| anyhow::anyhow!("执行密钥不可读"))?,
+        ensure!(
+            meta.permissions().mode() & 0o077 == 0,
+            "执行密钥文件仅可由所有者读取"
         );
+    }
+    #[cfg(not(unix))]
+    let _ = named;
+    // Sized up front so no partial copy of the key is left behind by a reallocation.
+    let mut raw = Zeroizing::new(String::with_capacity(KEY_FILE_LIMIT as usize + 1));
+    opened
+        .take(KEY_FILE_LIMIT + 1)
+        .read_to_string(&mut raw)
+        .map_err(|_| anyhow::anyhow!("执行密钥不可读"))?;
+    // A file that grew after the check.
+    ensure!(
+        raw.len() as u64 <= KEY_FILE_LIMIT,
+        "请使用受保护的本地密钥文件"
+    );
+    Ok(raw)
+}
+impl Signer {
+    pub fn load(file: &Path, wallet: &str, smart: bool) -> Result<Self> {
+        let raw = read_key(file)?;
         let mut bytes = Zeroizing::new([0u8; 32]);
         hex::decode_to_slice(raw.trim().trim_start_matches("0x"), bytes.as_mut())
             .map_err(|_| anyhow::anyhow!("执行密钥格式无效"))?;
@@ -472,6 +507,42 @@ mod tests {
             let auth = signer.authenticate("Known answer, never a real challenge")?;
             assert_eq!(auth["signature"], expected);
         }
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    fn key_file_checks_apply_to_the_file_that_is_read() -> Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir()?;
+        let owner = "0x4a62316623ad457f02cdc5d997ded67a383ec569";
+        let write = |name: &str, text: &str, mode: u32| -> Result<std::path::PathBuf> {
+            let path = dir.path().join(name);
+            fs::write(&path, text)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+            Ok(path)
+        };
+        let key = format!("0x{}\n", "07".repeat(32));
+        let good = write("good", &key, 0o600)?;
+        assert_eq!(Signer::load(&good, owner, false)?.owner, owner);
+        let refused = |path: &Path| match Signer::load(path, owner, false) {
+            Ok(_) => panic!("{path:?} loaded"),
+            Err(e) => e.to_string(),
+        };
+        let shared = write("shared", &key, 0o640)?;
+        assert_eq!(refused(&shared), "执行密钥文件仅可由所有者读取");
+        let long = write("long", &format!("{key}{}", " ".repeat(64)), 0o600)?;
+        assert_eq!(refused(&long), "请使用受保护的本地密钥文件");
+        let link = dir.path().join("link");
+        symlink(&good, &link)?;
+        assert_eq!(refused(&link), "请使用受保护的本地密钥文件");
+        assert_eq!(refused(dir.path()), "请使用受保护的本地密钥文件");
+        assert_eq!(refused(&dir.path().join("missing")), "执行密钥文件不可用");
+        // The path now names another file than the one that was checked.
+        let other = write("other", &format!("0x{}", "09".repeat(32)), 0o600)?;
+        let checked = fs::symlink_metadata(&good)?;
+        let swapped = read_opened(&checked, fs::File::open(&other)?).unwrap_err();
+        assert_eq!(swapped.to_string(), "请使用受保护的本地密钥文件");
+        assert_eq!(read_opened(&checked, fs::File::open(&good)?)?.as_str(), key);
         Ok(())
     }
 }

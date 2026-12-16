@@ -11,23 +11,37 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{Client, header::HeaderValue};
 use serde_json::{Value, json};
 use std::{
-    sync::atomic::{AtomicI64, Ordering},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicI64, Ordering},
+    },
     time::Duration,
 };
-use tokio::sync::Mutex;
 use url::Url;
 use zeroize::Zeroizing;
 
+/// Requests never log in while the token stays valid for longer than this.
+const REQUEST_MARGIN_MS: i64 = 45_000;
+/// The background check renews the token once less than this is left,
+const RENEW_MARGIN_MS: i64 = 90_000;
+/// but never a token younger than this, so that short-lived tokens do not renew in a loop.
+const RENEW_MIN_AGE_MS: i64 = 30_000;
+
+#[derive(Clone)]
 pub(super) struct Session {
     pub token: Zeroizing<String>,
     pub expires: i64,
+    obtained: i64,
 }
 pub(super) struct Venue {
     pub signer: Signer,
     client: Client,
     base: Url,
     api_key: HeaderValue,
+    /// The current token. Held only to read or replace it, never across a request.
     session: Mutex<Option<Session>>,
+    /// One login at a time. Held across the two login round trips.
+    login: tokio::sync::Mutex<()>,
     wait_until: AtomicI64,
 }
 impl Venue {
@@ -50,6 +64,7 @@ impl Venue {
             base,
             api_key,
             session: Mutex::new(None),
+            login: tokio::sync::Mutex::new(()),
             wait_until: AtomicI64::new(0),
         })
     }
@@ -95,8 +110,14 @@ impl Venue {
                 Ordering::AcqRel,
             );
         }
-        if code == 401 && token.is_some() {
-            self.session.lock().await.take();
+        if code == 401
+            && let Some(rejected) = token
+        {
+            // Only the rejected token. A renewal may already have replaced it.
+            let mut slot = self.slot();
+            if slot.as_ref().is_some_and(|s| s.token.as_str() == rejected) {
+                slot.take();
+            }
         }
         ensure!(
             res.status().is_success(),
@@ -116,45 +137,85 @@ impl Venue {
         ensure!(value["success"] == true, "交易响应未确认成功");
         Ok(value["data"].take())
     }
-    pub async fn jwt(&self) -> Result<Session> {
-        let mut guard = self.session.lock().await;
-        if guard
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<Session>> {
+        self.session.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// The current token, if it stays valid for longer than `margin`.
+    fn cached(&self, margin: i64) -> Option<Session> {
+        self.slot()
             .as_ref()
-            .is_none_or(|s| s.expires.saturating_sub(now()) <= 45000)
-        {
-            let challenge = self.request("auth/message", None, None).await?;
-            let login = self
-                .signer
-                .authenticate(challenge["message"].as_str().context("无认证消息")?)?;
-            let mut auth = self.request("auth", Some(login), None).await?;
-            let Value::String(text) = auth["token"].take() else {
-                bail!("未获得 JWT")
-            };
-            let token = Zeroizing::new(text);
-            let parts = token.split('.').collect::<Vec<_>>();
-            ensure!(
-                parts.len() == 3 && parts.iter().all(|x| !x.is_empty()) && token.len() <= 16384,
-                "JWT 格式错误"
-            );
-            // The HTTPS API is the issuer. Unverified exp is used only to refresh ahead of time.
-            let exp = URL_SAFE_NO_PAD
-                .decode(parts[1])
-                .ok()
-                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                .and_then(|v| v["exp"].as_i64())
-                .and_then(|v| v.checked_mul(1000))
-                .context("JWT 缺少有效期")?;
-            ensure!(exp > now() + 45000, "JWT 即将到期");
-            *guard = Some(Session {
-                token,
-                expires: exp,
-            });
+            .filter(|s| s.expires.saturating_sub(now()) > margin)
+            .cloned()
+    }
+    /// A token valid for more than 45 s. The background check renews it well before,
+    /// so an order does not wait for a login, not even for a renewal in progress.
+    pub async fn jwt(&self) -> Result<Session> {
+        if let Some(s) = self.cached(REQUEST_MARGIN_MS) {
+            return Ok(s);
         }
-        let s = guard.as_ref().unwrap();
-        Ok(Session {
-            token: s.token.clone(),
-            expires: s.expires,
-        })
+        let _login = self.login.lock().await;
+        // A login that finished while this task waited is good enough.
+        if let Some(s) = self.cached(REQUEST_MARGIN_MS) {
+            return Ok(s);
+        }
+        self.log_in().await
+    }
+    /// Called every few seconds by the wallet check. Renews a token that nears its
+    /// expiry ahead of the requests. A failure is left to them: they still hold a token
+    /// valid for more than 45 s, and log in themselves after that.
+    pub async fn renew_ahead(&self) {
+        let due = || {
+            self.slot().as_ref().is_some_and(|s| {
+                let t = now();
+                s.expires.saturating_sub(t) <= RENEW_MARGIN_MS
+                    && t.saturating_sub(s.obtained) >= RENEW_MIN_AGE_MS
+            })
+        };
+        if !due() {
+            return;
+        }
+        // Another login in progress renews it already.
+        let Ok(_login) = self.login.try_lock() else {
+            return;
+        };
+        if due() {
+            let _ = self.log_in().await;
+        }
+    }
+    /// Callers hold `login`.
+    async fn log_in(&self) -> Result<Session> {
+        let challenge = self.request("auth/message", None, None).await?;
+        let login = self
+            .signer
+            .authenticate(challenge["message"].as_str().context("无认证消息")?)?;
+        let mut auth = self.request("auth", Some(login), None).await?;
+        let Value::String(text) = auth["token"].take() else {
+            bail!("未获得 JWT")
+        };
+        let token = Zeroizing::new(text);
+        let parts = token.split('.').collect::<Vec<_>>();
+        ensure!(
+            parts.len() == 3 && parts.iter().all(|x| !x.is_empty()) && token.len() <= 16384,
+            "JWT 格式错误"
+        );
+        // The HTTPS API is the issuer. Unverified exp is used only to refresh ahead of time.
+        let exp = URL_SAFE_NO_PAD
+            .decode(parts[1])
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| v["exp"].as_i64())
+            .and_then(|v| v.checked_mul(1000))
+            .context("JWT 缺少有效期")?;
+        ensure!(exp > now() + REQUEST_MARGIN_MS, "JWT 即将到期");
+        // Tokens already handed out stay in use until they near their own expiry,
+        // like the wallet event subscription.
+        let session = Session {
+            token,
+            expires: exp,
+            obtained: now(),
+        };
+        *self.slot() = Some(session.clone());
+        Ok(session)
     }
     pub async fn no_open_orders(&self) -> Result<bool> {
         let s = self.jwt().await?;
@@ -198,6 +259,119 @@ impl Venue {
             Some(&s.token),
         )
         .await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::tests::Mock;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    };
+    use tokio::time::timeout;
+
+    /// Counts logins. Order lookups are refused with 401.
+    async fn issuer(logins: Arc<AtomicUsize>) -> Result<(Mock, Venue)> {
+        let mock = Mock::start(move |line, b| {
+            let ok = |data: Value| (200, json!({"success":true,"data":data}));
+            match line.split_whitespace().nth(1).unwrap_or_default() {
+                "/v1/auth/message" => ok(json!({"message":"loopback challenge"})),
+                "/v1/auth" => {
+                    assert!(b["signature"].is_string());
+                    let n = logins.fetch_add(1, SeqCst);
+                    let claims =
+                        URL_SAFE_NO_PAD.encode(json!({"exp":now()/1000+1500,"n":n}).to_string());
+                    ok(json!({"token":format!("local.{claims}.only")}))
+                }
+                path if path.starts_with("/v1/orders/0x") => (401, json!({})),
+                _ => (404, json!({})),
+            }
+        })
+        .await?;
+        let venue = Venue::local(Signer::ephemeral(false)?, mock.url.join("v1/")?)?;
+        Ok((mock, venue))
+    }
+    fn age(venue: &Venue, left: i64, age: i64) {
+        let mut slot = venue.slot();
+        let s = slot.as_mut().unwrap();
+        (s.expires, s.obtained) = (now() + left, now() - age);
+    }
+
+    #[tokio::test]
+    async fn requests_never_wait_for_a_renewal_that_runs_ahead() -> Result<()> {
+        let logins = Arc::new(AtomicUsize::new(0));
+        let (_mock, venue) = issuer(logins.clone()).await?;
+        let first = venue.jwt().await?;
+        assert_eq!(venue.jwt().await?.token, first.token);
+        venue.renew_ahead().await;
+        assert_eq!(logins.load(SeqCst), 1);
+        // 80 s left: due for renewal, still good for requests.
+        age(&venue, 80_000, 60_000);
+        {
+            let _renewal = venue.login.lock().await;
+            let used = timeout(Duration::from_millis(200), venue.jwt()).await??;
+            assert_eq!(used.token, first.token);
+            // A second renewal does not queue up behind the first.
+            timeout(Duration::from_millis(200), venue.renew_ahead()).await?;
+            assert_eq!(logins.load(SeqCst), 1);
+        }
+        venue.renew_ahead().await;
+        assert_eq!(logins.load(SeqCst), 2);
+        let renewed = venue.jwt().await?;
+        assert_ne!(renewed.token, first.token);
+        // A young token is not renewed, however short its life.
+        age(&venue, 80_000, 1_000);
+        venue.renew_ahead().await;
+        assert_eq!(logins.load(SeqCst), 2);
+        // Within 45 s of expiry a request logs in itself.
+        age(&venue, 40_000, 60_000);
+        assert_ne!(venue.jwt().await?.token, renewed.token);
+        assert_eq!(logins.load(SeqCst), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_waiting_request_takes_the_token_of_the_login_it_waited_for() -> Result<()> {
+        let logins = Arc::new(AtomicUsize::new(0));
+        let (_mock, venue) = issuer(logins.clone()).await?;
+        let venue = Arc::new(venue);
+        let other = venue.login.lock().await;
+        let waiting = venue.clone();
+        let request = tokio::spawn(async move { waiting.jwt().await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!request.is_finished());
+        *venue.slot() = Some(Session {
+            token: Zeroizing::new("from.the.other-login".into()),
+            expires: now() + 600_000,
+            obtained: now(),
+        });
+        drop(other);
+        let s = timeout(Duration::from_secs(2), request).await???;
+        assert_eq!(s.token.as_str(), "from.the.other-login");
+        assert_eq!(logins.load(SeqCst), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_rejected_token_is_dropped_only_while_it_is_current() -> Result<()> {
+        let logins = Arc::new(AtomicUsize::new(0));
+        let (_mock, venue) = issuer(logins.clone()).await?;
+        let hash = format!("0x{}", "11".repeat(32));
+        let current = venue.jwt().await?;
+        // A request that still carried an older token.
+        assert!(
+            venue
+                .request(&format!("orders/{hash}"), None, Some("older.token.value"))
+                .await
+                .is_err()
+        );
+        assert_eq!(venue.jwt().await?.token, current.token);
+        assert!(venue.lookup(&hash).await.is_err());
+        assert_ne!(venue.jwt().await?.token, current.token);
+        assert_eq!(logins.load(SeqCst), 2);
         Ok(())
     }
 }

@@ -140,6 +140,8 @@ impl Exchange {
     }
     pub(super) async fn balances(&self, net: &Network) -> Result<()> {
         loop {
+            // Keep logins off the order path.
+            self.api.renew_ahead().await;
             let t = now();
             let ms = net
                 .relevant(t)

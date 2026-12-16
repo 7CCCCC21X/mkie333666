@@ -308,11 +308,73 @@ async fn compressed_reconnect_heartbeat_and_resubscribe() -> Result<()> {
     let handle = tokio::spawn(async move { client.book_loop().await });
     timeout(Duration::from_secs(8), srv).await???;
     handle.abort();
+    net.flush_books().await?;
     let conn = db::open(&path)?;
     assert_eq!(
         conn.query_row("SELECT count(*) FROM books", [], |r| r.get::<_, i64>(0))?,
         2
     );
+    Ok(())
+}
+#[tokio::test]
+async fn book_archive_shares_commits_and_bounds_its_queue() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("test.sqlite");
+    let net = Network::new(
+        &path,
+        cfg,
+        w,
+        ReadClients::local("http://127.0.0.1/".parse()?, local_ws().await?.1)?,
+        vec![market()?],
+    )?;
+    let conn = db::open(&path)?;
+    let rows = |c: &rusqlite::Connection| -> Result<Vec<(i64, String)>> {
+        let mut q = c.prepare("SELECT time_ms,snapshot FROM books ORDER BY rowid")?;
+        let out = q
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(out)
+    };
+    let start = now() - 60_000;
+    let book = |i: usize| -> Result<Book> {
+        Book::parse(&json!({"updateTimestampMs":start + i as i64,
+            "asks":[[0.51,200]],"bids":[[0.49,100+i]]}))
+    };
+    // Updates reach memory at once and the table only with the next commit.
+    for i in 0..3 {
+        net.snapshot_book("77", book(i)?).await?;
+    }
+    assert_eq!(net.cache.read().await.books["77"].time, start + 2);
+    assert!(rows(&conn)?.is_empty());
+    // An unchanged book is still not stored twice.
+    net.snapshot_book("77", book(2)?).await?;
+    net.flush_books().await?;
+    let stored = rows(&conn)?;
+    assert_eq!(
+        stored.iter().map(|r| r.0).collect::<Vec<_>>(),
+        [start, start + 1, start + 2]
+    );
+    assert_eq!(stored[1].1, serde_json::to_string(&book(1)?)?);
+    // The loop commits on its own after a short wait.
+    let archiver = net.clone();
+    let task = tokio::spawn(async move { archiver.archive_loop().await });
+    net.snapshot_book("77", book(3)?).await?;
+    timeout(Duration::from_secs(5), async {
+        while rows(&conn)?.len() < 4 {
+            sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    task.abort();
+    assert!(task.await.is_err_and(|e| e.is_cancelled()));
+    // A writer that falls behind makes the feed wait instead of queueing without bound.
+    for i in 4..4 + predict::ARCHIVE_BACKLOG {
+        net.snapshot_book("77", book(i)?).await?;
+    }
+    assert_eq!(rows(&conn)?.len(), 4 + predict::ARCHIVE_BACKLOG);
+    assert!(net.archive.take().is_empty());
     Ok(())
 }
 
@@ -440,11 +502,20 @@ async fn wss_fill_followed_by_confirmed_logs_executes_once_and_detects_reorg() -
     let rows = vec![trade.clone(), part_a.clone(), part_b.clone()];
     let n = Arc::new(AtomicU64::new(10));
     let height = n.clone();
+    let asked = Arc::new(AtomicU64::new(0));
+    let lagging = asked.clone();
     let mock = Mock::start(move |_, v| {
         let p = &v["params"];
         match v["method"].as_str().unwrap() {
             "eth_blockNumber" => rpc(json!(format!("0x{:x}", height.load(SeqCst)))),
-            "eth_getBlockByNumber" => rpc(block(hex_height(p[0].as_str().unwrap()).unwrap(), t)),
+            "eth_getBlockByNumber" => {
+                let number = hex_height(p[0].as_str().unwrap()).unwrap();
+                // The HTTPS node learns of block 11 a moment after the WebSocket announces it.
+                if number == 11 && lagging.fetch_add(1, SeqCst) < 2 {
+                    return rpc(Value::Null);
+                }
+                rpc(block(number, t))
+            }
             "eth_getLogs" => rpc(filter_logs(&p[0], &rows)),
             "eth_call" if p[0]["data"].as_str().unwrap().starts_with("0x4e1273f4") => {
                 assert_eq!(p[1], "0xa");
@@ -534,6 +605,7 @@ async fn wss_fill_followed_by_confirmed_logs_executes_once_and_detects_reorg() -
             .is_err()
     );
     srv.await??;
+    assert_eq!(asked.load(SeqCst), 3);
     let count = || c.query_row("SELECT count(*) FROM intents", [], |r| r.get::<_, i64>(0));
     assert_eq!(count()?, 2);
     assert_eq!(
@@ -558,6 +630,43 @@ async fn wss_fill_followed_by_confirmed_logs_executes_once_and_detects_reorg() -
     n.store(15, SeqCst);
     assert!(net.sync_once(1).await.is_err());
     assert!(db::flag(&c, "reorg")?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn announced_block_waits_briefly_for_a_lagging_https_node() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let asked = Arc::new(AtomicU64::new(0));
+    let unseen = Arc::new(AtomicU64::new(2));
+    let (calls, lag) = (asked.clone(), unseen.clone());
+    let mock = Mock::start(move |_, v| {
+        assert_eq!(v["method"], "eth_getBlockByNumber");
+        let number = hex_height(v["params"][0].as_str().unwrap()).unwrap();
+        if calls.fetch_add(1, SeqCst) < lag.load(SeqCst) {
+            return rpc(Value::Null);
+        }
+        rpc(block(number, 7_000))
+    })
+    .await?;
+    let tmp = tempfile::tempdir()?;
+    let net = Network::new(
+        &tmp.path().join("test.sqlite"),
+        cfg,
+        w,
+        ReadClients::local(mock.url.clone(), local_ws().await?.1)?,
+        vec![],
+    )?;
+    let head = net.announced(21).await?;
+    assert_eq!((head.height, head.time), (21, 7_000));
+    assert_eq!(asked.load(SeqCst), 3);
+    // A node that never sees the block still ends the session, after 620 ms of waits.
+    asked.store(0, SeqCst);
+    unseen.store(u64::MAX, SeqCst);
+    let started = std::time::Instant::now();
+    let err = net.announced(22).await.unwrap_err();
+    assert!(err.to_string().contains("返回空或不匹配"), "{err:#}");
+    assert_eq!(asked.load(SeqCst), 6);
+    assert!(started.elapsed() >= Duration::from_millis(620));
     Ok(())
 }
 

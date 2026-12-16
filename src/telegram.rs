@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail, ensure};
 use reqwest::Client;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, env, fs, path::Path, time::Duration};
+use std::{collections::BTreeSet, env, fs, io::Read, path::Path, time::Duration};
 use tokio::time::sleep;
 
 #[derive(Clone)]
@@ -63,12 +63,30 @@ pub fn secret(key: &str) -> Result<Option<String>> {
         "请只指定 {key} 或 {key}_FILE 之一"
     );
     let value = match file {
-        Some(f) => Some(fs::read_to_string(f).map_err(|_| anyhow::anyhow!("{key}_FILE 不可读"))?),
+        Some(f) => Some(secret_file(Path::new(&f), key)?),
         None => inline,
     };
     Ok(value
         .map(|x| x.trim().to_string())
         .filter(|x| !x.is_empty()))
+}
+/// Tokens, API keys and node URLs are far shorter than this.
+const SECRET_FILE_LIMIT: u64 = 4096;
+/// A wrong path, such as a device or a large file, fails at start instead of filling
+/// memory. The type and mode stay free: pipes and read-only mounted secrets are common.
+fn secret_file(path: &Path, key: &str) -> Result<String> {
+    let unreadable = || anyhow::anyhow!("{key}_FILE 不可读");
+    let mut text = String::new();
+    fs::File::open(path)
+        .map_err(|_| unreadable())?
+        .take(SECRET_FILE_LIMIT + 1)
+        .read_to_string(&mut text)
+        .map_err(|_| unreadable())?;
+    ensure!(
+        text.len() as u64 <= SECRET_FILE_LIMIT,
+        "{key}_FILE 超过 {SECRET_FILE_LIMIT} 字节"
+    );
+    Ok(text)
 }
 
 impl Bot {
@@ -411,6 +429,24 @@ mod tests {
         net::TcpListener,
     };
 
+    #[test]
+    fn secret_files_are_read_whole_up_to_a_limit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("token");
+        fs::write(&path, format!("  {}\n", "a".repeat(4000)))?;
+        assert_eq!(secret_file(&path, "T")?.trim(), "a".repeat(4000));
+        fs::write(&path, "a".repeat(4097))?;
+        let err = secret_file(&path, "T").unwrap_err();
+        assert_eq!(err.to_string(), "T_FILE 超过 4096 字节");
+        for unreadable in [dir.path().join("missing"), dir.path().to_path_buf()] {
+            let err = secret_file(&unreadable, "T").unwrap_err();
+            assert_eq!(err.to_string(), "T_FILE 不可读");
+        }
+        // An endless device stops at the limit.
+        #[cfg(target_os = "linux")]
+        assert!(secret_file(Path::new("/dev/zero"), "T").is_err());
+        Ok(())
+    }
     #[test]
     fn chat_setup_reveals_only_ids_without_authorizing_or_echoing_text() {
         let update = json!({"message":{"chat":{"id":-10,"title":"secret"},"from":{"id":15},"text":"/start","date":50}});

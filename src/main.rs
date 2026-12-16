@@ -76,6 +76,8 @@ enum Command {
     Emergency,
     /// 本地解除人工暂停，不解锁链重组和冲突市场
     Resume,
+    /// 实盘预检：只读核对私钥、钱包类型、签名人、余额、授权和交易所登录，不下单。需要 MODE=live
+    LiveCheck,
     /// 测速：实测出块到下单各阶段的耗时，结果存入账本以便复盘。需要 BSC_RPC 和 BSC_WSS
     Latency {
         /// 监听链上成交的秒数
@@ -281,7 +283,7 @@ async fn main() -> Result<()> {
             "test",
             "提醒测试",
             now(),
-            "Predict 集群监控测试消息，实盘关闭。",
+            "Predict 集群监控测试消息：提醒已送达。",
         )?;
         while bot.deliver(&mut mem).await? {}
         let report = db::notifications(&mem)?;
@@ -291,6 +293,27 @@ async fn main() -> Result<()> {
             "Telegram 测试没有全部成功"
         );
         return Ok(());
+    }
+    if let Command::LiveCheck = command {
+        #[cfg(feature = "exchange")]
+        if let Some(wallet) = executor.as_deref() {
+            let mut report = net::exchange::check(&cfg, &w, wallet).await?;
+            report["signals"] = json!(w.live_allowlist.len());
+            report["limits"] = json!({
+                "capital": cfg.cash,
+                "max_order": cfg.max_order,
+                "max_market": cfg.max_market,
+                "max_markets": cfg.max_markets,
+                "daily_loss": cfg.loss,
+            });
+            print(report.clone())?;
+            ensure!(
+                report["ready"] == true,
+                "实盘预检未通过，请按 problems 逐项处理"
+            );
+            return Ok(());
+        }
+        anyhow::bail!("实盘预检需要 exchange 构建和 MODE=live");
     }
     let dir = cli
         .data_dir

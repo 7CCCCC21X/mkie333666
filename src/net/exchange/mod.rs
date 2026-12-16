@@ -92,6 +92,26 @@ impl Limits {
         Ok(())
     }
 }
+/// The signer for `wallet`: EXECUTION_KIND names the wallet type and EXECUTION_KEY_FILE
+/// the protected key file.
+fn signer(wallet: &str) -> Result<Signer> {
+    let smart = match env::var("EXECUTION_KIND").as_deref() {
+        Ok("eoa") => false,
+        Ok("predict") => true,
+        _ => bail!("须明确指定 eoa 或 predict"),
+    };
+    let path = env::var_os("EXECUTION_KEY_FILE").context("仅支持本地受保护的执行密钥文件")?;
+    Signer::load(&PathBuf::from(path), wallet, smart)
+}
+/// `live-check`: what the resident process checks before trading, once, as a report.
+pub async fn check(cfg: &Config, w: &Watchlist, wallet: &str) -> Result<serde_json::Value> {
+    let signer = signer(wallet)?;
+    ensure!(
+        !w.seeds().contains(&signer.owner),
+        "不能使用目标账号作为签名者"
+    );
+    preflight::check(cfg, signer).await
+}
 pub fn configure(c: &mut Config, w: &Watchlist) -> Result<String> {
     ensure!(
         env::var("MODE").as_deref() == Ok("live") && env::var("FEED").as_deref() == Ok("network"),
@@ -328,13 +348,7 @@ impl Network {
             self.http.has_api() && !self.watch.live_allowlist.is_empty(),
             "未配置认证或实盘白名单"
         );
-        let smart = match env::var("EXECUTION_KIND").as_deref() {
-            Ok("eoa") => false,
-            Ok("predict") => true,
-            _ => bail!("须明确指定 eoa 或 predict"),
-        };
-        let path = env::var_os("EXECUTION_KEY_FILE").context("仅支持本地受保护的执行密钥文件")?;
-        let signer = Signer::load(&PathBuf::from(path), wallet, smart)?;
+        let signer = signer(wallet)?;
         ensure!(
             !self.watch.seeds().contains(&signer.owner),
             "不能使用目标账号作为签名者"
@@ -355,5 +369,27 @@ impl Network {
         } else {
             std::future::pending().await
         }
+    }
+}
+
+#[cfg(test)]
+mod limits {
+    use super::*;
+
+    /// `live.sh setup` copies this file when no risk file exists yet.
+    #[test]
+    fn the_starting_risk_file_is_valid_and_small() -> Result<()> {
+        let mut cfg = Config::load("config.json")?;
+        let limits: Limits = read_json("deploy/live/risk.json")?;
+        limits.apply(&mut cfg)?;
+        let usd = |v: &str| v.parse::<Amount>().unwrap();
+        assert!(cfg.cash <= usd("50") && cfg.loss <= usd("10") && cfg.max_order <= usd("5"));
+        assert!(cfg.max_market <= usd("10") && cfg.max_markets == 1);
+        // Every field is required: one missing is refused, not filled in.
+        let text = std::fs::read_to_string("deploy/live/risk.json")?;
+        let mut value: serde_json::Value = serde_json::from_str(&text)?;
+        value.as_object_mut().unwrap().remove("loss");
+        assert!(serde_json::from_value::<Limits>(value).is_err());
+        Ok(())
     }
 }

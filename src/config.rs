@@ -53,14 +53,20 @@ impl Watchlist {
         Self::checked(path, false)
     }
     pub fn checked(path: impl AsRef<Path>, live: bool) -> Result<Self> {
+        let setting = std::env::var("LIVE_ALLOWLIST").ok();
+        Self::checked_with(path, live, setting.as_deref())
+    }
+    /// `allowlist` is the LIVE_ALLOWLIST setting, read in live mode only: `all` for every
+    /// signal account, or addresses separated by commas. The live list comes from it or
+    /// from the file, never from both, and never by default.
+    pub fn checked_with(
+        path: impl AsRef<Path>,
+        live: bool,
+        allowlist: Option<&str>,
+    ) -> Result<Self> {
         let mut w: Self = read_json(path)?;
         ensure!(w.chain_id == 56, "仅支持 BSC 56");
-        if live {
-            ensure!(
-                cfg!(feature = "exchange") && !w.live_allowlist.is_empty(),
-                "实盘白名单必须单独显式配置"
-            );
-        } else {
+        if !live {
             ensure!(w.live_allowlist.is_empty(), "模拟模式只接受空实盘名单");
         }
         ensure!(
@@ -98,6 +104,23 @@ impl Watchlist {
         }
         ensure!(w.seeds().len() == 56, "相关钱包去重后不足 56 个");
         let allowed = w.signals();
+        if live {
+            if let Some(setting) = allowlist.map(str::trim).filter(|s| !s.is_empty()) {
+                ensure!(
+                    w.live_allowlist.is_empty(),
+                    "实盘名单只能在观察名单文件或 LIVE_ALLOWLIST 中选一处配置"
+                );
+                w.live_allowlist = if setting == "all" {
+                    allowed.iter().cloned().collect()
+                } else {
+                    setting.split(',').map(|a| a.trim().to_owned()).collect()
+                };
+            }
+            ensure!(
+                cfg!(feature = "exchange") && !w.live_allowlist.is_empty(),
+                "实盘白名单必须单独显式配置"
+            );
+        }
         let mut unique = BTreeSet::new();
         for a in &mut w.live_allowlist {
             *a = address(a)?;

@@ -230,3 +230,54 @@ fn latency_test_needs_both_nodes_and_never_prints_their_addresses() -> Result<()
     assert!(!out.status.success());
     Ok(())
 }
+#[test]
+fn live_check_refuses_paper_and_bad_key_files_before_any_network_call() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let out = bot(dir.path()).arg("live-check").output()?;
+    assert!(!out.status.success());
+    assert!(String::from_utf8(out.stderr)?.contains("实盘预检需要"));
+    let secrets = tempfile::tempdir()?;
+    let key = secrets.path().join("key");
+    let value = format!("0x{}", "4f".repeat(32));
+    std::fs::write(&key, format!("{value}\n"))?;
+    std::fs::copy("deploy/live/risk.json", secrets.path().join("risk.json"))?;
+    let wallet = "0x1111111111111111111111111111111111111111";
+    let live = || {
+        let mut cmd = bot(dir.path());
+        cmd.env("MODE", "live")
+            .env("FEED", "network")
+            .env("EXECUTION_KIND", "eoa")
+            .env("EXECUTION_ADDRESS", wallet)
+            .env("EXECUTION_KEY_FILE", &key)
+            .env("LIVE_CONFIRM", format!("I_ACCEPT_REAL_ORDERS_FOR_{wallet}"))
+            .env("LIVE_RISK_FILE", secrets.path().join("risk.json"))
+            .env("LIVE_ALLOWLIST", "all")
+            // Unreachable on purpose: every case below has to stop before the network.
+            .env("BSC_RPC", "https://127.0.0.1:9/")
+            .env("BSC_WSS", "wss://127.0.0.1:9/")
+            .env("PREDICT_API_KEY", "local-only")
+            .arg("live-check");
+        cmd
+    };
+    let mut cases = vec![];
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644))?;
+        cases.push(("执行密钥文件仅可由所有者读取", live().output()?));
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600))?;
+    }
+    // The key belongs to another address than the plain wallet named.
+    cases.push(("签名者与执行钱包类型不匹配", live().output()?));
+    for (expected, out) in cases {
+        let err = String::from_utf8(out.stderr)?;
+        if cfg!(feature = "exchange") {
+            assert!(err.contains(expected), "{err}");
+        } else {
+            assert!(err.contains("不支持该运行模式"), "{err}");
+        }
+        assert!(!out.status.success() && !err.contains(&value[2..]));
+    }
+    assert!(dir.path().read_dir()?.next().is_none());
+    Ok(())
+}

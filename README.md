@@ -34,7 +34,27 @@ docker compose exec -T bot predict-cluster status
 
 `replay` 只在内存中执行，不接触服务数据库、网络和 Token。`tg-test` 默认仅在终端显示中文预览。常驻进程默认是 `FEED=offline`，可查询状态和演练风控。尚未联网时，确认区块和真实余额显示为空，初始 100 U 为模拟资金。看到心跳只表示进程在运行。
 
+## 实盘（Docker Compose）
+
+实盘使用单独的 `live` 服务：镜像带下单功能，账本放在单独的数据卷，私钥只存在本机的 `/etc/predict-live/key`，仅 root 可读。普通的 `docker compose up -d` 不会启动它。所有操作都通过 `live.sh` 完成，不需要输入带横线的参数。
+
+```sh
+sudo bash live.sh setup      # 钱包、私钥（隐藏输入）、跟随名单、风控，可接着设置 Telegram
+sudo bash live.sh check      # 只读预检，不下单
+sudo bash live.sh start      # 预检通过后启动实盘，同时停止模拟盘
+sudo bash live.sh status     # 另有 pause、emergency、resume、stop、logs
+sudo bash live.sh update     # 拉取新代码并重新编译两个镜像
+```
+
+- **预检**：核对私钥文件、钱包类型、USDT 余额是否不低于单笔上限、交易合约的 USDT 额度和份额授权、交易所登录，以及有没有未成交挂单。Predict 账户还会核对链上签名人。授权只核对当前 BTC 场次用到的交易合约。程序不会替你授权或转账，缺授权时请用这个钱包在 Predict 网页完成一次交易授权。
+- **写入的内容**：`setup` 要求输入钱包地址最后 4 位确认，之后才写入任何文件。私钥不进 `.env`、命令行参数、日志或 Git。其余设置写入 `.env`：`EXECUTION_KIND`、`EXECUTION_ADDRESS`、`LIVE_ALLOWLIST`、`LIVE_CONFIRM`。`LIVE_ALLOWLIST` 为 `all` 表示全部 12 个信号账号，也可以填用逗号分隔的地址。
+- **风控**：`/etc/predict-live/risk.json` 初始取自 `deploy/live/risk.json`：本金上限 50 U、单笔 5 U、单场 10 U、同时 1 场，当日亏损 10 U 后停止开仓。修改后执行 `sudo bash live.sh start` 生效。字段说明见[交易适配器说明](docs/exchange.md)。
+- **Telegram**：同一个机器人只能有一个进程接收指令，模拟盘和实盘不要同时开着。`start` 会先停止模拟盘。
+- **尚未验证**：实盘下单路径还没有在真实撮合服务上跑过。建议使用只放小额资金的专用钱包，先观察几天。
+
 ## 配置 Telegram
+
+实盘用户可以直接运行 `sudo bash live.sh telegram`，按提示完成下面的步骤。
 
 1. 在 Telegram 中找到官方 **@BotFather**，执行 `/newbot` 创建机器人。将 Token 保存到部署机器的本地秘密存储。不要把它写进 Git、终端命令或聊天记录。
 2. 若本地还没有 `.env`，执行下方命令并用编辑器填写 `TELEGRAM_BOT_TOKEN`。已有配置请直接编辑，保留已有值。
@@ -61,11 +81,11 @@ Telegram 在模拟模式下也能独立工作。要收到新资金和新成交�
 
 | Telegram 指令 | 权限与作用 |
 | --- | --- |
-| `/status` | 查询数据源、确认高度、暂停状态和模拟仓位 |
+| `/status` | 查询数据源、确认高度、暂停状态和策略仓位 |
 | `/pause`、`/stop_open` | 只暂停开仓，保留风控减仓 |
-| `/emergency` | 冻结全部模拟动作并报告剩余仓位 |
+| `/emergency` | 冻结全部自动动作并报告剩余仓位 |
 
-只有用户和聊天同时在白名单内的直接消息才有效。没有远程恢复、开启实盘、导出凭据或资金操作。通知按事件和聊天分别持久化，收到 429 时遵守 retry_after，网络错误退避重试，永久错误标为 failed。紧急停止、余额和新号提醒优先于常规成交。若远端已收到消息但响应丢失，Telegram 无法保证严格只送达一次。
+群里带机器人名的写法（如 `/pause@机器人名`）同样有效。只有用户和聊天同时在白名单内的直接消息才有效。没有远程恢复、开启实盘、导出凭据或资金操作。通知按事件和聊天分别持久化，收到 429 时遵守 retry_after，网络错误退避重试，永久错误标为 failed。紧急停止、余额和新号提醒优先于常规成交。若远端已收到消息但响应丢失，Telegram 无法保证严格只送达一次。
 
 **历史快照提醒示例**
 

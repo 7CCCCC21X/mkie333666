@@ -40,7 +40,6 @@
   "reviewMs": 5000,
   "refreshMs": 15000,
   "maxBlockRange": 12,
-  "healthAlertMs": 30000,
   "relayMaxCandidates": 2000,
   "telegramNotifyTrades": true,
   "telegramNotifyFirstFill": true,

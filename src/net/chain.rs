@@ -33,6 +33,34 @@ fn height(n: u64) -> String {
 }
 /// Waits between asks for an announced block the HTTPS node has not seen yet, 620 ms in all.
 pub(super) const ANNOUNCED_RETRY_MS: [u64; 5] = [20, 40, 80, 160, 320];
+/// A WebSocket session that has lasted this long was working: when it drops, the same
+/// node is tried again first.
+const SESSION_SETTLED: Duration = Duration::from_secs(30);
+/// An error of the WebSocket node itself: it could not be reached, refused the
+/// subscriptions or dropped them. Only these move the feed to the next WebSocket node.
+/// Shown as the error it wraps.
+#[derive(Debug)]
+pub(super) struct WsFault(anyhow::Error);
+impl std::fmt::Display for WsFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+impl std::error::Error for WsFault {}
+fn ws_fault(e: anyhow::Error) -> anyhow::Error {
+    anyhow::Error::new(WsFault(e))
+}
+/// The WebSocket node to use after a session on `node` ended. Only a node that failed
+/// itself before its session had settled is left for the next one. A session that
+/// worked for a while and dropped, or that an HTTPS or processing error ended, starts
+/// again on the same node.
+pub(super) fn next_ws_node(node: usize, nodes: usize, fault: bool, settled: bool) -> usize {
+    if fault && !settled {
+        (node + 1) % nodes
+    } else {
+        node
+    }
+}
 /// Block time to the millisecond. Since BEP-520 a BSC header keeps the millisecond
 /// part of its timestamp in `mixHash`. Any other value there means whole seconds.
 pub(super) fn block_ms(r: &Value, seconds: u64) -> i64 {
@@ -602,18 +630,22 @@ impl Network {
     }
     /// A reconnect is an epoch boundary. Do not act until the confirmed scanner
     /// has reached the block at which subscriptions were established.
+    /// Errors of the WebSocket node itself are `WsFault`.
     pub(super) async fn chain_session(&self, node: usize) -> Result<()> {
-        let mut ws = socket::connect(self.http.bsc_ws[node].clone(), false, None).await?;
+        let mut ws = socket::connect(self.http.bsc_ws[node].clone(), false, None)
+            .await
+            .map_err(ws_fault)?;
         socket::send(
             &mut ws,
             json!({"id":1,"method":"eth_chainId","params":[],"jsonrpc":"2.0"}),
         )
-        .await?;
-        let identity = socket::next(&mut ws).await?;
-        ensure!(
-            identity["id"] == 1 && hex_height(&scalar(&identity["result"])?)? == 56,
-            "WSS 链 ID 不符"
-        );
+        .await
+        .map_err(ws_fault)?;
+        let identity = socket::next(&mut ws).await.map_err(ws_fault)?;
+        let chain = scalar(&identity["result"]).and_then(|id| hex_height(&id));
+        if identity["id"] != 1 || chain.ok() != Some(56) {
+            return Err(ws_fault(anyhow::anyhow!("WSS 链 ID 不符")));
+        }
         let cache = self.cache.read().await;
         let targets = cache.targets.clone();
         let addresses = cache.addresses.clone();
@@ -644,7 +676,8 @@ impl Network {
                 &mut ws,
                 json!({"id":sub,"method":"eth_subscribe","params":["logs",filter],"jsonrpc":"2.0"}),
             )
-            .await?;
+            .await
+            .map_err(ws_fault)?;
         }
         let mut subscriptions = BTreeSet::new();
         tokio::time::timeout(Duration::from_secs(12), async {
@@ -658,7 +691,10 @@ impl Network {
             }
             Ok::<_, anyhow::Error>(())
         })
-        .await??;
+        .await
+        .map_err(|_| anyhow::anyhow!("订阅确认超时"))
+        .flatten()
+        .map_err(ws_fault)?;
         let start = self.http.tip().await?;
         self.wake.notify_one();
         self.health("BSC WS", true).await?;
@@ -685,7 +721,7 @@ impl Network {
                             }
                             continue
                         },
-                        result=&mut response=>break result?
+                        result=&mut response=>break result.map_err(ws_fault)?
                     }
                 }
             };
@@ -697,7 +733,7 @@ impl Network {
             }
             // PublicNode pushes an empty result when it drops a subscription. Reconnect.
             let mut log = serde_json::from_value::<Log>(message["params"]["result"].clone())
-                .map_err(|_| anyhow::anyhow!("订阅推送的日志无效"))?;
+                .map_err(|_| ws_fault(anyhow::anyhow!("订阅推送的日志无效")))?;
             if log.removed {
                 self.reorg().await?;
                 bail!("订阅发现已撤销日志")
@@ -757,7 +793,8 @@ impl Network {
             }
         }
     }
-    /// With several WebSocket nodes, a session that fails hands over to the next one.
+    /// With several WebSocket nodes, a node that fails before its session has settled
+    /// hands over to the next one. See `next_ws_node`.
     pub async fn chain_loop(&self) -> Result<()> {
         let nodes = self.http.bsc_ws.len();
         let (mut failures, mut node) = (0, 0);
@@ -767,17 +804,21 @@ impl Network {
                 failures = 0;
                 continue;
             };
-            let why = if nodes > 1 {
+            // Only a fault of the WebSocket node names it. An HTTPS error names its own.
+            let fault = e.downcast_ref::<WsFault>().is_some();
+            let why = if nodes > 1 && fault {
                 format!("{e:#}（{}）", host(&self.http.bsc_ws[node]))
             } else {
                 format!("{e:#}")
             };
             self.health_of("BSC WS", Err(why)).await?;
-            if nodes > 1 {
-                node = (node + 1) % nodes;
+            let settled = started.elapsed() > SESSION_SETTLED;
+            let next = next_ws_node(node, nodes, fault, settled);
+            if next != node {
+                node = next;
                 eprintln!("BSC WS 改用 {}", host(&self.http.bsc_ws[node]));
             }
-            if started.elapsed() > Duration::from_secs(30) {
+            if settled {
                 failures = 0
             }
             backoff(&mut failures).await

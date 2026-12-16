@@ -133,9 +133,11 @@
 
   // ---------- server ----------
   async function api(path, method = 'GET') {
+    // Same-origin cookies are only ever a proxy's own login, such as Cloud Shell's web
+    // preview, which refuses requests without it. The console itself reads only the token.
     const init = {
-      method, cache: 'no-store', credentials: 'omit', redirect: 'error',
-      headers: { Authorization: 'Bearer ' + token },
+      method, cache: 'no-store', credentials: 'same-origin', redirect: 'error',
+      headers: { 'X-Console-Token': token },
     };
     if (method === 'POST') {
       init.headers['Content-Type'] = 'application/json';

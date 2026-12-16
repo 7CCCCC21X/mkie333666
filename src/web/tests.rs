@@ -30,7 +30,7 @@ impl Console {
             live,
             TOKEN,
             addr,
-            vec!["console.example".into()],
+            vec!["console.example".into(), CLOUD_SHELL.into()],
         )?;
         let (stop, stopped) = oneshot::channel::<()>();
         tokio::spawn(serve(listener, app, async {
@@ -277,6 +277,88 @@ async fn every_view_needs_the_token_and_a_wrong_one_is_slow() -> Result<()> {
         )
         .await?;
     assert_eq!((a.status, a.header("allow")), (405, Some("GET")));
+    Ok(())
+}
+
+/// Cloud Shell's web preview: a per-user name under cloudshell.dev, HTTPS, and a proxy that
+/// may add an Authorization header of its own. The page's token header decides.
+#[tokio::test]
+async fn cloud_shell_preview_reaches_the_console_with_its_own_token_header() -> Result<()> {
+    let s = Console::start(true).await?;
+    let preview = "8080-cs-123456789-default.cs-asia-east1-cats.cloudshell.dev";
+    let a = s
+        .send(&format!("GET / HTTP/1.1\r\nHost: {preview}\r\n"), "")
+        .await?;
+    assert_eq!(a.status, 200);
+    let view = |auth: String| {
+        let s = &s;
+        async move {
+            s.send(
+                &format!("GET /api/overview HTTP/1.1\r\nHost: {preview}\r\n{auth}"),
+                "",
+            )
+            .await
+        }
+    };
+    for auth in [
+        format!("X-Console-Token: {TOKEN}\r\n"),
+        format!(
+            "X-Console-Token: {TOKEN}\r\nAuthorization: Bearer proxy-credential-0123456789\r\n"
+        ),
+        format!("Authorization: Bearer {TOKEN}\r\n"),
+    ] {
+        let a = view(auth.clone()).await?;
+        assert_eq!(
+            (a.status, &a.body["mode"]),
+            (200, &json!("live")),
+            "{auth:?}"
+        );
+    }
+    let denied = join_all(
+        [
+            "X-Console-Token: wrong-token-0123456789\r\n".to_owned(),
+            // The page's header decides even when a valid Authorization header comes along.
+            format!("X-Console-Token: wrong-token-0123456789\r\nAuthorization: Bearer {TOKEN}\r\n"),
+            format!("X-Console-Token: {TOKEN}\r\nX-Console-Token: {TOKEN}\r\n"),
+            "X-Console-Token: \r\n".into(),
+        ]
+        .map(view),
+    )
+    .await;
+    for a in denied {
+        assert_eq!(a?.status, 401);
+    }
+    // Only names Google assigns under the domain, never the domain alone or a look-alike.
+    for host in [
+        "cloudshell.dev",
+        "cloudshell.dev.attacker.example",
+        "8080-cs-1.cloudshell.dev.attacker.example",
+        "attacker-cloudshell.dev",
+    ] {
+        let a = s
+            .send(
+                &format!(
+                    "GET /api/overview HTTP/1.1\r\nHost: {host}\r\nX-Console-Token: {TOKEN}\r\n"
+                ),
+                "",
+            )
+            .await?;
+        assert_eq!(a.status, 421, "{host}");
+    }
+    // A control from the preview page itself, and one claiming another preview's origin.
+    let control = |origin: &str| {
+        format!(
+            "POST /api/control/pause HTTP/1.1\r\nHost: {preview}\r\nOrigin: {origin}\r\nSec-Fetch-Site: same-origin\r\nX-Console-Token: {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n"
+        )
+    };
+    let other = "https://8080-cs-987654321-default.cs-asia-east1-cats.cloudshell.dev";
+    assert_eq!(s.send(&control(other), "{}").await?.status, 403);
+    assert!(!s.flag("pause")?);
+    let a = s
+        .send(&control(&format!("https://{preview}")), "{}")
+        .await?;
+    assert_eq!((a.status, &a.body["paused"]), (200, &json!(true)));
+    assert!(s.flag("pause")?);
     Ok(())
 }
 
@@ -635,7 +717,21 @@ fn host_names_and_shown_addresses() -> Result<()> {
         ["console.example", "10.0.0.5", "[fd00::1]"]
     );
     assert!(extra_hosts("")?.is_empty());
-    for bad in ["host:8787", "user@host", "a b", "host/path", "*"] {
+    assert_eq!(
+        extra_hosts("127.0.0.1, .CloudShell.dev")?,
+        ["127.0.0.1", CLOUD_SHELL]
+    );
+    for bad in [
+        "host:8787",
+        "user@host",
+        "a b",
+        "host/path",
+        "*",
+        ".dev",
+        ".example.com",
+        "*.cloudshell.dev",
+        ".cloudshell.dev:443",
+    ] {
         assert!(extra_hosts(bad).is_err(), "{bad}");
     }
     assert_eq!(

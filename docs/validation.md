@@ -299,3 +299,33 @@
 - 本环境没有 Predict API Key，没有向线上的系列和场次接口发过请求，字段只按官方 OpenAPI 核对。实际的系列标识、场次和 `speedBump.delayMs` 以服务器上 `live.sh check` 的输出为准。
 - 涨跌市场的新订单要等下单延迟后才进入盘口。这段时间里盘口变化，使订单无法按签名的最差价格全部成交时，全部成交否则取消的市价单会被取消。取消的频率没有实测，可能使跟单成交率偏低。
 - 实盘下单仍没有在真实撮合服务上成交过。
+
+# 2026-12-16 实盘网页控制台与测速入口
+
+实盘之前只能在服务器命令行查看。Compose 原有的 `web` 服务只读模拟盘账本，README 里它的启动命令还会顺带启动模拟盘。本次加上实盘控制台、Cloud Shell 访问脚本和实盘测速入口。
+
+## 行为变化
+
+- Compose 新增 `live-web` 服务，只在 `live.sh web` 点名时启动。它用实盘镜像，读写实盘账本，不挂载私钥，只读挂载风控文件。端口只发布在宿主机的 `127.0.0.1:8788`。风控文件不存在时，Docker 不会在原路径创建目录。
+- `live.sh` 新增 `web`（启动控制台并显示令牌）、`web-stop` 和 `latency`。控制台开着时，`start` 一并换上新版本。`update` 同时重新编译控制台镜像。
+- 新增 `console.sh`，在 Cloud Shell 里运行。它经 IAP 建 SSH 隧道，把 Cloud Shell 的 8080 端口转到虚拟机本机的 8788 端口。为隧道安装的 SSH 密钥 10 分钟后过期，已建立的隧道不受影响。
+- `WEB_HOSTS` 可以写 `.cloudshell.dev`，接受 Cloud Shell 网页预览分配的主机名。这是唯一能整个放行的域名，其他以点开头的写法仍被拒绝。
+- 页面改用 `X-Console-Token` 请求头发送令牌，并允许浏览器带同源 Cookie，因为 Cloud Shell 网页预览靠 Cookie 登录。控制台本身不用 Cookie。服务端仍接受 `Authorization: Bearer`。两者都有时只认前者，前者错误即拒绝。
+- README 里模拟盘控制台的启动命令写上服务名 `web`，不再顺带启动模拟盘。
+
+## 已执行的检查
+
+| 检查 | 结果 |
+| --- | --- |
+| `sh verify.sh` | 全部通过。两种构建的 Clippy 零警告，默认 75 项 Rust 测试全部通过，含 exchange 时共 94 项全部通过 |
+| 新增 1 项测试，扩充 1 项 | Cloud Shell 预览主机名能打开页面和接口。令牌经 `X-Console-Token` 或 Bearer 都能通过，代理另加的 `Authorization` 不影响。`X-Console-Token` 错误、重复或为空时拒绝，即使同时带有正确的 Bearer。`cloudshell.dev` 本身、`cloudshell.dev.attacker.example`、`attacker-cloudshell.dev` 等主机名返回 421。另一个预览地址发起的控制请求返回 403。`WEB_HOSTS` 接受 `.cloudshell.dev`，拒绝 `.dev`、`.example.com`、`*.cloudshell.dev` 和带端口的写法 |
+| 变异检查 | 后缀匹配去掉前导点，或 `X-Console-Token` 错误时改看 Bearer，新增测试都会失败 |
+| `live.sh` | ShellCheck 无警告。用模拟的 docker 逐项运行：未设置实盘时 `web` 不调用 docker；控制台启动后第二次读到令牌；读不到令牌时重试 5 次后报错；`web-stop` 停止控制台；`latency` 在实盘运行和未运行时分别用 exec 和 run；`start` 只在控制台开着时重启它；`update` 编译三个镜像 |
+| `console.sh` | ShellCheck 无警告。用模拟的 gcloud 和 curl 运行：端口被占用、没有选定项目、读不到或没有虚拟机、多台虚拟机未写名字、名字格式不对或只写了前缀，都在连接前报错。隧道通、隧道通但控制台没有响应、隧道失败三种情况各有提示。模拟终端按 Ctrl+C 时立即结束，后台检测随之停止 |
+| Compose | `docker compose config` 解析通过。不点名时 `live-web` 不会随其他服务启动 |
+| `app.js` | `node --check` 通过 |
+
+## 未验证
+
+- 本环境没有 Docker 守护进程和谷歌云账号。`live-web` 镜像的构建与运行、IAP 隧道和 Cloud Shell 网页预览都没有实测。
+- Cloud Shell 网页预览原样转发 Host 头、不动 `X-Console-Token`，是按公开行为推断的。若它把 Host 头改成本机地址，页面仍能查看，但暂停和紧急停止会因来源不符被拒绝，这时请在服务器上用 `live.sh pause` 或 Telegram。

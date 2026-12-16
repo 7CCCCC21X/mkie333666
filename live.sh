@@ -7,7 +7,10 @@
 #   status     查看状态              logs       查看最近日志
 #   pause      暂停新开仓            emergency  紧急停止
 #   resume     解除暂停              stop       停止实盘进程
-#   update     拉取新代码并重新编译两个镜像
+#   web        启动实盘网页控制台并显示访问令牌，在 Cloud Shell 里用 console.sh 打开
+#   web-stop   关闭网页控制台
+#   latency    测速约 1 分钟：出块到下单各阶段耗时，结果存入实盘账本供控制台复盘
+#   update     拉取新代码并重新编译镜像
 #
 # 私钥只写入 /etc/predict-live/key，仅 root 可读，不进 .env、命令行参数、日志或 Git。
 # 其余设置写入项目的 .env，保持原所有者，权限 600。
@@ -234,6 +237,10 @@ start() {
     say "已停止模拟盘，避免和实盘抢公开节点的额度"
   fi
   compose up -d --wait --wait-timeout 120 live || die "实盘没有正常启动，请执行 sudo bash live.sh logs 查看原因"
+  # An open console moves to the new image along with the bot.
+  if running live-web; then
+    compose up -d live-web
+  fi
   say "实盘已启动。以后更新请用 sudo bash live.sh update。"
   say "不要再执行不带服务名的 docker compose up -d，那会把模拟盘也启动起来。"
   cli status
@@ -253,7 +260,41 @@ update() {
   runuser -u "$user" -- git pull --ff-only
   compose build bot
   compose build live
+  # The same build as live, so it comes from the cache in seconds.
+  compose build live-web
   say "已更新。实盘运行中的话，执行 sudo bash live.sh start 换上新版本（会先预检）"
+}
+
+# The console reads the live ledger and can pause it, never resume. It holds no key.
+web() {
+  [ -f "$SECRETS/risk.json" ] || die "还没有设置，请先 sudo bash live.sh setup"
+  say "启动网页控制台……"
+  compose up -d --wait --wait-timeout 120 live-web ||
+    die "控制台没有正常启动，请执行 sudo docker compose logs live-web 查看原因"
+  # The console writes a new token on first start. Give it a moment.
+  local token='' _
+  for _ in 1 2 3 4 5; do
+    token=$(compose exec -T live-web predict-cluster web --print-token 2>/dev/null) && [ -n "$token" ] && break
+    sleep 1
+  done
+  [ -n "$token" ] || die "读不到访问令牌，请执行 sudo docker compose logs live-web 查看原因"
+  say "网页控制台在这台服务器的 127.0.0.1:8788 运行，显示实盘账本，只能经隧道打开。"
+  say ""
+  say "访问令牌（只粘贴到控制台页面，不要发给别人，也不要截图）："
+  say "$token"
+  say ""
+  say "打开方法：在谷歌云控制台右上角点 Cloud Shell 图标，在 Cloud Shell 里依次执行"
+  say "  cd ~/mkie333666"
+  say "  git pull"
+  say "  bash console.sh $(hostname)"
+  say '看到“隧道已建立”后，点 Cloud Shell 上方的“网页预览”按钮，选“在端口 8080 上预览”，粘贴上面的令牌。'
+  say "控制台可以暂停开仓和紧急停止，解除暂停仍要在服务器上执行 sudo bash live.sh resume。"
+  say "不用时执行 sudo bash live.sh web-stop 关闭。"
+}
+
+latency() {
+  say '测速约 1 分钟。期间多占一些公开节点的额度，不要频繁运行。结果存入实盘账本，可在控制台“测速”页复盘。'
+  cli latency
 }
 
 case ${1:-} in
@@ -264,9 +305,12 @@ start) start ;;
 stop) compose stop live ;;
 status | pause | emergency | resume) cli "$1" ;;
 logs) compose logs --tail 100 live ;;
+web) web ;;
+web-stop) compose stop live-web ;;
+latency) latency ;;
 update) update ;;
 *)
-  sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
   exit 1
   ;;
 esac

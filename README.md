@@ -43,7 +43,9 @@ sudo bash live.sh setup      # 钱包、私钥（隐藏输入）、跟随名单�
 sudo bash live.sh check      # 只读预检，不下单
 sudo bash live.sh start      # 预检通过后启动实盘，同时停止模拟盘
 sudo bash live.sh status     # 另有 pause、emergency、resume、stop、logs
-sudo bash live.sh update     # 拉取新代码并重新编译两个镜像
+sudo bash live.sh update     # 拉取新代码并重新编译镜像
+sudo bash live.sh web        # 启动实盘网页控制台并显示令牌，web-stop 关闭
+sudo bash live.sh latency    # 测速约 1 分钟，结果在控制台“测速”页
 ```
 
 - **预检**：核对私钥文件、钱包类型、USDT 余额是否不低于单笔上限、交易合约的 USDT 额度和份额授权、交易所登录，以及有没有未成交挂单。Predict 账户还会核对链上签名人。授权只核对当前 BTC 场次用到的交易合约。程序不会替你授权或转账，缺授权时请用这个钱包在 Predict 网页完成一次交易授权。预检还会在 `markets` 里列出找到的当前和下一期场次，`order_delay_ms` 是该市场的下单延迟。暂时找不到当前场次时写在 `notes` 里，不算预检失败，启动后程序会继续查找。
@@ -52,6 +54,7 @@ sudo bash live.sh update     # 拉取新代码并重新编译两个镜像
 - **Telegram**：Telegram 只把每条指令交给一个正在接收的程序，所以只让实盘接收。模拟盘的指令开关是单独的 `PAPER_TELEGRAM_POLL`，默认关闭。若另有程序在用同一个机器人接收指令，实盘会发“指令冲突”提醒。每条消息开头的【实盘】或【模拟】表示来源。
 - **停止开仓**：`pause`、`emergency` 和健康检查只读写实盘账本，风控文件或其他设置写错时也能用。`resume` 和 `start` 仍要求全部设置有效。
 - **订单状态**：订单因限流、连不上交易所等原因根本没有发出时，直接作废并暂停开仓。已经发出但交易所查不到的订单，等链上确认区块超过订单签名的有效期且没有成交后作废。链上有成交但交易所查不到的，保持“未知”并暂停，等你核对。
+- **网页控制台**：`web` 在单独的 `live-web` 容器里启动控制台，读写实盘账本，不接触私钥，`/etc/predict-live` 里只挂载只读的风控文件。端口只发布在服务器本机的 `127.0.0.1:8788`。在 Cloud Shell 里进入仓库目录，执行 `bash console.sh japan-01` 建立隧道，再用“网页预览”打开 8080 端口，粘贴 `web` 显示的令牌。网页上能暂停新开仓和紧急停止，解除只能在服务器上执行 `sudo bash live.sh resume`。控制台开着时，`start` 会一并换上新版本。
 - **停止模拟盘**：`start` 会先停止模拟盘，避免两边同时占用公开节点的额度。之后请用 `live.sh update` 更新，不要执行不带服务名的 `docker compose up -d`，它会把模拟盘也启动起来。
 - **尚未验证**：实盘下单路径还没有在真实撮合服务上跑过。建议使用只放小额资金的专用钱包，先观察几天。
 
@@ -149,17 +152,18 @@ docker compose down
 ```sh
 cargo run --release -- web                # 浏览器打开 http://127.0.0.1:8787
 cargo run --release -- web --print-token  # 只显示访问令牌
-docker compose --profile web up -d --wait
+docker compose --profile web up -d --wait web  # 模拟盘账本，必须写服务名
 docker compose exec -T web predict-cluster web --print-token
+sudo bash live.sh web                     # 实盘账本，见上文“实盘”
 bash google-cloud.sh web-token            # 谷歌云：显示令牌
 bash google-cloud.sh web                  # 谷歌云：经 IAP 隧道转到本机 8787 端口
 ```
 
 - **页面**：总览页有现金、当日亏损、持仓、订单、当日风险额度、决策原因分布、延迟分位数、数据源（异常时附原因）和风控参数。另有决策（最新 200 条）、持仓与订单、提醒（最新 100 条）和集群页面。页面每 3 秒刷新当前标签，标签页在后台时暂停。
-- **令牌**：首次启动在数据目录生成 `web-token`，仅运行账号可读写。也可用 `WEB_TOKEN` 或 `WEB_TOKEN_FILE` 指定 16 至 256 个可见 ASCII 字符。所有接口都要令牌，令牌错误时延迟 1 秒才返回。浏览器只在当前标签页保存令牌。
-- **主机名**：只接受 `127.0.0.1`、`localhost`、`[::1]` 和 `--bind` 指定的具体 IP，用来防止外部网页借 DNS 重绑定访问控制台。经反向代理用域名访问时，把域名写入 `WEB_HOSTS`，多个用逗号分隔，不带端口。
+- **令牌**：首次启动在数据目录生成 `web-token`，仅运行账号可读写。也可用 `WEB_TOKEN` 或 `WEB_TOKEN_FILE` 指定 16 至 256 个可见 ASCII 字符。所有接口都要令牌，令牌错误时延迟 1 秒才返回。页面用 `X-Console-Token` 请求头发送令牌，脚本也可以用 `Authorization: Bearer`。两者都带时只看前者。浏览器只在当前标签页保存令牌。
+- **主机名**：只接受 `127.0.0.1`、`localhost`、`[::1]` 和 `--bind` 指定的具体 IP，用来防止外部网页借 DNS 重绑定访问控制台。经反向代理用域名访问时，把域名写入 `WEB_HOSTS`，多个用逗号分隔，不带端口。整个域名只接受 `.cloudshell.dev`，即 Cloud Shell 网页预览。这个域名下的名字只由谷歌分配，实盘控制台默认带上它。
 - **控制**：按钮只接受本页面发出的 JSON 请求。实盘账本不能在网页上解除暂停。出现链重组或订单未知时，网页也不能恢复。每次操作都写入审计记录并发出提醒。
-- **网络**：服务是明文 HTTP。不要把端口直接开放到公网，请经 SSH 隧道、内网或 HTTPS 反向代理访问。Compose 只把端口发布在宿主机本机。谷歌云的 `web` 操作需在装有 Google Cloud CLI 和浏览器的电脑上运行，经 Cloud Shell 网页预览访问未经测试。
+- **网络**：服务是明文 HTTP。不要把端口直接开放到公网，请经 SSH 隧道、内网或 HTTPS 反向代理访问。Compose 只把端口发布在宿主机本机。谷歌云的 `web` 操作需在装有 Google Cloud CLI 和浏览器的电脑上运行。经 Cloud Shell 网页预览访问实盘控制台的做法还没有实测。
 
 ## 测速与复盘
 
@@ -169,6 +173,7 @@ bash google-cloud.sh web                  # 谷歌云：经 IAP 隧道转到本�
 cargo run --release -- latency                # 本机，需要 BSC_RPC 和 BSC_WSS
 cargo run --release -- latency --seconds 300  # 可监听 10 至 600 秒
 docker compose exec -T bot predict-cluster latency
+sudo bash live.sh latency                     # 实盘：结果存入实盘账本
 bash google-cloud.sh latency                  # 谷歌云：在虚拟机上测
 ```
 

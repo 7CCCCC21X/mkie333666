@@ -7,14 +7,16 @@ use predict_cluster::{
     net::{self, Network, http::ReadClients},
     orders::Portfolio,
     replay,
+    report::status,
     telegram::Bot,
     units::{bjt, now},
+    web,
 };
-use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{
     env,
     fs::{self, File},
+    net::SocketAddr,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -74,35 +76,19 @@ enum Command {
     Emergency,
     /// 本地解除人工暂停，不解锁链重组和冲突市场
     Resume,
+    /// 启动网页控制台：看板、暂停和紧急停止，默认只接受本机连接
+    Web {
+        /// 监听地址
+        #[arg(long, default_value = "127.0.0.1:8787")]
+        bind: SocketAddr,
+        /// 只显示访问令牌，首次使用时生成，不启动服务
+        #[arg(long)]
+        print_token: bool,
+    },
 }
 fn print(value: Value) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(&value)?);
     Ok(())
-}
-fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
-    let g = Graph::load(c, w)?;
-    let live = db::flag(c, "live")?;
-    let beat = db::get::<i64>(c, "heartbeat")?;
-    let mut health = serde_json::Map::new();
-    let mut q =
-        c.prepare("SELECT key,value FROM kv WHERE key LIKE 'health:%' OR key LIKE 'lock:%'")?;
-    for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-        let (key, v) = row?;
-        health.insert(key, serde_json::from_str(&v)?);
-    }
-    Ok(json!({
-        "mode":if live{"live"}else{"paper"},"live":live,
-        "exchange_compiled":cfg!(feature="exchange"),
-        "execution_cash":db::get::<Value>(c,"execution_cash")?,"funds_ready":db::flag(c,"funds_ready")?,
-        "wallet_ready":db::flag(c,"wallet_ready")?,"feed":db::get::<String>(c,"feed")?,
-        "running":beat.is_some_and(|t|t>0 && (0..15000).contains(&(now()-t))),
-        "heartbeat":beat.filter(|t|*t>0).map(bjt),"head":db::get::<Value>(c,"head")?,
-        "wallets":w.seeds().len(),"signals":if live{w.live_allowlist.len()}else{w.signals().len()},"accounts":g.accounts.len(),"candidates":g.candidates.len(),
-        "paused":db::flag(c,"pause")?,"emergency":db::flag(c,"emergency")?,"reorg":db::flag(c,"reorg")?,
-        "pending":db::pending(c,None)?,"portfolio":Portfolio::load(c,cfg,now())?,
-        "telegram":if db::get::<Vec<i64>>(c,"routes")?.is_some_and(|v|!v.is_empty()){"enabled"}else{"preview"},
-        "delivery":db::notifications(c)?,"metrics":db::metrics(c,false)?,"sources":health,
-    }))
 }
 /// A new data directory is private to the account that runs the bot, as the systemd
 /// unit already ensures with UMask=0077. An existing one keeps its mode.
@@ -382,6 +368,36 @@ async fn main() -> Result<()> {
             print(status(&c, &cfg, &w)?)
         }
         Command::Status => print(status(&c, &cfg, &w)?),
+        Command::Web { bind, print_token } => {
+            let (token, file) = web::token(&dir)?;
+            if print_token {
+                println!("{token}");
+                return Ok(());
+            }
+            let hosts = web::extra_hosts(&env::var("WEB_HOSTS").unwrap_or_default())?;
+            let app = web::App::new(&path, cfg, w, live, &token, bind, hosts)?;
+            drop(c);
+            let listener = tokio::net::TcpListener::bind(bind)
+                .await
+                .with_context(|| format!("无法监听 {bind}"))?;
+            let local = listener.local_addr()?;
+            let ledger = if live { "实盘" } else { "模拟" };
+            println!("网页控制台 http://{}（{ledger}账本）", web::shown(local));
+            match file {
+                Some(file) => println!(
+                    "访问令牌保存在 {}，也可用 web --print-token 查看",
+                    file.display()
+                ),
+                None => println!("访问令牌来自 WEB_TOKEN"),
+            }
+            if !local.ip().is_loopback() {
+                eprintln!(
+                    "注意：正在监听非本机地址 {local}，通信是明文 HTTP。请只经 SSH 隧道、内网或 HTTPS 反向代理访问"
+                );
+            }
+            println!("按 Ctrl+C 停止");
+            web::serve(listener, app, shutdown()).await
+        }
         _ => unreachable!(),
     }
 }

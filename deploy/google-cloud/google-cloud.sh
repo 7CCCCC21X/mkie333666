@@ -13,6 +13,8 @@ bash google-cloud.sh ACTION --project PROJECT_ID [--zone asia-southeast1-b] [--n
   deploy      在指定的现有虚拟机上安装或升级，不创建虚拟机
   status | health | logs | watch | balances | alerts | replay | compare | tg-test | tg-chats
   start | stop | restart | pause | resume | emergency | rollback | shell
+  web         经 IAP 隧道把虚拟机上的网页控制台转到本机 http://127.0.0.1:8787
+  web-token   显示网页控制台的访问令牌
 也可设置 GCP_PROJECT_ID、GCP_ZONE、GCP_INSTANCE 和 GCP_MACHINE。
 USAGE
 }
@@ -35,7 +37,7 @@ while (($#)); do
 done
 case "$action" in
   help|--help|-h) usage; exit 0 ;;
-  plan|check|create|deploy|status|health|logs|watch|balances|alerts|replay|compare|tg-test|tg-chats|start|stop|restart|pause|resume|emergency|rollback|shell) ;;
+  plan|check|create|deploy|status|health|logs|watch|balances|alerts|replay|compare|tg-test|tg-chats|start|stop|restart|pause|resume|emergency|rollback|shell|web|web-token) ;;
   *) usage >&2; exit 2 ;;
 esac
 [[ $project =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]] || die '请用 --project 指定 Google Cloud 项目 ID'
@@ -91,6 +93,14 @@ remote() {
 }
 if [[ $action == shell ]]; then
   gc compute ssh "$instance" "${tunnel[@]}"
+  exit 0
+fi
+if [[ $action == web ]]; then
+  # The forward listens on this computer's loopback only. The console stops with the session.
+  echo '浏览器打开 http://127.0.0.1:8787 ，令牌用 web-token 操作查看。按 Ctrl+C 结束。'
+  gc compute ssh "$instance" "${tunnel[@]}" --ssh-flag=-oConnectTimeout=15 \
+    --ssh-flag=-oExitOnForwardFailure=yes --ssh-flag=-L127.0.0.1:8787:127.0.0.1:8787 \
+    --ssh-flag=-t --command='sudo -n /usr/local/sbin/predictctl web'
   exit 0
 fi
 if [[ $action != create && $action != deploy ]]; then

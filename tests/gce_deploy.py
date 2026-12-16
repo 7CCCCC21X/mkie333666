@@ -85,10 +85,21 @@ class GceDeploy(unittest.TestCase):
         self.assertIn("server-a:/tmp/predict-paper.", calls)
         self.assertNotIn("create ", calls)
         self.assertNotIn("services enable", calls)
-        for cmd in ("health", "status", "stop", "start", "emergency", "compare", "tg-test", "rollback"):
+        for cmd in ("health", "status", "stop", "start", "emergency", "compare", "tg-test", "rollback",
+                    "web-token"):
             calls = self.invoke(cmd)
             self.assertIn(f"predictctl {cmd}", calls)
             self.assertEqual(len(calls.splitlines()), 1)
+
+    def test_web_console_is_forwarded_to_local_loopback_only(self):
+        calls = self.invoke("web")
+        self.assertEqual(len(calls.splitlines()), 1)
+        for text in ["compute ssh", "--tunnel-through-iap", "--ssh-key-expire-after=",
+                     "-L127.0.0.1:8787:127.0.0.1:8787", "ExitOnForwardFailure=yes",
+                     "predictctl web"]:
+            self.assertIn(text, calls)
+        for text in ["0.0.0.0", "web-token", "create "]:
+            self.assertNotIn(text, calls)
 
     def test_permissions_collision_and_corrupt_package_block_install(self):
         self.assertNotIn("services enable", self.invoke("create", BILLING="False", ok=False))

@@ -68,6 +68,10 @@ bash google-cloud.sh alerts
 | `bash google-cloud.sh stop`、`start`、`restart` | 管理 systemd 进程 |
 | `bash google-cloud.sh rollback` | 切换至上次发布，保留配置和数据库 |
 | `bash google-cloud.sh shell` | 通过 IAP 登录虚拟机 |
+| `bash google-cloud.sh web-token` | 显示网页控制台的访问令牌 |
+| `bash google-cloud.sh web` | 在虚拟机上临时启动网页控制台，经 IAP 隧道转到本机 http://127.0.0.1:8787 ，按 Ctrl+C 结束 |
+
+网页控制台只在 `web` 会话期间运行，只监听虚拟机本机，不新增防火墙规则或公网端口。`web` 需在装有 Google Cloud CLI 和浏览器的电脑上运行，经 Cloud Shell 网页预览访问未经测试。页面和安全规则见仓库中文 README。
 
 升级失败会尝试退回上一程序版本。回滚不会撤销数据库迁移，跨版本升级前先备份。连接服务器后用 `sudo predictctl status` 查询，`sudo predictctl stop` 停止，`sudo predictctl start` 启动。配置在 `/etc/predict-paper/`。数据库、WAL 和锁位于 `/var/lib/predict-paper/`。停服务后备份整个目录并限制备份权限，定期监控磁盘容量。
 

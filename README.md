@@ -43,7 +43,8 @@ sudo bash live.sh setup      # 钱包、私钥（隐藏输入）、跟随名单�
 sudo bash live.sh check      # 只读预检，不下单
 sudo bash live.sh start      # 预检通过后启动实盘，同时停止模拟盘
 sudo bash live.sh status     # 另有 pause、emergency、resume、stop、logs
-sudo bash live.sh update     # 拉取新代码并重新编译镜像
+sudo bash live.sh report     # 全面检查，与 Telegram 的“全面检查”相同
+sudo bash live.sh update     # 拉取新代码并重新编译镜像，版本号写进程序
 sudo bash live.sh web        # 启动实盘网页控制台并显示令牌，web-stop 关闭
 sudo bash live.sh latency    # 测速约 1 分钟，结果在控制台“测速”页
 ```
@@ -87,13 +88,14 @@ Telegram 在模拟模式下也能独立工作。要收到新资金和新成交�
 
 | Telegram 指令或按钮 | 作用 |
 | --- | --- |
-| `/menu`、`/start` | 在输入框下方显示按钮：状态、暂停开仓、紧急停止 |
+| `/menu`、`/start` | 在输入框下方显示按钮：状态、全面检查、暂停开仓、紧急停止 |
 | `/status`、按钮“状态” | 查询数据源、确认高度、暂停状态和策略仓位。数据源异常时列出名称和原因，另列今日已自动恢复的短暂中断次数 |
+| `/check`、按钮“全面检查” | 一条消息看全：程序是否在运行、版本、能否开仓及暂停原因，数据源和节点，当前与下一期市场及冻结，执行钱包、风控额度和下一单能否开，持仓与订单，今日信号，延迟和提醒。需要处理的问题列在最前面，并写明影响和处理办法 |
 | `/pause`、`/stop_open` | 立即暂停开仓，保留风控减仓 |
 | `/emergency` | 立即冻结全部自动动作并报告剩余仓位 |
 | 按钮“暂停开仓”“紧急停止” | 先回复确认按钮。60 秒内点“确认暂停开仓”或“确认紧急停止”才执行，点“取消”放弃 |
 
-接收指令的程序启动时，会把 `/status`、`/pause`、`/emergency`、`/menu` 设为白名单聊天的指令菜单，在输入框旁的菜单按钮里选择，选中即执行，不再确认。按钮的确认只认同一个人在同一聊天里接着发的那条按钮或指令。群里的机器人默认开启隐私模式，可能收不到按钮发出的文字，群里请用指令。群里带机器人名的写法（如 `/pause@机器人名`）同样有效，名字不分大小写；写的是群里另一个机器人的名字时不执行。只有用户和聊天同时在白名单内的直接消息才有效。没有远程恢复、开启实盘、导出凭据或资金操作。通知按事件和聊天分别持久化，收到 429 时遵守 retry_after，网络错误退避重试，永久错误标为 failed。紧急停止、余额和新号提醒优先于常规成交。若远端已收到消息但响应丢失，Telegram 无法保证严格只送达一次。
+接收指令的程序启动时，会把 `/status`、`/check`、`/pause`、`/emergency`、`/menu` 设为白名单聊天的指令菜单，在输入框旁的菜单按钮里选择，选中即执行，不再确认。按钮的确认只认同一个人在同一聊天里接着发的那条按钮或指令。群里的机器人默认开启隐私模式，可能收不到按钮发出的文字，群里请用指令。群里带机器人名的写法（如 `/pause@机器人名`）同样有效，名字不分大小写；写的是群里另一个机器人的名字时不执行。只有用户和聊天同时在白名单内的直接消息才有效。没有远程恢复、开启实盘、导出凭据或资金操作。通知按事件和聊天分别持久化，收到 429 时遵守 retry_after，网络错误退避重试，永久错误标为 failed。紧急停止、余额和新号提醒优先于常规成交。若远端已收到消息但响应丢失，Telegram 无法保证严格只送达一次。
 
 数据源中断持续 30 秒才推送“不可用”，注明原因和已持续时长。恢复后 30 秒内又中断的算同一次中断，断开时间累计满 30 秒推送“反复中断”，注明断开次数和累计时长。推送过的中断，恢复后稳定 30 秒才推送“已恢复”。没到提醒时长就结束的中断只记录，按北京日计数，显示在 `/status`、`status` 命令和网页控制台里。时长默认 30 秒，可在 `config.json` 加 `healthAlertMs`（毫秒）修改，设为 0 则每次中断和恢复都立即推送。
 
@@ -141,6 +143,7 @@ https://predict.fun/profile/0xea19c59a0f350a2ee314f99995a0d45885ed8188
 ```sh
 docker compose logs --tail 30 bot
 docker compose exec -T bot predict-cluster status
+docker compose exec -T bot predict-cluster report
 docker compose exec -T bot predict-cluster watch
 docker compose exec -T bot predict-cluster balances
 docker compose exec -T bot predict-cluster alerts

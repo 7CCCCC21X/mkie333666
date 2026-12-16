@@ -1,6 +1,9 @@
 services:
   bot:
-    build: .
+    build:
+      context: .
+      args:
+        BUILD_COMMIT: ${BUILD_COMMIT:-}
     restart: unless-stopped
     environment:
       MODE: paper
@@ -31,7 +34,10 @@ services:
   # Optional paper web console, started by name: docker compose --profile web up -d web.
   # Published on this host's loopback only.
   web:
-    build: .
+    build:
+      context: .
+      args:
+        BUILD_COMMIT: ${BUILD_COMMIT:-}
     profiles: [web]
     restart: unless-stopped
     command: ["web", "--bind", "0.0.0.0:8787"]
@@ -56,6 +62,7 @@ services:
       context: .
       args:
         FEATURES: exchange
+        BUILD_COMMIT: ${BUILD_COMMIT:-}
     profiles: [live]
     restart: unless-stopped
     user: "0:0"
@@ -103,6 +110,7 @@ services:
       context: .
       args:
         FEATURES: exchange
+        BUILD_COMMIT: ${BUILD_COMMIT:-}
     profiles: [live-web]
     restart: unless-stopped
     user: "0:0"

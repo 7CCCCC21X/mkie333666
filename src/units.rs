@@ -140,7 +140,7 @@ pub fn bjt(ms: i64) -> String {
         .unwrap_or_else(|| "时间未知".into())
 }
 pub fn beijing_day(ms: i64) -> i64 {
-    (ms + 28_800_000).div_euclid(86_400_000)
+    ms.saturating_add(28_800_000).div_euclid(86_400_000)
 }
 pub fn hex(s: &str, bytes: usize) -> bool {
     s.len() == 2 + bytes * 2 && s.starts_with("0x") && s[2..].bytes().all(|b| b.is_ascii_hexdigit())

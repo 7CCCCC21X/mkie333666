@@ -33,7 +33,7 @@ pub fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
         }
     }
     Ok(json!({
-        "mode":if live{"live"}else{"paper"},"live":live,
+        "mode":if live{"live"}else{"paper"},"live":live,"version":crate::check::version(),
         "exchange_compiled":cfg!(feature="exchange"),
         "execution_cash":db::get::<Value>(c,"execution_cash")?,"funds_ready":db::flag(c,"funds_ready")?,
         "wallet_ready":db::flag(c,"wallet_ready")?,"feed":db::get::<String>(c,"feed")?,

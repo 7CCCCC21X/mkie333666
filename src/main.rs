@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use predict_cluster::{
+    check,
     config::{Config, Watchlist, read_json},
     db::{self, Control},
     monitor::Graph,
@@ -18,6 +19,7 @@ use std::{
     fs::{self, File},
     net::SocketAddr,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -58,6 +60,8 @@ enum Command {
     },
     /// 查看策略仓位、数据源、状态及延迟分位数
     Status,
+    /// 全面检查：运行、版本、数据源、市场、资金、持仓、信号、延迟和提醒，与 Telegram /check 相同
+    Report,
     /// 检查常驻进程心跳
     Health,
     /// 查看观察名单和待复核路径
@@ -145,21 +149,22 @@ async fn serve(
     std::os::unix::fs::OpenOptionsExt::mode(&mut lock, 0o600);
     let instance = lock.open(path.with_extension("lock"))?;
     instance.try_lock().context("数据目录已有运行实例")?;
-    let bot = Bot::load(&cfg)?;
+    let bot = {
+        let (cfg, w) = (cfg.clone(), w.clone());
+        Bot::load(&cfg)?.with_check(Arc::new(move |c| check::text(c, &cfg, &w, now())))
+    };
     let feed = env::var("FEED").unwrap_or_else(|_| "offline".into());
     ensure!(
         matches!(feed.as_str(), "offline" | "network"),
         "FEED 只接受 offline 或 network"
     );
     let ms = net::load_markets(markets)?;
+    // Host names only, for the full check: a node address can carry an access key.
+    let mut nodes = None;
     let service = if feed == "network" {
-        Some(Network::new(
-            path,
-            cfg.clone(),
-            w.clone(),
-            ReadClients::load()?,
-            ms,
-        )?)
+        let clients = ReadClients::load()?;
+        nodes = Some(clients.hosts());
+        Some(Network::new(path, cfg.clone(), w.clone(), clients, ms)?)
     } else {
         None
     };
@@ -196,7 +201,14 @@ async fn serve(
             db::emit(c, &format!("capital:{t}"), "本金上限", t, &change)?;
         }
         db::put(c, "heartbeat", &now())?;
+        db::put(c, "started", &now())?;
         db::put(c, "feed", &feed)?;
+        match &nodes {
+            Some(n) => db::put(c, "nodes", n)?,
+            None => {
+                c.execute("DELETE FROM kv WHERE key='nodes'", [])?;
+            }
+        }
         c.execute(
             "DELETE FROM kv WHERE key LIKE 'health:%' OR key LIKE 'why:%' OR key LIKE 'outage:%'",
             [],
@@ -209,21 +221,23 @@ async fn serve(
                 "机器人启动",
                 t,
                 &format!(
-                    "模式 {label}，数据源 {feed}，{} 个初始钱包，信号组 {signals} 个。",
-                    w.seeds().len()
+                    "模式 {label}，数据源 {feed}，{} 个初始钱包，信号组 {signals} 个，版本 {}。",
+                    w.seeds().len(),
+                    check::version()
                 ),
             )?;
         }
         Ok(())
     })?;
     println!(
-        "{label} | {feed} | {} 钱包 | {signals} 个信号账号 | Telegram {}",
+        "{label} | {feed} | {} 钱包 | {signals} 个信号账号 | Telegram {} | 版本 {}",
         w.seeds().len(),
         if bot.enabled() {
             "已启用"
         } else {
             "仅预览"
-        }
+        },
+        check::version()
     );
     let result = tokio::select! {
         res=shutdown()=>res,
@@ -464,6 +478,12 @@ async fn main() -> Result<()> {
             print(status(&c, &cfg, &w)?)
         }
         Command::Status => print(status(&c, &cfg, &w)?),
+        Command::Report => {
+            // One snapshot, while the service keeps writing.
+            let tx = c.transaction()?;
+            println!("{}", check::text(&tx, &cfg, &w, now())?);
+            Ok(())
+        }
         Command::Latency { seconds } => {
             let http = ReadClients::load()?;
             println!("测速中，约需 {} 秒……", seconds + 5);

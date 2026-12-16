@@ -225,7 +225,7 @@ impl ReadClients {
     }
     /// Host names only. A node URL can carry an access key in its path or query.
     /// Several nodes are listed in order.
-    pub(crate) fn hosts(&self) -> Value {
+    pub fn hosts(&self) -> Value {
         let rpc = self.rpc.iter().map(|n| host(&n.url)).collect::<Vec<_>>();
         let wss = self.bsc_ws.iter().map(host).collect::<Vec<_>>();
         json!({"rpc":rpc.join("、"),"wss":wss.join("、"),"api":host(&self.api)})

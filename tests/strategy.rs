@@ -8,12 +8,12 @@ use predict_cluster::{
     protocol::{
         Book,
         Direction::{self, D, U},
-        Fill, Market,
+        Fill, Log, Market,
         Side::{self, Buy, Sell},
         keccak, mark,
     },
     replay::Simulation,
-    units::{Amount, ONE, ZERO},
+    units::{Amount, ONE, ZERO, beijing_day},
 };
 use rusqlite::Connection;
 use serde_json::json;
@@ -606,6 +606,65 @@ fn first_fill_in_unmapped_market_notifies_once_without_inventing_direction() -> 
     }
     assert_eq!(s.count()?, 0);
     assert_eq!(db::notifications(&s.c)?["queued"], 1);
+    Ok(())
+}
+
+#[test]
+fn fills_in_other_markets_are_counted_per_beijing_day_for_the_check() -> Result<()> {
+    let s = Sim::new()?;
+    let sample = std::fs::read_to_string("fixtures/orderfilled.jsonl")?;
+    let logs = sample
+        .lines()
+        .take(2)
+        .map(serde_json::from_str)
+        .collect::<serde_json::Result<Vec<Log>>>()?;
+    let at = logs[0].time()?;
+    let owner = logs[0].owner()?;
+    // Another log of the same block from someone else, `seconds` later.
+    let other = |index: &str, seconds: i64| {
+        let mut log = logs[1].clone();
+        log.log_index = index.into();
+        log.block_timestamp = Some(format!("{:#x}", at / 1000 + seconds));
+        log.topics[2] = format!("0x{:064x}", 0xbbu8);
+        log
+    };
+    let seen = |c: &Connection| -> Result<(i64, u64, i64, String)> {
+        let v: serde_json::Value = db::get(c, "elsewhere")?.unwrap();
+        Ok((
+            v["day"].as_i64().unwrap(),
+            v["count"].as_u64().unwrap(),
+            v["last"].as_i64().unwrap(),
+            v["wallet"].as_str().unwrap().to_owned(),
+        ))
+    };
+    // Yesterday's count starts over. A repeat delivery is counted once.
+    let day = beijing_day(at);
+    db::put(
+        &s.c,
+        "elsewhere",
+        &json!({"day": day - 1, "count": 50, "last": at - 86_400_000, "wallet": "0x00"}),
+    )?;
+    for log in &logs {
+        s.e.unmapped(&s.c, log, s.t)?;
+        s.e.unmapped(&s.c, log, s.t)?;
+    }
+    assert_eq!(seen(&s.c)?, (day, 2, at, owner.clone()));
+    // A log that arrives late counts, but the latest one stays the latest.
+    s.e.unmapped(&s.c, &other("0x900", -60), s.t)?;
+    assert_eq!(seen(&s.c)?, (day, 3, at, owner));
+    // The next Beijing day starts a new count.
+    let tomorrow = (day + 1) * 86_400 - 8 * 3600 - at / 1000;
+    s.e.unmapped(&s.c, &other("0x901", tomorrow), s.t)?;
+    let wallet = format!("0x{:040x}", 0xbbu8);
+    assert_eq!(
+        seen(&s.c)?,
+        (day + 1, 1, at + tomorrow * 1000, wallet.clone())
+    );
+    // A log of the day before no longer adds to today.
+    s.e.unmapped(&s.c, &other("0x902", 1), s.t)?;
+    assert_eq!(seen(&s.c)?, (day + 1, 1, at + tomorrow * 1000, wallet));
+    // Nothing here becomes a decision.
+    assert_eq!(s.count()?, 0);
     Ok(())
 }
 

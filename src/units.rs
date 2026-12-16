@@ -81,20 +81,29 @@ impl FromStr for Amount {
                     .all(|c| c.is_ascii_digit()),
             "要求非负十进制字符串，最多 18 位小数"
         );
-        Self::from_wei(&format!("{whole}{frac:0<18}"))
+        // Every book level and stored balance is parsed here. Up to 19 integer
+        // digits fit a u64 and cannot overflow once scaled, so no buffer is needed.
+        if whole.len() > 19 {
+            return Self::from_wei(&format!("{whole}{frac:0<18}"));
+        }
+        let digits = |text: &str| text.bytes().fold(0u64, |n, c| n * 10 + u64::from(c - b'0'));
+        let scaled = digits(frac) * 10u64.pow(18 - frac.len() as u32);
+        Ok(Self(u128::from(digits(whole)) * SCALE + u128::from(scaled)))
     }
 }
 impl fmt::Display for Amount {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0 / SCALE)?;
-        if !self.0.is_multiple_of(SCALE) {
-            write!(
-                f,
-                ".{}",
-                format!("{:018}", self.0 % SCALE).trim_end_matches('0')
-            )?;
+        let whole = self.0 / SCALE;
+        let mut frac = (self.0 % SCALE) as u64;
+        if frac == 0 {
+            return write!(f, "{whole}");
         }
-        Ok(())
+        let mut width = 18;
+        while frac.is_multiple_of(10) {
+            frac /= 10;
+            width -= 1;
+        }
+        write!(f, "{whole}.{frac:0width$}")
     }
 }
 impl Serialize for Amount {
@@ -104,8 +113,18 @@ impl Serialize for Amount {
 }
 impl<'de> Deserialize<'de> for Amount {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(d)?;
-        s.parse().map_err(serde::de::Error::custom)
+        // Parse straight from the input text. Numbers are still rejected.
+        struct Text;
+        impl serde::de::Visitor<'_> for Text {
+            type Value = Amount;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a string")
+            }
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Amount, E> {
+                s.parse().map_err(E::custom)
+            }
+        }
+        d.deserialize_str(Text)
     }
 }
 pub fn now() -> i64 {
@@ -139,4 +158,75 @@ pub fn clean(s: &str) -> String {
         .filter(|c| !c.is_control() && !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
         .take(64)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The definition the parser has to keep: pad to 18 decimals and read the digits as wei.
+    fn padded(text: &str) -> Result<Amount> {
+        let (whole, frac) = text.split_once('.').unwrap_or((text, ""));
+        Amount::from_wei(&format!("{whole}{frac:0<18}"))
+    }
+
+    #[test]
+    fn decimal_text_is_exact_at_every_length_boundary() -> Result<()> {
+        for text in [
+            "0",
+            "0.51",
+            "1.",
+            "007.50",
+            "47623.712377568573610286",
+            "0.999999999999999999",
+            // 19 integer digits are the longest text read without a buffer.
+            "9999999999999999999.999999999999999999",
+            "10000000000000000000",
+            "18446744073709551616.5",
+        ] {
+            let value: Amount = text.parse()?;
+            assert_eq!(value, padded(text)?, "{text}");
+            let shown = value.to_string();
+            assert_eq!(shown.parse::<Amount>()?, value, "{text}");
+            assert_eq!(serde_json::to_string(&value)?, format!("\"{shown}\""));
+            assert_eq!(
+                serde_json::from_str::<Amount>(&format!("\"{text}\""))?,
+                value
+            );
+        }
+        for (wei, text) in [
+            (0, "0"),
+            (1, "0.000000000000000001"),
+            (10, "0.00000000000000001"),
+            (SCALE / 2, "0.5"),
+            (SCALE, "1"),
+            (SCALE + 1, "1.000000000000000001"),
+            (u128::MAX, "340282366920938463463.374607431768211455"),
+        ] {
+            assert_eq!(Amount(wei).to_string(), text);
+            assert_eq!(text.parse::<Amount>()?, Amount(wei));
+        }
+        let too_long = "9".repeat(40);
+        for text in [
+            "",
+            ".",
+            ".5",
+            "-1",
+            "+1",
+            "1e3",
+            " 1",
+            "1.2.3",
+            "1,5",
+            "٣",
+            "0.0000000000000000001",
+            "340282366920938463463.374607431768211456",
+            too_long.as_str(),
+        ] {
+            assert!(text.parse::<Amount>().is_err(), "{text:?}");
+        }
+        // A JSON number never becomes an amount.
+        assert!(serde_json::from_str::<Amount>("1").is_err());
+        assert!(serde_json::from_str::<Amount>("0.5").is_err());
+        Ok(())
+    }
 }

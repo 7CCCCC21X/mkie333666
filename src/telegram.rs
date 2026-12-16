@@ -184,7 +184,8 @@ impl Bot {
     }
     pub fn claim(&self, db: &mut Connection, time: i64) -> Result<Option<Delivery>> {
         db::write(db, |c| {
-            let mut statement=c.prepare("SELECT d.alert,d.chat,a.body,d.attempts FROM delivery d JOIN alerts a ON a.id=d.alert
+            // Polled four times a second while holding the write lock. Keep it prepared.
+            let mut statement=c.prepare_cached("SELECT d.alert,d.chat,a.body,d.attempts FROM delivery d JOIN alerts a ON a.id=d.alert
                 WHERE d.state='queued' AND d.due_ms<=? AND d.lease_until<=?
                 AND d.chat IN (SELECT value FROM json_each(?)) ORDER BY CASE
                     WHEN a.kind IN ('紧急停止','暂停新开仓','市场已冻结','机器人状态') THEN 0

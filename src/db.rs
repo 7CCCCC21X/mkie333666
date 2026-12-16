@@ -1,6 +1,6 @@
 use crate::units::{bjt, now};
 use anyhow::{Result, ensure};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
@@ -10,6 +10,8 @@ pub const DATABASE: &str = "predict-rust-paper.sqlite";
 pub fn open(path: impl AsRef<Path>) -> Result<Connection> {
     let con = Connection::open(path)?;
     con.busy_timeout(Duration::from_secs(5))?;
+    // One fill touches more distinct statements than rusqlite's default of 16 keeps prepared.
+    con.set_prepared_statement_cache_capacity(64);
     let version: i64 = con.pragma_query_value(None, "user_version", |r| r.get(0))?;
     ensure!(version <= 1, "数据库来自更新版本，请先备份并检查迁移");
     con.execute_batch(include_str!("../migration.sql"))?;
@@ -25,11 +27,13 @@ pub fn write<T>(db: &mut Connection, f: impl FnOnce(&Connection) -> Result<T>) -
     Ok(value)
 }
 pub fn get<T: DeserializeOwned>(db: &Connection, key: &str) -> Result<Option<T>> {
-    let data: Option<String> = db
-        .prepare_cached("SELECT value FROM kv WHERE key=?")?
-        .query_row([key], |r| r.get(0))
-        .optional()?;
-    data.map(|v| Ok(serde_json::from_str(&v)?)).transpose()
+    let mut statement = db.prepare_cached("SELECT value FROM kv WHERE key=?")?;
+    let mut rows = statement.query([key])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    // Decode from SQLite's own buffer. The graph and portfolio rows are large.
+    Ok(Some(serde_json::from_str(row.get_ref(0)?.as_str()?)?))
 }
 pub fn put<T: Serialize + ?Sized>(db: &Connection, key: &str, value: &T) -> Result<()> {
     db.prepare_cached(
@@ -119,8 +123,12 @@ pub fn control(db: &Connection, action: Control) -> Result<()> {
     }
     audit(db, "control", action)
 }
+/// The status list is spelled exactly like the partial index `unresolved`. SQLite
+/// only uses that index for an identical expression and scans all intents otherwise.
 pub fn pending(db: &Connection, market: Option<&str>) -> Result<bool> {
-    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM intents WHERE status IN ('PENDING','UNKNOWN') AND (?1 IS NULL OR market=?1))",[market],|r|r.get(0))?)
+    Ok(db
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM intents WHERE status IN ('UNKNOWN','PENDING') AND (?1 IS NULL OR market=?1))")?
+        .query_row([market], |r| r.get(0))?)
 }
 pub fn notifications(db: &Connection) -> Result<Value> {
     let mut counts = serde_json::Map::new();

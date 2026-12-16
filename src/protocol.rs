@@ -35,6 +35,14 @@ pub fn scalar(v: &Value) -> Result<String> {
         _ => bail!("字段应为字符串或整数"),
     }
 }
+/// Same result as `scalar(v)?.parse()`, read in place. A book has hundreds of these.
+fn decimal(v: &Value) -> Result<Amount> {
+    match v {
+        Value::String(s) => s.parse(),
+        Value::Number(n) => n.as_str().parse(),
+        _ => bail!("字段应为字符串或整数"),
+    }
+}
 pub fn timestamp(v: &Value) -> Result<i64> {
     let s = scalar(v)?;
     if let Ok(t) = s.parse::<i64>() {
@@ -334,8 +342,8 @@ impl Book {
                 .context("缺少盘口")?
                 .iter()
                 .map(|r| {
-                    let price = scalar(&r[0])?.parse::<Amount>()?;
-                    let qty = scalar(&r[1])?.parse::<Amount>()?;
+                    let price = decimal(&r[0])?;
+                    let qty = decimal(&r[1])?;
                     ensure!(price > ZERO && price < ONE && qty > ZERO, "盘口档位无效");
                     Ok((price, qty))
                 })

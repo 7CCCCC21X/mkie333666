@@ -302,7 +302,7 @@ impl Exchange {
                 // A process cannot have sent an intent for which no dispatch marker was committed.
                 // Never dispatch an old signal, even if its timestamp still looks fresh.
                 let mut q =
-                    c.prepare("SELECT hash FROM intents WHERE status IN ('PENDING','UNKNOWN')")?;
+                    c.prepare("SELECT hash FROM intents WHERE status IN ('UNKNOWN','PENDING')")?;
                 let pending = q
                     .query_map([], |r| r.get::<_, String>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;

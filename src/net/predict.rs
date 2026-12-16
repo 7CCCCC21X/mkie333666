@@ -250,12 +250,13 @@ impl Network {
         ensure!(b.time <= observed + 1000, "未来盘口");
         if self.cache.write().await.book(id, b.clone()) {
             let market = id.to_owned();
+            // Books are the busiest feed. Encode here so the one writer thread,
+            // which also takes every fill decision, only has to insert the row.
+            let snapshot = serde_json::to_string(&b)?;
             self.db
                 .run(move |c| {
-                    c.execute(
-                        "INSERT OR IGNORE INTO books VALUES(?,?,?,?)",
-                        rusqlite::params![market, b.time, observed, serde_json::to_string(&b)?],
-                    )?;
+                    c.prepare_cached("INSERT OR IGNORE INTO books VALUES(?,?,?,?)")?
+                        .execute(rusqlite::params![market, b.time, observed, snapshot])?;
                     Ok(())
                 })
                 .await?;

@@ -42,12 +42,14 @@ fn allowed(c: &Connection, i: &Intent, sub: &Submission, t: i64) -> Result<bool>
 }
 
 fn claim(c: &Connection, cfg: &Config, time: i64) -> Result<Option<Job>> {
+    // Polled every few seconds. A plain `ORDER BY rowid` makes SQLite walk the whole
+    // table in that order. The plus sign lets it read the partial index, which holds
+    // only the few unresolved orders, and sort those. The oldest one still wins.
     let Some(hash) = c
-        .query_row(
-            "SELECT hash FROM intents WHERE status IN ('PENDING','UNKNOWN') ORDER BY rowid LIMIT 1",
-            [],
-            |r| r.get::<_, String>(0),
-        )
+        .prepare_cached(
+            "SELECT hash FROM intents WHERE status IN ('UNKNOWN','PENDING') ORDER BY +rowid LIMIT 1",
+        )?
+        .query_row([], |r| r.get::<_, String>(0))
         .optional()?
     else {
         return Ok(None);

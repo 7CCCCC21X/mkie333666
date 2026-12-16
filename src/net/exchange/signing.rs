@@ -101,7 +101,7 @@ impl Signer {
         Self::new(key, wallet, smart)
     }
     fn new(key: SigningKey, wallet: &str, smart: bool) -> Result<Self> {
-        let pubkey = key.verifying_key().to_encoded_point(false);
+        let pubkey = key.verifying_key().to_sec1_point(false);
         let owner = format!("0x{}", hex::encode(&digest(&pubkey.as_bytes()[1..])[12..]));
         let wallet = address(wallet)?;
         ensure!(
@@ -121,10 +121,7 @@ impl Signer {
         } else {
             hash
         };
-        let (sig, id) = self
-            .key
-            .sign_prehash_recoverable(&value)
-            .map_err(|_| anyhow::anyhow!("本地签名失败"))?;
+        let (sig, id) = self.key.sign_prehash_recoverable(&value);
         ensure!(id.to_byte() <= 1, "不支持的恢复编号");
         let prefix = if self.smart {
             format!("01{}", &VALIDATOR[2..])
@@ -166,7 +163,7 @@ impl Signer {
         let mut bytes = Zeroizing::new([0u8; 32]);
         getrandom::getrandom(bytes.as_mut()).unwrap();
         let key = SigningKey::from_slice(bytes.as_ref()).unwrap();
-        let pubkey = key.verifying_key().to_encoded_point(false);
+        let pubkey = key.verifying_key().to_sec1_point(false);
         let owner = format!("0x{}", hex::encode(&digest(&pubkey.as_bytes()[1..])[12..]));
         Self::new(
             key,
@@ -448,6 +445,32 @@ mod tests {
                 .unwrap();
                 assert!(key == *signer.key.verifying_key());
             }
+        }
+        Ok(())
+    }
+    #[test]
+    fn fixed_key_signatures_match_an_independent_implementation() -> Result<()> {
+        // RFC 6979 makes a signature a pure function of key and digest. The expected bytes
+        // come from a separate pure-Python secp256k1 implementation, so a change of the
+        // signing library cannot alter them unnoticed. The key is a dummy without funds.
+        let owner = "0x4a62316623ad457f02cdc5d997ded67a383ec569";
+        for (wallet, smart, expected) in [
+            (
+                owner,
+                false,
+                "0x429263d1d0d3c690ce5320dae48e6dbd76c5aec99750ea4dda9e779dab03743c0b3ab4c64a4f6861790164cbbdbeb640813e40e7939c8006074bb568254f60af1b",
+            ),
+            (
+                "0x0000000000000000000000000000000000000001",
+                true,
+                "0x01845adb2c711129d4f3966735ed98a9f09fc4ce575ae3d0e1e626395e997a092ae44b974314b3a6f057aceca48f35eeb4f1ac8b671301209219546155eafae574df7e00bc8fe8e8f55825513e5d0f45c103cba5f81c",
+            ),
+        ] {
+            let key = SigningKey::from_slice(&[7u8; 32]).unwrap();
+            let signer = Signer::new(key, wallet, smart)?;
+            assert_eq!(signer.owner, owner);
+            let auth = signer.authenticate("Known answer, never a real challenge")?;
+            assert_eq!(auth["signature"], expected);
         }
         Ok(())
     }

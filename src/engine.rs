@@ -391,23 +391,35 @@ impl Engine {
             return Ok(Decision::skip("仓位未知"));
         }
         db::put(c, &key, &target)?;
-        let portfolio = Portfolio::load(c, cfg, time)?;
-        let existing = portfolio.positions.get(&m.id);
+        let buy = f.side == Side::Buy;
+        // Only a sell has to know up front whether it exits our own position. A buy
+        // reads the positions after crossing the trigger, which few fills ever do.
+        let ours = if buy {
+            None
+        } else {
+            Some(Portfolio::load(c, cfg, time)?)
+        };
+        let held = ours.as_ref().and_then(|p| p.positions.get(&m.id));
+        let unresolved = if buy {
+            None
+        } else {
+            Some(db::pending(c, Some(&m.id))?)
+        };
         // A sell can race our own first fill. It must stop an unsent entry and
         // request a position review even before the first receipt credits shares.
-        let pending_entry = if f.side == Side::Sell && db::pending(c, Some(&m.id))? {
-            let data: String = c.query_row(
-                "SELECT data FROM intents WHERE market=? AND status IN ('PENDING','UNKNOWN')",
-                [&m.id],
-                |r| r.get(0),
-            )?;
+        let pending_entry = if unresolved == Some(true) {
+            let data: String = c
+                .prepare_cached(
+                    "SELECT data FROM intents WHERE market=? AND status IN ('UNKNOWN','PENDING')",
+                )?
+                .query_row([&m.id], |r| r.get(0))?;
             let i: Intent = serde_json::from_str(&data)?;
             i.side == Side::Buy && i.leader == f.wallet && i.dir == f.dir
         } else {
             false
         };
         let follows = pending_entry
-            || existing.is_some_and(|p| p.leader == f.wallet && p.dir == f.dir && p.qty > ZERO);
+            || held.is_some_and(|p| p.leader == f.wallet && p.dir == f.dir && p.qty > ZERO);
         if o.history {
             if f.side == Side::Sell && follows {
                 db::pause(
@@ -439,15 +451,18 @@ impl Engine {
         if db::flag(c, "emergency")?
             || db::flag(c, "reorg")?
             || db::flag(c, &format!("lock:{}", m.id))?
-            || db::pending(c, Some(&m.id))?
+            || match unresolved {
+                Some(known) => known,
+                None => db::pending(c, Some(&m.id))?,
+            }
         {
             if follows && f.side == Side::Sell {
                 db::pause(c, &f.id, "市场冻结或订单未决，已错过减仓，请核对实际持仓")?;
             }
             return Ok(Decision::skip("冻结"));
         }
-        let buy = f.side == Side::Buy;
-        let (budget, limit, vwap) = if buy {
+        let portfolio;
+        let (existing, budget, limit, vwap) = if buy {
             if !f.taker {
                 return Ok(Decision::skip("被动买入"));
             }
@@ -456,11 +471,19 @@ impl Engine {
             win.retain(|x| x.time > f.time - cfg.window_ms && x.time <= f.time);
             let previous = win.iter().try_fold(ZERO, |n, r| n.plus(r.cash))?;
             let total = previous.plus(f.cash)?;
-            win.push(Point {
-                time: f.time,
-                qty: f.qty,
-                cash: f.cash,
-            });
+            // One order arrives as many logs and block times only have whole seconds.
+            // Points expire by timestamp alone, so adding up equal timestamps keeps
+            // every total while the stored window stays a few points long.
+            if let Some(point) = win.iter_mut().find(|x| x.time == f.time) {
+                point.qty = point.qty.plus(f.qty)?;
+                point.cash = point.cash.plus(f.cash)?;
+            } else {
+                win.push(Point {
+                    time: f.time,
+                    qty: f.qty,
+                    cash: f.cash,
+                });
+            }
             db::put(c, &wk, &win)?;
             if total < cfg.trigger || previous >= cfg.trigger {
                 return Ok(Decision::skip("未首次跨线"));
@@ -486,6 +509,8 @@ impl Engine {
             if votes.len() < cfg.confirmations {
                 return Ok(Decision::skip("等待同向确认"));
             }
+            portfolio = Portfolio::load(c, cfg, time)?;
+            let existing = portfolio.positions.get(&m.id);
             if let Some(p) = existing {
                 if p.leader != f.wallet || p.dir == f.dir || p.opens > cfg.reversals {
                     return Ok(Decision::skip("集群去重或反手次数已满"));
@@ -503,9 +528,10 @@ impl Engine {
             if !portfolio.can_open(cfg, &m.id, budget)? {
                 return Ok(Decision::skip("资金或风控限额"));
             }
-            (budget, cfg.max_price.min(vwap.plus(cfg.chase)?), vwap)
+            let limit = cfg.max_price.min(vwap.plus(cfg.chase)?);
+            (existing, budget, limit, vwap)
         } else {
-            let Some(p) = existing.filter(|_| follows) else {
+            let Some(p) = held.filter(|_| follows) else {
                 return Ok(Decision::skip("无对应策略仓位"));
             };
             if time < f.time || time - f.time > cfg.expiry {
@@ -521,7 +547,7 @@ impl Engine {
             let old_goal = db::get::<Amount>(c, &goal_key)?.unwrap_or(p.qty).min(p.qty);
             let desired = old_goal.ratio(target.get(f.dir), before)?;
             db::put(c, &goal_key, &desired)?;
-            (p.qty.minus(desired)?, floor, reference)
+            (Some(p), p.qty.minus(desired)?, floor, reference)
         };
         let Some(book) = o
             .book

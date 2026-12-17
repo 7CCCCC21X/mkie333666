@@ -12,6 +12,7 @@
 #   resume     解除暂停              stop       停止实盘进程
 #   web        启动实盘网页控制台并显示访问令牌，在 Cloud Shell 里用 console.sh 打开
 #   web-stop   关闭网页控制台
+#   web-token  换一个新的控制台令牌，旧令牌马上失效（令牌泄露或截过图时用）
 #   latency    测速约 1 分钟：出块到下单各阶段耗时，结果存入实盘账本供控制台复盘
 #   nodes      BSC 节点改用两个公开节点，一个出错时自动改用另一个
 #   update     拉取新代码并重新编译镜像
@@ -133,6 +134,7 @@ setup() {
 
   say ""
   say "【3/4】跟随哪些账号"
+  say "以后也可以在网页控制台的“集群”页增减跟单账号，每次修改都发 Telegram 提醒。"
   ask "直接回车 = 全部 12 个信号账号（和模拟盘相同）；或输入地址，用逗号分隔：" list
   list=${list,,}
   [ -n "$list" ] || list=all
@@ -308,8 +310,22 @@ web() {
   say "  git pull"
   say "  bash console.sh $(hostname)"
   say '看到“隧道已建立”后，点 Cloud Shell 上方的“网页预览”按钮，选“在端口 8080 上预览”，粘贴上面的令牌。'
-  say "控制台可以暂停开仓、紧急停止，还能调整资金参数（每次修改都发 Telegram 提醒）。解除暂停仍要在服务器上执行 sudo bash live.sh resume。"
+  say "控制台可以暂停开仓、紧急停止、调整资金参数，还能确认待复核地址、导入地址、增减跟单账号（每次修改都发 Telegram 提醒）。"
+  say "令牌能让机器人跟任意地址下单，请像私钥一样保管。解除暂停仍要在服务器上执行 sudo bash live.sh resume。"
   say "不用时执行 sudo bash live.sh web-stop 关闭。"
+}
+
+# The console keeps its token in memory: delete the file, then restart it to write a new one.
+web_token() {
+  [ -f "$SECRETS/risk.json" ] || die "还没有设置，请先 sudo bash live.sh setup"
+  say "换新的控制台令牌，旧令牌马上失效……"
+  compose up -d --wait --wait-timeout 120 live-web ||
+    die "控制台没有正常启动，请执行 sudo docker compose logs live-web 查看原因"
+  compose exec -T live-web rm -f /live/web-token || die "删不掉旧令牌，没有改动"
+  compose restart live-web >/dev/null ||
+    die "控制台没有重新启动，请执行 sudo docker compose logs live-web 查看原因"
+  say "已换新令牌。浏览器里已打开的控制台需要重新输入令牌。"
+  web
 }
 
 latency() {
@@ -348,12 +364,13 @@ status | pause | emergency | resume | report | decisions | orders) cli "$1" ;;
 logs) compose logs --tail 100 live ;;
 web) web ;;
 web-stop) compose stop live-web ;;
+web-token) web_token ;;
 latency) latency ;;
 nodes) nodes ;;
 update) update ;;
 build) build ;;
 *)
-  sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
   exit 1
   ;;
 esac

@@ -67,7 +67,7 @@ button {
 }
 button:hover:not(:disabled) { background: var(--wash); }
 button:disabled { opacity: 0.45; cursor: not-allowed; }
-button:focus-visible, select:focus-visible, input:focus-visible, [tabindex]:focus-visible {
+button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-visible, [tabindex]:focus-visible {
   outline: 2px solid var(--series-1);
   outline-offset: 2px;
 }
@@ -122,6 +122,7 @@ input, select {
   border-radius: 8px;
   border: 1px solid var(--ring);
   background: var(--surface);
+  overflow-wrap: anywhere;
 }
 .banner.bad { border-color: var(--critical); }
 .banner.ok { border-color: var(--good); }
@@ -165,6 +166,9 @@ input, select {
 main { padding: 12px 20px 40px; transition: opacity 0.2s; }
 main.stale { opacity: 0.55; }
 .tab { display: grid; gap: 16px; }
+.intro { display: grid; gap: 4px; margin: 12px 0; }
+.intro p { margin: 0; }
+.auto-note { margin: 0; }
 
 /* Cards, tiles, grids */
 .card {
@@ -310,3 +314,21 @@ h3 { font-size: 13px; margin: 6px 0 0; font-weight: 600; color: var(--ink-2); }
 .form-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 .kv .was { color: var(--ink-2); font-size: 12px; margin-left: 6px; }
 #confirm-text { white-space: pre-line; }
+
+/* Follow list and import */
+button.mini { padding: 2px 10px; font-size: 12px; border-radius: 6px; }
+.import-form { display: grid; gap: 8px; }
+.import-form textarea {
+  font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--axis);
+  border-radius: 8px;
+  padding: 8px 10px;
+  width: 100%;
+  min-height: 6em;
+  resize: vertical;
+}
+.import-result { display: grid; gap: 8px; border-top: 1px solid var(--grid); padding-top: 12px; }
+.import-result p { margin: 0; }
+.import-result select { padding: 2px 8px; }

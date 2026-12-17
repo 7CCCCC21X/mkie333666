@@ -4,7 +4,7 @@
 //! restart, so `snapshot` turns an error or a panic into the reply.
 use crate::{
     config::{Config, Watchlist, daily_minute},
-    db,
+    db, follow,
     monitor::Graph,
     net::predict::period,
     orders::{Intent, Portfolio},
@@ -549,17 +549,16 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
 
     // What the accounts we watch have been doing.
     s.push_str("\n【信号】\n");
-    let signals = if live {
-        w.live_allowlist.len()
-    } else {
-        w.signals().len()
-    };
+    let signals = follow::list(c, cfg, w)?.len();
     writeln!(
         s,
         "跟随 {signals} 个钱包；关联账号 {} 个，候选复核 {} 个",
         g.accounts.len(),
         g.candidates.len()
     )?;
+    if follow::auto(c)? {
+        s.push_str("新关联账号自动跟单：已打开，可在网页控制台“集群”页关闭\n");
+    }
     let mut seen = 0i64;
     let mut late = 0i64;
     let mut reasons = vec![];
@@ -1386,6 +1385,13 @@ mod tests {
         // Paper mode follows the paper signals and resumes from the command line.
         let signals = format!("跟随 {} 个钱包；", w.signals().len());
         assert!(report.contains(&signals), "{report}");
+        // Automatic following is named only while it is on.
+        let auto = "新关联账号自动跟单：已打开，可在网页控制台“集群”页关闭";
+        assert!(!report.contains("自动跟单"), "{report}");
+        db::put(&c, "follow_auto", &true)?;
+        let on = text(&c, &cfg, &w, T)?;
+        assert!(on.lines().any(|l| l == auto), "{on}");
+        db::put(&c, "follow_auto", &false)?;
         db::put(&c, "heartbeat", &(T - 60_000))?;
         db::put(&c, "head", &json!({"height": 1, "time": T - 600_000}))?;
         db::put(&c, "feed", &"network")?;

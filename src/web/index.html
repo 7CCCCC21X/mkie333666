@@ -170,14 +170,43 @@
     </section>
 
     <section id="tab-watch" class="tab" role="tabpanel" aria-labelledby="t-watch" hidden>
-      <p id="w-sub" class="muted small"></p>
+      <div class="intro">
+        <p id="w-sub" class="muted small"></p>
+        <p id="w-note" class="muted small"></p>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>新关联账号自动跟单</h2><span id="auto-state"></span></div>
+        <p id="auto-note" class="muted small auto-note"></p>
+        <div class="form-actions">
+          <button id="auto-toggle" type="button"></button>
+        </div>
+      </div>
       <div class="card flush">
-        <div class="card-head pad"><h2>观察账号</h2></div>
+        <div class="card-head pad"><h2>观察账号</h2><span id="w-follow" class="muted small"></span></div>
         <div id="w-accounts" class="scroll"></div>
       </div>
       <div class="card flush">
         <div class="card-head pad"><h2>待复核地址</h2></div>
         <div id="w-candidates" class="scroll"></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>导入地址</h2></div>
+        <form id="import-form" class="import-form" autocomplete="off" novalidate>
+          <label for="import-text" class="muted small" id="import-label">每行一个地址，地址后空一格可以写备注名。检查后逐个选择只观察还是跟单，确认后才保存。</label>
+          <textarea id="import-text" rows="4" spellcheck="false" placeholder="0x… 备注名"></textarea>
+          <p id="import-error" class="error" role="alert" hidden></p>
+          <div class="form-actions">
+            <button id="import-check" type="submit" class="primary">检查</button>
+          </div>
+        </form>
+        <div id="import-result" class="import-result" hidden>
+          <p id="import-sub" class="muted small"></p>
+          <div id="import-table" class="scroll"></div>
+          <div class="form-actions">
+            <button id="import-cancel" type="button">取消</button>
+            <button id="import-save" type="button" class="primary">导入</button>
+          </div>
+        </div>
       </div>
       <div class="grid2">
         <div class="card flush">

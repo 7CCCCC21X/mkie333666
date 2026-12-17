@@ -1,7 +1,7 @@
 //! Read-only views of the ledger, shared by the command line and the web console.
 use crate::{
     config::{Config, Watchlist},
-    db,
+    db, follow,
     monitor::Graph,
     orders::Portfolio,
     risk::{self, Risk},
@@ -10,7 +10,7 @@ use crate::{
 use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 pub fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
     let g = Graph::load(c, w)?;
@@ -40,7 +40,7 @@ pub fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
         "wallet_ready":db::flag(c,"wallet_ready")?,"feed":db::get::<String>(c,"feed")?,
         "running":db::running(c,now())?,
         "heartbeat":beat.filter(|t|*t>0).map(bjt),"head":db::get::<Value>(c,"head")?,
-        "wallets":w.seeds().len(),"signals":if live{w.live_allowlist.len()}else{w.signals().len()},"accounts":g.accounts.len(),"candidates":g.candidates.len(),
+        "wallets":w.seeds().len(),"signals":follow::list(c,cfg,w)?.len(),"follow_auto":follow::auto(c)?,"accounts":g.accounts.len(),"candidates":g.candidates.len(),
         "paused":db::flag(c,"pause")?,"emergency":db::flag(c,"emergency")?,"reorg":db::flag(c,"reorg")?,
         "pending":db::pending(c,None)?,"portfolio":Portfolio::load(c,cfg,now())?,
         "telegram":if db::get::<Vec<i64>>(c,"routes")?.is_some_and(|v|!v.is_empty()){"enabled"}else{"preview"},
@@ -187,20 +187,19 @@ pub fn alerts(c: &Connection, limit: usize) -> Result<Value> {
     Ok(json!(list))
 }
 
-/// Watched accounts, candidates waiting for review and external balances above the threshold.
-pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist, live: bool) -> Result<Value> {
+/// Watched accounts and whether the bot follows each, candidates waiting for review and
+/// external balances above the threshold.
+pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
+    // The ledger says whose list this is, as in `status` and the follow-list check.
+    let live = db::flag(c, "live")?;
     let g = Graph::load(c, w)?;
-    let signals: BTreeSet<String> = if live {
-        w.live_allowlist.iter().cloned().collect()
-    } else {
-        w.signals()
-    };
+    let followed = follow::list(c, cfg, w)?;
     let accounts = g
         .accounts
         .iter()
         .map(|(a, x)| {
             json!({
-                "address":a,"name":clean(&x.name),"group":clean(&x.group),"signal":signals.contains(a),
+                "address":a,"name":clean(&x.name),"group":clean(&x.group),"follow":followed.contains(a),
                 "cash":g.balances.get(a),"hops":g.paths.get(a).map(Vec::len),
             })
         })
@@ -223,6 +222,7 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist, live: bool) -> Result<
         external.insert(a, json!(v));
     }
     Ok(json!({
+        "live":live,"follow_count":followed.len(),"follow_editable":follow::editable(c)?,"follow_auto":follow::auto(c)?,"most_items":follow::MOST_ITEMS,"name_chars":follow::NAME,
         "accounts":accounts,"candidates":candidates,"external_above":external,
         "public":g.public.len(),"contracts":g.contracts.len(),"paths":g.paths.len(),
         "threshold":cfg.threshold,"head":db::get::<Value>(c,"head")?,

@@ -2,7 +2,7 @@
 use super::{Exchange, Submission, signing::size_step, venue::NotSent};
 use crate::{
     config::Config,
-    db,
+    db, follow,
     net::{Network, chain::Head},
     orders::{self, Intent, Portfolio, Receipt, Status},
     protocol::{FILLED, Log, Side, scalar, topic_address},
@@ -34,7 +34,8 @@ struct Job {
     send: bool,
 }
 fn allowed(c: &Connection, i: &Intent, sub: &Submission, t: i64) -> Result<bool> {
-    let whitelist = db::get::<Vec<String>>(c, "live_allowlist")?.unwrap_or_default();
+    // The list in force when the order goes out. Every live start stores one.
+    let listed = follow::has(c, &i.leader)?.unwrap_or(false);
     Ok((sub.created..=sub.expires).contains(&t)
         && db::flag(c, "live")?
         && !db::flag(c, "emergency")?
@@ -42,7 +43,7 @@ fn allowed(c: &Connection, i: &Intent, sub: &Submission, t: i64) -> Result<bool>
         && !db::flag(c, &format!("lock:{}", i.market))?
         && db::flag(c, "wallet_ready")?
         // An exit only reduces a position the engine opened after an allowed account.
-        && (whitelist.contains(&i.leader) || !sub.plan.buy)
+        && (listed || !sub.plan.buy)
         && (!sub.plan.buy || !db::flag(c, "pause")?))
 }
 

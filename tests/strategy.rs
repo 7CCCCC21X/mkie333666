@@ -3,7 +3,7 @@ use predict_cluster::{
     config::{Config, QuantityUnit, Watchlist, read_json},
     db,
     engine::{Engine, Observation},
-    matches,
+    follow, matches,
     orders::{self, Intent, Portfolio, Receipt, Status},
     protocol::{
         Book,
@@ -204,6 +204,47 @@ fn an_account_taken_off_the_list_is_still_followed_out_of_our_position() -> Resu
     assert_eq!(s.p()?.positions[&s.m.id].qty, ZERO);
     // With nothing left to exit, the account opens nothing new.
     assert_eq!(s.apply(s.f(6, 0, U, Buy, "1000"))?, "仅观察");
+    Ok(())
+}
+#[test]
+fn the_follow_list_in_the_ledger_decides_from_the_next_fill() -> Result<()> {
+    let mut s = Sim::new()?;
+    let (cfg, w) = (s.e.cfg.clone(), s.w.clone());
+    let watched = w.accounts[12].address.clone();
+    let first = w.accounts[0].address.clone();
+    let configured = follow::configured(&cfg, &w, false);
+    let t = s.t;
+    db::write(&mut s.c, |c| follow::adopt(c, &cfg, &w, &configured, t))?;
+    let console = |s: &mut Sim, a: &str, on: bool| -> Result<Vec<String>> {
+        let item = follow::Item {
+            address: a.to_owned(),
+            follow: on,
+            name: String::new(),
+        };
+        let t = s.t;
+        db::write(&mut s.c, |c| follow::change(c, &cfg, &w, &[item], t))
+    };
+    // Account 12 is watched only until the console follows it. The engine stays as built.
+    assert_eq!(s.apply(s.f(1, 12, U, Buy, "1000"))?, "仅观察");
+    s.advance(4000);
+    console(&mut s, &watched, true)?;
+    assert_eq!(s.apply(s.f(2, 12, U, Buy, "1000"))?, "BUY");
+    let held = s.p()?.positions[&s.m.id].qty;
+    // An account the console stops following opens nothing.
+    console(&mut s, &first, false)?;
+    s.advance(4000);
+    assert_eq!(s.apply(s.f(3, 0, D, Buy, "1000"))?, "仅观察");
+    // Neither does account 12 once dropped, but our position after it follows its exit.
+    console(&mut s, &watched, false)?;
+    s.advance(4000);
+    assert_eq!(s.apply(s.f(4, 12, U, Buy, "1000"))?, "仅观察");
+    assert_eq!(s.apply(s.f(5, 12, U, Sell, "1000"))?, "SELL");
+    assert!(s.p()?.positions.get(&s.m.id).is_none_or(|p| p.qty < held));
+    // Our own wallet is never followed, whatever the ledger says.
+    db::put(&s.c, follow::IN_FORCE, &[&watched])?;
+    s.e.cfg.own.push(watched.clone());
+    s.advance(4000);
+    assert_eq!(s.apply(s.f(6, 12, D, Buy, "1000"))?, "仅观察");
     Ok(())
 }
 /// A start, which puts the configured limits in force when they changed.

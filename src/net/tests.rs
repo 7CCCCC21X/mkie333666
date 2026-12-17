@@ -279,15 +279,39 @@ async fn confirmed_range_finds_forwarded_funds_retries_404_and_reports_transient
     // Funded again, it is a candidate again.
     g.candidates.insert(candidate.clone(), fresh);
     g.save(&c)?;
+    // With automatic following on, the account the review confirms is followed at once.
+    let (cfg, _) = settings()?;
+    crate::follow::adopt(
+        &c,
+        &cfg,
+        &w,
+        &crate::follow::configured(&cfg, &w, false),
+        now(),
+    )?;
+    crate::follow::set_auto(&c, true, now())?;
+    assert_eq!(crate::follow::has(&c, &candidate)?, Some(false));
     exists.store(true, SeqCst);
     net.review_once().await?;
     let g = Graph::load(&c, &w)?;
     assert_eq!(g.accounts[&candidate].name, "new");
     assert!(!g.accounts[&candidate].paper_signal);
     assert_eq!(g.balances[&candidate], amount("1200"));
+    assert_eq!(crate::follow::has(&c, &candidate)?, Some(true));
+    // Tracked live from the next WebSocket refresh.
+    assert!(net.cache.read().await.targets.contains(&candidate));
+    let found: String = c.query_row(
+        "SELECT body FROM alerts WHERE kind='新关联账号'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(
+        found.contains("模拟跟单") && found.contains("自动加入跟单"),
+        "{found}"
+    );
     assert!(!net.sync_once(10).await?);
     assert!(!net.sync_once(10).await?);
-    assert_eq!(db::notifications(&c)?["queued"], 2);
+    // The crossing, the new account and turning automatic following on.
+    assert_eq!(db::notifications(&c)?["queued"], 3);
     changed.store(true, SeqCst);
     assert!(net.sync_once(10).await.is_err());
     assert!(db::flag(&c, "reorg")? && db::flag(&c, "emergency")?);

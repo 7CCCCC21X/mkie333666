@@ -35,7 +35,7 @@ cargo build --locked --offline --release --features exchange --target-dir target
 
 推荐使用 Docker Compose 的 `live` 服务和 `live.sh`，它会替你完成下面各项，私钥通过隐藏输入写入仅 root 可读的文件。仓库只附带保守的初始风控文件 `deploy/live/risk.json`，不附私钥。不要向聊天、Git、日志、命令历史或 Telegram 提供任何凭据。Google Cloud 模拟服务没有切换入口。手动运行时须满足以下条件。
 
-1. 在独立受控主机和数据目录中使用单独编译的 `target/exchange/release/predict-cluster`。跟随名单只允许初始 12 个策略账号中的明确子集，有两种写法，只能选一种：在单独维护的本地名单里填写 `live_allowlist` 并通过 `--watchlist` 传入；或者设置 `LIVE_ALLOWLIST`，取值 `all` 表示全部 12 个信号账号，也可以填用逗号分隔的地址。自动发现的账号永远无权限。
+1. 在独立受控主机和数据目录中使用单独编译的 `target/exchange/release/predict-cluster`。跟随名单只允许初始 12 个策略账号中的明确子集，有两种写法，只能选一种：在单独维护的本地名单里填写 `live_allowlist` 并通过 `--watchlist` 传入；或者设置 `LIVE_ALLOWLIST`，取值 `all` 表示全部 12 个信号账号，也可以填用逗号分隔的地址。这只是第一次启动时的跟单名单，之后可以在网页控制台的“集群”页增减，重启时配置没改就沿用控制台的名单（见 README 网页控制台的“跟单名单”）。自动发现的账号默认只观察；在控制台打开“新关联账号自动跟单”后，机器人核实的新关联账号会自动加入跟单，每加入一个都发提醒（见 README 网页控制台的“新关联账号自动跟单”）。下单前再按账本里的当前名单核对一次，名单缺失时不发送开仓订单。
 2. 使用受限的本地环境文件设置 `EXECUTION_ADDRESS`、`EXECUTION_KIND`（eoa 或 predict）和 `EXECUTION_KEY_FILE`。最后一项只接受本机受保护的文件路径，文件须为普通文件且仅所有人可读写。执行钱包不能是目标、资金路径或公共合约地址。Predict Account 会核对 ECDSA 验证器中的实际所有者。
 3. 将 `LIVE_RISK_FILE` 设为独立的风控 JSON 文件路径，全部字段必须提供，不能直接使用模拟配置。以下表格列出单位。实盘启用前应单独评估本金、费用、最坏亏损与可承受风险。
 4. 必须配置 HTTPS 的 `BSC_RPC`、WSS 的 `BSC_WSS`、`PREDICT_API_KEY` 或相应的 `_FILE` 路径。最后由本人明确选择 `FEED=network`、`MODE=live`，并将 `LIVE_CONFIRM` 设置为 `I_ACCEPT_REAL_ORDERS_FOR_` 后拼接完整小写执行地址。任何缺项都会拒绝初始化或阻断发送。

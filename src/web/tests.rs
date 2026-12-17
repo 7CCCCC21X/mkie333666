@@ -369,20 +369,45 @@ async fn cloud_shell_preview_reaches_the_console_with_its_own_token_header() -> 
             .await?;
         assert_eq!(a.status, 421, "{host}");
     }
-    // A control from the preview page itself, and one claiming another preview's origin.
-    let control = |origin: &str| {
+    // Controls. The proxy may pass on the preview's name as Host or a loopback one of its
+    // own, so the browser's Sec-Fetch-Site decides whether the page itself sent them.
+    let local = s.host();
+    let page = format!("https://{preview}");
+    let control = |path: &str, host: &str, origin: &str, site: &str| {
         format!(
-            "POST /api/control/pause HTTP/1.1\r\nHost: {preview}\r\nOrigin: {origin}\r\nSec-Fetch-Site: same-origin\r\nX-Console-Token: {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n"
+            "POST /api/control/{path} HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n{site}X-Console-Token: {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n"
         )
     };
+    // A page on another preview address is another site to the browser.
     let other = "https://8080-cs-987654321-default.cs-asia-east1-cats.cloudshell.dev";
-    assert_eq!(s.send(&control(other), "{}").await?.status, 403);
-    assert!(!s.flag("pause")?);
-    let a = s
-        .send(&control(&format!("https://{preview}")), "{}")
-        .await?;
+    for site in ["cross-site", "same-site"] {
+        for host in [preview, &local] {
+            let site = format!("Sec-Fetch-Site: {site}\r\n");
+            let a = s.send(&control("pause", host, other, &site), "{}").await?;
+            assert_eq!(a.status, 403, "{site:?} {host}");
+            let why = a.body["error"].as_str().unwrap_or_default();
+            assert!(why.contains("来自其他网页"), "{why}");
+        }
+    }
+    // Without Sec-Fetch-Site only Origin can tell, and it has to match Host.
+    let a = s.send(&control("pause", &local, &page, ""), "{}").await?;
+    assert_eq!(a.status, 403);
+    let why = a.body["error"].as_str().unwrap_or_default();
+    assert!(
+        why.contains(&format!("来源 {page} 与访问地址 {local} 不一致")),
+        "{why}"
+    );
+    assert!(!s.flag("pause")? && !s.flag("emergency")?);
+    // The page itself, through a proxy that replaced Host with a loopback name.
+    let same = "Sec-Fetch-Site: same-origin\r\n";
+    let a = s.send(&control("pause", &local, &page, same), "{}").await?;
     assert_eq!((a.status, &a.body["paused"]), (200, &json!(true)));
-    assert!(s.flag("pause")?);
+    // And through one that kept the preview's name.
+    let a = s
+        .send(&control("emergency", preview, &page, same), "{}")
+        .await?;
+    assert_eq!((a.status, &a.body["emergency"]), (200, &json!(true)));
+    assert!(s.flag("pause")? && s.flag("emergency")?);
     Ok(())
 }
 

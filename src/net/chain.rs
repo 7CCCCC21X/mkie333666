@@ -13,14 +13,14 @@ use crate::{
     units::*,
 };
 use anyhow::{Context, Result, bail, ensure};
-use futures_util::{StreamExt, TryStreamExt, stream};
+use futures_util::{StreamExt, TryStreamExt, stream, stream::BoxStream};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     time::Duration,
 };
-use tokio::time::{MissedTickBehavior, interval, sleep};
+use tokio::time::{MissedTickBehavior, interval, sleep, sleep_until};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Head {
@@ -74,7 +74,7 @@ pub(super) fn block_ms(r: &Value, seconds: u64) -> i64 {
     seconds as i64 * 1000 + i64::from(millis)
 }
 /// The header of a block that a WebSocket log has just announced.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Announced {
     pub head: Head,
     /// Block time to the millisecond, see `block_ms`. `head.time` keeps whole seconds.
@@ -83,6 +83,76 @@ pub(super) struct Announced {
     pub ready_ms: i64,
     /// Asks that came back empty because the HTTPS node had not seen the block yet.
     pub misses: u32,
+}
+/// A header as a node gives it, from `eth_getBlockByNumber` or a `newHeads` push, with
+/// the block time to the millisecond.
+pub(super) fn parse_header(r: &Value) -> Result<(Head, i64)> {
+    let hash = scalar(&r["hash"])?.to_ascii_lowercase();
+    ensure!(hex(&hash, 32), "区块头不一致");
+    let n = hex_height(&scalar(&r["number"])?)?;
+    let time = hex_height(&scalar(&r["timestamp"])?)?;
+    ensure!(time < 100_000_000_000, "区块时间错误");
+    let head = Head {
+        height: n,
+        hash,
+        time: time as i64 * 1000,
+    };
+    Ok((head, block_ms(r, time)))
+}
+/// The headers of a session's recent blocks, by height and hash: pushed by the
+/// WebSocket node, or fetched over HTTPS when a fill came before its push. Every fill of
+/// a block uses the one with its own block hash.
+#[derive(Default)]
+struct Heads(BTreeMap<(u64, String), Announced>);
+impl Heads {
+    /// About two minutes of blocks. Only the newest few are ever looked up.
+    const KEEP: usize = 256;
+    fn get(&self, n: u64, hash: &str) -> Option<Announced> {
+        self.0.get(&(n, hash.to_owned())).cloned()
+    }
+    fn keep(&mut self, block: Announced) {
+        self.0
+            .insert((block.head.height, block.head.hash.clone()), block);
+        while self.0.len() > Self::KEEP {
+            self.0.pop_first();
+        }
+    }
+}
+/// A fill that waits for the header of its block `n`: the block hash it names, when it
+/// was read, and the subscription that pushes headers.
+struct Wait<'a> {
+    n: u64,
+    hash: Option<&'a str>,
+    seen: i64,
+    heads_sub: &'a str,
+}
+/// A `newHeads` push, read at `seen`. One that cannot be read is the node's fault, as a
+/// log that cannot be read is: PublicNode pushes an empty result when it drops a
+/// subscription.
+fn pushed(message: &Value, seen: i64) -> Result<Announced> {
+    let (head, block_ms) = parse_header(&message["params"]["result"])
+        .map_err(|_| ws_fault(anyhow::anyhow!("订阅推送的区块头无效")))?;
+    Ok(Announced {
+        head,
+        block_ms,
+        ready_ms: seen,
+        misses: 0,
+    })
+}
+/// The next message of a session's socket stream, which only ends with the socket.
+fn read(next: Option<Result<Value>>) -> Result<Value> {
+    next.unwrap_or_else(|| Err(anyhow::anyhow!("WebSocket 连接断开")))
+}
+/// What a session has read from its socket and not handled yet.
+struct Inbox {
+    /// The socket as a stream. A read cut short by a timer, or by the HTTPS answer to a
+    /// header, carries on at the next poll, so no message is lost.
+    messages: BoxStream<'static, Result<Value>>,
+    /// Messages read while a fill waited for its header, handled next and in order.
+    backlog: VecDeque<(Value, i64)>,
+    /// The socket's error when a header wait met it. The session ends on it once the
+    /// fills read before it have been handled.
+    lost: Option<anyhow::Error>,
 }
 /// When one realtime log reached the bot, kept with the decision for later review.
 #[derive(Clone, Copy, Debug)]
@@ -126,19 +196,9 @@ impl ReadClients {
         let Some(r) = answer else {
             return Ok(None);
         };
-        let hash = scalar(&r["hash"])?.to_ascii_lowercase();
-        ensure!(
-            hex_height(&scalar(&r["number"])?)? == n && hex(&hash, 32),
-            "区块头不一致"
-        );
-        let time = hex_height(&scalar(&r["timestamp"])?)?;
-        ensure!(time < 100_000_000_000, "区块时间错误");
-        let head = Head {
-            height: n,
-            hash,
-            time: time as i64 * 1000,
-        };
-        Ok(Some((head, block_ms(&r, time))))
+        let (head, block_ms) = parse_header(&r)?;
+        ensure!(head.height == n, "区块头不一致");
+        Ok(Some((head, block_ms)))
     }
     /// The HTTPS node can be a moment behind the WebSocket. Giving up at once would end
     /// the session, and the fills of this block would only come back as history, too
@@ -683,6 +743,9 @@ impl Network {
             filters.push(json!({"address":USDT,"topics":[*TRANSFER,seeds]}));
             filters.push(json!({"address":USDT,"topics":[*TRANSFER,null,seeds]}));
         }
+        // Then the header of each new block. A fill whose header has been pushed needs
+        // no HTTPS round trip before its decision.
+        let heads_request = 2 + filters.len() as u64;
         let mut pending = BTreeSet::new();
         for (i, filter) in filters.into_iter().enumerate() {
             let sub = 2 + i as u64;
@@ -694,14 +757,27 @@ impl Network {
             .await
             .map_err(ws_fault)?;
         }
-        let mut subscriptions = BTreeSet::new();
+        pending.insert(heads_request);
+        socket::send(
+            &mut ws,
+            json!({"id":heads_request,"method":"eth_subscribe","params":["newHeads"],"jsonrpc":"2.0"}),
+        )
+        .await
+        .map_err(ws_fault)?;
+        let (mut subscriptions, mut heads_sub) = (BTreeSet::new(), String::new());
         tokio::time::timeout(Duration::from_secs(12), async {
             while !pending.is_empty() {
                 let v = socket::next(&mut ws).await?;
                 if let Some(id) = v["id"].as_u64()
                     && pending.remove(&id)
                 {
-                    subscriptions.insert(scalar(&v["result"])?);
+                    let sub = scalar(&v["result"])?;
+                    ensure!(!sub.is_empty(), "订阅编号无效");
+                    if id == heads_request {
+                        heads_sub = sub;
+                    } else {
+                        subscriptions.insert(sub);
+                    }
                 }
             }
             Ok::<_, anyhow::Error>(())
@@ -713,18 +789,33 @@ impl Network {
         let start = self.http.tip().await?;
         self.wake.notify_one();
         self.health("BSC WS", true).await?;
-        let mut prev: Option<Announced> = None;
+        let mut inbox = Inbox {
+            messages: stream::unfold(ws, |mut ws| async move {
+                let next = socket::next(&mut ws).await;
+                Some((next, ws))
+            })
+            .boxed(),
+            backlog: VecDeque::new(),
+            lost: None,
+        };
+        let mut heads = Heads::default();
         let mut burst: Vec<(Log, Seen)> = Vec::new();
         let mut deadline = tokio::time::Instant::now();
         let mut refresh = interval(Duration::from_secs(10));
         refresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
-            let message = {
-                let response = socket::next(&mut ws);
-                tokio::pin!(response);
-                loop {
+            let (message, seen) = match inbox.backlog.pop_front() {
+                Some(read) => read,
+                None if inbox.lost.is_some() => {
+                    let e = inbox
+                        .lost
+                        .take()
+                        .unwrap_or_else(|| anyhow::anyhow!("WebSocket 连接断开"));
+                    return Err(self.leave(&mut burst, ws_fault(e)).await);
+                }
+                None => loop {
                     tokio::select! {
-                        _=tokio::time::sleep_until(deadline),if !burst.is_empty()=>{
+                        _=sleep_until(deadline),if !burst.is_empty()=>{
                             self.flush_burst(&mut burst).await?;
                         },
                         _=refresh.tick()=>{
@@ -736,17 +827,25 @@ impl Network {
                             }
                             continue
                         },
-                        result=&mut response=>match result {
-                            Ok(message)=>break message,
+                        next=inbox.messages.next()=>match read(next) {
+                            Ok(message)=>break (message, now()),
                             Err(e)=>return Err(self.leave(&mut burst,ws_fault(e)).await),
                         }
                     }
-                }
+                },
             };
-            let seen = now();
-            if message["method"] != "eth_subscription"
-                || !subscriptions.contains(message["params"]["subscription"].as_str().unwrap_or(""))
-            {
+            if message["method"] != "eth_subscription" {
+                continue;
+            }
+            let subscription = message["params"]["subscription"].as_str().unwrap_or("");
+            if subscription == heads_sub {
+                match pushed(&message, seen) {
+                    Ok(block) => heads.keep(block),
+                    Err(e) => return Err(self.leave(&mut burst, e).await),
+                }
+                continue;
+            }
+            if !subscriptions.contains(subscription) {
                 continue;
             }
             // PublicNode pushes an empty result when it drops a subscription. Reconnect.
@@ -795,10 +894,13 @@ impl Network {
                     || seen - arrival.at > self.cfg.sell_batch_ms as i64
                     || burst.len() >= 4096
             });
-            // What is buffered needs no header of this log's block: hand it over while
-            // the header is fetched, rather than after.
-            let fetch = prev.as_ref().is_none_or(|b| b.head.height != n);
-            let (flushed, announced) = tokio::join!(
+            // The header this node pushed for the log's own block, if it came first.
+            // Otherwise wait for the push or an HTTPS node, whichever answers first.
+            // What is buffered needs no header of this log's block: hand it over
+            // meanwhile, rather than after.
+            let hash = log.block_hash.as_deref().map(str::to_ascii_lowercase);
+            let known = hash.as_deref().and_then(|h| heads.get(n, h));
+            let (flushed, header) = tokio::join!(
                 async {
                     if flush {
                         self.flush_burst(&mut burst).await
@@ -807,31 +909,32 @@ impl Network {
                     }
                 },
                 async {
-                    if fetch {
-                        Some(self.http.announced(n).await)
-                    } else {
-                        None
+                    match known {
+                        Some(block) => Ok(block),
+                        None => {
+                            let wait = Wait {
+                                n,
+                                hash: hash.as_deref(),
+                                seen,
+                                heads_sub: &heads_sub,
+                            };
+                            self.header_for(wait, &mut inbox, &mut heads).await
+                        }
                     }
                 }
             );
             flushed?;
-            if let Some(result) = announced {
-                prev = Some(match result {
-                    Ok(block) => block,
-                    Err(e) => return Err(self.leave(&mut burst, e).await),
-                });
-            }
-            let block = prev.as_ref().unwrap();
-            let head = &block.head;
-            if !log
-                .block_hash
-                .as_ref()
-                .is_some_and(|h| h.eq_ignore_ascii_case(&head.hash))
-            {
+            let block = match header {
+                Ok(block) => block,
+                Err(e) => return Err(self.leave(&mut burst, e).await),
+            };
+            // Only a header from HTTPS can name another block.
+            if hash.as_deref() != Some(block.head.hash.as_str()) {
                 self.reorg().await?;
                 bail!("WS 与 RPC 区块不一致")
             }
-            log.block_timestamp = Some(height((head.time / 1000) as u64));
+            log.block_timestamp = Some(height((block.head.time / 1000) as u64));
+            heads.keep(block.clone());
             if burst.is_empty() {
                 let remaining =
                     (self.cfg.sell_batch_ms as i64 - (now() - seen).max(0)).max(0) as u64;
@@ -843,8 +946,66 @@ impl Network {
                 header_ms: block.ready_ms.max(seen),
             };
             burst.push((log, stages));
-            if !sale || tokio::time::Instant::now() >= deadline {
+            // Fills read while a header was awaited wait in the backlog. Each one tells
+            // by its own arrival time whether it still belongs to this sale.
+            if !sale || (tokio::time::Instant::now() >= deadline && inbox.backlog.is_empty()) {
                 self.flush_burst(&mut burst).await?;
+            }
+        }
+    }
+    /// The header of a block whose fill came before the node pushed it. The push and
+    /// the HTTPS nodes race, and the first header wins. When the HTTPS ask fails, the
+    /// push keeps the rest of the time that ask could have taken. Other messages read
+    /// meanwhile wait in the backlog, in order. A socket that fails meanwhile leaves the
+    /// HTTPS answer to finish: the fills already read are still decided.
+    async fn header_for(
+        &self,
+        wait: Wait<'_>,
+        inbox: &mut Inbox,
+        heads: &mut Heads,
+    ) -> Result<Announced> {
+        let https = self.http.announced(wait.n);
+        tokio::pin!(https);
+        let budget = ANNOUNCED_RETRY_MS.iter().sum::<u64>() as i64;
+        let left = (wait.seen + budget - now()).max(0) as u64;
+        let give_up = tokio::time::Instant::now() + Duration::from_millis(left);
+        let mut failed = None;
+        loop {
+            // Neither source can give the header any more.
+            if inbox.lost.is_some()
+                && let Some(e) = failed.take()
+            {
+                return Err(e);
+            }
+            tokio::select! {
+                result = &mut https, if failed.is_none() => match result {
+                    Ok(block) => return Ok(block),
+                    Err(e) => failed = Some(e),
+                },
+                _ = sleep_until(give_up), if failed.is_some() => {
+                    if let Some(e) = failed.take() {
+                        return Err(e);
+                    }
+                },
+                next = inbox.messages.next(), if inbox.lost.is_none() => match read(next) {
+                    Err(e) => inbox.lost = Some(e),
+                    Ok(message) => {
+                        let at = now();
+                        if message["method"] == "eth_subscription"
+                            && message["params"]["subscription"] == wait.heads_sub
+                        {
+                            let block = pushed(&message, at)?;
+                            let found = block.head.height == wait.n
+                                && wait.hash == Some(block.head.hash.as_str());
+                            heads.keep(block.clone());
+                            if found {
+                                return Ok(block);
+                            }
+                        } else {
+                            inbox.backlog.push_back((message, at));
+                        }
+                    }
+                },
             }
         }
     }

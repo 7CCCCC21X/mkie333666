@@ -1,9 +1,9 @@
 //! A latency test of the path from a fill on chain to our order: block time, WebSocket
-//! push, header check, decision, ledger commit and the Predict API. It listens to every
+//! push, block header, decision, ledger commit and the Predict API. It listens to every
 //! Predict fill, not only the watched accounts, so any minute gives a steady sample.
 //! Each run is kept in the ledger for later review.
 use super::{
-    chain::{ANNOUNCED_RETRY_MS, Announced},
+    chain::{ANNOUNCED_RETRY_MS, Announced, parse_header},
     http::{ReadClients, host},
     socket,
 };
@@ -36,8 +36,9 @@ const COMMITS: usize = 40;
 /// Reconnects allowed before the test gives up on the WebSocket node.
 const RECONNECTS: u32 = 5;
 
-/// What the WebSocket delivered. Each block's header is fetched in a task of its own,
-/// so a slow answer for one block never delays the arrival times of the next.
+/// What the WebSocket delivered. Each block's header is also fetched over HTTPS, in a
+/// task of its own, so a slow answer for one block never delays the arrival times of
+/// the next.
 #[derive(Default)]
 struct Chain {
     logs: u64,
@@ -46,6 +47,18 @@ struct Chain {
     /// Blocks already asked about, and when their other logs arrived.
     blocks: BTreeSet<u64>,
     later: BTreeMap<u64, Vec<i64>>,
+    /// The first push of each header, by height and hash: when it came and the block
+    /// time to the millisecond.
+    pushed: BTreeMap<(u64, String), (i64, i64)>,
+}
+/// Where the header the bot decides on came from, for one block.
+enum Header {
+    /// Pushed before the block's first fill.
+    PushedFirst,
+    /// Pushed after the fill, before any HTTPS node answered.
+    PushedAfter,
+    /// An HTTPS node answered first.
+    Https,
 }
 /// A block's number, the arrival of its first log, the block hash that log named, and
 /// what the bot's own header check gave.
@@ -98,18 +111,36 @@ async fn session(http: &ReadClients, s: &mut Chain, lookups: &mut JoinSet<Lookup
         json!({"id":2,"method":"eth_subscribe","params":["logs",{"address":EXCHANGES,"topics":[*FILLED]}],"jsonrpc":"2.0"}),
     )
     .await?;
-    let subscription = loop {
+    socket::send(
+        &mut ws,
+        json!({"id":3,"method":"eth_subscribe","params":["newHeads"],"jsonrpc":"2.0"}),
+    )
+    .await?;
+    let (mut subscription, mut heads) = (None, None);
+    while subscription.is_none() || heads.is_none() {
         let v = socket::next(&mut ws).await?;
-        if v["id"] == 2 {
-            break scalar(&v["result"])?;
+        match v["id"].as_u64() {
+            Some(2) => subscription = Some(scalar(&v["result"])?),
+            Some(3) => heads = Some(scalar(&v["result"])?),
+            _ => {}
         }
-    };
+    }
+    let (subscription, heads) = (subscription.unwrap_or_default(), heads.unwrap_or_default());
     loop {
         let message = socket::next(&mut ws).await?;
         let seen = now();
-        if message["method"] != "eth_subscription"
-            || message["params"]["subscription"] != subscription.as_str()
-        {
+        if message["method"] != "eth_subscription" {
+            continue;
+        }
+        if message["params"]["subscription"] == heads.as_str() {
+            let (head, block_ms) = parse_header(&message["params"]["result"])
+                .map_err(|_| anyhow::anyhow!("订阅推送的区块头无效"))?;
+            s.pushed
+                .entry((head.height, head.hash))
+                .or_insert((seen, block_ms));
+            continue;
+        }
+        if message["params"]["subscription"] != subscription.as_str() {
             continue;
         }
         let log = serde_json::from_value::<Log>(message["params"]["result"].clone())
@@ -206,27 +237,57 @@ pub async fn run(
     })
     .await;
     lookups.abort_all();
-    let (mut push, mut header, mut ready, mut sell_ready, mut later) =
-        (vec![], vec![], vec![], vec![], vec![]);
+    let (mut push, mut header, mut https, mut ready, mut sell_ready, mut later) =
+        (vec![], vec![], vec![], vec![], vec![], vec![]);
     let (mut misses, mut late, mut mismatched) = (0u64, 0u64, 0u64);
+    let (mut pushed_first, mut pushed_after, mut https_first) = (0u64, 0u64, 0u64);
+    let budget = ANNOUNCED_RETRY_MS.iter().sum::<u64>() as i64;
     let mut times = BTreeMap::new();
     for (n, seen, hash, result) in done {
-        let Ok(b) = result else {
+        let hash = hash.map(|h| h.to_ascii_lowercase());
+        let pushed = hash
+            .as_ref()
+            .and_then(|h| chain.pushed.get(&(n, h.clone())).copied());
+        let answered = result.as_ref().ok();
+        if let Some(b) = answered {
+            misses += u64::from(b.misses);
+            if hash.as_deref() == Some(b.head.hash.as_str()) {
+                // The HTTPS check alone, as the bot did before it used pushed headers.
+                https.push((b.ready_ms.max(seen) - seen) as f64);
+            }
+        }
+        // As the bot decides: a header pushed first, otherwise the first of the push and
+        // the HTTPS nodes. A failed HTTPS ask leaves the push the rest of the wait.
+        let chosen = match (pushed, answered) {
+            (Some((at, ms)), _) if at <= seen => Some((seen, ms, Header::PushedFirst)),
+            (Some((at, ms)), Some(b)) if at <= b.ready_ms => Some((at, ms, Header::PushedAfter)),
+            (Some((at, ms)), None) if at <= seen + budget => Some((at, ms, Header::PushedAfter)),
+            (_, Some(b)) if hash.as_deref() == Some(b.head.hash.as_str()) => {
+                Some((b.ready_ms.max(seen), b.block_ms, Header::Https))
+            }
+            (_, Some(_)) => {
+                // Another block at that height: the bot stops for a review.
+                mismatched += 1;
+                continue;
+            }
+            _ => None,
+        };
+        let Some((checked, block_ms, source)) = chosen else {
             late += 1;
             continue;
         };
-        misses += u64::from(b.misses);
-        if !hash.is_some_and(|h| h.eq_ignore_ascii_case(&b.head.hash)) {
-            mismatched += 1;
+        match source {
+            Header::PushedFirst => pushed_first += 1,
+            Header::PushedAfter => pushed_after += 1,
+            Header::Https => https_first += 1,
         }
-        let checked = b.ready_ms.max(seen);
-        // A sell's collection window opens on arrival and runs alongside the header check.
+        // A sell's collection window opens on arrival and runs alongside the header wait.
         let sold = checked.max(seen + cfg.sell_batch_ms as i64);
-        push.push((seen - b.block_ms) as f64);
+        push.push((seen - block_ms) as f64);
         header.push((checked - seen) as f64);
-        ready.push((checked - b.block_ms) as f64);
-        sell_ready.push((sold - b.block_ms) as f64);
-        times.insert(n, b.block_ms);
+        ready.push((checked - block_ms) as f64);
+        sell_ready.push((sold - block_ms) as f64);
+        times.insert(n, block_ms);
     }
     for (n, arrivals) in &chain.later {
         if let Some(block) = times.get(n) {
@@ -269,12 +330,14 @@ pub async fn run(
     let mut nodes = http.hosts();
     nodes["wss"] = json!(host(&http.bsc_ws[0]));
     let mut report = json!({
-        "version":1,"started_ms":started,"seconds":seconds,"nodes":nodes,
+        "version":2,"started_ms":started,"seconds":seconds,"nodes":nodes,
         "api_key":http.has_api(),
         "settings":{"sell_batch_ms":cfg.sell_batch_ms,"header_wait_ms":ANNOUNCED_RETRY_MS.iter().sum::<u64>()},
         "counts":{"logs":chain.logs,"blocks":ready.len(),"header_misses":misses,"header_late":late,
-            "hash_mismatch":mismatched,"removed":chain.removed,"reconnects":chain.reconnects,"api_failures":api_failures},
-        "stages":{"push":stats(push),"header":stats(header),"ready":stats(ready),"later":stats(later),
+            "hash_mismatch":mismatched,"removed":chain.removed,"reconnects":chain.reconnects,"api_failures":api_failures,
+            "header_pushed_first":pushed_first,"header_pushed_after":pushed_after,"header_https_first":https_first,
+            "heads":chain.pushed.len()},
+        "stages":{"push":stats(push),"header":stats(header),"header_https":stats(https),"ready":stats(ready),"later":stats(later),
             "decision":decision,"order":order,"commit":commit,"api":api,"api_first":api_first,"api_status":api_status},
         "estimates":estimates,
     });
@@ -343,13 +406,18 @@ pub fn text(r: &Value) -> String {
         &s["push"],
         "出块 → 收到推送，每个区块的第一条日志",
     );
-    line(&mut out, &s["header"], "收到推送 → 区块头核对完成");
+    line(&mut out, &s["header"], "收到推送 → 区块头就绪");
     line(&mut out, &s["ready"], "出块 → 可以决策");
     line(&mut out, &s["later"], "出块 → 收到推送，同一区块的其余日志");
     line(&mut out, &s["decision"], "决策，本账本最近的实时决策");
     line(&mut out, &s["order"], "模拟下单：预留并记账");
     line(&mut out, &s["commit"], "落盘一次，数据目录所在磁盘");
     line(&mut out, &s["api"], "Predict 接口往返");
+    line(
+        &mut out,
+        &s["header_https"],
+        "对照：收到推送 → HTTPS 节点答复区块头",
+    );
     let _ = writeln!(out);
     titles(&mut out, "预估：出块 → 下单");
     line(&mut out, &e["paper_buy"], "模拟买入");
@@ -362,19 +430,34 @@ pub fn text(r: &Value) -> String {
     line(&mut out, &e["live_ack"], "实盘：收到接口回复");
     let _ = writeln!(out);
     let mut notes = vec![format!(
-        "卖出的 {batch} 毫秒合并等待从收到推送时开始计，与区块头核对同时进行。"
+        "卖出的 {batch} 毫秒合并等待从收到推送时开始计，与等区块头同时进行。"
     )];
     if s["decision"].is_null() {
         notes.push("本账本还没有实时决策，决策和模拟下单按 0 计，平时只有几十微秒。".into());
     }
-    notes.push(format!(
-        "区块头第一次没查到 {} 次；等满 {} 毫秒仍未核对成功 {} 个区块，常驻进程遇到这种区块会断开重连，其中的成交来不及跟单；区块哈希不一致 {} 次；WebSocket 重连 {} 次。",
-        k["header_misses"],
-        r["settings"]["header_wait_ms"],
-        k["header_late"],
-        k["hash_mismatch"],
-        k["reconnects"]
-    ));
+    if k["heads"].is_null() {
+        // Runs from before pushed headers checked every header over HTTPS.
+        notes.push(format!(
+            "区块头第一次没查到 {} 次；等满 {} 毫秒仍未核对成功 {} 个区块，常驻进程遇到这种区块会断开重连，其中的成交来不及跟单；区块哈希不一致 {} 次；WebSocket 重连 {} 次。",
+            k["header_misses"],
+            r["settings"]["header_wait_ms"],
+            k["header_late"],
+            k["hash_mismatch"],
+            k["reconnects"]
+        ));
+    } else {
+        notes.push(format!(
+            "区块头用 WSS 节点推送的：{} 个区块在第一条成交日志之前就推送到了，{} 个在之后由推送补上，{} 个由 HTTPS 节点先答。",
+            k["header_pushed_first"], k["header_pushed_after"], k["header_https_first"]
+        ));
+        notes.push(format!(
+            "推送和 HTTPS 等满 {} 毫秒都没拿到区块头的 {} 个，常驻进程遇到这种区块会断开重连，其中的成交来不及跟单；HTTPS 节点先答了另一个区块 {} 次，常驻进程遇到会停下等复核；WebSocket 重连 {} 次。",
+            r["settings"]["header_wait_ms"],
+            k["header_late"],
+            k["hash_mismatch"],
+            k["reconnects"]
+        ));
+    }
     let mut api = String::new();
     if let Some(first) = s["api_first"].as_f64() {
         let _ = write!(

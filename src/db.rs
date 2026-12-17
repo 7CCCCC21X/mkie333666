@@ -264,39 +264,69 @@ pub fn metrics(db: &Connection, synthetic: bool) -> Result<Value> {
 /// A dedicated writer keeps SQLite/fsync off asynchronous network tasks. The reply only
 /// returns after COMMIT. Callers can safely retry an interrupted job by its stable event ID.
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
+type Lane = tokio::sync::mpsc::Sender<Job>;
 #[derive(Clone)]
-pub struct Writer(tokio::sync::mpsc::Sender<Job>);
+pub struct Writer {
+    queue: Lane,
+    /// Taken before anything waiting in `queue`: see `urgent`.
+    first: Lane,
+}
 impl Writer {
     pub fn start(path: &Path) -> Result<Self> {
         let mut con = open(path)?;
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Job>(1024);
+        let (queue, mut queued) = tokio::sync::mpsc::channel::<Job>(1024);
+        let (first, mut firsts) = tokio::sync::mpsc::channel::<Job>(64);
+        // Only waits on the two lanes. The jobs themselves block this thread alone.
+        let lanes = tokio::runtime::Builder::new_current_thread().build()?;
         std::thread::Builder::new()
             .name("paper-sqlite".into())
             .spawn(move || {
-                while let Some(job) = rx.blocking_recv() {
-                    job(&mut con)
-                }
+                lanes.block_on(async {
+                    loop {
+                        let job = tokio::select! {
+                            biased;
+                            Some(job) = firsts.recv() => job,
+                            Some(job) = queued.recv() => job,
+                            else => break,
+                        };
+                        job(&mut con)
+                    }
+                })
             })?;
-        Ok(Self(tx))
+        Ok(Self { queue, first })
+    }
+    async fn send<T: Send + 'static>(
+        lane: &Lane,
+        f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        lane.send(Box::new(move |c| {
+            let _ = tx.send(f(c));
+        }))
+        .await
+        .map_err(|_| anyhow::anyhow!("数据库线程不可用"))?;
+        rx.await?
     }
     pub async fn run<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.0
-            .send(Box::new(move |c| {
-                let _ = tx.send(f(c));
-            }))
-            .await
-            .map_err(|_| anyhow::anyhow!("数据库线程不可用"))?;
-        rx.await?
+        Self::send(&self.queue, f).await
     }
     pub async fn atomic<T: Send + 'static>(
         &self,
         f: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         self.run(move |c| write(c, f)).await
+    }
+    /// Like `atomic`, but ahead of every job waiting in the queue, behind only the one
+    /// being written. For the decision on a fresh fill and the steps of a live order,
+    /// which should not wait for book archives, scans and status writes.
+    pub async fn urgent<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        Self::send(&self.first, move |c| write(c, f)).await
     }
 }
 
@@ -364,7 +394,7 @@ mod tests {
             .collect::<Vec<_>>();
         // Three jobs wait in the queue behind the one that runs.
         timeout(Duration::from_secs(5), async {
-            while writer.0.capacity() > writer.0.max_capacity() - 3 {
+            while writer.queue.capacity() > writer.queue.max_capacity() - 3 {
                 tokio::task::yield_now().await;
             }
         })
@@ -376,6 +406,70 @@ mod tests {
         }
         let after = writer.run(|_| Ok(())).await.unwrap_err();
         assert_eq!(after.to_string(), "数据库线程不可用");
+        let urgent = writer.urgent(|_| Ok(())).await.unwrap_err();
+        assert_eq!(urgent.to_string(), "数据库线程不可用");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_urgent_job_waits_only_for_the_one_being_written() -> Result<()> {
+        let writer = Writer::start(Path::new(":memory:"))?;
+        let done = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (started, running_now) = tokio::sync::oneshot::channel::<()>();
+        let log = done.clone();
+        let w = writer.clone();
+        let running = tokio::spawn(async move {
+            w.run(move |_| {
+                let _ = started.send(());
+                held.recv()?;
+                log.lock().unwrap().push("running".into());
+                Ok(())
+            })
+            .await
+        });
+        timeout(Duration::from_secs(5), running_now).await??;
+        let job = |name: String, urgent: bool| {
+            let (w, log) = (writer.clone(), done.clone());
+            tokio::spawn(async move {
+                let write = move |_: &Connection| {
+                    log.lock().unwrap().push(name);
+                    Ok(())
+                };
+                if urgent {
+                    w.urgent(write).await
+                } else {
+                    w.atomic(write).await
+                }
+            })
+        };
+        let queued = (0..3)
+            .map(|i| job(format!("queued {i}"), false))
+            .collect::<Vec<_>>();
+        timeout(Duration::from_secs(5), async {
+            while writer.queue.capacity() > writer.queue.max_capacity() - 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        // A decision on a fresh fill arrives behind three queued writes.
+        let urgent = job("urgent".into(), true);
+        timeout(Duration::from_secs(5), async {
+            while writer.first.capacity() == writer.first.max_capacity() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        release.send(())?;
+        timeout(Duration::from_secs(5), running).await???;
+        timeout(Duration::from_secs(5), urgent).await???;
+        for q in queued {
+            timeout(Duration::from_secs(5), q).await???;
+        }
+        assert_eq!(
+            *done.lock().unwrap(),
+            ["running", "urgent", "queued 0", "queued 1", "queued 2"]
+        );
         Ok(())
     }
 }

@@ -57,15 +57,27 @@ pub struct ReadClients {
 pub(crate) fn host(u: &Url) -> String {
     u.host_str().unwrap_or_default().to_owned()
 }
-pub fn client() -> Result<Client> {
-    Ok(Client::builder()
-        .http1_only()
+fn builder() -> reqwest::ClientBuilder {
+    Client::builder()
         .retry(reqwest::retry::never())
         .pool_idle_timeout(Duration::from_secs(75))
         .tcp_nodelay(true)
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
+}
+pub fn client() -> Result<Client> {
+    Ok(builder().http1_only().build()?)
+}
+/// The client for the trading API: HTTP/2 when the server offers it over TLS. Then one
+/// connection carries an order next to the wallet checks that keep it open, and an
+/// order never waits for a new connection because a check holds the only one. Pings
+/// keep it open between orders. Plain HTTP, as in the loopback tests, stays HTTP/1.1.
+pub fn venue_client() -> Result<Client> {
+    Ok(builder()
+        .http2_keep_alive_interval(Duration::from_secs(20))
+        .http2_keep_alive_timeout(Duration::from_secs(5))
+        .http2_keep_alive_while_idle(true)
         .build()?)
 }
 /// One node, or several separated by commas, the first preferred. Errors never repeat
@@ -342,6 +354,48 @@ impl ReadClients {
             }
             Err(e) => Err(failure.unwrap_or(e)),
         }
+    }
+    /// Like `rpc_opt` for the header of a block a WebSocket log has just announced, but
+    /// every node is asked at once and the first answer with the header wins. The
+    /// slowest node, or one that has not seen the block yet, no longer sets the pace.
+    /// The requests that lose still finish in the background, so that their connections
+    /// stay open for the next block. The leader does not change. With one node, or when
+    /// no node had the header and none answered empty, this is `rpc_opt`.
+    pub(crate) async fn header_race(&self, params: Value) -> Result<Option<Value>> {
+        const METHOD: &str = "eth_getBlockByNumber";
+        let count = self.rpc.len();
+        if count < 2 {
+            return self.rpc_opt(METHOD, params).await;
+        }
+        let body = json!({"jsonrpc":"2.0","id":1,"method":METHOD,"params":params});
+        let first = self.rpc_in_use.load(Ordering::Relaxed) % count;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(count);
+        for i in 0..count {
+            let (this, body, tx) = (self.clone(), body.clone(), tx.clone());
+            tokio::spawn(async move {
+                let answer = this.answer(i, first, METHOD, &body).await;
+                let _ = tx.send(answer).await;
+            });
+        }
+        drop(tx);
+        let mut empty = false;
+        while let Some(answer) = rx.recv().await {
+            match answer {
+                Ok(Answer::Data(v)) => return Ok(Some(v)),
+                Ok(Answer::Empty) => empty = true,
+                Ok(Answer::Busy(_)) | Err(_) => {}
+            }
+        }
+        if empty {
+            return Ok(None);
+        }
+        // Every node failed or waits out a rate limit: the usual way reports or waits.
+        self.rpc_opt(METHOD, params).await
+    }
+    /// The node asked first, for the tests.
+    #[cfg(test)]
+    pub(crate) fn leader(&self) -> usize {
+        self.rpc_in_use.load(Ordering::Relaxed) % self.rpc.len()
     }
     /// Node `i` answered for `first`: it is asked first from now on.
     fn lead(&self, i: usize, first: usize, why: &str) {

@@ -2,7 +2,7 @@
 //! No bearer token, challenge, signature or signed body is stored in the database.
 use super::signing::{Plan, Signer};
 use crate::{
-    net::http::client,
+    net::http::venue_client,
     telegram::secret,
     units::{hex, now},
 };
@@ -72,7 +72,7 @@ impl Venue {
         api_key.set_sensitive(true);
         Ok(Self {
             signer,
-            client: client()?,
+            client: venue_client()?,
             base,
             api_key,
             session: Mutex::new(None),

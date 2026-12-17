@@ -7,7 +7,7 @@ use crate::{
     net::chain::Head,
     orders::{self, Intent, Portfolio},
     protocol::{Book, Direction, Fill, Log, Market},
-    units::{ZERO, now},
+    units::{CLOCK_SKEW_MS, ZERO, now},
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -68,7 +68,7 @@ fn inputs(c: &Connection, m: &Market, w: &Watchlist) -> Result<Option<Vec<Input>
             ensure!(
                 fill.id == component
                     && fill.wallet == wallet
-                    && fill.time <= observed
+                    && fill.time <= observed + CLOCK_SKEW_MS
                     && observed <= time,
                 "归档时间或成交来源异常"
             );

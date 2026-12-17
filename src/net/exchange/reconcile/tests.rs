@@ -120,6 +120,7 @@ impl TestRun {
         let x = Arc::new(Exchange {
             api: Venue::local(signer, srv.url.join("v1/")?)?,
             wake: Notify::new(),
+            recheck: Notify::new(),
         });
         let (mut cfg, mut w) = settings()?;
         cfg.book_age = 15000;
@@ -218,8 +219,13 @@ async fn timeout_then_confirmed_on_chain_never_resubmits_after_restart() -> Resu
     let hash = t.plan(amount("50"))?.unwrap();
     let j = t.take()?.unwrap();
     assert!(j.send);
-    assert!(!t.take()?.unwrap().send);
+    // Claiming writes nothing. The send marker is committed with the last checks.
+    let copy = t.take()?.unwrap();
+    assert!(copy.send && copy.submission.attempted.is_none());
     assert!(t.x.dispatch(&t.net, &j).await.is_err());
+    // A copy claimed before the request went out cannot send it again.
+    t.x.dispatch(&t.net, &copy).await?;
+    assert_eq!(t.calls.submits.load(SeqCst), 1);
     let c = db::open(&t.path)?;
     assert_eq!(Intent::by_hash(&c, &hash)?.unwrap().status, Status::Unknown);
     assert!(db::pending(&c, None)? && db::flag(&c, "pause")?);
@@ -228,6 +234,10 @@ async fn timeout_then_confirmed_on_chain_never_resubmits_after_restart() -> Resu
     t.x.poll(&t.net, &j).await?;
     assert!(t.take()?.is_none());
     assert_eq!(Intent::by_hash(&c, &hash)?.unwrap().status, Status::Filled);
+    // The wallet check runs again at once, and knows how far our fills are confirmed.
+    let woken = tokio::time::timeout(Duration::from_millis(50), t.x.recheck.notified());
+    assert!(woken.await.is_ok());
+    assert_eq!(db::get::<u64>(&c, "proof_height:77")?, Some(51));
     assert_eq!(
         Portfolio::load(&c, &t.net.cfg, now())?.positions["77"].qty,
         amount("9.97")
@@ -337,6 +347,30 @@ async fn changes_after_reservation_abort_before_post_and_repeat_dispatch_is_iner
 }
 
 #[tokio::test]
+async fn a_book_stamped_up_to_a_second_ahead_still_passes_the_check_before_signing() -> Result<()> {
+    // The venue's clock may run ahead of ours.
+    for (ahead, sent) in [(CLOCK_SKEW_MS - 100, 1), (CLOCK_SKEW_MS + 500, 0)] {
+        let t = TestRun::init(false).await?;
+        let h = t.plan(amount("10"))?.unwrap();
+        {
+            let mut cache = t.net.cache.write().await;
+            let mut b = cache.books["77"].clone();
+            b.time = now() + ahead;
+            assert!(cache.book("77", b));
+        }
+        let j = t.take()?.unwrap();
+        t.x.dispatch(&t.net, &j).await?;
+        assert_eq!(t.calls.submits.load(SeqCst), sent, "{ahead} ms");
+        let c = db::open(&t.path)?;
+        let status = Intent::by_hash(&c, &h)?.unwrap().status;
+        let refused = sent == 0;
+        assert_eq!(status == Status::Cancelled, refused, "{ahead} ms");
+        assert_eq!(db::flag(&c, "pause")?, refused, "{ahead} ms");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn wallet_owner_collateral_and_manual_orders_are_checked_read_only() -> Result<()> {
     let t = TestRun::init(false).await?;
     let c = db::open(&t.path)?;
@@ -359,6 +393,7 @@ async fn wallet_owner_collateral_and_manual_orders_are_checked_read_only() -> Re
     let smart = Exchange {
         api: Venue::local(signer, t._server.url.join("v1/")?)?,
         wake: Notify::new(),
+        recheck: Notify::new(),
     };
     smart.verify_owner(&t.net.http).await?;
     *t.calls.owner.lock().unwrap() = Some(t.x.api.signer.owner.clone());
@@ -447,6 +482,43 @@ async fn an_order_that_never_left_is_voided_instead_of_blocking_all_trading() ->
     assert!(alert.contains("订单未发出（交易接口退避中）"), "{alert}");
     assert!(t.take()?.is_none());
     db::control(&c, db::Control::Resume)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_order_marked_unknown_before_it_was_sent_is_voided_not_stuck() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    let h = t.plan(amount("10"))?.unwrap();
+    // A step before the send marker failed, which marks the order unknown.
+    let j = t.take()?.unwrap();
+    t.x.unknown(&t.net, &j.hash).await?;
+    let c = db::open(&t.path)?;
+    assert_eq!(Intent::by_hash(&c, &h)?.unwrap().status, Status::Unknown);
+    // Nothing was sent, so the next claim voids it rather than fail on every poll.
+    assert!(t.take()?.is_none());
+    assert_eq!(Intent::by_hash(&c, &h)?.unwrap().status, Status::Cancelled);
+    assert!(!db::pending(&c, None)? && db::flag(&c, "pause")?);
+    assert_eq!(t.calls.submits.load(SeqCst), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_failed_check_of_a_sent_order_does_not_stop_opening() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    t.plan(amount("10"))?.unwrap();
+    let j = t.take()?.unwrap();
+    // A failed send turns the order unknown at once.
+    assert!(gives_up(&j, now(), t.net.cfg.reconcile_ms));
+    t.x.dispatch(&t.net, &j).await?;
+    let j = t.take()?.unwrap();
+    let sent = j.submission.attempted.unwrap();
+    assert!(!j.send);
+    // A lookup that times out right after the send is retried at the next poll.
+    let grace = t.net.cfg.reconcile_ms;
+    assert!(!gives_up(&j, sent + 1000, grace));
+    assert!(!gives_up(&j, sent + grace, grace));
+    // Once the order has had the time a pending answer gets, it turns unknown.
+    assert!(gives_up(&j, sent + grace + 1, grace));
     Ok(())
 }
 

@@ -60,8 +60,7 @@ fn claim(c: &Connection, cfg: &Config, time: i64) -> Result<Option<Job>> {
         return Ok(None);
     };
     let intent = Intent::by_hash(c, &hash)?.context("订单不存在")?;
-    let k = format!("job:{hash}");
-    let mut sub = db::get::<Submission>(c, &k)?.context("缺少订单意图")?;
+    let sub = db::get::<Submission>(c, &format!("job:{hash}"))?.context("缺少订单意图")?;
     sub.market.validate()?;
     let p = &sub.plan;
     let protected = if p.buy {
@@ -91,18 +90,18 @@ fn claim(c: &Connection, cfg: &Config, time: i64) -> Result<Option<Job>> {
             && db::get::<String>(c, "executor")?.as_deref() == Some(&sub.plan.wallet),
         "持久化订单与授权不匹配"
     );
+    // The send marker is committed right before the request leaves, in the transaction
+    // that makes the last checks. An order without it was never sent, even if an error
+    // marked it unknown, so it can be voided. Claiming it writes nothing.
     let send = sub.attempted.is_none();
-    if send {
-        ensure!(intent.status == Status::Pending, "未知状态不得重新调度");
-        if !allowed(c, &intent, &sub, time)? || !db::flag(c, "funds_ready")? {
-            orders::reconcile(c, cfg, &hash, Status::Cancelled, Receipt::default(), time)?;
-            db::pause(c, &hash, "保护状态变化或信号已过期，提交前已作废")?;
-            return Ok(None);
-        }
-        // Commit a once-only dispatch marker *before* any network call. A crashed worker
-        // leaves an unknown order to investigate, never a request eligible for a retry.
-        sub.attempted = Some(time);
-        db::put(c, &k, &sub)?;
+    if send
+        && (intent.status != Status::Pending
+            || !allowed(c, &intent, &sub, time)?
+            || !db::flag(c, "funds_ready")?)
+    {
+        orders::reconcile(c, cfg, &hash, Status::Cancelled, Receipt::default(), time)?;
+        db::pause(c, &hash, "保护状态变化或信号已过期，提交前已作废")?;
+        return Ok(None);
     }
     Ok(Some(Job {
         hash,
@@ -110,6 +109,17 @@ fn claim(c: &Connection, cfg: &Config, time: i64) -> Result<Option<Job>> {
         intent,
         send,
     }))
+}
+
+/// Whether a failed step makes the order unknown, which stops opening until a person
+/// checks it. A failed send does at once. A failed check of a sent order, such as one
+/// lookup that timed out, does once the order has had the time a pending answer gets.
+fn gives_up(job: &Job, time: i64, reconcile_ms: i64) -> bool {
+    job.send
+        || job
+            .submission
+            .attempted
+            .is_none_or(|sent| time - sent > reconcile_ms)
 }
 
 fn verify_lookup(status: &Value, job: &Job) -> Result<(String, Amount)> {
@@ -256,8 +266,15 @@ impl Exchange {
                         fold(&row, &j, &mut e.receipt)?;
                     }
                 }
+                let height = last.height;
                 e.checkpoint = Some(last);
                 db::put(c, &k, &e)?;
+                // The wallet check reads shares at one block. A fill credited from a
+                // later block is not in that reading yet: see `store_snapshot`.
+                let mark = format!("proof_height:{}", j.intent.market);
+                if db::get::<u64>(c, &mark)?.is_none_or(|n| n < height) {
+                    db::put(c, &mark, &height)?;
+                }
                 Ok(e.receipt)
             })
             .await
@@ -290,7 +307,7 @@ impl Exchange {
         let Some(book) = cache.books.get(&m.id) else {
             return false;
         };
-        if !(0..=net.cfg.book_age).contains(&(t - book.time)) {
+        if !(-CLOCK_SKEW_MS..=net.cfg.book_age).contains(&(t - book.time)) {
             return false;
         }
         let p = &j.submission.plan;
@@ -319,7 +336,7 @@ impl Exchange {
         false
     }
     async fn dispatch(&self, net: &Network, j: &Job) -> Result<()> {
-        ensure!(j.send && j.submission.attempted.is_some(), "无发送资格");
+        ensure!(j.send, "无发送资格");
         // Authentication can involve two network round trips. Recheck controls, book,
         // market terms and the durable reservation *after* authentication and before signing.
         let session = self.api.jwt().await;
@@ -329,7 +346,7 @@ impl Exchange {
         let cfg = net.cfg.clone();
         let transmit = net
             .db
-            .atomic(move |c| {
+            .urgent(move |c| {
                 let t = now();
                 let intent = Intent::by_hash(c, &hash)?.context("缺少发送记录")?;
                 let key = format!("transmit:{hash}");
@@ -341,6 +358,12 @@ impl Exchange {
                     db::pause(c, &hash, "签名前保护检查未通过，未提交订单")?;
                     return Ok(false);
                 }
+                // Commit the once-only send marker *before* the request. A crashed
+                // worker leaves an unknown order to investigate, never one to send again.
+                let k = format!("job:{hash}");
+                let mut stored = db::get::<Submission>(c, &k)?.context("缺少订单意图")?;
+                stored.attempted = Some(t);
+                db::put(c, &k, &stored)?;
                 db::put(c, &key, &t)?;
                 db::put(c, "funds_ready", &false)?;
                 Ok(true)
@@ -387,7 +410,9 @@ impl Exchange {
                 }
                 Ok(())
             })
-            .await
+            .await?;
+        self.recheck.notify_one();
+        Ok(())
     }
     /// The venue gives no answer for this order: it never received it, dropped it without
     /// a record, or is down. The signed expiration bounds every fill on chain, so once the
@@ -439,7 +464,11 @@ impl Exchange {
                 Ok(true)
             })
             .await?;
-        if settled { Ok(()) } else { Err(error) }
+        if !settled {
+            return Err(error);
+        }
+        self.recheck.notify_one();
+        Ok(())
     }
     async fn poll(&self, net: &Network, job: &Job) -> Result<()> {
         let lookup = match self.api.lookup(&job.hash).await {
@@ -511,10 +540,10 @@ impl Exchange {
             self.unknown(net, &hash).await?;
         }
         let expected = job.submission.plan.clone();
-        net.db.atomic(move |c|{
+        let terminal = net.db.atomic(move |c|{
             let current=Intent::by_hash(c,&hash)?.context("订单丢失")?;
             let status=if current.status==Status::Unknown && result==Status::Pending{Status::Unknown}else{result};
-            if status==current.status && r==current.filled{return Ok(())}
+            if status==current.status && r==current.filled{return Ok(false)}
             let delta=orders::reconcile(c,&cfg,&hash,status,r.clone(),t)?;
             if !matches!(status,Status::Pending|Status::Unknown){
                 let sent = db::get::<i64>(c, &format!("transmit:{hash}"))?.unwrap_or(attempted);
@@ -528,20 +557,25 @@ impl Exchange {
             db::emit(c,&format!("receipt:{hash}:{status:?}:{}",r.qty.0),"本人订单核对",t,
                 &format!("市场 {} · {}{} · {status:?}\n订单 {hash}\n本次 {delta} 份，累计 {} 份，{} U，费用 {} {}\n{}",
                     current.market,current.side.cn(),current.dir.cn(),r.qty,r.cash,r.fee_asset,if expected.buy{"份"}else{"U"},portfolio.summary()))?;
-            Ok(())
-        }).await
+            Ok(!matches!(status,Status::Pending|Status::Unknown))
+        }).await?;
+        if terminal {
+            // Opening waits for a wallet check after every order. Check now, not in 3 s.
+            self.recheck.notify_one();
+        }
+        Ok(())
     }
     pub(super) async fn orders(&self, net: &Network) -> Result<()> {
         loop {
             let cfg = Arc::clone(&net.cfg);
-            let job = net.db.atomic(move |c| claim(c, &cfg, now())).await?;
+            let job = net.db.urgent(move |c| claim(c, &cfg, now())).await?;
             if let Some(j) = job {
                 let result = if j.send {
                     self.dispatch(net, &j).await
                 } else {
                     self.poll(net, &j).await
                 };
-                if result.is_err() {
+                if result.is_err() && gives_up(&j, now(), net.cfg.reconcile_ms) {
                     self.unknown(net, &j.hash).await?;
                 }
                 net.health("本人订单检查", result.is_ok()).await?;

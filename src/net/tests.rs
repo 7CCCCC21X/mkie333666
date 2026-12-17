@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     config::{EXCHANGES, USDT},
-    net::chain::Head,
+    net::chain::{ANNOUNCED_RETRY_MS, Head},
     protocol::{Direction, FILLED, TRANSFER, keccak, topic_address},
     replay::Simulation,
     units::{Amount, beijing_day, hex_height},
@@ -712,7 +712,7 @@ async fn wss_fill_followed_by_confirmed_logs_executes_once_and_detects_reorg() -
     }
     let srv = tokio::spawn(async move {
         let mut s = upgrade(&listener, false).await?;
-        for i in 1..=4 {
+        for i in 1..=5 {
             let req: Value = serde_json::from_slice(s.next_frame().await?.payload())?;
             assert_eq!(req["id"], i);
             let result = if i == 1 {
@@ -964,7 +964,7 @@ async fn a_session_that_ends_hands_on_the_waiting_sale_in_its_roles() -> Result<
     }
     let srv = tokio::spawn(async move {
         let mut s = upgrade(&listener, false).await?;
-        for i in 1..=4 {
+        for i in 1..=5 {
             let req: Value = serde_json::from_slice(s.next_frame().await?.payload())?;
             let result = if i == 1 {
                 "0x38".into()
@@ -1013,6 +1013,151 @@ async fn a_session_that_ends_hands_on_the_waiting_sale_in_its_roles() -> Result<
 }
 
 #[tokio::test]
+async fn a_waiting_sale_is_decided_while_the_next_block_header_is_fetched() -> Result<()> {
+    let (mut cfg, w) = settings()?;
+    cfg.expiry = 30_000;
+    cfg.book_age = 30_000;
+    // Longer than the test: only the next fill can end the waiting sale.
+    cfg.sell_batch_ms = 60_000;
+    let m = market()?;
+    let t = now();
+    let up = m
+        .tokens
+        .iter()
+        .find(|(_, d)| **d == Direction::U)
+        .unwrap()
+        .0
+        .parse::<ethnum::U256>()?;
+    let owner = w.accounts[0].address.clone();
+    let row = |index: u64, block: u64, order: &str, data: String| {
+        json!({
+            "blockNumber":format!("0x{block:x}"),"logIndex":format!("0x{index:x}"),
+            "address":EXCHANGES[0],"blockHash":keccak(block.to_string()),
+            "transactionHash":keccak(format!("tx-{index}")),
+            "topics":[*FILLED,keccak(order),topic_address(&owner),topic_address(EXCHANGES[0])],
+            "data":data
+        })
+    };
+    let words = |a: ethnum::U256, b: ethnum::U256, c: &str, d: &str| {
+        format!(
+            "0x{a:064x}{b:064x}{:064x}{:064x}{:064x}",
+            amount(c).0,
+            amount(d).0,
+            0
+        )
+    };
+    let zero = ethnum::U256::ZERO;
+    let trade = row(1, 11, "buy", words(zero, up, "500", "1000"));
+    let sale = row(2, 11, "sell", words(up, zero, "200", "100"));
+    // A buy in block 12, whose header the HTTPS node never gets to see.
+    let next = row(3, 12, "again", words(zero, up, "500", "1000"));
+    let asked = Arc::new(Mutex::new(vec![]));
+    let log = asked.clone();
+    let mock = Mock::start(move |_, v| {
+        let p = &v["params"];
+        match v["method"].as_str().unwrap() {
+            "eth_blockNumber" => rpc(json!("0xa")),
+            "eth_getBlockByNumber" => {
+                let number = hex_height(p[0].as_str().unwrap()).unwrap();
+                if number == 12 {
+                    log.lock().unwrap().push(now());
+                    return rpc(Value::Null);
+                }
+                rpc(block(number, t))
+            }
+            "eth_getLogs" => rpc(json!([])),
+            "eth_call" if p[0]["data"].as_str().unwrap().starts_with("0x4e1273f4") => rpc(json!(
+                format!("0x{:064x}{:064x}{}", 32, 26, "0".repeat(26 * 64))
+            )),
+            "eth_call" => rpc(json!(format!("0x{:064x}", 0))),
+            _ => panic!("unexpected read"),
+        }
+    })
+    .await?;
+    let (listener, ws) = local_ws().await?;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("test.sqlite");
+    let net = Network::new(
+        &path,
+        cfg,
+        w,
+        ReadClients::local(mock.url.clone(), ws)?,
+        vec![m.clone()],
+    )?;
+    let initial = Head {
+        height: 10,
+        hash: keccak("10"),
+        time: t - 120_000,
+    };
+    let c = db::open(&path)?;
+    db::put(&c, "head", &initial)?;
+    db::put(&c, "cursor:marketId:77", &t)?;
+    net.positions_once().await?;
+    net.mark_once().await?;
+    db::put(&c, "health:BSC RPC", &true)?;
+    {
+        let mut cache = net.cache.write().await;
+        cache.checkpoint = 10;
+        cache.first_snapshot = initial.time;
+        cache.book(
+            "77",
+            crate::protocol::Book {
+                time: t,
+                bids: vec![(amount("0.49"), amount("20"))],
+                asks: vec![(amount("0.51"), amount("20"))],
+            },
+        );
+    }
+    let srv = tokio::spawn(async move {
+        let mut s = upgrade(&listener, false).await?;
+        for i in 1..=5 {
+            let req: Value = serde_json::from_slice(s.next_frame().await?.payload())?;
+            let result = if i == 1 {
+                "0x38".into()
+            } else {
+                format!("sub{i}")
+            };
+            s.send(Frame::text(
+                json!({"id":req["id"],"result":result}).to_string(),
+            ))
+            .await?;
+        }
+        for row in [&trade, &sale, &next] {
+            s.send(Frame::text(
+                json!({"method":"eth_subscription","params":{"subscription":"sub2","result":row}})
+                    .to_string(),
+            ))
+            .await?;
+        }
+        sleep(Duration::from_secs(2)).await;
+        Ok::<_, anyhow::Error>(())
+    });
+    // The header of block 12 never comes, which ends the session.
+    let ended = timeout(Duration::from_secs(8), net.chain_session(0)).await?;
+    srv.await??;
+    assert!(ended.is_err());
+    let decided = |index: u64| {
+        c.query_row(
+            "SELECT reason,decided_ms FROM decisions WHERE id=?",
+            [format!("56:{}:{index}", keccak(format!("tx-{index}")))],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        )
+    };
+    assert_eq!(decided(1)?.0, "BUY");
+    let (reason, at) = decided(2)?;
+    assert_eq!(reason, "SELL");
+    // The sale was decided while the node was still asked for the header, not after.
+    let asks = asked.lock().unwrap().clone();
+    assert_eq!(asks.len(), ANNOUNCED_RETRY_MS.len() + 1);
+    assert!(
+        at < asks[asks.len() - 1],
+        "decided {at}, header asks {asks:?}"
+    );
+    assert!(decided(3).is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn announced_block_waits_briefly_for_a_lagging_https_node() -> Result<()> {
     let (cfg, w) = settings()?;
     let asked = Arc::new(AtomicU64::new(0));
@@ -1049,6 +1194,304 @@ async fn announced_block_waits_briefly_for_a_lagging_https_node() -> Result<()> 
     assert!(err.to_string().contains("返回空或不匹配"), "{err:#}");
     assert_eq!(asked.load(SeqCst), 6);
     assert!(started.elapsed() >= Duration::from_millis(620));
+    Ok(())
+}
+
+/// A network for chain session tests: a baseline at block 10, a fresh REST cursor and
+/// book for market 77, and healthy reads, as a live session needs them to decide.
+async fn session_network(
+    cfg: Config,
+    w: Watchlist,
+    m: &Market,
+    rpc_url: Url,
+    ws: Url,
+    t: i64,
+) -> Result<(Network, rusqlite::Connection, tempfile::TempDir)> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("test.sqlite");
+    let net = Network::new(
+        &path,
+        cfg,
+        w,
+        ReadClients::local(rpc_url, ws)?,
+        vec![m.clone()],
+    )?;
+    let initial = Head {
+        height: 10,
+        hash: keccak("10"),
+        time: t - 120_000,
+    };
+    let c = db::open(&path)?;
+    db::put(&c, "head", &initial)?;
+    db::put(&c, "cursor:marketId:77", &t)?;
+    net.positions_once().await?;
+    net.mark_once().await?;
+    db::put(&c, "health:BSC RPC", &true)?;
+    {
+        let mut cache = net.cache.write().await;
+        cache.checkpoint = 10;
+        cache.first_snapshot = initial.time;
+        cache.book(
+            "77",
+            crate::protocol::Book {
+                time: t,
+                bids: vec![(amount("0.49"), amount("20"))],
+                asks: vec![(amount("0.51"), amount("20"))],
+            },
+        );
+    }
+    Ok((net, c, tmp))
+}
+/// What the node answers in the chain session tests, besides headers.
+fn chain_reads(v: &Value) -> (u16, Value) {
+    let p = &v["params"];
+    match v["method"].as_str().unwrap() {
+        "eth_blockNumber" => rpc(json!("0xa")),
+        "eth_getLogs" => rpc(json!([])),
+        "eth_call" if p[0]["data"].as_str().unwrap().starts_with("0x4e1273f4") => rpc(json!(
+            format!("0x{:064x}{:064x}{}", 32, 26, "0".repeat(26 * 64))
+        )),
+        "eth_call" => rpc(json!(format!("0x{:064x}", 0))),
+        method => panic!("unexpected read {method}"),
+    }
+}
+/// Confirms the chain ID and the subscriptions as a node does: the logs as sub2 to
+/// sub4, then the headers as sub5.
+async fn subscribed(s: &mut WebSocket<TcpStream>) -> Result<()> {
+    for i in 1..=5 {
+        let req: Value = serde_json::from_slice(s.next_frame().await?.payload())?;
+        assert_eq!(req["id"], i);
+        let result = match i {
+            1 => {
+                assert_eq!(req["method"], "eth_chainId");
+                "0x38".to_string()
+            }
+            5 => {
+                assert_eq!(req["params"], json!(["newHeads"]));
+                "sub5".to_string()
+            }
+            _ => {
+                assert_eq!(req["params"][0], "logs");
+                format!("sub{i}")
+            }
+        };
+        s.send(Frame::text(json!({"id":i,"result":result}).to_string()))
+            .await?;
+    }
+    Ok(())
+}
+async fn push(s: &mut WebSocket<TcpStream>, sub: &str, result: &Value) -> Result<()> {
+    s.send(Frame::text(
+        json!({"method":"eth_subscription","params":{"subscription":sub,"result":result}})
+            .to_string(),
+    ))
+    .await?;
+    Ok(())
+}
+/// A taker buy of 1000 Up shares for 500 USDT by `owner`, in block `block`.
+fn bought(m: &Market, owner: &str, index: u64, block: u64) -> Result<Value> {
+    let up = m
+        .tokens
+        .iter()
+        .find(|(_, d)| **d == Direction::U)
+        .context("Up")?
+        .0
+        .parse::<ethnum::U256>()?;
+    Ok(json!({
+        "blockNumber":format!("0x{block:x}"),"logIndex":format!("0x{index:x}"),
+        "address":EXCHANGES[0],"blockHash":keccak(block.to_string()),
+        "transactionHash":keccak(format!("tx-{index}")),
+        "topics":[*FILLED,keccak(format!("order-{index}")),topic_address(owner),topic_address(EXCHANGES[0])],
+        "data":format!("0x{:064x}{up:064x}{:064x}{:064x}{:064x}",0,amount("500").0,amount("1000").0,0)
+    }))
+}
+/// The reason, arrival and header time of the decision on fill `index`.
+fn decided_with(c: &rusqlite::Connection, index: u64) -> rusqlite::Result<(String, i64, i64)> {
+    c.query_row(
+        "SELECT d.reason,d.observed_ms,t.header_ms FROM decisions d JOIN timings t ON t.id=d.id WHERE d.id=?",
+        [format!("56:{}:{index}", keccak(format!("tx-{index}")))],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+}
+
+#[tokio::test]
+async fn a_fill_whose_header_was_pushed_first_asks_no_https_node() -> Result<()> {
+    let (mut cfg, w) = settings()?;
+    cfg.expiry = 30_000;
+    cfg.book_age = 30_000;
+    let m = market()?;
+    let t = now();
+    let trade = bought(&m, &w.accounts[0].address, 1, 11)?;
+    let asked = Arc::new(AtomicU64::new(0));
+    let headers = asked.clone();
+    let mock = Mock::start(move |_, v| {
+        if v["method"] == "eth_getBlockByNumber" {
+            let n = hex_height(v["params"][0].as_str().unwrap()).unwrap();
+            if n == 11 {
+                headers.fetch_add(1, SeqCst);
+            }
+            return rpc(block(n, t));
+        }
+        chain_reads(v)
+    })
+    .await?;
+    let (listener, ws) = local_ws().await?;
+    let (net, c, _tmp) = session_network(cfg, w, &m, mock.url.clone(), ws, t).await?;
+    let srv = tokio::spawn(async move {
+        let mut s = upgrade(&listener, false).await?;
+        subscribed(&mut s).await?;
+        push(&mut s, "sub5", &block(11, t)).await?;
+        push(&mut s, "sub2", &trade).await?;
+        sleep(Duration::from_millis(300)).await;
+        Ok::<_, anyhow::Error>(())
+    });
+    // The node hangs up at the end.
+    let ended = timeout(Duration::from_secs(8), net.chain_session(0)).await?;
+    srv.await??;
+    assert!(ended.is_err());
+    let (reason, observed, header) = decided_with(&c, 1)?;
+    assert_eq!(reason, "BUY");
+    // The header was in hand when the fill came: no wait, and no HTTPS ask at all.
+    assert_eq!(header, observed);
+    assert_eq!(asked.load(SeqCst), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_fill_before_its_header_takes_the_push_when_https_has_not_seen_the_block() -> Result<()> {
+    let (mut cfg, w) = settings()?;
+    cfg.expiry = 30_000;
+    cfg.book_age = 30_000;
+    let m = market()?;
+    let t = now();
+    let trade = bought(&m, &w.accounts[0].address, 1, 11)?;
+    let asked = Arc::new(AtomicU64::new(0));
+    let headers = asked.clone();
+    let mock = Mock::start(move |_, v| {
+        if v["method"] == "eth_getBlockByNumber" {
+            let n = hex_height(v["params"][0].as_str().unwrap()).unwrap();
+            if n == 11 {
+                // The HTTPS node never sees block 11.
+                headers.fetch_add(1, SeqCst);
+                return rpc(Value::Null);
+            }
+            return rpc(block(n, t));
+        }
+        chain_reads(v)
+    })
+    .await?;
+    let (listener, ws) = local_ws().await?;
+    let (net, c, _tmp) = session_network(cfg, w, &m, mock.url.clone(), ws, t).await?;
+    let srv = tokio::spawn(async move {
+        let mut s = upgrade(&listener, false).await?;
+        subscribed(&mut s).await?;
+        // Pushed once the session listens, so that the read times are the push times.
+        sleep(Duration::from_millis(300)).await;
+        push(&mut s, "sub2", &trade).await?;
+        sleep(Duration::from_millis(40)).await;
+        // First a competing block at the same height, which the fill does not name.
+        let mut other = block(11, t);
+        other["hash"] = json!(keccak("another 11"));
+        push(&mut s, "sub5", &other).await?;
+        push(&mut s, "sub5", &block(11, t)).await?;
+        sleep(Duration::from_millis(300)).await;
+        Ok::<_, anyhow::Error>(())
+    });
+    let ended = timeout(Duration::from_secs(8), net.chain_session(0)).await?;
+    srv.await??;
+    assert!(ended.is_err());
+    let (reason, observed, header) = decided_with(&c, 1)?;
+    assert_eq!(reason, "BUY");
+    // Decided on the push, long before the HTTPS node would have given up after 620 ms.
+    let waited = header - observed;
+    assert!((30..400).contains(&waited), "waited {waited} ms");
+    let asks = asked.load(SeqCst);
+    assert!((1..5).contains(&asks), "{asks} asks");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_https_ask_leaves_the_push_the_rest_of_its_time() -> Result<()> {
+    let (mut cfg, w) = settings()?;
+    cfg.expiry = 30_000;
+    cfg.book_age = 30_000;
+    let m = market()?;
+    let t = now();
+    let owner = w.accounts[0].address.clone();
+    let (trade, next) = (bought(&m, &owner, 1, 11)?, bought(&m, &owner, 2, 12)?);
+    let mock = Mock::start(move |_, v| {
+        if v["method"] == "eth_getBlockByNumber" {
+            let n = hex_height(v["params"][0].as_str().unwrap()).unwrap();
+            if n >= 11 {
+                return (500, json!({}));
+            }
+            return rpc(block(n, t));
+        }
+        chain_reads(v)
+    })
+    .await?;
+    let (listener, ws) = local_ws().await?;
+    let (net, c, _tmp) = session_network(cfg, w, &m, mock.url.clone(), ws, t).await?;
+    let pushed = Arc::new(Mutex::new(None));
+    let last = pushed.clone();
+    let srv = tokio::spawn(async move {
+        let mut s = upgrade(&listener, false).await?;
+        subscribed(&mut s).await?;
+        sleep(Duration::from_millis(300)).await;
+        push(&mut s, "sub2", &trade).await?;
+        sleep(Duration::from_millis(100)).await;
+        push(&mut s, "sub5", &block(11, t)).await?;
+        // Block 12 is never pushed, and the HTTPS node still fails.
+        push(&mut s, "sub2", &next).await?;
+        *last.lock().unwrap() = Some(std::time::Instant::now());
+        sleep(Duration::from_secs(3)).await;
+        Ok::<_, anyhow::Error>(())
+    });
+    let ended = timeout(Duration::from_secs(8), net.chain_session(0)).await?;
+    let gone = std::time::Instant::now();
+    srv.abort();
+    let e = ended.expect_err("block 12 has no header from either source");
+    // The HTTPS error ends it, not the WebSocket node, and only once the push had its time.
+    assert!(e.downcast_ref::<chain::WsFault>().is_none(), "{e:#}");
+    let since = gone - pushed.lock().unwrap().context("block 12 was announced")?;
+    let budget = Duration::from_millis(ANNOUNCED_RETRY_MS.iter().sum());
+    assert!(
+        since >= budget - Duration::from_millis(20) && since < Duration::from_secs(2),
+        "{since:?}"
+    );
+    assert_eq!(decided_with(&c, 1)?.0, "BUY");
+    assert!(decided_with(&c, 2).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unreadable_header_push_ends_the_session_as_a_node_fault() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let m = market()?;
+    let t = now();
+    let mock = Mock::start(move |_, v| {
+        if v["method"] == "eth_getBlockByNumber" {
+            let n = hex_height(v["params"][0].as_str().unwrap()).unwrap();
+            return rpc(block(n, t));
+        }
+        chain_reads(v)
+    })
+    .await?;
+    let (listener, ws) = local_ws().await?;
+    let (net, _c, _tmp) = session_network(cfg, w, &m, mock.url.clone(), ws, t).await?;
+    let srv = tokio::spawn(async move {
+        let mut s = upgrade(&listener, false).await?;
+        subscribed(&mut s).await?;
+        // PublicNode pushes an empty result when it drops a subscription.
+        push(&mut s, "sub5", &json!({})).await?;
+        sleep(Duration::from_millis(300)).await;
+        Ok::<_, anyhow::Error>(())
+    });
+    let ended = timeout(Duration::from_secs(8), net.chain_session(0)).await?;
+    srv.await??;
+    let e = ended.expect_err("an empty header push ends the session");
+    assert!(e.downcast_ref::<chain::WsFault>().is_some(), "{e:#}");
+    assert!(e.to_string().contains("区块头无效"), "{e:#}");
     Ok(())
 }
 
@@ -1480,6 +1923,20 @@ fn short_outages_are_counted_and_long_ones_alerted_once() -> Result<()> {
         source_alerts(&c)?[6],
         "Predict 只读凭证 不可用，已持续 30 秒，等待退避重试"
     );
+    // A missing setting is not retried, and the alert does not say it is.
+    let t = now();
+    let why = format!("未配置 PREDICT_API_KEY{SETUP_NEEDED}");
+    record_health(&c, "Predict 接口", Err(why.clone()), 0, t)?;
+    assert_eq!(
+        source_alerts(&c)?[7],
+        "Predict 接口 不可用：未配置 PREDICT_API_KEY，配置后重启生效"
+    );
+    record_health(&c, "Predict 设置", Err(why), grace, t)?;
+    assert_eq!(overdue_outages(&c, grace, t + grace)?, 1);
+    assert_eq!(
+        source_alerts(&c)?[8],
+        "Predict 设置 不可用：未配置 PREDICT_API_KEY，配置后重启生效。已持续 30 秒"
+    );
     Ok(())
 }
 
@@ -1634,6 +2091,89 @@ async fn several_rpc_nodes_hand_over_lagging_failing_and_rate_limited_requests()
     assert!(started.elapsed() < Duration::from_secs(3));
     assert_eq!(take(0), ["eth_blockNumber"]);
     assert_eq!(take(1), ["eth_blockNumber"]);
+    Ok(())
+}
+
+/// A node that answers each request after `delay`, each on its own connection, and
+/// counts the answers it has finished. `has` says whether it has seen the block yet.
+async fn slow_node(
+    delay: Duration,
+    has: Arc<AtomicBool>,
+    done: Arc<AtomicU64>,
+) -> Result<(Url, JoinHandle<()>)> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let url = Url::parse(&format!("http://{}/", listener.local_addr()?))?;
+    let task = tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let (has, done) = (has.clone(), done.clone());
+            tokio::spawn(async move {
+                let Ok((_, b)) = request(&mut s).await else {
+                    return;
+                };
+                let (_, body) = match b["method"].as_str() {
+                    Some("eth_chainId") => rpc(json!("0x38")),
+                    _ => {
+                        sleep(delay).await;
+                        if has.load(SeqCst) {
+                            let n = hex_height(b["params"][0].as_str().unwrap()).unwrap();
+                            rpc(block(n, 7_250))
+                        } else {
+                            rpc(Value::Null)
+                        }
+                    }
+                };
+                let body = body.to_string();
+                let head = format!(
+                    "HTTP/1.1 200 test\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                if s.write_all(format!("{head}{body}").as_bytes())
+                    .await
+                    .is_ok()
+                {
+                    done.fetch_add(1, SeqCst);
+                }
+            });
+        }
+    });
+    Ok((url, task))
+}
+
+#[tokio::test]
+async fn an_announced_header_comes_from_whichever_node_answers_first() -> Result<()> {
+    let (has, done) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicU64::new(0)));
+    let (slow, task) = slow_node(Duration::from_millis(800), has.clone(), done.clone()).await?;
+    let mode = Arc::new(AtomicU64::new(0));
+    let asked = Arc::new(Mutex::new(vec![]));
+    let fast = node(mode.clone(), asked.clone()).await?;
+    // The slow node leads.
+    let http = ReadClients::local_nodes(vec![slow, fast.url.clone()], vec![local_ws().await?.1])?;
+    let race = || http.header_race(json!(["0x7f", false]));
+    let started = std::time::Instant::now();
+    let header = race().await?.context("a header")?;
+    assert!(
+        started.elapsed() < Duration::from_millis(600),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(header["number"], "0x7f");
+    assert_eq!(http.leader(), 0, "a race moves no lead");
+    // The slow node still finishes its answer, and its connection is not cut.
+    sleep(Duration::from_millis(1000)).await;
+    assert_eq!(done.load(SeqCst), 2, "chain ID and the header");
+    // The fast node has not seen the block: the slow node's header is waited for.
+    mode.store(1, SeqCst);
+    let started = std::time::Instant::now();
+    assert!(race().await?.is_some());
+    assert!(started.elapsed() >= Duration::from_millis(800));
+    // Neither has it: no data, and no error.
+    has.store(false, SeqCst);
+    assert!(race().await?.is_none());
+    // With one node a race is the usual request.
+    let one = ReadClients::local(fast.url.clone(), local_ws().await?.1)?;
+    mode.store(0, SeqCst);
+    assert!(one.header_race(json!(["0x7f", false])).await?.is_some());
+    task.abort();
     Ok(())
 }
 
@@ -2019,8 +2559,11 @@ fn nested_market_fee_and_wei_price_reject_contradictory_legs() -> Result<()> {
 async fn latency_test_times_each_block_alone_and_saves_hosts_only() -> Result<()> {
     let (cfg, _) = settings()?;
     let base = now();
-    // Block 100 is served at once, 101 after one empty answer, 102 under another hash,
-    // and 103 never: the bot would have dropped its session for that one.
+    // Over HTTPS, block 100 is served at once, 101 after one empty answer, 102 under
+    // another hash than its log names, 103 never and 105 at once. The node pushes the
+    // header of 100 before its first log, those of 101 and 102 just after, and none
+    // for 103 and 105. So the bot takes 100 and 101 from the push and 105 from HTTPS,
+    // stops at 102 and would have dropped its session at 103.
     let time = move |n: u64| base - 1000 + (n as i64 - 100) * 100;
     let asked = Arc::new(AtomicU64::new(0));
     let lag = asked.clone();
@@ -2055,28 +2598,39 @@ async fn latency_test_times_each_block_alone_and_saves_hosts_only() -> Result<()
     };
     let mut removed = fill(104, 1, keccak("104"));
     removed["removed"] = json!(true);
+    // With a pause before each push, in milliseconds. The client catches up before the
+    // log of 101, so that it reads each push as it comes. The header of 101 follows its
+    // log, well before the HTTPS node's second answer at 20 ms.
     let pushes = [
-        ("sub", fill(100, 1, keccak("100"))),
-        ("sub", fill(100, 2, keccak("100"))),
-        ("other", fill(100, 3, keccak("100"))),
-        ("sub", fill(101, 1, keccak("101"))),
-        ("sub", fill(102, 1, keccak("not 102"))),
-        ("sub", fill(103, 1, keccak("103"))),
-        ("sub", fill(103, 2, keccak("103"))),
-        ("sub", removed),
+        ("heads", block(100, time(100)), 0),
+        ("sub", fill(100, 1, keccak("100")), 0),
+        ("sub", fill(100, 2, keccak("100")), 0),
+        ("other", fill(100, 3, keccak("100")), 0),
+        ("sub", fill(101, 1, keccak("101")), 100),
+        ("heads", block(101, time(101)), 5),
+        ("sub", fill(102, 1, keccak("not 102")), 0),
+        ("heads", block(102, time(102)), 0),
+        ("sub", fill(103, 1, keccak("103")), 0),
+        ("sub", fill(103, 2, keccak("103")), 0),
+        ("sub", removed, 0),
+        ("sub", fill(105, 1, keccak("105")), 0),
     ];
     let server = tokio::spawn(async move {
         let mut s = upgrade(&listener, false).await?;
-        for (id, result) in [(1, json!("0x38")), (2, json!("sub"))] {
+        for (id, result) in [(1, json!("0x38")), (2, json!("sub")), (3, json!("heads"))] {
             let req: Value = serde_json::from_slice(s.next_frame().await?.payload())?;
             assert_eq!(req["id"], id);
             if id == 2 {
                 assert_eq!(req["params"][1]["topics"], json!([*FILLED]));
             }
+            if id == 3 {
+                assert_eq!(req["params"], json!(["newHeads"]));
+            }
             s.send(Frame::text(json!({"id":id,"result":result}).to_string()))
                 .await?;
         }
-        for (sub, row) in pushes {
+        for (sub, row, pause) in pushes {
+            sleep(Duration::from_millis(pause)).await;
             let note =
                 json!({"method":"eth_subscription","params":{"subscription":sub,"result":row}});
             s.send(Frame::text(note.to_string())).await?;
@@ -2097,19 +2651,34 @@ async fn latency_test_times_each_block_alone_and_saves_hosts_only() -> Result<()
     let report = latency::run(&mut c, tmp.path(), &cfg, &http, 2).await?;
     server.abort();
     let k = &report["counts"];
-    assert_eq!(k["logs"], 7, "{report:#}");
+    assert_eq!(k["logs"], 8, "{report:#}");
     assert_eq!(k["blocks"], 3);
+    assert_eq!(
+        (
+            &k["header_pushed_first"],
+            &k["header_pushed_after"],
+            &k["header_https_first"]
+        ),
+        (&json!(1), &json!(1), &json!(1))
+    );
+    assert_eq!(k["heads"], 3);
     assert_eq!(k["header_misses"], 1);
     assert_eq!(k["header_late"], 1);
     assert_eq!(k["hash_mismatch"], 1);
     assert_eq!(k["removed"], 1);
     assert_eq!(k["reconnects"], 0);
     let s = &report["stages"];
-    // Blocks 100 to 102 were 1000, 900 and 800 ms old when their first logs arrived.
+    // Blocks 100, 101 and 105 were 1000, 900 and 500 ms old when their first logs came.
     let push = s["push"]["p50"].as_f64().unwrap();
     assert!((900.0..3000.0).contains(&push), "{push}");
     assert!(s["push"]["max"].as_f64().unwrap() >= 1000.0);
     assert_eq!(s["header"]["n"], 3);
+    // The pushed headers cost nothing and about 5 ms. Even the one HTTPS answer was
+    // quicker than the node that had to be asked twice.
+    assert!(s["header"]["max"].as_f64().unwrap() < 20.0, "{s:#}");
+    // The HTTPS answers that named the right block, for comparison: 100, 101 and 105.
+    assert_eq!(s["header_https"]["n"], 3);
+    assert!(s["header_https"]["max"].as_f64().unwrap() >= 20.0, "{s:#}");
     // Only the second log of block 100 counts. Block 103 never got a time.
     assert_eq!(s["later"]["n"], 1);
     assert_eq!(
@@ -2153,7 +2722,9 @@ async fn latency_test_times_each_block_alone_and_saves_hosts_only() -> Result<()
     let text = latency::text(&report);
     for part in [
         "出块 → 可以决策",
-        "等满 620 毫秒仍未核对成功 1 个区块",
+        "对照：收到推送 → HTTPS 节点答复区块头",
+        "1 个区块在第一条成交日志之前就推送到了，1 个在之后由推送补上，1 个由 HTTPS 节点先答",
+        "等满 620 毫秒都没拿到区块头的 1 个",
         "第 1 次测速",
     ] {
         assert!(text.contains(part), "{part}\n{text}");

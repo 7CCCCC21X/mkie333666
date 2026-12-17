@@ -519,24 +519,31 @@
         ['实盘：订单请求发出', e.live_sent],
         ['实盘：收到接口回复', e.live_ack],
       ]));
-      put('l-stages', table(spreadCols('阶段', [samples]), [
+      const stages = [
         ['出块 → 收到推送，每个区块的第一条日志', s.push],
-        ['收到推送 → 区块头核对完成', s.header],
+        ['收到推送 → 区块头就绪', s.header],
         ['出块 → 可以决策', s.ready],
         ['出块 → 收到推送，同一区块的其余日志', s.later],
         ['决策，本账本最近的实时决策', s.decision],
         ['模拟下单：预留并记账', s.order],
         ['落盘一次，数据目录所在磁盘', s.commit],
         ['Predict 接口往返', s.api],
-      ]));
-      const notes = [
-        '卖出的合并等待从收到推送时开始计，与区块头核对同时进行。',
-        '区块头第一次没查到 ' + num(k.header_misses, 0) + ' 次；等满 ' + num((r.settings || {}).header_wait_ms, 0) + ' 毫秒仍未核对成功 ' + num(k.header_late, 0) + ' 个区块，常驻进程遇到这种区块会断开重连，其中的成交来不及跟单。',
-        '区块哈希不一致 ' + num(k.hash_mismatch, 0) + ' 次；WebSocket 重连 ' + num(k.reconnects, 0) + ' 次。',
       ];
+      // Runs from before pushed headers checked every header over HTTPS and have no comparison.
+      if (s.header_https !== undefined) stages.push(['对照：收到推送 → HTTPS 节点答复区块头', s.header_https]);
+      put('l-stages', table(spreadCols('阶段', [samples]), stages));
+      const wait = num((r.settings || {}).header_wait_ms, 0);
+      const notes = ['卖出的合并等待从收到推送时开始计，与等区块头同时进行。'];
+      if (k.heads === undefined) {
+        notes.push('区块头第一次没查到 ' + num(k.header_misses, 0) + ' 次；等满 ' + wait + ' 毫秒仍未核对成功 ' + num(k.header_late, 0) + ' 个区块，常驻进程遇到这种区块会断开重连，其中的成交来不及跟单。');
+        notes.push('区块哈希不一致 ' + num(k.hash_mismatch, 0) + ' 次；WebSocket 重连 ' + num(k.reconnects, 0) + ' 次。');
+      } else {
+        notes.push('区块头用 WSS 节点推送的：' + num(k.header_pushed_first, 0) + ' 个区块在第一条成交日志之前就推送到了，' + num(k.header_pushed_after, 0) + ' 个在之后由推送补上，' + num(k.header_https_first, 0) + ' 个由 HTTPS 节点先答。');
+        notes.push('推送和 HTTPS 等满 ' + wait + ' 毫秒都没拿到区块头的 ' + num(k.header_late, 0) + ' 个，常驻进程遇到这种区块会断开重连，其中的成交来不及跟单；HTTPS 节点先答了另一个区块 ' + num(k.hash_mismatch, 0) + ' 次，常驻进程遇到会停下等复核；WebSocket 重连 ' + num(k.reconnects, 0) + ' 次。');
+      }
       if (!s.decision) notes.push('该账本当时还没有实时决策，决策和模拟下单按 0 计，平时只有几十微秒。');
       if (r.api_key !== true) notes.push('当时未配置 PREDICT_API_KEY，接口回复 HTTP ' + (s.api_status ?? '—') + '，只测了网络往返。');
-      notes.push('实盘两行用接口往返估算，默认构建不含实盘组件。');
+      notes.push('实盘两行用接口往返估算，测速不会真的下单。');
       put('l-notes', ...notes.map((t) => h('li', { text: t })));
     }
     // Real signals
@@ -545,7 +552,7 @@
     $('s-sub').textContent = st.push ? '最近 ' + num(st.push.n, 0) + ' 次实时决策，单位：毫秒' : '';
     put('s-stages', st.push ? table(spreadCols('阶段', [samples]), [
       ['出块 → 收到推送', st.push],
-      ['收到推送 → 区块头核对完成', st.header],
+      ['收到推送 → 区块头就绪', st.header],
       ['卖出合并等待', st.wait],
       ['等待写入线程', st.queue],
       ['决策', st.decision],

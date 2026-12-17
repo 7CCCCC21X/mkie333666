@@ -130,6 +130,10 @@ impl<'de> Deserialize<'de> for Amount {
 pub fn now() -> i64 {
     Utc::now().timestamp_millis()
 }
+/// How far ahead of our clock a timestamp may be and still count as now. The venue's
+/// clock, the block proposer's clock and ours never agree exactly, and a time sync can
+/// step ours back. A timestamp up to this far ahead is current, one further is refused.
+pub const CLOCK_SKEW_MS: i64 = 1000;
 pub fn bjt(ms: i64) -> String {
     DateTime::<Utc>::from_timestamp_millis(ms)
         .map(|t| {

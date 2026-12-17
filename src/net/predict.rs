@@ -383,7 +383,7 @@ impl Network {
     }
     pub(super) async fn snapshot_book(&self, id: &str, b: Book) -> Result<()> {
         let observed = now();
-        ensure!(b.time <= observed + 1000, "未来盘口");
+        ensure!(b.time <= observed + CLOCK_SKEW_MS, "未来盘口");
         if self.cache.write().await.book(id, b.clone()) {
             // Books are the busiest feed. One commit per update made the socket wait for
             // the disk and queued fill decisions behind each sync on the one writer thread.
@@ -932,7 +932,7 @@ impl Network {
                     for (id,snapshot,winner) in &mapped{
                         let Some(h)=snapshot.as_ref()else{known=false;continue};
                         let Some([up,down])=h.entries.get(&a)else{known=false;continue};
-                        let book=books.get(*id).filter(|b|b.time<=time&&time-b.time<=max_age);
+                        let book=books.get(*id).filter(|b|b.time<=time+CLOCK_SKEW_MS&&time-b.time<=max_age);
                         let mut market_value=Some(ZERO);
                         for (dir,qty) in [(Direction::U,*up),(Direction::D,*down)]{
                             market_value=match (market_value,mark(qty,dir,book,*winner)?){

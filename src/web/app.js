@@ -536,7 +536,7 @@
       ];
       if (!s.decision) notes.push('该账本当时还没有实时决策，决策和模拟下单按 0 计，平时只有几十微秒。');
       if (r.api_key !== true) notes.push('当时未配置 PREDICT_API_KEY，接口回复 HTTP ' + (s.api_status ?? '—') + '，只测了网络往返。');
-      notes.push('实盘两行用接口往返估算，默认构建不含实盘组件。');
+      notes.push('实盘两行用接口往返估算，测速不会真的下单。');
       put('l-notes', ...notes.map((t) => h('li', { text: t })));
     }
     // Real signals

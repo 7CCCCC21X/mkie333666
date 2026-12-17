@@ -282,6 +282,7 @@ fn record_health(
     let outage = db::get::<Outage>(c, &outage_key)?;
     if !ok {
         let note = match &reason {
+            Some(w) if needs_setup(w) => format!("不可用：{w}"),
             Some(w) => format!("不可用：{w}。等待退避重试"),
             None => "不可用，等待退避重试".to_owned(),
         };
@@ -377,6 +378,9 @@ fn overdue_outages(c: &Connection, grace: i64, t: i64) -> Result<usize> {
             } else {
                 let lasted = lasted(t - outage.since);
                 match why {
+                    Some(w) if needs_setup(&w) => {
+                        format!("{source} 不可用：{w}。已持续 {lasted}")
+                    }
                     Some(w) => format!("{source} 不可用：{w}。已持续 {lasted}，等待退避重试"),
                     None => format!("{source} 不可用，已持续 {lasted}，等待退避重试"),
                 }
@@ -407,6 +411,11 @@ fn overdue_outages(c: &Connection, grace: i64, t: i64) -> Result<usize> {
     }
     Ok(sent)
 }
+/// Ends the reason of an outage that no retry ends: a setting is missing.
+const SETUP_NEEDED: &str = "，配置后重启生效";
+fn needs_setup(why: &str) -> bool {
+    why.ends_with(SETUP_NEEDED)
+}
 /// How long an outage lasted, as people read it.
 fn lasted(ms: i64) -> String {
     let ms = ms.max(0);
@@ -427,7 +436,7 @@ pub mod predict;
 impl Network {
     async fn predict_loop(&self) -> Result<()> {
         if !self.http.has_api() {
-            let why = "未配置 PREDICT_API_KEY".to_owned();
+            let why = format!("未配置 PREDICT_API_KEY{SETUP_NEEDED}");
             self.health_of("Predict 只读凭证", Err(why)).await?;
             return std::future::pending().await;
         }

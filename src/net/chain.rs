@@ -112,14 +112,18 @@ impl ReadClients {
     }
     /// `None` while the node has not seen block `n` yet.
     async fn header_opt(&self, n: u64) -> Result<Option<Head>> {
-        Ok(self.header_timed(n).await?.map(|(head, _)| head))
+        Ok(self.header_timed(n, false).await?.map(|(head, _)| head))
     }
-    /// Like `header_opt`, with the block time to the millisecond.
-    async fn header_timed(&self, n: u64) -> Result<Option<(Head, i64)>> {
-        let Some(r) = self
-            .rpc_opt("eth_getBlockByNumber", json!([height(n), false]))
-            .await?
-        else {
+    /// Like `header_opt`, with the block time to the millisecond. A `race` asks every
+    /// node at once, for a block whose fills wait for it: see `header_race`.
+    async fn header_timed(&self, n: u64, race: bool) -> Result<Option<(Head, i64)>> {
+        let params = json!([height(n), false]);
+        let answer = if race {
+            self.header_race(params).await?
+        } else {
+            self.rpc_opt("eth_getBlockByNumber", params).await?
+        };
+        let Some(r) = answer else {
             return Ok(None);
         };
         let hash = scalar(&r["hash"])?.to_ascii_lowercase();
@@ -142,7 +146,7 @@ impl ReadClients {
     pub(super) async fn announced(&self, n: u64) -> Result<Announced> {
         let mut misses = 0;
         for wait in ANNOUNCED_RETRY_MS {
-            if let Some((head, block_ms)) = self.header_timed(n).await? {
+            if let Some((head, block_ms)) = self.header_timed(n, true).await? {
                 return Ok(Announced {
                     head,
                     block_ms,
@@ -154,7 +158,7 @@ impl ReadClients {
             sleep(Duration::from_millis(wait)).await;
         }
         let (head, block_ms) = self
-            .header_timed(n)
+            .header_timed(n, true)
             .await?
             .context("RPC eth_getBlockByNumber 返回空或不匹配的结果")?;
         Ok(Announced {
@@ -582,8 +586,9 @@ impl Network {
         drop(cache);
         let engine = self.engine.clone();
         let can_trade = self.http.has_api();
+        // The decision goes before queued archive, scan and status writes.
         self.db
-            .atomic(move |c| {
+            .urgent(move |c| {
                 if missing_history {
                     db::lock(c, &m.id, "首次启动时市场已开，目标初始仓位不完整")?;
                 }
@@ -622,7 +627,8 @@ impl Network {
                     }
                 }
                 let t = now();
-                let recent = |ms: i64| (0..=engine.cfg.reconcile_ms).contains(&(t - ms));
+                let recent =
+                    |ms: i64| (-CLOCK_SKEW_MS..=engine.cfg.reconcile_ms).contains(&(t - ms));
                 let rest_ready =
                     db::get::<i64>(c, &format!("cursor:marketId:{}", m.id))?.is_some_and(recent);
                 let verified =
@@ -779,8 +785,38 @@ impl Network {
             if untraded {
                 continue;
             }
-            if prev.as_ref().is_none_or(|b| b.head.height != n) {
-                prev = Some(match self.http.announced(n).await {
+            // Only contiguous fragments of one sell may share a decision.
+            // A buy, another order or expiration of the first window flushes it.
+            let sale = matches!(log.asset(), Ok((_, Side::Sell))) && self.cfg.sell_batch_ms > 0;
+            let flush = burst.first().is_some_and(|(first, arrival)| {
+                !sale
+                    || !log.same_sale(first)
+                    || seen < arrival.at
+                    || seen - arrival.at > self.cfg.sell_batch_ms as i64
+                    || burst.len() >= 4096
+            });
+            // What is buffered needs no header of this log's block: hand it over while
+            // the header is fetched, rather than after.
+            let fetch = prev.as_ref().is_none_or(|b| b.head.height != n);
+            let (flushed, announced) = tokio::join!(
+                async {
+                    if flush {
+                        self.flush_burst(&mut burst).await
+                    } else {
+                        Ok(())
+                    }
+                },
+                async {
+                    if fetch {
+                        Some(self.http.announced(n).await)
+                    } else {
+                        None
+                    }
+                }
+            );
+            flushed?;
+            if let Some(result) = announced {
+                prev = Some(match result {
                     Ok(block) => block,
                     Err(e) => return Err(self.leave(&mut burst, e).await),
                 });
@@ -796,18 +832,6 @@ impl Network {
                 bail!("WS 与 RPC 区块不一致")
             }
             log.block_timestamp = Some(height((head.time / 1000) as u64));
-            // Only contiguous fragments of one sell may share a decision.
-            // A buy, another order or expiration of the first window flushes it.
-            let sale = matches!(log.asset(), Ok((_, Side::Sell))) && self.cfg.sell_batch_ms > 0;
-            if let Some((first, arrival)) = burst.first()
-                && (!sale
-                    || !log.same_sale(first)
-                    || seen < arrival.at
-                    || seen - arrival.at > self.cfg.sell_batch_ms as i64
-                    || burst.len() >= 4096)
-            {
-                self.flush_burst(&mut burst).await?;
-            }
             if burst.is_empty() {
                 let remaining =
                     (self.cfg.sell_batch_ms as i64 - (now() - seen).max(0)).max(0) as u64;

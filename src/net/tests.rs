@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     config::{EXCHANGES, USDT},
-    net::chain::Head,
+    net::chain::{ANNOUNCED_RETRY_MS, Head},
     protocol::{Direction, FILLED, TRANSFER, keccak, topic_address},
     replay::Simulation,
     units::{Amount, beijing_day, hex_height},
@@ -1013,6 +1013,151 @@ async fn a_session_that_ends_hands_on_the_waiting_sale_in_its_roles() -> Result<
 }
 
 #[tokio::test]
+async fn a_waiting_sale_is_decided_while_the_next_block_header_is_fetched() -> Result<()> {
+    let (mut cfg, w) = settings()?;
+    cfg.expiry = 30_000;
+    cfg.book_age = 30_000;
+    // Longer than the test: only the next fill can end the waiting sale.
+    cfg.sell_batch_ms = 60_000;
+    let m = market()?;
+    let t = now();
+    let up = m
+        .tokens
+        .iter()
+        .find(|(_, d)| **d == Direction::U)
+        .unwrap()
+        .0
+        .parse::<ethnum::U256>()?;
+    let owner = w.accounts[0].address.clone();
+    let row = |index: u64, block: u64, order: &str, data: String| {
+        json!({
+            "blockNumber":format!("0x{block:x}"),"logIndex":format!("0x{index:x}"),
+            "address":EXCHANGES[0],"blockHash":keccak(block.to_string()),
+            "transactionHash":keccak(format!("tx-{index}")),
+            "topics":[*FILLED,keccak(order),topic_address(&owner),topic_address(EXCHANGES[0])],
+            "data":data
+        })
+    };
+    let words = |a: ethnum::U256, b: ethnum::U256, c: &str, d: &str| {
+        format!(
+            "0x{a:064x}{b:064x}{:064x}{:064x}{:064x}",
+            amount(c).0,
+            amount(d).0,
+            0
+        )
+    };
+    let zero = ethnum::U256::ZERO;
+    let trade = row(1, 11, "buy", words(zero, up, "500", "1000"));
+    let sale = row(2, 11, "sell", words(up, zero, "200", "100"));
+    // A buy in block 12, whose header the HTTPS node never gets to see.
+    let next = row(3, 12, "again", words(zero, up, "500", "1000"));
+    let asked = Arc::new(Mutex::new(vec![]));
+    let log = asked.clone();
+    let mock = Mock::start(move |_, v| {
+        let p = &v["params"];
+        match v["method"].as_str().unwrap() {
+            "eth_blockNumber" => rpc(json!("0xa")),
+            "eth_getBlockByNumber" => {
+                let number = hex_height(p[0].as_str().unwrap()).unwrap();
+                if number == 12 {
+                    log.lock().unwrap().push(now());
+                    return rpc(Value::Null);
+                }
+                rpc(block(number, t))
+            }
+            "eth_getLogs" => rpc(json!([])),
+            "eth_call" if p[0]["data"].as_str().unwrap().starts_with("0x4e1273f4") => rpc(json!(
+                format!("0x{:064x}{:064x}{}", 32, 26, "0".repeat(26 * 64))
+            )),
+            "eth_call" => rpc(json!(format!("0x{:064x}", 0))),
+            _ => panic!("unexpected read"),
+        }
+    })
+    .await?;
+    let (listener, ws) = local_ws().await?;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("test.sqlite");
+    let net = Network::new(
+        &path,
+        cfg,
+        w,
+        ReadClients::local(mock.url.clone(), ws)?,
+        vec![m.clone()],
+    )?;
+    let initial = Head {
+        height: 10,
+        hash: keccak("10"),
+        time: t - 120_000,
+    };
+    let c = db::open(&path)?;
+    db::put(&c, "head", &initial)?;
+    db::put(&c, "cursor:marketId:77", &t)?;
+    net.positions_once().await?;
+    net.mark_once().await?;
+    db::put(&c, "health:BSC RPC", &true)?;
+    {
+        let mut cache = net.cache.write().await;
+        cache.checkpoint = 10;
+        cache.first_snapshot = initial.time;
+        cache.book(
+            "77",
+            crate::protocol::Book {
+                time: t,
+                bids: vec![(amount("0.49"), amount("20"))],
+                asks: vec![(amount("0.51"), amount("20"))],
+            },
+        );
+    }
+    let srv = tokio::spawn(async move {
+        let mut s = upgrade(&listener, false).await?;
+        for i in 1..=4 {
+            let req: Value = serde_json::from_slice(s.next_frame().await?.payload())?;
+            let result = if i == 1 {
+                "0x38".into()
+            } else {
+                format!("sub{i}")
+            };
+            s.send(Frame::text(
+                json!({"id":req["id"],"result":result}).to_string(),
+            ))
+            .await?;
+        }
+        for row in [&trade, &sale, &next] {
+            s.send(Frame::text(
+                json!({"method":"eth_subscription","params":{"subscription":"sub2","result":row}})
+                    .to_string(),
+            ))
+            .await?;
+        }
+        sleep(Duration::from_secs(2)).await;
+        Ok::<_, anyhow::Error>(())
+    });
+    // The header of block 12 never comes, which ends the session.
+    let ended = timeout(Duration::from_secs(8), net.chain_session(0)).await?;
+    srv.await??;
+    assert!(ended.is_err());
+    let decided = |index: u64| {
+        c.query_row(
+            "SELECT reason,decided_ms FROM decisions WHERE id=?",
+            [format!("56:{}:{index}", keccak(format!("tx-{index}")))],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        )
+    };
+    assert_eq!(decided(1)?.0, "BUY");
+    let (reason, at) = decided(2)?;
+    assert_eq!(reason, "SELL");
+    // The sale was decided while the node was still asked for the header, not after.
+    let asks = asked.lock().unwrap().clone();
+    assert_eq!(asks.len(), ANNOUNCED_RETRY_MS.len() + 1);
+    assert!(
+        at < asks[asks.len() - 1],
+        "decided {at}, header asks {asks:?}"
+    );
+    assert!(decided(3).is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn announced_block_waits_briefly_for_a_lagging_https_node() -> Result<()> {
     let (cfg, w) = settings()?;
     let asked = Arc::new(AtomicU64::new(0));
@@ -1480,6 +1625,20 @@ fn short_outages_are_counted_and_long_ones_alerted_once() -> Result<()> {
         source_alerts(&c)?[6],
         "Predict 只读凭证 不可用，已持续 30 秒，等待退避重试"
     );
+    // A missing setting is not retried, and the alert does not say it is.
+    let t = now();
+    let why = format!("未配置 PREDICT_API_KEY{SETUP_NEEDED}");
+    record_health(&c, "Predict 接口", Err(why.clone()), 0, t)?;
+    assert_eq!(
+        source_alerts(&c)?[7],
+        "Predict 接口 不可用：未配置 PREDICT_API_KEY，配置后重启生效"
+    );
+    record_health(&c, "Predict 设置", Err(why), grace, t)?;
+    assert_eq!(overdue_outages(&c, grace, t + grace)?, 1);
+    assert_eq!(
+        source_alerts(&c)?[8],
+        "Predict 设置 不可用：未配置 PREDICT_API_KEY，配置后重启生效。已持续 30 秒"
+    );
     Ok(())
 }
 
@@ -1634,6 +1793,89 @@ async fn several_rpc_nodes_hand_over_lagging_failing_and_rate_limited_requests()
     assert!(started.elapsed() < Duration::from_secs(3));
     assert_eq!(take(0), ["eth_blockNumber"]);
     assert_eq!(take(1), ["eth_blockNumber"]);
+    Ok(())
+}
+
+/// A node that answers each request after `delay`, each on its own connection, and
+/// counts the answers it has finished. `has` says whether it has seen the block yet.
+async fn slow_node(
+    delay: Duration,
+    has: Arc<AtomicBool>,
+    done: Arc<AtomicU64>,
+) -> Result<(Url, JoinHandle<()>)> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let url = Url::parse(&format!("http://{}/", listener.local_addr()?))?;
+    let task = tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let (has, done) = (has.clone(), done.clone());
+            tokio::spawn(async move {
+                let Ok((_, b)) = request(&mut s).await else {
+                    return;
+                };
+                let (_, body) = match b["method"].as_str() {
+                    Some("eth_chainId") => rpc(json!("0x38")),
+                    _ => {
+                        sleep(delay).await;
+                        if has.load(SeqCst) {
+                            let n = hex_height(b["params"][0].as_str().unwrap()).unwrap();
+                            rpc(block(n, 7_250))
+                        } else {
+                            rpc(Value::Null)
+                        }
+                    }
+                };
+                let body = body.to_string();
+                let head = format!(
+                    "HTTP/1.1 200 test\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                if s.write_all(format!("{head}{body}").as_bytes())
+                    .await
+                    .is_ok()
+                {
+                    done.fetch_add(1, SeqCst);
+                }
+            });
+        }
+    });
+    Ok((url, task))
+}
+
+#[tokio::test]
+async fn an_announced_header_comes_from_whichever_node_answers_first() -> Result<()> {
+    let (has, done) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicU64::new(0)));
+    let (slow, task) = slow_node(Duration::from_millis(800), has.clone(), done.clone()).await?;
+    let mode = Arc::new(AtomicU64::new(0));
+    let asked = Arc::new(Mutex::new(vec![]));
+    let fast = node(mode.clone(), asked.clone()).await?;
+    // The slow node leads.
+    let http = ReadClients::local_nodes(vec![slow, fast.url.clone()], vec![local_ws().await?.1])?;
+    let race = || http.header_race(json!(["0x7f", false]));
+    let started = std::time::Instant::now();
+    let header = race().await?.context("a header")?;
+    assert!(
+        started.elapsed() < Duration::from_millis(600),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(header["number"], "0x7f");
+    assert_eq!(http.leader(), 0, "a race moves no lead");
+    // The slow node still finishes its answer, and its connection is not cut.
+    sleep(Duration::from_millis(1000)).await;
+    assert_eq!(done.load(SeqCst), 2, "chain ID and the header");
+    // The fast node has not seen the block: the slow node's header is waited for.
+    mode.store(1, SeqCst);
+    let started = std::time::Instant::now();
+    assert!(race().await?.is_some());
+    assert!(started.elapsed() >= Duration::from_millis(800));
+    // Neither has it: no data, and no error.
+    has.store(false, SeqCst);
+    assert!(race().await?.is_none());
+    // With one node a race is the usual request.
+    let one = ReadClients::local(fast.url.clone(), local_ws().await?.1)?;
+    mode.store(0, SeqCst);
+    assert!(one.header_race(json!(["0x7f", false])).await?.is_some());
+    task.abort();
     Ok(())
 }
 

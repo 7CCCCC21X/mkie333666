@@ -13,7 +13,7 @@ use predict_cluster::{
         keccak, mark,
     },
     replay::Simulation,
-    units::{Amount, ONE, ZERO, beijing_day},
+    units::{Amount, CLOCK_SKEW_MS, ONE, ZERO, beijing_day},
 };
 use rusqlite::Connection;
 use serde_json::json;
@@ -441,6 +441,38 @@ fn a_sell_under_the_buy_minimum_still_closes_the_position() -> Result<()> {
     assert_eq!(s.apply(exit)?, "SELL");
     assert!(!db::flag(&s.c, "pause")?);
     // A buy under the minimum value is still refused: exact_price_protection_and_no_bump_to_meet_minimum.
+    Ok(())
+}
+#[test]
+fn clocks_up_to_a_second_ahead_still_trade_and_further_ahead_is_refused() -> Result<()> {
+    // Block times and venue books may run up to a second ahead of our clock.
+    let mut s = Sim::new()?;
+    let mut f = s.f(1, 0, U, Buy, "1000");
+    f.time += CLOCK_SKEW_MS;
+    s.b.time = s.t + CLOCK_SKEW_MS;
+    assert_eq!(s.apply(f)?, "BUY");
+    let mut f = s.f(2, 0, U, Sell, "500");
+    f.time += CLOCK_SKEW_MS;
+    assert_eq!(s.apply(f)?, "SELL");
+    assert!(!db::flag(&s.c, "pause")?);
+    // A block time further ahead is no signal to enter.
+    let mut s = Sim::new()?;
+    let mut f = s.f(1, 0, U, Buy, "1000");
+    f.time += CLOCK_SKEW_MS + 1;
+    assert_eq!(s.apply(f)?, "暂停、过期或临近结束");
+    // Nor is a book that far ahead a price to enter at.
+    s.advance(5000);
+    s.b.time += CLOCK_SKEW_MS + 1;
+    assert_eq!(s.apply(s.f(2, 0, U, Buy, "1000"))?, "盘口过期");
+    assert_eq!(s.count()?, 0);
+    assert!(!db::flag(&s.c, "pause")?);
+    // An exit stamped that far ahead stops opening until the position is checked.
+    s.advance(5000);
+    assert_eq!(s.apply(s.f(3, 0, U, Buy, "1000"))?, "BUY");
+    let mut f = s.f(4, 0, U, Sell, "500");
+    f.time += CLOCK_SKEW_MS + 1;
+    assert_eq!(s.apply(f)?, "卖出信号过期");
+    assert!(db::flag(&s.c, "pause")?);
     Ok(())
 }
 #[test]

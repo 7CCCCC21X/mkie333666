@@ -275,7 +275,7 @@ impl Engine {
                     && f.taker == first.taker
                     && f.qty > ZERO
                     && f.cash > ZERO
-                    && *seen <= time
+                    && *seen <= time + CLOCK_SKEW_MS
                     && (0..=self.cfg.sell_batch_ms as i64).contains(&(seen - observed)),
                 "非同一减仓窗口的成交"
             );
@@ -536,7 +536,7 @@ impl Engine {
             let vwap = total.ratio(ONE, qty)?;
             if db::flag(c, "pause")?
                 || db::pending(c, None)?
-                || time < f.time
+                || f.time > time + CLOCK_SKEW_MS
                 || time - f.time > cfg.expiry
                 || m.end - time < cfg.cutoff
             {
@@ -578,7 +578,7 @@ impl Engine {
             let Some(p) = held.filter(|_| follows) else {
                 return Ok(Decision::skip("无对应策略仓位"));
             };
-            if time < f.time || time - f.time > cfg.expiry {
+            if f.time > time + CLOCK_SKEW_MS || time - f.time > cfg.expiry {
                 db::pause(c, &f.id, "卖出信号过期，先核对实际仓位")?;
                 return Ok(Decision::skip("卖出信号过期"));
             }
@@ -602,7 +602,7 @@ impl Engine {
         };
         let Some(book) = o
             .book
-            .filter(|b| b.time <= time && time - b.time <= cfg.book_age)
+            .filter(|b| b.time <= time + CLOCK_SKEW_MS && time - b.time <= cfg.book_age)
         else {
             if !buy {
                 db::pause(c, &f.id, "退出时盘口过期，请核对持仓")?;

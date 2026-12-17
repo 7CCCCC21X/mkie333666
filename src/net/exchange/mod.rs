@@ -12,7 +12,7 @@ use crate::{
     engine::{Engine, Observation},
     orders::{Intent, Portfolio},
     protocol::Market,
-    units::{Amount, ONE, ZERO, address, now},
+    units::{Amount, CLOCK_SKEW_MS, ONE, ZERO, address, now},
 };
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::Connection;
@@ -169,6 +169,8 @@ struct Submission {
 pub(crate) struct Exchange {
     api: Venue,
     wake: Notify,
+    /// Asks the wallet check to run now, after an order has settled.
+    recheck: Notify,
 }
 impl Exchange {
     /// This runs in the same SQLite transaction as consuming the signal.
@@ -190,7 +192,7 @@ impl Exchange {
             && !db::flag(c, "reorg")?
             && !db::pending(c, None)?
             && state.orders_clear
-            && (0..=cfg.reconcile_ms.min(10000)).contains(&(ob.now - state.time));
+            && (-CLOCK_SKEW_MS..=cfg.reconcile_ms.min(10000)).contains(&(ob.now - state.time));
         if !can_act {
             return Ok(false);
         }
@@ -364,6 +366,7 @@ impl Network {
         let exchange = Arc::new(Exchange {
             api: Venue::new(signer)?,
             wake: Notify::new(),
+            recheck: Notify::new(),
         });
         self.engine = Arc::new(Engine::execution(&self.cfg, &self.watch, exchange));
         Ok(())

@@ -257,8 +257,8 @@ pub async fn run(
     let write = p50(&commit).context("落盘测试没有结果")?;
     let local = p50(&decision).unwrap_or(0.0) + p50(&order).unwrap_or(0.0) + write;
     let shift = |v: &[f64], by: f64| stats(v.iter().map(|x| x + by).collect());
-    // A live order commits its claim and its send marker before the request leaves.
-    let sent = local + 2.0 * write;
+    // A live order commits its send marker, with the last checks, before the request leaves.
+    let sent = local + write;
     let estimates = json!({
         "paper_buy":shift(&ready,local),
         "paper_sell":shift(&sell_ready,local),
@@ -396,7 +396,7 @@ pub fn text(r: &Value) -> String {
     if !api.is_empty() {
         notes.push(api);
     }
-    notes.push("实盘两行用接口往返估算，默认构建不含实盘组件。".into());
+    notes.push("实盘两行用接口往返估算，测速不会真的下单。".into());
     notes.push(format!(
         "结果已保存为第 {} 次测速，网页控制台“测速”页可查看历史。",
         r["id"]

@@ -6,6 +6,7 @@ use crate::{
     config::{Config, Watchlist, daily_minute},
     db,
     monitor::Graph,
+    net::predict::period,
     orders::{Intent, Portfolio},
     protocol::{MIN_SHARES, Side},
     report,
@@ -293,16 +294,7 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
     }
 
     // Markets: the round under way and the next one, and frozen markets.
-    if cfg.seconds % 60 == 0 {
-        writeln!(
-            s,
-            "\n【市场】{} {} 分钟",
-            clip(&cfg.asset, 12),
-            cfg.seconds / 60
-        )?;
-    } else {
-        writeln!(s, "\n【市场】{} {} 秒", clip(&cfg.asset, 12), cfg.seconds)?;
-    }
+    writeln!(s, "\n【市场】{}", period(cfg))?;
     // Market IDs grow with time, so the longest and then largest keys are the newest.
     let mut q = c.prepare_cached(
         "SELECT value FROM kv WHERE key>'market_meta:' AND key<'market_meta;'
@@ -834,9 +826,8 @@ pub fn decisions(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<
     if shown == 0 {
         writeln!(
             s,
-            "\n还没有记录。跟随的钱包在 {} {} 分钟市场成交后才会有。",
-            clip(&cfg.asset, 12),
-            cfg.seconds / 60
+            "\n还没有记录。跟随的钱包在 {}市场成交后才会有。",
+            period(cfg)
         )?;
     }
     let (seen, followed, caught_up): (i64, i64, i64) = c

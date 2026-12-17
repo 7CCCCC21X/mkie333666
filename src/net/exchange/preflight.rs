@@ -235,7 +235,7 @@ impl Exchange {
             .context("尚无确认高度")?;
         let head = net.http.header(h).await?;
         ensure!(
-            (0..=net.cfg.reconcile_ms.min(10000)).contains(&(t - head.time)),
+            (-CLOCK_SKEW_MS..=net.cfg.reconcile_ms.min(10000)).contains(&(t - head.time)),
             "执行钱包所在节点落后"
         );
         let (cash, orders_clear) =
@@ -279,28 +279,7 @@ impl Exchange {
         }
         let cfg = net.cfg.clone();
         net.db
-            .atomic(move |c| {
-                ensure!(!db::flag(c, "reorg")?, "链重组停机中");
-                let p = crate::orders::Portfolio::load(c, &cfg, t)?;
-                let mut ok = orders_clear;
-                for (id, s) in states {
-                    if let Some(pos) = p.positions.get(&id) {
-                        let actual = if pos.dir == crate::protocol::Direction::U {
-                            s.up
-                        } else {
-                            s.down
-                        };
-                        if actual < pos.qty && !db::pending(c, Some(&id))? {
-                            db::lock(c, &id, "本人可卖份额低于策略净持仓")?;
-                            ok = false;
-                        }
-                    }
-                    db::put(c, &format!("funds:{id}"), &s)?;
-                }
-                db::put(c, "funds_ready", &ok)?;
-                db::put(c, "execution_cash", &cash)?;
-                Ok(())
-            })
+            .atomic(move |c| store_snapshot(c, &cfg, t, cash, orders_clear, states))
             .await
     }
     pub(super) async fn balances(&self, net: &Network) -> Result<()> {
@@ -319,9 +298,47 @@ impl Exchange {
                 net.db.atomic(|c| db::put(c, "funds_ready", &false)).await?
             }
             net.health("执行钱包核对", ok).await?;
-            sleep(Duration::from_millis(net.cfg.review_ms.min(3000))).await
+            let wait = Duration::from_millis(net.cfg.review_ms.min(3000));
+            tokio::select! {_=self.recheck.notified()=>{},_=sleep(wait)=>{}}
         }
     }
+}
+
+/// Stores one wallet check. A position the wallet's shares do not cover locks its market,
+/// unless the ledger already holds a fill of ours confirmed after the block the shares
+/// were read at. Opening then waits for the next check, which reads a later block.
+fn store_snapshot(
+    c: &rusqlite::Connection,
+    cfg: &crate::config::Config,
+    t: i64,
+    cash: Amount,
+    orders_clear: bool,
+    states: Vec<(String, State)>,
+) -> Result<()> {
+    ensure!(!db::flag(c, "reorg")?, "链重组停机中");
+    let p = crate::orders::Portfolio::load(c, cfg, t)?;
+    let mut ok = orders_clear;
+    for (id, s) in states {
+        if let Some(pos) = p.positions.get(&id) {
+            let actual = if pos.dir == crate::protocol::Direction::U {
+                s.up
+            } else {
+                s.down
+            };
+            if actual < pos.qty && !db::pending(c, Some(&id))? {
+                let newer =
+                    db::get::<u64>(c, &format!("proof_height:{id}"))?.is_some_and(|n| n > s.height);
+                if !newer {
+                    db::lock(c, &id, "本人可卖份额低于策略净持仓")?;
+                }
+                ok = false;
+            }
+        }
+        db::put(c, &format!("funds:{id}"), &s)?;
+    }
+    db::put(c, "funds_ready", &ok)?;
+    db::put(c, "execution_cash", &cash)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -408,6 +425,52 @@ mod tests {
     async fn run(cfg: &Config, srv: &Mock, signer: Signer) -> Result<Value> {
         let http = ReadClients::local(srv.url.clone(), Url::parse("ws://127.0.0.1:1/")?)?;
         inspect(cfg, &http, Venue::local(signer, srv.url.join("v1/")?)?).await
+    }
+
+    #[test]
+    fn a_fill_confirmed_after_the_shares_were_read_waits_for_the_next_check() -> Result<()> {
+        let (cfg, _) = settings()?;
+        let c = db::memory()?;
+        let mut p = crate::orders::Portfolio::load(&c, &cfg, now())?;
+        p.positions.insert(
+            "77".into(),
+            crate::orders::Position {
+                leader: "0x0000000000000000000000000000000000000001".into(),
+                dir: crate::protocol::Direction::U,
+                qty: amount("9.97"),
+                basis: amount("5"),
+                spent: amount("5"),
+                opens: 1,
+                sold: false,
+                seq: 1,
+            },
+        );
+        p.save(&c)?;
+        let check = |height: u64, up: &str| -> Result<()> {
+            let s = State {
+                time: now(),
+                height,
+                cash: amount("45"),
+                allowance: amount("100"),
+                can_sell: true,
+                up: amount(up),
+                down: ZERO,
+                nonce: "0".into(),
+                orders_clear: true,
+            };
+            store_snapshot(&c, &cfg, now(), s.cash, true, vec![("77".into(), s)])
+        };
+        // Our buy was confirmed through block 52. Shares read at block 50 miss it.
+        db::put(&c, "proof_height:77", &52u64)?;
+        check(50, "0")?;
+        assert!(!db::flag(&c, "funds_ready")? && !db::flag(&c, "lock:77")?);
+        // The next check reads a block that has the fill.
+        check(53, "9.97")?;
+        assert!(db::flag(&c, "funds_ready")? && !db::flag(&c, "lock:77")?);
+        // Shares missing at a block after every fill of ours lock the market.
+        check(54, "5")?;
+        assert!(!db::flag(&c, "funds_ready")? && db::flag(&c, "lock:77")?);
+        Ok(())
     }
 
     #[tokio::test]

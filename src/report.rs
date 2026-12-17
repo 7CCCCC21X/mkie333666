@@ -4,6 +4,7 @@ use crate::{
     db,
     monitor::Graph,
     orders::Portfolio,
+    risk::{self, Risk},
     units::{ZERO, beijing_day, bjt, clean, now},
 };
 use anyhow::Result;
@@ -61,13 +62,17 @@ fn names(g: &Graph) -> BTreeMap<&str, String> {
         .map(|(a, account)| (a.as_str(), clean(&account.name)))
         .collect()
 }
-fn limits(cfg: &Config) -> Value {
-    json!({
-        "cash":cfg.cash,"fixed":cfg.fixed,"ratio":cfg.ratio,"max_order":cfg.max_order,
-        "max_market":cfg.max_market,"max_markets":cfg.max_markets,"loss":cfg.loss,
+/// The money limits are those in force, which the console can change. `risk` holds them as
+/// the console sends them back, `configured` as the config or risk file set them.
+fn limits(c: &Connection, cfg: &Config) -> Result<Value> {
+    let risk = Risk::load(c, cfg)?;
+    Ok(json!({
+        "cash":risk.capital,"fixed":risk.fixed,"ratio":risk.ratio,"max_order":risk.max_order,
+        "max_market":risk.max_market,"max_markets":risk.max_markets,"loss":risk.loss,
         "trigger":cfg.trigger,"window_ms":cfg.window_ms,"confirmations":cfg.confirmations,
         "chase":cfg.chase,"max_price":cfg.max_price,"cutoff_ms":cfg.cutoff,
-    })
+        "risk":risk,"configured":risk::configured(c,cfg)?,"editable":risk::editable(c)?,
+    }))
 }
 
 /// The console header and overview in one read. The position list is summarized here:
@@ -82,7 +87,7 @@ pub fn overview(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
         "heartbeat_ms":db::get::<i64>(c,"heartbeat")?.filter(|t|*t>0),
         "executor":db::get::<String>(c,"executor")?,
         "portfolio":{"cash":p.cash,"loss":p.loss,"day":p.day,"open":open.count(),"open_basis":basis,"closed":p.positions.values().filter(|x|x.qty==ZERO).count()},
-        "limits":limits(cfg),
+        "limits":limits(c, cfg)?,
     });
     if let (Value::Object(all), Value::Object(more)) = (&mut v, extra) {
         all.extend(more);

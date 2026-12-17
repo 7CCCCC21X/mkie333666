@@ -133,7 +133,7 @@
   }
 
   // ---------- server ----------
-  async function api(path, method = 'GET') {
+  async function api(path, method = 'GET', body = {}) {
     // Same-origin cookies are only ever a proxy's own login, such as Cloud Shell's web
     // preview, which refuses requests without it. The console itself reads only the token.
     const init = {
@@ -142,7 +142,7 @@
     };
     if (method === 'POST') {
       init.headers['Content-Type'] = 'application/json';
-      init.body = '{}';
+      init.body = JSON.stringify(body);
     }
     let res;
     try {
@@ -199,7 +199,7 @@
     const L = o.limits;
     const m = o.metrics;
     value('k-cash', num(p.cash), 'U');
-    $('k-cash-sub').textContent = o.live ? '执行钱包现金 ' + usd(o.execution_cash) : '初始模拟资金 ' + usd(L.cash);
+    $('k-cash-sub').textContent = o.live ? '执行钱包现金 ' + usd(o.execution_cash) : '策略本金 ' + usd(L.cash);
     value('k-loss', num(p.loss), 'U');
     $('k-loss-sub').textContent = '北京时间当日，已实现部分';
     value('k-open', p.open + ' / ' + L.max_markets, '个');
@@ -326,22 +326,154 @@
     }
     kv('runtime', pairs);
   }
+  // The money limits in force. The console can change them: limits.risk holds them as the
+  // server takes them back, limits.configured as the config or risk file sets them.
+  let limitsView = null;
+  // A decimal as the server prints it: "007.50" is "7.5".
+  function norm(v) {
+    const [whole, frac = ''] = String(v).trim().split('.');
+    const w = whole.replace(/^0+(?=\d)/, '');
+    const f = frac.replace(/0+$/, '');
+    return f ? w + '.' + f : w;
+  }
+  const sizeText = (r) => (Number(r.ratio) > 0 ? '按目标买入额比例 ' + r.ratio + '，不超过单笔上限' : '固定 ' + usd(r.fixed));
   function renderLimits(o) {
     const L = o.limits;
+    const R = L.risk;
+    const F = L.configured;
+    // Spaced the way Chinese text sets a Latin word.
+    const file = o.live ? '风控文件' : ' config.json ';
+    limitsView = { R, live: !!o.live, editable: !!L.editable, cash: o.portfolio.cash, wallet: o.execution_cash };
+    // A value set on the console shows the configured one next to it.
+    const was = (same, text) => (same ? null : h('span', { class: 'was', text: file.trimStart() + '里是 ' + text }));
+    const differs = (k) => norm(R[k]) !== norm(F[k]);
     const pairs = [
-      ['单笔上限', usd(L.max_order)],
-      ['每期累计买入', usd(L.max_market)],
-      ['同时持仓市场', L.max_markets + ' 个'],
-      ['亏损与持仓成本上限', usd(L.loss) + '（北京时间当日）'],
+      ['策略本金', [usd(L.cash), was(!differs('capital'), usd(F.capital))]],
+      ['下单金额', [sizeText(R), was(sizeText(R) === sizeText(F), sizeText(F))]],
+      ['单笔上限', [usd(L.max_order), was(!differs('maxOrder'), usd(F.maxOrder))]],
+      ['每期累计买入', [usd(L.max_market), was(!differs('maxMarket'), usd(F.maxMarket))]],
+      ['同时持仓市场', [L.max_markets + ' 个', was(R.maxMarkets === F.maxMarkets, F.maxMarkets + ' 个')]],
+      ['亏损与持仓成本上限', [usd(L.loss) + '（北京时间当日）', was(!differs('loss'), usd(F.loss))]],
       ['触发', '单账号 ' + num(L.window_ms / 1000, 1) + ' 秒内主动买入累计 ' + usd(L.trigger)],
       ['同向确认', L.confirmations + ' 个账号'],
-      ['下单金额', Number(L.ratio) > 0 ? '按目标成交额比例 ' + L.ratio + '，受单笔上限约束' : '固定 ' + usd(L.fixed)],
       ['追价与最高买价', '追价 ' + num(L.chase, 4) + '，最高 ' + num(L.max_price, 4)],
       ['收盘前停止开仓', num(L.cutoff_ms / 1000, 1) + ' 秒'],
     ];
-    if (!o.live) pairs.push(['模拟初始资金', usd(L.cash)]);
     kv('limits', pairs);
+    const restart = o.live ? '改风控文件后执行 sudo bash live.sh start' : '改 config.json 后重启模拟盘';
+    $('limits-note').textContent = L.editable
+      ? '前六项可以点“修改资金参数”调整，保存后从机器人的下一笔决策起生效，并发 Telegram 提醒。其余几项' + restart + '。在服务器上改了' + file + '里这六项中的任何一项再重启，六项全部以文件为准。'
+      : '机器人换上新版本后，前六项才能在这里调整（' + (o.live ? '实盘：sudo bash live.sh start' : '重启模拟盘') + '）。';
+    const editing = !$('limits-form').hidden;
+    $('limits-edit').hidden = !L.editable || editing;
+    if (editing && !L.editable) closeLimits(false);
   }
+
+  // ---------- money limits form ----------
+  const FIELDS = [
+    { key: 'capital', id: 'f-capital', name: '策略本金' },
+    { key: 'fixed', id: 'f-fixed', name: '每单金额' },
+    { key: 'ratio', id: 'f-ratio', name: '比例' },
+    { key: 'maxOrder', id: 'f-max-order', name: '单笔上限' },
+    { key: 'maxMarket', id: 'f-max-market', name: '每期累计买入' },
+    { key: 'maxMarkets', id: 'f-max-markets', name: '同时持仓市场', count: true },
+    { key: 'loss', id: 'f-loss', name: '亏损上限' },
+  ];
+  const AMOUNT = /^\d{1,7}(\.\d{1,18})?$/;
+  const COUNT = /^\d{1,3}$/;
+  // The limits in force when the form opened. A change made meanwhile is refused.
+  let editBase = null;
+  function limitsError(text) {
+    $('limits-error').textContent = text || '';
+    $('limits-error').hidden = !text;
+  }
+  function showMode() {
+    const ratio = $('f-mode').value === 'ratio';
+    $('row-fixed').hidden = ratio;
+    $('row-ratio').hidden = !ratio;
+    if (ratio && Number($('f-ratio').value) === 0) $('f-ratio').value = '';
+  }
+  function openLimits() {
+    if (!limitsView || !limitsView.editable) return;
+    const v = limitsView;
+    editBase = v.R;
+    for (const f of FIELDS) {
+      $(f.id).value = String(v.R[f.key]);
+      $(f.id).removeAttribute('aria-invalid');
+    }
+    $('f-mode').value = Number(v.R.ratio) > 0 ? 'ratio' : 'fixed';
+    showMode();
+    limitsError('');
+    $('limits-form-sub').textContent = '现在策略现金 ' + usd(v.cash) + (v.live ? '，执行钱包现金 ' + usd(v.wallet) : '') + '。保存前会先列出改动，确认后才生效。';
+    $('limits-form').hidden = false;
+    $('limits-edit').hidden = true;
+    $('f-capital').focus();
+  }
+  function closeLimits(focus = true) {
+    $('limits-form').hidden = true;
+    editBase = null;
+    limitsError('');
+    $('limits-edit').hidden = !(limitsView && limitsView.editable);
+    if (focus && !$('limits-edit').hidden) $('limits-edit').focus();
+  }
+  // The form as the server takes it, or null after marking what cannot be read.
+  function readLimits() {
+    const ratio = $('f-mode').value === 'ratio';
+    const out = {};
+    const bad = [];
+    for (const f of FIELDS) {
+      const input = $(f.id);
+      let text = input.value.trim();
+      // Of the fixed amount and the ratio, the one not in use keeps its value or is zero.
+      if (f.key === 'ratio' && !ratio) text = '0';
+      if (f.key === 'fixed' && ratio) text = String(editBase.fixed);
+      const ok = (f.count ? COUNT : AMOUNT).test(text);
+      if (ok) input.removeAttribute('aria-invalid');
+      else input.setAttribute('aria-invalid', 'true');
+      if (!ok) bad.push(f.name);
+      else out[f.key] = f.count ? Number(text) : norm(text);
+    }
+    if (bad.length) {
+      limitsError(bad.join('、') + '：请填写数字，金额最多 18 位小数，市场个数填整数');
+      return null;
+    }
+    return out;
+  }
+  async function saveLimits(e) {
+    e.preventDefault();
+    if (!editBase) return;
+    const limits = readLimits();
+    if (!limits) return;
+    const base = editBase;
+    const button = $('limits-save');
+    button.disabled = true;
+    limitsError('');
+    try {
+      // The server checks and lists the change without saving it.
+      const check = await api('/api/limits', 'POST', { base, limits, check: true });
+      const lines = [...check.changes, ...check.notes.map((n) => '注意：' + n)];
+      const ok = await confirmed({
+        title: '修改风控？',
+        text: lines.join('\n') + '\n\n保存后从机器人的下一笔决策起生效，Telegram 会收到提醒。',
+        ok: '确认修改',
+        danger: limitsView.live && check.raises,
+      });
+      if (!ok) return;
+      renderOverview(await api('/api/limits', 'POST', { base, limits }));
+      closeLimits();
+      flash('风控已修改，下一笔决策起生效', 'ok');
+      refresh();
+    } catch (err) {
+      if (err instanceof AuthError) return logout('令牌已失效，请重新输入');
+      limitsError(err.message);
+    } finally {
+      button.disabled = false;
+    }
+  }
+  $('limits-edit').addEventListener('click', openLimits);
+  $('limits-cancel').addEventListener('click', () => closeLimits());
+  $('limits-form').addEventListener('submit', saveLimits);
+  $('f-mode').addEventListener('change', showMode);
 
   // ---------- decisions ----------
   function renderDecisions(list) {

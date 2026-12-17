@@ -284,7 +284,8 @@ build() {
   say "已更新到版本 ${BUILD_COMMIT:-未知}。实盘运行中的话，执行 sudo bash live.sh start 换上新版本（会先预检）"
 }
 
-# The console reads the live ledger and can pause it, never resume. It holds no key.
+# The console reads the live ledger, can pause it and change its money limits, never resume.
+# It holds no key.
 web() {
   [ -f "$SECRETS/risk.json" ] || die "还没有设置，请先 sudo bash live.sh setup"
   say "启动网页控制台……"
@@ -307,7 +308,7 @@ web() {
   say "  git pull"
   say "  bash console.sh $(hostname)"
   say '看到“隧道已建立”后，点 Cloud Shell 上方的“网页预览”按钮，选“在端口 8080 上预览”，粘贴上面的令牌。'
-  say "控制台可以暂停开仓和紧急停止，解除暂停仍要在服务器上执行 sudo bash live.sh resume。"
+  say "控制台可以暂停开仓、紧急停止，还能调整资金参数（每次修改都发 Telegram 提醒）。解除暂停仍要在服务器上执行 sudo bash live.sh resume。"
   say "不用时执行 sudo bash live.sh web-stop 关闭。"
 }
 

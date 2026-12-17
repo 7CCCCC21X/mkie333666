@@ -12,6 +12,7 @@ use crate::{
     engine::{Engine, Observation},
     orders::{Intent, Portfolio},
     protocol::Market,
+    risk::Risk,
     units::{Amount, CLOCK_SKEW_MS, ONE, ZERO, address, now},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -212,7 +213,7 @@ impl Exchange {
             if state.cash < plan.maker
                 || state.allowance < plan.maker
                 || !state.can_sell
-                || !portfolio.can_open(cfg, &i.market, i.requested)?
+                || !portfolio.can_open(&Risk::load(c, cfg)?, &i.market, i.requested)?
             {
                 return Ok(false);
             }

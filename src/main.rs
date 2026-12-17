@@ -9,6 +9,7 @@ use predict_cluster::{
     orders::Portfolio,
     replay,
     report::status,
+    risk,
     telegram::{Bot, Page},
     units::{bjt, now},
     web,
@@ -219,11 +220,7 @@ async fn serve(
             db::put(c, "live_allowlist", &w.live_allowlist)?;
         }
         bot.install(c)?;
-        if let Some(change) = Portfolio::adopt_capital(c, &cfg, now())? {
-            let t = now();
-            db::audit(c, "capital", &change)?;
-            db::emit(c, &format!("capital:{t}"), "本金上限", t, &change)?;
-        }
+        risk::adopt(c, &cfg, now())?;
         db::put(c, "heartbeat", &now())?;
         db::put(c, "started", &now())?;
         db::put(c, "feed", &feed)?;
@@ -410,6 +407,16 @@ async fn main() -> Result<()> {
     if let Command::LiveCheck = command {
         #[cfg(feature = "exchange")]
         if let Some(wallet) = executor.as_deref() {
+            // Check the limits the start puts in force. Those set on the web console stay
+            // unless the risk file changed.
+            let mut cfg = cfg;
+            let ledger = dir.join(LIVE_DATABASE);
+            let mut console = false;
+            if ledger.is_file() {
+                let next = risk::next_start(&db::open(&ledger)?, &cfg)?;
+                console = next != risk::Risk::of(&cfg);
+                next.apply(&mut cfg);
+            }
             let mut report = net::exchange::check(&cfg, &w, wallet).await?;
             let settings = Bot::load(&cfg).and_then(|_| check::daily_at(&cfg));
             check::refuse_settings(&mut report, settings.map(drop));
@@ -424,7 +431,13 @@ async fn main() -> Result<()> {
                 "trigger": cfg.trigger,
                 "fixed": cfg.fixed,
                 "ratio": cfg.ratio,
+                "source": if console { "网页控制台" } else { "风控文件" },
             });
+            if console && let Some(notes) = report["notes"].as_array_mut() {
+                notes.push(json!(
+                    "资金类风控沿用网页控制台改过的数值，风控文件没改过。想换回文件里的数值，在控制台改回，或者改风控文件后再 start"
+                ));
+            }
             print(report.clone())?;
             ensure!(
                 report["ready"] == true,

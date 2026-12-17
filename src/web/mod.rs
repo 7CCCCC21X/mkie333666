@@ -1,16 +1,19 @@
-//! Web console: a dashboard of the ledger, pause and emergency stop, and resume for a paper
-//! ledger only.
+//! Web console: a dashboard of the ledger, pause and emergency stop, the money limits, and
+//! resume for a paper ledger only.
 //!
 //! It runs as its own process next to `run` and reads the same SQLite file, so a page can
 //! never delay a fill decision and a fault here cannot stop the bot. Every API call needs the
 //! access token. A request must name an allowed host, which defeats DNS rebinding, and a
-//! control request must come from the console's own page as JSON.
+//! control request must come from the console's own page as JSON. A change of the limits
+//! applies from the bot's next decision and is alerted on Telegram.
 use crate::{
     config::{Config, Watchlist},
     db::{self, Control},
     orders::Portfolio,
-    report, telegram,
-    units::now,
+    report,
+    risk::{self, Refused, Risk},
+    telegram,
+    units::{Amount, now},
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -24,7 +27,8 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha3::{Digest, Sha3_256};
 use std::{
@@ -212,6 +216,17 @@ enum View {
 }
 type Reply = Response<Full<Bytes>>;
 
+/// A change of the money limits. `base` is what the page showed when the form opened.
+/// With `check`, nothing is saved: the reply lists what would change.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LimitsChange {
+    base: Risk,
+    limits: Risk,
+    #[serde(default)]
+    check: bool,
+}
+
 pub struct App {
     cfg: Config,
     w: Watchlist,
@@ -368,6 +383,12 @@ impl App {
             "/api/alerts" => View::Alerts,
             "/api/watch" => View::Watch,
             "/api/latency" => View::Latency,
+            "/api/limits" => {
+                if get {
+                    return Ok(not_allowed("POST"));
+                }
+                return self.limits(req).await;
+            }
             _ => {
                 let action = match path.as_str() {
                     "/api/control/pause" => Control::Pause,
@@ -400,18 +421,9 @@ impl App {
         Ok(json_reply(StatusCode::OK, &value))
     }
     async fn control(self: Arc<Self>, req: Request<Incoming>, action: Control) -> Result<Reply> {
-        if let Some(reply) = foreign(req.headers()) {
-            return Ok(reply);
-        }
-        let body = match timeout(
-            BODY_TIMEOUT,
-            Limited::new(req.into_body(), BODY_LIMIT).collect(),
-        )
-        .await
-        {
-            Ok(Ok(body)) => body.to_bytes(),
-            Ok(Err(_)) => return Ok(error(StatusCode::BAD_REQUEST, "请求体无效")),
-            Err(_) => return Ok(error(StatusCode::REQUEST_TIMEOUT, "请求超时")),
+        let body = match body(req).await {
+            Ok(body) => body,
+            Err(reply) => return Ok(reply),
         };
         if !body.is_empty() && serde_json::from_slice::<Map<String, Value>>(&body).is_err() {
             return Ok(error(StatusCode::BAD_REQUEST, "请求体须为 JSON 对象"));
@@ -430,6 +442,48 @@ impl App {
                 None => error(StatusCode::CONFLICT, "链重组或订单未知，需先在服务器上核对"),
             },
         )
+    }
+    /// Raises or lowers the money limits. A refusal says why, for the page to show.
+    async fn limits(self: Arc<Self>, req: Request<Incoming>) -> Result<Reply> {
+        let body = match body(req).await {
+            Ok(body) => body,
+            Err(reply) => return Ok(reply),
+        };
+        let Ok(change) = serde_json::from_slice::<LimitsChange>(&body) else {
+            return Ok(error(StatusCode::BAD_REQUEST, "风控数值的格式不对"));
+        };
+        let app = self.clone();
+        match tokio::task::spawn_blocking(move || app.change_limits(&change)).await? {
+            Ok(view) => Ok(json_reply(StatusCode::OK, &view)),
+            Err(e) => match e.downcast_ref::<Refused>() {
+                Some(refused) => Ok(error(StatusCode::CONFLICT, &refused.0)),
+                None => Err(e),
+            },
+        }
+    }
+    /// A check runs the change in a transaction that is rolled back, so that it refuses and
+    /// lists exactly what saving would.
+    fn change_limits(&self, change: &LimitsChange) -> Result<Value> {
+        let mut c = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let old = Risk::load(&tx, &self.cfg)?;
+        let lines = risk::change(&tx, &self.cfg, &change.base, &change.limits, now())?;
+        if !change.check {
+            tx.commit()?;
+            return report::overview(&c, &self.cfg, &self.w);
+        }
+        let mut notes = vec![];
+        let wallet = db::get::<Value>(&tx, "execution_cash")?
+            .and_then(|v| v.as_str().and_then(|x| x.parse::<Amount>().ok()));
+        if self.live
+            && let Some(cash) = wallet
+            && cash < change.limits.capital
+        {
+            notes.push(format!(
+                "执行钱包现在有 {cash} U 现金，比策略本金少。钱包现金不够一单时不会下单"
+            ));
+        }
+        Ok(json!({"changes": lines, "raises": old.raises(&change.limits), "notes": notes}))
     }
     /// The same change and alert as the command line, marked as coming from the web.
     fn apply(&self, action: Control) -> Result<Option<Value>> {
@@ -464,6 +518,22 @@ impl App {
     }
 }
 
+/// The body of a control request, which must come from the console page as JSON.
+async fn body(req: Request<Incoming>) -> Result<Bytes, Reply> {
+    if let Some(reply) = foreign(req.headers()) {
+        return Err(reply);
+    }
+    match timeout(
+        BODY_TIMEOUT,
+        Limited::new(req.into_body(), BODY_LIMIT).collect(),
+    )
+    .await
+    {
+        Ok(Ok(body)) => Ok(body.to_bytes()),
+        Ok(Err(_)) => Err(error(StatusCode::BAD_REQUEST, "请求体无效")),
+        Err(_) => Err(error(StatusCode::REQUEST_TIMEOUT, "请求超时")),
+    }
+}
 /// A control request must come from the console page itself, as JSON. Browsers send Origin
 /// with every POST and Sec-Fetch-Site where supported. Scripts without them still need the token.
 fn foreign(h: &HeaderMap) -> Option<Reply> {

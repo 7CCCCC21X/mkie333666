@@ -3,6 +3,7 @@ use crate::{
     config::Config,
     db,
     protocol::{Book, Direction, Fill, MIN_SHARES, Market, Side, keccak},
+    risk::Risk,
     units::{Amount, ONE, ZERO, beijing_day, now},
 };
 use anyhow::{Context, Result, ensure};
@@ -107,12 +108,16 @@ pub struct Portfolio {
 impl Portfolio {
     pub fn load(c: &Connection, cfg: &Config, time: i64) -> Result<Self> {
         let day = beijing_day(time);
-        let mut p = db::get::<Self>(c, "portfolio")?.unwrap_or_else(|| Self {
-            cash: cfg.cash,
-            loss: ZERO,
-            day,
-            positions: Default::default(),
-        });
+        let mut p = match db::get::<Self>(c, "portfolio")? {
+            Some(p) => p,
+            // Nothing booked yet: the cash is the capital in force.
+            None => Self {
+                cash: db::get(c, "capital")?.unwrap_or(cfg.cash),
+                loss: ZERO,
+                day,
+                positions: Default::default(),
+            },
+        };
         if day > p.day {
             p.day = day;
             p.loss = ZERO;
@@ -135,39 +140,7 @@ impl Portfolio {
         db::put(c, "portfolio", self)?;
         db::put(c, "portfolio_summary", &self.summary())
     }
-    /// The capital setting is the strategy's allotment, and the ledger starts with it as
-    /// cash. A later change moves the cash by the difference, so that a lower setting
-    /// does take effect. One below the money already in positions is refused.
-    pub fn adopt_capital(c: &Connection, cfg: &Config, time: i64) -> Result<Option<String>> {
-        let Some(old) = db::get::<Amount>(c, "capital")? else {
-            db::put(c, "capital", &cfg.cash)?;
-            return Ok(None);
-        };
-        if old == cfg.cash {
-            return Ok(None);
-        }
-        let mut p = Self::load(c, cfg, time)?;
-        if db::get::<Self>(c, "portfolio")?.is_some() {
-            p.cash = p
-                .cash
-                .plus(cfg.cash)?
-                .minus(old)
-                .ok()
-                .with_context(|| {
-                    format!(
-                        "本金上限不能从 {old} U 降到 {} U：持仓还占用着这部分资金，请等持仓结算后再调低",
-                        cfg.cash
-                    )
-                })?;
-            p.save(c)?;
-        }
-        db::put(c, "capital", &cfg.cash)?;
-        Ok(Some(format!(
-            "本金上限由 {old} U 改为 {} U，策略现金现为 {} U",
-            cfg.cash, p.cash
-        )))
-    }
-    pub fn can_open(&self, cfg: &Config, id: &str, budget: Amount) -> Result<bool> {
+    pub fn can_open(&self, risk: &Risk, id: &str, budget: Amount) -> Result<bool> {
         let open = self.positions.values().filter(|p| p.qty >= MIN_SHARES);
         let active = open.clone().count();
         let worst = open
@@ -177,10 +150,10 @@ impl Portfolio {
         let spent = self.positions.get(id).map_or(ZERO, |p| p.spent);
         Ok(budget > ZERO
             && budget <= self.cash
-            && budget <= cfg.max_order
-            && spent.plus(budget)? <= cfg.max_market
-            && active < cfg.max_markets
-            && worst <= cfg.loss)
+            && budget <= risk.max_order
+            && spent.plus(budget)? <= risk.max_market
+            && active < risk.max_markets
+            && worst <= risk.loss)
     }
     fn realize(&mut self, cost: Amount, credit: Amount) -> Result<()> {
         self.cash = self.cash.plus(credit)?;

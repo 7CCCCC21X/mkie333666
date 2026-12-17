@@ -91,8 +91,32 @@ impl Console {
         )
         .await
     }
+    /// A JSON body sent the way the console page sends it.
+    async fn post_json(&self, path: &str, body: &Value) -> Result<Answer> {
+        let host = self.host();
+        let body = body.to_string();
+        self.send(
+            &format!(
+                "POST {path} HTTP/1.1\r\nHost: {host}\r\nX-Console-Token: {TOKEN}\r\nOrigin: http://{host}\r\nSec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+                body.len()
+            ),
+            &body,
+        )
+        .await
+    }
     fn flag(&self, key: &str) -> Result<bool> {
         db::flag(&db::open(&self.path)?, key)
+    }
+    fn risk(&self) -> Result<Risk> {
+        Risk::load(&db::open(&self.path)?, &Config::load("config.json")?)
+    }
+    fn alerts(&self, kind: &str) -> Result<Vec<String>> {
+        let c = db::open(&self.path)?;
+        let mut q = c.prepare("SELECT body FROM alerts WHERE kind=? ORDER BY rowid")?;
+        let rows = q
+            .query_map([kind], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(rows)
     }
 }
 struct Answer {
@@ -483,6 +507,142 @@ async fn a_live_ledger_can_be_stopped_but_not_resumed_from_the_web() -> Result<(
     assert!(s.flag("pause")? && s.flag("emergency")?);
     let o = s.get("/api/overview", Some(TOKEN)).await?.body;
     assert_eq!((&o["mode"], &o["live"]), (&json!("live"), &json!(true)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn money_limits_change_after_a_check_from_the_page_only() -> Result<()> {
+    let s = Console::start(true).await?;
+    let o = s.get("/api/overview", Some(TOKEN)).await?.body;
+    let base = o["limits"]["risk"].clone();
+    assert_eq!(
+        base,
+        json!({"capital":"100","fixed":"5","ratio":"0","maxOrder":"5","maxMarket":"10","maxMarkets":1,"loss":"20"})
+    );
+    assert_eq!(o["limits"]["configured"], base);
+    // Until a bot of this version has started on the ledger, it would ignore a change.
+    assert_eq!(o["limits"]["editable"], json!(false));
+    let mut new = base.clone();
+    new["fixed"] = json!("8");
+    new["maxOrder"] = json!("8");
+    new["maxMarket"] = json!("16");
+    let check = json!({"base": base, "limits": new, "check": true});
+    let a = s.post_json("/api/limits", &check).await?;
+    assert_eq!(a.status, 409);
+    assert!(
+        a.body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("旧版本")
+    );
+    let cfg = Config::load("config.json")?;
+    let mut c = db::open(&s.path)?;
+    db::write(&mut c, |c| risk::adopt(c, &cfg, now()))?;
+    db::put(&c, "execution_cash", &json!("50"))?;
+    assert_eq!(
+        s.get("/api/overview", Some(TOKEN)).await?.body["limits"]["editable"],
+        json!(true)
+    );
+
+    // A check lists the change and saves nothing.
+    let a = s.post_json("/api/limits", &check).await?;
+    assert_eq!(a.status, 200, "{}", a.body);
+    assert_eq!(
+        a.body["changes"],
+        json!([
+            "每单金额：5 U → 8 U",
+            "单笔上限：5 → 8 U",
+            "每期累计买入：10 → 16 U"
+        ])
+    );
+    assert_eq!(a.body["raises"], json!(true));
+    assert!(
+        a.body["notes"][0]
+            .as_str()
+            .unwrap_or_default()
+            .contains("执行钱包现在有 50 U 现金")
+    );
+    assert_eq!(s.risk()?, Risk::of(&cfg));
+    assert!(s.alerts(risk::CHANGED)?.is_empty());
+
+    // Requests another site could make the browser send.
+    let body = json!({"base": base, "limits": new}).to_string();
+    let host = s.host();
+    for (extra, status) in [
+        (
+            "Origin: http://attacker.example\r\nContent-Type: application/json\r\n",
+            403,
+        ),
+        (
+            "Sec-Fetch-Site: cross-site\r\nContent-Type: application/json\r\n",
+            403,
+        ),
+        ("Content-Type: text/plain\r\n", 415),
+    ] {
+        let head = format!(
+            "POST /api/limits HTTP/1.1\r\nHost: {host}\r\n{extra}X-Console-Token: {TOKEN}\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        assert_eq!(s.send(&head, &body).await?.status, status, "{extra:?}");
+    }
+    let head = format!(
+        "POST /api/limits HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    assert_eq!(s.send(&head, &body).await?.status, 401);
+    let a = s.get("/api/limits", Some(TOKEN)).await?;
+    assert_eq!((a.status, a.header("allow")), (405, Some("POST")));
+    // Amounts are decimal strings, and nothing unknown is accepted.
+    let mut number = new.clone();
+    number["loss"] = json!(20);
+    let mut extra = new.clone();
+    extra["trigger"] = json!("100");
+    for body in [
+        json!({"base": base, "limits": number}),
+        json!({"base": base, "limits": extra}),
+        json!({"base": base}),
+        json!({"base": base, "limits": new, "sell": true}),
+    ] {
+        let a = s.post_json("/api/limits", &body).await?;
+        assert_eq!(a.status, 400, "{body}");
+    }
+    assert_eq!(s.risk()?, Risk::of(&cfg));
+
+    // Saved: the overview shows it at once, and Telegram gets an alert.
+    let a = s
+        .post_json("/api/limits", &json!({"base": base, "limits": new}))
+        .await?;
+    assert_eq!(a.status, 200, "{}", a.body);
+    assert_eq!(a.body["limits"]["risk"], new);
+    assert_eq!(a.body["limits"]["max_order"], json!("8"));
+    assert_eq!(a.body["limits"]["configured"], base);
+    let alerts = s.alerts(risk::CHANGED)?;
+    assert_eq!(alerts.len(), 1);
+    assert!(alerts[0].contains("来自网页控制台") && alerts[0].contains("单笔上限：5 → 8 U"));
+    // The same page cannot save again over its own change.
+    let a = s
+        .post_json("/api/limits", &json!({"base": base, "limits": new}))
+        .await?;
+    assert_eq!(a.status, 409);
+    assert!(
+        a.body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("已过期")
+    );
+    // Limits that could never open an entry are refused with the reason.
+    let mut bad = new.clone();
+    bad["loss"] = json!("6");
+    let a = s
+        .post_json("/api/limits", &json!({"base": new, "limits": bad}))
+        .await?;
+    assert_eq!(a.status, 409);
+    assert_eq!(
+        a.body["error"],
+        json!("每单金额 8 U 超过亏损上限 6 U，这样的一单开不出来")
+    );
+    assert_eq!(s.risk()?.max_order, "8".parse()?);
+    assert_eq!(s.alerts(risk::CHANGED)?.len(), 1);
     Ok(())
 }
 

@@ -173,17 +173,20 @@ impl Graph {
             "{}  ·  {label}\n{a}\nPredict 钱包现金 {cash}，持仓另计\nhttps://predict.fun/profile/{a}\n{info}\n{path}",
             clean(&acc.name)
         );
-        db::emit(
-            db,
-            &key,
-            if new {
-                "新关联账号"
-            } else {
-                "余额超线"
-            },
-            time,
-            body.trim(),
-        )
+        if new {
+            return db::emit(db, &key, "新关联账号", time, body.trim());
+        }
+        // An active account spends below the line and is paid back over it many times a
+        // day. Only its first crossing of a Beijing day is reported. A late report of an
+        // earlier day, after a gap, is not sent once a later day has been.
+        let day = beijing_day(time);
+        let reported = format!("cross_day:{a}");
+        if db::get::<i64>(db, &reported)?.is_some_and(|d| d >= day) {
+            return Ok(false);
+        }
+        db::put(db, &reported, &day)?;
+        let body = format!("{}\n同一账号每天只提醒第一次超线（北京时间）", body.trim());
+        db::emit(db, &key, "余额超线", time, &body)
     }
     pub fn snapshot(
         &mut self,

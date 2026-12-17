@@ -160,10 +160,14 @@ pub fn hex_height(s: &str) -> Result<u64> {
 pub fn clean(s: &str) -> String {
     clip(s, 64)
 }
-/// At most `n` characters, without control or bidirectional override characters.
+/// At most `n` characters on one line, without control, line separator or bidirectional
+/// override characters. Names end up in alerts, where a line break could fake a line.
 pub fn clip(s: &str, n: usize) -> String {
     s.chars()
-        .filter(|c| !c.is_control() && !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
         .take(n)
         .collect()
 }
@@ -176,6 +180,13 @@ mod tests {
     fn padded(text: &str) -> Result<Amount> {
         let (whole, frac) = text.split_once('.').unwrap_or((text, ""));
         Amount::from_wei(&format!("{whole}{frac:0<18}"))
+    }
+
+    #[test]
+    fn clipped_text_stays_on_one_line() {
+        let text = "小号A\n\r\u{85}\u{2028}\u{2029}\u{202e}\u{2066}（已撤销）";
+        assert_eq!(clip(text, 32), "小号A（已撤销）");
+        assert_eq!(clip("小号A（已撤销）", 3), "小号A");
     }
 
     #[test]

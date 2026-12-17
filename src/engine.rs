@@ -1,6 +1,6 @@
 use crate::{
     config::{Config, Watchlist},
-    db, matches,
+    db, follow, matches,
     orders::{self, Intent, Portfolio, Status},
     protocol::{Book, Direction, Fill, Log, MIN_SHARES, Market, Side},
     risk::Risk,
@@ -65,7 +65,9 @@ struct Point {
 }
 pub struct Engine {
     pub cfg: Config,
-    allowed: BTreeSet<String>,
+    /// Followed while the ledger keeps no follow list, as before the first start of this
+    /// version. The list in force decides otherwise.
+    configured: BTreeSet<String>,
     #[cfg(feature = "exchange")]
     pub(crate) exchange: Option<std::sync::Arc<crate::net::exchange::Exchange>>,
 }
@@ -100,11 +102,7 @@ impl Engine {
             cfg: cfg.clone(),
             #[cfg(feature = "exchange")]
             exchange: None,
-            allowed: w
-                .signals()
-                .into_iter()
-                .filter(|a| !cfg.own.contains(a) && !cfg.blocked.contains(a))
-                .collect(),
+            configured: follow::configured(cfg, w, false),
         }
     }
     #[cfg(feature = "exchange")]
@@ -115,7 +113,7 @@ impl Engine {
     ) -> Self {
         Self {
             cfg: cfg.clone(),
-            allowed: w.live_allowlist.iter().cloned().collect(),
+            configured: follow::configured(cfg, w, true),
             exchange: Some(exchange),
         }
     }
@@ -472,10 +470,16 @@ impl Engine {
             }
             return Ok(Decision::skip("历史补账"));
         }
-        // The list decides whom to follow into a position. A position already opened
-        // after an account that has since left the list still follows its exit.
+        // The list in force decides whom to follow into a position. The console can change
+        // it at any time. A position already opened after an account that has since left
+        // the list still follows its exit.
         let exits_ours = f.side == Side::Sell && follows;
-        if !(self.allowed.contains(&f.wallet) || exits_ours) {
+        let listed = match follow::has(c, &f.wallet)? {
+            Some(listed) => listed,
+            None => self.configured.contains(&f.wallet),
+        } && !cfg.own.contains(&f.wallet)
+            && !cfg.blocked.contains(&f.wallet);
+        if !(listed || exits_ours) {
             return Ok(Decision::skip("仅观察"));
         }
         if m.asset != cfg.asset

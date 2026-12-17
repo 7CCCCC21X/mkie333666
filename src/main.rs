@@ -4,6 +4,7 @@ use predict_cluster::{
     check,
     config::{Config, Watchlist, read_json},
     db::{self, Control},
+    follow,
     monitor::Graph,
     net::{self, Network, http::ReadClients},
     orders::Portfolio,
@@ -158,11 +159,6 @@ async fn serve(
 ) -> Result<()> {
     let live = executor.is_some();
     let label = if live { "LIVE" } else { "PAPER" };
-    let signals = if live {
-        w.live_allowlist.len()
-    } else {
-        w.signals().len()
-    };
     let mut lock = File::options();
     lock.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -203,7 +199,7 @@ async fn serve(
         (svc, None) => svc,
     };
     let mut c = db::open(path)?;
-    db::write(&mut c, |c| {
+    let signals = db::write(&mut c, |c| {
         ensure!(
             db::get::<bool>(c, "live")?.is_none_or(|v| v == live),
             "拒绝混用实盘与模拟账本"
@@ -217,10 +213,11 @@ async fn serve(
                 "执行钱包与账本不符"
             );
             db::put(c, "executor", wallet)?;
-            db::put(c, "live_allowlist", &w.live_allowlist)?;
         }
         bot.install(c)?;
         risk::adopt(c, &cfg, now())?;
+        follow::adopt(c, &cfg, &w, &follow::configured(&cfg, &w, live), now())?;
+        let signals = follow::list(c, &cfg, &w)?.len();
         db::put(c, "heartbeat", &now())?;
         db::put(c, "started", &now())?;
         db::put(c, "feed", &feed)?;
@@ -242,16 +239,16 @@ async fn serve(
                 "机器人启动",
                 t,
                 &format!(
-                    "模式 {label}，数据源 {feed}，{} 个初始钱包，信号组 {signals} 个，版本 {}。",
+                    "模式 {label}，数据源 {feed}，{} 个初始钱包，跟单 {signals} 个账号，版本 {}。",
                     w.seeds().len(),
                     check::version()
                 ),
             )?;
         }
-        Ok(())
+        Ok(signals)
     })?;
     println!(
-        "{label} | {feed} | {} 钱包 | {signals} 个信号账号 | Telegram {} | 版本 {}",
+        "{label} | {feed} | {} 钱包 | 跟单 {signals} 个账号 | Telegram {} | 版本 {}",
         w.seeds().len(),
         if bot.enabled() {
             "已启用"
@@ -412,15 +409,29 @@ async fn main() -> Result<()> {
             let mut cfg = cfg;
             let ledger = dir.join(LIVE_DATABASE);
             let mut console = false;
+            let configured = follow::configured(&cfg, &w, true);
+            let mut follows = configured.clone();
             if ledger.is_file() {
-                let next = risk::next_start(&db::open(&ledger)?, &cfg)?;
+                let c = db::open(&ledger)?;
+                let next = risk::next_start(&c, &cfg)?;
                 console = next != risk::Risk::of(&cfg);
                 next.apply(&mut cfg);
+                follows = follow::next_start(&c, &cfg, &configured)?;
             }
             let mut report = net::exchange::check(&cfg, &w, wallet).await?;
             let settings = Bot::load(&cfg).and_then(|_| check::daily_at(&cfg));
             check::refuse_settings(&mut report, settings.map(drop));
-            report["signals"] = json!(w.live_allowlist.len());
+            // The accounts the start will follow, the console's changes included.
+            report["signals"] = json!(follows.len());
+            if follows != configured
+                && let Some(notes) = report["notes"].as_array_mut()
+            {
+                notes.push(json!(format!(
+                    "跟单名单含网页控制台的改动：启动后跟单 {} 个账号，LIVE_ALLOWLIST 里是 {} 个。在控制台“集群”页可以查看和修改",
+                    follows.len(),
+                    configured.len()
+                )));
+            }
             // With the amounts, so that an edited risk file can be checked before start.
             report["limits"] = json!({
                 "capital": cfg.cash,

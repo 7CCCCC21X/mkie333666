@@ -315,7 +315,6 @@ impl Exchange {
     async fn run(&self, net: &Network) -> Result<()> {
         self.verify_owner(&net.http).await?;
         let wallet = self.api.signer.wallet.clone();
-        let allowed = net.watch.live_allowlist.clone();
         net.db
             .atomic(move |c| {
                 ensure!(
@@ -323,7 +322,6 @@ impl Exchange {
                     "实盘数据库绑定了其他执行地址"
                 );
                 db::put(c, "executor", &wallet)?;
-                db::put(c, "live_allowlist", &allowed)?;
                 db::put(c, "funds_ready", &false)?;
                 db::put(c, "wallet_ready", &false)?;
                 db::put(c, "live", &true)?;

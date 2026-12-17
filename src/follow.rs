@@ -1,0 +1,420 @@
+//! The follow list: the accounts whose entries the bot copies. LIVE_ALLOWLIST configures it in
+//! live mode and the watchlist's signal group in paper mode. The web console can add an
+//! address as an account, follow an account and stop following one while the bot runs. The
+//! list in force is kept in the ledger, so the resident process, the console, Telegram and
+//! every command read the same list, and a change applies from the bot's next decision. An
+//! exit still follows the account a position was opened after, listed or not.
+//!
+//! At start, a configured list that differs from the one of the last start applies as a
+//! difference: accounts it adds are followed and accounts it drops are not. The console's own
+//! changes stay.
+use crate::{
+    config::{Account, Config, EXCHANGES, EXCLUDED, Watchlist},
+    db,
+    monitor::Graph,
+    risk::Refused,
+    units::{address, clip},
+};
+use anyhow::{Result, bail};
+use rusqlite::{Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+
+/// The list in force. `has` spells this key in its query.
+pub const IN_FORCE: &str = "follow";
+/// The configured list at the last start.
+const CONFIGURED: &str = "follow_config";
+/// Where versions before the follow list kept the live list. Nothing reads it any more.
+const LEGACY: &str = "live_allowlist";
+/// The alert kind of a change of whom the bot follows.
+pub const CHANGED: &str = "跟单名单已修改";
+/// The alert kind of accounts added on the console to watch only.
+pub const ADDED: &str = "观察账号已添加";
+/// Accounts followed at most. A slip of the hand stops here.
+pub const MOST: usize = 100;
+/// Addresses in one change from the console.
+pub const MOST_ITEMS: usize = 50;
+/// Characters kept of a name given on the console.
+pub const NAME: usize = 32;
+/// The group of an account added on the console.
+pub const MANUAL: &str = "manual";
+
+pub type List = BTreeSet<String>;
+
+/// The configured list: LIVE_ALLOWLIST in live mode, the signal group in paper mode. Never
+/// our own or a blocked wallet.
+pub fn configured(cfg: &Config, w: &Watchlist, live: bool) -> List {
+    let list = if live {
+        w.live_allowlist.iter().cloned().collect()
+    } else {
+        w.signals()
+    };
+    list.into_iter().filter(|a| permitted(cfg, a)).collect()
+}
+fn permitted(cfg: &Config, a: &str) -> bool {
+    !cfg.own.iter().chain(&cfg.blocked).any(|x| x == a)
+}
+/// The list in force. None before the first start of this version.
+pub fn stored(c: &Connection) -> Result<Option<List>> {
+    db::get(c, IN_FORCE)
+}
+/// The list in force, else the configured one.
+pub fn list(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<List> {
+    match stored(c)? {
+        Some(list) => Ok(list),
+        None => Ok(configured(cfg, w, db::flag(c, "live")?)),
+    }
+}
+/// Whether the list in force has `a`. Read for every decision, so SQLite looks it up in
+/// place. None before the first start of this version.
+pub fn has(c: &Connection, a: &str) -> Result<Option<bool>> {
+    Ok(c.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM json_each(kv.value) AS j WHERE j.value=?1)
+             FROM kv WHERE kv.key='follow'",
+    )?
+    .query_row([a], |r| r.get(0))
+    .optional()?)
+}
+/// Only a resident process of this version reads the list from the ledger. An older one
+/// would ignore a change.
+pub fn editable(c: &Connection) -> Result<bool> {
+    Ok(db::get::<List>(c, CONFIGURED)?.is_some())
+}
+
+/// The list a start with `configured` puts in force: the configured one on a first start,
+/// otherwise the one in force with what the configuration changed since the last start.
+pub fn next_start(c: &Connection, cfg: &Config, configured: &List) -> Result<List> {
+    let mut next = match (db::get::<List>(c, CONFIGURED)?, stored(c)?) {
+        (Some(last), Some(mut current)) => {
+            for a in last.difference(configured) {
+                current.remove(a);
+            }
+            current.extend(configured.difference(&last).cloned());
+            current
+        }
+        _ => configured.clone(),
+    };
+    next.retain(|a| permitted(cfg, a));
+    Ok(next)
+}
+
+/// At start, puts `next_start` in force. Returns what changed, for an alert.
+pub fn adopt(
+    c: &Connection,
+    cfg: &Config,
+    w: &Watchlist,
+    configured: &List,
+    time: i64,
+) -> Result<Option<String>> {
+    let old = stored(c)?;
+    let new = next_start(c, cfg, configured)?;
+    db::put(c, IN_FORCE, &new)?;
+    db::put(c, CONFIGURED, configured)?;
+    c.execute("DELETE FROM kv WHERE key=?", [LEGACY])?;
+    // A first start of this version follows exactly whom the last one did.
+    let Some(old) = old.filter(|old| *old != new) else {
+        return Ok(None);
+    };
+    let g = Graph::load(c, w)?;
+    let lines = new
+        .difference(&old)
+        .map(|a| format!("加入跟单：{}", label(&g, a)))
+        .chain(
+            old.difference(&new)
+                .map(|a| format!("取消跟单：{}", label(&g, a))),
+        )
+        .collect::<Vec<_>>();
+    let text = format!(
+        "配置有改动，启动时按改动增减了跟单名单：\n{}\n现在跟单 {} 个账号",
+        lines.join("\n"),
+        new.len()
+    );
+    db::audit(c, "follow", json!({"by": "start", "from": old, "to": new}))?;
+    db::emit(c, &alert_id(c), CHANGED, time, &text)?;
+    Ok(Some(text))
+}
+
+/// One address of a change from the web console.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Item {
+    pub address: String,
+    /// Follow it, or watch it only.
+    pub follow: bool,
+    /// The name of an address that becomes an account. An account keeps its own.
+    #[serde(default)]
+    pub name: String,
+}
+
+/// What an address is before the change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    Invalid,
+    Account,
+    Candidate,
+    New,
+}
+impl State {
+    fn key(self) -> &'static str {
+        match self {
+            State::Invalid => "invalid",
+            State::Account => "account",
+            State::Candidate => "candidate",
+            State::New => "new",
+        }
+    }
+}
+
+/// What a change does to one address.
+struct Row {
+    address: String,
+    name: String,
+    group: Option<String>,
+    state: State,
+    /// Why it is waiting for review, for an address that is.
+    reason: Option<String>,
+    followed: bool,
+    follow: bool,
+    refused: Option<String>,
+}
+impl Row {
+    fn changes(&self) -> bool {
+        self.refused.is_none() && (self.state != State::Account || self.followed != self.follow)
+    }
+    fn label(&self) -> String {
+        if self.name.is_empty() {
+            self.address.clone()
+        } else {
+            format!("{} {}", self.name, self.address)
+        }
+    }
+    /// What saving does, in the words of the alert.
+    fn line(&self) -> String {
+        let who = self.label();
+        let why = self
+            .reason
+            .as_ref()
+            .map(|r| format!("（{r}）"))
+            .unwrap_or_default();
+        match (self.state, self.followed, self.follow) {
+            (State::Invalid, ..) => who,
+            (State::Candidate, _, true) => format!("确认为关联账号并加入跟单：{who}{why}"),
+            (State::Candidate, _, false) => format!("确认为关联账号，只观察：{who}{why}"),
+            (State::New, _, true) => format!("新增并加入跟单：{who}"),
+            (State::New, _, false) => format!("新增观察：{who}"),
+            (State::Account, false, true) => format!("加入跟单：{who}"),
+            (State::Account, true, false) => format!("取消跟单，继续观察：{who}"),
+            (State::Account, true, true) => format!("已在跟单，没有改动：{who}"),
+            (State::Account, false, false) => format!("已在观察，没有改动：{who}"),
+        }
+    }
+    fn json(&self) -> Value {
+        json!({
+            "address": self.address, "name": self.name, "group": self.group,
+            "state": self.state.key(), "reason": self.reason, "followed": self.followed,
+            "follow": self.follow, "refused": self.refused, "changes": self.changes(),
+            "text": self.refused.as_ref().map_or_else(|| self.line(), |why| why.clone()),
+        })
+    }
+}
+
+/// A change worked out against the ledger, not yet saved.
+struct Plan {
+    graph: Graph,
+    before: List,
+    list: List,
+    rows: Vec<Row>,
+    /// Reasons that refuse the change as a whole.
+    problems: Vec<String>,
+}
+
+fn plan(c: &Connection, cfg: &Config, w: &Watchlist, items: &[Item]) -> Result<Plan> {
+    let mut graph = Graph::load(c, w)?;
+    let before = list(c, cfg, w)?;
+    let mut after = before.clone();
+    let executor = db::get::<String>(c, "executor")?;
+    let not_accounts = w
+        .upstream_only
+        .iter()
+        .chain(&w.shared_collection_only)
+        .chain(&w.peripheral_only)
+        .collect::<BTreeSet<_>>();
+    let mut seen = BTreeSet::new();
+    let mut rows = vec![];
+    for item in items {
+        let given = clip(item.address.trim(), 64);
+        let Ok(a) = address(&given) else {
+            rows.push(Row {
+                address: given,
+                name: String::new(),
+                group: None,
+                state: State::Invalid,
+                reason: None,
+                followed: false,
+                follow: item.follow,
+                refused: Some("地址格式不对：应为 0x 加 40 位十六进制字符".into()),
+            });
+            continue;
+        };
+        let account = graph.accounts.get(&a);
+        let state = match (account, graph.candidates.get(&a)) {
+            (Some(_), _) => State::Account,
+            (None, Some(_)) => State::Candidate,
+            (None, None) => State::New,
+        };
+        let refused = if !seen.insert(a.clone()) {
+            Some("这个地址在列表里重复了")
+        } else if executor.as_ref() == Some(&a) || cfg.own.contains(&a) {
+            Some("这是本机器人自己的钱包")
+        } else if cfg.blocked.contains(&a) {
+            Some("在 config.json 的排除名单里")
+        } else if EXCHANGES.contains(&a.as_str()) || EXCLUDED.contains(&a.as_str()) {
+            Some("这是交易所合约或系统地址，不是交易账号")
+        } else if state == State::New && w.funding_and_relay.contains(&a) {
+            Some("这是观察名单里的资金或中转地址，资金往来已在监控，不是交易账号")
+        } else if state == State::New && not_accounts.contains(&a) {
+            Some("观察名单把它标为非交易账号（上游、共用归集或外围地址）")
+        } else {
+            None
+        };
+        let row = Row {
+            name: match account {
+                Some(x) => clip(&x.name, NAME),
+                None => clip(item.name.trim(), NAME),
+            },
+            group: account.map(|x| clip(&x.group, NAME)),
+            state,
+            reason: graph.candidates.get(&a).map(|x| clip(&x.reason, 64)),
+            followed: before.contains(&a),
+            follow: item.follow,
+            refused: refused.map(str::to_owned),
+            address: a,
+        };
+        if row.refused.is_none() {
+            if row.follow {
+                after.insert(row.address.clone());
+            } else {
+                after.remove(&row.address);
+            }
+            if row.state != State::Account {
+                let a = row.address.clone();
+                if let Some(candidate) = graph.candidates.remove(&a) {
+                    graph.paths.insert(a.clone(), candidate.path);
+                }
+                graph.accounts.insert(
+                    a.clone(),
+                    Account {
+                        name: row.name.clone(),
+                        address: a,
+                        group: MANUAL.into(),
+                        paper_signal: false,
+                    },
+                );
+            }
+        }
+        rows.push(row);
+    }
+    let mut problems = vec![];
+    if after.len() > MOST && after.len() > before.len() {
+        problems.push(format!(
+            "跟单账号最多 {MOST} 个，这次改完会有 {} 个",
+            after.len()
+        ));
+    }
+    Ok(Plan {
+        graph,
+        before,
+        list: after,
+        rows,
+        problems,
+    })
+}
+
+/// What saving `items` would do, address by address, without saving.
+pub fn check(c: &Connection, cfg: &Config, w: &Watchlist, items: &[Item]) -> Result<Value> {
+    let p = plan(c, cfg, w, items)?;
+    Ok(json!({
+        "rows": p.rows.iter().map(Row::json).collect::<Vec<_>>(),
+        "problems": p.problems,
+        "count": p.list.len(),
+        "before": p.before.len(),
+        "live": db::flag(c, "live")?,
+        "editable": editable(c)?,
+    }))
+}
+
+/// A change from the web console. Every address is checked first and the change is refused
+/// as a whole if one cannot be saved. An address that is not an account yet becomes one, a
+/// pending one with its funding path. Alerts and audits the change in the same transaction
+/// and returns one line per address that changed.
+pub fn change(
+    c: &Connection,
+    cfg: &Config,
+    w: &Watchlist,
+    items: &[Item],
+    time: i64,
+) -> Result<Vec<String>> {
+    if !editable(c)? {
+        bail!(Refused(
+            "机器人还在用旧版本，改了也不会生效。请先重启换上新版本（实盘：sudo bash live.sh start），再在这里修改"
+                .into()
+        ));
+    }
+    let p = plan(c, cfg, w, items)?;
+    let refusals = p
+        .rows
+        .iter()
+        .filter_map(|r| {
+            r.refused
+                .as_ref()
+                .map(|why| format!("{}：{why}", r.address))
+        })
+        .chain(p.problems.iter().cloned())
+        .collect::<Vec<_>>();
+    if !refusals.is_empty() {
+        bail!(Refused(refusals.join("；")));
+    }
+    let changed = p.rows.iter().filter(|r| r.changes()).collect::<Vec<_>>();
+    if changed.is_empty() {
+        bail!(Refused("没有改动".into()));
+    }
+    // The list first: saving the graph names each account's part in its alert context.
+    db::put(c, IN_FORCE, &p.list)?;
+    p.graph.save(c)?;
+    let lines = changed.iter().map(|r| r.line()).collect::<Vec<_>>();
+    db::audit(
+        c,
+        "follow",
+        json!({"by": "web", "items": items, "from": p.before, "to": p.list}),
+    )?;
+    let follows = changed.iter().any(|r| r.followed != r.follow);
+    let mut text = format!("来自网页控制台，下一笔决策起生效\n{}", lines.join("\n"));
+    if follows {
+        text.push_str(&format!("\n现在跟单 {} 个账号", p.list.len()));
+    }
+    if changed.iter().any(|r| r.followed && !r.follow) {
+        text.push_str("\n取消跟单的账号不再开新仓，已有持仓仍跟随它减仓");
+    }
+    if changed.iter().any(|r| r.state != State::Account) {
+        text.push_str("\n新加的账号一般 15 秒内开始实时跟踪");
+    }
+    let kind = if follows { CHANGED } else { ADDED };
+    db::emit(c, &alert_id(c), kind, time, &text)?;
+    Ok(lines)
+}
+
+fn label(g: &Graph, a: &str) -> String {
+    match g.accounts.get(a).map(|x| clip(&x.name, NAME)) {
+        Some(name) if !name.is_empty() => format!("{name} {a}"),
+        _ => a.to_owned(),
+    }
+}
+/// Named after the audit row just written, which no other change shares, even within the
+/// same millisecond.
+fn alert_id(c: &Connection) -> String {
+    format!("follow:{}", c.last_insert_rowid())
+}
+
+#[cfg(test)]
+mod tests;

@@ -318,7 +318,7 @@
       ['心跳', o.heartbeat ? o.heartbeat + '（' + ago(o.now - o.heartbeat_ms) + '）' : '无'],
       ['最新确认区块', blockText(o.head) || '—'],
       ['Telegram', (o.telegram === 'enabled' ? '已启用发送' : '仅预览') + '；投递 ' + delivery(o.delivery)],
-      ['观察范围', '初始钱包 ' + o.wallets + '，信号账号 ' + o.signals + '，图谱账号 ' + o.accounts + '，待复核 ' + o.candidates],
+      ['观察范围', '初始钱包 ' + o.wallets + '，跟单账号 ' + o.signals + '，图谱账号 ' + o.accounts + '，待复核 ' + o.candidates],
     ];
     if (o.live) {
       pairs.push(['执行钱包', address(o.executor)]);
@@ -566,19 +566,39 @@
   }
 
   // ---------- watch ----------
+  const GROUP = {
+    original9: '初始组', related3: '关联组', indirect1: '间接关联', watch_only: '自动发现', manual: '网页添加',
+  };
+  // The cluster page as the server last sent it, for the follow buttons and the import box.
+  let watchView = null;
+  const editable = () => !!(watchView && watchView.follow_editable);
+  const mini = (text, data) => h('button', { type: 'button', class: 'mini', ...data, text });
   function renderWatch(w) {
+    watchView = w;
     const block = blockText(w.head);
     const head = block ? '，截至区块 ' + block : '';
     $('w-sub').textContent = '图谱账号 ' + w.accounts.length + ' 个，待复核 ' + w.candidates.length + ' 个，公共路径地址 ' + w.public + ' 个，合约 ' + w.contracts + ' 个，外部大额阈值 ' + usd(w.threshold) + head;
-    const accounts = [...w.accounts].sort((a, b) => Number(b.signal) - Number(a.signal) || String(a.name).localeCompare(String(b.name)));
+    const edit = editable();
+    $('w-note').textContent = edit
+      ? '跟单的账号主动买入满足跟单条件时' + (w.live ? '，机器人用执行钱包的真钱下单' : '，模拟盘跟单') + '；只观察的账号只监控资金往来和余额。这里改的跟单名单从机器人的下一笔决策起生效，发 Telegram 提醒，重启后保留。'
+      : '机器人换上新版本后，才能在这里修改跟单名单和导入地址（' + (w.live ? '实盘：sudo bash live.sh start' : '重启模拟盘') + '）。';
+    $('w-follow').textContent = '跟单 ' + w.follow_count + ' 个';
+    $('import-check').disabled = !edit;
+    const followed = w.live ? '实盘跟单' : '模拟跟单';
+    // Followed first, then named before unnamed.
+    const accounts = [...w.accounts].sort((a, b) => Number(b.follow) - Number(a.follow)
+      || Number(!a.name) - Number(!b.name)
+      || String(a.name || '').localeCompare(String(b.name || ''))
+      || String(a.address).localeCompare(String(b.address)));
     put('w-accounts', table([
       { label: '名称', cell: (a) => a.name || '—' },
-      { label: '分组', cell: (a) => a.group || '—' },
+      { label: '分组', cell: (a) => h('span', { title: a.group || '' }, GROUP[a.group] || a.group || '—') },
       { label: '地址', cell: (a) => address(a.address) },
-      { label: '信号账号', cell: (a) => (a.signal ? '是' : '否') },
+      { label: '跟单', cell: (a) => (a.follow ? chip('good', followed) : '仅观察') },
       { label: '最近确认现金', num: true, cell: (a) => (a.cash === null || a.cash === undefined ? '未知' : usd(a.cash)) },
       { label: '资金路径', num: true, cell: (a) => (a.hops ? a.hops + ' 跳' : '—') },
-    ], accounts, { empty: '没有观察账号' }));
+      edit && { label: '操作', cell: (a) => mini(a.follow ? '取消跟单' : '跟单', { 'data-address': a.address, 'data-follow': String(!a.follow) }) },
+    ].filter(Boolean), accounts, { empty: '没有观察账号' }));
     put('w-candidates', table([
       { label: '地址', cell: (c) => address(c.address) },
       { label: '原因', wrap: true, cell: (c) => c.reason },
@@ -588,21 +608,219 @@
       { label: '跳数', num: true, cell: (c) => c.hops },
       { label: '已尝试', num: true, cell: (c) => c.attempts },
       { label: '下次复核', cell: (c) => when(c.next_ms) },
-    ], w.candidates, { empty: '没有待复核地址' }));
+      edit && { label: '操作', cell: (c) => mini('确认并跟单', { 'data-address': c.address, 'data-follow': 'true' }) },
+    ].filter(Boolean), w.candidates, { empty: '没有待复核地址' }));
     const external = Object.entries(w.external_above || {}).sort((a, b) => Number(b[1]) - Number(a[1]));
     put('w-external', table([
       { label: '地址', cell: (e) => address(e[0]) },
       { label: '余额', num: true, cell: (e) => usd(e[1]) },
-    ], external, { empty: '没有超过阈值的外部余额' }));
+      edit && { label: '操作', cell: (e) => mini('导入…', { 'data-import': e[0] }) },
+    ].filter(Boolean), external, { empty: '没有超过阈值的外部余额' }));
     const marks = Array.isArray(w.marks) ? w.marks : [];
     put('w-marks', table([
       { label: '地址', cell: (m) => address(m.address) },
-      { label: '分组', cell: (m) => m.group || '—' },
+      { label: '分组', cell: (m) => GROUP[m.group] || m.group || '—' },
       { label: '现金', num: true, cell: (m) => usd(m.cash) },
       { label: '可跟踪持仓估值', num: true, cell: (m) => (m.tracked_position_value === null || m.tracked_position_value === undefined ? '未知' : usd(m.tracked_position_value)) },
       { label: '截至', cell: (m) => m.as_of || '—' },
     ], marks, { empty: '还没有余额估值' }));
   }
+
+  // ---------- follow list ----------
+  // The server says what saving would do, the person confirms, then it saves. Returns true
+  // once saved. `report` shows a refusal.
+  async function saveFollow(items, report = (text) => flash(text, 'bad')) {
+    try {
+      const plan = await api('/api/follow', 'POST', { items, check: true });
+      const problems = [
+        ...plan.rows.filter((r) => r.refused).map((r) => short(r.address) + '：' + r.refused),
+        ...plan.problems,
+      ];
+      if (problems.length) {
+        report(problems.join('；'));
+        return false;
+      }
+      const rows = plan.rows.filter((r) => r.changes);
+      if (!rows.length) {
+        report('没有改动');
+        return false;
+      }
+      const adds = rows.filter((r) => r.follow && !r.followed).length;
+      const drops = rows.filter((r) => !r.follow && r.followed).length;
+      const lines = rows.map((r) => r.text);
+      lines.push('');
+      if (adds) {
+        const who = adds > 1 ? '这些账号' : '这个账号';
+        lines.push(plan.live
+          ? '注意：加入跟单后，' + who + '主动买入满足跟单条件时，机器人会用执行钱包的真钱下单。'
+          : '加入跟单后，' + who + '主动买入满足跟单条件时，模拟盘会跟单。');
+      }
+      if (drops) lines.push('取消跟单后不再跟' + (drops > 1 ? '它们' : '它') + '开新仓，已有持仓仍会跟随减仓。');
+      if (rows.some((r) => r.state !== 'account')) lines.push('新加的账号一般 15 秒内开始实时跟踪。');
+      lines.push('保存后从机器人的下一笔决策起生效，Telegram 会收到提醒。跟单账号 ' + plan.before + ' → ' + plan.count + ' 个。');
+      const ok = await confirmed({
+        title: adds ? (plan.live ? '加入实盘跟单？' : '加入跟单？') : '保存改动？',
+        text: lines.join('\n'),
+        ok: adds ? '确认跟单' : '确认保存',
+        danger: adds && plan.live,
+      });
+      if (!ok) return false;
+      const view = await api('/api/follow', 'POST', { items });
+      drawn.delete('watch');
+      if (tab === 'watch') renderWatch(view);
+      const done = view.changes || [];
+      flash(done.length > 3 ? '已保存 ' + done.length + ' 项改动' : '已保存：' + done.join('；'), 'ok');
+      refresh();
+      return true;
+    } catch (err) {
+      if (err instanceof AuthError) {
+        logout('令牌已失效，请重新输入');
+        return false;
+      }
+      report(err.message);
+      return false;
+    }
+  }
+  for (const id of ['w-accounts', 'w-candidates', 'w-external']) {
+    $(id).addEventListener('click', async (e) => {
+      const b = e.target.closest('button');
+      if (!b || !$(id).contains(b)) return;
+      if (b.dataset.import) {
+        prefillImport(b.dataset.import);
+        return;
+      }
+      if (!b.dataset.address || !editable()) return;
+      b.disabled = true;
+      try {
+        await saveFollow([{ address: b.dataset.address, follow: b.dataset.follow === 'true' }]);
+      } finally {
+        b.disabled = false;
+      }
+    });
+  }
+
+  // ---------- import ----------
+  const STATE = { new: '新地址', candidate: '待复核地址', account: '已在观察', invalid: '地址无效' };
+  // The rows of the last check, each with the person's choice.
+  let importRows = null;
+  function importError(text) {
+    $('import-error').textContent = text || '';
+    $('import-error').hidden = !text;
+  }
+  // One address per line can carry a name after it. Every word that starts with 0x must be
+  // a whole address.
+  function parseImport(text, most) {
+    const items = [];
+    const seen = new Set();
+    const bad = [];
+    for (const line of text.split(/\r?\n/)) {
+      const words = line.split(/[\s,，;；]+/).filter(Boolean);
+      if (!words.length) continue;
+      const found = words.filter((x) => /^0x/i.test(x));
+      const wrong = found.filter((x) => !/^0x[0-9a-f]{40}$/i.test(x));
+      if (!found.length || wrong.length) {
+        bad.push(...(wrong.length ? wrong : [line.trim()]));
+        continue;
+      }
+      const name = found.length === 1 ? Array.from(words.filter((x) => !/^0x/i.test(x)).join(' ')).slice(0, most.name).join('') : '';
+      for (const a of found.map((x) => x.toLowerCase())) {
+        if (seen.has(a)) continue;
+        seen.add(a);
+        items.push({ address: a, follow: false, name });
+      }
+    }
+    return { items, bad };
+  }
+  function closeImport(clear) {
+    importRows = null;
+    $('import-result').hidden = true;
+    $('import-table').replaceChildren();
+    importError('');
+    if (clear) $('import-text').value = '';
+  }
+  function prefillImport(addr) {
+    const text = $('import-text').value.trim();
+    if (!text.toLowerCase().includes(addr.toLowerCase())) $('import-text').value = (text ? text + '\n' : '') + addr + ' ';
+    closeImport(false);
+    $('import-text').focus();
+    $('import-text').scrollIntoView({ block: 'center' });
+  }
+  function drawImport() {
+    const rows = importRows;
+    const usable = rows.filter((r) => !r.refused).length;
+    const count = (state) => rows.filter((r) => !r.refused && r.state === state).length;
+    const parts = [
+      [count('new'), '个新地址'],
+      [count('candidate'), '个待复核地址'],
+      [count('account'), '个已在观察'],
+      [rows.length - usable, '个不能导入，原因见表格'],
+    ].filter((p) => p[0]).map((p) => p[0] + ' ' + p[1]);
+    $('import-sub').textContent = rows.length + ' 个地址：' + parts.join('，') + '。'
+      + (usable ? '逐个选好后点“导入”，保存前会再确认一次。' : '');
+    put('import-table', table([
+      { label: '地址', cell: (r) => address(r.address) },
+      { label: '名称', cell: (r) => r.name || '—' },
+      {
+        label: '现在', wrap: true, cell: (r) => (STATE[r.state] || r.state)
+          + (r.state === 'account' ? (r.followed ? '，跟单中' : '，只观察') : '')
+          + (r.reason ? '（' + r.reason + '）' : ''),
+      },
+      {
+        label: '导入为', wrap: true, cell: (r) => (r.refused
+          ? h('span', { class: 'error', text: r.refused })
+          : h('select', { 'data-index': r.index, 'aria-label': '导入 ' + r.address + ' 为' },
+            h('option', { value: 'watch', text: '只观察', selected: !r.choice }),
+            h('option', { value: 'follow', text: '跟单', selected: r.choice }))),
+      },
+    ], rows));
+    $('import-save').disabled = !usable;
+    $('import-result').hidden = false;
+  }
+  $('import-table').addEventListener('change', (e) => {
+    const i = Number(e.target.dataset.index);
+    if (importRows && importRows[i]) importRows[i].choice = e.target.value === 'follow';
+  });
+  $('import-text').addEventListener('input', () => {
+    if (importRows) closeImport(false);
+  });
+  $('import-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    importError('');
+    const most = { items: (watchView && watchView.most_items) || 50, name: (watchView && watchView.name_chars) || 32 };
+    const { items, bad } = parseImport($('import-text').value, most);
+    if (bad.length) {
+      importError('不是有效的钱包地址：' + bad.slice(0, 3).map((x) => (x.length > 46 ? x.slice(0, 46) + '…' : x)).join('、') + (bad.length > 3 ? ' 等 ' + bad.length + ' 处' : '') + '。地址是 0x 加 40 位十六进制字符');
+      return;
+    }
+    if (!items.length) return importError('请先粘贴地址');
+    if (items.length > most.items) return importError('一次最多 ' + most.items + ' 个地址，现在有 ' + items.length + ' 个');
+    const button = $('import-check');
+    button.disabled = true;
+    try {
+      const plan = await api('/api/follow', 'POST', { items, check: true });
+      importRows = plan.rows.map((r, index) => ({ ...r, index, choice: r.state === 'account' && r.followed }));
+      drawImport();
+    } catch (err) {
+      if (err instanceof AuthError) return logout('令牌已失效，请重新输入');
+      importError(err.message);
+    } finally {
+      button.disabled = !editable();
+    }
+  });
+  $('import-cancel').addEventListener('click', () => closeImport(false));
+  $('import-save').addEventListener('click', async () => {
+    if (!importRows) return;
+    const items = importRows.filter((r) => !r.refused).map((r) => ({
+      address: r.address, follow: !!r.choice, name: r.state === 'account' ? '' : r.name || '',
+    }));
+    const button = $('import-save');
+    button.disabled = true;
+    try {
+      if (await saveFollow(items, importError)) closeImport(true);
+    } finally {
+      button.disabled = !importRows;
+    }
+  });
 
   // ---------- latency ----------
   // Milliseconds as people read them: whole above 10, finer below.

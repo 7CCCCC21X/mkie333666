@@ -1,0 +1,356 @@
+use super::*;
+use crate::{monitor::Candidate, protocol::Transfer, units::Amount};
+use anyhow::Context;
+
+const T: i64 = 1_797_400_000_000;
+
+fn settings() -> Result<(Config, Watchlist)> {
+    Ok((
+        Config::load("config.json")?,
+        Watchlist::load("watchlist.json")?,
+    ))
+}
+fn addr(n: u32) -> String {
+    format!("0x{n:040x}")
+}
+fn alerts(c: &Connection, kind: &str) -> Result<Vec<String>> {
+    let mut q = c.prepare("SELECT body FROM alerts WHERE kind=? ORDER BY rowid")?;
+    let rows = q
+        .query_map([kind], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    Ok(rows)
+}
+fn item(a: &str, follow: bool, name: &str) -> Item {
+    Item {
+        address: a.into(),
+        follow,
+        name: name.into(),
+    }
+}
+/// A pending address funded by `from`, as the review leaves one.
+fn pending(c: &Connection, w: &Watchlist, a: &str, from: &str) -> Result<()> {
+    let mut g = Graph::load(c, w)?;
+    g.candidates.insert(
+        a.into(),
+        Candidate {
+            path: vec![Transfer {
+                token: crate::config::USDT.into(),
+                from: from.into(),
+                to: a.into(),
+                amount: "2153".parse::<Amount>()?,
+                block: 7,
+                index: 3,
+                tx: format!("0x{:064x}", 9),
+                time: T - 60_000,
+            }],
+            next_ms: T + 60_000,
+            attempts: 2,
+            reason: "直接资金关联".into(),
+        },
+    );
+    g.save(c)
+}
+
+#[test]
+fn a_first_start_follows_the_configured_list_without_an_alert() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let c = db::memory()?;
+    let first = w.accounts[0].address.clone();
+    let watched = w.accounts[12].address.clone();
+    assert_eq!(has(&c, &first)?, None);
+    assert!(!editable(&c)?);
+    // What versions before the list kept, and nothing reads any more.
+    db::put(&c, LEGACY, &[&first])?;
+    let configured = configured(&cfg, &w, false);
+    assert_eq!(configured, w.signals());
+    assert_eq!(adopt(&c, &cfg, &w, &configured, T)?, None);
+    assert_eq!(stored(&c)?, Some(w.signals()));
+    assert!(editable(&c)?);
+    assert_eq!(db::get::<Vec<String>>(&c, LEGACY)?, None);
+    assert_eq!(has(&c, &first)?, Some(true));
+    assert_eq!(has(&c, &watched)?, Some(false));
+    assert_eq!(has(&c, "0x")?, Some(false));
+    assert!(alerts(&c, CHANGED)?.is_empty());
+    // The same start again changes nothing.
+    assert_eq!(adopt(&c, &cfg, &w, &configured, T)?, None);
+    assert_eq!(stored(&c)?, Some(w.signals()));
+    Ok(())
+}
+
+#[test]
+fn console_changes_stay_and_a_changed_configuration_applies_as_a_difference() -> Result<()> {
+    let (mut cfg, mut w) = settings()?;
+    let s = w.signals().into_iter().collect::<Vec<_>>();
+    let watched = w.accounts[12].address.clone();
+    let c = db::memory()?;
+    db::put(&c, "live", &true)?;
+    w.live_allowlist = s[..3].to_vec();
+    adopt(&c, &cfg, &w, &configured(&cfg, &w, true), T)?;
+    assert_eq!(stored(&c)?, Some(s[..3].iter().cloned().collect()));
+
+    // On the console: follow the watched account, stop following the first.
+    let lines = change(
+        &c,
+        &cfg,
+        &w,
+        &[item(&watched, true, ""), item(&s[0], false, "")],
+        T,
+    )?;
+    assert_eq!(lines.len(), 2);
+    let after = [s[1].clone(), s[2].clone(), watched.clone()]
+        .into_iter()
+        .collect::<List>();
+    assert_eq!(stored(&c)?, Some(after.clone()));
+
+    // A start with the same configuration keeps them.
+    assert_eq!(adopt(&c, &cfg, &w, &configured(&cfg, &w, true), T)?, None);
+    assert_eq!(stored(&c)?, Some(after));
+
+    // The configuration adds the fourth and drops the second. Only that changes.
+    w.live_allowlist = vec![s[0].clone(), s[2].clone(), s[3].clone()];
+    let text = adopt(&c, &cfg, &w, &configured(&cfg, &w, true), T)?.context("alert")?;
+    let expected = [s[2].clone(), s[3].clone(), watched.clone()]
+        .into_iter()
+        .collect::<List>();
+    assert_eq!(stored(&c)?, Some(expected));
+    let name = |a: &str| {
+        w.accounts
+            .iter()
+            .find(|x| x.address == a)
+            .unwrap()
+            .name
+            .clone()
+    };
+    assert!(
+        text.contains(&format!("加入跟单：{} {}", name(&s[3]), s[3]))
+            && text.contains(&format!("取消跟单：{} {}", name(&s[1]), s[1]))
+            && text.ends_with("现在跟单 3 个账号"),
+        "{text}"
+    );
+    assert_eq!(alerts(&c, CHANGED)?.len(), 2);
+
+    // A wallet blocked in the config is never followed, whoever added it.
+    cfg.blocked.push(watched.clone());
+    adopt(&c, &cfg, &w, &configured(&cfg, &w, true), T)?;
+    assert_eq!(has(&c, &watched)?, Some(false));
+    assert_eq!(stored(&c)?.map(|l| l.len()), Some(2));
+    Ok(())
+}
+
+#[test]
+fn a_pending_address_is_confirmed_as_an_account_and_followed() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let c = db::memory()?;
+    adopt(&c, &cfg, &w, &configured(&cfg, &w, false), T)?;
+    let a = addr(0x8899);
+    pending(&c, &w, &a, &w.accounts[0].address)?;
+
+    // The check says what saving does and saves nothing.
+    let view = check(&c, &cfg, &w, &[item(&a, true, "新号")])?;
+    let row = &view["rows"][0];
+    assert_eq!(
+        (
+            &row["state"],
+            &row["reason"],
+            &row["refused"],
+            &row["changes"]
+        ),
+        (
+            &json!("candidate"),
+            &json!("直接资金关联"),
+            &Value::Null,
+            &json!(true)
+        )
+    );
+    assert_eq!(
+        row["text"],
+        json!(format!(
+            "确认为关联账号并加入跟单：新号 {a}（直接资金关联）"
+        ))
+    );
+    assert_eq!((&view["before"], &view["count"]), (&json!(12), &json!(13)));
+    assert!(Graph::load(&c, &w)?.candidates.contains_key(&a));
+    assert_eq!(has(&c, &a)?, Some(false));
+
+    let lines = change(&c, &cfg, &w, &[item(&a, true, "新号")], T)?;
+    assert_eq!(
+        lines,
+        [format!(
+            "确认为关联账号并加入跟单：新号 {a}（直接资金关联）"
+        )]
+    );
+    let g = Graph::load(&c, &w)?;
+    let account = &g.accounts[&a];
+    assert_eq!(
+        (account.name.as_str(), account.group.as_str()),
+        ("新号", MANUAL)
+    );
+    assert!(!account.paper_signal && !g.candidates.contains_key(&a));
+    // The funding path that made it a candidate stays with the account.
+    assert_eq!(g.paths[&a].len(), 1);
+    assert_eq!(has(&c, &a)?, Some(true));
+    // The bot tracks every account in real time: its next look at the graph includes it.
+    assert!(g.addresses(&w).contains(&a));
+    let alert = &alerts(&c, CHANGED)?[0];
+    for part in [
+        "来自网页控制台，下一笔决策起生效",
+        &lines[0],
+        "现在跟单 13 个账号",
+        "新加的账号一般 15 秒内开始实时跟踪",
+    ] {
+        assert!(alert.contains(part), "{part}\n{alert}");
+    }
+    // Alerts about the account name its part.
+    let context = db::get::<String>(&c, &format!("context:{a}"))?.context("context")?;
+    assert!(context.starts_with("新号 · 模拟跟单"), "{context}");
+    let audit: String = c.query_row(
+        "SELECT data FROM audit WHERE kind='follow' ORDER BY rowid DESC",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(
+        audit.contains("\"by\":\"web\"") && audit.contains(&a),
+        "{audit}"
+    );
+    Ok(())
+}
+
+#[test]
+fn imports_choose_watch_or_follow_per_address_and_refuse_what_is_no_account() -> Result<()> {
+    let (mut cfg, w) = settings()?;
+    let c = db::memory()?;
+    db::put(&c, "live", &true)?;
+    let mut w = w;
+    w.live_allowlist = vec![w.accounts[0].address.clone()];
+    adopt(&c, &cfg, &w, &configured(&cfg, &w, true), T)?;
+    let executor = addr(0xe0);
+    db::put(&c, "executor", &executor)?;
+    cfg.blocked.push(addr(0xb1));
+    let (watch, follow) = (addr(0xa1), addr(0xa2));
+    // The same address once more, in capitals.
+    let upper = format!("0x{}", follow[2..].to_uppercase());
+    let items = [
+        item(&format!("  {watch} "), false, "  备注名\u{202e}  "),
+        item(&follow, true, ""),
+        item("0x123", true, ""),
+        item(&upper, true, ""),
+        item(&executor, true, ""),
+        item(&addr(0xb1), false, ""),
+        item(crate::config::EXCHANGES[0], false, ""),
+        item(crate::config::USDT, false, ""),
+        item(&w.funding_and_relay[0], false, ""),
+        item(&w.peripheral_only[0], true, ""),
+    ];
+    let view = check(&c, &cfg, &w, &items)?;
+    let refused = view["rows"]
+        .as_array()
+        .context("rows")?
+        .iter()
+        .map(|r| r["refused"].as_str().unwrap_or("").to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        refused,
+        [
+            "",
+            "",
+            "地址格式不对：应为 0x 加 40 位十六进制字符",
+            "这个地址在列表里重复了",
+            "这是本机器人自己的钱包",
+            "在 config.json 的排除名单里",
+            "这是交易所合约或系统地址，不是交易账号",
+            "这是交易所合约或系统地址，不是交易账号",
+            "这是观察名单里的资金或中转地址，资金往来已在监控，不是交易账号",
+            "观察名单把它标为非交易账号（上游、共用归集或外围地址）",
+        ]
+    );
+    // The name is trimmed and stripped of characters that reorder text.
+    assert_eq!(view["rows"][0]["name"], json!("备注名"));
+    assert_eq!(view["rows"][0]["state"], json!("new"));
+    assert_eq!(view["rows"][2]["state"], json!("invalid"));
+    // One refusal refuses the whole change, with every reason, and saves nothing.
+    let Err(e) = change(&c, &cfg, &w, &items, T) else {
+        panic!("saved despite refusals")
+    };
+    let why = e.downcast_ref::<Refused>().context("refused")?.0.clone();
+    assert!(
+        why.contains("0x123：地址格式不对")
+            && why.contains(&format!("{executor}：这是本机器人自己的钱包")),
+        "{why}"
+    );
+    assert!(!Graph::load(&c, &w)?.accounts.contains_key(&watch));
+
+    // Each address as chosen: one watched only, one followed.
+    let lines = change(&c, &cfg, &w, &items[..2], T)?;
+    assert_eq!(
+        lines,
+        [
+            format!("新增观察：备注名 {watch}"),
+            format!("新增并加入跟单：{follow}")
+        ]
+    );
+    let g = Graph::load(&c, &w)?;
+    assert_eq!(g.accounts[&watch].name, "备注名");
+    assert_eq!(g.accounts[&follow].group, MANUAL);
+    assert_eq!(
+        (has(&c, &watch)?, has(&c, &follow)?),
+        (Some(false), Some(true))
+    );
+    let alert = &alerts(&c, CHANGED)?[0];
+    assert!(alert.contains("现在跟单 2 个账号"), "{alert}");
+    let context = db::get::<String>(&c, &format!("context:{follow}"))?.unwrap_or_default();
+    assert!(context.contains("实盘跟单"), "{context}");
+
+    // Watching another address only is no change of whom the bot follows.
+    let other = addr(0xa3);
+    change(&c, &cfg, &w, &[item(&other, false, "")], T)?;
+    let added = alerts(&c, ADDED)?;
+    assert_eq!(added.len(), 1);
+    assert!(!added[0].contains("现在跟单"), "{}", added[0]);
+
+    // Stopping, then the same again.
+    let lines = change(&c, &cfg, &w, &[item(&follow, false, "改名无效")], T)?;
+    assert_eq!(lines, [format!("取消跟单，继续观察：{follow}")]);
+    assert!(alerts(&c, CHANGED)?[1].contains("已有持仓仍跟随它减仓"));
+    assert_eq!(Graph::load(&c, &w)?.accounts[&follow].name, "");
+    let Err(e) = change(&c, &cfg, &w, &[item(&follow, false, "")], T) else {
+        panic!("saved nothing as a change")
+    };
+    assert_eq!(
+        e.downcast_ref::<Refused>().context("refused")?.0,
+        "没有改动"
+    );
+    assert_eq!(alerts(&c, CHANGED)?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn an_old_bot_and_a_long_list_are_refused() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let c = db::memory()?;
+    // No start of this version yet: the bot would ignore the change.
+    let Err(e) = change(&c, &cfg, &w, &[item(&addr(1), true, "")], T) else {
+        panic!("changed a list no bot reads")
+    };
+    assert!(
+        e.downcast_ref::<Refused>()
+            .context("refused")?
+            .0
+            .contains("旧版本")
+    );
+    assert!(Graph::load(&c, &w)?.accounts.len() == w.accounts.len());
+    adopt(&c, &cfg, &w, &configured(&cfg, &w, false), T)?;
+    let room = MOST - stored(&c)?.map_or(0, |l| l.len());
+    let many = (1..=room as u32 + 1)
+        .map(|n| item(&addr(n), true, ""))
+        .collect::<Vec<_>>();
+    let Err(e) = change(&c, &cfg, &w, &many, T) else {
+        panic!("followed more than the most")
+    };
+    assert_eq!(
+        e.downcast_ref::<Refused>().context("refused")?.0,
+        format!("跟单账号最多 {MOST} 个，这次改完会有 {} 个", MOST + 1)
+    );
+    change(&c, &cfg, &w, &many[..room], T)?;
+    assert_eq!(stored(&c)?.map(|l| l.len()), Some(MOST));
+    Ok(())
+}

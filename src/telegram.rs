@@ -503,8 +503,8 @@ impl Bot {
             let mut statement=c.prepare_cached("SELECT d.alert,d.chat,a.kind,a.body,d.attempts FROM delivery d JOIN alerts a ON a.id=d.alert
                 WHERE d.state='queued' AND d.due_ms<=? AND d.lease_until<=?
                 AND d.chat IN (SELECT value FROM json_each(?)) ORDER BY CASE
-                    WHEN a.kind IN ('紧急停止','暂停新开仓','市场已冻结','机器人状态','风控已修改') THEN 0
-                    WHEN a.kind IN ('余额超线','新关联账号','数据源状态') THEN 1
+                    WHEN a.kind IN ('紧急停止','暂停新开仓','市场已冻结','机器人状态','风控已修改','跟单名单已修改') THEN 0
+                    WHEN a.kind IN ('余额超线','新关联账号','观察账号已添加','数据源状态') THEN 1
                     ELSE 2 END,d.rowid LIMIT 1")?;
             let job = statement
                 .query_row(params![time, time, routes], |r| {

@@ -4,7 +4,7 @@
 //! restart, so `snapshot` turns an error or a panic into the reply.
 use crate::{
     config::{Config, Watchlist, daily_minute},
-    db,
+    db, follow,
     monitor::Graph,
     net::predict::period,
     orders::{Intent, Portfolio},
@@ -549,11 +549,7 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
 
     // What the accounts we watch have been doing.
     s.push_str("\n【信号】\n");
-    let signals = if live {
-        w.live_allowlist.len()
-    } else {
-        w.signals().len()
-    };
+    let signals = follow::list(c, cfg, w)?.len();
     writeln!(
         s,
         "跟随 {signals} 个钱包；关联账号 {} 个，候选复核 {} 个",

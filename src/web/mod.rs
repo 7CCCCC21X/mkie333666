@@ -1,14 +1,16 @@
-//! Web console: a dashboard of the ledger, pause and emergency stop, the money limits, and
-//! resume for a paper ledger only.
+//! Web console: a dashboard of the ledger, pause and emergency stop, the money limits, the
+//! follow list and the watched accounts, and resume for a paper ledger only.
 //!
 //! It runs as its own process next to `run` and reads the same SQLite file, so a page can
 //! never delay a fill decision and a fault here cannot stop the bot. Every API call needs the
 //! access token. A request must name an allowed host, which defeats DNS rebinding, and a
-//! control request must come from the console's own page as JSON. A change of the limits
-//! applies from the bot's next decision and is alerted on Telegram.
+//! control request must come from the console's own page as JSON. A change of the limits or
+//! of whom the bot follows applies from the bot's next decision and is alerted on Telegram.
+//! The token can therefore make the live bot follow any address: keep it like a key.
 use crate::{
     config::{Config, Watchlist},
     db::{self, Control},
+    follow::{self, Item},
     orders::Portfolio,
     report,
     risk::{self, Refused, Risk},
@@ -64,6 +66,8 @@ const CONNECTIONS: usize = 32;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(15);
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 const BODY_LIMIT: usize = 1024;
+/// A follow change lists up to `follow::MOST_ITEMS` addresses, each with a name.
+const FOLLOW_LIMIT: usize = 16 * 1024;
 /// A connection is asked to close after this long. The browser simply opens a new one.
 const LIFETIME: Duration = Duration::from_secs(120);
 const DRAIN: Duration = Duration::from_secs(5);
@@ -227,6 +231,16 @@ struct LimitsChange {
     check: bool,
 }
 
+/// A change of the follow list and the watched accounts from the cluster page. With `check`,
+/// nothing is saved: the reply says what saving would do to each address.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FollowChange {
+    items: Vec<Item>,
+    #[serde(default)]
+    check: bool,
+}
+
 pub struct App {
     cfg: Config,
     w: Watchlist,
@@ -317,7 +331,7 @@ impl App {
         }
         match single(h, &header::CONTENT_LENGTH).map(|v| v.map(str::parse::<u64>)) {
             Ok(None) => None,
-            Ok(Some(Ok(n))) if n <= BODY_LIMIT as u64 => None,
+            Ok(Some(Ok(n))) if n <= limit(uri.path()) as u64 => None,
             Ok(Some(Ok(_))) => Some(error(StatusCode::PAYLOAD_TOO_LARGE, "请求体过大")),
             _ => Some(error(StatusCode::BAD_REQUEST, "请求格式无效")),
         }
@@ -389,6 +403,12 @@ impl App {
                 }
                 return self.limits(req).await;
             }
+            "/api/follow" => {
+                if get {
+                    return Ok(not_allowed("POST"));
+                }
+                return self.follow(req).await;
+            }
             _ => {
                 let action = match path.as_str() {
                     "/api/control/pause" => Control::Pause,
@@ -413,7 +433,7 @@ impl App {
                 View::Positions => report::positions(&c, &app.cfg, &app.w),
                 View::Decisions => report::decisions(&c, &app.w, DECISIONS),
                 View::Alerts => report::alerts(&c, ALERTS),
-                View::Watch => report::watch(&c, &app.cfg, &app.w, app.live),
+                View::Watch => report::watch(&c, &app.cfg, &app.w),
                 View::Latency => report::latency(&c, &app.w, LATENCY_RUNS, DECISIONS),
             }
         })
@@ -421,7 +441,7 @@ impl App {
         Ok(json_reply(StatusCode::OK, &value))
     }
     async fn control(self: Arc<Self>, req: Request<Incoming>, action: Control) -> Result<Reply> {
-        let body = match body(req).await {
+        let body = match body(req, BODY_LIMIT).await {
             Ok(body) => body,
             Err(reply) => return Ok(reply),
         };
@@ -445,7 +465,7 @@ impl App {
     }
     /// Raises or lowers the money limits. A refusal says why, for the page to show.
     async fn limits(self: Arc<Self>, req: Request<Incoming>) -> Result<Reply> {
-        let body = match body(req).await {
+        let body = match body(req, BODY_LIMIT).await {
             Ok(body) => body,
             Err(reply) => return Ok(reply),
         };
@@ -460,6 +480,46 @@ impl App {
                 None => Err(e),
             },
         }
+    }
+    /// Adds addresses as watched accounts, follows them or stops following them.
+    async fn follow(self: Arc<Self>, req: Request<Incoming>) -> Result<Reply> {
+        let body = match body(req, limit("/api/follow")).await {
+            Ok(body) => body,
+            Err(reply) => return Ok(reply),
+        };
+        let Ok(change) = serde_json::from_slice::<FollowChange>(&body) else {
+            return Ok(error(StatusCode::BAD_REQUEST, "地址列表的格式不对"));
+        };
+        if change.items.is_empty() || change.items.len() > follow::MOST_ITEMS {
+            return Ok(error(
+                StatusCode::BAD_REQUEST,
+                &format!("一次填 1 到 {} 个地址", follow::MOST_ITEMS),
+            ));
+        }
+        let app = self.clone();
+        match tokio::task::spawn_blocking(move || app.change_follow(&change)).await? {
+            Ok(view) => Ok(json_reply(StatusCode::OK, &view)),
+            Err(e) => match e.downcast_ref::<Refused>() {
+                Some(refused) => Ok(error(StatusCode::CONFLICT, &refused.0)),
+                None => Err(e),
+            },
+        }
+    }
+    /// A check reads one snapshot and saves nothing. A change is checked again in the
+    /// transaction that saves it, and the reply is the cluster page with the change.
+    fn change_follow(&self, change: &FollowChange) -> Result<Value> {
+        if change.check {
+            let mut c = self.reader.lock().unwrap_or_else(PoisonError::into_inner);
+            let tx = c.transaction()?;
+            return follow::check(&tx, &self.cfg, &self.w, &change.items);
+        }
+        let mut c = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let lines = follow::change(&tx, &self.cfg, &self.w, &change.items, now())?;
+        tx.commit()?;
+        let mut view = report::watch(&c, &self.cfg, &self.w)?;
+        view["changes"] = json!(lines);
+        Ok(view)
     }
     /// A check runs the change in a transaction that is rolled back, so that it refuses and
     /// lists exactly what saving would.
@@ -518,17 +578,20 @@ impl App {
     }
 }
 
+/// The largest body a path takes.
+fn limit(path: &str) -> usize {
+    if path == "/api/follow" {
+        FOLLOW_LIMIT
+    } else {
+        BODY_LIMIT
+    }
+}
 /// The body of a control request, which must come from the console page as JSON.
-async fn body(req: Request<Incoming>) -> Result<Bytes, Reply> {
+async fn body(req: Request<Incoming>, limit: usize) -> Result<Bytes, Reply> {
     if let Some(reply) = foreign(req.headers()) {
         return Err(reply);
     }
-    match timeout(
-        BODY_TIMEOUT,
-        Limited::new(req.into_body(), BODY_LIMIT).collect(),
-    )
-    .await
-    {
+    match timeout(BODY_TIMEOUT, Limited::new(req.into_body(), limit).collect()).await {
         Ok(Ok(body)) => Ok(body.to_bytes()),
         Ok(Err(_)) => Err(error(StatusCode::BAD_REQUEST, "请求体无效")),
         Err(_) => Err(error(StatusCode::REQUEST_TIMEOUT, "请求超时")),

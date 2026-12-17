@@ -1,7 +1,7 @@
-//! Confirmed USDT flow graph, distinct from the immutable trading permission set.
+//! Confirmed USDT flow graph. Whom the bot copies is the follow list, kept apart from it.
 use crate::{
     config::{Account, Config, USDT, Watchlist},
-    db,
+    db, follow,
     protocol::Transfer,
     units::*,
 };
@@ -54,7 +54,8 @@ impl Graph {
     pub fn load(db: &Connection, w: &Watchlist) -> Result<Self> {
         let mut graph =
             db::get::<Self>(db, "watch_graph")?.unwrap_or_else(|| Self::new(&w.accounts));
-        // A database cannot enable new trading targets. Only the checked seed list can.
+        // `paper_signal` marks the watchlist's signal group, which only the checked file
+        // sets. Whom the bot follows is the follow list in force.
         for a in graph.accounts.values_mut() {
             a.paper_signal = false;
         }
@@ -65,8 +66,9 @@ impl Graph {
     }
     pub fn save(&self, db: &Connection) -> Result<()> {
         // A small materialized alert context avoids a profile lookup or full graph read on the fill path.
+        let (live, followed) = (db::flag(db, "live")?, follow::stored(db)?);
         for (a, account) in &self.accounts {
-            let group = permission(db, a, account)?;
+            let group = permission(live, followed.as_ref(), a, account);
             let cash = self
                 .balances
                 .get(a)
@@ -163,7 +165,7 @@ impl Graph {
             .get(a)
             .map_or_else(|| "未知".to_string(), |n| format!("{n} U"));
         let path = self.describe_path(a);
-        let label = permission(db, a, acc)?;
+        let label = permission(db::flag(db, "live")?, follow::stored(db)?.as_ref(), a, acc);
         let key = if new {
             format!("discovered:{a}")
         } else {
@@ -511,21 +513,21 @@ impl<'a> Tracker<'a> {
     }
 }
 
-fn permission(c: &Connection, a: &str, account: &Account) -> Result<&'static str> {
-    if db::flag(c, "live")? {
-        return Ok(
-            if db::get::<Vec<String>>(c, "live_allowlist")?
-                .is_some_and(|set| set.iter().any(|x| x == a))
-            {
-                "实盘白名单"
-            } else {
-                "仅观察"
-            },
-        );
+/// The account's part, as alerts name it. Before the first start of this version, a paper
+/// ledger followed the signal group and a live one the list it kept elsewhere.
+fn permission(
+    live: bool,
+    followed: Option<&follow::List>,
+    a: &str,
+    account: &Account,
+) -> &'static str {
+    let follows = match followed {
+        Some(list) => list.contains(a),
+        None => !live && account.paper_signal,
+    };
+    match (follows, live) {
+        (true, true) => "实盘跟单",
+        (true, false) => "模拟跟单",
+        (false, _) => "仅观察",
     }
-    Ok(if account.paper_signal {
-        "模拟信号组"
-    } else {
-        "仅观察"
-    })
 }

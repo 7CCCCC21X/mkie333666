@@ -133,7 +133,7 @@ impl TestRun {
             db::put(&c, flag, &true)?;
         }
         db::put(&c, "executor", &x.api.signer.wallet)?;
-        db::put(&c, "live_allowlist", &w.live_allowlist)?;
+        db::put(&c, follow::IN_FORCE, &w.live_allowlist)?;
         db::put(
             &c,
             "head",
@@ -588,7 +588,10 @@ async fn an_exit_needs_no_place_on_the_list_but_an_entry_does() -> Result<()> {
     let time = now();
     assert!(allowed(&c, &j.intent, &j.submission, time)?);
     // The leader was taken off the list after the position was opened.
-    db::put(&c, "live_allowlist", &Vec::<String>::new())?;
+    db::put(&c, follow::IN_FORCE, &Vec::<String>::new())?;
+    assert!(!allowed(&c, &j.intent, &j.submission, time)?);
+    // A ledger without a follow list, never started by this version, sends no entry.
+    c.execute("DELETE FROM kv WHERE key=?", [follow::IN_FORCE])?;
     assert!(!allowed(&c, &j.intent, &j.submission, time)?);
     let mut exit = j.submission.clone();
     exit.plan.buy = false;

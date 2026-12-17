@@ -5,7 +5,7 @@ use crate::{
     net::chain::Head,
     protocol::{Direction, FILLED, TRANSFER, keccak, topic_address},
     replay::Simulation,
-    units::{Amount, hex_height},
+    units::{Amount, beijing_day, hex_height},
 };
 use anyhow::Context;
 use futures_util::SinkExt;
@@ -1367,7 +1367,9 @@ fn short_outages_are_counted_and_long_ones_alerted_once() -> Result<()> {
     let brief = || -> Result<Value> {
         Ok(crate::report::status(&c, &cfg, &w)?["sources"]["brief:BSC WS"].clone())
     };
-    let t = now();
+    // The status counts short outages of the current Beijing day, by the clock. Start
+    // early in that day, so that the minutes simulated here never cross midnight.
+    let t = beijing_day(now()) * 86_400_000 - 28_800_000 + 60_000;
     health(true, "", t)?;
     // Down and back within the grace period: nothing is sent. The outage is watched
     // until the source has stayed up for the grace period, then counted as short.

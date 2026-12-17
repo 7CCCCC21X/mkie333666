@@ -227,9 +227,27 @@ pub struct Config {
     pub telegram_poll: bool,
     pub telegram_max_attempts: u32,
     pub telegram_retry_seconds: u64,
+    /// When the full check goes out each day, as "HH:MM" in Beijing time. Null turns
+    /// it off. The environment variable TELEGRAM_DAILY_REPORT overrides it.
+    #[serde(default = "default_daily_report")]
+    pub telegram_daily_report: Option<String>,
 }
 fn default_health_alert_ms() -> i64 {
     30_000
+}
+fn default_daily_report() -> Option<String> {
+    Some("23:55".into())
+}
+/// "HH:MM" (or "H:MM") as minutes after midnight.
+pub fn daily_minute(text: &str) -> Option<i64> {
+    let (h, m) = text.trim().split_once(':')?;
+    let number = |s: &str, len: std::ops::RangeInclusive<usize>, max: i64| {
+        (len.contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse::<i64>().ok())
+            .flatten()
+            .filter(|n| *n <= max)
+    };
+    Some(number(h, 1..=2, 23)? * 60 + number(m, 2..=2, 59)?)
 }
 impl Config {
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
@@ -300,6 +318,12 @@ impl Config {
             (1..=30).contains(&c.telegram_max_attempts)
                 && (1..=3600).contains(&c.telegram_retry_seconds),
             "Telegram 重试设置无效"
+        );
+        ensure!(
+            c.telegram_daily_report
+                .as_deref()
+                .is_none_or(|at| daily_minute(at).is_some()),
+            "telegramDailyReport 应为北京时间 HH:MM，或 null 关闭"
         );
         Ok(c)
     }

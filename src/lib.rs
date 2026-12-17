@@ -1,4 +1,5 @@
 //! Predict cluster watcher. Only confirmed transfers and one real-time fill source drive decisions.
+pub mod check;
 pub mod config;
 pub mod db;
 pub mod engine;

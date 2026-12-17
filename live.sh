@@ -5,6 +5,9 @@
 #   check      只读预检：私钥、钱包类型、余额、授权和交易所登录，不下单
 #   start      预检通过后启动或重启实盘，读入改过的风控；同时停止模拟盘
 #   status     查看状态              logs       查看最近日志
+#   report     全面检查：运行、版本、数据源、市场、资金、持仓、信号、延迟和提醒
+#   decisions  最近决策：跟随钱包最近 10 笔成交跟了没有、没跟的原因
+#   orders     订单持仓：现金、持仓和最近 8 笔订单的结果
 #   pause      暂停新开仓            emergency  紧急停止
 #   resume     解除暂停              stop       停止实盘进程
 #   web        启动实盘网页控制台并显示访问令牌，在 Cloud Shell 里用 console.sh 打开
@@ -12,6 +15,7 @@
 #   latency    测速约 1 分钟：出块到下单各阶段耗时，结果存入实盘账本供控制台复盘
 #   nodes      BSC 节点改用两个公开节点，一个出错时自动改用另一个
 #   update     拉取新代码并重新编译镜像
+#   build      只用现有代码重新编译镜像并写入版本号，update 会自动执行这一步
 #
 # 私钥只写入 /etc/predict-live/key，仅 root 可读，不进 .env、命令行参数、日志或 Git。
 # 其余设置写入项目的 .env，保持原所有者，权限 600。
@@ -264,11 +268,20 @@ cli() {
 update() {
   local user=${SUDO_USER:-root}
   runuser -u "$user" -- git pull --ff-only
+  # Build with the script just pulled, so that its own changes apply to this update.
+  exec bash "./${0##*/}" build
+}
+
+# Build the images from the code here, with its commit, which status and the full check show.
+build() {
+  local user=${SUDO_USER:-root}
+  BUILD_COMMIT=$(runuser -u "$user" -- git rev-parse --short HEAD 2>/dev/null) || BUILD_COMMIT=''
+  export BUILD_COMMIT
   compose build bot
   compose build live
   # The same build as live, so it comes from the cache in seconds.
   compose build live-web
-  say "已更新。实盘运行中的话，执行 sudo bash live.sh start 换上新版本（会先预检）"
+  say "已更新到版本 ${BUILD_COMMIT:-未知}。实盘运行中的话，执行 sudo bash live.sh start 换上新版本（会先预检）"
 }
 
 # The console reads the live ledger and can pause it, never resume. It holds no key.
@@ -330,15 +343,16 @@ telegram) telegram ;;
 check) check ;;
 start) start ;;
 stop) compose stop live ;;
-status | pause | emergency | resume) cli "$1" ;;
+status | pause | emergency | resume | report | decisions | orders) cli "$1" ;;
 logs) compose logs --tail 100 live ;;
 web) web ;;
 web-stop) compose stop live-web ;;
 latency) latency ;;
 nodes) nodes ;;
 update) update ;;
+build) build ;;
 *)
-  sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
   exit 1
   ;;
 esac

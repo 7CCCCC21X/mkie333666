@@ -4,6 +4,8 @@ COPY . .
 ARG CARGO_BUILD_JOBS=4
 # Empty for the paper image. The live service in compose.yaml sets FEATURES=exchange.
 ARG FEATURES=""
+# The commit, shown by status and the full check. live.sh update passes it in.
+ARG BUILD_COMMIT=""
 # One build at a time in the shared cache, so that the paper and the live image never
 # pick up each other's binary.
 RUN --mount=type=cache,id=predict-rust-target,target=/code/target,sharing=locked \

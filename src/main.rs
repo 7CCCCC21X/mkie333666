@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use predict_cluster::{
+    check,
     config::{Config, Watchlist, read_json},
     db::{self, Control},
     monitor::Graph,
@@ -8,7 +9,7 @@ use predict_cluster::{
     orders::Portfolio,
     replay,
     report::status,
-    telegram::Bot,
+    telegram::{Bot, Page},
     units::{bjt, now},
     web,
 };
@@ -18,6 +19,7 @@ use std::{
     fs::{self, File},
     net::SocketAddr,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -58,6 +60,12 @@ enum Command {
     },
     /// 查看策略仓位、数据源、状态及延迟分位数
     Status,
+    /// 全面检查：运行、版本、数据源、市场、资金、持仓、信号、延迟和提醒，与 Telegram /check 相同
+    Report,
+    /// 最近决策：跟随钱包最近 10 笔实时成交跟了没有、没跟的原因，与 Telegram /decisions 相同
+    Decisions,
+    /// 订单持仓：现金、持仓和最近 8 笔订单的结果，与 Telegram /orders 相同
+    Orders,
     /// 检查常驻进程心跳
     Health,
     /// 查看观察名单和待复核路径
@@ -117,11 +125,26 @@ async fn shutdown() -> Result<()> {
     tokio::signal::ctrl_c().await?;
     Ok(())
 }
-async fn heartbeat(path: &Path) -> Result<()> {
-    let c = db::open(path)?;
+/// What the daily report needs: the settings it reports against and its minute.
+type Daily = (Config, Watchlist, i64);
+async fn heartbeat(path: &Path, daily: Option<Daily>) -> Result<()> {
+    let mut c = db::open(path)?;
     let mut retry = db::Retry::new("运行心跳");
+    let mut failing = false;
     loop {
         retry.step(db::put(&c, "heartbeat", &now()))?;
+        // A report that could not be queued waits for the next beat. It never stops
+        // the bot, and says so once per run of failures.
+        if let Some((cfg, w, at)) = &daily {
+            match check::daily(&mut c, cfg, w, now(), *at) {
+                Ok(_) => failing = false,
+                Err(e) if !failing => {
+                    failing = true;
+                    eprintln!("每日巡检暂时没有发出，稍后重试：{e:#}");
+                }
+                Err(_) => {}
+            }
+        }
         tokio::time::sleep(Duration::from_secs(4)).await
     }
 }
@@ -145,21 +168,27 @@ async fn serve(
     std::os::unix::fs::OpenOptionsExt::mode(&mut lock, 0o600);
     let instance = lock.open(path.with_extension("lock"))?;
     instance.try_lock().context("数据目录已有运行实例")?;
-    let bot = Bot::load(&cfg)?;
+    let bot = {
+        let (cfg, w) = (cfg.clone(), w.clone());
+        Bot::load(&cfg)?.with_pages(Arc::new(move |c, page| match page {
+            Page::Check => check::text(c, &cfg, &w, now()),
+            Page::Decisions => check::decisions(c, &cfg, &w, now()),
+            Page::Orders => check::orders(c, &cfg, &w, now()),
+        }))
+    };
+    let daily = check::daily_at(&cfg)?.map(|at| (cfg.clone(), w.clone(), at));
     let feed = env::var("FEED").unwrap_or_else(|_| "offline".into());
     ensure!(
         matches!(feed.as_str(), "offline" | "network"),
         "FEED 只接受 offline 或 network"
     );
     let ms = net::load_markets(markets)?;
+    // Host names only, for the full check: a node address can carry an access key.
+    let mut nodes = None;
     let service = if feed == "network" {
-        Some(Network::new(
-            path,
-            cfg.clone(),
-            w.clone(),
-            ReadClients::load()?,
-            ms,
-        )?)
+        let clients = ReadClients::load()?;
+        nodes = Some(clients.hosts());
+        Some(Network::new(path, cfg.clone(), w.clone(), clients, ms)?)
     } else {
         None
     };
@@ -196,7 +225,14 @@ async fn serve(
             db::emit(c, &format!("capital:{t}"), "本金上限", t, &change)?;
         }
         db::put(c, "heartbeat", &now())?;
+        db::put(c, "started", &now())?;
         db::put(c, "feed", &feed)?;
+        match &nodes {
+            Some(n) => db::put(c, "nodes", n)?,
+            None => {
+                c.execute("DELETE FROM kv WHERE key='nodes'", [])?;
+            }
+        }
         c.execute(
             "DELETE FROM kv WHERE key LIKE 'health:%' OR key LIKE 'why:%' OR key LIKE 'outage:%'",
             [],
@@ -209,25 +245,27 @@ async fn serve(
                 "机器人启动",
                 t,
                 &format!(
-                    "模式 {label}，数据源 {feed}，{} 个初始钱包，信号组 {signals} 个。",
-                    w.seeds().len()
+                    "模式 {label}，数据源 {feed}，{} 个初始钱包，信号组 {signals} 个，版本 {}。",
+                    w.seeds().len(),
+                    check::version()
                 ),
             )?;
         }
         Ok(())
     })?;
     println!(
-        "{label} | {feed} | {} 钱包 | {signals} 个信号账号 | Telegram {}",
+        "{label} | {feed} | {} 钱包 | {signals} 个信号账号 | Telegram {} | 版本 {}",
         w.seeds().len(),
         if bot.enabled() {
             "已启用"
         } else {
             "仅预览"
-        }
+        },
+        check::version()
     );
     let result = tokio::select! {
         res=shutdown()=>res,
-        res=heartbeat(path)=>res,
+        res=heartbeat(path,daily)=>res,
         res=bot.run_sender(path)=>res,
         res=bot.run_commands(path),if bot.polls()=>res,
         res=async{match &service{Some(net)=>net.run().await,None=>std::future::pending().await}}=>res
@@ -373,6 +411,8 @@ async fn main() -> Result<()> {
         #[cfg(feature = "exchange")]
         if let Some(wallet) = executor.as_deref() {
             let mut report = net::exchange::check(&cfg, &w, wallet).await?;
+            let settings = Bot::load(&cfg).and_then(|_| check::daily_at(&cfg));
+            check::refuse_settings(&mut report, settings.map(drop));
             report["signals"] = json!(w.live_allowlist.len());
             // With the amounts, so that an edited risk file can be checked before start.
             report["limits"] = json!({
@@ -464,6 +504,17 @@ async fn main() -> Result<()> {
             print(status(&c, &cfg, &w)?)
         }
         Command::Status => print(status(&c, &cfg, &w)?),
+        Command::Report | Command::Decisions | Command::Orders => {
+            // One snapshot, while the service keeps writing.
+            let tx = c.transaction()?;
+            let page = match command {
+                Command::Decisions => check::decisions(&tx, &cfg, &w, now())?,
+                Command::Orders => check::orders(&tx, &cfg, &w, now())?,
+                _ => check::text(&tx, &cfg, &w, now())?,
+            };
+            println!("{page}");
+            Ok(())
+        }
         Command::Latency { seconds } => {
             let http = ReadClients::load()?;
             println!("测速中，约需 {} 秒……", seconds + 5);

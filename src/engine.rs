@@ -13,6 +13,14 @@ use std::{
     time::Instant,
 };
 
+/// Fills of watched accounts in markets nobody follows, today, for the full check.
+#[derive(Serialize, Deserialize)]
+struct Elsewhere {
+    day: i64,
+    count: u64,
+    last: i64,
+    wallet: String,
+}
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Target {
     up: Amount,
@@ -158,6 +166,30 @@ impl Engine {
             return Ok(());
         }
         let wallet = log.owner()?;
+        // Only shown, so a value that does not read starts over instead of failing the block.
+        let at = log.time().unwrap_or(observed);
+        let day = beijing_day(at);
+        let mut seen = db::get::<Elsewhere>(c, "elsewhere")
+            .ok()
+            .flatten()
+            .unwrap_or(Elsewhere {
+                day,
+                count: 0,
+                last: 0,
+                wallet: String::new(),
+            });
+        if day > seen.day {
+            seen.day = day;
+            seen.count = 0;
+        }
+        if day == seen.day {
+            seen.count = seen.count.saturating_add(1);
+        }
+        if at >= seen.last {
+            seen.last = at;
+            seen.wallet.clone_from(&wallet);
+        }
+        db::put(c, "elsewhere", &seen)?;
         let first = format!("first:{wallet}");
         if self.cfg.telegram_notify_first_fill
             && !self.cfg.own.contains(&wallet)

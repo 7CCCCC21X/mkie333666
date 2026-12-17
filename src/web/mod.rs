@@ -13,7 +13,7 @@ use crate::{
     report,
     risk::{self, Refused, Risk},
     telegram,
-    units::{Amount, now},
+    units::{Amount, clip, now},
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -534,22 +534,38 @@ async fn body(req: Request<Incoming>) -> Result<Bytes, Reply> {
         Err(_) => Err(error(StatusCode::REQUEST_TIMEOUT, "请求超时")),
     }
 }
-/// A control request must come from the console page itself, as JSON. Browsers send Origin
-/// with every POST and Sec-Fetch-Site where supported. Scripts without them still need the token.
+/// A control request must come from the console page itself, as JSON. Current browsers send
+/// Sec-Fetch-Site, which no page can set, and "same-origin" means the page that sent the
+/// request has the console's own address. A proxy in front may pass on another Host than
+/// the one in the address bar (Cloud Shell's web preview does), so Origin is compared with
+/// Host only for older browsers without Sec-Fetch-Site. Scripts send neither and still need
+/// the token.
 fn foreign(h: &HeaderMap) -> Option<Reply> {
+    let site = single(h, &HeaderName::from_static("sec-fetch-site"));
+    let origin = single(h, &header::ORIGIN);
     let host = single(h, &header::HOST).ok().flatten().unwrap_or_default();
-    let origin = match single(h, &header::ORIGIN) {
-        Ok(None) => true,
-        Ok(Some(o)) => o == format!("http://{host}") || o == format!("https://{host}"),
-        Err(()) => false,
+    let refused = match (site, origin) {
+        // A repeated header could have been read differently by a proxy in front.
+        (Err(()), _) | (_, Err(())) => Some("请求头重复".to_owned()),
+        (Ok(Some(s)), _) => (!matches!(s, "same-origin" | "none"))
+            .then(|| format!("浏览器标明请求来自其他网页：{}", clip(s, 32))),
+        (Ok(None), Ok(Some(o))) => {
+            (o != format!("http://{host}") && o != format!("https://{host}")).then(|| {
+                format!(
+                    "来源 {} 与访问地址 {} 不一致",
+                    clip(o, 120),
+                    clip(host, 120)
+                )
+            })
+        }
+        (Ok(None), Ok(None)) => None,
     };
-    let site = match single(h, &HeaderName::from_static("sec-fetch-site")) {
-        Ok(None) => true,
-        Ok(Some(s)) => matches!(s, "same-origin" | "none"),
-        Err(()) => false,
-    };
-    if !origin || !site {
-        return Some(error(StatusCode::FORBIDDEN, "只接受来自本控制台页面的操作"));
+    if let Some(why) = refused {
+        eprintln!("网页控制台拒绝了一个操作请求：{why}");
+        return Some(error(
+            StatusCode::FORBIDDEN,
+            &format!("只接受来自本控制台页面的操作（{why}）"),
+        ));
     }
     let json = matches!(single(h, &header::CONTENT_TYPE), Ok(Some(t))
         if t.split(';').next().is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json")));

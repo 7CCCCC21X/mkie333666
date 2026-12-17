@@ -231,6 +231,13 @@ struct LimitsChange {
     check: bool,
 }
 
+/// Turns automatic following of new associated accounts on or off.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AutoChange {
+    on: bool,
+}
+
 /// A change of the follow list and the watched accounts from the cluster page. With `check`,
 /// nothing is saved: the reply says what saving would do to each address.
 #[derive(Deserialize)]
@@ -409,6 +416,12 @@ impl App {
                 }
                 return self.follow(req).await;
             }
+            "/api/follow-auto" => {
+                if get {
+                    return Ok(not_allowed("POST"));
+                }
+                return self.follow_auto(req).await;
+            }
             _ => {
                 let action = match path.as_str() {
                     "/api/control/pause" => Control::Pause,
@@ -498,6 +511,31 @@ impl App {
         }
         let app = self.clone();
         match tokio::task::spawn_blocking(move || app.change_follow(&change)).await? {
+            Ok(view) => Ok(json_reply(StatusCode::OK, &view)),
+            Err(e) => match e.downcast_ref::<Refused>() {
+                Some(refused) => Ok(error(StatusCode::CONFLICT, &refused.0)),
+                None => Err(e),
+            },
+        }
+    }
+    /// Turns automatic following on or off. The reply is the cluster page.
+    async fn follow_auto(self: Arc<Self>, req: Request<Incoming>) -> Result<Reply> {
+        let body = match body(req, limit("/api/follow-auto")).await {
+            Ok(body) => body,
+            Err(reply) => return Ok(reply),
+        };
+        let Ok(change) = serde_json::from_slice::<AutoChange>(&body) else {
+            return Ok(error(StatusCode::BAD_REQUEST, "开关的格式不对"));
+        };
+        let app = self.clone();
+        let saved = tokio::task::spawn_blocking(move || {
+            let mut c = app.writer.lock().unwrap_or_else(PoisonError::into_inner);
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            follow::set_auto(&tx, change.on, now())?;
+            tx.commit()?;
+            report::watch(&c, &app.cfg, &app.w)
+        });
+        match saved.await? {
             Ok(view) => Ok(json_reply(StatusCode::OK, &view)),
             Err(e) => match e.downcast_ref::<Refused>() {
                 Some(refused) => Ok(error(StatusCode::CONFLICT, &refused.0)),

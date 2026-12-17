@@ -318,7 +318,7 @@
       ['心跳', o.heartbeat ? o.heartbeat + '（' + ago(o.now - o.heartbeat_ms) + '）' : '无'],
       ['最新确认区块', blockText(o.head) || '—'],
       ['Telegram', (o.telegram === 'enabled' ? '已启用发送' : '仅预览') + '；投递 ' + delivery(o.delivery)],
-      ['观察范围', '初始钱包 ' + o.wallets + '，跟单账号 ' + o.signals + '，图谱账号 ' + o.accounts + '，待复核 ' + o.candidates],
+      ['观察范围', '初始钱包 ' + o.wallets + '，跟单账号 ' + o.signals + (o.follow_auto ? '（新关联账号自动跟单）' : '') + '，图谱账号 ' + o.accounts + '，待复核 ' + o.candidates],
     ];
     if (o.live) {
       pairs.push(['执行钱包', address(o.executor)]);
@@ -584,6 +584,14 @@
       : '机器人换上新版本后，才能在这里修改跟单名单和导入地址（' + (w.live ? '实盘：sudo bash live.sh start' : '重启模拟盘') + '）。';
     $('w-follow').textContent = '跟单 ' + w.follow_count + ' 个';
     $('import-check').disabled = !edit;
+    const auto = !!w.follow_auto;
+    put('auto-state', chip(auto ? 'good' : 'neutral', auto ? '已打开' : '已关闭'));
+    $('auto-note').textContent = '打开后，机器人核实的新关联账号（资金来自观察账号，并且已是 Predict 账号）会自动加入跟单'
+      + (w.live ? '，满足跟单条件时用执行钱包的真钱下单' : '')
+      + '。每加入一个都发 Telegram 提醒，可以在下面的表格里取消。只对打开后核实的账号生效，打开前已经在观察的账号不变；待复核地址要等核实后才会加入。';
+    $('auto-toggle').textContent = auto ? '关闭自动跟单' : '打开自动跟单';
+    $('auto-toggle').className = auto ? '' : 'primary';
+    $('auto-toggle').disabled = !edit;
     const followed = w.live ? '实盘跟单' : '模拟跟单';
     // Followed first, then named before unnamed.
     const accounts = [...w.accounts].sort((a, b) => Number(b.follow) - Number(a.follow)
@@ -698,6 +706,41 @@
       }
     });
   }
+
+  $('auto-toggle').addEventListener('click', async () => {
+    if (!watchView || !editable()) return;
+    const on = !watchView.follow_auto;
+    const live = !!watchView.live;
+    const ok = await confirmed(on ? {
+      title: live ? '打开实盘自动跟单？' : '打开自动跟单？',
+      text: [
+        '打开后，机器人核实的新关联账号会自动加入跟单' + (live ? '，满足跟单条件时用执行钱包的真钱下单' : '') + '。',
+        '资金往来不能证明是同一个人，可能跟到不相关的账号。单笔、单个市场和每天的亏损仍受资金参数限制。',
+        '每自动加入一个账号都发 Telegram 提醒，可以在“观察账号”表里取消跟单。只对打开后核实的账号生效。',
+      ].join('\n'),
+      ok: '打开自动跟单',
+      danger: live,
+    } : {
+      title: '关闭自动跟单？',
+      text: '关闭后，新发现的账号只观察。已经自动加入的账号继续跟单，需要时在“观察账号”表里取消。',
+      ok: '关闭自动跟单',
+    });
+    if (!ok) return;
+    const button = $('auto-toggle');
+    button.disabled = true;
+    try {
+      const view = await api('/api/follow-auto', 'POST', { on });
+      drawn.delete('watch');
+      if (tab === 'watch') renderWatch(view);
+      flash(on ? '已打开新关联账号自动跟单' : '已关闭新关联账号自动跟单', 'ok');
+      refresh();
+    } catch (err) {
+      if (err instanceof AuthError) return logout('令牌已失效，请重新输入');
+      flash(err.message, 'bad');
+    } finally {
+      button.disabled = !editable();
+    }
+  });
 
   // ---------- import ----------
   const STATE = { new: '新地址', candidate: '待复核地址', account: '已在观察', invalid: '地址无效' };

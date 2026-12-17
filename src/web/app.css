@@ -168,6 +168,7 @@ main.stale { opacity: 0.55; }
 .tab { display: grid; gap: 16px; }
 .intro { display: grid; gap: 4px; margin: 12px 0; }
 .intro p { margin: 0; }
+.auto-note { margin: 0; }
 
 /* Cards, tiles, grids */
 .card {

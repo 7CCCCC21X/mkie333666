@@ -354,3 +354,94 @@ fn an_old_bot_and_a_long_list_are_refused() -> Result<()> {
     assert_eq!(stored(&c)?.map(|l| l.len()), Some(MOST));
     Ok(())
 }
+
+#[test]
+fn new_associated_accounts_are_followed_only_while_automatic_following_is_on() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let c = db::memory()?;
+    let leader = w.accounts[0].address.clone();
+    // The bot confirms a pending address as the review does once Predict knows it.
+    let confirm = |a: &str| -> Result<String> {
+        pending(&c, &w, a, &leader)?;
+        let mut g = Graph::load(&c, &w)?;
+        assert!(g.confirm(&c, &cfg, a, "alt", None, T)?);
+        g.save(&c)?;
+        alerts(&c, "新关联账号")?.pop().context("新关联账号")
+    };
+
+    // An old bot cannot turn it on: it would never follow anyone.
+    let refused = set_auto(&c, true, T).unwrap_err();
+    assert!(refused.downcast_ref::<Refused>().is_some(), "{refused}");
+    adopt(&c, &cfg, &w, &configured(&cfg, &w, false), T)?;
+
+    // Off by default: the account is watched only.
+    assert!(!auto(&c)?);
+    let off = confirm(&addr(0x51))?;
+    assert!(
+        off.contains("仅观察") && !off.contains("跟单，现在"),
+        "{off}"
+    );
+    assert_eq!(has(&c, &addr(0x51))?, Some(false));
+
+    // On: the next new account joins the list, the alert says so, and it is audited.
+    set_auto(&c, true, T)?;
+    assert!(auto(&c)?);
+    let switched = alerts(&c, CHANGED)?.pop().context("开关提醒")?;
+    assert!(switched.contains("新关联账号自动跟单已打开"), "{switched}");
+    let again = set_auto(&c, true, T).unwrap_err();
+    assert_eq!(
+        again.downcast_ref::<Refused>().map(|r| r.0.as_str()),
+        Some("已经是打开的")
+    );
+    let on = confirm(&addr(0x52))?;
+    assert!(on.contains("模拟跟单"), "{on}");
+    assert!(
+        on.contains("已按控制台的设置自动加入跟单，现在跟单 13 个账号"),
+        "{on}"
+    );
+    assert_eq!(has(&c, &addr(0x52))?, Some(true));
+    let audit: String = c.query_row(
+        "SELECT data FROM audit WHERE kind='follow' ORDER BY rowid DESC LIMIT 1",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(
+        audit.contains("\"auto\"") && audit.contains(&addr(0x52)),
+        "{audit}"
+    );
+    // The account it was before stays watched only.
+    assert_eq!(has(&c, &addr(0x51))?, Some(false));
+
+    // Never the wallet the bot trades with, which `own` does not name for a smart wallet.
+    db::put(&c, "executor", &addr(0x53))?;
+    let own = confirm(&addr(0x53))?;
+    assert!(
+        own.contains("没有自动加入跟单") && own.contains("仅观察"),
+        "{own}"
+    );
+    assert_eq!(has(&c, &addr(0x53))?, Some(false));
+
+    // A full list takes no more.
+    let full = (0..MOST as u32).map(|n| addr(0x1000 + n)).collect::<List>();
+    db::put(&c, IN_FORCE, &full)?;
+    let capped = confirm(&addr(0x54))?;
+    assert!(
+        capped.contains(&format!("跟单账号已满 {MOST} 个")),
+        "{capped}"
+    );
+    assert_eq!(has(&c, &addr(0x54))?, Some(false));
+
+    // Off again: the accounts it added stay followed, new ones are watched only.
+    db::put(&c, IN_FORCE, &BTreeSet::from([addr(0x52)]))?;
+    set_auto(&c, false, T)?;
+    let switched = alerts(&c, CHANGED)?.pop().context("开关提醒")?;
+    assert!(switched.contains("已关闭"), "{switched}");
+    let later = confirm(&addr(0x55))?;
+    assert!(
+        later.contains("仅观察") && !later.contains("自动加入"),
+        "{later}"
+    );
+    assert_eq!(has(&c, &addr(0x52))?, Some(true));
+    assert_eq!(has(&c, &addr(0x55))?, Some(false));
+    Ok(())
+}

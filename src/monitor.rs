@@ -267,11 +267,15 @@ impl Graph {
         if let Some(amount) = balance {
             self.balances.insert(a.into(), amount);
         }
-        let info = if self.balances.get(a).is_some_and(|n| *n > cfg.threshold) {
+        let mut info = if self.balances.get(a).is_some_and(|n| *n > cfg.threshold) {
             format!("{reason}，余额同时超过 {} U", cfg.threshold)
         } else {
             reason
         };
+        // Before the alert, which names whether the account is followed.
+        if let Some(line) = follow::discovered(db, cfg, a)? {
+            info = format!("{info}\n{line}");
+        }
         self.notify(db, a, "", time, true, &info)
     }
 }

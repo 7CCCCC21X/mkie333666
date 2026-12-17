@@ -1112,3 +1112,96 @@ fn host_names_and_shown_addresses() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn the_cluster_page_turns_automatic_following_on_and_off() -> Result<()> {
+    let s = Console::start(true).await?;
+    let cfg = Config::load("config.json")?;
+    let mut w = Watchlist::load("watchlist.json")?;
+    let on = json!({"on": true});
+    // A bot of an older version would never follow anyone automatically.
+    let a = s.post_json("/api/follow-auto", &on).await?;
+    assert_eq!(a.status, 409);
+    assert!(
+        a.body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("旧版本")
+    );
+    w.live_allowlist = vec![w.accounts[0].address.clone()];
+    let mut c = db::open(&s.path)?;
+    db::write(&mut c, |c| {
+        follow::adopt(c, &cfg, &w, &follow::configured(&cfg, &w, true), now())?;
+        Ok(())
+    })?;
+    let a = s.get("/api/watch", Some(TOKEN)).await?;
+    assert_eq!(a.body["follow_auto"], json!(false));
+
+    // Requests another site could make the browser send, and bodies the page never sends.
+    let body = on.to_string();
+    let host = s.host();
+    for (extra, status) in [
+        (
+            "Sec-Fetch-Site: cross-site\r\nContent-Type: application/json\r\n",
+            403,
+        ),
+        (
+            "Origin: http://attacker.example\r\nContent-Type: application/json\r\n",
+            403,
+        ),
+        ("Content-Type: text/plain\r\n", 415),
+    ] {
+        let head = format!(
+            "POST /api/follow-auto HTTP/1.1\r\nHost: {host}\r\n{extra}X-Console-Token: {TOKEN}\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        assert_eq!(s.send(&head, &body).await?.status, status, "{extra:?}");
+    }
+    let head = format!(
+        "POST /api/follow-auto HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    assert_eq!(s.send(&head, &body).await?.status, 401);
+    let a = s.get("/api/follow-auto", Some(TOKEN)).await?;
+    assert_eq!((a.status, a.header("allow")), (405, Some("POST")));
+    for bad in [
+        json!({}),
+        json!({"on": "yes"}),
+        json!({"on": true, "follow": true}),
+    ] {
+        let a = s.post_json("/api/follow-auto", &bad).await?;
+        assert_eq!(a.status, 400, "{bad}");
+    }
+    assert!(!follow::auto(&c)?);
+    assert!(s.alerts(follow::CHANGED)?.is_empty());
+
+    // On: the page, the overview and Telegram say so. The live ledger warns of real money.
+    let a = s.post_json("/api/follow-auto", &on).await?;
+    assert_eq!(a.status, 200, "{}", a.body);
+    assert_eq!(a.body["follow_auto"], json!(true));
+    let overview = s.get("/api/overview", Some(TOKEN)).await?;
+    assert_eq!(overview.body["follow_auto"], json!(true));
+    let sent = s.alerts(follow::CHANGED)?;
+    assert_eq!(sent.len(), 1);
+    assert!(
+        sent[0].contains("新关联账号自动跟单已打开") && sent[0].contains("真钱"),
+        "{}",
+        sent[0]
+    );
+    // Twice is refused, so that a second open page learns it is on already.
+    let a = s.post_json("/api/follow-auto", &on).await?;
+    assert_eq!(
+        (a.status, a.body["error"].as_str()),
+        (409, Some("已经是打开的"))
+    );
+    let a = s
+        .post_json("/api/follow-auto", &json!({"on": false}))
+        .await?;
+    assert_eq!(a.status, 200, "{}", a.body);
+    assert_eq!(a.body["follow_auto"], json!(false));
+    assert!(!follow::auto(&c)?);
+    let sent = s.alerts(follow::CHANGED)?;
+    assert_eq!(sent.len(), 2);
+    assert!(sent[1].contains("已关闭"), "{}", sent[1]);
+    Ok(())
+}

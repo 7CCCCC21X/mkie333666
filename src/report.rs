@@ -40,7 +40,7 @@ pub fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
         "wallet_ready":db::flag(c,"wallet_ready")?,"feed":db::get::<String>(c,"feed")?,
         "running":db::running(c,now())?,
         "heartbeat":beat.filter(|t|*t>0).map(bjt),"head":db::get::<Value>(c,"head")?,
-        "wallets":w.seeds().len(),"signals":follow::list(c,cfg,w)?.len(),"accounts":g.accounts.len(),"candidates":g.candidates.len(),
+        "wallets":w.seeds().len(),"signals":follow::list(c,cfg,w)?.len(),"follow_auto":follow::auto(c)?,"accounts":g.accounts.len(),"candidates":g.candidates.len(),
         "paused":db::flag(c,"pause")?,"emergency":db::flag(c,"emergency")?,"reorg":db::flag(c,"reorg")?,
         "pending":db::pending(c,None)?,"portfolio":Portfolio::load(c,cfg,now())?,
         "telegram":if db::get::<Vec<i64>>(c,"routes")?.is_some_and(|v|!v.is_empty()){"enabled"}else{"preview"},
@@ -222,7 +222,7 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
         external.insert(a, json!(v));
     }
     Ok(json!({
-        "live":live,"follow_count":followed.len(),"follow_editable":follow::editable(c)?,"most_items":follow::MOST_ITEMS,"name_chars":follow::NAME,
+        "live":live,"follow_count":followed.len(),"follow_editable":follow::editable(c)?,"follow_auto":follow::auto(c)?,"most_items":follow::MOST_ITEMS,"name_chars":follow::NAME,
         "accounts":accounts,"candidates":candidates,"external_above":external,
         "public":g.public.len(),"contracts":g.contracts.len(),"paths":g.paths.len(),
         "threshold":cfg.threshold,"head":db::get::<Value>(c,"head")?,

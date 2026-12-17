@@ -8,6 +8,9 @@
 //! At start, a configured list that differs from the one of the last start applies as a
 //! difference: accounts it adds are followed and accounts it drops are not. The console's own
 //! changes stay.
+//!
+//! With automatic following turned on from the console, a new associated account joins the
+//! list as soon as the bot confirms it. It is off until turned on.
 use crate::{
     config::{Account, Config, EXCHANGES, EXCLUDED, Watchlist},
     db,
@@ -25,6 +28,8 @@ use std::collections::BTreeSet;
 pub const IN_FORCE: &str = "follow";
 /// The configured list at the last start.
 const CONFIGURED: &str = "follow_config";
+/// Whether new associated accounts are followed once confirmed.
+const AUTO: &str = "follow_auto";
 /// Where versions before the follow list kept the live list. Nothing reads it any more.
 const LEGACY: &str = "live_allowlist";
 /// The alert kind of a change of whom the bot follows.
@@ -39,6 +44,8 @@ pub const MOST_ITEMS: usize = 50;
 pub const NAME: usize = 32;
 /// The group of an account added on the console.
 pub const MANUAL: &str = "manual";
+/// Why the console cannot change the list yet.
+const OLD: &str = "机器人还在用旧版本，改了也不会生效。请先重启换上新版本（实盘：sudo bash live.sh start），再在这里修改";
 
 pub type List = BTreeSet<String>;
 
@@ -80,6 +87,81 @@ pub fn has(c: &Connection, a: &str) -> Result<Option<bool>> {
 /// would ignore a change.
 pub fn editable(c: &Connection) -> Result<bool> {
     Ok(db::get::<List>(c, CONFIGURED)?.is_some())
+}
+/// Whether the bot follows the new associated accounts it confirms.
+pub fn auto(c: &Connection) -> Result<bool> {
+    Ok(db::get::<bool>(c, AUTO)?.unwrap_or(false))
+}
+/// Turns automatic following on or off from the web console, with an alert and an audit.
+pub fn set_auto(c: &Connection, on: bool, time: i64) -> Result<()> {
+    if !editable(c)? {
+        bail!(Refused(OLD.into()));
+    }
+    if auto(c)? == on {
+        bail!(Refused(
+            if on {
+                "已经是打开的"
+            } else {
+                "已经是关闭的"
+            }
+            .into()
+        ));
+    }
+    db::put(c, AUTO, &on)?;
+    db::audit(c, "follow_auto", json!({"by": "web", "on": on}))?;
+    let text = if on {
+        let money = if db::flag(c, "live")? {
+            "，满足跟单条件时用执行钱包的真钱下单"
+        } else {
+            ""
+        };
+        format!(
+            "来自网页控制台：新关联账号自动跟单已打开\n机器人核实的新关联账号会自动加入跟单{money}。每加入一个都会提醒，可在控制台“集群”页取消"
+        )
+    } else {
+        "来自网页控制台：新关联账号自动跟单已关闭\n新发现的账号只观察。已经自动加入的账号继续跟单"
+            .into()
+    };
+    db::emit(c, &alert_id(c), CHANGED, time, &text).map(|_| ())
+}
+/// A new associated account the bot has just confirmed. With automatic following on, it joins
+/// the list in force. Returns a line for its alert: what was done, or why not.
+pub fn discovered(c: &Connection, cfg: &Config, a: &str) -> Result<Option<String>> {
+    if !auto(c)? {
+        return Ok(None);
+    }
+    // An old ledger has no list to add to.
+    let Some(mut list) = stored(c)? else {
+        return Ok(None);
+    };
+    if list.contains(a) {
+        return Ok(None);
+    }
+    // A Predict smart wallet that executes is not among `own`, only its signer is.
+    if db::get::<String>(c, "executor")?.as_deref() == Some(a)
+        || !permitted(cfg, a)
+        || EXCHANGES.contains(&a)
+        || EXCLUDED.contains(&a)
+    {
+        return Ok(Some(
+            "这是本机器人自己的钱包或排除的地址，没有自动加入跟单".into(),
+        ));
+    }
+    if list.len() >= MOST {
+        return Ok(Some(format!("跟单账号已满 {MOST} 个，没有自动加入跟单")));
+    }
+    let before = list.clone();
+    list.insert(a.to_owned());
+    db::put(c, IN_FORCE, &list)?;
+    db::audit(
+        c,
+        "follow",
+        json!({"by": "auto", "address": a, "from": before, "to": list}),
+    )?;
+    Ok(Some(format!(
+        "已按控制台的设置自动加入跟单，现在跟单 {} 个账号。不想跟可在控制台“集群”页取消",
+        list.len()
+    )))
 }
 
 /// The list a start with `configured` puts in force: the configured one on a first start,
@@ -356,10 +438,7 @@ pub fn change(
     time: i64,
 ) -> Result<Vec<String>> {
     if !editable(c)? {
-        bail!(Refused(
-            "机器人还在用旧版本，改了也不会生效。请先重启换上新版本（实盘：sudo bash live.sh start），再在这里修改"
-                .into()
-        ));
+        bail!(Refused(OLD.into()));
     }
     let p = plan(c, cfg, w, items)?;
     let refusals = p

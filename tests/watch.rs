@@ -43,17 +43,24 @@ fn strict_crossing_tx_aggregation_and_redelivery_after_clear() -> Result<()> {
     let mut y = transfer(2, a, &wallet(1), "25");
     y.tx = x.tx.clone();
     assert!(tracker.transaction(&c, &mut g, &[x, y], None)?.is_empty());
-    for (i, n, deposit, cross) in [
-        (3, "0.000000000000000001", true, 1),
-        (4, "20", true, 0),
-        (5, "1020.000000000000000001", false, 0),
-        (6, "1001", true, 1),
+    // Crossing again after a dip is reported on the next Beijing day only.
+    const DAY: i64 = 86_400_000;
+    for (i, n, deposit, day, cross) in [
+        (3, "0.000000000000000001", true, 0, 1),
+        (4, "20", true, 0, 0),
+        (5, "1020.000000000000000001", false, 0, 0),
+        (6, "1001", true, 0, 0),
+        (7, "1", false, 0, 0),
+        (8, "1", true, 1, 1),
+        (9, "1", false, 1, 0),
+        (10, "1", true, 1, 0),
     ] {
-        let t = if deposit {
+        let mut t = if deposit {
             transfer(i, &wallet(1), a, n)
         } else {
             transfer(i, a, &wallet(1), n)
         };
+        t.time += day * DAY;
         let count = db::write(&mut c, |c| {
             tracker.transaction(c, &mut g, std::slice::from_ref(&t), None)
         })?
@@ -63,6 +70,20 @@ fn strict_crossing_tx_aggregation_and_redelivery_after_clear() -> Result<()> {
     }
     assert_eq!(db::notifications(&c)?["queued"], 2);
     assert_eq!(g.balances[a], "1001".parse()?);
+    // A late report of the first day, after a gap, is not sent any more.
+    let mut late = transfer(11, a, &wallet(1), "1");
+    tracker.transaction(&c, &mut g, &[late.clone()], None)?;
+    late = transfer(12, &wallet(1), a, "1");
+    assert!(tracker.transaction(&c, &mut g, &[late], None)?.is_empty());
+    let body: String = c.query_row(
+        "SELECT body FROM alerts WHERE kind='余额超线' ORDER BY created_ms DESC LIMIT 1",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(
+        body.ends_with("\n同一账号每天只提醒第一次超线（北京时间）"),
+        "{body}"
+    );
     Ok(())
 }
 #[test]

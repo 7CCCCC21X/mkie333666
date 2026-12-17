@@ -10,6 +10,7 @@ use crate::{
     orders::{Intent, Portfolio},
     protocol::{MIN_SHARES, Side},
     report,
+    risk::Risk,
     units::{Amount, ONE, SCALE, ZERO, beijing_day, bjt, clip},
 };
 use anyhow::{Result, bail};
@@ -156,6 +157,8 @@ pub fn snapshot(
 
 /// The report for `t`, in plain text.
 pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<String> {
+    // The money limits in force, which the web console can change.
+    let cfg = &Risk::config(c, cfg)?;
     let live = db::flag(c, "live")?;
     let g = Graph::load(c, w)?;
     let names = Names::new(&g);
@@ -795,6 +798,8 @@ fn side_dir(side: &str, dir: &str) -> String {
 /// first, and whether each was followed or why not. Fills caught up after a gap are
 /// only counted: a restart can add hundreds of them at once.
 pub fn decisions(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<String> {
+    // The money limits in force, which the web console can change.
+    let cfg = &Risk::config(c, cfg)?;
     let names = Names::new(&Graph::load(c, w)?);
     let mut s = String::from("最近决策（新的在上）\n");
     let mut q = c.prepare_cached(
@@ -854,6 +859,8 @@ pub fn decisions(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<
 
 /// 订单持仓: money, open positions and the newest orders with their results.
 pub fn orders(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<String> {
+    // The money limits in force, which the web console can change.
+    let cfg = &Risk::config(c, cfg)?;
     let live = db::flag(c, "live")?;
     let names = Names::new(&Graph::load(c, w)?);
     let pf = Portfolio::load(c, cfg, t)?;
@@ -1196,6 +1203,40 @@ mod tests {
             w.live_allowlist.len()
         );
         assert_eq!(text(&c, &cfg, &w, T)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn the_pages_show_the_limits_in_force() -> Result<()> {
+        let (mut c, cfg, w) = ledger(true)?;
+        healthy(&c)?;
+        db::write(&mut c, |c| {
+            crate::risk::adopt(c, &cfg, T)?;
+            let base = Risk::of(&cfg);
+            let new = Risk {
+                capital: a("120"),
+                fixed: a("8"),
+                max_order: a("8"),
+                max_market: a("16"),
+                max_markets: 2,
+                loss: a("30"),
+                ..base.clone()
+            };
+            crate::risk::change(c, &cfg, &base, &new, T)
+        })?;
+        let report = text(&c, &cfg, &w, T)?;
+        for line in [
+            "\n策略本金 120 U，现金 120 U，持仓成本 0 U\n",
+            "\n今日已实现亏损 0 / 30 U\n",
+            "\n每单固定 8 U；单个市场最多 16 U，同时最多 2 个市场\n",
+            "\n下一单：额度够，可以开（亏损额度还剩 30 U）\n",
+        ] {
+            assert!(report.contains(line), "{line}\n{report}");
+        }
+        assert!(
+            orders(&c, &cfg, &w, T)?
+                .starts_with("订单持仓\n策略现金 120 U，持仓成本 0 U，今日已实现亏损 0 / 30 U\n")
+        );
         Ok(())
     }
 

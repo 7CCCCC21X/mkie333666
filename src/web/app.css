@@ -296,3 +296,17 @@ h3 { font-size: 13px; margin: 6px 0 0; font-weight: 600; color: var(--ink-2); }
 .notes code { color: var(--ink); }
 .howto { margin: 0; display: grid; gap: 6px; }
 .howto p { margin: 0; }
+
+/* Money limits form */
+.limits-form { display: grid; gap: 10px; border-top: 1px solid var(--grid); padding-top: 12px; }
+.limits-form p { margin: 0; }
+.field-row { display: grid; grid-template-columns: 7.5em minmax(0, 1fr); align-items: center; gap: 2px 12px; }
+.field-row > label { color: var(--ink-2); }
+.field { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.field input, .field select { width: 12em; max-width: 100%; }
+.field .unit { color: var(--ink-2); font-size: 13px; }
+.field-row .hint { grid-column: 2; color: var(--ink-2); font-size: 12px; }
+.field-row input[aria-invalid="true"] { border-color: var(--critical); }
+.form-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+.kv .was { color: var(--ink-2); font-size: 12px; margin-left: 6px; }
+#confirm-text { white-space: pre-line; }

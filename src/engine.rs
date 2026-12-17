@@ -3,6 +3,7 @@ use crate::{
     db, matches,
     orders::{self, Intent, Portfolio, Status},
     protocol::{Book, Direction, Fill, Log, MIN_SHARES, Market, Side},
+    risk::Risk,
     units::*,
 };
 use anyhow::{Result, ensure};
@@ -553,6 +554,8 @@ impl Engine {
             if votes.len() < cfg.confirmations {
                 return Ok(Decision::skip("等待同向确认"));
             }
+            // The console can change these at any time. Few fills get this far.
+            let risk = Risk::load(c, cfg)?;
             portfolio = Portfolio::load(c, cfg, time)?;
             let existing = portfolio.positions.get(&m.id);
             if let Some(p) = existing {
@@ -563,13 +566,8 @@ impl Engine {
                     return Ok(Decision::skip("旧仓未确认平仓"));
                 }
             }
-            let budget = if cfg.ratio > ZERO {
-                total.cost(cfg.ratio)?
-            } else {
-                cfg.fixed
-            }
-            .min(cfg.max_order);
-            if !portfolio.can_open(cfg, &m.id, budget)? {
+            let budget = risk.budget(total)?;
+            if !portfolio.can_open(&risk, &m.id, budget)? {
                 return Ok(Decision::skip("资金或风控限额"));
             }
             let limit = cfg.max_price.min(vwap.plus(cfg.chase)?);

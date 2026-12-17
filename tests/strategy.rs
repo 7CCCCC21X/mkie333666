@@ -13,6 +13,7 @@ use predict_cluster::{
         keccak, mark,
     },
     replay::Simulation,
+    risk::{self, Refused, Risk},
     units::{Amount, CLOCK_SKEW_MS, ONE, ZERO, beijing_day},
 };
 use rusqlite::Connection;
@@ -205,30 +206,234 @@ fn an_account_taken_off_the_list_is_still_followed_out_of_our_position() -> Resu
     assert_eq!(s.apply(s.f(6, 0, U, Buy, "1000"))?, "仅观察");
     Ok(())
 }
+/// A start, which puts the configured limits in force when they changed.
+fn start(s: &mut Sim) -> Result<Option<String>> {
+    let (cfg, t) = (s.e.cfg.clone(), s.t);
+    db::write(&mut s.c, |c| risk::adopt(c, &cfg, t))
+}
+/// A change from the web console, based on the limits in force.
+fn console(s: &mut Sim, edit: impl FnOnce(&mut Risk)) -> Result<Vec<String>> {
+    let base = Risk::load(&s.c, &s.e.cfg)?;
+    let mut new = base.clone();
+    edit(&mut new);
+    let (cfg, t) = (s.e.cfg.clone(), s.t);
+    db::write(&mut s.c, |c| risk::change(c, &cfg, &base, &new, t))
+}
+fn refusal(e: anyhow::Error) -> String {
+    e.downcast_ref::<Refused>()
+        .map(|r| r.0.clone())
+        .unwrap_or_else(|| panic!("not a refusal: {e:#}"))
+}
+fn changes_alerted(s: &Sim) -> Result<Vec<String>> {
+    let mut q =
+        s.c.prepare("SELECT body FROM alerts WHERE kind=? ORDER BY rowid")?;
+    let rows = q
+        .query_map([risk::CHANGED], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    Ok(rows)
+}
 #[test]
 fn a_changed_capital_moves_the_cash_and_cannot_drop_below_open_positions() -> Result<()> {
     let mut s = Sim::new()?;
-    let start = s.e.cfg.cash;
-    assert_eq!(Portfolio::adopt_capital(&s.c, &s.e.cfg, s.t)?, None);
+    let start_cash = s.e.cfg.cash;
+    assert_eq!(start(&mut s)?, None);
     assert_eq!(s.apply(s.f(1, 0, U, Buy, "1000"))?, "BUY");
     let p = s.p()?;
-    let used = start.minus(p.cash)?;
+    let used = start_cash.minus(p.cash)?;
     assert!(used > ZERO);
-    // Raised by 10: ten more to spend.
-    s.e.cfg.cash = start.plus(a("10"))?;
-    assert!(Portfolio::adopt_capital(&s.c, &s.e.cfg, s.t)?.is_some());
+    // Configured 10 higher: ten more to spend after the restart.
+    s.e.cfg.cash = start_cash.plus(a("10"))?;
+    let text = start(&mut s)?.unwrap();
+    assert!(text.contains("策略本金：100 → 110 U"), "{text}");
     assert_eq!(s.p()?.cash, p.cash.plus(a("10"))?);
-    assert_eq!(Portfolio::adopt_capital(&s.c, &s.e.cfg, s.t)?, None);
+    assert_eq!(start(&mut s)?, None);
     // Lowered to exactly what the position uses: nothing left to spend.
     s.e.cfg.cash = used;
-    assert!(Portfolio::adopt_capital(&s.c, &s.e.cfg, s.t)?.is_some());
+    assert!(start(&mut s)?.is_some());
     assert_eq!(s.p()?.cash, ZERO);
-    // Lower than that is refused and changes nothing.
+    // Lower than that is refused, changes nothing and stops the start.
     s.e.cfg.cash = used.minus(a("0.01"))?;
-    let err = Portfolio::adopt_capital(&s.c, &s.e.cfg, s.t).unwrap_err();
-    assert!(err.to_string().contains("持仓还占用着这部分资金"), "{err}");
+    let err = start(&mut s).unwrap_err();
+    assert!(refusal(err).contains("持仓还占用着这部分资金"));
     assert_eq!(s.p()?.cash, ZERO);
     assert_eq!(db::get::<Amount>(&s.c, "capital")?, Some(used));
+    assert_eq!(Risk::load(&s.c, &s.e.cfg)?.capital, used);
+    // The refused start left the configuration of the last good start in place.
+    s.e.cfg.cash = used;
+    assert_eq!(start(&mut s)?, None);
+    // The console moves the cash the same way.
+    console(&mut s, |r| r.capital = used.plus(a("4")).unwrap())?;
+    assert_eq!(s.p()?.cash, a("4"));
+    // Smaller entries, so that only the money in the position stands in the way.
+    let err = console(&mut s, |r| {
+        r.capital = used.minus(a("0.01")).unwrap();
+        (r.fixed, r.max_order) = (a("1"), a("1"));
+    })
+    .unwrap_err();
+    assert!(refusal(err).contains("持仓还占用着这部分资金"));
+    assert_eq!(s.p()?.cash, a("4"));
+    Ok(())
+}
+#[test]
+fn a_ledger_from_before_the_console_keeps_its_capital_and_cash() -> Result<()> {
+    let mut s = Sim::new()?;
+    // An older version stored only the capital its cash was set to.
+    db::put(&s.c, "capital", &a("80"))?;
+    assert_eq!(s.p()?.cash, a("80"));
+    let text = start(&mut s)?.unwrap();
+    assert_eq!(
+        text,
+        "config.json 有改动，启动时按其生效：\n策略本金：80 → 100 U\n策略现金：80 → 100 U"
+    );
+    assert_eq!(s.p()?.cash, a("100"));
+    // Nothing booked yet: a console change of the capital is the cash at once.
+    console(&mut s, |r| r.capital = a("150"))?;
+    assert_eq!(s.p()?.cash, a("150"));
+    Ok(())
+}
+#[test]
+fn console_limits_apply_from_the_next_decision_until_the_configuration_changes() -> Result<()> {
+    let mut s = Sim::new()?;
+    // Before a start of this version, a change would never reach the bot.
+    let err = console(&mut s, |r| r.loss = a("25")).unwrap_err();
+    assert!(refusal(err).contains("旧版本"));
+    assert_eq!(start(&mut s)?, None);
+    let lines = console(&mut s, |r| {
+        r.fixed = a("8");
+        r.max_order = a("8");
+        r.max_market = a("16");
+    })?;
+    assert_eq!(
+        lines,
+        [
+            "每单金额：5 U → 8 U",
+            "单笔上限：5 → 8 U",
+            "每期累计买入：10 → 16 U"
+        ]
+    );
+    let alerts = changes_alerted(&s)?;
+    assert_eq!(alerts.len(), 1);
+    assert!(
+        alerts[0].contains("\n来自网页控制台，下一笔决策起生效\n每单金额：5 U → 8 U\n"),
+        "{}",
+        alerts[0]
+    );
+    assert_eq!(s.apply(s.f(1, 0, U, Buy, "1000"))?, "BUY");
+    let hash: String =
+        s.c.query_row("SELECT hash FROM intents", [], |r| r.get(0))?;
+    assert_eq!(Intent::by_hash(&s.c, &hash)?.unwrap().requested, a("8"));
+    // A restart with the same configuration keeps the console's limits.
+    let console_limits = Risk::load(&s.c, &s.e.cfg)?;
+    assert_eq!(risk::next_start(&s.c, &s.e.cfg)?, console_limits);
+    assert_eq!(start(&mut s)?, None);
+    assert_eq!(Risk::load(&s.c, &s.e.cfg)?.max_order, a("8"));
+    // A changed configuration puts all of it in force and says what changed.
+    s.e.cfg.loss = a("30");
+    assert_eq!(risk::next_start(&s.c, &s.e.cfg)?, Risk::of(&s.e.cfg));
+    let text = start(&mut s)?.unwrap();
+    for part in [
+        "每单金额：8 U → 5 U",
+        "单笔上限：8 → 5 U",
+        "每期累计买入：16 → 10 U",
+        "亏损上限：20 → 30 U",
+    ] {
+        assert!(text.contains(part), "{text}");
+    }
+    assert_eq!(Risk::load(&s.c, &s.e.cfg)?, Risk::of(&s.e.cfg));
+    assert_eq!(changes_alerted(&s)?.len(), 2);
+    let audited: i64 =
+        s.c.query_row("SELECT count(*) FROM audit WHERE kind='risk'", [], |r| {
+            r.get(0)
+        })?;
+    assert_eq!(audited, 2);
+    Ok(())
+}
+#[test]
+fn a_ratio_set_on_the_console_sizes_entries_from_the_leaders_buy() -> Result<()> {
+    let mut s = Sim::new()?;
+    start(&mut s)?;
+    let lines = console(&mut s, |r| r.ratio = a("0.01"))?;
+    assert_eq!(lines, ["每单金额：5 U → 目标买入额 × 0.01"]);
+    // 1% of the leader's 500 U is 5 U; of 300 U more it would be 8, capped at 5.
+    let mut f = s.f(1, 0, U, Buy, "800");
+    f.cash = a("400");
+    assert_eq!(s.apply(f)?, "未首次跨线");
+    s.advance(100);
+    let mut f = s.f(2, 0, U, Buy, "400");
+    f.cash = a("200");
+    assert_eq!(s.apply(f)?, "BUY");
+    let hash: String =
+        s.c.query_row("SELECT hash FROM intents", [], |r| r.get(0))?;
+    // 1% of the 600 U that crossed the trigger, under the 5 U cap.
+    assert_eq!(Intent::by_hash(&s.c, &hash)?.unwrap().requested, a("5"));
+    Ok(())
+}
+#[test]
+fn the_console_refuses_limits_that_never_open_and_stale_or_empty_changes() -> Result<()> {
+    let mut s = Sim::new()?;
+    start(&mut s)?;
+    let base = Risk::load(&s.c, &s.e.cfg)?;
+    assert!(base.problems().is_empty(), "{:?}", base.problems());
+    type Edit = fn(&mut Risk);
+    let cases: [(Edit, &str); 12] = [
+        (|r| r.max_order = ZERO, "都要大于 0"),
+        (|r| r.max_markets = 0, "同时持仓市场至少 1 个"),
+        (|r| r.capital = a("1000000.5"), "金额最多 1000000 U"),
+        (|r| r.max_markets = 101, "最多 100 个"),
+        (|r| r.ratio = a("1.5"), "比例最多 1"),
+        (|r| r.fixed = ZERO, "每单金额要大于 0"),
+        (
+            |r| r.fixed = a("6"),
+            "每单金额 6 U 超过单笔上限 5 U，实际只会下 5 U",
+        ),
+        (
+            |r| r.max_market = a("4"),
+            "每单金额 5 U 超过每期累计买入 4 U",
+        ),
+        (|r| r.loss = a("4.5"), "每单金额 5 U 超过亏损上限 4.5 U"),
+        (|r| r.capital = a("3"), "每单金额 5 U 超过策略本金 3 U"),
+        (
+            |r| {
+                r.ratio = a("0.01");
+                r.max_market = a("4");
+            },
+            "单笔上限 5 U 超过每期累计买入 4 U",
+        ),
+        (
+            |r| {
+                r.ratio = a("0.01");
+                r.max_order = a("25");
+                r.max_market = a("25");
+            },
+            "单笔上限 25 U 超过亏损上限 20 U",
+        ),
+    ];
+    for (edit, text) in cases {
+        let mut r = base.clone();
+        edit(&mut r);
+        assert!(
+            r.problems().iter().any(|p| p.contains(text)),
+            "{text}: {:?}",
+            r.problems()
+        );
+        let err = console(&mut s, edit).unwrap_err();
+        assert!(refusal(err).contains(text));
+    }
+    // A share of the leader's buy needs no fixed amount.
+    let mut r = base.clone();
+    (r.ratio, r.fixed) = (a("0.01"), ZERO);
+    assert!(r.problems().is_empty(), "{:?}", r.problems());
+    // Unchanged.
+    assert_eq!(refusal(console(&mut s, |_| ()).unwrap_err()), "没有改动");
+    // A page that still shows older limits cannot overwrite a newer change.
+    console(&mut s, |r| r.loss = a("25"))?;
+    let (cfg, t) = (s.e.cfg.clone(), s.t);
+    let mut stale = base.clone();
+    stale.loss = a("30");
+    let err = db::write(&mut s.c, |c| risk::change(c, &cfg, &base, &stale, t)).unwrap_err();
+    assert!(refusal(err).contains("已过期"));
+    assert_eq!(Risk::load(&s.c, &s.e.cfg)?.loss, a("25"));
+    assert_eq!(changes_alerted(&s)?.len(), 1);
     Ok(())
 }
 #[test]

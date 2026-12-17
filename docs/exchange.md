@@ -50,6 +50,8 @@ cargo build --locked --offline --release --features exchange --target-dir target
 | expiry、bookAge、cutoff、windowMs、confirmMs、sellBatchMs | 整数毫秒，信号有效期、盘口有效期、收盘前保护期、成交窗口、多人确认窗口和卖单合并窗口 |
 | maxMarkets、reversals、confirmations | 整数，同时持有市场数、每期额外反手上限、所需同向人数 |
 
+capital、fixed、ratio、maxOrder、maxMarket、maxMarkets、loss 七个资金字段启动时写入实盘账本，网页控制台可以在运行中调高或调低，下一笔决策起生效。之后启动时，风控文件里这七个字段与上次启动相同，就沿用账本里的数值；有任何不同，就全部改用文件里的数值。`live-check` 的 `limits` 显示启动后生效的数值，`source` 注明来自风控文件还是网页控制台。
+
 ## 订单保护与异常处置
 
 - 只允许本地构建的 FOK 市价单。签名前检查本人可用抵押品、授权、可卖净仓、在途订单、nonce、钱包 WS、最新盘口和市场参数。SDK 额外滑点设为 0。把限价约束落实到已签名的整数比，无法保证时跳过。不会因最低交易量调高预算。

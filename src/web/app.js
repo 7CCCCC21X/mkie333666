@@ -547,6 +547,72 @@
     ], d.orders, { empty: '还没有策略订单' }));
   }
 
+  // ---------- review ----------
+  // The day shown; empty follows today, also past midnight.
+  let reviewDay = '';
+  const reviewPath = () => '/api/review' + (reviewDay ? '?day=' + encodeURIComponent(reviewDay) : '');
+  const ROUND = { 赢: 'good', 输: 'serious', 订单待核对: 'warning' };
+  function roundState(x) {
+    return ROUND[x.state] ? chip(ROUND[x.state], x.state) : x.state;
+  }
+  // The server signs money itself: "+4.6", "-5", "0".
+  function signed(v) {
+    if (v === null || v === undefined) return '—';
+    return String(v).replace(/^-/, '\u2212') + ' U';
+  }
+  const rate = (t) => (t.win_rate === null || t.win_rate === undefined ? '—' : t.win_rate + '%');
+  function tallyTable(rows, empty) {
+    return table([
+      { label: '跟单对象', cell: (r) => who(r.leader, r.name) },
+      { label: '场次', num: true, cell: (r) => num(r.rounds, 0) },
+      { label: '赢', num: true, cell: (r) => num(r.wins, 0) },
+      { label: '输', num: true, cell: (r) => num(r.losses, 0) },
+      { label: '胜率', num: true, cell: rate },
+      { label: '盈亏', num: true, cell: (r) => (r.settled ? h('strong', { text: signed(r.pnl) }) : '—') },
+      { label: '买入花费', num: true, cell: (r) => usd(r.cost) },
+    ], rows, { empty });
+  }
+  function renderReview(v) {
+    const sel = $('v-day');
+    if (changed('review-days', [v.days, v.today])) {
+      sel.replaceChildren(...v.days.map((d) => h('option', { value: d, text: d === v.today ? d + '（今天）' : d })));
+    }
+    sel.value = v.day;
+    const t = v.summary;
+    const o = v.overall;
+    $('v-sub').textContent = o.rounds ? '开始以来 ' + o.rounds + ' 期，盈亏 ' + (o.settled ? signed(o.pnl) : '—') + '，胜率 ' + rate(o) : '还没有下单的场次';
+    value('v-pnl', t.settled ? signed(t.pnl) : '—');
+    $('v-pnl-sub').textContent = t.rounds ? '有结果的 ' + t.settled + ' 期，共花 ' + usd(t.cost) : '当天没有下单';
+    value('v-rate', rate(t));
+    $('v-rate-sub').textContent = t.settled ? '赢 ' + t.wins + ' 输 ' + t.losses + (t.flat ? ' 平 ' + t.flat : '') : '';
+    value('v-rounds', String(t.rounds), '期');
+    $('v-rounds-sub').textContent = t.waiting ? t.waiting + ' 期还没有结果' : (t.rounds ? '全部有结果' : '');
+    value('v-delay', v.delay_ms === null || v.delay_ms === undefined ? '—' : ms(v.delay_ms), v.delay_ms === null || v.delay_ms === undefined ? null : '毫秒');
+    $('v-delay-sub').textContent = v.live ? '从目标成交的出块到接口回复' : '从目标成交的出块到模拟下单记账';
+    put('v-table', table([
+      { label: '市场', cell: (x) => x.market },
+      { label: '时段', cell: (x) => x.window },
+      { label: '盈亏', num: true, cell: (x) => (x.pnl === null ? '—' : h('strong', { text: signed(x.pnl) })) },
+      { label: '结果', cell: roundState },
+      { label: '跟随', cell: (x) => who(x.leader, x.name) },
+      { label: '买', cell: (x) => (DIR[x.dir] || x.dir) + (x.reversed ? '，之后反手' : '') },
+      { label: '胜方', cell: (x) => (x.winner ? DIR[x.winner] || x.winner : '—') },
+      { label: '对方均价', num: true, cell: (x) => x.leader_price },
+      { label: '我们均价', num: true, cell: (x) => x.price || '—' },
+      { label: '出块到下单', num: true, cell: (x) => (x.delay_ms === null || x.delay_ms === undefined ? '—' : ms(x.delay_ms) + ' 毫秒') },
+      { label: '买入花费', num: true, cell: (x) => usd(x.cost) },
+      { label: '卖出所得', num: true, cell: (x) => (x.sells ? usd(x.proceeds) : '—') },
+      { label: '结算可兑付', num: true, cell: (x) => (x.winner && x.payout !== null ? usd(x.payout) : '—') },
+    ], v.rounds, { empty: v.day === v.today ? '今天还没有下单的场次' : '这一天没有下单的场次' }));
+    put('v-leaders', tallyTable(v.leaders, '这一天没有下单'));
+    put('v-overall', tallyTable(v.overall_leaders, '还没有下单的场次'));
+    $('v-fills').textContent = v.fills ? '这一天跟踪市场里的实时成交 ' + num(v.fills, 0) + ' 笔，跟单 ' + num(v.followed, 0) + ' 笔。' : '这一天没有实时成交记录。';
+    put('v-reasons', v.reasons.length ? table([
+      { label: '原因', wrap: true, cell: (r) => r.reason.replace(/^没跟：/, '') },
+      { label: '笔数', num: true, cell: (r) => num(r.count, 0) },
+    ], v.reasons) : null);
+  }
+
   // ---------- alerts ----------
   const KIND = {
     紧急停止: 'critical', 暂停新开仓: 'warning', 市场已冻结: 'serious', 本地恢复: 'good',
@@ -998,6 +1064,7 @@
     overview: null,
     decisions: ['/api/decisions', renderDecisions],
     positions: ['/api/positions', renderPositions],
+    review: [reviewPath, renderReview],
     alerts: ['/api/alerts', renderAlerts],
     watch: ['/api/watch', renderWatch],
     latency: ['/api/latency', renderLatencyTab],
@@ -1034,7 +1101,8 @@
     const current = tab;
     try {
       const view = VIEWS[current];
-      const [o, data] = await Promise.all([api('/api/overview'), view ? api(view[0]) : null]);
+      const path = view && (typeof view[0] === 'function' ? view[0]() : view[0]);
+      const [o, data] = await Promise.all([api('/api/overview'), view ? api(path) : null]);
       renderOverview(o);
       if (view && current === tab && changed(current, data)) view[1](data);
       setStale(null);
@@ -1083,6 +1151,11 @@
       select(tabs[(next + tabs.length) % tabs.length].dataset.tab, true);
     });
   }
+  $('v-day').addEventListener('change', (e) => {
+    const today = [...e.target.options].find((o) => o.text.endsWith('（今天）'));
+    reviewDay = today && today.value === e.target.value ? '' : e.target.value;
+    refresh();
+  });
   $('d-reason').addEventListener('change', drawDecisions);
   $('d-history').addEventListener('change', drawDecisions);
   $('s-orders').addEventListener('change', drawSignals);

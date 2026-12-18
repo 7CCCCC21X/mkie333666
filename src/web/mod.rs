@@ -1,5 +1,6 @@
-//! Web console: a dashboard of the ledger, pause and emergency stop, the money limits, the
-//! follow list and the watched accounts, and resume for a paper ledger only.
+//! Web console: a dashboard of the ledger, the review of each day's rounds, pause and
+//! emergency stop, the money limits, the follow list and the watched accounts, and resume
+//! for a paper ledger only.
 //!
 //! It runs as its own process next to `run` and reads the same SQLite file, so a page can
 //! never delay a fill decision and a fault here cannot stop the bot. Every API call needs the
@@ -12,7 +13,7 @@ use crate::{
     db::{self, Control},
     follow::{self, Item},
     orders::Portfolio,
-    report,
+    report, review,
     risk::{self, Refused, Risk},
     telegram,
     units::{Amount, clip, now},
@@ -217,8 +218,22 @@ enum View {
     Alerts,
     Watch,
     Latency,
+    /// A Beijing day, today when none is given.
+    Review(Option<i64>),
 }
 type Reply = Response<Full<Bytes>>;
+
+/// The day `/api/review?day=2026-12-18` asks for. No query means today.
+fn review_day(query: Option<&str>) -> Result<Option<i64>, Reply> {
+    let Some(query) = query.filter(|q| !q.is_empty()) else {
+        return Ok(None);
+    };
+    query
+        .strip_prefix("day=")
+        .and_then(review::parse_day)
+        .map(Some)
+        .ok_or_else(|| error(StatusCode::BAD_REQUEST, "日期格式应为 2026-12-18"))
+}
 
 /// A change of the money limits. `base` is what the page showed when the form opened.
 /// With `check`, nothing is saved: the reply lists what would change.
@@ -404,6 +419,10 @@ impl App {
             "/api/alerts" => View::Alerts,
             "/api/watch" => View::Watch,
             "/api/latency" => View::Latency,
+            "/api/review" => match review_day(req.uri().query()) {
+                Ok(day) => View::Review(day),
+                Err(reply) => return Ok(reply),
+            },
             "/api/limits" => {
                 if get {
                     return Ok(not_allowed("POST"));
@@ -448,6 +467,7 @@ impl App {
                 View::Alerts => report::alerts(&c, ALERTS),
                 View::Watch => report::watch(&c, &app.cfg, &app.w),
                 View::Latency => report::latency(&c, &app.w, LATENCY_RUNS, DECISIONS),
+                View::Review(day) => review::view(&c, &app.cfg, &app.w, day, now()),
             }
         })
         .await??;
@@ -553,7 +573,14 @@ impl App {
         }
         let mut c = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let lines = follow::change(&tx, &self.cfg, &self.w, &change.items, now())?;
+        let lines = follow::change(
+            &tx,
+            &self.cfg,
+            &self.w,
+            &change.items,
+            follow::By::Web,
+            now(),
+        )?;
         tx.commit()?;
         let mut view = report::watch(&c, &self.cfg, &self.w)?;
         view["changes"] = json!(lines);

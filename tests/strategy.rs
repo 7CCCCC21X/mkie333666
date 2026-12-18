@@ -13,6 +13,7 @@ use predict_cluster::{
         keccak, mark,
     },
     replay::Simulation,
+    review,
     risk::{self, Refused, Risk},
     units::{Amount, CLOCK_SKEW_MS, ONE, ZERO, beijing_day},
 };
@@ -222,7 +223,9 @@ fn the_follow_list_in_the_ledger_decides_from_the_next_fill() -> Result<()> {
             name: String::new(),
         };
         let t = s.t;
-        db::write(&mut s.c, |c| follow::change(c, &cfg, &w, &[item], t))
+        db::write(&mut s.c, |c| {
+            follow::change(c, &cfg, &w, &[item], follow::By::Web, t)
+        })
     };
     // Account 12 is watched only until the console follows it. The engine stays as built.
     assert_eq!(s.apply(s.f(1, 12, U, Buy, "1000"))?, "仅观察");
@@ -831,6 +834,100 @@ fn depth_mirror_and_settlement_once() -> Result<()> {
     assert_eq!(s.p()?.cash, cash);
     assert_eq!(s.p()?.positions[&s.m.id].qty, ZERO);
     assert!(orders::settle(&s.c, &s.e.cfg, &s.m, D, s.m.end).is_err());
+    Ok(())
+}
+/// What the strategy's cash gained since `start`, in wei, negative for a loss.
+fn gained(s: &Sim, start: Amount) -> Result<i128> {
+    Ok(i128::try_from(s.p()?.cash.0)? - i128::try_from(start.0)?)
+}
+/// The alert sent when the market settled.
+fn settled_alert(s: &Sim) -> Result<Option<(String, String)>> {
+    use rusqlite::OptionalExtension;
+    Ok(s.c
+        .query_row(
+            "SELECT kind,body FROM alerts WHERE id=?",
+            [format!("winner:{}", s.m.id)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+}
+#[test]
+fn a_rounds_review_is_what_its_cash_gained() -> Result<()> {
+    // Entered, a quarter sold with the leader, the rest settled. Once a winner, once not.
+    for (winner, result) in [(U, "赢"), (D, "输")] {
+        let mut s = Sim::new()?;
+        let start = s.p()?.cash;
+        assert_eq!(s.apply(s.f(1, 0, U, Buy, "1000"))?, "BUY");
+        let x = review::rounds(&s.c, None)?.remove(0);
+        assert_eq!((x.buys, x.sells, x.payout, x.pnl()), (1, 0, None, None));
+        assert_eq!(
+            (x.leader.as_str(), x.dir, x.open),
+            (s.w.accounts[0].address.as_str(), U, false)
+        );
+        assert_eq!(x.price, Some(x.cost.ratio(ONE, x.bought)?));
+        assert_eq!(x.leader_price, a("0.5"));
+        assert_eq!(x.cost, start.minus(s.p()?.cash)?);
+        s.advance(1000);
+        assert_eq!(s.apply(s.f(2, 0, U, Sell, "250"))?, "SELL");
+        assert_eq!(review::rounds(&s.c, None)?[0].payout, None);
+        orders::settle(&s.c, &s.e.cfg, &s.m, winner, s.m.end)?;
+        let x = review::rounds(&s.c, Some(&s.m.id))?.remove(0);
+        assert_eq!((x.buys, x.sells, x.winner), (1, 1, Some(winner)));
+        assert!(x.proceeds > ZERO && x.sold > ZERO);
+        assert_eq!(x.pnl(), Some(gained(&s, start)?));
+        assert_eq!(x.payout == Some(ZERO), winner == D);
+        let (kind, body) = settled_alert(&s)?.expect("a review at settlement");
+        assert_eq!(kind, orders::REVIEW);
+        assert!(
+            body.contains(&format!(
+                "\n本期盈亏 {} U，{result}",
+                review::money(gained(&s, start)?)
+            )),
+            "{body}"
+        );
+        assert!(
+            body.contains("跟随 ") && body.contains("对方均价 0.5"),
+            "{body}"
+        );
+    }
+    Ok(())
+}
+#[test]
+fn a_round_left_before_the_end_and_a_reversal_are_reviewed_too() -> Result<()> {
+    // Sold out with the leader: the result is known before the market settles.
+    let mut s = Sim::new()?;
+    let start = s.p()?.cash;
+    s.apply(s.f(1, 0, U, Buy, "1000"))?;
+    s.advance(1000);
+    assert_eq!(s.apply(s.f(2, 0, U, Sell, "1000"))?, "SELL");
+    let x = review::rounds(&s.c, None)?.remove(0);
+    assert_eq!((x.payout, x.winner), (Some(ZERO), None));
+    assert_eq!(x.pnl(), Some(gained(&s, start)?));
+    assert!(x.pnl() < Some(0), "bought at the ask, sold at the bid");
+    orders::settle(&s.c, &s.e.cfg, &s.m, U, s.m.end)?;
+    let (_, body) = settled_alert(&s)?.expect("a round left early is reviewed at the end");
+    assert!(
+        body.contains("，胜方涨") && body.contains("本期盈亏 -"),
+        "{body}"
+    );
+    // Out and into the other side, which wins.
+    let mut s = Sim::new()?;
+    let start = s.p()?.cash;
+    s.apply(s.f(1, 0, U, Buy, "1000"))?;
+    s.apply(s.f(2, 0, U, Sell, "1000"))?;
+    assert_eq!(s.apply(s.f(3, 0, D, Buy, "1000"))?, "BUY");
+    orders::settle(&s.c, &s.e.cfg, &s.m, D, s.m.end)?;
+    let rounds = review::rounds(&s.c, None)?;
+    assert_eq!(rounds.len(), 1);
+    let x = &rounds[0];
+    assert_eq!((x.buys, x.sells, x.dir, x.reversed), (2, 1, U, true));
+    assert_eq!(x.pnl(), Some(gained(&s, start)?));
+    assert!(x.payout > Some(ZERO));
+    // A market the bot did not trade gets no review.
+    let s = Sim::new()?;
+    orders::settle(&s.c, &s.e.cfg, &s.m, U, s.m.end)?;
+    assert!(settled_alert(&s)?.is_none());
+    assert!(review::rounds(&s.c, None)?.is_empty());
     Ok(())
 }
 #[test]

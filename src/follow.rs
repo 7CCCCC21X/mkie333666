@@ -1,9 +1,10 @@
 //! The follow list: the accounts whose entries the bot copies. LIVE_ALLOWLIST configures it in
-//! live mode and the watchlist's signal group in paper mode. The web console can add an
-//! address as an account, follow an account and stop following one while the bot runs. The
-//! list in force is kept in the ledger, so the resident process, the console, Telegram and
-//! every command read the same list, and a change applies from the bot's next decision. An
-//! exit still follows the account a position was opened after, listed or not.
+//! live mode and the watchlist's signal group in paper mode. The web console, and a person on
+//! the Telegram allowlist in a private chat with the bot, can add an address as an account,
+//! follow an account and stop following one while the bot runs. The list in force is kept in
+//! the ledger, so the resident process, the console, Telegram and every command read the same
+//! list, and a change applies from the bot's next decision. An exit still follows the account
+//! a position was opened after, listed or not.
 //!
 //! At start, a configured list that differs from the one of the last start applies as a
 //! difference: accounts it adds are followed and accounts it drops are not. The console's own
@@ -217,7 +218,23 @@ pub fn adopt(
     Ok(Some(text))
 }
 
-/// One address of a change from the web console.
+/// Where a change of the list came from, named in its alert and audit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum By {
+    Web,
+    /// A private chat with the bot, by this Telegram user.
+    Telegram(i64),
+}
+impl By {
+    fn text(self) -> &'static str {
+        match self {
+            By::Web => "来自网页控制台",
+            By::Telegram(_) => "来自 Telegram 私信",
+        }
+    }
+}
+
+/// One address of a change from the web console or Telegram.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Item {
@@ -426,15 +443,16 @@ pub fn check(c: &Connection, cfg: &Config, w: &Watchlist, items: &[Item]) -> Res
     }))
 }
 
-/// A change from the web console. Every address is checked first and the change is refused
-/// as a whole if one cannot be saved. An address that is not an account yet becomes one, a
-/// pending one with its funding path. Alerts and audits the change in the same transaction
-/// and returns one line per address that changed.
+/// A change from the web console or Telegram. Every address is checked first and the change
+/// is refused as a whole if one cannot be saved. An address that is not an account yet becomes
+/// one, a pending one with its funding path. Alerts and audits the change in the same
+/// transaction and returns one line per address that changed.
 pub fn change(
     c: &Connection,
     cfg: &Config,
     w: &Watchlist,
     items: &[Item],
+    by: By,
     time: i64,
 ) -> Result<Vec<String>> {
     if !editable(c)? {
@@ -462,13 +480,14 @@ pub fn change(
     db::put(c, IN_FORCE, &p.list)?;
     p.graph.save(c)?;
     let lines = changed.iter().map(|r| r.line()).collect::<Vec<_>>();
-    db::audit(
-        c,
-        "follow",
-        json!({"by": "web", "items": items, "from": p.before, "to": p.list}),
-    )?;
+    let mut audit = json!({"by": "web", "items": items, "from": p.before, "to": p.list});
+    if let By::Telegram(user) = by {
+        audit["by"] = json!("telegram");
+        audit["user"] = json!(user);
+    }
+    db::audit(c, "follow", audit)?;
     let follows = changed.iter().any(|r| r.followed != r.follow);
-    let mut text = format!("来自网页控制台，下一笔决策起生效\n{}", lines.join("\n"));
+    let mut text = format!("{}，下一笔决策起生效\n{}", by.text(), lines.join("\n"));
     if follows {
         text.push_str(&format!("\n现在跟单 {} 个账号", p.list.len()));
     }
@@ -481,6 +500,161 @@ pub fn change(
     let kind = if follows { CHANGED } else { ADDED };
     db::emit(c, &alert_id(c), kind, time, &text)?;
     Ok(lines)
+}
+
+/// Addresses pasted as text, read as the console's import reads them: one or more on a line,
+/// and a line with one address can carry a name after it. Every word that starts with 0x must
+/// be a whole address. Returns each address once, and the lines or words that are not
+/// addresses.
+pub fn parse(text: &str, follow: bool) -> (Vec<Item>, Vec<String>) {
+    let starts = |w: &str| w.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("0x"));
+    let mut items: Vec<Item> = vec![];
+    let mut bad = vec![];
+    for line in text.lines() {
+        let words = line
+            .split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | '，' | ';' | '；'))
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>();
+        if words.is_empty() {
+            continue;
+        }
+        let found = words
+            .iter()
+            .filter(|w| starts(w))
+            .map(|w| w.to_ascii_lowercase())
+            .collect::<Vec<_>>();
+        let wrong = found
+            .iter()
+            .filter(|w| address(w).is_err())
+            .map(|w| clip(w, 64))
+            .collect::<Vec<_>>();
+        if found.is_empty() {
+            bad.push(clip(line.trim(), 64));
+            continue;
+        }
+        if !wrong.is_empty() {
+            bad.extend(wrong);
+            continue;
+        }
+        let name = if found.len() == 1 {
+            let rest = words.iter().filter(|w| !starts(w)).copied();
+            clip(&rest.collect::<Vec<_>>().join(" "), NAME)
+        } else {
+            String::new()
+        };
+        for a in found {
+            if items.iter().all(|i| i.address != a) {
+                items.push(Item {
+                    address: a,
+                    follow,
+                    name: name.clone(),
+                });
+            }
+        }
+    }
+    (items, bad)
+}
+
+/// A change asked for in a Telegram chat, worked out against the ledger and not saved.
+pub struct Preview {
+    /// One line per address: what saving does to it, or why it cannot be saved.
+    pub lines: Vec<String>,
+    /// What a confirmation saves: the addresses that change something and can be saved.
+    pub save: Vec<Item>,
+    /// Accounts followed once it is saved.
+    pub count: usize,
+    /// Why nothing can be saved, such as a list that would grow past the most.
+    pub problems: Vec<String>,
+}
+/// What saving `items` would do. With `unfollow`, an address that is not followed now is left
+/// alone instead of being added to watch.
+pub fn preview(
+    c: &Connection,
+    cfg: &Config,
+    w: &Watchlist,
+    items: &[Item],
+    unfollow: bool,
+) -> Result<Preview> {
+    let followed = list(c, cfg, w)?;
+    let (skipped, asked): (Vec<&Item>, Vec<&Item>) = items
+        .iter()
+        .partition(|i| unfollow && !followed.contains(&i.address));
+    let asked = asked.into_iter().cloned().collect::<Vec<_>>();
+    let p = plan(c, cfg, w, &asked)?;
+    let mut rows = p.rows.iter().zip(&asked);
+    let mut lines = vec![];
+    let mut save = vec![];
+    for i in items {
+        if skipped.iter().any(|s| s.address == i.address) {
+            lines.push(format!(
+                "不在跟单名单里，没有改动：{}",
+                label(&p.graph, &i.address)
+            ));
+            continue;
+        }
+        let Some((row, item)) = rows.next() else {
+            break;
+        };
+        match &row.refused {
+            Some(why) => lines.push(format!("不能加入：{}，{why}", row.address)),
+            None => {
+                lines.push(row.line());
+                if row.changes() {
+                    save.push(item.clone());
+                }
+            }
+        }
+    }
+    let mut problems = p.problems;
+    if !editable(c)? {
+        problems.insert(0, OLD.into());
+    }
+    Ok(Preview {
+        lines,
+        save,
+        count: p.list.len(),
+        problems,
+    })
+}
+
+/// How to change the list from Telegram.
+pub const HOW: &str = "加入跟单：发送 /follow 地址 备注
+取消跟单：发送 /unfollow 地址
+只观察：发送 /watch 地址 备注
+一行一个地址，备注可以不写，一次最多 50 个。机器人先核对，60 秒内点确认才保存。只能在和机器人的私信里修改，网页控制台的“集群”页也能改。";
+
+/// The follow list for a Telegram reply: each account with its name, then how to change it.
+pub fn text(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<String> {
+    let g = Graph::load(c, w)?;
+    let followed = list(c, cfg, w)?;
+    let mut named = followed
+        .iter()
+        .map(|a| {
+            let name = g
+                .accounts
+                .get(a)
+                .map(|x| clip(&x.name, NAME))
+                .unwrap_or_default();
+            (name.is_empty(), name, a)
+        })
+        .collect::<Vec<_>>();
+    named.sort();
+    let mode = if db::flag(c, "live")? {
+        "实盘跟单"
+    } else {
+        "模拟跟单"
+    };
+    let mut s = format!("跟单名单：{} 个账号，{mode}\n", followed.len());
+    for (_, name, a) in named {
+        if name.is_empty() {
+            s.push_str(&format!("{a}\n"));
+        } else {
+            s.push_str(&format!("{name} {a}\n"));
+        }
+    }
+    let auto = if auto(c)? { "已打开" } else { "已关闭" };
+    s.push_str(&format!("新关联账号自动跟单：{auto}\n\n{HOW}"));
+    Ok(s)
 }
 
 fn label(g: &Graph, a: &str) -> String {

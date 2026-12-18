@@ -42,6 +42,7 @@
     <button type="button" role="tab" id="t-overview" data-tab="overview" aria-controls="tab-overview" aria-selected="true">总览</button>
     <button type="button" role="tab" id="t-decisions" data-tab="decisions" aria-controls="tab-decisions" aria-selected="false">决策</button>
     <button type="button" role="tab" id="t-positions" data-tab="positions" aria-controls="tab-positions" aria-selected="false">持仓与订单</button>
+    <button type="button" role="tab" id="t-review" data-tab="review" aria-controls="tab-review" aria-selected="false">复盘</button>
     <button type="button" role="tab" id="t-alerts" data-tab="alerts" aria-controls="tab-alerts" aria-selected="false">提醒</button>
     <button type="button" role="tab" id="t-watch" data-tab="watch" aria-controls="tab-watch" aria-selected="false">集群</button>
     <button type="button" role="tab" id="t-latency" data-tab="latency" aria-controls="tab-latency" aria-selected="false">测速</button>
@@ -161,6 +162,38 @@
       <div class="card flush">
         <div class="card-head pad"><h2>最近订单</h2><span class="muted small">最新 100 笔</span></div>
         <div id="o-table" class="scroll"></div>
+      </div>
+    </section>
+
+    <section id="tab-review" class="tab" role="tabpanel" aria-labelledby="t-review" hidden>
+      <div class="filters">
+        <label>日期（北京时间） <select id="v-day"></select></label>
+        <span id="v-sub" class="muted small"></span>
+      </div>
+      <div class="kpis">
+        <div class="tile"><div class="label">当天盈亏</div><div class="value" id="v-pnl">—</div><div class="sub" id="v-pnl-sub"></div></div>
+        <div class="tile"><div class="label">胜率</div><div class="value" id="v-rate">—</div><div class="sub" id="v-rate-sub"></div></div>
+        <div class="tile"><div class="label">下单场次</div><div class="value" id="v-rounds">—</div><div class="sub" id="v-rounds-sub"></div></div>
+        <div class="tile"><div class="label">出块到下单（中位数）</div><div class="value" id="v-delay">—</div><div class="sub" id="v-delay-sub"></div></div>
+      </div>
+      <div class="card flush">
+        <div class="card-head pad"><h2>每一期</h2><span class="muted small">新的在上。盈亏 = 卖出所得 + 结算可兑付 − 买入花费</span></div>
+        <div id="v-table" class="scroll"></div>
+      </div>
+      <div class="grid2">
+        <div class="card flush">
+          <div class="card-head pad"><h2>按跟单对象</h2><span id="v-leaders-sub" class="muted small">当天</span></div>
+          <div id="v-leaders" class="scroll"></div>
+        </div>
+        <div class="card flush">
+          <div class="card-head pad"><h2>按跟单对象</h2><span id="v-overall-sub" class="muted small">全部</span></div>
+          <div id="v-overall" class="scroll"></div>
+        </div>
+      </div>
+      <div class="card">
+        <h2>没跟的原因</h2>
+        <p id="v-fills" class="muted small"></p>
+        <div id="v-reasons" class="scroll"></div>
       </div>
     </section>
 

@@ -11,6 +11,7 @@ pub mod orders;
 pub mod protocol;
 pub mod replay;
 pub mod report;
+pub mod review;
 pub mod risk;
 pub mod study;
 pub mod telegram;

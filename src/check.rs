@@ -9,7 +9,7 @@ use crate::{
     net::predict::period,
     orders::{Intent, Portfolio},
     protocol::{MIN_SHARES, Side},
-    report,
+    report, review,
     risk::Risk,
     units::{Amount, ONE, SCALE, ZERO, beijing_day, bjt, clip},
 };
@@ -64,13 +64,13 @@ fn when(t: i64, ms: i64) -> String {
     part.unwrap_or(full)
 }
 /// "22:31" in Beijing time.
-fn clock(ms: i64) -> String {
+pub(crate) fn clock(ms: i64) -> String {
     let full = bjt(ms);
     let part = full.get(11..16).map(str::to_owned);
     part.unwrap_or(full)
 }
 /// At most two decimals, as people read money and shares: "150.06", "50", "0.5".
-fn short(a: Amount) -> String {
+pub(crate) fn short(a: Amount) -> String {
     let cents = a.0 / (SCALE / 100);
     let (whole, frac) = (cents / 100, cents % 100);
     match frac {
@@ -108,7 +108,7 @@ fn stamp(t: i64, ms: i64) -> String {
     part.unwrap_or(full)
 }
 /// A price to three decimals, as the venue ticks: "0.52", "0.515".
-fn price(a: Amount) -> String {
+pub(crate) fn price(a: Amount) -> String {
     let milli = a.0 / (SCALE / 1000);
     let text = format!("{}.{:03}", milli / 1000, milli % 1000);
     text.trim_end_matches('0').trim_end_matches('.').to_owned()
@@ -125,9 +125,9 @@ fn beijing_minute(t: i64) -> i64 {
 }
 
 /// Account names by address, for the people reading a report.
-struct Names(BTreeMap<String, String>);
+pub(crate) struct Names(BTreeMap<String, String>);
 impl Names {
-    fn new(g: &Graph) -> Self {
+    pub(crate) fn new(g: &Graph) -> Self {
         Self(
             g.accounts
                 .iter()
@@ -136,7 +136,7 @@ impl Names {
         )
     }
     /// The name, or the start of the address for an account the graph does not know.
-    fn of(&self, a: &str) -> String {
+    pub(crate) fn of(&self, a: &str) -> String {
         self.0.get(a).cloned().unwrap_or_else(|| {
             a.get(..10)
                 .map_or_else(|| a.to_owned(), |s| format!("{s}…"))
@@ -538,6 +538,7 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
         s,
         "订单：今日 {ordered_today} 笔，累计 {total} 笔（全部成交 {filled}，失败 {failed}）"
     )?;
+    writeln!(s, "复盘：{}", review::today(c, t)?)?;
     if pending > 0 {
         writeln!(s, "未完成订单 {pending} 笔")?;
     }
@@ -722,7 +723,7 @@ const RECENT_DECISIONS: i64 = 10;
 const RECENT_ORDERS: i64 = 8;
 
 /// What a recorded decision means, in plain words with this strategy's settings.
-fn explain(reason: &str, cfg: &Config) -> String {
+pub(crate) fn explain(reason: &str, cfg: &Config) -> String {
     let plain = match reason {
         "BUY" => "跟单买入",
         "SELL" => "跟随卖出",
@@ -1186,6 +1187,7 @@ mod tests {
 【持仓与订单】
 持仓：无
 订单：今日 0 笔，累计 0 笔（全部成交 0，失败 0）
+复盘：今天还没有下单的场次
 
 【信号】
 跟随 {} 个钱包；关联账号 {accounts} 个，候选复核 0 个
@@ -1511,9 +1513,17 @@ mod tests {
             "INSERT INTO timings VALUES('3',?,?,?)",
             [T - 40_300, T - 39_950, T - 39_945],
         )?;
+        let intent = json!({
+            "id": "i", "hash": "h1", "market": "5263346", "source": "3", "leader": LEADER,
+            "dir": "U", "side": "BUY", "seq": 1, "target_qty": "0", "requested": "5",
+            "limit": "0.53", "vwap": "0.5", "slippage": "", "status": "FILLED",
+            "expected": {"qty": "0", "cash": "0", "fee": "0", "fee_in_received_asset": "0",
+                "avg": "0", "worst": "0", "impact": "", "full": true},
+            "filled": {"cash": "5", "qty": "9.7", "fee_asset": "0.09"},
+        });
         c.execute(
-            "INSERT INTO intents VALUES('i','h1','5263346','FILLED','chain','{}')",
-            [],
+            "INSERT INTO intents VALUES('i','h1','5263346','FILLED','3',?)",
+            [intent.to_string()],
         )?;
         db::put(&c, "transmit:h1", &(T - 39_840))?;
         db::put(
@@ -1535,6 +1545,7 @@ mod tests {
             "下一单：暂时开不了（已在 1 个市场持仓，名额已满）".to_owned(),
             format!("持仓：市场 5263346 涨 9.61 份，成本 5 U，跟随 {name}"),
             "订单：今日 1 笔，累计 1 笔（全部成交 1，失败 0）".to_owned(),
+            "复盘：今天 1 期，1 期还没有结果".to_owned(),
             "今日跟踪市场里的成交 4 笔（其中补账 1 笔）：未首次跨线 2 笔，BUY 1 笔，无对应策略仓位 1 笔"
                 .to_owned(),
             format!("最近一笔：22:32 {name} 买跌（市场 5263346）→ 未首次跨线"),

@@ -34,6 +34,11 @@ struct Calls {
     /// The book moved within the slippage: a buy gets 9.9 shares for its cost, not 10.
     fewer: AtomicBool,
     slippage: Mutex<Value>,
+    /// The market's speed bump in milliseconds: the venue answers a new order with the
+    /// time before which it cannot be removed, as it does on up/down markets.
+    locked: std::sync::atomic::AtomicI64,
+    /// The block with the order's fill. Block 51 unless set.
+    fill_block: std::sync::atomic::AtomicU64,
 }
 async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
     Mock::start(move|line,b|{
@@ -54,7 +59,13 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
                 let mut order=b["data"]["order"].clone();
                 order.as_object_mut().unwrap().remove("signature");
                 *calls.order.lock().unwrap()=order.clone();
-                if timeout{(408,json!({}))}else{ok(json!({"orderId":"local","orderHash":order["hash"]}))}
+                let mut placed=json!({"orderId":"local","orderHash":order["hash"]});
+                let locked=calls.locked.load(SeqCst);
+                if locked>0{
+                    placed["removalLockedUntil"]=json!(chrono::DateTime::from_timestamp_millis(now()+locked).unwrap()
+                        .to_rfc3339_opts(chrono::SecondsFormat::Millis,true));
+                }
+                if timeout{(408,json!({}))}else{ok(placed)}
             },
             "/v1/orders/remove-by-hash"=>{
                 assert!(b["data"]["hashes"]==json!([calls.order.lock().unwrap()["hash"]]));
@@ -101,8 +112,9 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
                 if calls.status.lock().unwrap().as_str()!="FILLED"{return rpc(json!([]))}
                 let token=o["tokenId"].as_str().unwrap().parse::<ethnum::U256>().unwrap();
                 let shares=amount(if calls.fewer.load(SeqCst){"9.9"}else{"10"}).0;
-                let log=json!({"address":filter["address"],"transactionHash":keccak("own-fill"),"blockHash":keccak("51"),
-                   "blockNumber":"0x33","logIndex":"0x6","topics":[*FILLED,o["hash"],filter["topics"][2],topic_address(filter["address"].as_str().unwrap())],
+                let n=match calls.fill_block.load(SeqCst){0=>51,n=>n};
+                let log=json!({"address":filter["address"],"transactionHash":keccak("own-fill"),"blockHash":keccak(n.to_string()),
+                   "blockNumber":format!("0x{n:x}"),"logIndex":"0x6","topics":[*FILLED,o["hash"],filter["topics"][2],topic_address(filter["address"].as_str().unwrap())],
                    "data":format!("0x{:064x}{token:064x}{:064x}{shares:064x}{:064x}",0,amount("5").0,amount("0.03").0)});
                 rpc(json!([log,log]))
             },
@@ -221,6 +233,14 @@ impl TestRun {
         db::write(&mut f, |c| claim(c, &self.net.cfg, now()))
     }
 }
+/// Lets `ms` pass for a sent order: its send time and speed bump end move into the past.
+fn age(c: &Connection, hash: &str, ms: i64) -> Result<()> {
+    let k = format!("job:{hash}");
+    let mut sub = db::get::<Submission>(c, &k)?.context("no order")?;
+    sub.attempted = sub.attempted.map(|t| t - ms);
+    sub.locked_until = sub.locked_until.map(|t| t - ms);
+    db::put(c, &k, &sub)
+}
 #[tokio::test]
 async fn timeout_then_confirmed_on_chain_never_resubmits_after_restart() -> Result<()> {
     let t = TestRun::init(true).await?;
@@ -304,6 +324,11 @@ async fn acceptance_is_not_a_fill_cancel_only_bot_hash_even_when_stopped() -> Re
     assert_eq!(Intent::by_hash(&c, &hash)?.unwrap().status, Status::Pending);
     assert!(Portfolio::load(&c, &t.net.cfg, now())?.positions.is_empty());
     db::control(&c, db::Control::Emergency)?;
+    // Just sent, an open order may still be on its way to the book.
+    t.x.poll(&t.net, &t.take()?.unwrap()).await?;
+    assert_eq!(t.calls.cancels.load(SeqCst), 0);
+    // Still open once it had its time: it rests on the book. Removed once.
+    age(&c, &hash, OPEN_GRACE_MS)?;
     for _ in 0..2 {
         t.x.poll(&t.net, &t.take()?.unwrap()).await?;
     }
@@ -325,6 +350,86 @@ async fn acceptance_is_not_a_fill_cancel_only_bot_hash_even_when_stopped() -> Re
     assert!(t.take()?.is_none());
     assert!(db::flag(&c, "emergency")?);
     Ok(())
+}
+/// Up/down markets hold a new order before it can match: here 5 s. Meanwhile, and for a
+/// moment after, the venue shows it as open. That is no resting order to remove, and no
+/// reason to stop opening. It was one on 2026-12-18: the first lookup came within the
+/// 150 ms the venue held the order, and opening stayed paused after it filled.
+#[tokio::test]
+async fn an_order_held_by_the_speed_bump_shows_open_without_a_pause() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    t.calls.locked.store(5000, SeqCst);
+    *t.calls.status.lock().unwrap() = "OPEN".to_owned();
+    let hash = t.plan(amount("10"))?.unwrap();
+    let j = t.take()?.unwrap();
+    let before = now();
+    t.x.dispatch(&t.net, &j).await?;
+    let c = db::open(&t.path)?;
+    let sub = db::get::<Submission>(&c, &format!("job:{hash}"))?.unwrap();
+    let (sent, until) = (sub.attempted.unwrap(), sub.locked_until.unwrap());
+    assert!(sent >= before && (sent + 5000..=now() + 5000).contains(&until));
+    // Held, then just reached the book.
+    let mut aged = 0;
+    for total in [0, 4000, 7000] {
+        age(&c, &hash, total - aged)?;
+        aged = total;
+        t.x.poll(&t.net, &t.take()?.unwrap()).await?;
+        assert_eq!(t.calls.cancels.load(SeqCst), 0, "{total}");
+        assert!(!db::flag(&c, "pause")?, "{total}");
+        assert_eq!(Intent::by_hash(&c, &hash)?.unwrap().status, Status::Pending);
+    }
+    // It matched in the next block.
+    *t.calls.status.lock().unwrap() = "FILLED".to_owned();
+    t.calls.fill_block.store(52, SeqCst);
+    db::put(
+        &c,
+        "head",
+        &Head {
+            height: 52,
+            hash: keccak("52"),
+            time: now(),
+        },
+    )?;
+    t.x.poll(&t.net, &t.take()?.unwrap()).await?;
+    assert_eq!(Intent::by_hash(&c, &hash)?.unwrap().status, Status::Filled);
+    assert!(!db::flag(&c, "pause")? && t.calls.cancels.load(SeqCst) == 0);
+    // Still open 3 s after the hold ended, an order rests: removed once, opening paused.
+    let t = TestRun::init(false).await?;
+    t.calls.locked.store(5000, SeqCst);
+    *t.calls.status.lock().unwrap() = "OPEN".to_owned();
+    let hash = t.plan(amount("10"))?.unwrap();
+    t.x.dispatch(&t.net, &t.take()?.unwrap()).await?;
+    let c = db::open(&t.path)?;
+    age(&c, &hash, 5000 + OPEN_GRACE_MS + 500)?;
+    for _ in 0..2 {
+        t.x.poll(&t.net, &t.take()?.unwrap()).await?;
+    }
+    assert_eq!(t.calls.cancels.load(SeqCst), 1);
+    assert!(db::flag(&c, "pause")?);
+    Ok(())
+}
+#[test]
+fn an_open_order_rests_only_after_its_hold_and_a_grace() {
+    let sent = 1_000_000;
+    // No hold: open 3 s after sending.
+    assert!(!rests(sent, None, sent + OPEN_GRACE_MS - 1));
+    assert!(rests(sent, None, sent + OPEN_GRACE_MS));
+    // A hold of 150 ms, as on up/down markets.
+    let held = sent + 150;
+    assert!(!rests(sent, Some(held), held + OPEN_GRACE_MS - 1));
+    assert!(rests(sent, Some(held), held + OPEN_GRACE_MS));
+    // A venue clock behind ours: the hold ended before we sent.
+    assert!(!rests(sent, Some(sent - 5000), sent + OPEN_GRACE_MS - 1));
+    assert!(rests(sent, Some(sent - 5000), sent + OPEN_GRACE_MS));
+    // A hold far ahead counts for 10 s at most.
+    for far in [sent + 3_600_000, i64::MAX] {
+        assert!(!rests(
+            sent,
+            Some(far),
+            sent + HOLD_MAX_MS + OPEN_GRACE_MS - 1
+        ));
+        assert!(rests(sent, Some(far), sent + HOLD_MAX_MS + OPEN_GRACE_MS));
+    }
 }
 #[tokio::test]
 async fn no_allowance_no_signature_and_stop_before_dispatch_voids_intent() -> Result<()> {

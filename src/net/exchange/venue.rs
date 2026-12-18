@@ -252,7 +252,13 @@ impl Venue {
         Ok(open.as_array().is_some_and(Vec::is_empty))
     }
     /// Every refusal before `request` sends the body is `NotSent`.
-    pub async fn submit(&self, plan: &Plan, expires: i64, session: &Session) -> Result<()> {
+    /// Places the order. Returns until when a speed bump holds it, if the market has one.
+    pub async fn submit(
+        &self,
+        plan: &Plan,
+        expires: i64,
+        session: &Session,
+    ) -> Result<Option<i64>> {
         if session.expires <= now() + 5000 {
             return Err(NotSent("会话即将失效").into());
         }
@@ -274,7 +280,11 @@ impl Venue {
                 && d["orderId"].as_str().is_some_and(|s| !s.is_empty()),
             "下单响应哈希不符"
         );
-        Ok(())
+        // Null on a market whose speed bump does not lock removal, or that has none.
+        Ok(match &d["removalLockedUntil"] {
+            Value::Null => None,
+            v => crate::protocol::timestamp(v).ok(),
+        })
     }
     pub async fn lookup(&self, hash: &str) -> Result<Value> {
         ensure!(hex(hash, 32), "订单哈希无效");

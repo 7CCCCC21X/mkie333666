@@ -681,6 +681,67 @@ async fn rest_overlap_same_millisecond_late_pages_and_dynamic_market_metadata() 
     Ok(())
 }
 
+/// How 2026-12-19 went: an address is added in Telegram while a market runs. The next REST
+/// scan of the market lists its fill from 20 s before, which the chain sync never fetched:
+/// the market stays open. A later fill that only REST shows still freezes it.
+#[tokio::test]
+async fn an_address_added_mid_market_leaves_the_market_open() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let m = market()?;
+    let added = format!("0x{:040x}", 0xadd);
+    let time = now();
+    let later = Arc::new(AtomicBool::new(false));
+    let (late, signer) = (later.clone(), added.clone());
+    let mock = Mock::start(move |path, _| {
+        assert!(path.contains("marketId=77"), "{path}");
+        let row = |id: u64, t: i64| json!({"marketId":77,"id":id,"executedAt":t,"transactionHash":keccak(format!("tx{id}")),
+            "taker":{"signer":signer,"quoteType":"Bid","outcome":"Up","amount":"100","hash":keccak(format!("o{id}")),"price":"0.57","fee":"0"},"makers":[]});
+        let mut rows = vec![row(1, time - 20_000)];
+        if late.load(SeqCst) {
+            rows.push(row(2, time + 15_000));
+        }
+        (200, json!({"data":rows}))
+    })
+    .await?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("state");
+    let net = Network::new(
+        &path,
+        cfg.clone(),
+        w.clone(),
+        ReadClients::local(mock.url.clone(), local_ws().await?.1)?,
+        vec![m.clone()],
+    )?;
+    let mut c = db::open(&path)?;
+    db::write(&mut c, |c| {
+        // A running bot: the list is in the ledger and the chain sync has saved its graph.
+        crate::follow::adopt(
+            c,
+            &cfg,
+            &w,
+            &crate::follow::configured(&cfg, &w, true),
+            time,
+        )?;
+        Graph::load(c, &w)?.save(c)?;
+        let item = crate::follow::Item {
+            address: added.clone(),
+            follow: true,
+            name: String::new(),
+        };
+        crate::follow::change(c, &cfg, &w, &[item], crate::follow::By::Telegram(1), now())
+    })?;
+    // The next sync or review hands the feeds the new wallet.
+    net.cache.write().await.wallets(&w, &Graph::load(&c, &w)?);
+    net.scan(Some(&m), None).await?;
+    assert_eq!(crate::matches::check_due(&c, now() + 90_000)?, 0);
+    assert!(!db::flag(&c, "lock:77")?);
+    later.store(true, SeqCst);
+    net.scan(Some(&m), None).await?;
+    assert_eq!(crate::matches::check_due(&c, now() + 90_000)?, 1);
+    assert!(db::flag(&c, "lock:77")?);
+    Ok(())
+}
+
 /// A page of matches is written in one commit. A row that cannot be recorded stops the
 /// scan there: rows before it are kept, it leaves only its archive and the market lock.
 #[tokio::test]

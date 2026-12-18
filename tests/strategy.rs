@@ -1,9 +1,10 @@
 use anyhow::Result;
 use predict_cluster::{
-    config::{Config, QuantityUnit, Watchlist, read_json},
+    config::{Account, Config, QuantityUnit, Watchlist, read_json},
     db,
     engine::{Engine, Observation},
     follow, matches,
+    monitor::{Graph, TRACKED},
     orders::{self, Intent, Portfolio, Receipt, Status},
     protocol::{
         Book,
@@ -985,6 +986,102 @@ fn both_bids_cross_source_partial_dedup_and_conflict_freeze() -> Result<()> {
     Ok(())
 }
 
+/// A wallet joins the graph while a market runs: on 2026-12-19 an address added in Telegram
+/// froze the market a minute later. REST lists the wallet's fills from before as well, while
+/// the chain sync fetches its fills only from then on. Those leave no freeze. A fill that only
+/// REST shows from later still freezes the market, and so does one the two sources disagree on.
+#[test]
+fn rest_fills_from_before_a_wallet_was_tracked_do_not_freeze() -> Result<()> {
+    let s = Sim::new()?;
+    let wallet = format!("0x{:040x}", 0xadd);
+    let mut g = Graph::load(&s.c, &s.w)?;
+    // The running bot saved its graph before: those accounts count as tracked all along.
+    g.save(&s.c)?;
+    let old = s.w.accounts[0].address.clone();
+    assert_eq!(db::get::<i64>(&s.c, &format!("{TRACKED}{old}"))?, Some(0));
+    g.accounts.insert(
+        wallet.clone(),
+        Account {
+            name: String::new(),
+            address: wallet.clone(),
+            group: "manual".into(),
+            paper_signal: false,
+        },
+    );
+    g.save(&s.c)?;
+    let since = db::get::<i64>(&s.c, &format!("{TRACKED}{wallet}"))?.unwrap();
+    // Saving again keeps the first time.
+    g.save(&s.c)?;
+    assert_eq!(
+        db::get::<i64>(&s.c, &format!("{TRACKED}{wallet}"))?,
+        Some(since)
+    );
+    let targets = std::collections::BTreeSet::from([wallet.clone()]);
+    let record = |n: u64, t: i64, shares: &str| -> Result<usize> {
+        let row = json!({"id":n,"executedAt":t,"transactionHash":keccak(format!("tx{n}")),
+            "taker":{"signer":wallet,"hash":keccak(format!("o{n}")),"quoteType":"Bid","outcome":"Up",
+                "amount":a(shares).0.to_string(),"price":"0.5","fee":"0"},"makers":[]});
+        matches::record(&s.c, &s.m, &row, &targets, QuantityUnit::Wei, s.t, 1)
+    };
+    let chain = |n: u64, shares: &str| -> Result<()> {
+        let mut f = s.f(n, 0, U, Buy, shares);
+        f.wallet = wallet.clone();
+        f.tx = keccak(format!("tx{n}"));
+        f.hash = keccak(format!("o{n}"));
+        matches::chain(&s.c, &f, s.t + 1)
+    };
+    let lock = format!("lock:{}", s.m.id);
+    let count = |sql: &str| -> Result<i64> { Ok(s.c.query_row(sql, [], |r| r.get(0))?) };
+    // A minute before the add, and stamped up to 10 s after it: only REST has them.
+    assert_eq!(record(1, since - 60_000, "10")?, 1);
+    assert_eq!(record(2, since + 9_000, "10")?, 1);
+    // Also from before, but the chain side has it too, with the same shares.
+    record(3, since - 30_000, "10")?;
+    chain(3, "10")?;
+    assert_eq!(matches::check_due(&s.c, s.t + 1)?, 0);
+    assert!(!db::flag(&s.c, &lock)?);
+    assert_eq!(
+        count("SELECT count(*) FROM audit WHERE kind='untracked'")?,
+        2
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM kv WHERE key LIKE 'untracked:%'")?,
+        0
+    );
+    // From before, but the chain side has other shares: they disagree.
+    record(4, since - 30_000, "10")?;
+    chain(4, "9")?;
+    assert_eq!(matches::check_due(&s.c, s.t + 1)?, 1);
+    assert!(db::flag(&s.c, &lock)?);
+    // Stamped 11 s after the add: the chain side should have it.
+    record(5, since + 11_000, "10")?;
+    assert_eq!(matches::check_due(&s.c, s.t + 1)?, 1);
+    // A fill without a time is compared as before.
+    let mut row = json!({"id":6,"transactionHash":keccak("tx6"),
+        "taker":{"signer":wallet,"hash":keccak("o6"),"quoteType":"Bid","outcome":"Up",
+            "amount":a("10").0.to_string(),"price":"0.5","fee":"0"},"makers":[]});
+    matches::record(&s.c, &s.m, &row, &targets, QuantityUnit::Wei, s.t, 1)?;
+    assert_eq!(matches::check_due(&s.c, s.t + 1)?, 1);
+    // An account tracked all along: a fill only REST shows freezes, however old.
+    let mut early = row.clone();
+    early["id"] = json!(8);
+    early["executedAt"] = json!(s.t - 600_000);
+    early["taker"]["signer"] = json!(old);
+    let all = std::collections::BTreeSet::from([old.clone(), wallet.clone()]);
+    assert_eq!(
+        matches::record(&s.c, &s.m, &early, &all, QuantityUnit::Wei, s.t, 1)?,
+        1
+    );
+    assert_eq!(matches::check_due(&s.c, s.t + 1)?, 1);
+    // An account the graph never had is not a target, so REST adds nothing for it.
+    row["taker"]["signer"] = json!(format!("0x{:040x}", 0xbad));
+    row["id"] = json!(7);
+    assert_eq!(
+        matches::record(&s.c, &s.m, &row, &targets, QuantityUnit::Wei, s.t, 1)?,
+        0
+    );
+    Ok(())
+}
 #[test]
 fn position_snapshot_cannot_replace_newer_provisional_fill_and_discrepancy_locks() -> Result<()> {
     let mut s = Sim::new()?;

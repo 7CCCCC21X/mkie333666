@@ -2,7 +2,7 @@
 use crate::{
     config::QuantityUnit,
     db,
-    protocol::{Direction, Fill, Market, Side, keccak, outcome_id, scalar},
+    protocol::{Direction, Fill, Market, Side, keccak, outcome_id, scalar, timestamp},
     units::*,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -130,6 +130,10 @@ pub fn legs(
     }
     Ok(result)
 }
+/// Key prefix: a REST leg of a wallet from before the chain side fetched that wallet's fills.
+const UNTRACKED: &str = "untracked:";
+/// How much later than the block that settled it a REST fill may be stamped, clocks included.
+const SETTLE_MS: i64 = 10_000;
 #[derive(Clone, Copy, PartialEq)]
 enum Source {
     Rest,
@@ -178,6 +182,10 @@ pub fn record(
         .map(scalar)
         .transpose()?
         .unwrap_or_else(|| tx.clone());
+    let executed = ["executedAt", "createdAt", "timestamp"]
+        .iter()
+        .find_map(|k| row.get(*k).filter(|v| !v.is_null()))
+        .and_then(|v| timestamp(v).ok());
     let mut stored = 0;
     for (i, leg) in entries.iter().enumerate() {
         let key = format!(
@@ -207,6 +215,14 @@ pub fn record(
             continue;
         }
         add(c, &key, &m.id, leg.qty, Source::Rest, observed + grace)?;
+        // A wallet added while the market runs: REST lists its earlier fills as well, and the
+        // chain side has none of them. Such a leg alone is no sign of a missed log.
+        let since = db::get::<i64>(c, &format!("{}{}", crate::monitor::TRACKED, leg.wallet))?;
+        if let (Some(t), Some(since)) = (executed, since)
+            && t < since + SETTLE_MS
+        {
+            db::put(c, &format!("{UNTRACKED}{key}"), &true)?;
+        }
         stored += 1;
     }
     Ok(stored)
@@ -227,7 +243,15 @@ pub fn check_due(c: &Connection, time: i64) -> Result<usize> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut bad = 0;
     for (k, m, chain, rest) in due {
-        if chain != rest {
+        let untracked = format!("{UNTRACKED}{k}");
+        let before = db::flag(c, &untracked)?;
+        if chain != rest && before && chain == "0" {
+            db::audit(
+                c,
+                "untracked",
+                serde_json::json!({"key":k,"chain":chain,"rest":rest}),
+            )?;
+        } else if chain != rest {
             db::lock(c, &m, "双源数量不一致，请核对")?;
             db::audit(
                 c,
@@ -235,6 +259,10 @@ pub fn check_due(c: &Connection, time: i64) -> Result<usize> {
                 serde_json::json!({"key":k,"chain":chain,"rest":rest}),
             )?;
             bad += 1;
+        }
+        if before {
+            c.prepare_cached("DELETE FROM kv WHERE key=?")?
+                .execute([&untracked])?;
         }
         c.prepare_cached("UPDATE totals SET checked=1,due_ms=NULL WHERE id=?")?
             .execute([k])?;

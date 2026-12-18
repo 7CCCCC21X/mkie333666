@@ -21,6 +21,21 @@ use tokio::time::sleep;
 /// A block whose time equals the signed expiration can still fill the order. Settling
 /// an unanswered order waits for a checkpoint this many seconds past it.
 const EXPIRY_MARGIN_S: i64 = 30;
+/// A market order is matched or killed as soon as it reaches the book. It may still show
+/// as open this long after that, while the venue updates the order.
+const OPEN_GRACE_MS: i64 = 3000;
+/// The longest hold taken from the venue's answer. Its clock is not ours, and a hold far
+/// ahead would keep a resting order from being removed.
+const HOLD_MAX_MS: i64 = 10_000;
+
+/// Whether an order that shows as open has had its time to reach the book and match. Until
+/// then, open is how the venue shows an order waiting out the market's speed bump.
+fn rests(sent: i64, locked_until: Option<i64>, t: i64) -> bool {
+    let reached = locked_until
+        .unwrap_or(sent)
+        .clamp(sent, sent.saturating_add(HOLD_MAX_MS));
+    t >= reached.saturating_add(OPEN_GRACE_MS)
+}
 
 #[derive(Serialize, Deserialize, Default)]
 struct Evidence {
@@ -390,12 +405,20 @@ impl Exchange {
             .submit(&j.submission.plan, j.submission.expires, &session?)
             .await;
         let elapsed = started.elapsed().as_micros() as i64;
+        let locked = result.as_ref().ok().copied().flatten();
         net.db
             .atomic(move |c| {
                 c.execute(
                     "UPDATE decisions SET submit_us=? WHERE intent=?",
                     params![elapsed, hash],
                 )?;
+                let k = format!("job:{hash}");
+                if let Some(until) = locked
+                    && let Some(mut sub) = db::get::<Submission>(c, &k)?
+                {
+                    sub.locked_until = Some(until);
+                    db::put(c, &k, &sub)?;
+                }
                 Ok(())
             })
             .await?;
@@ -405,7 +428,7 @@ impl Exchange {
                 None => self.unknown(net, &j.hash).await?,
             }
         }
-        result
+        result.map(|_| ())
     }
     /// Nothing of the order left this process, so the venue cannot hold or fill it.
     async fn not_sent(&self, net: &Network, h: &str, why: &'static str) -> Result<()> {
@@ -490,7 +513,10 @@ impl Exchange {
         let hash = job.hash.clone();
         let cfg = net.cfg.clone();
         let attempted = job.submission.attempted.context("未调度订单")?;
-        if state == "OPEN" && !job.submission.cancel_requested {
+        if state == "OPEN"
+            && !job.submission.cancel_requested
+            && rests(attempted, job.submission.locked_until, now())
+        {
             // A resting MARKET is unexpected even while running. Never cancel unrelated orders.
             let key = format!("job:{hash}");
             let cancel = net

@@ -87,6 +87,55 @@ fn strict_crossing_tx_aggregation_and_redelivery_after_clear() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_balance_alert_rounds_the_cash_and_shows_the_address_when_there_is_no_note() -> Result<()> {
+    let (cfg, mut w) = settings()?;
+    let c = db::memory()?;
+    // An account added without a note, and one with a note.
+    w.accounts[2].name = " ".into();
+    let (a, b) = (w.accounts[2].address.clone(), w.accounts[3].address.clone());
+    let mut g = Graph::new(&w.accounts);
+    let tracker = Tracker::new(&w, &cfg);
+    let below = Balances::from([(a.clone(), "999.5".parse()?), (b.clone(), "999.5".parse()?)]);
+    assert!(g.snapshot(&c, &cfg, &below, 1, 1000)?.is_empty());
+    for (i, who) in [(1, &a), (2, &b)] {
+        let paid = transfer(i, &wallet(1), who, "0.56260576170212766");
+        assert_eq!(tracker.transaction(&c, &mut g, &[paid], None)?.len(), 1);
+    }
+    let bodies = c
+        .prepare("SELECT body FROM alerts WHERE kind='余额超线' ORDER BY rowid")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let top = |body: &str| {
+        body.lines()
+            .skip(1)
+            .take(4)
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    // Not yet on a list of its own, the configured paper signal decides.
+    assert!(w.accounts[2].paper_signal && w.accounts[3].paper_signal);
+    for (body, title, who) in [
+        (&bodies[0], "模拟跟单".to_owned(), &a),
+        (
+            &bodies[1],
+            format!("{}  ·  模拟跟单", w.accounts[3].name),
+            &b,
+        ),
+    ] {
+        assert_eq!(
+            top(body),
+            [
+                title,
+                who.clone(),
+                "Predict 钱包现金 1000.06 U，持仓另计".to_owned(),
+                format!("https://predict.fun/profile/{who}"),
+            ],
+            "{body}"
+        );
+    }
+    Ok(())
+}
+#[test]
 fn two_hop_debit_fee_and_combined_alert_remain_watch_only_on_restart() -> Result<()> {
     let (cfg, w) = settings()?;
     let temp = tempfile::tempdir()?;

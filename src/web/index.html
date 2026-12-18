@@ -170,6 +170,10 @@
         <label>日期（北京时间） <select id="v-day"></select></label>
         <span id="v-sub" class="muted small"></span>
       </div>
+      <div class="card">
+        <h2>现在</h2>
+        <ul id="v-now" class="notes"></ul>
+      </div>
       <div class="kpis">
         <div class="tile"><div class="label">当天盈亏</div><div class="value" id="v-pnl">—</div><div class="sub" id="v-pnl-sub"></div></div>
         <div class="tile"><div class="label">胜率</div><div class="value" id="v-rate">—</div><div class="sub" id="v-rate-sub"></div></div>
@@ -194,6 +198,12 @@
         <h2>没跟的原因</h2>
         <p id="v-fills" class="muted small"></p>
         <div id="v-reasons" class="scroll"></div>
+      </div>
+      <div class="card">
+        <h2>暂停和冻结</h2>
+        <p id="v-events" class="muted small"></p>
+        <ul id="v-controls" class="notes"></ul>
+        <div id="v-frozen" class="scroll"></div>
       </div>
     </section>
 

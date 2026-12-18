@@ -166,6 +166,10 @@ struct Submission {
     expires: i64,
     attempted: Option<i64>,
     cancel_requested: bool,
+    /// The venue's `removalLockedUntil` for the order. On a market with a speed bump a new
+    /// order waits until then before it can match, and shows as open meanwhile.
+    #[serde(default)]
+    locked_until: Option<i64>,
 }
 pub(crate) struct Exchange {
     api: Venue,
@@ -258,6 +262,7 @@ impl Exchange {
             expires: expiry,
             attempted: None,
             cancel_requested: false,
+            locked_until: None,
         };
         db::put(c, &format!("job:{}", i.hash), &job)?;
         self.wake.notify_one();

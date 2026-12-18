@@ -18,7 +18,7 @@
 | GET /v1/auth/message、POST /v1/auth | 动态挑战、signer、message、signature，令牌到期前刷新 | 测试只使用回环 HTTP 与 WS 服务器 |
 | POST /v1/orders | MARKET，isFillOrKill、isMinAmountOut、slippageBps、自成交与冻结余额策略、带哈希签名订单 | 必须再次确认生产接口对最小收到量、买卖价格限制、精度截断和费用的定义 |
 | GET /v1/orders、GET /v1/orders/{hash} | OPEN 订单、按签名哈希返回的市场、订单主体、状态和累计份数 | 需要核验最新状态枚举和结算时序 |
-| POST /v1/orders/remove-by-hash | 仅处理本策略已落库、经查单核验并仍为 OPEN 的哈希 | 只移除本策略挂单。撤单与链上结算存在竞态，需等待双重确认 |
+| POST /v1/orders/remove-by-hash | 仅处理本策略已落库、经查单核验并仍为 OPEN 的哈希 | 只移除本策略挂单。下单延迟期间订单还没进盘口，查到 OPEN 不算挂单：过了下单回复的 `removalLockedUntil`（最多按发单后 10 秒算）再 3 秒仍为 OPEN 才移除并暂停开仓，没有这个时间的从发单算起 3 秒。撤单与链上结算存在竞态，需等待双重确认 |
 
 链 ID 固定 56。token ID 为十进制 uint256 字符串。链上金额与份额、下单的 makerAmount、takerAmount、pricePerShare 使用 18 位最小单位，价格与预算在本地使用十进制字符串。成交补账数量默认按 wei 解析，配置 `restAmountUnit=shares` 可显式指定十进制份额。手续费对象的 SHARES 和 COLLATERAL 分别表示份额和抵押品。费用估计来自逐档模拟，最终只按确认回执更新。
 

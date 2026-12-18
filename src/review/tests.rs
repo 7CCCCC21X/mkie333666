@@ -370,8 +370,9 @@ fn the_page_sums_the_day_by_account_and_lists_why_fills_were_not_followed() -> R
     let s = page(&c, &cfg, &w, T)?;
     let name = Names::new(&Graph::load(&c, &w)?).of(LEADER);
     for line in [
-        "复盘".to_owned(),
-        "【今天 12-16】3 期，赢 2 输 1，胜率 67%，盈亏 +5 U，共花 15 U".to_owned(),
+        "复盘 · 今天 12-16".to_owned(),
+        "【现在】开仓正常".to_owned(),
+        "【今天】3 期，赢 2 输 1，胜率 67%，盈亏 +5 U，共花 15 U".to_owned(),
         "出块到下单，中位数 400 毫秒".to_owned(),
         "按跟单对象：".to_owned(),
         "0x00000000…：1 期，赢 1 输 0，胜率 100%，盈亏 +5 U".to_owned(),
@@ -395,7 +396,9 @@ fn the_page_sums_the_day_by_account_and_lists_why_fills_were_not_followed() -> R
     let (c, ..) = ledger()?;
     let s = page(&c, &cfg, &w, T)?;
     assert!(
-        s.starts_with("复盘\n【今天 12-16】还没有下单的场次\n\n【昨天】没有下单的场次\n\n"),
+        s.starts_with(
+            "复盘 · 今天 12-16\n【现在】开仓正常\n\n【今天】还没有下单的场次\n\n【昨天】没有下单的场次\n\n"
+        ),
         "{s}"
     );
     Ok(())
@@ -469,7 +472,8 @@ fn the_settlement_review_names_the_account_from_its_context() -> Result<()> {
         T - 400_000,
     )?;
     db::put(&c, "winner:31", &D)?;
-    let body = settled(&c, "31")?.unwrap();
+    let cfg = Config::load("config.json")?;
+    let body = settled(&c, &cfg, "31")?.unwrap();
     assert!(body.contains("\n跟随 0x5b19aae9… 买涨"), "{body}");
     assert!(body.ends_with("\n本期盈亏 -5 U，输"), "{body}");
     db::put(
@@ -477,7 +481,137 @@ fn the_settlement_review_names_the_account_from_its_context() -> Result<()> {
         &format!("context:{LEADER}"),
         "鲸鱼甲 · 跟单 · 最近确认现金 10 U\n路径",
     )?;
-    assert!(settled(&c, "31")?.unwrap().contains("\n跟随 鲸鱼甲 买涨"));
-    assert_eq!(settled(&c, "32")?, None);
+    assert!(
+        settled(&c, &cfg, "31")?
+            .unwrap()
+            .contains("\n跟随 鲸鱼甲 买涨")
+    );
+    // An account saved without a name goes by its address, not by its group.
+    db::put(
+        &c,
+        &format!("context:{LEADER}"),
+        "· 实盘跟单 · 最近确认现金 10 U",
+    )?;
+    let body = settled(&c, &cfg, "31")?.unwrap();
+    assert!(body.contains("\n跟随 0x5b19aae9… 买涨"), "{body}");
+    // The account's sells after our entry, followed or not, end the review.
+    sold(&c, "31", 1, "SELL", T - 350_000)?;
+    sold(&c, "31", 2, "冻结", T - 340_000)?;
+    sold(&c, "31", 3, "冻结", T - 330_000)?;
+    // A sell before our entry is no exit of ours.
+    sold(&c, "31", 4, "冻结", T - 500_000)?;
+    let body = settled(&c, &cfg, "31")?.unwrap();
+    assert!(
+        body.ends_with(
+            "\n本期盈亏 -5 U，输\n对方之后卖出 3 笔：跟卖 1 笔；2 笔，没跟：紧急停止、链重组、市场冻结或这一场有未完成订单"
+        ),
+        "{body}"
+    );
+    assert_eq!(settled(&c, &cfg, "32")?, None);
+    Ok(())
+}
+
+/// A sell of the followed account in `market`, observed at `observed`.
+fn sold(c: &Connection, market: &str, n: u32, reason: &str, observed: i64) -> Result<()> {
+    c.execute(
+        "INSERT INTO decisions VALUES(?,?,?,'SELL','U',?,?,?,0,?,40,NULL,NULL,NULL)",
+        params![
+            format!("sold:{market}:{n}"),
+            market,
+            LEADER,
+            observed - 200,
+            observed,
+            observed,
+            reason
+        ],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn the_page_says_what_holds_opening_back_and_what_happened_today() -> Result<()> {
+    let (c, cfg, w) = ledger()?;
+    db::put(&c, "live", &true)?;
+    // A round today whose buy paid 0.2 shares of fee.
+    market(&c, "21", 600_000)?;
+    order(
+        &c,
+        "21",
+        1,
+        LEADER,
+        (Side::Buy, U),
+        "FILLED",
+        ("5", "10", "0.2"),
+        T - 800_000,
+    )?;
+    db::put(&c, "winner:21", &U)?;
+    // Entries held back, each by its own reason now.
+    for n in 0..3 {
+        skipped(&c, n, "已暂停开仓", T - 1000 * i64::from(n))?;
+    }
+    skipped(&c, 3, "临近收盘", T - 5000)?;
+    skipped(&c, 4, "有未完成订单", T - 6000)?;
+    // Paused at 22:20 by the bot, and resumed and paused again by hand. One market is
+    // frozen while it still trades, two ended ones were frozen for another reason.
+    db::emit(
+        &c,
+        "risk:a",
+        "暂停新开仓",
+        T - 720_000,
+        "市场冻结或订单未决，已错过减仓，请核对实际持仓",
+    )?;
+    for (ago, what) in [(600_000, "Resume"), (300_000, "Pause")] {
+        c.execute(
+            "INSERT INTO audit(time_ms,kind,data) VALUES(?,'control',?)",
+            params![T - ago, format!("\"{what}\"")],
+        )?;
+    }
+    db::put(&c, "pause", &true)?;
+    db::put(
+        &c,
+        "market_meta:41",
+        &json!({"id":"41","start":T - 60_000,"end":T + 240_000}),
+    )?;
+    db::put(&c, "lock:41", &true)?;
+    let why = "链上份额与目标成交账本不符，需先核对";
+    for (id, ago) in [("41", 30_000), ("39", 400_000), ("38", 700_000)] {
+        db::emit(
+            &c,
+            &format!("lock:{id}:{why}"),
+            "市场已冻结",
+            T - ago,
+            &format!("市场 {id}\n{why}\n{LEADER}\n按成交记录：涨 1 份，跌 0 份"),
+        )?;
+    }
+    // Yesterday's freeze is not today's.
+    db::emit(
+        &c,
+        "lock:30:x",
+        "市场已冻结",
+        T - 86_400_000,
+        "市场 30\n别的原因",
+    )?;
+    let s = page(&c, &cfg, &w, T)?;
+    for line in [
+        "【现在】开仓已暂停：手动暂停，22:27。仍会跟随减仓，核对持仓后在服务器上执行 sudo bash live.sh resume 解除",
+        "市场 41（22:31–22:36）已冻结：链上份额与目标成交账本不符，需先核对",
+        "买入 10 份，花 5 U，手续费 0.2 份；结算可兑付 9.8 U",
+        "3 笔，已暂停开仓，只跟减仓",
+        "1 笔，离收盘不到 20 秒",
+        "1 笔，还有订单在等结果，先不开新仓",
+        "今天暂停和恢复 3 次：",
+        "22:20 暂停开仓：市场冻结或订单未决，已错过减仓，请核对实际持仓",
+        "22:22 恢复开仓",
+        "22:27 手动暂停开仓",
+        "今天冻结市场 3 次：",
+        "链上份额与目标成交账本不符，需先核对：3 次，最近 22:31 市场 41",
+    ] {
+        assert!(s.lines().any(|l| l == line), "{line}\n{s}");
+    }
+    assert!(!s.contains("别的原因"), "{s}");
+    // Nothing else holds it back once it is resumed and the market has ended.
+    db::put(&c, "pause", &false)?;
+    let s = page(&c, &cfg, &w, T + 300_000)?;
+    assert!(s.contains("\n【现在】开仓正常\n"), "{s}");
     Ok(())
 }

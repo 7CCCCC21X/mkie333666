@@ -168,13 +168,18 @@ pub fn pause(db: &Connection, id: &str, message: &str) -> Result<()> {
     Ok(())
 }
 pub fn lock(db: &Connection, id: &str, why: &str) -> Result<()> {
+    lock_with(db, id, why, "")
+}
+/// Like `lock`, with details under the reason. The alert is keyed by the reason alone.
+pub fn lock_with(db: &Connection, id: &str, why: &str, detail: &str) -> Result<()> {
     put(db, &format!("lock:{id}"), &true)?;
+    let body = format!("市场 {id}\n{why}\n{detail}");
     emit(
         db,
         &format!("lock:{id}:{why}"),
         "市场已冻结",
         now(),
-        &format!("市场 {id}\n{why}"),
+        body.trim_end(),
     )?;
     Ok(())
 }

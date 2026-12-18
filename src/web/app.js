@@ -603,6 +603,7 @@
       { label: '买入花费', num: true, cell: (x) => usd(x.cost) },
       { label: '卖出所得', num: true, cell: (x) => (x.sells ? usd(x.proceeds) : '—') },
       { label: '结算可兑付', num: true, cell: (x) => (x.winner && x.payout !== null ? usd(x.payout) : '—') },
+      { label: '对方之后卖出', wrap: true, cell: (x) => (x.exits ? x.exits.replace(/^对方之后卖出 /, '') : '—') },
     ], v.rounds, { empty: v.day === v.today ? '今天还没有下单的场次' : '这一天没有下单的场次' }));
     put('v-leaders', tallyTable(v.leaders, '这一天没有下单'));
     put('v-overall', tallyTable(v.overall_leaders, '还没有下单的场次'));
@@ -611,6 +612,21 @@
       { label: '原因', wrap: true, cell: (r) => r.reason.replace(/^没跟：/, '') },
       { label: '笔数', num: true, cell: (r) => num(r.count, 0) },
     ], v.reasons) : null);
+    // Shown with every day: what holds opening back now.
+    put('v-now', (v.now || []).map((line) => h('li', { text: line })));
+    const controls = v.controls || [];
+    const frozen = v.frozen || [];
+    const day = v.day === v.today ? '今天' : '这一天';
+    $('v-events').textContent = controls.length || frozen.length
+      ? day + '暂停和恢复 ' + num(v.controls_total, 0) + ' 次' + (v.controls_total > controls.length ? '，下面是最近 ' + controls.length + ' 次' : '') + '；冻结市场 ' + num(frozen.reduce((n, r) => n + r.count, 0), 0) + ' 次。'
+      : day + '没有暂停开仓，也没有冻结市场。';
+    put('v-controls', controls.map((e) => h('li', { text: when(e.time_ms) + ' ' + e.text })));
+    put('v-frozen', frozen.length ? table([
+      { label: '冻结原因', wrap: true, cell: (r) => r.reason },
+      { label: '次数', num: true, cell: (r) => num(r.count, 0) },
+      { label: '最近一次', cell: (r) => when(r.last_ms) },
+      { label: '市场', cell: (r) => r.market },
+    ], frozen) : null);
   }
 
   // ---------- alerts ----------

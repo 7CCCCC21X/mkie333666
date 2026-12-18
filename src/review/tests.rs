@@ -57,6 +57,7 @@ fn order(
         vwap: a("0.5"),
         slippage: String::new(),
         expected: Quote::default(),
+        shares: None,
         status: serde_json::from_value(json!(status))?,
         filled: Receipt {
             cash: a(cash),

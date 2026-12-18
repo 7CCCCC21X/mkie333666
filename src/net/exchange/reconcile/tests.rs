@@ -31,6 +31,9 @@ struct Calls {
     missing: AtomicBool,
     /// Added to every block time, to move the chain past an order's expiration.
     clock: std::sync::atomic::AtomicI64,
+    /// The book moved within the slippage: a buy gets 9.9 shares for its cost, not 10.
+    fewer: AtomicBool,
+    slippage: Mutex<Value>,
 }
 async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
     Mock::start(move|line,b|{
@@ -47,6 +50,7 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
             "/v1/orders"=>{
                 assert!(b["data"]["isFillOrKill"]==true && b["data"]["selfTradePrevention"]=="CANCEL_TAKER");
                 calls.submits.fetch_add(1,SeqCst);
+                *calls.slippage.lock().unwrap()=b["data"]["slippageBps"].clone();
                 let mut order=b["data"]["order"].clone();
                 order.as_object_mut().unwrap().remove("signature");
                 *calls.order.lock().unwrap()=order.clone();
@@ -62,7 +66,10 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
                 let order=calls.order.lock().unwrap().clone();
                 let status=calls.status.lock().unwrap().clone();
                 ok(json!({"marketId":77,"strategy":"MARKET","order":order,"status":status,
-                  "amountFilled":if status=="FILLED"{"10000000000000000000"}else{"0"}}))
+                  "amountFilled":match status.as_str(){
+                      "FILLED" if calls.fewer.load(SeqCst)=>"9900000000000000000",
+                      "FILLED"=>"10000000000000000000",
+                      _=>"0"}}))
             },
             "/" if b["method"]=="eth_getBlockByNumber"=>rpc(block(hex_height(&scalar(&b["params"][0]).unwrap()).unwrap(),now()+calls.clock.load(SeqCst))),
             "/" if b["method"]=="eth_chainId"=>rpc(json!("0x38")),
@@ -93,9 +100,10 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
                 assert!(filter["topics"][1]==o["hash"]);
                 if calls.status.lock().unwrap().as_str()!="FILLED"{return rpc(json!([]))}
                 let token=o["tokenId"].as_str().unwrap().parse::<ethnum::U256>().unwrap();
+                let shares=amount(if calls.fewer.load(SeqCst){"9.9"}else{"10"}).0;
                 let log=json!({"address":filter["address"],"transactionHash":keccak("own-fill"),"blockHash":keccak("51"),
                    "blockNumber":"0x33","logIndex":"0x6","topics":[*FILLED,o["hash"],filter["topics"][2],topic_address(filter["address"].as_str().unwrap())],
-                   "data":format!("0x{:064x}{token:064x}{:064x}{:064x}{:064x}",0,amount("5").0,amount("10").0,amount("0.03").0)});
+                   "data":format!("0x{:064x}{token:064x}{:064x}{shares:064x}{:064x}",0,amount("5").0,amount("0.03").0)});
                 rpc(json!([log,log]))
             },
             _=>(404,json!({}))
@@ -257,6 +265,32 @@ async fn timeout_then_confirmed_on_chain_never_resubmits_after_restart() -> Resu
         )?,
         0
     );
+    Ok(())
+}
+/// The leader paid 0.5, so the limit is 0.51 and the order may take up to 196 basis
+/// points of slippage. The book moved before it matched: the same 5 USDT bought 9.9
+/// shares instead of 10, still above the signed minimum. That is a fill.
+#[tokio::test]
+async fn a_buy_that_got_fewer_shares_within_its_slippage_is_filled() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    t.calls.fewer.store(true, SeqCst);
+    let hash = t.plan(amount("50"))?.unwrap();
+    let j = t.take()?.unwrap();
+    t.x.dispatch(&t.net, &j).await?;
+    assert_eq!(*t.calls.slippage.lock().unwrap(), "196");
+    assert_eq!(
+        t.calls.order.lock().unwrap()["takerAmount"],
+        amount("9.804").0.to_string()
+    );
+    let j = t.take()?.unwrap();
+    t.x.poll(&t.net, &j).await?;
+    let c = db::open(&t.path)?;
+    assert_eq!(Intent::by_hash(&c, &hash)?.unwrap().status, Status::Filled);
+    assert_eq!(
+        Portfolio::load(&c, &t.net.cfg, now())?.positions["77"].qty,
+        amount("9.87")
+    );
+    assert!(!db::pending(&c, None)? && !db::flag(&c, "pause")?);
     Ok(())
 }
 #[tokio::test]
@@ -622,5 +656,45 @@ fn rounding_a_sell_is_not_a_missed_exit_but_missing_depth_is() -> Result<()> {
     assert!(missed_exit(Status::Filled, held, "5".parse()?));
     assert!(missed_exit(Status::Cancelled, held, sent));
     assert!(missed_exit(Status::PartialCancelled, held, sent));
+    Ok(())
+}
+
+#[test]
+fn a_filled_buy_may_get_fewer_shares_within_its_slippage_but_a_sell_sells_its_size() -> Result<()> {
+    let size: Amount = "9.8765".parse()?;
+    // The venue sizes a buy from its signed cost, a wei over the built size here.
+    let most = Amount(size.0 + 1);
+    let least: Amount = "9.6437046".parse()?;
+    let fewer: Amount = "9.7".parse()?;
+    for shares in [most, size, fewer, least] {
+        assert_eq!(
+            final_state("FILLED", shares, shares, most, least)?,
+            Status::Filled
+        );
+    }
+    // Under the signed minimum, or over what the cost buys, is never a fill.
+    let under = Amount(least.0 - 1);
+    assert!(final_state("FILLED", under, under, most, least).is_err());
+    let over = Amount(most.0 + 1);
+    assert!(final_state("FILLED", over, over, most, least).is_err());
+    // Shares still awaiting confirmations keep the order open.
+    assert_eq!(
+        final_state("FILLED", fewer, least, most, least)?,
+        Status::Pending
+    );
+    // A sell gives exactly its size.
+    assert_eq!(
+        final_state("FILLED", size, size, size, size)?,
+        Status::Filled
+    );
+    assert!(final_state("FILLED", fewer, fewer, size, size).is_err());
+    assert_eq!(
+        final_state("CANCELLED", ZERO, ZERO, most, least)?,
+        Status::Cancelled
+    );
+    assert_eq!(
+        final_state("EXPIRED", fewer, fewer, most, least)?,
+        Status::PartialCancelled
+    );
     Ok(())
 }

@@ -564,39 +564,66 @@ impl Network {
             sleep(Duration::from_millis(self.cfg.rest_ms)).await;
         }
     }
+    /// Ends without an error only once no market needs a book. Markets roll over every
+    /// period. The connection follows them by subscribing to the new market and leaving
+    /// the old one, so the books of the markets that stay are never dropped.
     pub(super) async fn book_session(&self, ids: &BTreeSet<String>) -> Result<()> {
         let mut ws = self.http.predict_socket().await?;
-        // The server reads only the first topic of a subscribe, so each market gets its own.
-        // A refused one arrives as an error reply and ends the session.
-        for (n, id) in ids.iter().enumerate() {
-            socket::send(
-                &mut ws,
-                json!({"method":"subscribe","requestId":n + 1,"params":[format!("predictOrderbook/{id}")]}),
-            )
-            .await?;
-        }
-        let mut refresh = interval(Duration::from_secs(5));
+        let mut subscribed = BTreeSet::new();
+        let mut want = ids.clone();
+        let mut request = 0;
+        let mut refresh = interval(Duration::from_secs(1));
         refresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut ready = false;
         loop {
-            let msg = {
-                let response = socket::next(&mut ws);
-                tokio::pin!(response);
+            if want != subscribed {
+                if want.is_empty() {
+                    return Ok(());
+                }
+                // The server reads only the first topic of a request, so each market gets
+                // its own. A refused one arrives as an error reply and ends the session.
+                for (method, id) in want
+                    .difference(&subscribed)
+                    .map(|id| ("subscribe", id))
+                    .chain(subscribed.difference(&want).map(|id| ("unsubscribe", id)))
+                {
+                    request += 1;
+                    socket::send(
+                        &mut ws,
+                        json!({"method":method,"requestId":request,"params":[format!("predictOrderbook/{id}")]}),
+                    )
+                    .await?;
+                }
+                self.cache
+                    .write()
+                    .await
+                    .books
+                    .retain(|id, _| want.contains(id) || !subscribed.contains(id));
+                subscribed = want.clone();
+            }
+            let changed = async {
                 loop {
-                    tokio::select! {
-                        _=refresh.tick()=>{
-                            if &self.topics().await!=ids{return Ok(())}
-                        }
-                        v=&mut response=>break v?
+                    refresh.tick().await;
+                    let topics = self.topics().await;
+                    if topics != subscribed {
+                        return topics;
                     }
                 }
+            };
+            let msg = match socket::next_or(&mut ws, changed).await? {
+                socket::Next::Woken(topics) => {
+                    want = topics;
+                    continue;
+                }
+                socket::Next::Message(msg) => msg,
             };
             let Some(topic) = msg["topic"].as_str() else {
                 continue;
             };
+            // Updates still on their way for a market just left are dropped.
             let Some(id) = topic
                 .strip_prefix("predictOrderbook/")
-                .filter(|id| ids.contains(*id))
+                .filter(|id| subscribed.contains(*id))
             else {
                 continue;
             };

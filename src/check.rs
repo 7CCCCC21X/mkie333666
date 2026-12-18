@@ -1704,6 +1704,7 @@ mod tests {
             vwap: a("0.5"),
             slippage: "0".into(),
             expected: Quote::default(),
+            shares: None,
             status,
             filled: Receipt {
                 cash: a(cash),

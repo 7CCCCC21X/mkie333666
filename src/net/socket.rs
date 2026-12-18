@@ -106,9 +106,28 @@ pub async fn send(ws: &mut Socket, v: Value) -> Result<()> {
     Ok(())
 }
 pub async fn next(ws: &mut Socket) -> Result<Value> {
+    match next_or(ws, std::future::pending::<std::convert::Infallible>()).await? {
+        Next::Message(v) => Ok(v),
+        Next::Woken(never) => match never {},
+    }
+}
+/// A message, or the output of the future that finished first.
+pub enum Next<T> {
+    Message(Value),
+    Woken(T),
+}
+/// Reads like `next` until `wake` finishes. Only the wait for a frame gives way, never a
+/// reply on its way out, so the connection stays usable afterwards. A heartbeat left
+/// unanswered gets it closed by the server.
+pub async fn next_or<T>(ws: &mut Socket, wake: impl Future<Output = T>) -> Result<Next<T>> {
+    tokio::pin!(wake);
     let mut pinged = false;
     loop {
-        let frame = match timeout(Duration::from_secs(15), ws.next_frame()).await {
+        let read = tokio::select! {
+            read = timeout(Duration::from_secs(15), ws.next_frame()) => read,
+            woken = &mut wake => return Ok(Next::Woken(woken)),
+        };
+        let frame = match read {
             Ok(f) => f.map_err(|_| anyhow::anyhow!("WebSocket 连接断开"))?,
             Err(_) if !pinged => {
                 pinged = true;
@@ -133,7 +152,7 @@ pub async fn next(ws: &mut Socket) -> Result<Value> {
                     msg.get("error").is_none_or(Value::is_null) && msg["success"] != false,
                     "订阅被拒绝"
                 );
-                return Ok(msg);
+                return Ok(Next::Message(msg));
             }
             OpCode::Close => anyhow::bail!("WebSocket 关闭"),
             _ => {}

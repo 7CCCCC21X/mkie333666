@@ -245,6 +245,7 @@ impl Exchange {
         i.hash = plan.hash()?;
         i.expected.qty = plan.amount;
         i.expected.avg = plan.price;
+        i.shares = plan.buy.then(|| (plan.taker, plan.most()));
         i.slippage = plan.price.diff(i.vwap);
         if !i.reserve(c)? {
             return Ok(false);

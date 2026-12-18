@@ -229,6 +229,11 @@ pub struct Intent {
     pub expected: Quote,
     pub status: Status,
     pub filled: Receipt,
+    /// The fewest and most shares a complete live buy may give, when not exactly the
+    /// plan's: the signed minimum, and what its cost buys at the planned average. The
+    /// venue fills within the slippage, so the shares depend on how the book moved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shares: Option<(Amount, Amount)>,
 }
 impl Intent {
     pub fn plan(
@@ -258,6 +263,7 @@ impl Intent {
             expected: q,
             status: Status::Pending,
             filled: Receipt::default(),
+            shares: None,
         }
     }
     pub fn receipt(&self) -> Receipt {
@@ -312,9 +318,12 @@ pub fn reconcile(
     let delta = r.qty.minus(prev.qty)?;
     let cash = r.cash.minus(prev.cash)?;
     let fee = r.fee_asset.minus(prev.fee_asset)?;
-    ensure!(r.qty <= intent.expected.qty, "累计成交超过委托份额");
+    let (least, most) = intent
+        .shares
+        .unwrap_or((intent.expected.qty, intent.expected.qty));
+    ensure!(r.qty <= most, "累计成交超过委托份额");
     ensure!(
-        status != Status::Filled || r.qty == intent.expected.qty,
+        status != Status::Filled || r.qty >= least,
         "不完整的成交回报"
     );
     ensure!(

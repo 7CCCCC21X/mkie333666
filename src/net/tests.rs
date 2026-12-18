@@ -430,6 +430,113 @@ async fn book_feed_sends_the_key_and_subscribes_each_market_alone() -> Result<()
     assert!(net.cache.read().await.books.contains_key("78"));
     Ok(())
 }
+/// Markets roll over every period. The connection stays open: the new market is
+/// subscribed, the one that ended is left, and the book of the market that stays is kept.
+#[tokio::test]
+async fn a_rollover_changes_the_subscriptions_on_the_open_connection() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let tmp = tempfile::tempdir()?;
+    let (listener, ws) = local_ws().await?;
+    let live = market()?;
+    let mut next = live.clone();
+    next.id = "78".into();
+    (next.start, next.end) = (live.end, live.end + 300_000);
+    let tokens = |id: &str| {
+        [("1", Direction::U), ("2", Direction::D)]
+            .into_iter()
+            .map(|(n, d)| (format!("{id}{n}"), d))
+            .collect()
+    };
+    next.tokens = tokens("78");
+    let mut after = next.clone();
+    after.id = "79".into();
+    after.tokens = tokens("79");
+    let net = Network::new(
+        &tmp.path().join("test.sqlite"),
+        cfg,
+        w,
+        ReadClients::local("http://127.0.0.1/".parse()?, ws)?,
+        vec![live, next],
+    )?;
+    let book = |id: u32| {
+        let data = json!({"marketId":id,"updateTimestampMs":now(),"asks":[[0.51,200]],"bids":[[0.49,100]]});
+        Frame::text(json!({"topic":format!("predictOrderbook/{id}"),"data":data}).to_string())
+    };
+    let srv = tokio::spawn(async move {
+        let mut server = upgrade(&listener, true).await?;
+        let mut requests = vec![];
+        for _ in 0..4 {
+            if requests.len() == 2 {
+                for id in [77, 78] {
+                    server.send(book(id)).await?;
+                }
+            }
+            let frame = server.next_frame().await?;
+            let sub: Value = serde_json::from_slice(frame.payload())?;
+            requests.push((
+                sub["method"].clone(),
+                sub["requestId"].clone(),
+                sub["params"].clone(),
+            ));
+        }
+        assert_eq!(
+            requests,
+            [
+                (json!("subscribe"), json!(1), json!(["predictOrderbook/77"])),
+                (json!("subscribe"), json!(2), json!(["predictOrderbook/78"])),
+                (json!("subscribe"), json!(3), json!(["predictOrderbook/79"])),
+                (
+                    json!("unsubscribe"),
+                    json!(4),
+                    json!(["predictOrderbook/77"])
+                ),
+            ]
+        );
+        // An update for the market just left can still be on its way.
+        for id in [77, 79] {
+            server.send(book(id)).await?;
+        }
+        // The client never came back on another connection.
+        assert!(
+            timeout(Duration::from_millis(300), listener.accept())
+                .await
+                .is_err()
+        );
+        Ok::<_, anyhow::Error>(server)
+    });
+    let client = net.clone();
+    let handle = tokio::spawn(async move { client.book_loop().await });
+    books_held(&net, &["77", "78"]).await?;
+    let kept = net.cache.read().await.books["78"].time;
+    {
+        let mut cache = net.cache.write().await;
+        cache.markets.get_mut("77").context("市场")?.end = now() - 1;
+        cache.markets.insert(after.id.clone(), after);
+    }
+    books_held(&net, &["78", "79"]).await?;
+    let _server = timeout(Duration::from_secs(8), srv).await???;
+    handle.abort();
+    let cache = net.cache.read().await;
+    assert!(!cache.books.contains_key("77"));
+    assert_eq!(cache.books["78"].time, kept);
+    Ok(())
+}
+async fn books_held(net: &Network, ids: &[&str]) -> Result<()> {
+    timeout(Duration::from_secs(8), async {
+        loop {
+            if ids.iter().all(|id| {
+                net.cache
+                    .try_read()
+                    .is_ok_and(|c| c.books.contains_key(*id))
+            }) {
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    Ok(())
+}
 #[tokio::test]
 async fn book_archive_shares_commits_and_bounds_its_queue() -> Result<()> {
     let (cfg, w) = settings()?;

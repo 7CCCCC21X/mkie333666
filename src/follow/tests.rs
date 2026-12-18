@@ -94,6 +94,7 @@ fn console_changes_stay_and_a_changed_configuration_applies_as_a_difference() ->
         &cfg,
         &w,
         &[item(&watched, true, ""), item(&s[0], false, "")],
+        By::Web,
         T,
     )?;
     assert_eq!(lines.len(), 2);
@@ -172,7 +173,7 @@ fn a_pending_address_is_confirmed_as_an_account_and_followed() -> Result<()> {
     assert!(Graph::load(&c, &w)?.candidates.contains_key(&a));
     assert_eq!(has(&c, &a)?, Some(false));
 
-    let lines = change(&c, &cfg, &w, &[item(&a, true, "新号")], T)?;
+    let lines = change(&c, &cfg, &w, &[item(&a, true, "新号")], By::Web, T)?;
     assert_eq!(
         lines,
         [format!(
@@ -268,7 +269,7 @@ fn imports_choose_watch_or_follow_per_address_and_refuse_what_is_no_account() ->
     assert_eq!(view["rows"][0]["state"], json!("new"));
     assert_eq!(view["rows"][2]["state"], json!("invalid"));
     // One refusal refuses the whole change, with every reason, and saves nothing.
-    let Err(e) = change(&c, &cfg, &w, &items, T) else {
+    let Err(e) = change(&c, &cfg, &w, &items, By::Web, T) else {
         panic!("saved despite refusals")
     };
     let why = e.downcast_ref::<Refused>().context("refused")?.0.clone();
@@ -280,7 +281,7 @@ fn imports_choose_watch_or_follow_per_address_and_refuse_what_is_no_account() ->
     assert!(!Graph::load(&c, &w)?.accounts.contains_key(&watch));
 
     // Each address as chosen: one watched only, one followed.
-    let lines = change(&c, &cfg, &w, &items[..2], T)?;
+    let lines = change(&c, &cfg, &w, &items[..2], By::Web, T)?;
     assert_eq!(
         lines,
         [
@@ -302,17 +303,24 @@ fn imports_choose_watch_or_follow_per_address_and_refuse_what_is_no_account() ->
 
     // Watching another address only is no change of whom the bot follows.
     let other = addr(0xa3);
-    change(&c, &cfg, &w, &[item(&other, false, "")], T)?;
+    change(&c, &cfg, &w, &[item(&other, false, "")], By::Web, T)?;
     let added = alerts(&c, ADDED)?;
     assert_eq!(added.len(), 1);
     assert!(!added[0].contains("现在跟单"), "{}", added[0]);
 
     // Stopping, then the same again.
-    let lines = change(&c, &cfg, &w, &[item(&follow, false, "改名无效")], T)?;
+    let lines = change(
+        &c,
+        &cfg,
+        &w,
+        &[item(&follow, false, "改名无效")],
+        By::Web,
+        T,
+    )?;
     assert_eq!(lines, [format!("取消跟单，继续观察：{follow}")]);
     assert!(alerts(&c, CHANGED)?[1].contains("已有持仓仍跟随它减仓"));
     assert_eq!(Graph::load(&c, &w)?.accounts[&follow].name, "");
-    let Err(e) = change(&c, &cfg, &w, &[item(&follow, false, "")], T) else {
+    let Err(e) = change(&c, &cfg, &w, &[item(&follow, false, "")], By::Web, T) else {
         panic!("saved nothing as a change")
     };
     assert_eq!(
@@ -328,7 +336,7 @@ fn an_old_bot_and_a_long_list_are_refused() -> Result<()> {
     let (cfg, w) = settings()?;
     let c = db::memory()?;
     // No start of this version yet: the bot would ignore the change.
-    let Err(e) = change(&c, &cfg, &w, &[item(&addr(1), true, "")], T) else {
+    let Err(e) = change(&c, &cfg, &w, &[item(&addr(1), true, "")], By::Web, T) else {
         panic!("changed a list no bot reads")
     };
     assert!(
@@ -343,14 +351,14 @@ fn an_old_bot_and_a_long_list_are_refused() -> Result<()> {
     let many = (1..=room as u32 + 1)
         .map(|n| item(&addr(n), true, ""))
         .collect::<Vec<_>>();
-    let Err(e) = change(&c, &cfg, &w, &many, T) else {
+    let Err(e) = change(&c, &cfg, &w, &many, By::Web, T) else {
         panic!("followed more than the most")
     };
     assert_eq!(
         e.downcast_ref::<Refused>().context("refused")?.0,
         format!("跟单账号最多 {MOST} 个，这次改完会有 {} 个", MOST + 1)
     );
-    change(&c, &cfg, &w, &many[..room], T)?;
+    change(&c, &cfg, &w, &many[..room], By::Web, T)?;
     assert_eq!(stored(&c)?.map(|l| l.len()), Some(MOST));
     Ok(())
 }

@@ -282,6 +282,8 @@ async fn every_view_needs_the_token_and_a_wrong_one_is_slow() -> Result<()> {
         "/api/alerts",
         "/api/watch",
         "/api/latency",
+        "/api/review",
+        "/api/review?day=2026-12-16",
     ] {
         let a = s.get(path, Some(TOKEN)).await?;
         assert!(a.status == 200 && a.hardened(), "{path}");
@@ -882,6 +884,73 @@ async fn views_show_recorded_data_without_display_tricks() -> Result<()> {
         "{text:?}"
     );
     assert_eq!(a[0]["time_ms"], 5000);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_review_view_shows_a_chosen_day_and_refuses_anything_else() -> Result<()> {
+    let s = Console::start(false).await?;
+    let w = Watchlist::load("watchlist.json")?;
+    let leader = &w.accounts[0].address;
+    let c = db::open(&s.path)?;
+    // A round that closed at 2026-12-16 22:30 Beijing time: 5 U for 10 shares of the winner.
+    let end: i64 = 1_797_431_400_000;
+    db::put(
+        &c,
+        "market_meta:7",
+        &json!({"id": "7", "start": end - 300_000, "end": end}),
+    )?;
+    db::put(&c, "winner:7", &crate::protocol::Direction::U)?;
+    let intent = json!({
+        "id": "cluster:7:1", "hash": "h1", "market": "7", "source": "56:tx:1", "leader": leader,
+        "dir": "U", "side": "BUY", "seq": 1, "target_qty": "0", "requested": "5", "limit": "0.6",
+        "vwap": "0.48", "slippage": "", "expected": {"qty":"0","cash":"0","fee":"0","fee_in_received_asset":"0","avg":"0","worst":"0","impact":"","full":true},
+        "status": "FILLED", "filled": {"cash": "5", "qty": "10", "fee_asset": "0"}
+    });
+    c.execute(
+        "INSERT INTO intents VALUES('cluster:7:1','h1','7','FILLED','56:tx:1',?)",
+        [intent.to_string()],
+    )?;
+    let a = s.get("/api/review?day=2026-12-16", Some(TOKEN)).await?;
+    assert_eq!(a.status, 200, "{}", a.body);
+    let v = &a.body;
+    assert_eq!(v["day"], "2026-12-16");
+    assert!(v["days"].as_array().unwrap().contains(&json!("2026-12-16")));
+    let x = &v["rounds"][0];
+    assert_eq!(
+        (&x["market"], &x["window"], &x["state"]),
+        (&json!("7"), &json!("22:25–22:30"), &json!("赢"))
+    );
+    assert_eq!(
+        (&x["pnl"], &x["price"], &x["leader_price"]),
+        (&json!("+5"), &json!("0.5"), &json!("0.48"))
+    );
+    assert_eq!(x["name"], json!(w.accounts[0].name));
+    assert_eq!(
+        (&v["summary"]["pnl"], &v["summary"]["win_rate"]),
+        (&json!("+5"), &json!(100))
+    );
+    assert_eq!(v["overall_leaders"][0]["leader"], json!(leader));
+    // Another day, empty, still lists the days that have rounds.
+    let v = s.get("/api/review?day=2026-12-15", Some(TOKEN)).await?.body;
+    assert_eq!(
+        (&v["day"], &v["rounds"]),
+        (&json!("2026-12-15"), &json!([]))
+    );
+    assert!(v["days"].as_array().unwrap().contains(&json!("2026-12-16")));
+    for bad in [
+        "/api/review?day=2026-12-32",
+        "/api/review?day=2026-1-5",
+        "/api/review?day=",
+        "/api/review?date=2026-12-16",
+        "/api/review?day=2026-12-16&x=1",
+        "/api/review?day=2026-12-16%00",
+    ] {
+        let a = s.get(bad, Some(TOKEN)).await?;
+        assert_eq!(a.status, 400, "{bad}");
+        assert_eq!(a.body["error"], "日期格式应为 2026-12-18", "{bad}");
+    }
+    assert_eq!(s.get("/api/review", None).await?.status, 401);
     Ok(())
 }
 

@@ -10,7 +10,7 @@ use predict_cluster::{
     orders::Portfolio,
     replay,
     report::status,
-    risk,
+    review, risk,
     telegram::{Bot, Page},
     units::{bjt, now},
     web,
@@ -68,6 +68,8 @@ enum Command {
     Decisions,
     /// 订单持仓：现金、持仓和最近 8 笔订单的结果，与 Telegram /orders 相同
     Orders,
+    /// 复盘：今天每一期的盈亏、胜率、跟单对象的成绩和没跟的原因，与 Telegram /review 相同
+    Review,
     /// 检查常驻进程心跳
     Health,
     /// 查看观察名单和待复核路径
@@ -167,11 +169,15 @@ async fn serve(
     instance.try_lock().context("数据目录已有运行实例")?;
     let bot = {
         let (cfg, w) = (cfg.clone(), w.clone());
-        Bot::load(&cfg)?.with_pages(Arc::new(move |c, page| match page {
-            Page::Check => check::text(c, &cfg, &w, now()),
-            Page::Decisions => check::decisions(c, &cfg, &w, now()),
-            Page::Orders => check::orders(c, &cfg, &w, now()),
-        }))
+        Bot::load(&cfg)?
+            .with_settings(cfg.clone(), w.clone())
+            .with_pages(Arc::new(move |c, page| match page {
+                Page::Check => check::text(c, &cfg, &w, now()),
+                Page::Decisions => check::decisions(c, &cfg, &w, now()),
+                Page::Orders => check::orders(c, &cfg, &w, now()),
+                Page::Review => review::page(c, &cfg, &w, now()),
+                Page::List => follow::text(c, &cfg, &w),
+            }))
     };
     let daily = check::daily_at(&cfg)?.map(|at| (cfg.clone(), w.clone(), at));
     let feed = env::var("FEED").unwrap_or_else(|_| "offline".into());
@@ -528,12 +534,13 @@ async fn main() -> Result<()> {
             print(status(&c, &cfg, &w)?)
         }
         Command::Status => print(status(&c, &cfg, &w)?),
-        Command::Report | Command::Decisions | Command::Orders => {
+        Command::Report | Command::Decisions | Command::Orders | Command::Review => {
             // One snapshot, while the service keeps writing.
             let tx = c.transaction()?;
             let page = match command {
                 Command::Decisions => check::decisions(&tx, &cfg, &w, now())?,
                 Command::Orders => check::orders(&tx, &cfg, &w, now())?,
+                Command::Review => review::page(&tx, &cfg, &w, now())?,
                 _ => check::text(&tx, &cfg, &w, now())?,
             };
             println!("{page}");

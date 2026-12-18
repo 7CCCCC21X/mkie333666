@@ -184,7 +184,7 @@ impl Signer {
         let wallet = checksum(&self.wallet)?;
         Ok(json!({"data":{
             "strategy":"MARKET","pricePerShare":p.price.0.to_string(),
-            "slippageBps":"0","isMinAmountOut":p.buy,"isFillOrKill":true,
+            "slippageBps":p.slippage_bps.to_string(),"isMinAmountOut":p.buy,"isFillOrKill":true,
             "selfTradePrevention":"CANCEL_TAKER","reservedBalancePolicy":"REJECT_MARKET_ORDER",
             "order":{"salt":p.salt.to_string(),"maker":wallet,"signer":wallet,"taker":NO_TAKER,
                 "tokenId":p.token,"makerAmount":p.maker.0.to_string(),"takerAmount":p.taker.0.to_string(),
@@ -232,8 +232,43 @@ pub(super) struct Plan {
     pub nonce: String,
     pub fee_rate_bps: u32,
     pub buy: bool,
+    /// The room the strategy's limit leaves beyond the book's worst level, in basis
+    /// points. The venue cancels the order only when the book moves further than this.
+    #[serde(default)]
+    pub slippage_bps: u32,
+}
+/// The widest whole basis points the venue may move a market order by while the signed
+/// ratio stays within the strategy's limit: a buy's highest price, a sell's lowest.
+fn room(buy: bool, worst: Amount, limit: Amount) -> u32 {
+    let (far, near) = if buy { (limit, worst) } else { (worst, limit) };
+    if far <= near {
+        return 0;
+    }
+    // At most 9999: both prices lie between 0 and 1, so the share of `far` is below one.
+    let bps = (far.0 - near.0).saturating_mul(10_000) / far.0;
+    u32::try_from(bps).unwrap_or(0).min(9_999)
+}
+/// The SDK's slippage: the signed minimum to receive drops by `bps` basis points.
+fn deflate(n: Amount, bps: u32) -> Result<Amount> {
+    let kept =
+        n.0.checked_mul(u128::from(10_000 - bps))
+            .context("金额溢出")?;
+    Ok(Amount(kept / 10_000))
 }
 impl Plan {
+    /// The most shares the venue may report for this order. A buy is sized by its cost:
+    /// the venue derives its shares as `makerAmount * 1e18 / pricePerShare`, which rounding
+    /// can put a few wei above the size the order was built for.
+    pub fn most(&self) -> Amount {
+        if !self.buy || self.price == ZERO {
+            return self.amount;
+        }
+        let derived = U256::from(self.maker.0) * U256::from(SCALE) / U256::from(self.price.0);
+        u128::try_from(derived)
+            .map(Amount)
+            .unwrap_or(self.amount)
+            .max(self.amount)
+    }
     pub fn create(
         i: &Intent,
         m: &Market,
@@ -282,7 +317,9 @@ impl Plan {
             "深度不足或限价无效"
         );
         let price = Amount(u128::try_from(total / U256::from(amount.0))?);
-        let (maker, taker) = if buy {
+        // As the SDK computes them: a buy spends the book's cost and receives at least
+        // that cost at the worst level; a sell gives its shares for at least the worst level.
+        let (maker, at_worst) = if buy {
             (
                 Amount(u128::try_from(total / U256::from(SCALE))?),
                 Amount(u128::try_from(total / U256::from(worst.0))?),
@@ -290,17 +327,35 @@ impl Plan {
         } else {
             (amount, amount.cost(worst)?)
         };
+        // Only a buy has a value minimum (1 USDT). A market sell needs 0.01 share.
+        let allowed = |taker: Amount| -> Result<bool> {
+            Ok(if buy {
+                maker >= m.min_value && worst <= i.limit && maker <= taker.cost(i.limit)?
+            } else {
+                worst >= i.limit && taker >= maker.ceil_ratio(i.limit, ONE)?
+            })
+        };
+        // The order waits out the market's speed bump before it reaches the book. Give the
+        // venue the room up to the strategy's limit, the way the SDK applies slippage, so a
+        // move inside the limit does not cancel it. Rounding can cost a basis point.
+        let mut slippage_bps = room(buy, worst, i.limit);
+        let mut taker = deflate(at_worst, slippage_bps)?;
+        for _ in 0..3 {
+            if slippage_bps == 0 || allowed(taker)? {
+                break;
+            }
+            slippage_bps -= 1;
+            taker = deflate(at_worst, slippage_bps)?;
+        }
+        if !allowed(taker)? {
+            slippage_bps = 0;
+            taker = at_worst;
+        }
         ensure!(
             maker > ZERO && taker > ZERO && maker <= i.requested,
             "签名支出超出上限"
         );
-        // Only a buy has a value minimum (1 USDT). A market sell needs 0.01 share.
-        let allowed = if buy {
-            maker >= m.min_value && worst <= i.limit && maker <= taker.cost(i.limit)?
-        } else {
-            worst >= i.limit && taker >= maker.ceil_ratio(i.limit, ONE)?
-        };
-        ensure!(allowed, "签名整数比无法保证价格和起订门槛");
+        ensure!(allowed(taker)?, "签名整数比无法保证价格和起订门槛");
         let mut seed = [0u8; 4];
         getrandom::getrandom(&mut seed).map_err(|_| anyhow::anyhow!("安全随机源不可用"))?;
         Ok(Self {
@@ -316,6 +371,7 @@ impl Plan {
             nonce: nonce.parse::<U256>()?.to_string(),
             fee_rate_bps: m.fee_rate_bps,
             buy,
+            slippage_bps,
         })
     }
     fn digest(&self) -> Result<Hash> {
@@ -442,14 +498,82 @@ mod tests {
             ),
         ] {
             let (mut i, m, b) = vector(buy)?;
+            // A limit at the book's worst level leaves no slippage, as these vectors had.
+            i.limit = if buy { amt("0.5") } else { amt("0.47") };
             let mut p = Plan::create(&i, &m, &b, wallet, "3", m.start)?;
             p.salt = 26841;
+            assert_eq!(p.slippage_bps, 0);
             assert_eq!((p.maker.0, p.taker.0, p.price.0), (maker, taker, price));
             assert_eq!(p.hash()?, order);
             assert_eq!(hex::encode(kernel(wallet, p.digest()?)?), kernel_hash);
             i.limit = if buy { amt("0.4999") } else { amt("0.470001") };
             assert!(Plan::create(&i, &m, &b, wallet, "3", m.start).is_err());
         }
+        Ok(())
+    }
+    /// The amounts follow `getMarketOrderAmountsByQuantity` of SDK 1.8.8, worked out in
+    /// exact integers: a buy's signed minimum shares, or a sell's minimum USDT, drop by the
+    /// slippage. The slippage is the room from the book's worst level to the strategy's limit.
+    #[test]
+    fn the_room_to_the_limit_is_signed_as_the_sdks_slippage() -> Result<()> {
+        let signer = Signer::ephemeral(false)?;
+        // Worst levels 0.5 to buy and 0.47 to sell; limits 0.51 and 0.46.
+        for (buy, bps, maker, taker, most) in [
+            (
+                true,
+                196,
+                4918250000000000000u128,
+                9643704600000000000u128,
+                9876500000000000001u128,
+            ),
+            (
+                false,
+                212,
+                9876500000000000000,
+                4543545554000000000,
+                9876500000000000000,
+            ),
+        ] {
+            let (i, m, b) = vector(buy)?;
+            let p = Plan::create(&i, &m, &b, &signer.wallet, "3", m.start)?;
+            assert_eq!(
+                (p.slippage_bps, p.maker.0, p.taker.0, p.most().0),
+                (bps, maker, taker, most)
+            );
+            // The price sent is still the book's average, and the signed ratio stays
+            // within the limit.
+            assert_eq!(
+                p.price.0,
+                if buy {
+                    497974991140586240
+                } else {
+                    471012504429706879
+                }
+            );
+            if buy {
+                assert!(p.maker <= p.taker.cost(i.limit)?);
+            } else {
+                assert!(p.taker >= p.maker.ceil_ratio(i.limit, ONE)?);
+            }
+            let body = signer.order(&p)?;
+            assert_eq!(body["data"]["slippageBps"], bps.to_string());
+            assert_eq!(body["data"]["isMinAmountOut"], buy);
+            assert_eq!(body["data"]["isFillOrKill"], true);
+            assert_eq!(body["data"]["order"]["takerAmount"], taker.to_string());
+            // A plan stored by an older version has no slippage and still loads.
+            let mut stored = serde_json::to_value(&p)?;
+            stored.as_object_mut().unwrap().remove("slippage_bps");
+            assert_eq!(serde_json::from_value::<Plan>(stored)?.slippage_bps, 0);
+        }
+        // No room when the book's worst level is at the limit, or past it.
+        assert_eq!(room(true, amt("0.5"), amt("0.5")), 0);
+        assert_eq!(room(true, amt("0.52"), amt("0.51")), 0);
+        assert_eq!(room(false, amt("0.45"), amt("0.46")), 0);
+        // 0.01 below a 0.99 limit, and a sell allowed 0.03 under 0.05.
+        assert_eq!(room(true, amt("0.98"), amt("0.99")), 101);
+        assert_eq!(room(false, amt("0.05"), amt("0.02")), 6000);
+        assert_eq!(deflate(Amount(10_000), 196)?, Amount(9_804));
+        assert_eq!(deflate(Amount(9_999), 1)?, Amount(9_998));
         Ok(())
     }
     #[test]

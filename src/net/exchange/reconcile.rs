@@ -139,7 +139,7 @@ fn verify_lookup(status: &Value, job: &Job) -> Result<(String, Amount)> {
         "订单查询与签名意图不符"
     );
     let qty = Amount::from_wei(&scalar(&status["amountFilled"])?)?;
-    ensure!(qty <= p.amount, "查询份额大于签名目标");
+    ensure!(qty <= p.most(), "查询份额大于签名目标");
     Ok((scalar(&status["status"])?, qty))
 }
 fn fold(log: &Log, job: &Job, r: &mut Receipt) -> Result<()> {
@@ -176,13 +176,23 @@ fn fold(log: &Log, job: &Job, r: &mut Receipt) -> Result<()> {
 fn missed_exit(status: Status, requested: Amount, sent: Amount) -> bool {
     status != Status::Filled || requested.saturating_sub(sent).0 >= size_step(requested)
 }
-fn final_state(status: &str, remote: Amount, chain: Amount, expected: Amount) -> Result<Status> {
+/// `expected` is the most the order may fill and `least` the signed minimum. A sell gives
+/// exactly its size. A buy spends its signed cost: the venue sizes it from that cost, a few
+/// wei over the built size, and when the book moved within the slippage it gets fewer
+/// shares, never fewer than the signed minimum. Either way it ends FILLED.
+fn final_state(
+    status: &str,
+    remote: Amount,
+    chain: Amount,
+    expected: Amount,
+    least: Amount,
+) -> Result<Status> {
     ensure!(chain <= remote && remote <= expected, "回报与确认份额冲突");
     if chain != remote {
         return Ok(Status::Pending);
     }
     Ok(match status {
-        "FILLED" if chain == expected => Status::Filled,
+        "FILLED" if chain >= least && chain > ZERO => Status::Filled,
         "EXPIRED" | "INVALIDATED" | "CANCELLED" if chain > ZERO => Status::PartialCancelled,
         "EXPIRED" | "CANCELLED" => Status::Cancelled,
         "INVALIDATED" => Status::Failed,
@@ -501,7 +511,9 @@ impl Exchange {
             }
         }
         let r = self.evidence(net, job).await?;
-        let mut result = final_state(&state, remote, r.qty, job.submission.plan.amount)?;
+        let p = &job.submission.plan;
+        let least = if p.buy { p.taker } else { p.amount };
+        let mut result = final_state(&state, remote, r.qty, p.most(), least)?;
         let t = now();
         // A terminal response may arrive while the last fills are still awaiting
         // confirmations. Require the same status and quantity on a subsequent

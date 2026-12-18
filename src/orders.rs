@@ -3,6 +3,7 @@ use crate::{
     config::Config,
     db,
     protocol::{Book, Direction, Fill, MIN_SHARES, Market, Side, keccak},
+    review,
     risk::Risk,
     units::{Amount, ONE, ZERO, beijing_day, now},
 };
@@ -10,6 +11,9 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+
+/// The alert sent when a market the bot traded settles: what the round made.
+pub const REVIEW: &str = "本期复盘";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Quote {
@@ -225,6 +229,11 @@ pub struct Intent {
     pub expected: Quote,
     pub status: Status,
     pub filled: Receipt,
+    /// The fewest and most shares a complete live buy may give, when not exactly the
+    /// plan's: the signed minimum, and what its cost buys at the planned average. The
+    /// venue fills within the slippage, so the shares depend on how the book moved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shares: Option<(Amount, Amount)>,
 }
 impl Intent {
     pub fn plan(
@@ -254,6 +263,7 @@ impl Intent {
             expected: q,
             status: Status::Pending,
             filled: Receipt::default(),
+            shares: None,
         }
     }
     pub fn receipt(&self) -> Receipt {
@@ -308,9 +318,12 @@ pub fn reconcile(
     let delta = r.qty.minus(prev.qty)?;
     let cash = r.cash.minus(prev.cash)?;
     let fee = r.fee_asset.minus(prev.fee_asset)?;
-    ensure!(r.qty <= intent.expected.qty, "累计成交超过委托份额");
+    let (least, most) = intent
+        .shares
+        .unwrap_or((intent.expected.qty, intent.expected.qty));
+    ensure!(r.qty <= most, "累计成交超过委托份额");
     ensure!(
-        status != Status::Filled || r.qty == intent.expected.qty,
+        status != Status::Filled || r.qty >= least,
         "不完整的成交回报"
     );
     ensure!(
@@ -450,19 +463,12 @@ pub fn settle(
         pos.basis = ZERO;
         p.realize(basis, paid)?;
         p.save(c)?;
-        db::emit(
-            c,
-            &key,
-            if db::flag(c, "live")? {
-                "已结算估值"
-            } else {
-                "模拟结算"
-            },
-            time,
-            &format!("市场 {}，胜方{}，可兑付估值 {} U", m.id, winner.cn(), paid),
-        )?;
     }
     db::put(c, &key, &winner)?;
+    // Every market the bot traded gets its review, also one it left before the end.
+    if let Some(body) = review::settled(c, &m.id)? {
+        db::emit(c, &key, REVIEW, time, &body)?;
+    }
     db::audit(
         c,
         "settled",

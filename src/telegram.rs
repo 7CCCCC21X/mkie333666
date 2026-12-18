@@ -176,6 +176,8 @@ fn command<'a>(text: &'a str, me: Option<&str>) -> Option<&'a str> {
 /// Reply keyboard labels. A tap sends the label as an ordinary message.
 const STATUS_BUTTON: &str = "状态";
 const CANCEL_BUTTON: &str = "取消";
+/// Opens a reply box for addresses to follow, like /follow sent alone.
+const ADD_BUTTON: &str = "添加跟单";
 /// A confirmation counts only this soon after the tap that asked for it.
 const CONFIRM_MS: i64 = 60_000;
 /// The list behind Telegram's menu button. Picking one sends it at once, like typing it.
@@ -189,9 +191,9 @@ const MENU: [(&str, &str); 12] = [
     ("orders", "订单持仓：现金、当前持仓和最近订单的结果"),
     ("review", "复盘：今天每一期的盈亏、胜率和跟单对象"),
     ("list", "跟单名单：现在跟单的账号和修改方法"),
-    ("follow", "加入跟单：/follow 地址 备注，核对后确认才保存"),
-    ("unfollow", "取消跟单：/unfollow 地址，核对后确认才保存"),
-    ("watch", "只观察：/watch 地址 备注，核对后确认才保存"),
+    ("follow", "加入跟单：发送后直接回复地址，核对后确认才保存"),
+    ("unfollow", "取消跟单：发送后直接回复地址，核对后确认才保存"),
+    ("watch", "只观察：发送后直接回复地址，核对后确认才保存"),
     ("pause", "暂停开仓，仍会跟随减仓（立即执行）"),
     ("emergency", "紧急停止全部自动交易，包括减仓（立即执行）"),
     ("menu", "显示按钮"),
@@ -203,11 +205,12 @@ const MENU_TEXT: &str = "按钮在输入框下方：
 订单持仓：现金、当前持仓和最近 8 笔订单的结果
 复盘：今天每一期的盈亏、胜率、跟单对象的成绩，以及没跟的原因
 跟单名单：现在跟单的账号和修改方法
+添加跟单：弹出回复框，直接回复要跟单的地址
 暂停开仓：不再开新仓，仍会跟随减仓
 紧急停止：冻结全部自动交易，包括减仓
 暂停开仓和紧急停止要在 60 秒内再点一次确认。解除只能在服务器上操作。
 输入框旁的“菜单”里也有这些指令，选中后立即执行，不再确认。
-私信机器人发送 /follow 地址 备注 加入跟单，/unfollow 地址 取消跟单，/watch 地址 备注 只观察。机器人先核对，60 秒内点确认才保存。";
+私信机器人：点“添加跟单”或发送 /follow、/watch、/unfollow，在弹出的回复框里发地址，一行一个，地址后面可以写备注。也可以写成 /follow 地址 备注 一次发完。机器人先核对，60 秒内点确认才保存。";
 
 /// The two risk-reducing actions a chat can take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -297,6 +300,29 @@ impl Mode {
             Self::Unfollow => "confirm_unfollow",
         }
     }
+    /// Ends the id of the prompt that asks for addresses, whose reply box opens by itself.
+    fn ask_tag(self) -> &'static str {
+        match self {
+            Self::Follow => "ask_follow",
+            Self::Watch => "ask_watch",
+            Self::Unfollow => "ask_unfollow",
+        }
+    }
+    /// Opens that prompt. A reply to a message of this bot holding it is this change.
+    fn prompt(self) -> &'static str {
+        match self {
+            Self::Follow => "回复这条消息，发送要跟单的钱包地址",
+            Self::Watch => "回复这条消息，发送只观察的钱包地址",
+            Self::Unfollow => "回复这条消息，发送要取消跟单的钱包地址",
+        }
+    }
+    /// Shown in the empty reply box. Telegram allows 64 characters.
+    fn placeholder(self) -> &'static str {
+        match self {
+            Self::Unfollow => "0x 地址，一行一个",
+            Self::Follow | Self::Watch => "0x 地址 备注，一行一个",
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ask {
@@ -313,8 +339,11 @@ enum Ask {
     Change(Mode),
     /// Addresses pasted without a command, which ask to follow them.
     Paste,
-    /// One of those commands without an address.
-    Usage(Mode),
+    /// One of those commands without an address, or the 添加跟单 button: a prompt whose
+    /// reply box opens by itself.
+    Prompt(Mode),
+    /// A reply to that prompt: its text holds the addresses.
+    Reply(Mode),
     /// The button that saves a checked change.
     Apply(Mode),
 }
@@ -326,14 +355,15 @@ fn addresses(text: &str) -> &str {
         _ => text,
     }
 }
-fn ask(text: &str, me: Option<&str>) -> Option<Ask> {
+/// `replied` is the change a prompt asked for, when the text replies to that prompt.
+fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
     // A change command carries its addresses after it, on its line or the next ones.
     let first = text.split_whitespace().next().unwrap_or_default();
     if let Some(name) = command(first, me)
         && let Some(mode) = Mode::ALL.into_iter().find(|m| m.command() == name)
     {
         return Some(if addresses(text).trim().is_empty() {
-            Ask::Usage(mode)
+            Ask::Prompt(mode)
         } else {
             Ask::Change(mode)
         });
@@ -347,6 +377,7 @@ fn ask(text: &str, me: Option<&str>) -> Option<Ask> {
         None => match text.trim() {
             STATUS_BUTTON => Ask::Status,
             CANCEL_BUTTON => Ask::Cancel,
+            ADD_BUTTON => Ask::Prompt(Mode::Follow),
             text => Page::ALL
                 .into_iter()
                 .find(|p| p.title() == text)
@@ -368,6 +399,8 @@ fn ask(text: &str, me: Option<&str>) -> Option<Ask> {
                         .find(|m| m.confirm_button() == text)
                         .map(Ask::Apply)
                 })
+                // Buttons keep their meaning while the reply box is open.
+                .or_else(|| replied.map(Ask::Reply))
                 .or_else(|| {
                     // Only a text that is all whole addresses, such as one pasted alone.
                     let (items, bad) = follow::parse(text, true);
@@ -430,6 +463,32 @@ fn checked(
         mode.confirm_button()
     ));
     Ok((reply, p.save))
+}
+/// The prompt for addresses. Telegram opens its reply box on it, so the addresses can
+/// simply be sent. Leaving the list asks which accounts, so it shows them.
+fn prompt(c: &Connection, cfg: &Config, w: &Watchlist, mode: Mode) -> Result<String> {
+    let mut s = format!("{}。\n一行一个 0x 地址", mode.prompt());
+    if mode != Mode::Unfollow {
+        s.push_str("，地址后面可以空一格写备注");
+    }
+    s.push_str(&format!(
+        "，一次最多 {} 个。\n发送后先核对，再点“{}”才保存。",
+        follow::MOST_ITEMS,
+        mode.confirm_button()
+    ));
+    match mode {
+        Mode::Follow => {}
+        Mode::Watch => s.push_str("\n只观察的账号不跟单，只提醒资金往来和余额。"),
+        Mode::Unfollow => {
+            let followed = follow::lines(c, cfg, w)?;
+            s.push_str(&format!("\n现在跟单 {} 个账号：", followed.len()));
+            for line in followed {
+                s.push('\n');
+                s.push_str(&line);
+            }
+        }
+    }
+    Ok(s)
 }
 /// Status lines shared by every reply that reports the state.
 fn report(c: &Connection, head: &str) -> Result<String> {
@@ -504,6 +563,37 @@ fn fit(text: &str) -> String {
 }
 /// Alerts that arrive without a sound: routine news nobody has to act on at once.
 /// Anything that stops trading, needs a person or concerns real money still rings.
+/// Telegram does not take more marks than this in one message.
+const MOST_CODES: usize = 100;
+/// Each whole wallet address in `text`, marked as code, which Telegram copies with one tap.
+/// Offsets and lengths count UTF-16 units, as the Bot API wants them.
+fn codes(text: &str) -> Vec<Value> {
+    let b = text.as_bytes();
+    let word = |i: usize| {
+        b.get(i)
+            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+    };
+    let (mut marks, mut units, mut counted, mut from) = (vec![], 0, 0, 0);
+    while marks.len() < MOST_CODES {
+        let Some(at) = text[from..].find("0x").map(|n| n + from) else {
+            break;
+        };
+        let end = at + 42;
+        if end <= b.len()
+            && b[at + 2..end].iter().all(u8::is_ascii_hexdigit)
+            && (at == 0 || !word(at - 1))
+            && !word(end)
+        {
+            units += text[counted..at].encode_utf16().count();
+            marks.push(json!({"type":"code","offset":units,"length":42}));
+            units += 42;
+            (counted, from) = (end, end);
+        } else {
+            from = at + 2;
+        }
+    }
+    marks
+}
 fn quiet(kind: &str, text: &str) -> bool {
     match kind {
         "跳过" | "首笔观察" | "模拟跟单" => true,
@@ -723,6 +813,13 @@ impl Bot {
     fn keyboard(&self, alert: &str) -> Option<Value> {
         let reply = alert.strip_prefix(self.scope.as_str())?.strip_prefix(':')?;
         let tag = reply.rsplit(':').next();
+        if let Some(mode) = Mode::ALL.into_iter().find(|m| tag == Some(m.ask_tag())) {
+            // As if the person had picked this message and tapped “reply”.
+            return Some(json!({
+                "force_reply": true,
+                "input_field_placeholder": mode.placeholder(),
+            }));
+        }
         let confirm = Act::ALL
             .into_iter()
             .find(|act| tag == Some(act.tag()))
@@ -743,8 +840,12 @@ impl Bot {
         Some(json!({
             "keyboard": buttons(&[
                 &[STATUS_BUTTON, Page::Check.title()],
-                &[Page::Decisions.title(), Page::Orders.title()],
-                &[Page::Review.title(), Page::List.title()],
+                &[
+                    Page::Decisions.title(),
+                    Page::Orders.title(),
+                    Page::Review.title(),
+                ],
+                &[Page::List.title(), ADD_BUTTON],
                 &[Act::Pause.button(), Act::Emergency.button()],
             ]),
             "resize_keyboard": true,
@@ -769,7 +870,23 @@ impl Bot {
         if quiet(&job.kind, &job.text) {
             message["disable_notification"] = json!(true);
         }
-        match self.call("sendMessage", message).await {
+        let codes = codes(&text);
+        let marked = !codes.is_empty();
+        if marked {
+            message["entities"] = json!(codes);
+        }
+        match self.post(&message).await {
+            // Telegram refuses the whole message over a mark it cannot place. The text
+            // matters more than the marks, so it goes again without them.
+            SendResult::Rejected(400) if marked => {
+                message.as_object_mut().map(|m| m.remove("entities"));
+                self.post(&message).await
+            }
+            result => result,
+        }
+    }
+    async fn post(&self, message: &Value) -> SendResult {
+        match self.call("sendMessage", message.clone()).await {
             Ok(v) if v["message_id"].is_i64() => SendResult::Sent,
             Ok(_) => SendResult::Retry(0, 200),
             Err(e) => e,
@@ -838,13 +955,27 @@ impl Bot {
         {
             return Ok(false);
         }
-        let Some(asked) = ask(text, self.name.get().map(String::as_str)) else {
+        // A reply to this bot's prompt for addresses carries the change the prompt asked for.
+        let me = self.name.get().map(String::as_str);
+        let to = &m["reply_to_message"];
+        let replied = to["text"]
+            .as_str()
+            .filter(|_| {
+                to["from"]["is_bot"] == true
+                    && me.is_none_or(|me| {
+                        to["from"]["username"]
+                            .as_str()
+                            .is_some_and(|name| name.eq_ignore_ascii_case(me))
+                    })
+            })
+            .and_then(|t| Mode::ALL.into_iter().find(|mode| t.contains(mode.prompt())));
+        let Some(asked) = ask(text, me, replied) else {
             return Ok(false);
         };
         // The follow list changes only in a private chat, which Telegram gives the id of the
         // person in it. An address pasted in a group is talk, not a request.
         let private = m["chat"]["type"] == "private" && chat == user;
-        if asked == Ask::Paste && !private {
+        if matches!(asked, Ask::Paste | Ask::Reply(_)) && !private {
             return Ok(false);
         }
         // A page reads a lot, so it is built before the write lock that fills wait on.
@@ -903,18 +1034,28 @@ impl Bot {
                     db::control(c, act.control())?;
                     report(c, act.done())?
                 }
-                Ask::Usage(_) => follow::HOW.to_owned(),
-                Ask::Change(_) | Ask::Paste | Ask::Apply(_) if !private => {
+                Ask::Change(_) | Ask::Paste | Ask::Apply(_) | Ask::Prompt(_) | Ask::Reply(_)
+                    if !private =>
+                {
                     "跟单名单只能在和机器人的私信里修改，请私信机器人。".to_owned()
                 }
-                Ask::Change(mode) | Ask::Apply(mode) if self.settings.is_none() => format!(
-                    "{}只能由常驻进程处理，请在运行机器人的服务器上操作。",
-                    mode.title()
-                ),
+                Ask::Change(mode) | Ask::Apply(mode) | Ask::Prompt(mode) | Ask::Reply(mode)
+                    if self.settings.is_none() =>
+                {
+                    format!(
+                        "{}只能由常驻进程处理，请在运行机器人的服务器上操作。",
+                        mode.title()
+                    )
+                }
                 Ask::Paste if self.settings.is_none() => "跟单名单只能由常驻进程修改。".to_owned(),
-                Ask::Change(_) | Ask::Paste => {
+                Ask::Prompt(mode) => {
+                    let (cfg, w) = self.settings.as_deref().context("缺少设置")?;
+                    key = format!("{key}:{}", mode.ask_tag());
+                    prompt(c, cfg, w, mode)?
+                }
+                Ask::Change(_) | Ask::Reply(_) | Ask::Paste => {
                     let mode = match asked {
-                        Ask::Change(mode) => mode,
+                        Ask::Change(mode) | Ask::Reply(mode) => mode,
                         _ => Mode::Follow,
                     };
                     let (cfg, w) = self.settings.as_deref().context("缺少设置")?;
@@ -1383,6 +1524,7 @@ mod tests {
             "订单持仓",
             "复盘",
             "跟单名单",
+            "添加跟单",
             "暂停开仓",
             "紧急停止",
         ];
@@ -1507,8 +1649,8 @@ mod tests {
             menu["keyboard"],
             json!([
                 [{"text":"状态"},{"text":"全面检查"}],
-                [{"text":"最近决策"},{"text":"订单持仓"}],
-                [{"text":"复盘"},{"text":"跟单名单"}],
+                [{"text":"最近决策"},{"text":"订单持仓"},{"text":"复盘"}],
+                [{"text":"跟单名单"},{"text":"添加跟单"}],
                 [{"text":"暂停开仓"},{"text":"紧急停止"}]
             ])
         );
@@ -1623,7 +1765,7 @@ mod tests {
             assert!(
                 names
                     .iter()
-                    .all(|name| ask(&format!("/{name}"), Some("Predict_Bot")).is_some())
+                    .all(|name| ask(&format!("/{name}"), Some("Predict_Bot"), None).is_some())
             );
         }
         let asked = sent("getupdates");
@@ -1736,6 +1878,7 @@ mod tests {
             "订单持仓",
             "复盘",
             "跟单名单",
+            "添加跟单",
             "暂停开仓",
             "紧急停止",
         ];
@@ -1806,6 +1949,7 @@ mod tests {
 
     /// Sends `text` from `user` in their private chat with the bot, as message `id`.
     /// Returns the reply and its buttons, or None when the bot ignores the message.
+    /// A reply that opens the reply box has one label: “回复：” and its placeholder.
     fn dm(
         bot: &Bot,
         c: &mut Connection,
@@ -1813,7 +1957,22 @@ mod tests {
         user: i64,
         text: &str,
     ) -> Result<Option<(String, Vec<String>)>> {
-        let update = json!({"update_id":id,"message":{"message_id":id,"chat":{"id":user,"type":"private"},"from":{"id":user},"text":text}});
+        dm_reply(bot, c, id, user, text, None)
+    }
+    /// Like `dm`, replying to an earlier message of the bot with this text.
+    fn dm_reply(
+        bot: &Bot,
+        c: &mut Connection,
+        id: i64,
+        user: i64,
+        text: &str,
+        to: Option<&str>,
+    ) -> Result<Option<(String, Vec<String>)>> {
+        let mut update = json!({"update_id":id,"message":{"message_id":id,"chat":{"id":user,"type":"private"},"from":{"id":user},"text":text}});
+        if let Some(to) = to {
+            update["message"]["reply_to_message"] = json!({"message_id":id - 1,"chat":{"id":user,"type":"private"},
+                "from":{"id":1,"is_bot":true,"first_name":"Predict","username":"Predict_Bot"},"text":to});
+        }
         if !bot.handle(c, &update)? {
             return Ok(None);
         }
@@ -1830,6 +1989,10 @@ mod tests {
             .collect::<rusqlite::Result<_>>()?;
         assert_eq!(chats, [user]);
         let keyboard = bot.keyboard(&alert).context("命令回复应带按钮")?;
+        if keyboard["force_reply"] == true {
+            let placeholder = keyboard["input_field_placeholder"].as_str().unwrap();
+            return Ok(Some((body, vec![format!("回复：{placeholder}")])));
+        }
         let labels = keyboard["keyboard"]
             .as_array()
             .unwrap()
@@ -1864,10 +2027,13 @@ mod tests {
         let new = "0x00000000000000000000000000000000000000AB";
         let lower = new.to_ascii_lowercase();
         let before = follow::list(&c, &cfg, &w)?.len();
-        // A command alone says how.
+        // A command alone opens the reply box under a prompt.
         let (reply, keys) = dm(&bot, &mut c, 1, 7, "/follow")?.unwrap();
-        assert!(reply.ends_with(follow::HOW), "{reply}");
-        assert!(keys.contains(&"复盘".to_owned()));
+        assert!(
+            reply.contains("\n回复这条消息，发送要跟单的钱包地址。\n"),
+            "{reply}"
+        );
+        assert_eq!(keys, ["回复：0x 地址 备注，一行一个"]);
         // Checked first, nothing saved.
         let (reply, keys) = dm(&bot, &mut c, 2, 7, &format!("/follow {new} 鲸鱼乙"))?.unwrap();
         assert!(
@@ -2001,6 +2167,79 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_to_the_prompt_is_the_change_it_asked_for() -> Result<()> {
+        let mut c = db::memory()?;
+        let (bot, cfg, w) = follow_bot(&c)?;
+        let new = "0x00000000000000000000000000000000000000ab";
+        let other = "0x00000000000000000000000000000000000000cd";
+        let followed = w.signals().into_iter().next().unwrap();
+        let before = follow::list(&c, &cfg, &w)?.len();
+        // The button opens the reply box under a prompt for addresses to follow.
+        let (prompt, keys) = dm(&bot, &mut c, 1, 7, "添加跟单")?.unwrap();
+        assert!(
+            prompt.contains("发送后先核对，再点“确认跟单”才保存。"),
+            "{prompt}"
+        );
+        assert_eq!(keys, ["回复：0x 地址 备注，一行一个"]);
+        // A reply with an address and a name is /follow with them.
+        let (reply, keys) =
+            dm_reply(&bot, &mut c, 2, 7, &format!("{new} 鲸鱼丁"), Some(&prompt))?.unwrap();
+        assert!(
+            reply.contains("\n加入跟单前的核对：\n新增并加入跟单：鲸鱼丁 "),
+            "{reply}"
+        );
+        assert_eq!(keys, ["确认跟单", "取消"]);
+        let (reply, _) = dm(&bot, &mut c, 3, 7, "确认跟单")?.unwrap();
+        assert!(reply.contains("已保存"), "{reply}");
+        assert_eq!(follow::has(&c, new)?, Some(true));
+        // A reply that holds no address says so and saves nothing.
+        let (reply, keys) = dm_reply(&bot, &mut c, 4, 7, "鲸鱼戊", Some(&prompt))?.unwrap();
+        assert!(
+            reply.contains("不是完整的地址，已跳过：鲸鱼戊")
+                && reply.ends_with("没有需要保存的改动。"),
+            "{reply}"
+        );
+        assert!(keys.contains(&"添加跟单".to_owned()));
+        // Buttons keep their meaning while the reply box is open.
+        let (reply, _) = dm_reply(&bot, &mut c, 5, 7, "状态", Some(&prompt))?.unwrap();
+        assert!(reply.contains("当前状态"), "{reply}");
+        // /watch alone asks for addresses to watch, and a reply to it watches.
+        let (watch, keys) = dm(&bot, &mut c, 6, 7, "/watch")?.unwrap();
+        assert!(watch.contains("只观察的账号不跟单"), "{watch}");
+        assert_eq!(keys, ["回复：0x 地址 备注，一行一个"]);
+        let (reply, keys) = dm_reply(&bot, &mut c, 7, 7, other, Some(&watch))?.unwrap();
+        assert!(reply.contains("\n新增观察："), "{reply}");
+        assert_eq!(keys, ["确认只观察", "取消"]);
+        // /unfollow alone lists the accounts to pick from.
+        let (leave, keys) = dm(&bot, &mut c, 8, 7, "/unfollow")?.unwrap();
+        assert!(
+            leave.contains(&format!("\n现在跟单 {} 个账号：\n", before + 1))
+                && leave.contains(&format!("\n鲸鱼丁 {new}")),
+            "{leave}"
+        );
+        assert_eq!(keys, ["回复：0x 地址，一行一个"]);
+        let (reply, keys) = dm_reply(&bot, &mut c, 9, 7, &followed, Some(&leave))?.unwrap();
+        assert!(reply.contains("取消跟单，继续观察："), "{reply}");
+        assert_eq!(keys, ["确认取消跟单", "取消"]);
+        dm(&bot, &mut c, 10, 7, "确认取消跟单")?.unwrap();
+        assert_eq!(follow::has(&c, &followed)?, Some(false));
+        // A reply to another message of the bot is an address pasted alone: it follows.
+        let (reply, _) =
+            dm_reply(&bot, &mut c, 11, 7, other, Some("当前状态\n暂停开仓：否"))?.unwrap();
+        assert!(reply.contains("加入跟单前的核对"), "{reply}");
+        // Once the bot knows its name, a prompt quoted by another bot is not its own.
+        bot.name.set("Predict_Bot".into()).unwrap();
+        let mut update = json!({"update_id":12,"message":{"message_id":12,"chat":{"id":7,"type":"private"},"from":{"id":7},"text":"鲸鱼己",
+            "reply_to_message":{"message_id":11,"from":{"id":2,"is_bot":true,"username":"Other_Bot"},"text":watch}}});
+        assert!(!bot.handle(&mut c, &update)?);
+        update["update_id"] = json!(13);
+        update["message"]["message_id"] = json!(13);
+        update["message"]["reply_to_message"]["from"]["username"] = json!("predict_bot");
+        assert!(bot.handle(&mut c, &update)?);
+        Ok(())
+    }
+
+    #[test]
     fn the_follow_list_changes_only_where_it_should() -> Result<()> {
         let mut c = db::memory()?;
         let (bot, cfg, w) = follow_bot(&c)?;
@@ -2012,6 +2251,15 @@ mod tests {
             "{reply}"
         );
         assert!(tap(&bot, &mut c, 2, 7, other)?.is_none());
+        // Nor does the group get a reply box, and a reply there is talk too.
+        for (id, text) in [(31, "/follow"), (32, "添加跟单")] {
+            let (reply, keys) = tap(&bot, &mut c, id, 7, text)?.unwrap();
+            assert!(reply.ends_with("请私信机器人。"), "{reply}");
+            assert!(keys.contains(&"添加跟单".to_owned()));
+        }
+        let replied = json!({"update_id":33,"message":{"message_id":33,"chat":{"id":42,"type":"group"},"from":{"id":7},"text":other,
+            "reply_to_message":{"message_id":30,"from":{"id":1,"is_bot":true,"username":"Predict_Bot"},"text":Mode::Follow.prompt()}}});
+        assert!(!bot.handle(&mut c, &replied)?);
         // A person not on the list, even in their own private chat.
         let update = json!({"update_id":3,"message":{"message_id":3,"chat":{"id":9,"type":"private"},"from":{"id":9},"text":format!("/follow {other}")}});
         assert!(!bot.handle(&mut c, &update)?);
@@ -2183,6 +2431,81 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn whole_addresses_are_marked_to_copy_with_one_tap() {
+        let a = "0x00000000000000000000000000000000000000Ab";
+        let b = "0x00000000000000000000000000000000000000cd";
+        let at = |marks: Vec<Value>| -> Vec<u64> {
+            marks
+                .iter()
+                .inspect(|m| assert_eq!((&m["type"], &m["length"]), (&json!("code"), &json!(42))))
+                .map(|m| m["offset"].as_u64().unwrap())
+                .collect()
+        };
+        // Chinese counts one unit a character, an emoji two.
+        assert_eq!(at(codes(&format!("钱包 {a} 和 {b}"))), [3, 48]);
+        assert_eq!(at(codes(&format!("🐳{a}\n{b}。"))), [2, 45]);
+        assert_eq!(at(codes(&format!("{a}，鲸鱼"))), [0]);
+        // Not a transaction hash, nor part of a longer word, nor a short one.
+        let hash = format!("0x{}", "ab".repeat(32));
+        let short = &a[..41];
+        for text in [
+            hash.as_str(),
+            &format!("x{a}"),
+            &format!("{a}9"),
+            &format!("{a}_"),
+            short,
+            "0x",
+            "",
+        ] {
+            assert!(codes(text).is_empty(), "{text}");
+        }
+        // Telegram takes at most 100 marks.
+        let many = (0..150).map(|n| format!("0x{n:040x}")).collect::<Vec<_>>();
+        let marks = codes(&many.join("\n"));
+        assert_eq!(marks.len(), MOST_CODES);
+        assert_eq!(marks[99]["offset"], 99 * 43);
+    }
+    #[tokio::test]
+    async fn a_message_whose_marks_are_refused_goes_again_without_them() -> Result<()> {
+        let mut c = db::memory()?;
+        let mut bot = test_bot()?;
+        bot.chats = vec![42];
+        let refused = (
+            400,
+            json!({"ok":false,"error_code":400,"description":"Bad Request: can't parse entities"}),
+        );
+        let ok = (200, json!({"ok":true,"result":{"message_id":1}}));
+        let (base, task) = server(vec![ok.clone(), refused, ok]).await?;
+        bot.base = base;
+        bot.install(&c)?;
+        let a = "0x00000000000000000000000000000000000000ab";
+        db::emit(&c, "plain", "余额超线", 0, "充值超过 1000 U")?;
+        db::emit(&c, "marked", "新关联账号", 1, &format!("新号 {a}"))?;
+        while bot.deliver(&mut c).await? {}
+        // The stand-in waits for all three requests.
+        let sent = tokio::time::timeout(Duration::from_secs(5), task).await??;
+        // A message without an address carries no marks.
+        assert!(sent[0].get("entities").is_none());
+        let offset = format!(
+            "【模拟 · 新关联账号】{} 北京时间\n新号 ",
+            crate::units::bjt(1)
+        )
+        .encode_utf16()
+        .count();
+        assert_eq!(
+            sent[1]["entities"],
+            json!([{"type":"code","offset":offset,"length":42}])
+        );
+        assert_eq!(sent[2]["text"], sent[1]["text"]);
+        assert!(sent[2].get("entities").is_none());
+        let states: Vec<String> = c
+            .prepare("SELECT state FROM delivery ORDER BY alert")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert_eq!(states, ["sent", "sent"]);
+        Ok(())
+    }
     #[test]
     fn long_messages_are_cut_at_telegram_units_and_say_so() {
         let units = |s: &str| s.encode_utf16().count();

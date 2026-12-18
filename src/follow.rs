@@ -618,39 +618,49 @@ pub fn preview(
 }
 
 /// How to change the list from Telegram.
-pub const HOW: &str = "加入跟单：发送 /follow 地址 备注
-取消跟单：发送 /unfollow 地址
-只观察：发送 /watch 地址 备注
+pub const HOW: &str = "加入跟单：点“添加跟单”或发送 /follow，在弹出的回复框里发地址
+只观察：发送 /watch，取消跟单：发送 /unfollow，同样直接回复地址
+也可以把地址写在指令后面一次发完，例如 /follow 地址 备注
 一行一个地址，备注可以不写，一次最多 50 个。机器人先核对，60 秒内点确认才保存。只能在和机器人的私信里修改，网页控制台的“集群”页也能改。";
 
-/// The follow list for a Telegram reply: each account with its name, then how to change it.
-pub fn text(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<String> {
+/// The followed accounts, one line each: named ones first, by name, then bare addresses.
+pub fn lines(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Vec<String>> {
     let g = Graph::load(c, w)?;
-    let followed = list(c, cfg, w)?;
-    let mut named = followed
-        .iter()
+    let mut named = list(c, cfg, w)?
+        .into_iter()
         .map(|a| {
             let name = g
                 .accounts
-                .get(a)
+                .get(&a)
                 .map(|x| clip(&x.name, NAME))
                 .unwrap_or_default();
             (name.is_empty(), name, a)
         })
         .collect::<Vec<_>>();
     named.sort();
+    Ok(named
+        .into_iter()
+        .map(|(_, name, a)| {
+            if name.is_empty() {
+                a
+            } else {
+                format!("{name} {a}")
+            }
+        })
+        .collect())
+}
+/// The follow list for a Telegram reply: each account with its name, then how to change it.
+pub fn text(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<String> {
+    let followed = lines(c, cfg, w)?;
     let mode = if db::flag(c, "live")? {
         "实盘跟单"
     } else {
         "模拟跟单"
     };
     let mut s = format!("跟单名单：{} 个账号，{mode}\n", followed.len());
-    for (_, name, a) in named {
-        if name.is_empty() {
-            s.push_str(&format!("{a}\n"));
-        } else {
-            s.push_str(&format!("{name} {a}\n"));
-        }
+    for line in followed {
+        s.push_str(&line);
+        s.push('\n');
     }
     let auto = if auto(c)? { "已打开" } else { "已关闭" };
     s.push_str(&format!("新关联账号自动跟单：{auto}\n\n{HOW}"));

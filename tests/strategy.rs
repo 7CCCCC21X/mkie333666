@@ -693,6 +693,35 @@ fn a_sell_under_the_buy_minimum_still_closes_the_position() -> Result<()> {
     Ok(())
 }
 #[test]
+fn each_hold_on_a_crossing_entry_has_its_own_reason() -> Result<()> {
+    // Opening is paused.
+    let mut s = Sim::new()?;
+    db::control(&s.c, db::Control::Pause)?;
+    assert_eq!(s.apply(s.f(1, 0, U, Buy, "1000"))?, "已暂停开仓");
+    // An order in another market still waits for its result.
+    let mut s = Sim::new()?;
+    s.c.execute(
+        "INSERT INTO intents VALUES('other','0xother','other','PENDING','test','{}')",
+        [],
+    )?;
+    assert_eq!(s.apply(s.f(1, 0, U, Buy, "1000"))?, "有未完成订单");
+    // The signal is older than the expiry.
+    let mut s = Sim::new()?;
+    let mut f = s.f(1, 0, U, Buy, "1000");
+    f.time -= s.e.cfg.expiry + 1;
+    assert_eq!(s.apply(f)?, "买入信号过期");
+    // The market ends within the cutoff.
+    let mut s = Sim::new()?;
+    let cutoff = s.e.cfg.cutoff;
+    s.advance(s.m.end - cutoff + 1 - s.t);
+    assert_eq!(s.apply(s.f(1, 0, U, Buy, "1000"))?, "临近收盘");
+    // With exactly the cutoff left it still opens.
+    let mut s = Sim::new()?;
+    s.advance(s.m.end - cutoff - s.t);
+    assert_eq!(s.apply(s.f(1, 0, U, Buy, "1000"))?, "BUY");
+    Ok(())
+}
+#[test]
 fn clocks_up_to_a_second_ahead_still_trade_and_further_ahead_is_refused() -> Result<()> {
     // Block times and venue books may run up to a second ahead of our clock.
     let mut s = Sim::new()?;
@@ -708,7 +737,7 @@ fn clocks_up_to_a_second_ahead_still_trade_and_further_ahead_is_refused() -> Res
     let mut s = Sim::new()?;
     let mut f = s.f(1, 0, U, Buy, "1000");
     f.time += CLOCK_SKEW_MS + 1;
-    assert_eq!(s.apply(f)?, "暂停、过期或临近结束");
+    assert_eq!(s.apply(f)?, "买入信号过期");
     // Nor is a book that far ahead a price to enter at.
     s.advance(5000);
     s.b.time += CLOCK_SKEW_MS + 1;

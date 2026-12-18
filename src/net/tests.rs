@@ -5,7 +5,7 @@ use crate::{
     net::chain::{ANNOUNCED_RETRY_MS, Head},
     protocol::{Direction, FILLED, TRANSFER, keccak, topic_address},
     replay::Simulation,
-    units::{Amount, beijing_day, hex_height},
+    units::{Amount, ZERO, beijing_day, hex_height},
 };
 use anyhow::Context;
 use futures_util::SinkExt;
@@ -1330,6 +1330,83 @@ async fn announced_block_waits_briefly_for_a_lagging_https_node() -> Result<()> 
 
 /// A network for chain session tests: a baseline at block 10, a fresh REST cursor and
 /// book for market 77, and healthy reads, as a live session needs them to decide.
+#[tokio::test]
+async fn shares_are_compared_with_the_fills_only_in_blocks_before_the_end() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let m = market()?;
+    let reads = Arc::new(AtomicU64::new(0));
+    let counted = reads.clone();
+    let mock = Mock::start(move |_, v| {
+        let p = &v["params"];
+        match v["method"].as_str().unwrap() {
+            "eth_getBlockByNumber" => {
+                rpc(block(hex_height(p[0].as_str().unwrap()).unwrap(), now()))
+            }
+            "eth_call" if p[0]["data"].as_str().unwrap().starts_with("0x4e1273f4") => {
+                counted.fetch_add(1, SeqCst);
+                let data = p[0]["data"].as_str().unwrap();
+                let len = usize::from_str_radix(&data[10 + 128..10 + 192], 16).unwrap();
+                // Every account holds 5 shares of each side that no fill explains.
+                let word = format!("{:064x}", amount("5").0);
+                rpc(json!(format!(
+                    "0x{:064x}{len:064x}{}",
+                    32,
+                    word.repeat(len)
+                )))
+            }
+            _ => panic!("unexpected read"),
+        }
+    })
+    .await?;
+    let (_listener, ws) = local_ws().await?;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("test.sqlite");
+    let net = Network::new(
+        &path,
+        cfg,
+        w,
+        ReadClients::local(mock.url.clone(), ws)?,
+        vec![m.clone()],
+    )?;
+    let c = db::open(&path)?;
+    let accounts = net.cache.read().await.targets.clone();
+    assert!(!accounts.is_empty());
+    for a in &accounts {
+        crate::engine::Engine::verify_target(&c, "77", a, 1, [ZERO, ZERO], now())?;
+    }
+    let head = |time| Head {
+        height: 10,
+        hash: keccak("10"),
+        time,
+    };
+    // Seconds after the end the venue pays out the winning shares of every holder without
+    // a trade. Blocks from the end on are never compared with the fills.
+    for time in [m.end, m.end + 60_000] {
+        db::put(&c, "head", &head(time))?;
+        net.positions_once().await?;
+    }
+    assert_eq!(reads.load(SeqCst), 0);
+    assert!(!db::flag(&c, "lock:77")?);
+    // A block before the end still is. A difference freezes the market and says by how much.
+    db::put(&c, "head", &head(m.end - 1))?;
+    net.positions_once().await?;
+    assert_eq!(reads.load(SeqCst), 1);
+    assert!(db::flag(&c, "lock:77")?);
+    // Below the alert's header line.
+    let bodies = c
+        .prepare("SELECT body FROM alerts WHERE kind='市场已冻结'")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .map(|b| Ok(b?.split_once('\n').context("no header")?.1.to_owned()))
+        .collect::<Result<Vec<_>>>()?;
+    let first = accounts.iter().next().unwrap();
+    assert_eq!(
+        bodies,
+        [format!(
+            "市场 77\n链上份额与目标成交账本不符，需先核对\n{first}\n按成交记录：涨 0 份，跌 0 份\n链上（区块 10）：涨 5 份，跌 5 份"
+        )]
+    );
+    Ok(())
+}
 async fn session_network(
     cfg: Config,
     w: Watchlist,

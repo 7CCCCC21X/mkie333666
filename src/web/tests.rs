@@ -931,11 +931,44 @@ async fn the_review_view_shows_a_chosen_day_and_refuses_anything_else() -> Resul
         (&json!("+5"), &json!(100))
     );
     assert_eq!(v["overall_leaders"][0]["leader"], json!(leader));
+    // Nothing holds opening back and nothing happened that day; no sells after the entry.
+    assert_eq!(v["now"], json!(["开仓正常"]));
+    assert_eq!(
+        (&v["controls"], &v["controls_total"], &v["frozen"]),
+        (&json!([]), &json!(0), &json!([]))
+    );
+    assert!(x["exits"].is_null());
+    // Paused by hand at 22:20 and the market frozen at 22:29. Both show with that day.
+    c.execute(
+        "INSERT INTO audit(time_ms,kind,data) VALUES(?,'control','\"Pause\"')",
+        [end - 600_000],
+    )?;
+    db::emit(
+        &c,
+        "lock:7:测试原因",
+        "市场已冻结",
+        end - 60_000,
+        "市场 7\n测试原因",
+    )?;
+    let v = s.get("/api/review?day=2026-12-16", Some(TOKEN)).await?.body;
+    assert_eq!(
+        (&v["controls"], &v["controls_total"]),
+        (
+            &json!([{"time_ms": end - 600_000, "text": "手动暂停开仓"}]),
+            &json!(1)
+        )
+    );
+    assert_eq!(
+        v["frozen"],
+        json!([{"reason": "测试原因", "count": 1, "last_ms": end - 60_000, "market": "7"}])
+    );
+    // The market has ended, so it holds nothing back now.
+    assert_eq!(v["now"], json!(["开仓正常"]));
     // Another day, empty, still lists the days that have rounds.
     let v = s.get("/api/review?day=2026-12-15", Some(TOKEN)).await?.body;
     assert_eq!(
-        (&v["day"], &v["rounds"]),
-        (&json!("2026-12-15"), &json!([]))
+        (&v["day"], &v["rounds"], &v["controls"], &v["frozen"]),
+        (&json!("2026-12-15"), &json!([]), &json!([]), &json!([]))
     );
     assert!(v["days"].as_array().unwrap().contains(&json!("2026-12-16")));
     for bad in [

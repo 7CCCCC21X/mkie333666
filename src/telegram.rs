@@ -534,9 +534,14 @@ fn report(c: &Connection, head: &str) -> Result<String> {
     if !brief.is_empty() {
         sources += &format!("\n今日短暂中断（已自动恢复）：{}", brief.join("；"));
     }
+    // A pause names its reason, so that nobody has to look for it among the alerts.
+    let paused = if db::flag(c, "pause")? {
+        format!("是（{}）", crate::check::pause_reason(c, now())?)
+    } else {
+        "否".to_owned()
+    };
     Ok(format!(
-        "{head}\n数据源 {feed}，已确认区块 {height}{sources}\n暂停开仓：{}，紧急停止：{}\n{summary}",
-        yes(db::flag(c, "pause")?),
+        "{head}\n数据源 {feed}，已确认区块 {height}{sources}\n暂停开仓：{paused}，紧急停止：{}\n{summary}",
         yes(db::flag(c, "emergency")?)
     ))
 }
@@ -579,10 +584,18 @@ fn codes(text: &str) -> Vec<Value> {
             break;
         };
         let end = at + 42;
+        // Marking part of a link would cut the link short, so an address in one stays plain.
+        let linked = || {
+            text[..at]
+                .rsplit(char::is_whitespace)
+                .next()
+                .is_some_and(|w| w.contains("://"))
+        };
         if end <= b.len()
             && b[at + 2..end].iter().all(u8::is_ascii_hexdigit)
             && (at == 0 || !word(at - 1))
             && !word(end)
+            && !linked()
         {
             units += text[counted..at].encode_utf16().count();
             marks.push(json!({"type":"code","offset":units,"length":42}));
@@ -1568,7 +1581,12 @@ mod tests {
         assert_eq!(stopped(&c)?, (false, false));
         tap(&bot, &mut c, 12, 7, "暂停开仓")?.unwrap();
         let (reply, keys) = tap(&bot, &mut c, 13, 7, "确认暂停开仓")?.unwrap();
-        assert!(reply.contains("已暂停新开仓") && reply.contains("暂停开仓：是，紧急停止：否"));
+        assert!(reply.contains("已暂停新开仓"), "{reply}");
+        // The status names who paused it and when.
+        assert!(
+            reply.contains("暂停开仓：是（手动暂停，") && reply.contains("），紧急停止：否"),
+            "{reply}"
+        );
         assert_eq!(keys, main);
         assert_eq!(stopped(&c)?, (true, false));
         // A confirmation counts only from the person who asked.
@@ -2362,8 +2380,12 @@ mod tests {
         );
         assert!(fit(&reply) == reply);
         let (reply, _) = tap(&bot, &mut c, 5, 7, "/review")?.unwrap();
-        assert!(reply.contains("\n复盘\n【今天 "), "{reply}");
-        assert!(reply.contains("还没有下单的场次") && reply.contains("【昨天】没有下单的场次"));
+        assert!(reply.contains("\n复盘 · 今天 "), "{reply}");
+        assert!(reply.contains("\n【现在】开仓正常\n"), "{reply}");
+        assert!(
+            reply.contains("【今天】还没有下单的场次") && reply.contains("【昨天】没有下单的场次")
+        );
+        assert!(fit(&reply) == reply);
         Ok(())
     }
 
@@ -2460,6 +2482,14 @@ mod tests {
         ] {
             assert!(codes(text).is_empty(), "{text}");
         }
+        // An address in a link stays plain. A mark there would cut the link short.
+        let link = format!("https://predict.fun/profile/{a}");
+        assert!(codes(&link).is_empty());
+        assert!(codes(&format!("资料页：{link}")).is_empty());
+        assert_eq!(
+            at(codes(&format!("{a}\n{link}\n{b}"))),
+            [0, (43 + link.len() + 1) as u64]
+        );
         // Telegram takes at most 100 marks.
         let many = (0..150).map(|n| format!("0x{n:040x}")).collect::<Vec<_>>();
         let marks = codes(&many.join("\n"));

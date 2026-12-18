@@ -466,7 +466,7 @@ pub fn settle(
     }
     db::put(c, &key, &winner)?;
     // Every market the bot traded gets its review, also one it left before the end.
-    if let Some(body) = review::settled(c, &m.id)? {
+    if let Some(body) = review::settled(c, cfg, &m.id)? {
         db::emit(c, &key, REVIEW, time, &body)?;
     }
     db::audit(

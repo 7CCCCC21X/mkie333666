@@ -117,10 +117,14 @@ impl Network {
         let t = now();
         let cache = self.cache.read().await;
         let accounts = cache.targets.iter().cloned().collect::<Vec<_>>();
+        // Only blocks before a market's end. Within seconds of the end the market is settled
+        // and the venue pays out the winning shares of every holder: they leave the wallets
+        // without a trade, so a later balance no longer matches the fills, and nothing can be
+        // traded there any more. The last balances before the end stay saved for the value.
         let markets = cache
             .markets
             .values()
-            .filter(|m| m.start <= t && m.end > t - self.cfg.overlap_ms)
+            .filter(|m| m.start <= t && m.end > head.time)
             .cloned()
             .collect::<Vec<_>>();
         drop(cache);

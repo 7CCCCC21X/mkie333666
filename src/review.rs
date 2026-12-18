@@ -7,7 +7,7 @@
 //! cost. A buy pays its fee in shares, so the shares held are net of it, as the portfolio
 //! books them, and a rest under the smallest order is written off, as the portfolio does.
 use crate::{
-    check::{Names, clock, explain, price, short},
+    check::{Names, clock, explain, gist, pause_reason, price, resume_command, short},
     config::{Config, Watchlist},
     db,
     monitor::Graph,
@@ -16,7 +16,7 @@ use crate::{
     units::{Amount, ONE, ZERO, beijing_day, bjt, clip},
 };
 use anyhow::Result;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 use std::{
     cmp::Ordering,
@@ -61,6 +61,8 @@ pub struct Round {
     pub first_ms: Option<i64>,
     /// The round also bought the other direction.
     pub reversed: bool,
+    /// Shares the venue kept as the fee on our buys. `bought` includes them.
+    pub fee: Amount,
 }
 impl Round {
     /// What the round made, in wei of USDT, negative for a loss. Once its payout is known.
@@ -183,6 +185,7 @@ pub fn rounds(c: &Connection, market: Option<&str>) -> Result<Vec<Round>> {
                         open: false,
                         first_ms: decided,
                         reversed: false,
+                        fee: ZERO,
                     },
                     held: [ZERO; 2],
                     entry: (ZERO, ZERO),
@@ -203,6 +206,7 @@ pub fn rounds(c: &Connection, market: Option<&str>) -> Result<Vec<Round>> {
                 s.x.buys += 1;
                 s.x.cost = s.x.cost.plus(f.cash)?;
                 s.x.bought = s.x.bought.plus(f.qty)?;
+                s.x.fee = s.x.fee.plus(f.fee_asset)?;
                 *held = held.plus(f.qty.saturating_sub(f.fee_asset))?;
                 if i.dir == s.x.dir {
                     s.entry = (s.entry.0.plus(f.cash)?, s.entry.1.plus(f.qty)?);
@@ -299,6 +303,10 @@ pub fn text(x: &Round, name: &str) -> String {
         write!(s, "，出块到下单 {ms} 毫秒").ok();
     }
     write!(s, "\n买入 {} 份，花 {} U", short(x.bought), short(x.cost)).ok();
+    // The venue keeps its fee on a buy in shares, so fewer than were bought are held.
+    if let Some(fee) = Some(short(x.fee)).filter(|f| f != "0") {
+        write!(s, "，手续费 {fee} 份").ok();
+    }
     if x.sells > 0 {
         write!(s, "；卖出 {} 份，得 {} U", short(x.sold), short(x.proceeds)).ok();
     }
@@ -434,20 +442,191 @@ fn fills(c: &Connection, cfg: &Config, from: i64, to: i64) -> Result<Fills> {
 
 /// Rounds a Telegram review lists, newest first.
 const SHOWN: usize = 6;
-/// Skip reasons it lists.
-const REASONS: usize = 4;
+/// Skip reasons it lists, the commonest first. The rest are added up in one line.
+const REASONS: usize = 8;
+/// Pauses, stops and resumptions it lists, the newest.
+const EVENTS: usize = 8;
+/// The console lists more of them.
+const CONTROLS_SHOWN: usize = 100;
 
-/// 复盘 for Telegram: today's rounds and what they made, each followed account's share and
-/// why the other fills were not followed; then yesterday and everything, a line each.
+/// What holds opening back right now, a line each, or that nothing does.
+fn now_lines(c: &Connection, t: i64) -> Result<Vec<String>> {
+    let resume = resume_command(db::flag(c, "live")?);
+    let mut lines = vec![];
+    if db::flag(c, "emergency")? {
+        lines.push(format!(
+            "紧急停止中，全部自动交易已冻结。核对持仓后在服务器上执行 {resume} 解除"
+        ));
+    } else if db::flag(c, "pause")? {
+        lines.push(format!(
+            "开仓已暂停：{}。仍会跟随减仓，核对持仓后在服务器上执行 {resume} 解除",
+            pause_reason(c, t)?
+        ));
+    }
+    if db::flag(c, "reorg")? {
+        lines.push("检测到链重组，自动交易已冻结，需要人工复核".into());
+    }
+    if db::pending(c, None)? {
+        lines.push("有订单在等结果，核对完才开新仓".into());
+    }
+    // A market frozen while it still trades, or before it opens.
+    let mut q = c.prepare_cached(
+        "SELECT substr(key,6) FROM kv WHERE key>'lock:' AND key<'lock;' AND value='true'",
+    )?;
+    let ids = q
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in ids {
+        let Some(meta) = db::get::<Value>(c, &format!("market_meta:{id}"))? else {
+            continue;
+        };
+        let (Some(start), Some(end)) = (meta["start"].as_i64(), meta["end"].as_i64()) else {
+            continue;
+        };
+        if end <= t {
+            continue;
+        }
+        let why: Option<String> = c
+            .prepare_cached(
+                "SELECT body FROM alerts WHERE kind='市场已冻结' AND id>? AND id<?
+                 ORDER BY created_ms DESC LIMIT 1",
+            )?
+            .query_row([format!("lock:{id}:"), format!("lock:{id};")], |r| r.get(0))
+            .optional()?;
+        let why = why
+            .and_then(|b| b.lines().nth(2).map(str::to_owned))
+            .unwrap_or_else(|| "原因未记录".into());
+        lines.push(format!(
+            "市场 {id}（{}–{}）已冻结：{why}",
+            clock(start),
+            clock(end)
+        ));
+    }
+    if lines.is_empty() {
+        lines.push("开仓正常".into());
+    }
+    Ok(lines)
+}
+
+/// Today's pauses, emergency stops and resumptions, and the markets frozen.
+struct Events {
+    /// When, and what happened, oldest first.
+    controls: Vec<(i64, String)>,
+    /// Each reason a market was frozen for: how often, and the newest time and market.
+    frozen: Vec<(String, usize, i64, String)>,
+}
+fn events(c: &Connection, from: i64, to: i64) -> Result<Events> {
+    let mut out = Events {
+        controls: vec![],
+        frozen: vec![],
+    };
+    let mut q = c.prepare_cached(
+        "SELECT created_ms,kind,body FROM alerts
+         WHERE kind IN ('暂停新开仓','市场已冻结') AND created_ms>=? AND created_ms<?",
+    )?;
+    let mut rows = q.query([from, to])?;
+    while let Some(r) = rows.next()? {
+        let at: i64 = r.get(0)?;
+        let (kind, body): (String, String) = (r.get(1)?, r.get(2)?);
+        if kind == "暂停新开仓" {
+            out.controls
+                .push((at, format!("暂停开仓：{}", gist(&body, 60))));
+            continue;
+        }
+        // The header, "市场 <id>", then the reason and any details.
+        let mut lines = body.lines().skip(1);
+        let market = lines
+            .next()
+            .unwrap_or_default()
+            .trim_start_matches("市场 ")
+            .to_owned();
+        let why = clip(lines.next().unwrap_or("原因未记录"), 40);
+        match out.frozen.iter_mut().find(|e| e.0 == why) {
+            Some(e) => {
+                e.1 += 1;
+                if at > e.2 {
+                    (e.2, e.3) = (at, market);
+                }
+            }
+            None => out.frozen.push((why, 1, at, market)),
+        }
+    }
+    let mut q = c.prepare_cached(
+        "SELECT time_ms,data FROM audit WHERE kind='control' AND time_ms>=? AND time_ms<?",
+    )?;
+    let mut rows = q.query([from, to])?;
+    while let Some(r) = rows.next()? {
+        let at: i64 = r.get(0)?;
+        let what = match r.get_ref(1)?.as_str()? {
+            "\"Pause\"" => "手动暂停开仓",
+            "\"Emergency\"" => "紧急停止",
+            "\"Resume\"" => "恢复开仓",
+            _ => continue,
+        };
+        out.controls.push((at, what.to_owned()));
+    }
+    out.controls.sort_by_key(|e| e.0);
+    out.frozen.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
+    Ok(out)
+}
+
+/// The followed account's sells in the round's market from our first entry on: how many
+/// were followed, and why the others were not. None without such sells.
+fn exits(c: &Connection, cfg: &Config, x: &Round) -> Result<Option<String>> {
+    let Some(from) = x.first_ms else {
+        return Ok(None);
+    };
+    // A sell caught up after a gap is recorded late. Ten minutes after the end leaves room.
+    let to = x.end.unwrap_or(from).saturating_add(600_000);
+    let mut q = c.prepare_cached(
+        "SELECT reason,count(*) FROM decisions WHERE observed_ms>=? AND observed_ms<=?
+         AND market=? AND wallet=? AND side='SELL' GROUP BY reason",
+    )?;
+    let mut rows = q.query(rusqlite::params![from, to, x.market, x.leader])?;
+    let (mut total, mut followed, mut missed) = (0, 0, Vec::<(String, i64)>::new());
+    while let Some(r) = rows.next()? {
+        let (reason, n): (String, i64) = (r.get(0)?, r.get(1)?);
+        total += n;
+        if reason == "SELL" {
+            followed += n;
+            continue;
+        }
+        let plain = explain(&reason, cfg);
+        match missed.iter_mut().find(|(x, _)| *x == plain) {
+            Some((_, m)) => *m += n,
+            None => missed.push((plain, n)),
+        }
+    }
+    if total == 0 {
+        return Ok(None);
+    }
+    missed.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let mut parts = vec![];
+    if followed > 0 {
+        parts.push(format!("跟卖 {followed} 笔"));
+    }
+    parts.extend(missed.into_iter().map(|(why, n)| format!("{n} 笔，{why}")));
+    Ok(Some(format!(
+        "对方之后卖出 {total} 笔：{}",
+        parts.join("；")
+    )))
+}
+
+/// 复盘 for Telegram, in one message: what holds opening back now; today's rounds and what
+/// they made, each followed account's share, the followed account's sells in each round and
+/// why each other fill was not followed; today's pauses and frozen markets; then yesterday
+/// and everything, a line each.
 pub fn page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<String> {
     let names = Names::new(&Graph::load(c, w)?);
     let all = rounds(c, None)?;
     let today = beijing_day(t);
     let of = |day: i64| all.iter().filter(move |x| x.day() == Some(day));
     let mut s = format!(
-        "复盘\n【今天 {}】",
+        "复盘 · 今天 {}\n【现在】",
         date(today).get(5..).unwrap_or_default()
     );
+    s.push_str(&now_lines(c, t)?.join("\n"));
+    s.push_str("\n\n【今天】");
     let mut tally = Tally::default();
     of(today).for_each(|x| tally.add(x));
     if tally.rounds == 0 {
@@ -471,6 +650,9 @@ pub fn page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
         }
         for x in list.iter().rev().take(SHOWN) {
             write!(s, "\n\n{}", text(x, &names.of(&x.leader))).ok();
+            if let Some(line) = exits(c, cfg, x)? {
+                write!(s, "\n{line}").ok();
+            }
         }
     }
     let f = fills(c, cfg, day_start(today), t.saturating_add(1))?;
@@ -486,6 +668,29 @@ pub fn page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
             for (reason, n) in f.skipped.iter().take(REASONS) {
                 write!(s, "\n{n} 笔，{}", reason.trim_start_matches("没跟：")).ok();
             }
+            let rest = f.skipped.iter().skip(REASONS).map(|(_, n)| n).sum::<i64>();
+            if rest > 0 {
+                write!(s, "\n{rest} 笔，其他原因").ok();
+            }
+        }
+    }
+    let e = events(c, day_start(today), t.saturating_add(1))?;
+    if !e.controls.is_empty() {
+        write!(s, "\n\n今天暂停和恢复 {} 次", e.controls.len()).ok();
+        if e.controls.len() > EVENTS {
+            write!(s, "，最近 {EVENTS} 次").ok();
+        }
+        s.push('：');
+        let skip = e.controls.len().saturating_sub(EVENTS);
+        for (at, what) in e.controls.iter().skip(skip) {
+            write!(s, "\n{} {what}", clock(*at)).ok();
+        }
+    }
+    if !e.frozen.is_empty() {
+        let n = e.frozen.iter().map(|x| x.1).sum::<usize>();
+        write!(s, "\n\n今天冻结市场 {n} 次：").ok();
+        for (why, n, at, market) in &e.frozen {
+            write!(s, "\n{why}：{n} 次，最近 {} 市场 {market}", clock(*at)).ok();
         }
     }
     let mut yesterday = Tally::default();
@@ -522,16 +727,21 @@ pub fn today(c: &Connection, t: i64) -> Result<String> {
 
 /// The review of a market that just settled, or None when the bot did not trade it.
 /// The name comes from the account's saved context: settling has no watchlist at hand.
-pub fn settled(c: &Connection, market: &str) -> Result<Option<String>> {
+pub fn settled(c: &Connection, cfg: &Config, market: &str) -> Result<Option<String>> {
     let Some(x) = rounds(c, Some(market))?.into_iter().next() else {
         return Ok(None);
     };
     let context = db::get::<String>(c, &format!("context:{}", x.leader))?.unwrap_or_default();
-    let name = context
-        .split(" · ")
-        .next()
-        .map(str::trim)
-        .unwrap_or_default();
+    // "name · group · …". An account without a name starts with the dot.
+    let name = if context.starts_with('·') {
+        ""
+    } else {
+        context
+            .split(" · ")
+            .next()
+            .map(str::trim)
+            .unwrap_or_default()
+    };
     let name = if name.is_empty() {
         x.leader
             .get(..10)
@@ -539,7 +749,12 @@ pub fn settled(c: &Connection, market: &str) -> Result<Option<String>> {
     } else {
         clip(name, 20)
     };
-    Ok(Some(text(&x, &name)))
+    let mut s = text(&x, &name);
+    if let Some(line) = exits(c, cfg, &x)? {
+        s.push('\n');
+        s.push_str(&line);
+    }
+    Ok(Some(s))
 }
 
 /// Days the console lists.
@@ -585,8 +800,19 @@ pub fn view(
             .collect::<Vec<_>>()
     };
     let f = fills(c, cfg, day_start(day), day_start(day + 1))?;
-    let mut list = of(day).map(|x| x.json(&names)).collect::<Vec<_>>();
+    let mut list = vec![];
+    for x in of(day) {
+        let mut v = x.json(&names);
+        v["exits"] = json!(exits(c, cfg, x)?);
+        list.push(v);
+    }
     list.reverse();
+    let e = events(
+        c,
+        day_start(day),
+        day_start(day + 1).min(t.saturating_add(1)),
+    )?;
+    let skip = e.controls.len().saturating_sub(CONTROLS_SHOWN);
     Ok(json!({
         "live": db::flag(c, "live")?,
         "day": date(day), "today": date(today),
@@ -599,6 +825,11 @@ pub fn view(
         "overall_leaders": people(by_leader(all.iter())),
         "fills": f.all, "followed": f.followed,
         "reasons": f.skipped.into_iter().map(|(r, n)| json!({"reason": r, "count": n})).collect::<Vec<_>>(),
+        // What holds opening back now, whichever day is shown.
+        "now": now_lines(c, t)?,
+        "controls": e.controls.iter().skip(skip).map(|(at, what)| json!({"time_ms": at, "text": what})).collect::<Vec<_>>(),
+        "controls_total": e.controls.len(),
+        "frozen": e.frozen.iter().map(|(why, n, at, market)| json!({"reason": why, "count": n, "last_ms": at, "market": market})).collect::<Vec<_>>(),
     }))
 }
 

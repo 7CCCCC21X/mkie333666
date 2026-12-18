@@ -132,7 +132,16 @@ impl Engine {
                 return Ok(());
             }
             if [p.up, p.down] != pair {
-                db::lock(c, id, "链上份额与目标成交账本不符，需先核对")?;
+                // The reason stays the same, so a market alerts once however the numbers move.
+                db::lock_with(
+                    c,
+                    id,
+                    "链上份额与目标成交账本不符，需先核对",
+                    &format!(
+                        "{wallet}\n按成交记录：涨 {} 份，跌 {} 份\n链上（区块 {height}）：涨 {} 份，跌 {} 份",
+                        p.up, p.down, pair[0], pair[1]
+                    ),
+                )?;
                 return Ok(());
             }
         } else {
@@ -539,13 +548,19 @@ impl Engine {
             }
             let qty = win.iter().try_fold(ZERO, |n, r| n.plus(r.qty))?;
             let vwap = total.ratio(ONE, qty)?;
-            if db::flag(c, "pause")?
-                || db::pending(c, None)?
-                || f.time > time + CLOCK_SKEW_MS
-                || time - f.time > cfg.expiry
-                || m.end - time < cfg.cutoff
-            {
-                return Ok(Decision::skip("暂停、过期或临近结束"));
+            // Each its own reason, so that a review can say which one held an entry back.
+            // Rows written before this kept them as one: 暂停、过期或临近结束.
+            if db::flag(c, "pause")? {
+                return Ok(Decision::skip("已暂停开仓"));
+            }
+            if db::pending(c, None)? {
+                return Ok(Decision::skip("有未完成订单"));
+            }
+            if f.time > time + CLOCK_SKEW_MS || time - f.time > cfg.expiry {
+                return Ok(Decision::skip("买入信号过期"));
+            }
+            if m.end - time < cfg.cutoff {
+                return Ok(Decision::skip("临近收盘"));
             }
             if target.get(f.dir.opposite()) >= m.leftover() {
                 return Ok(Decision::skip("目标双边持仓"));

@@ -43,6 +43,9 @@ CREATE TABLE IF NOT EXISTS books(
 CREATE TABLE IF NOT EXISTS audit(
   id INTEGER PRIMARY KEY, time_ms INTEGER NOT NULL, kind TEXT NOT NULL,data TEXT NOT NULL
 );
+-- A day's pauses, resumptions and frozen markets for the review. Older versions ignore them.
+CREATE INDEX IF NOT EXISTS alert_kind ON alerts(kind,created_ms);
+CREATE INDEX IF NOT EXISTS audit_kind ON audit(kind,time_ms);
 -- Additive history for as-of experiments. Older versions leave this table intact.
 CREATE TABLE IF NOT EXISTS market_frames(
   market TEXT NOT NULL, observed_ms INTEGER NOT NULL, valid_until INTEGER NOT NULL,

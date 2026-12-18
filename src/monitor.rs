@@ -1,5 +1,6 @@
 //! Confirmed USDT flow graph. Whom the bot copies is the follow list, kept apart from it.
 use crate::{
+    check::short,
     config::{Account, Config, USDT, Watchlist},
     db, follow,
     protocol::Transfer,
@@ -72,7 +73,7 @@ impl Graph {
             let cash = self
                 .balances
                 .get(a)
-                .map_or_else(|| "未知".to_owned(), |n| format!("{n} U"));
+                .map_or_else(|| "未知".to_owned(), |n| format!("{} U", short(*n)));
             let summary = format!(
                 "{} · {} · 最近确认现金 {}\n{}",
                 clean(&account.name),
@@ -163,17 +164,23 @@ impl Graph {
         let cash = self
             .balances
             .get(a)
-            .map_or_else(|| "未知".to_string(), |n| format!("{n} U"));
+            .map_or_else(|| "未知".to_string(), |n| format!("{} U", short(*n)));
         let path = self.describe_path(a);
         let label = permission(db::flag(db, "live")?, follow::stored(db)?.as_ref(), a, acc);
+        // An account added without a note goes by its address, on the next line.
+        let name = clean(&acc.name);
+        let title = if name.trim().is_empty() {
+            label.to_owned()
+        } else {
+            format!("{name}  ·  {label}")
+        };
         let key = if new {
             format!("discovered:{a}")
         } else {
             format!("cross:{a}:{event}")
         };
         let body = format!(
-            "{}  ·  {label}\n{a}\nPredict 钱包现金 {cash}，持仓另计\nhttps://predict.fun/profile/{a}\n{info}\n{path}",
-            clean(&acc.name)
+            "{title}\n{a}\nPredict 钱包现金 {cash}，持仓另计\nhttps://predict.fun/profile/{a}\n{info}\n{path}"
         );
         if new {
             return db::emit(db, &key, "新关联账号", time, body.trim());

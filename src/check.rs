@@ -92,7 +92,7 @@ fn ms(v: &Value) -> String {
     }
 }
 /// The text of an alert without its header line, on one line and clipped.
-fn gist(body: &str, n: usize) -> String {
+pub(crate) fn gist(body: &str, n: usize) -> String {
     let text = body.split_once('\n').map_or(body, |(_, rest)| rest);
     clip(&text.replace('\n', "；"), n)
 }
@@ -124,6 +124,15 @@ fn beijing_minute(t: i64) -> i64 {
     t.saturating_add(28_800_000).rem_euclid(86_400_000) / 60_000
 }
 
+/// The command that lifts a pause or an emergency stop, run on the server.
+pub(crate) fn resume_command(live: bool) -> &'static str {
+    if live {
+        "sudo bash live.sh resume"
+    } else {
+        "predict-cluster resume"
+    }
+}
+
 /// Account names by address, for the people reading a report.
 pub(crate) struct Names(BTreeMap<String, String>);
 impl Names {
@@ -131,6 +140,8 @@ impl Names {
         Self(
             g.accounts
                 .iter()
+                // An account added without a note goes by its address.
+                .filter(|(_, x)| !x.name.trim().is_empty())
                 .map(|(a, x)| (a.clone(), clip(&x.name, 20)))
                 .collect(),
         )
@@ -198,11 +209,7 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
         p.push("程序没有运行".into());
     }
     writeln!(s, "版本：{}", version())?;
-    let resume = if live {
-        "sudo bash live.sh resume"
-    } else {
-        "predict-cluster resume"
-    };
+    let resume = resume_command(live);
     if db::flag(c, "emergency")? {
         s.push_str("开仓：紧急停止中，全部自动交易已冻结\n");
         p.push(format!(
@@ -738,12 +745,20 @@ pub(crate) fn explain(reason: &str, cfg: &Config) -> String {
             return format!("没跟：要 {} 个钱包同向，还在等", cfg.confirmations);
         }
         "暂停、过期或临近结束" => {
-            let near = match cfg.cutoff / 1000 {
-                0 => "临近收盘".to_owned(),
-                n => format!("离收盘不到 {n} 秒"),
-            };
-            return format!("没跟：已暂停开仓、有未完成订单、信号太旧或{near}");
+            return format!(
+                "没跟：已暂停开仓、有未完成订单、信号太旧或{}",
+                near_close(cfg)
+            );
         }
+        "已暂停开仓" => "没跟：已暂停开仓，只跟减仓",
+        "有未完成订单" => "没跟：还有订单在等结果，先不开新仓",
+        "买入信号过期" => {
+            return format!(
+                "没跟：信号太旧，超过 {} 秒才收到",
+                (cfg.expiry / 1000).max(1)
+            );
+        }
+        "临近收盘" => return format!("没跟：{}", near_close(cfg)),
         "被动买入" => "没跟：目标的挂单被别人吃掉，只跟目标主动买入",
         "仅观察" => "没跟：这个钱包只观察，不在跟随名单",
         "市场不符或不可交易" => "没跟：市场不对、不在交易时段、信息过期或已结算",
@@ -767,6 +782,13 @@ pub(crate) fn explain(reason: &str, cfg: &Config) -> String {
         other => return clip(other, 30),
     };
     plain.to_owned()
+}
+/// "离收盘不到 20 秒", or "临近收盘" with a cutoff under a second.
+fn near_close(cfg: &Config) -> String {
+    match cfg.cutoff / 1000 {
+        0 => "临近收盘".to_owned(),
+        n => format!("离收盘不到 {n} 秒"),
+    }
 }
 /// An order's state as people say it.
 fn order_state(status: &str) -> &'static str {
@@ -1045,7 +1067,7 @@ pub fn daily(
 }
 
 /// Why opening is paused: a person, or the newest automatic pause, whichever came last.
-fn pause_reason(c: &Connection, t: i64) -> Result<String> {
+pub(crate) fn pause_reason(c: &Connection, t: i64) -> Result<String> {
     let auto: Option<(i64, String)> = c
         .query_row(
             "SELECT created_ms,body FROM alerts WHERE kind='暂停新开仓' ORDER BY rowid DESC LIMIT 1",
@@ -2146,6 +2168,17 @@ mod tests {
         cfg.telegram_daily_report = None;
         assert_eq!(daily_setting("", &cfg)?, None);
         assert_eq!(daily_setting("07:30", &cfg)?, Some(450));
+        Ok(())
+    }
+
+    #[test]
+    fn an_account_without_a_note_goes_by_its_address() -> Result<()> {
+        let mut accounts = Watchlist::load("watchlist.json")?.accounts;
+        accounts[0].name = " ".into();
+        let names = Names::new(&Graph::new(&accounts));
+        let (a, b) = (&accounts[0], &accounts[1]);
+        assert_eq!(names.of(&a.address), format!("{}…", &a.address[..10]));
+        assert_eq!(names.of(&b.address), b.name);
         Ok(())
     }
 }

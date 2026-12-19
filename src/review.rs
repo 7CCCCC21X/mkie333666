@@ -13,15 +13,16 @@ use crate::{
     monitor::Graph,
     orders::Intent,
     protocol::{Direction, MIN_SHARES, Side},
-    units::{Amount, ONE, ZERO, beijing_day, bjt, clip},
+    units::{Amount, ONE, ZERO, beijing_day, bjt, clean, clip},
 };
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, hash_map::DefaultHasher},
     fmt::Write as _,
+    hash::{Hash, Hasher},
 };
 
 /// One round the bot traded: one market, from its first entry to its settlement.
@@ -1075,6 +1076,7 @@ fn curve_and_stats(list: &[&Round]) -> Value {
             "drawdown": wei_f64(dd),
         }));
     }
+    let settled_rounds = raw_points.len();
     const MAX_POINTS: usize = 120;
     let points = if raw_points.len() > MAX_POINTS {
         let step = (raw_points.len() - 1) as f64 / (MAX_POINTS - 1) as f64;
@@ -1090,12 +1092,74 @@ fn curve_and_stats(list: &[&Round]) -> Value {
         -(cur_loss as i64)
     };
     json!({
+        "settled_rounds": settled_rounds,
         "max_drawdown": short(Amount(max_dd.unsigned_abs())),
         "max_win_streak": max_win,
         "max_loss_streak": max_loss,
         "current_streak": current_streak,
         "points": points,
     })
+}
+
+/// Lightweight domain-specific stamp of tables/keys that affect review & performance metrics,
+/// intentionally ignoring frequent `heartbeat`, `head`, `books`, and `delivery` writes so the
+/// 4-second daemon heartbeat never busts console caches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatsStamp {
+    intents_max_rowid: i64,
+    intents_open: i64,
+    intents_terminal: i64,
+    decisions_max_rowid: i64,
+    audit_max_id: i64,
+    alerts_max_rowid: i64,
+    winners_count: i64,
+    locks_count: i64,
+    metas_count: i64,
+    kv_hash: u64,
+}
+impl StatsStamp {
+    pub fn load(c: &Connection) -> Result<Self> {
+        let one =
+            |sql: &str| -> Result<i64> { Ok(c.prepare_cached(sql)?.query_row([], |r| r.get(0))?) };
+        let intents_max_rowid = one("SELECT coalesce(max(rowid),0) FROM intents")?;
+        let intents_open =
+            one("SELECT count(*) FROM intents WHERE status IN ('UNKNOWN','PENDING')")?;
+        let intents_terminal = one(
+            "SELECT count(*) FROM intents WHERE status IN ('FILLED','PARTIAL_CANCELLED','CANCELLED','FAILED')",
+        )?;
+        let decisions_max_rowid = one("SELECT coalesce(max(rowid),0) FROM decisions")?;
+        let audit_max_id = one("SELECT coalesce(max(id),0) FROM audit")?;
+        let alerts_max_rowid = one("SELECT coalesce(max(rowid),0) FROM alerts")?;
+        let winners_count = one("SELECT count(*) FROM kv WHERE key>'winner:' AND key<'winner;'")?;
+        let locks_count =
+            one("SELECT count(*) FROM kv WHERE key>'lock:' AND key<'lock;' AND value='true'")?;
+        let metas_count =
+            one("SELECT count(*) FROM kv WHERE key>'market_meta:' AND key<'market_meta;'")?;
+        let mut h = DefaultHasher::new();
+        let mut q = c.prepare_cached(
+            "SELECT key,value FROM kv
+             WHERE key IN ('pause','emergency','reorg','live','risk','follow_list','graph')
+                OR (key>='last_bet_' AND key<'last_bet`')
+             ORDER BY key",
+        )?;
+        for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (k, v) = row?;
+            k.hash(&mut h);
+            v.hash(&mut h);
+        }
+        Ok(Self {
+            intents_max_rowid,
+            intents_open,
+            intents_terminal,
+            decisions_max_rowid,
+            audit_max_id,
+            alerts_max_rowid,
+            winners_count,
+            locks_count,
+            metas_count,
+            kv_hash: h.finish(),
+        })
+    }
 }
 
 fn round_time(x: &Round) -> i64 {
@@ -1208,14 +1272,15 @@ pub fn wallet_page(
             "用法：/wallet 用户名或地址前缀\n例如：/wallet andy8989 或 /wallet 0x94c250ca".into(),
         );
     }
-    let ql = q.to_ascii_lowercase();
+    let ql = clean(q).to_ascii_lowercase();
     let g = Graph::load(c, w)?;
     let names = Names::new(&g);
     let followed = crate::follow::list(c, cfg, w)?;
     let all = rounds(c, None)?;
+    // Keep full unclipped account names for matching so valid 21-32 char remarks match verbatim.
     let mut candidates = BTreeMap::<String, String>::new();
     for (a, acc) in &g.accounts {
-        candidates.insert(a.clone(), clip(&acc.name, 20));
+        candidates.insert(a.clone(), clean(&acc.name));
     }
     for x in &all {
         candidates
@@ -1224,11 +1289,12 @@ pub fn wallet_page(
     }
     let mut exact = vec![];
     let mut partial = vec![];
-    for (a, name) in &candidates {
-        let nl = name.to_ascii_lowercase();
-        if a == &ql || (!nl.is_empty() && nl == ql) {
+    for (a, full_name) in &candidates {
+        let nl = full_name.to_ascii_lowercase();
+        let disp = names.of(a).to_ascii_lowercase();
+        if a == &ql || (!nl.is_empty() && nl == ql) || (!disp.is_empty() && disp == ql) {
             exact.push(a.clone());
-        } else if a.starts_with(&ql) || a.contains(&ql) || nl.contains(&ql) {
+        } else if a.starts_with(&ql) || a.contains(&ql) || nl.contains(&ql) || disp.contains(&ql) {
             partial.push(a.clone());
         }
     }
@@ -1337,6 +1403,43 @@ pub fn wallet_page(
     Ok(s.trim_end().to_owned())
 }
 
+/// Distinct Beijing days in the last `DAYS` that have at least one missed buy (unfilled
+/// `CANCELLED`/`FAILED` BUY order or actionable skipped realtime BUY decision).
+fn missed_days(c: &Connection, today: i64, metas: &MarketMetas) -> Result<Vec<i64>> {
+    let mut out = vec![];
+    let oldest = day_start(today.saturating_sub(DAYS as i64)).max(0);
+    let mut q = c.prepare_cached(
+        "SELECT DISTINCT ((observed_ms + 28800000) / 86400000)
+         FROM decisions
+         WHERE observed_ms >= ? AND history = 0 AND side = 'BUY' AND intent IS NULL
+           AND reason NOT IN ('未首次跨线','被动买入','仅观察','等待同向确认','历史补账','重复','空批次')",
+    )?;
+    for row in q.query_map([oldest], |r| r.get::<_, i64>(0))? {
+        out.push(row?);
+    }
+    let mut q = c.prepare_cached(
+        "SELECT i.market, i.data, d.decided_ms, d.observed_ms
+         FROM intents i LEFT JOIN decisions d ON d.id = i.source
+         WHERE i.status IN ('CANCELLED','FAILED')",
+    )?;
+    let mut rows = q.query([])?;
+    while let Some(r) = rows.next()? {
+        let market: String = r.get(0)?;
+        let Ok(i) = serde_json::from_str::<Intent>(r.get_ref(1)?.as_str()?) else {
+            continue;
+        };
+        if i.side != Side::Buy || i.filled.qty > ZERO {
+            continue;
+        }
+        let at = r.get::<_, Option<i64>>(2)?.or(r.get(3)?);
+        let end = metas.get(&market).and_then(|(_, e)| *e);
+        if let Some(d) = end.or(at).map(beijing_day) {
+            out.push(d);
+        }
+    }
+    Ok(out)
+}
+
 /// The console's 复盘 page for a Beijing day, today by default: its rounds and totals, each
 /// followed account's share that day and overall, missed buy attempts, equity curve, rankings,
 /// and why the other fills were not followed.
@@ -1349,10 +1452,13 @@ pub fn view(
 ) -> Result<Value> {
     let names = Names::new(&Graph::load(c, w)?);
     let all = rounds(c, None)?;
+    let metas = load_metas(c)?;
     let today = beijing_day(t);
     let day = day.unwrap_or(today);
-    // Newest first. The day shown is always among them, so the picker can show it.
+    // Newest first. Include days with rounds OR missed buys so a day with only missed buys
+    // remains selectable in the console date picker.
     let mut days = all.iter().filter_map(Round::day).collect::<Vec<_>>();
+    days.extend(missed_days(c, today, &metas)?);
     days.extend([today, day]);
     days.sort_unstable();
     days.dedup();

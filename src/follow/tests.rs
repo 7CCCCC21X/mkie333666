@@ -526,10 +526,23 @@ fn concurrent_follow_list_edits_are_rejected_by_revision() -> Result<()> {
     let checked = check(&c, &cfg, &w, &[item(&extra, true, "新号")])?;
     assert_eq!(checked["revision"], json!(r1));
     // Window 2 unfollows `a`, moving the revision forward to R2.
-    change_checked(&c, &cfg, &w, &[item(&a, false, "")], By::Web, T, Some(&r1))?;
+    change_checked(&c, &cfg, &w, &[item(&a, false, "")], By::Web, T, &r1)?;
     assert_eq!(has(&c, &a)?, Some(false));
     let r2 = revision(&c, &cfg, &w)?;
     assert_ne!(r1, r2);
+    // Missing/empty revision (e.g. legacy unversioned client) is strictly refused.
+    let err = change_checked(
+        &c,
+        &cfg,
+        &w,
+        &[item(&extra, true, "新号")],
+        By::Web,
+        T + 1,
+        "",
+    )
+    .unwrap_err();
+    let why = err.downcast_ref::<Refused>().context("refused")?.0.as_str();
+    assert!(why.contains("缺少跟单名单版本号"), "{why}");
     // Window 1 tries to save its stale edit (which would have re-followed `a`) using R1: refused.
     let err = change_checked(
         &c,
@@ -538,7 +551,7 @@ fn concurrent_follow_list_edits_are_rejected_by_revision() -> Result<()> {
         &[item(&a, true, ""), item(&extra, true, "新号")],
         By::Web,
         T + 1,
-        Some(&r1),
+        &r1,
     )
     .unwrap_err();
     let why = err.downcast_ref::<Refused>().context("refused")?.0.as_str();
@@ -553,7 +566,7 @@ fn concurrent_follow_list_edits_are_rejected_by_revision() -> Result<()> {
         &[item(&extra, true, "新号")],
         By::Web,
         T + 2,
-        Some(&r2),
+        &r2,
     )?;
     assert_eq!(has(&c, &a)?, Some(false));
     assert_eq!(has(&c, &extra)?, Some(true));

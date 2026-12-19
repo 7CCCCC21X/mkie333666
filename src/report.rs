@@ -78,18 +78,32 @@ fn limits(c: &Connection, cfg: &Config) -> Result<Value> {
 /// The console header and overview in one read. The position list is summarized here:
 /// closed positions stay in the ledger forever and have their own view.
 pub fn overview(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
+    overview_with(c, cfg, w, None)
+}
+
+/// Like `overview`, reusing a precomputed `performance` summary when supplied by a cache.
+pub fn overview_with(
+    c: &Connection,
+    cfg: &Config,
+    w: &Watchlist,
+    performance: Option<Value>,
+) -> Result<Value> {
     let t = now();
     let mut v = status(c, cfg, w)?;
     let p = Portfolio::load(c, cfg, t)?;
     let open = p.positions.values().filter(|x| x.qty > ZERO);
     let basis = open.clone().try_fold(ZERO, |n, x| n.plus(x.basis))?;
+    let performance = match performance {
+        Some(perf) => perf,
+        None => crate::review::overview_summary(c, cfg, w, t)?,
+    };
     let extra = json!({
         "now":t,
         "heartbeat_ms":db::get::<i64>(c,"heartbeat")?.filter(|t|*t>0),
         "executor":db::get::<String>(c,"executor")?,
         "portfolio":{"cash":p.cash,"loss":p.loss,"day":p.day,"open":open.count(),"open_basis":basis,"closed":p.positions.values().filter(|x|x.qty==ZERO).count()},
         "limits":limits(c, cfg)?,
-        "performance":crate::review::overview_summary(c, cfg, w, t)?,
+        "performance":performance,
     });
     if let (Value::Object(all), Value::Object(more)) = (&mut v, extra) {
         all.extend(more);

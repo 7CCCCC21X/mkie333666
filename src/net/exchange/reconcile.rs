@@ -558,6 +558,7 @@ impl Exchange {
         let hash = job.hash.clone();
         let cfg = net.cfg.clone();
         let attempted = job.submission.attempted.context("未调度订单")?;
+        let mut cancel_err = None;
         if state == "OPEN"
             && !job.submission.cancel_requested
             && rests(attempted, job.submission.locked_until, now())
@@ -578,18 +579,27 @@ impl Exchange {
                 })
                 .await?;
             if need_cancel {
-                self.api.cancel_owned(&job.submission.plan).await?;
-                let key = format!("job:{hash}");
-                net.db
-                    .atomic(move |c| {
-                        let mut sub = db::get::<Submission>(c, &key)?.context("无原始意图")?;
-                        if !sub.cancel_requested {
-                            sub.cancel_requested = true;
-                            db::put(c, &key, &sub)?;
-                        }
-                        Ok(())
-                    })
-                    .await?;
+                match self.api.cancel_owned(&job.submission.plan).await {
+                    Ok(()) => {
+                        let key = format!("job:{hash}");
+                        net.db
+                            .atomic(move |c| {
+                                let mut sub =
+                                    db::get::<Submission>(c, &key)?.context("无原始意图")?;
+                                if !sub.cancel_requested {
+                                    sub.cancel_requested = true;
+                                    db::put(c, &key, &sub)?;
+                                }
+                                Ok(())
+                            })
+                            .await?;
+                    }
+                    Err(e) => {
+                        // Keep cancel_requested false so the next poll retries cancellation,
+                        // while still reconciling on-chain fills into the ledger right now.
+                        cancel_err = Some(e);
+                    }
+                }
             }
         }
         let r = self.evidence(net, job).await?;
@@ -659,6 +669,8 @@ impl Exchange {
         if terminal {
             // Opening waits for a wallet check after every order. Check now, not in 3 s.
             self.recheck.notify_one();
+        } else if let Some(e) = cancel_err {
+            return Err(e);
         }
         Ok(())
     }

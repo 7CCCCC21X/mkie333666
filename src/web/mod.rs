@@ -268,14 +268,21 @@ struct FollowChange {
 struct ReviewCache {
     day: Option<i64>,
     today: i64,
-    data_version: i64,
     running: bool,
-    cached_at: i64,
+    minute_bucket: i64,
+    stamp: review::StatsStamp,
     value: Value,
 }
-/// Today's cached review refreshes at least this often even without DB writes (e.g., when a
-/// frozen market closes). Past days stay cached until SQLite reports a write (`data_version`).
-const REVIEW_CACHE_MS: i64 = 10_000;
+struct PerfCache {
+    today: i64,
+    minute_bucket: i64,
+    stamp: review::StatsStamp,
+    value: Value,
+}
+/// Sliding-window metrics (24h/7d rankings and active market-lock expiry) refresh at most once
+/// per minute when no trading/control/settlement data changed, avoiding cache churn on the
+/// daemon's 4-second heartbeat writes.
+const WINDOW_BUCKET_MS: i64 = 60_000;
 
 pub struct App {
     cfg: Config,
@@ -287,6 +294,7 @@ pub struct App {
     reader: Mutex<Connection>,
     writer: Mutex<Connection>,
     review_cache: Mutex<Option<ReviewCache>>,
+    perf_cache: Mutex<Option<PerfCache>>,
 }
 impl App {
     pub fn new(
@@ -321,11 +329,16 @@ impl App {
             reader: Mutex::new(reader),
             writer: Mutex::new(writer),
             review_cache: Mutex::new(None),
+            perf_cache: Mutex::new(None),
         }))
     }
-    fn clear_review_cache(&self) {
+    fn clear_caches(&self) {
         *self
             .review_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        *self
+            .perf_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
     }
@@ -483,7 +496,42 @@ impl App {
         let value = tokio::task::spawn_blocking(move || {
             let c = app.reader.lock().unwrap_or_else(PoisonError::into_inner);
             match view {
-                View::Overview => report::overview(&c, &app.cfg, &app.w),
+                View::Overview => {
+                    let t = now();
+                    let today = crate::units::beijing_day(t);
+                    let bucket = t.div_euclid(WINDOW_BUCKET_MS);
+                    let stamp = review::StatsStamp::load(&c)?;
+                    let cached = {
+                        let guard = app
+                            .perf_cache
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        guard
+                            .as_ref()
+                            .filter(|hit| {
+                                hit.today == today
+                                    && hit.minute_bucket == bucket
+                                    && hit.stamp == stamp
+                            })
+                            .map(|hit| hit.value.clone())
+                    };
+                    let perf = match cached {
+                        Some(v) => v,
+                        None => {
+                            let computed = review::overview_summary(&c, &app.cfg, &app.w, t)?;
+                            *app.perf_cache
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner) = Some(PerfCache {
+                                today,
+                                minute_bucket: bucket,
+                                stamp,
+                                value: computed.clone(),
+                            });
+                            computed
+                        }
+                    };
+                    report::overview_with(&c, &app.cfg, &app.w, Some(perf))
+                }
                 View::Positions => report::positions(&c, &app.cfg, &app.w),
                 View::Decisions => report::decisions(&c, &app.w, DECISIONS),
                 View::Alerts => report::alerts(&c, ALERTS),
@@ -492,8 +540,9 @@ impl App {
                 View::Review(day) => {
                     let t = now();
                     let today = crate::units::beijing_day(t);
-                    let dv: i64 = c.pragma_query_value(None, "data_version", |r| r.get(0))?;
                     let running = db::running(&c, t)?;
+                    let bucket = t.div_euclid(WINDOW_BUCKET_MS);
+                    let stamp = review::StatsStamp::load(&c)?;
                     {
                         let guard = app
                             .review_cache
@@ -502,10 +551,9 @@ impl App {
                         if let Some(hit) = guard.as_ref()
                             && hit.day == day
                             && hit.today == today
-                            && hit.data_version == dv
                             && hit.running == running
-                            && (day.is_some_and(|d| d != today)
-                                || t.saturating_sub(hit.cached_at) < REVIEW_CACHE_MS)
+                            && hit.stamp == stamp
+                            && (day.is_some_and(|d| d != today) || hit.minute_bucket == bucket)
                         {
                             return Ok(hit.value.clone());
                         }
@@ -516,9 +564,9 @@ impl App {
                         .unwrap_or_else(PoisonError::into_inner) = Some(ReviewCache {
                         day,
                         today,
-                        data_version: dv,
                         running,
-                        cached_at: t,
+                        minute_bucket: bucket,
+                        stamp,
                         value: computed.clone(),
                     });
                     Ok(computed)
@@ -608,7 +656,7 @@ impl App {
             let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
             follow::set_auto(&tx, change.on, now())?;
             tx.commit()?;
-            app.clear_review_cache();
+            app.clear_caches();
             report::watch(&c, &app.cfg, &app.w)
         });
         match saved.await? {
@@ -636,10 +684,10 @@ impl App {
             &change.items,
             follow::By::Web,
             now(),
-            change.revision.as_deref(),
+            change.revision.as_deref().unwrap_or(""),
         )?;
         tx.commit()?;
-        self.clear_review_cache();
+        self.clear_caches();
         let mut view = report::watch(&c, &self.cfg, &self.w)?;
         view["changes"] = json!(lines);
         Ok(view)
@@ -653,7 +701,7 @@ impl App {
         let lines = risk::change(&tx, &self.cfg, &change.base, &change.limits, now())?;
         if !change.check {
             tx.commit()?;
-            self.clear_review_cache();
+            self.clear_caches();
             return report::overview(&c, &self.cfg, &self.w);
         }
         let mut notes = vec![];
@@ -698,7 +746,7 @@ impl App {
         if !applied {
             return Ok(None);
         }
-        self.clear_review_cache();
+        self.clear_caches();
         Ok(Some(report::overview(&c, &self.cfg, &self.w)?))
     }
 }

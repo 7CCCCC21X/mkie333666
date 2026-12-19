@@ -41,6 +41,8 @@ struct Calls {
     fill_block: std::sync::atomic::AtomicU64,
     /// When true, `/v1/orders/remove-by-hash` fails with HTTP 503 to test cancel retry.
     fail_cancel: AtomicBool,
+    /// When true, an `OPEN` order already has 5 partially filled shares on-chain and at the venue.
+    partial_open: AtomicBool,
 }
 async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
     Mock::start(move|line,b|{
@@ -86,6 +88,7 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
                   "amountFilled":match status.as_str(){
                       "FILLED" if calls.fewer.load(SeqCst)=>"9900000000000000000",
                       "FILLED"=>"10000000000000000000",
+                      "OPEN" if calls.partial_open.load(SeqCst)=>"5000000000000000000",
                       _=>"0"}}))
             },
             "/" if b["method"]=="eth_getBlockByNumber"=>rpc(block(hex_height(&scalar(&b["params"][0]).unwrap()).unwrap(),now()+calls.clock.load(SeqCst))),
@@ -115,13 +118,19 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
                 let o=calls.order.lock().unwrap();
                 let filter=&b["params"][0];
                 assert!(filter["topics"][1]==o["hash"]);
-                if calls.status.lock().unwrap().as_str()!="FILLED"{return rpc(json!([]))}
+                let status = calls.status.lock().unwrap().clone();
+                let partial = status == "OPEN" && calls.partial_open.load(SeqCst);
+                if status != "FILLED" && !partial {return rpc(json!([]))}
                 let token=o["tokenId"].as_str().unwrap().parse::<ethnum::U256>().unwrap();
-                let shares=amount(if calls.fewer.load(SeqCst){"9.9"}else{"10"}).0;
+                let (cost, shares, fee) = if partial {
+                    (amount("2.5").0, amount("5").0, amount("0.015").0)
+                } else {
+                    (amount("5").0, amount(if calls.fewer.load(SeqCst){"9.9"}else{"10"}).0, amount("0.03").0)
+                };
                 let n=match calls.fill_block.load(SeqCst){0=>51,n=>n};
                 let log=json!({"address":filter["address"],"transactionHash":keccak("own-fill"),"blockHash":keccak(n.to_string()),
                    "blockNumber":format!("0x{n:x}"),"logIndex":"0x6","topics":[*FILLED,o["hash"],filter["topics"][2],topic_address(filter["address"].as_str().unwrap())],
-                   "data":format!("0x{:064x}{token:064x}{:064x}{shares:064x}{:064x}",0,amount("5").0,amount("0.03").0)});
+                   "data":format!("0x{:064x}{token:064x}{:064x}{shares:064x}{:064x}",0,cost,fee)});
                 rpc(json!([log,log]))
             },
             _=>(404,json!({}))
@@ -844,12 +853,14 @@ async fn cancel_failure_keeps_cancel_requested_false_and_retries_on_next_poll() 
     let t = TestRun::init(false).await?;
     *t.calls.status.lock().unwrap() = "OPEN".to_owned();
     t.calls.fail_cancel.store(true, SeqCst);
+    t.calls.partial_open.store(true, SeqCst);
     let hash = t.plan(amount("10"))?.unwrap();
     t.x.dispatch(&t.net, &t.take()?.unwrap()).await?;
     let c = db::open(&t.path)?;
     age(&c, &hash, OPEN_GRACE_MS + 100)?;
 
-    // First poll sees resting OPEN order: pauses opening, attempts cancel, venue returns 503.
+    // First poll sees resting OPEN order with 5 partial on-chain shares: pauses opening, attempts
+    // cancel (503), keeps cancel_requested=false, AND still reconciles the 5 shares immediately!
     assert!(t.x.poll(&t.net, &t.take()?.unwrap()).await.is_err());
     assert_eq!(t.calls.cancels.load(SeqCst), 1);
     assert!(db::flag(&c, "pause")?);
@@ -858,13 +869,23 @@ async fn cancel_failure_keeps_cancel_requested_false_and_retries_on_next_poll() 
         !sub.cancel_requested,
         "cancel_requested must remain false after a failed cancel so the next poll retries"
     );
+    assert_eq!(Intent::by_hash(&c, &hash)?.unwrap().filled.qty, amount("5"));
+    assert_eq!(
+        Portfolio::load(&c, &t.net.cfg, now())?.positions["77"].qty,
+        amount("4.985")
+    );
 
-    // Venue recovers: next poll retries cancel, succeeds, and records cancel_requested = true.
+    // Venue recovers: next poll retries cancel, succeeds, sets cancel_requested=true without double-booking.
     t.calls.fail_cancel.store(false, SeqCst);
     t.x.poll(&t.net, &t.take()?.unwrap()).await?;
     assert_eq!(t.calls.cancels.load(SeqCst), 2);
     let sub = db::get::<Submission>(&c, &format!("job:{hash}"))?.unwrap();
     assert!(sub.cancel_requested);
+    assert_eq!(Intent::by_hash(&c, &hash)?.unwrap().filled.qty, amount("5"));
+    assert_eq!(
+        Portfolio::load(&c, &t.net.cfg, now())?.positions["77"].qty,
+        amount("4.985")
+    );
 
     // Subsequent poll while still OPEN does not send duplicate cancel requests.
     t.x.poll(&t.net, &t.take()?.unwrap()).await?;

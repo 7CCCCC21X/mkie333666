@@ -878,3 +878,77 @@ fn curve_leaderboard_rank_and_wallet_pages_summarize_performance() -> Result<()>
     assert!(none.contains("没有找到匹配"), "{none}");
     Ok(())
 }
+
+#[test]
+fn review_fixes_for_curve_count_missed_days_long_wallet_name_and_heartbeat_stamp() -> Result<()> {
+    let (c, cfg, w) = ledger()?;
+    // 1. Yesterday has ONLY a missed buy signal (zero rounds): yesterday must still appear in `days`.
+    let yesterday_ms = T - 86_400_000;
+    skipped(&c, 1, "深度、限价或起订量", yesterday_ms)?;
+    let v = view(&c, &cfg, &w, None, T)?;
+    let yday = date(beijing_day(yesterday_ms));
+    let days: Vec<&str> = v["days"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(days.contains(&yday.as_str()), "days={days:?}, want {yday}");
+
+    // 2. Account with a 28-character valid remark matches verbatim in `/wallet <full_remark>`.
+    let long_addr = "0x00000000000000000000000000000000000000fe";
+    let long_name = "这是一个超过二十个字符的合法钱包备注名称测试一二三四";
+    assert!(long_name.chars().count() > 20 && long_name.chars().count() <= crate::follow::NAME);
+    let mut g = Graph::load(&c, &w)?;
+    g.accounts.insert(
+        long_addr.into(),
+        crate::config::Account {
+            address: long_addr.into(),
+            group: "manual".into(),
+            name: long_name.into(),
+            paper_signal: false,
+        },
+    );
+    g.save(&c)?;
+    let detail = wallet_page(&c, &cfg, &w, long_name, T)?;
+    assert!(
+        detail.contains(long_addr) && detail.contains("钱包详情："),
+        "{detail}"
+    );
+
+    // 3. 121 settled rounds: SVG curve downsamples to 120 points, while `settled_rounds` reports 121.
+    for idx in 1..=121_u32 {
+        let m = format!("m{idx}");
+        let end_ago = i64::from(122 - idx) * 60_000;
+        market(&c, &m, end_ago)?;
+        order(
+            &c,
+            &m,
+            1,
+            LEADER,
+            (Side::Buy, U),
+            "FILLED",
+            ("5", "10", "0"),
+            T - end_ago - 10_000,
+        )?;
+        db::put(&c, &format!("winner:{m}"), &U)?;
+    }
+    let ov = overview_summary(&c, &cfg, &w, T)?;
+    assert_eq!(ov["stats"]["points"].as_array().unwrap().len(), 120);
+    assert_eq!(ov["stats"]["settled_rounds"], 121);
+
+    // 4. StatsStamp ignores daemon heartbeat & head updates, but changes immediately on pause/settlement.
+    let s1 = StatsStamp::load(&c)?;
+    db::put(&c, "heartbeat", &(T + 4_000))?;
+    db::put(
+        &c,
+        "head",
+        &json!({"height": 999, "hash": "0x1", "time": T}),
+    )?;
+    let s2 = StatsStamp::load(&c)?;
+    assert_eq!(s1, s2, "heartbeat/head writes must not bust StatsStamp");
+    db::put(&c, "pause", &true)?;
+    let s3 = StatsStamp::load(&c)?;
+    assert_ne!(s2, s3, "pause change must invalidate StatsStamp");
+    Ok(())
+}

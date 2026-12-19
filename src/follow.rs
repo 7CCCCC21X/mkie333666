@@ -478,12 +478,25 @@ pub fn change(
     by: By,
     time: i64,
 ) -> Result<Vec<String>> {
-    change_checked(c, cfg, w, items, by, time, None)
+    apply_change(c, cfg, w, items, by, time, None)
 }
 
-/// Like `change`, refusing the write when `expected_revision` does not match the current
-/// follow-list and graph revision inside the same write transaction.
+/// Like `change`, strictly requiring a matching non-empty `expected_revision` inside the same
+/// write transaction so stale or unversioned requests (e.g. an older console tab) cannot silently
+/// overwrite concurrent edits.
 pub fn change_checked(
+    c: &Connection,
+    cfg: &Config,
+    w: &Watchlist,
+    items: &[Item],
+    by: By,
+    time: i64,
+    expected_revision: &str,
+) -> Result<Vec<String>> {
+    apply_change(c, cfg, w, items, by, time, Some(expected_revision))
+}
+
+fn apply_change(
     c: &Connection,
     cfg: &Config,
     w: &Watchlist,
@@ -496,10 +509,17 @@ pub fn change_checked(
         bail!(Refused(OLD.into()));
     }
     let p = plan(c, cfg, w, items)?;
-    if expected_revision.is_some_and(|exp| exp != p.revision) {
-        bail!(Refused(
-            "跟单名单刚才已在其他窗口或设备修改，请刷新核对后再保存".into()
-        ));
+    if let Some(exp) = expected_revision {
+        if exp.trim().is_empty() {
+            bail!(Refused(
+                "请求缺少跟单名单版本号（可能是旧版页面），请刷新页面核对后再保存".into()
+            ));
+        }
+        if exp != p.revision {
+            bail!(Refused(
+                "跟单名单刚才已在其他窗口或设备修改，请刷新核对后再保存".into()
+            ));
+        }
     }
     let refusals = p
         .rows

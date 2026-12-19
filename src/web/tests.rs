@@ -809,10 +809,11 @@ async fn the_cluster_page_confirms_imports_and_changes_whom_the_bot_follows() ->
         .post_json("/api/follow", &json!({"items": names, "check": true}))
         .await?;
     assert_eq!(a.status, 200, "{}", a.body);
+    let rev0 = a.body["revision"].as_str().context("revision")?.to_owned();
     // Our own wallet is refused with the reason, and nothing is saved.
-    let a = s
-        .post_json("/api/follow", &one(&format!("0x{:040x}", 0xe0_u64), true))
-        .await?;
+    let mut own_req = one(&format!("0x{:040x}", 0xe0_u64), true);
+    own_req["revision"] = json!(rev0);
+    let a = s.post_json("/api/follow", &own_req).await?;
     assert_eq!(a.status, 409);
     assert!(
         a.body["error"]
@@ -820,9 +821,22 @@ async fn the_cluster_page_confirms_imports_and_changes_whom_the_bot_follows() ->
             .unwrap_or_default()
             .contains("本机器人自己的钱包")
     );
+    // An unversioned request (e.g. from an older cached console tab) is strictly refused.
+    let missing_rev = s.post_json("/api/follow", &one(&pending, true)).await?;
+    assert_eq!(missing_rev.status, 409);
+    assert!(
+        missing_rev.body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("缺少跟单名单版本号"),
+        "{}",
+        missing_rev.body
+    );
 
     // Confirmed and followed: the page shows it at once, and Telegram gets an alert.
-    let a = s.post_json("/api/follow", &one(&pending, true)).await?;
+    let mut save_pending = one(&pending, true);
+    save_pending["revision"] = json!(rev0);
+    let a = s.post_json("/api/follow", &save_pending).await?;
     assert_eq!(a.status, 200, "{}", a.body);
     assert_eq!(
         a.body["changes"],
@@ -833,6 +847,10 @@ async fn the_cluster_page_confirms_imports_and_changes_whom_the_bot_follows() ->
     assert_eq!(followed(&a.body, &pending), Some(json!(true)));
     assert_eq!(a.body["candidates"], json!([]));
     assert_eq!(a.body["follow_count"], json!(2));
+    let rev1 = a.body["follow_revision"]
+        .as_str()
+        .context("follow_revision")?
+        .to_owned();
     let alerts = s.alerts(follow::CHANGED)?;
     assert_eq!(alerts.len(), 1);
     assert!(alerts[0].contains("来自网页控制台") && alerts[0].contains("现在跟单 2 个账号"));
@@ -844,7 +862,7 @@ async fn the_cluster_page_confirms_imports_and_changes_whom_the_bot_follows() ->
     let a = s
         .post_json(
             "/api/follow",
-            &json!({"items": [{"address": fresh, "follow": false, "name": "备注"}, {"address": leader, "follow": false}]}),
+            &json!({"items": [{"address": fresh, "follow": false, "name": "备注"}, {"address": leader, "follow": false}], "revision": rev1}),
         )
         .await?;
     assert_eq!(a.status, 200, "{}", a.body);

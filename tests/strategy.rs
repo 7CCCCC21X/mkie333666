@@ -1409,3 +1409,22 @@ fn missed_buy_emits_quiet_deduped_alert_with_username_and_unmapped_tracks_last_b
     );
     Ok(())
 }
+
+#[test]
+fn cleared_wallet_no_longer_confirms_multi_wallet_entry() -> Result<()> {
+    let mut s = Sim::new()?;
+    s.e.cfg.confirmations = 2;
+    let w0 = s.w.accounts[0].address.clone();
+    // Wallet A buys and waits for a second confirming wallet.
+    assert_eq!(s.apply(s.f(1, 0, U, Buy, "1000"))?, "等待同向确认");
+    assert_eq!(s.count()?, 0);
+    // On-chain verification finds Wallet A's shares have dropped to zero (e.g. merged/transferred).
+    Engine::verify_target(&s.c, &s.m.id, &w0, 200, [ZERO, ZERO], s.t + 100)?;
+    // Wallet B buys within confirm_ms: A's stale vote is gone, so B must still wait, not BUY.
+    assert_eq!(s.apply(s.f(2, 1, U, Buy, "1000"))?, "等待同向确认");
+    assert_eq!(s.count()?, 0);
+    // Wallet C buys within confirm_ms: now B + C = 2 active holders -> triggers BUY.
+    assert_eq!(s.apply(s.f(3, 2, U, Buy, "1000"))?, "BUY");
+    assert_eq!(s.count()?, 1);
+    Ok(())
+}

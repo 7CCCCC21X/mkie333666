@@ -315,7 +315,10 @@
     if (changed('overview-perf', perf)) {
       lastPerf = perf;
       const pts = st.points || [];
-      $('o-curve-sub').textContent = pts.length ? '已结算 ' + pts.length + ' 期累计盈亏' : '';
+      const settledTotal = st.settled_rounds ?? pts.length;
+      $('o-curve-sub').textContent = settledTotal
+        ? '已结算 ' + num(settledTotal, 0) + ' 期累计盈亏' + (settledTotal > pts.length ? '（曲线抽样 ' + pts.length + ' 点）' : '')
+        : '';
       put('o-curve', equityChart(pts));
       drawOverviewRank();
     }
@@ -738,8 +741,9 @@
     value('v-delay', v.delay_ms === null || v.delay_ms === undefined ? '—' : ms(v.delay_ms), v.delay_ms === null || v.delay_ms === undefined ? null : '毫秒');
     $('v-delay-sub').textContent = v.live ? '从目标成交的出块到接口回复' : '从目标成交的出块到模拟下单记账';
     const pts = st.points || [];
-    $('v-curve-sub').textContent = pts.length
-      ? '全部已结算 ' + pts.length + ' 期 · 最大回撤 ' + usd(st.max_drawdown) + ' · 最大连亏 ' + num(st.max_loss_streak, 0) + ' 期'
+    const settledTotal = st.settled_rounds ?? pts.length;
+    $('v-curve-sub').textContent = settledTotal
+      ? '全部已结算 ' + num(settledTotal, 0) + ' 期 · 最大回撤 ' + usd(st.max_drawdown) + ' · 最大连亏 ' + num(st.max_loss_streak, 0) + ' 期'
       : '';
     put('v-curve', equityChart(pts));
     drawReviewTables();
@@ -815,10 +819,10 @@
     数据源状态: 'neutral', 复核队列已满: 'warning', 未买上: 'warning',
   };
   const ALERT_GROUPS = {
-    risk: new Set(['紧急停止', '暂停新开仓', '市场已冻结', '数据源状态', '复核队列已满', '本地恢复']),
+    risk: new Set(['紧急停止', '暂停新开仓', '市场已冻结', '数据源状态', '复核队列已满', '本地恢复', '机器人状态', '机器人启动', '每日巡检']),
     missed: new Set(['未买上']),
-    trade: new Set(['实盘意图', '模拟跟单', '本人订单核对', '本场复盘', '首笔观察', '跳过']),
-    follow: new Set(['跟单名单已修改', '观察账号已添加', '自动跟单已开启', '自动跟单已关闭', '新关联账号', '余额超线', '风控已修改']),
+    trade: new Set(['实盘意图', '模拟跟单', '本人订单核对', '本期复盘', '首笔观察', '跳过']),
+    follow: new Set(['跟单名单已修改', '观察账号已添加', '自动跟单已开启', '自动跟单已关闭', '新关联账号', '余额超线', '风控已修改', '关联路径待复核']),
   };
   function renderAlerts(list) {
     alertRows = list || [];
@@ -990,8 +994,12 @@
         danger: adds && plan.live,
       });
       if (!ok || !valid()) return false;
-      const payload = plan.revision ? { items, revision: plan.revision } : { items };
-      const view = await api('/api/follow', 'POST', payload);
+      if (!plan.revision) {
+        report('缺少跟单名单版本号，请刷新页面核对后再保存');
+        refresh();
+        return false;
+      }
+      const view = await api('/api/follow', 'POST', { items, revision: plan.revision });
       if (!token || token !== session) return false;
       drawn.delete('watch');
       if (tab === 'watch') renderWatch(view);

@@ -773,6 +773,9 @@ impl Network {
         let cfg = self.cfg.clone();
         let w = self.watch.clone();
         let t = now();
+        // Shorter backoff on transient HTTP failure so one bad profile never starves others
+        // or retries continuously on every tick.
+        const NAME_FAIL_RETRY_MS: i64 = 15 * 60_000;
         let due = self
             .db
             .run(move |c| {
@@ -780,7 +783,10 @@ impl Network {
                 let mut list = vec![];
                 for a in unnamed {
                     let last = db::get::<i64>(c, &format!("name_checked:{a}"))?.unwrap_or(0);
-                    if last == 0 || t.saturating_sub(last) >= NAME_RETRY_MS {
+                    let failed = db::get::<i64>(c, &format!("name_failed:{a}"))?.unwrap_or(0);
+                    if (last == 0 || t.saturating_sub(last) >= NAME_RETRY_MS)
+                        && (failed == 0 || t.saturating_sub(failed) >= NAME_FAIL_RETRY_MS)
+                    {
                         list.push((!followed.contains(&a), a));
                     }
                 }
@@ -793,29 +799,40 @@ impl Network {
             })
             .await?;
         for a in due {
-            let data = self.http.get(&format!("account/{a}"), &[]).await?;
-            let resolved = data
-                .as_ref()
-                .and_then(|d| d.get("data"))
-                .map(profile_name)
-                .unwrap_or_default();
-            let watch = self.watch.clone();
-            let checked = now();
-            self.db
-                .atomic(move |c| {
-                    db::put(c, &format!("name_checked:{a}"), &checked)?;
-                    if !resolved.is_empty() {
-                        let mut g = Graph::load(c, &watch)?;
-                        if let Some(account) = g.accounts.get_mut(&a)
-                            && account.name.trim().is_empty()
-                        {
-                            account.name = resolved;
-                            g.save(c)?;
-                        }
-                    }
-                    Ok(())
-                })
-                .await?;
+            match self.http.get(&format!("account/{a}"), &[]).await {
+                Ok(data) => {
+                    let resolved = data
+                        .as_ref()
+                        .and_then(|d| d.get("data"))
+                        .map(profile_name)
+                        .unwrap_or_default();
+                    let watch = self.watch.clone();
+                    let checked = now();
+                    self.db
+                        .atomic(move |c| {
+                            db::put(c, &format!("name_checked:{a}"), &checked)?;
+                            c.execute("DELETE FROM kv WHERE key=?", [format!("name_failed:{a}")])?;
+                            if !resolved.is_empty() {
+                                let mut g = Graph::load(c, &watch)?;
+                                if let Some(account) = g.accounts.get_mut(&a)
+                                    && account.name.trim().is_empty()
+                                {
+                                    account.name = resolved;
+                                    g.save(c)?;
+                                }
+                            }
+                            Ok(())
+                        })
+                        .await?;
+                }
+                Err(_) => {
+                    let failed = now();
+                    let _ = self
+                        .db
+                        .atomic(move |c| db::put(c, &format!("name_failed:{a}"), &failed))
+                        .await;
+                }
+            }
         }
         Ok(())
     }
@@ -830,11 +847,23 @@ impl Network {
                 ))
             })
             .await?;
-        self.refresh_names(&g).await?;
-        let Some(head) = head else { return Ok(()) };
-        for a in g.waiting(now(), 5) {
-            self.check_candidate(a.clone(), &g.candidates[&a], head.height)
-                .await?;
+        // Candidate review runs independently of username backfill so profile API errors
+        // can never stall new-account discovery or automatic following.
+        let mut candidate_err = None;
+        if let Some(head) = head {
+            for a in g.waiting(now(), 5) {
+                if let Err(e) = self
+                    .check_candidate(a.clone(), &g.candidates[&a], head.height)
+                    .await
+                {
+                    candidate_err = Some(e);
+                    break;
+                }
+            }
+        }
+        let _ = self.refresh_names(&g).await;
+        if let Some(e) = candidate_err {
+            return Err(e);
         }
         Ok(())
     }

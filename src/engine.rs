@@ -197,6 +197,18 @@ impl Engine {
                 },
             )?;
         }
+        // A wallet whose confirmed on-chain share balance on a side is cleared can no longer
+        // confirm another wallet's entry on that side.
+        for (dir, qty) in [(Direction::U, pair[0]), (Direction::D, pair[1])] {
+            if qty < MIN_SHARES {
+                let vote_key = format!("votes:{id}:{dir}");
+                if let Some(mut votes) = db::get::<BTreeMap<String, i64>>(c, &vote_key)?
+                    && votes.remove(wallet).is_some()
+                {
+                    db::put(c, &vote_key, &votes)?;
+                }
+            }
+        }
         db::put(c, &format!("verified:{id}:{wallet}"), &observed)
     }
     /// The side on which our trading in a market follows this wallet: a position of ours
@@ -674,8 +686,18 @@ impl Engine {
                 return Ok(Decision::skip("目标双边持仓"));
             }
             let vote_key = format!("votes:{}:{}", f.market, f.dir);
-            let mut votes = db::get::<BTreeMap<String, i64>>(c, &vote_key)?.unwrap_or_default();
-            votes.retain(|_, t| *t <= f.time && f.time - *t <= cfg.confirm_ms);
+            let old_votes = db::get::<BTreeMap<String, i64>>(c, &vote_key)?.unwrap_or_default();
+            let mut votes = BTreeMap::new();
+            for (voter, ts) in old_votes {
+                if ts <= f.time && f.time - ts <= cfg.confirm_ms {
+                    let still_holds = voter == f.wallet
+                        || db::get::<Target>(c, &format!("target:{}:{voter}", f.market))?
+                            .is_some_and(|t| t.get(f.dir) >= m.leftover());
+                    if still_holds {
+                        votes.insert(voter, ts);
+                    }
+                }
+            }
             votes.insert(f.wallet.clone(), f.time);
             db::put(c, &vote_key, &votes)?;
             if votes.len() < cfg.confirmations {

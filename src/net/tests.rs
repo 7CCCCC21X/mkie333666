@@ -3117,3 +3117,128 @@ async fn review_once_backfills_predict_usernames_without_overwriting_notes() -> 
     assert_eq!(hits.load(SeqCst), 2);
     Ok(())
 }
+
+#[tokio::test]
+async fn username_lookup_failure_does_not_block_candidate_review_or_other_names() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let bad_acct = format!("0x{:040x}", 0x1111_u64);
+    let good_acct = format!("0x{:040x}", 0x2222_u64);
+    let candidate = format!("0x{:040x}", 0x3333_u64);
+    let leader = w.accounts[0].address.clone();
+    let bad_hits = Arc::new(AtomicU64::new(0));
+    let (b, g_addr, cand, bh) = (
+        bad_acct.clone(),
+        good_acct.clone(),
+        candidate.clone(),
+        bad_hits.clone(),
+    );
+    let mock = Mock::start(move |line, v| {
+        if line.starts_with("GET ") {
+            let path = line.split_whitespace().nth(1).unwrap_or_default();
+            if path.contains(&b) {
+                bh.fetch_add(1, SeqCst);
+                return (503, json!({"error": "upstream unavailable"}));
+            }
+            if path.contains(&g_addr) {
+                return (
+                    200,
+                    json!({"data": {"address": g_addr, "username": "whale_ok"}}),
+                );
+            }
+            if path.contains(&cand) {
+                return (
+                    200,
+                    json!({"data": {"address": cand, "username": "new_alt"}}),
+                );
+            }
+            return (404, Value::Null);
+        }
+        match v["method"].as_str().unwrap_or_default() {
+            "eth_call" => rpc(json!(format!("0x{:064x}", amount("2500").0))),
+            _ => rpc(json!("0x38")),
+        }
+    })
+    .await?;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("review_iso.sqlite");
+    let net = Network::new(
+        &path,
+        cfg.clone(),
+        w.clone(),
+        ReadClients::local(mock.url.clone(), local_ws().await?.1)?,
+        vec![],
+    )?;
+    let c = db::open(&path)?;
+    crate::follow::adopt(
+        &c,
+        &cfg,
+        &w,
+        &crate::follow::configured(&cfg, &w, false),
+        now(),
+    )?;
+    db::put(
+        &c,
+        "head",
+        &Head {
+            height: 100,
+            hash: keccak("100"),
+            time: now(),
+        },
+    )?;
+    crate::follow::change(
+        &c,
+        &cfg,
+        &w,
+        &[
+            crate::follow::Item {
+                address: bad_acct.clone(),
+                follow: true,
+                name: String::new(),
+            },
+            crate::follow::Item {
+                address: good_acct.clone(),
+                follow: true,
+                name: String::new(),
+            },
+        ],
+        crate::follow::By::Web,
+        now(),
+    )?;
+    let mut graph = Graph::load(&c, &w)?;
+    graph.candidates.insert(
+        candidate.clone(),
+        crate::monitor::Candidate {
+            path: vec![crate::protocol::Transfer {
+                token: crate::config::USDT.into(),
+                from: leader,
+                to: candidate.clone(),
+                amount: amount("2500"),
+                block: 99,
+                index: 0,
+                tx: keccak("tx-cand"),
+                time: now(),
+            }],
+            next_ms: now() - 1,
+            attempts: 0,
+            reason: "直接资金关联".into(),
+        },
+    );
+    graph.save(&c)?;
+
+    // First review tick: bad_acct returns 503, yet review_once succeeds, candidate is confirmed,
+    // and good_acct still receives its Predict username!
+    net.review_once().await?;
+    let g = Graph::load(&c, &w)?;
+    assert!(
+        g.accounts.contains_key(&candidate) && !g.candidates.contains_key(&candidate),
+        "candidate must be promoted despite bad_acct 503"
+    );
+    assert_eq!(g.accounts[&candidate].name, "new_alt");
+    assert_eq!(g.accounts[&good_acct].name, "whale_ok");
+    assert_eq!(bad_hits.load(SeqCst), 1);
+
+    // Second review tick immediately skips bad_acct due to failure backoff.
+    net.review_once().await?;
+    assert_eq!(bad_hits.load(SeqCst), 1);
+    Ok(())
+}

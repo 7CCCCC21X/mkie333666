@@ -948,6 +948,11 @@ impl Bot {
             },
         )
     }
+    fn prompt_mode(&self, alert: &str) -> Option<Mode> {
+        let reply = alert.strip_prefix(self.scope.as_str())?.strip_prefix(':')?;
+        let last = reply.rsplit(':').next()?;
+        Mode::ALL.into_iter().find(|m| m.ask_tag() == last)
+    }
     /// The keyboard a reply to a command carries, read from its alert id. A chat keeps
     /// showing the last keyboard it received, so other alerts carry none.
     fn keyboard(&self, alert: &str) -> Option<Value> {
@@ -1004,19 +1009,36 @@ impl Bot {
         }))
     }
     pub async fn send(&self, job: &Delivery) -> SendResult {
+        self.send_with_ids(job).await.0
+    }
+    async fn send_with_ids(&self, job: &Delivery) -> (SendResult, Vec<i64>) {
         if job.chat == 0 {
             println!("Telegram 预览\n{}", job.text);
-            return SendResult::Sent;
+            return (SendResult::Sent, vec![]);
         }
         if !self.chats.contains(&job.chat) {
-            return SendResult::Rejected(403);
+            return (SendResult::Rejected(403), vec![]);
         }
-        // Long read-only pages (/list, /review, /rank) are split cleanly on newline boundaries
-        // instead of dropping trailing lines. Confirmation messages never exceed one page.
-        let pages = split_pages(&job.text);
+        // Long read-only pages (/list, /review, /rank) and long /unfollow prompts are split
+        // cleanly on newline boundaries instead of dropping trailing lines.
+        let mut pages = split_pages(&job.text);
+        // When a force_reply prompt (e.g. /unfollow with 95 followed accounts) spans multiple
+        // pages, Telegram's reply box quotes the final message. Put the instruction on its own
+        // final message so the quoted message always carries `mode.prompt()` and force_reply.
+        if pages.len() > 1
+            && let Some(mode) = self.prompt_mode(&job.id)
+        {
+            pages.push(format!(
+                "{}。\n一行一个 0x 地址，一次最多 {} 个。发送后先核对，再点“{}”才保存。",
+                mode.prompt(),
+                follow::MOST_ITEMS,
+                mode.confirm_button()
+            ));
+        }
         let quiet_msg = quiet(&job.kind, &job.text);
         let keyboard = self.keyboard(&job.id);
         let total = pages.len();
+        let mut sent_ids = vec![];
         for (idx, chunk) in pages.into_iter().enumerate() {
             let text = fit(&chunk);
             let mut message = json!({
@@ -1041,24 +1063,40 @@ impl Bot {
             let res = match self.post(&message).await {
                 // Telegram refuses the whole message over a mark it cannot place. The text
                 // matters more than the marks, so it goes again without them.
-                SendResult::Rejected(400) if marked => {
+                Err(SendResult::Rejected(400)) if marked => {
                     message.as_object_mut().map(|m| m.remove("entities"));
                     self.post(&message).await
                 }
                 result => result,
             };
-            if res != SendResult::Sent {
-                return res;
+            match res {
+                Ok(id) => sent_ids.push(id),
+                Err(err) => return (err, sent_ids),
             }
         }
-        SendResult::Sent
+        (SendResult::Sent, sent_ids)
     }
-    async fn post(&self, message: &Value) -> SendResult {
+    async fn post(&self, message: &Value) -> std::result::Result<i64, SendResult> {
         match self.call("sendMessage", message.clone()).await {
-            Ok(v) if v["message_id"].is_i64() => SendResult::Sent,
-            Ok(_) => SendResult::Retry(0, 200),
-            Err(e) => e,
+            Ok(v) if v["message_id"].is_i64() => Ok(v["message_id"].as_i64().unwrap()),
+            Ok(_) => Err(SendResult::Retry(0, 200)),
+            Err(e) => Err(e),
         }
+    }
+    fn remember_prompts(&self, db: &Connection, chat: i64, mode: Mode, ids: &[i64]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let key = format!("{}:prompts:{chat}", self.scope);
+        let mut list = db::get::<Vec<(i64, String)>>(db, &key)?.unwrap_or_default();
+        let tag = mode.ask_tag().to_owned();
+        for &id in ids {
+            list.retain(|(existing, _)| *existing != id);
+            list.push((id, tag.clone()));
+        }
+        let extra = list.len().saturating_sub(32);
+        list.drain(..extra);
+        db::put(db, &key, &list)
     }
     pub fn finish(
         &self,
@@ -1087,8 +1125,15 @@ impl Bot {
         let Some(job) = self.claim(db, now())? else {
             return Ok(false);
         };
-        let result = self.send(&job).await;
-        self.finish(db, &job, result, now())?;
+        let (result, sent_ids) = self.send_with_ids(&job).await;
+        let prompt = self.prompt_mode(&job.id);
+        let t = now();
+        db::write(db, |c| {
+            if let Some(mode) = prompt {
+                self.remember_prompts(c, job.chat, mode, &sent_ids)?;
+            }
+            self.finish(c, &job, result, t)
+        })?;
         Ok(true)
     }
     pub async fn run_sender(&self, path: &Path) -> Result<()> {
@@ -1124,19 +1169,38 @@ impl Bot {
             return Ok(false);
         }
         // A reply to this bot's prompt for addresses carries the change the prompt asked for.
+        // Match by recorded prompt message_id first (works for every page of a paginated prompt
+        // such as a long /unfollow list), then fall back to the prompt text.
         let me = self.name.get().map(String::as_str);
         let to = &m["reply_to_message"];
-        let replied = to["text"]
-            .as_str()
-            .filter(|_| {
-                to["from"]["is_bot"] == true
-                    && me.is_none_or(|me| {
-                        to["from"]["username"]
-                            .as_str()
-                            .is_some_and(|name| name.eq_ignore_ascii_case(me))
+        let from_me = to["from"]["is_bot"] == true
+            && me.is_none_or(|me| {
+                to["from"]["username"]
+                    .as_str()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(me))
+            });
+        let replied = if from_me {
+            let by_id = to["message_id"].as_i64().and_then(|reply_id| {
+                let key = format!("{}:prompts:{chat}", self.scope);
+                db::get::<Vec<(i64, String)>>(db, &key)
+                    .ok()
+                    .flatten()
+                    .and_then(|list| {
+                        list.into_iter().rev().find_map(|(id, tag)| {
+                            (id == reply_id)
+                                .then(|| Mode::ALL.into_iter().find(|m| m.ask_tag() == tag))
+                                .flatten()
+                        })
                     })
+            });
+            by_id.or_else(|| {
+                to["text"]
+                    .as_str()
+                    .and_then(|t| Mode::ALL.into_iter().find(|mode| t.contains(mode.prompt())))
             })
-            .and_then(|t| Mode::ALL.into_iter().find(|mode| t.contains(mode.prompt())));
+        } else {
+            None
+        };
         let Some(asked) = ask(text, me, replied) else {
             return Ok(false);
         };
@@ -1246,7 +1310,8 @@ impl Bot {
                         planned.and_then(|v| {
                             let items: Vec<Item> =
                                 serde_json::from_value(v["items"].clone()).ok()?;
-                            let revision = v["revision"].as_str().map(str::to_owned);
+                            let revision =
+                                v["revision"].as_str().filter(|s| !s.is_empty())?.to_owned();
                             Some((items, revision))
                         })
                     } else {
@@ -1262,7 +1327,7 @@ impl Bot {
                                 &items,
                                 By::Telegram(user),
                                 time,
-                                revision.as_deref(),
+                                &revision,
                             ) {
                                 Ok(_) => format!(
                                     "已保存，下一笔决策起生效。现在跟单 {} 个账号。",
@@ -2901,6 +2966,122 @@ mod tests {
         );
         let (usage, _) = dm(&bot, &mut c, 2, 7, "/wallet")?.unwrap();
         assert!(usage.contains("用法：/wallet"), "{usage}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn paginated_unfollow_prompt_never_reverses_to_follow() -> Result<()> {
+        let mut c = db::memory()?;
+        let (mut bot, cfg, w) = follow_bot(&c)?;
+        bot.chats = vec![7];
+        bot.install(&c)?;
+        // Populate 95 followed accounts so `/unfollow` overflows a single Telegram message.
+        let mut g = crate::monitor::Graph::load(&c, &w)?;
+        let mut followed = follow::list(&c, &cfg, &w)?;
+        let mut added = vec![];
+        for n in 1..=85_u32 {
+            let a = format!("0x{n:040x}");
+            g.accounts.insert(
+                a.clone(),
+                crate::config::Account {
+                    address: a.clone(),
+                    group: "manual".into(),
+                    name: format!("账号{n:02}"),
+                    paper_signal: false,
+                },
+            );
+            followed.insert(a.clone());
+            added.push(a);
+        }
+        g.save(&c)?;
+        db::put(&c, follow::IN_FORCE, &followed)?;
+
+        let (prompt_body, _) = dm(&bot, &mut c, 1, 7, "/unfollow")?.unwrap();
+        assert!(
+            prompt_body.encode_utf16().count() > MESSAGE_UNITS,
+            "95 accounts should exceed one Telegram message"
+        );
+        // Deliver the paginated `/unfollow` prompt through the mock Telegram API.
+        let expected_pages = split_pages(&prompt_body).len() + 1; // list pages + dedicated prompt page
+        let replies: Vec<_> = (101..101 + expected_pages as i64)
+            .map(|id| (200, json!({"ok": true, "result": {"message_id": id}})))
+            .collect();
+        let (base, task) = server(replies).await?;
+        bot.base = base;
+        assert!(bot.deliver(&mut c).await?);
+        let sent = task.await?;
+        assert_eq!(sent.len(), expected_pages);
+        // Final message carries force_reply AND the unfollow prompt text.
+        let last_msg = sent.last().unwrap();
+        assert_eq!(last_msg["reply_markup"]["force_reply"], true);
+        assert!(
+            last_msg["text"]
+                .as_str()
+                .unwrap()
+                .contains(Mode::Unfollow.prompt())
+        );
+        let middle_page_id = 102_i64;
+        let final_prompt_id = 100 + expected_pages as i64;
+        let middle_text = sent[1]["text"].as_str().unwrap();
+        assert!(
+            !middle_text.contains(Mode::Unfollow.prompt()),
+            "page 2 holds only addresses, testing message_id fallback"
+        );
+
+        // 1. Replying to the dedicated final prompt with a followed address -> unfollow confirm!
+        let target = &added[0];
+        let u1 = json!({
+            "update_id": 2,
+            "message": {
+                "message_id": 2,
+                "chat": {"id": 7, "type": "private"},
+                "from": {"id": 7},
+                "text": target,
+                "reply_to_message": {
+                    "message_id": final_prompt_id,
+                    "from": {"id": 1, "is_bot": true, "username": "Predict_Bot"},
+                    "text": last_msg["text"].as_str().unwrap()
+                }
+            }
+        });
+        assert!(bot.handle(&mut c, &u1)?);
+        let body1: String = c.query_row(
+            "SELECT body FROM alerts WHERE id LIKE ?1",
+            [format!("{}:7:2:%", bot.scope)],
+            |r| r.get(0),
+        )?;
+        assert!(
+            body1.contains("取消跟单前的核对：") && body1.contains("确认取消跟单 #2"),
+            "{body1}"
+        );
+
+        // 2. Replying to page 2 (which has NO prompt text!) with an unknown address STILL stays
+        // in Mode::Unfollow (never reverses to "确认跟单"!).
+        let stranger = "0x0000000000000000000000000000000000009999";
+        let u2 = json!({
+            "update_id": 3,
+            "message": {
+                "message_id": 3,
+                "chat": {"id": 7, "type": "private"},
+                "from": {"id": 7},
+                "text": stranger,
+                "reply_to_message": {
+                    "message_id": middle_page_id,
+                    "from": {"id": 1, "is_bot": true, "username": "Predict_Bot"},
+                    "text": middle_text
+                }
+            }
+        });
+        assert!(bot.handle(&mut c, &u2)?);
+        let body2: String = c.query_row(
+            "SELECT body FROM alerts WHERE id=?1 OR id LIKE ?2",
+            params![format!("{}:7:3", bot.scope), format!("{}:7:3:%", bot.scope)],
+            |r| r.get(0),
+        )?;
+        assert!(
+            body2.contains("不在跟单名单里，没有改动") && !body2.contains("确认跟单"),
+            "{body2}"
+        );
         Ok(())
     }
 }

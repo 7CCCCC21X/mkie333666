@@ -36,26 +36,36 @@ impl Target {
             self.down
         }
     }
+    /// Applies one fill in chain order; false for a fill not after the last one applied.
+    /// A sale of more shares than the ledger holds empties that side. The venue also
+    /// pays shares that no fill reports (see `verify_target`), so a trader can sell more
+    /// than its fills add up to.
     fn update(&mut self, f: &Fill) -> Result<bool> {
+        let order = (f.block, f.index);
+        if self.last.is_some_and(|l| l >= order) {
+            return Ok(false);
+        }
         let current = if f.dir == Direction::U {
             &mut self.up
         } else {
             &mut self.down
         };
-        if f.side == Side::Buy {
-            *current = current.plus(f.qty.minus(f.fee)?)?;
-        } else if *current >= f.qty {
-            *current = current.minus(f.qty)?;
+        *current = if f.side == Side::Buy {
+            current.plus(f.qty.minus(f.fee)?)?
         } else {
-            return Ok(false);
-        }
-        let order = (f.block, f.index);
-        if self.last.is_some_and(|l| l >= order) {
-            return Ok(false);
-        }
+            current.saturating_sub(f.qty)
+        };
         self.last = Some(order);
         Ok(true)
     }
+}
+/// The latest time a target's ledger was set to its shares on chain, for a later look.
+#[derive(Serialize, Deserialize)]
+struct Rebased {
+    count: u64,
+    height: u64,
+    ledger: [Amount; 2],
+    chain: [Amount; 2],
 }
 #[derive(Serialize, Deserialize)]
 struct Point {
@@ -118,6 +128,15 @@ impl Engine {
         }
     }
     /// Never overwrite a fresher provisional position with an older confirmed snapshot.
+    /// Compares a target's ledger with its shares on chain at a confirmed height.
+    ///
+    /// Shares also arrive without a fill. In the same transaction as a match the venue
+    /// refunds a maker's fee in shares, passes makers part of the taker's fee, and refunds
+    /// some takers a tenth of theirs. Splits and transfers move shares too, and a merge
+    /// takes them out. So the chain is the measure: a ledger that differs is set to it.
+    /// Only fewer shares than the fills leave, on the side our position or unresolved
+    /// order follows this wallet on, freeze the market. That can be a sale we did not
+    /// see, and our exit would follow the wrong amount.
     pub fn verify_target(
         c: &Connection,
         id: &str,
@@ -127,22 +146,45 @@ impl Engine {
         observed: i64,
     ) -> Result<()> {
         let key = format!("target:{id}:{wallet}");
-        if let Some(p) = db::get::<Target>(c, &key)? {
+        if let Some(mut p) = db::get::<Target>(c, &key)? {
             if p.last.is_some_and(|(block, _)| block > height) {
                 return Ok(());
             }
             if [p.up, p.down] != pair {
-                // The reason stays the same, so a market alerts once however the numbers move.
-                db::lock_with(
+                let fewer = |d: Direction| {
+                    if d == Direction::U {
+                        pair[0] < p.up
+                    } else {
+                        pair[1] < p.down
+                    }
+                };
+                if Self::followed_side(c, id, wallet)?.is_some_and(fewer) {
+                    // The reason stays the same, so a market alerts once however the numbers move.
+                    db::lock_with(
+                        c,
+                        id,
+                        "链上份额与目标成交账本不符，需先核对",
+                        &format!(
+                            "{wallet}\n按成交记录：涨 {} 份，跌 {} 份\n链上（区块 {height}）：涨 {} 份，跌 {} 份",
+                            p.up, p.down, pair[0], pair[1]
+                        ),
+                    )?;
+                    return Ok(());
+                }
+                let note = format!("rebased:{id}:{wallet}");
+                let count = db::get::<Rebased>(c, &note)?.map_or(0, |r| r.count);
+                db::put(
                     c,
-                    id,
-                    "链上份额与目标成交账本不符，需先核对",
-                    &format!(
-                        "{wallet}\n按成交记录：涨 {} 份，跌 {} 份\n链上（区块 {height}）：涨 {} 份，跌 {} 份",
-                        p.up, p.down, pair[0], pair[1]
-                    ),
+                    &note,
+                    &Rebased {
+                        count: count + 1,
+                        height,
+                        ledger: [p.up, p.down],
+                        chain: pair,
+                    },
                 )?;
-                return Ok(());
+                [p.up, p.down] = pair;
+                db::put(c, &key, &p)?;
             }
         } else {
             db::put(
@@ -156,6 +198,27 @@ impl Engine {
             )?;
         }
         db::put(c, &format!("verified:{id}:{wallet}"), &observed)
+    }
+    /// The side on which our trading in a market follows this wallet: a position of ours
+    /// opened after it, or an order after it whose result is not known yet.
+    fn followed_side(c: &Connection, market: &str, wallet: &str) -> Result<Option<Direction>> {
+        if let Some(p) = db::get::<Portfolio>(c, "portfolio")?
+            .and_then(|mut p| p.positions.remove(market))
+            .filter(|p| p.leader == wallet && p.qty >= MIN_SHARES)
+        {
+            return Ok(Some(p.dir));
+        }
+        let mut q = c.prepare_cached(
+            "SELECT data FROM intents WHERE market=? AND status IN ('UNKNOWN','PENDING')",
+        )?;
+        let open = q.query_map([market], |r| r.get::<_, String>(0))?;
+        for data in open {
+            let i: Intent = serde_json::from_str(&data?)?;
+            if i.leader == wallet {
+                return Ok(Some(i.dir));
+            }
+        }
+        Ok(None)
     }
     pub fn target_qty(
         c: &Connection,
@@ -429,6 +492,13 @@ impl Engine {
         if !target.update(f)? {
             db::lock(c, &m.id, "目标仓位或顺序未知，等待核对")?;
             return Ok(Decision::skip("仓位未知"));
+        }
+        if f.side == Side::Sell && f.qty > before {
+            db::audit(
+                c,
+                "oversold",
+                serde_json::json!({"market":m.id,"wallet":f.wallet,"fill":f.id,"ledger":before,"sold":f.qty}),
+            )?;
         }
         db::put(c, &key, &target)?;
         let buy = f.side == Side::Buy;

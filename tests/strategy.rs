@@ -1096,6 +1096,132 @@ fn position_snapshot_cannot_replace_newer_provisional_fill_and_discrepancy_locks
     Ok(())
 }
 
+/// The venue pays shares no fill reports: makers get their fee back and part of the
+/// taker's, some takers get a tenth of theirs back. Only fewer shares, on the side our
+/// position follows, can be a sale we missed.
+#[test]
+fn shares_paid_outside_fills_reset_the_ledger_and_only_a_short_followed_side_freezes() -> Result<()>
+{
+    let mut s = Sim::new()?;
+    let (w0, w1) = (
+        s.w.accounts[0].address.clone(),
+        s.w.accounts[1].address.clone(),
+    );
+    let id = s.m.id.clone();
+    let lock = format!("lock:{id}");
+    let rebased = |s: &Sim, w: &str| -> Result<u64> {
+        Ok(
+            db::get::<serde_json::Value>(&s.c, &format!("rebased:{id}:{w}"))?
+                .map_or(0, |v| v["count"].as_u64().unwrap()),
+        )
+    };
+    for w in [&w0, &w1] {
+        Engine::verify_target(&s.c, &id, w, 1, [ZERO, ZERO], s.t)?;
+    }
+    assert_eq!(s.apply(s.f(1, 0, U, Buy, "1000"))?, "BUY");
+    assert_eq!(s.p()?.positions[&id].leader, w0);
+    // The taker was refunded a tenth of a 10-share fee: more on chain, set to it.
+    Engine::verify_target(&s.c, &id, &w0, 2, [a("1001"), ZERO], s.t + 1)?;
+    assert!(!db::flag(&s.c, &lock)?);
+    assert_eq!(Engine::target_qty(&s.c, &id, &w0, U)?, Some(a("1001")));
+    assert_eq!(rebased(&s, &w0)?, 1);
+    assert_eq!(
+        db::get::<i64>(&s.c, &format!("verified:{id}:{w0}"))?,
+        Some(s.t + 1)
+    );
+    // A crumb of the other side arrives, and leaves again: that side is not followed.
+    Engine::verify_target(&s.c, &id, &w0, 2, [a("1001"), a("0.02")], s.t)?;
+    Engine::verify_target(&s.c, &id, &w0, 2, [a("1001"), ZERO], s.t)?;
+    assert!(!db::flag(&s.c, &lock)?);
+    assert_eq!(rebased(&s, &w0)?, 3);
+    // Another account's shares drop without a sale, as in a merge. Nothing of ours
+    // follows it, so its ledger takes the chain's number.
+    assert_eq!(s.apply(s.f(2, 1, D, Buy, "100"))?, "未首次跨线");
+    Engine::verify_target(&s.c, &id, &w1, 2, [ZERO, a("40")], s.t)?;
+    assert!(!db::flag(&s.c, &lock)?);
+    assert_eq!(Engine::target_qty(&s.c, &id, &w1, D)?, Some(a("40")));
+    // Unchanged numbers are not a correction.
+    Engine::verify_target(&s.c, &id, &w1, 2, [ZERO, a("40")], s.t)?;
+    assert_eq!(rebased(&s, &w1)?, 1);
+    // An order of ours after the account, still unresolved, follows it as a position does.
+    let (hash, data): (String, String) =
+        s.c.query_row("SELECT hash,data FROM intents", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+    let mut entry: Intent = serde_json::from_str(&data)?;
+    entry.leader.clone_from(&w1);
+    entry.dir = D;
+    s.c.execute(
+        "UPDATE intents SET status='PENDING',data=? WHERE hash=?",
+        rusqlite::params![serde_json::to_string(&entry)?, hash],
+    )?;
+    let mut p = s.p()?;
+    let held = p.positions.remove(&id).unwrap();
+    p.save(&s.c)?;
+    Engine::verify_target(&s.c, &id, &w1, 2, [ZERO, a("39")], s.t)?;
+    assert!(db::flag(&s.c, &lock)?);
+    let body: String = s.c.query_row(
+        "SELECT body FROM alerts WHERE kind='市场已冻结'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(
+        body.contains(&format!(
+            "{w1}\n按成交记录：涨 0 份，跌 40 份\n链上（区块 2）：涨 0 份，跌 39 份"
+        )),
+        "{body}"
+    );
+    // The same for the position: fewer shares on its side freeze the market.
+    s.c.execute("DELETE FROM kv WHERE key=?", [&lock])?;
+    s.c.execute("UPDATE intents SET status='FILLED'", [])?;
+    p.positions.insert(id.clone(), held);
+    p.save(&s.c)?;
+    Engine::verify_target(&s.c, &id, &w0, 2, [a("1000"), ZERO], s.t)?;
+    assert!(db::flag(&s.c, &lock)?);
+    // The ledger keeps its number until someone has looked.
+    assert_eq!(rebased(&s, &w0)?, 3);
+    Ok(())
+}
+/// A trader can sell shares the venue paid outside a fill. The sale empties the ledger's
+/// side, and our position follows it out in full instead of freezing the market.
+#[test]
+fn a_sale_beyond_the_ledger_empties_the_side_and_exits_in_full() -> Result<()> {
+    let mut s = Sim::new()?;
+    let w0 = s.w.accounts[0].address.clone();
+    let id = s.m.id.clone();
+    assert_eq!(s.apply(s.f(1, 0, U, Buy, "1000"))?, "BUY");
+    let held = s.p()?.positions[&id].qty;
+    assert!(held > ZERO);
+    s.advance(1000);
+    assert_eq!(s.apply(s.f(2, 0, U, Sell, "1033"))?, "SELL");
+    assert!(!db::flag(&s.c, &format!("lock:{id}"))?);
+    assert!(!db::flag(&s.c, "pause")?);
+    assert_eq!(Engine::target_qty(&s.c, &id, &w0, U)?, Some(ZERO));
+    let sold: String = s.c.query_row(
+        "SELECT data FROM intents WHERE json_extract(data,'$.side')='SELL'",
+        [],
+        |r| r.get(0),
+    )?;
+    let sold: Intent = serde_json::from_str(&sold)?;
+    assert_eq!(sold.requested, held);
+    let audit: String =
+        s.c.query_row("SELECT data FROM audit WHERE kind='oversold'", [], |r| {
+            r.get(0)
+        })?;
+    let audit: serde_json::Value = serde_json::from_str(&audit)?;
+    assert_eq!(
+        (audit["ledger"].as_str(), audit["sold"].as_str()),
+        (Some("1000"), Some("1033"))
+    );
+    // A fill older than the last one applied still freezes: the order is unknown.
+    assert_eq!(s.apply(s.f(1, 0, U, Buy, "5"))?, "重复");
+    let mut late = s.f(0, 0, U, Buy, "5");
+    late.id = "56:late".into();
+    assert_eq!(s.apply(late)?, "仓位未知");
+    assert!(db::flag(&s.c, &format!("lock:{id}"))?);
+    Ok(())
+}
+
 #[test]
 fn first_fill_in_unmapped_market_notifies_once_without_inventing_direction() -> Result<()> {
     let s = Sim::new()?;

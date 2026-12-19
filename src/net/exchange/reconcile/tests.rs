@@ -39,6 +39,8 @@ struct Calls {
     locked: std::sync::atomic::AtomicI64,
     /// The block with the order's fill. Block 51 unless set.
     fill_block: std::sync::atomic::AtomicU64,
+    /// When true, `/v1/orders/remove-by-hash` fails with HTTP 503 to test cancel retry.
+    fail_cancel: AtomicBool,
 }
 async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
     Mock::start(move|line,b|{
@@ -70,7 +72,11 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
             "/v1/orders/remove-by-hash"=>{
                 assert!(b["data"]["hashes"]==json!([calls.order.lock().unwrap()["hash"]]));
                 calls.cancels.fetch_add(1,SeqCst);
-                ok(json!({}))
+                if calls.fail_cancel.load(SeqCst) {
+                    (503, json!({"success": false}))
+                } else {
+                    ok(json!({}))
+                }
             },
             s if s.starts_with("/v1/orders/0x") && calls.missing.load(SeqCst)=>(404,json!({})),
             s if s.starts_with("/v1/orders/0x")=>{
@@ -830,5 +836,38 @@ async fn order_receipt_alert_includes_leader_username_and_chinese_status() -> Re
     );
     assert_eq!(status_cn(Status::Cancelled, true), "未买上（已作废）");
     assert_eq!(status_cn(Status::Failed, true), "未买上（失败）");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancel_failure_keeps_cancel_requested_false_and_retries_on_next_poll() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    *t.calls.status.lock().unwrap() = "OPEN".to_owned();
+    t.calls.fail_cancel.store(true, SeqCst);
+    let hash = t.plan(amount("10"))?.unwrap();
+    t.x.dispatch(&t.net, &t.take()?.unwrap()).await?;
+    let c = db::open(&t.path)?;
+    age(&c, &hash, OPEN_GRACE_MS + 100)?;
+
+    // First poll sees resting OPEN order: pauses opening, attempts cancel, venue returns 503.
+    assert!(t.x.poll(&t.net, &t.take()?.unwrap()).await.is_err());
+    assert_eq!(t.calls.cancels.load(SeqCst), 1);
+    assert!(db::flag(&c, "pause")?);
+    let sub = db::get::<Submission>(&c, &format!("job:{hash}"))?.unwrap();
+    assert!(
+        !sub.cancel_requested,
+        "cancel_requested must remain false after a failed cancel so the next poll retries"
+    );
+
+    // Venue recovers: next poll retries cancel, succeeds, and records cancel_requested = true.
+    t.calls.fail_cancel.store(false, SeqCst);
+    t.x.poll(&t.net, &t.take()?.unwrap()).await?;
+    assert_eq!(t.calls.cancels.load(SeqCst), 2);
+    let sub = db::get::<Submission>(&c, &format!("job:{hash}"))?.unwrap();
+    assert!(sub.cancel_requested);
+
+    // Subsequent poll while still OPEN does not send duplicate cancel requests.
+    t.x.poll(&t.net, &t.take()?.unwrap()).await?;
+    assert_eq!(t.calls.cancels.load(SeqCst), 2);
     Ok(())
 }

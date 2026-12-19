@@ -78,16 +78,18 @@ fn limits(c: &Connection, cfg: &Config) -> Result<Value> {
 /// The console header and overview in one read. The position list is summarized here:
 /// closed positions stay in the ledger forever and have their own view.
 pub fn overview(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
+    let t = now();
     let mut v = status(c, cfg, w)?;
-    let p = Portfolio::load(c, cfg, now())?;
+    let p = Portfolio::load(c, cfg, t)?;
     let open = p.positions.values().filter(|x| x.qty > ZERO);
     let basis = open.clone().try_fold(ZERO, |n, x| n.plus(x.basis))?;
     let extra = json!({
-        "now":now(),
+        "now":t,
         "heartbeat_ms":db::get::<i64>(c,"heartbeat")?.filter(|t|*t>0),
         "executor":db::get::<String>(c,"executor")?,
         "portfolio":{"cash":p.cash,"loss":p.loss,"day":p.day,"open":open.count(),"open_basis":basis,"closed":p.positions.values().filter(|x|x.qty==ZERO).count()},
         "limits":limits(c, cfg)?,
+        "performance":crate::review::overview_summary(c, cfg, w, t)?,
     });
     if let (Value::Object(all), Value::Object(more)) = (&mut v, extra) {
         all.extend(more);
@@ -226,7 +228,7 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
         external.insert(a, json!(v));
     }
     Ok(json!({
-        "live":live,"follow_count":followed.len(),"follow_editable":follow::editable(c)?,"follow_auto":follow::auto(c)?,"most_items":follow::MOST_ITEMS,"name_chars":follow::NAME,
+        "live":live,"follow_count":followed.len(),"follow_editable":follow::editable(c)?,"follow_auto":follow::auto(c)?,"follow_revision":follow::revision(c, cfg, w)?,"most_items":follow::MOST_ITEMS,"name_chars":follow::NAME,
         "accounts":accounts,"candidates":candidates,"external_above":external,
         "public":g.public.len(),"contracts":g.contracts.len(),"paths":g.paths.len(),
         "threshold":cfg.threshold,"head":db::get::<Value>(c,"head")?,

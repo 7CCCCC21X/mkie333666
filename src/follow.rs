@@ -318,11 +318,31 @@ impl Row {
     }
 }
 
+/// Stable digest of the follow list, watched accounts, and candidates before a change.
+/// Rejecting a save when the digest moved prevents two windows or Telegram from silently
+/// undoing a concurrent unfollow.
+fn fingerprint(before: &List, g: &Graph) -> String {
+    let payload = json!({
+        "follow": before,
+        "accounts": g.accounts.keys().collect::<Vec<_>>(),
+        "candidates": g.candidates.keys().collect::<Vec<_>>(),
+    });
+    crate::protocol::keccak(payload.to_string())
+}
+
+/// Current revision digest of the follow list and graph for optimistic concurrency checks.
+pub fn revision(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<String> {
+    let g = Graph::load(c, w)?;
+    let before = list(c, cfg, w)?;
+    Ok(fingerprint(&before, &g))
+}
+
 /// A change worked out against the ledger, not yet saved.
 struct Plan {
     graph: Graph,
     before: List,
     list: List,
+    revision: String,
     rows: Vec<Row>,
     /// Reasons that refuse the change as a whole.
     problems: Vec<String>,
@@ -331,6 +351,7 @@ struct Plan {
 fn plan(c: &Connection, cfg: &Config, w: &Watchlist, items: &[Item]) -> Result<Plan> {
     let mut graph = Graph::load(c, w)?;
     let before = list(c, cfg, w)?;
+    let revision = fingerprint(&before, &graph);
     let mut after = before.clone();
     let executor = db::get::<String>(c, "executor")?;
     let not_accounts = w
@@ -425,6 +446,7 @@ fn plan(c: &Connection, cfg: &Config, w: &Watchlist, items: &[Item]) -> Result<P
         graph,
         before,
         list: after,
+        revision,
         rows,
         problems,
     })
@@ -440,6 +462,7 @@ pub fn check(c: &Connection, cfg: &Config, w: &Watchlist, items: &[Item]) -> Res
         "before": p.before.len(),
         "live": db::flag(c, "live")?,
         "editable": editable(c)?,
+        "revision": p.revision,
     }))
 }
 
@@ -455,10 +478,29 @@ pub fn change(
     by: By,
     time: i64,
 ) -> Result<Vec<String>> {
+    change_checked(c, cfg, w, items, by, time, None)
+}
+
+/// Like `change`, refusing the write when `expected_revision` does not match the current
+/// follow-list and graph revision inside the same write transaction.
+pub fn change_checked(
+    c: &Connection,
+    cfg: &Config,
+    w: &Watchlist,
+    items: &[Item],
+    by: By,
+    time: i64,
+    expected_revision: Option<&str>,
+) -> Result<Vec<String>> {
     if !editable(c)? {
         bail!(Refused(OLD.into()));
     }
     let p = plan(c, cfg, w, items)?;
+    if expected_revision.is_some_and(|exp| exp != p.revision) {
+        bail!(Refused(
+            "跟单名单刚才已在其他窗口或设备修改，请刷新核对后再保存".into()
+        ));
+    }
     let refusals = p
         .rows
         .iter()
@@ -563,6 +605,8 @@ pub struct Preview {
     pub save: Vec<Item>,
     /// Accounts followed once it is saved.
     pub count: usize,
+    /// Follow-list revision when checked, verified again on confirmation.
+    pub revision: String,
     /// Why nothing can be saved, such as a list that would grow past the most.
     pub problems: Vec<String>,
 }
@@ -613,6 +657,7 @@ pub fn preview(
         lines,
         save,
         count: p.list.len(),
+        revision: p.revision,
         problems,
     })
 }

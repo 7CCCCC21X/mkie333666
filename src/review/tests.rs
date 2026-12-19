@@ -741,3 +741,140 @@ fn missed_buys_appear_in_review_page_and_console_view() -> Result<()> {
     assert_eq!(rows[3]["limit"], "0.73");
     Ok(())
 }
+
+#[test]
+fn manual_pause_is_not_double_counted_and_stopped_bot_is_reported() -> Result<()> {
+    let (c, cfg, w) = ledger()?;
+    // Simulate four console control actions: Pause, Resume, Emergency, Resume.
+    // The web console writes both a `control:Pause:...` alert and an `audit` control row.
+    db::emit(
+        &c,
+        "control:Pause:1",
+        "暂停新开仓",
+        T - 400_000,
+        "网页控制台手动暂停开仓",
+    )?;
+    for (ago, what) in [
+        (400_000, "Pause"),
+        (300_000, "Resume"),
+        (200_000, "Emergency"),
+        (100_000, "Resume"),
+    ] {
+        c.execute(
+            "INSERT INTO audit(time_ms,kind,data) VALUES(?,'control',?)",
+            params![T - ago, format!("\"{what}\"")],
+        )?;
+    }
+    // An automatic bot pause (without `control:` prefix) still counts.
+    let v = view(&c, &cfg, &w, None, T)?;
+    assert_eq!(v["controls_total"], 4);
+    let s = page(&c, &cfg, &w, T)?;
+    assert!(s.contains("今天暂停和恢复 4 次："), "{s}");
+
+    // Stopped daemon (`heartbeat = 0`) must NOT report "开仓正常".
+    db::put(&c, "started", &(T - 500_000))?;
+    db::put(&c, "heartbeat", &0_i64)?;
+    let stopped = page(&c, &cfg, &w, T)?;
+    assert!(stopped.contains("程序已停止运行"), "{stopped}");
+    assert!(!stopped.contains("【现在】开仓正常"), "{stopped}");
+    let v = view(&c, &cfg, &w, None, T)?;
+    assert!(
+        v["now"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x.as_str().unwrap_or("").contains("程序已停止运行"))
+    );
+
+    // Stale heartbeat (process hung/crashed) also warns instead of reporting normal.
+    db::put(&c, "heartbeat", &(T - 60_000))?;
+    let stale = page(&c, &cfg, &w, T)?;
+    assert!(stale.contains("程序心跳已中断"), "{stale}");
+    assert!(!stale.contains("【现在】开仓正常"), "{stale}");
+
+    // Fresh heartbeat restores "开仓正常".
+    db::put(&c, "heartbeat", &(T - 2_000))?;
+    let live = page(&c, &cfg, &w, T)?;
+    assert!(live.contains("【现在】开仓正常"), "{live}");
+    Ok(())
+}
+
+#[test]
+fn curve_leaderboard_rank_and_wallet_pages_summarize_performance() -> Result<()> {
+    let (c, cfg, w) = ledger()?;
+    // Round 1 (yesterday): LEADER wins +5 U (cost 5, payout 10).
+    market(&c, "61", 86_400_000)?;
+    order(
+        &c,
+        "61",
+        1,
+        LEADER,
+        (Side::Buy, U),
+        "FILLED",
+        ("5", "10", "0"),
+        T - 86_400_000 - 10_000,
+    )?;
+    db::put(&c, "winner:61", &U)?;
+    // Round 2 (today): LEADER loses -5 U.
+    market(&c, "62", 300_000)?;
+    order(
+        &c,
+        "62",
+        1,
+        LEADER,
+        (Side::Buy, U),
+        "FILLED",
+        ("5", "10", "0"),
+        T - 310_000,
+    )?;
+    db::put(&c, "winner:62", &D)?;
+    // Round 3 (today): OTHER loses -4 U (max drawdown reaches 9 U, max loss streak 2).
+    market(&c, "63", 120_000)?;
+    order(
+        &c,
+        "63",
+        1,
+        OTHER,
+        (Side::Buy, D),
+        "FILLED",
+        ("4", "8", "0"),
+        T - 130_000,
+    )?;
+    db::put(&c, "winner:63", &U)?;
+
+    let ov = overview_summary(&c, &cfg, &w, T)?;
+    assert_eq!(ov["today"]["rounds"], 2);
+    assert_eq!(ov["today"]["pnl"], "-9");
+    assert_eq!(ov["overall"]["rounds"], 3);
+    assert_eq!(ov["overall"]["pnl"], "-4");
+    assert_eq!(ov["stats"]["max_drawdown"], "9");
+    assert_eq!(ov["stats"]["max_win_streak"], 1);
+    assert_eq!(ov["stats"]["max_loss_streak"], 2);
+    assert_eq!(ov["stats"]["current_streak"], -2);
+    assert_eq!(ov["stats"]["points"].as_array().unwrap().len(), 3);
+    // 24h leaderboard has the 2 today rounds, all-time has both wallets with LEADER ahead (0 > -4).
+    assert_eq!(ov["rankings"]["all"][0]["leader"], LEADER);
+    assert_eq!(ov["rankings"]["all"][1]["leader"], OTHER);
+
+    let rank = rank_page(&c, &w, T)?;
+    assert!(
+        rank.contains("钱包表现排行")
+            && rank.contains("【近 24 小时】")
+            && rank.contains("【近 7 天】")
+            && rank.contains("【全部】"),
+        "{rank}"
+    );
+    let usage = wallet_page(&c, &cfg, &w, "", T)?;
+    assert!(usage.contains("用法：/wallet"), "{usage}");
+    let detail = wallet_page(&c, &cfg, &w, &LEADER[..10], T)?;
+    assert!(
+        detail.contains("钱包详情：")
+            && detail.contains(LEADER)
+            && detail.contains("【战绩】")
+            && detail.contains("市场 62"),
+        "{detail}"
+    );
+    let none = wallet_page(&c, &cfg, &w, "does_not_exist_xyz", T)?;
+    assert!(none.contains("没有找到匹配"), "{none}");
+    Ok(())
+}

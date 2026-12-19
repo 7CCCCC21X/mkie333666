@@ -12,6 +12,10 @@
   let live = false;
   let decisionRows = [];
   let signalRows = [];
+  let alertRows = [];
+  let reviewData = null;
+  let rankWindow = 'all';
+  let lastPerf = null;
   // Unchanged data is not drawn again, so focus, selection and hover survive a poll.
   const drawn = new Map();
   function changed(key, data) {
@@ -202,20 +206,119 @@
   function value(id, text, unit) {
     put(id, text, unit ? h('span', { class: 'unit', text: unit }) : null);
   }
+  // Pure SVG equity curve (zero external libraries, strict CSP safe).
+  function equityChart(points) {
+    if (!points || !points.length) return h('p', { class: 'empty', text: '还没有已结算的场次' });
+    const ns = 'http://www.w3.org/2000/svg';
+    const el = (tag, attrs) => {
+      const node = document.createElementNS(ns, tag);
+      for (const [k, v] of Object.entries(attrs || {})) node.setAttribute(k, String(v));
+      return node;
+    };
+    const W = 520;
+    const H = 170;
+    const pad = { l: 48, r: 14, t: 14, b: 22 };
+    const vals = [0, ...points.map((p) => Number(p.cum) || 0)];
+    let lo = Math.min(...vals);
+    let hi = Math.max(...vals);
+    if (hi === lo) {
+      hi += 1;
+      lo -= 1;
+    }
+    const span = hi - lo;
+    const xAt = (i) => pad.l + (points.length === 1 ? (W - pad.l - pad.r) / 2 : (i / (points.length - 1)) * (W - pad.l - pad.r));
+    const yAt = (v) => pad.t + ((hi - v) / span) * (H - pad.t - pad.b);
+    const svg = el('svg', { class: 'equity-svg', viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': '资金收益曲线' });
+    const zeroY = yAt(0);
+    for (const v of [hi, 0, lo]) {
+      const y = yAt(v);
+      svg.append(el('line', { x1: pad.l, x2: W - pad.r, y1: y, y2: y, class: v === 0 ? 'equity-zero' : 'equity-grid' }));
+      const label = el('text', { x: pad.l - 6, y: y + 4, 'text-anchor': 'end', class: 'equity-label' });
+      label.textContent = (v > 0 ? '+' : '') + num(v, 1);
+      svg.append(label);
+    }
+    const coords = points.map((p, i) => [xAt(i), yAt(Number(p.cum) || 0)]);
+    const lastCum = Number(points[points.length - 1].cum) || 0;
+    const tone = lastCum > 0 ? ' pos' : lastCum < 0 ? ' neg' : '';
+    if (coords.length > 1) {
+      const lineD = coords.map(([x, y], i) => (i ? 'L' : 'M') + x.toFixed(1) + ' ' + y.toFixed(1)).join(' ');
+      const areaD = lineD + ` L${coords[coords.length - 1][0].toFixed(1)} ${zeroY.toFixed(1)} L${coords[0][0].toFixed(1)} ${zeroY.toFixed(1)} Z`;
+      svg.append(el('path', { d: areaD, class: 'equity-area' + tone }));
+      svg.append(el('path', { d: lineD, class: 'equity-line' + tone }));
+    }
+    const dotStep = Math.max(1, Math.ceil(points.length / 40));
+    points.forEach((p, i) => {
+      if (i % dotStep !== 0 && i !== points.length - 1) return;
+      const [cx, cy] = coords[i];
+      const dot = el('circle', { cx: cx.toFixed(1), cy: cy.toFixed(1), r: i === points.length - 1 ? 4 : 3, class: 'equity-dot' + tone, tabindex: '0' });
+      tip(dot, '累计 ' + signed(p.cum_text), '市场 ' + p.market + '（' + p.window + '）· 本期 ' + signed(p.pnl_text) + (p.drawdown > 0 ? ' · 回撤 ' + num(p.drawdown, 2) + ' U' : ''));
+      svg.append(dot);
+    });
+    const firstLbl = el('text', { x: pad.l, y: H - 4, class: 'equity-label' });
+    firstLbl.textContent = points[0].window || '';
+    const lastLbl = el('text', { x: W - pad.r, y: H - 4, 'text-anchor': 'end', class: 'equity-label' });
+    lastLbl.textContent = points[points.length - 1].window || '';
+    svg.append(firstLbl, lastLbl);
+    return svg;
+  }
+  function drawOverviewRank() {
+    if (!lastPerf || !lastPerf.rankings) return;
+    const rows = lastPerf.rankings[rankWindow] || [];
+    for (const b of document.querySelectorAll('[data-rank]')) {
+      const on = b.dataset.rank === rankWindow;
+      b.className = 'mini' + (on ? ' primary' : '');
+      b.setAttribute('aria-pressed', String(on));
+    }
+    put('o-rank', table([
+      { label: '钱包', cell: (r) => who(r.leader, r.name) },
+      { label: '场次', num: true, cell: (r) => num(r.rounds, 0) },
+      { label: '胜率', num: true, cell: rate },
+      {
+        label: '净盈亏',
+        num: true,
+        cell: (r) => {
+          if (!r.settled) return '—';
+          const cls = String(r.pnl).startsWith('+') ? 'pnl-pos' : String(r.pnl).startsWith('-') ? 'pnl-neg' : null;
+          return h('strong', { class: cls, text: signed(r.pnl) });
+        },
+      },
+      { label: '买入花费', num: true, cell: (r) => usd(r.cost) },
+      { label: '最近投注', cell: lastBetCell },
+    ], rows, { empty: '该时段暂无跟单记录' }));
+  }
   function renderOverview(o) {
     live = !!o.live;
     renderHeader(o);
     const p = o.portfolio;
     const L = o.limits;
     const m = o.metrics;
+    const perf = o.performance || {};
+    const tdy = perf.today || {};
+    const all = perf.overall || {};
+    const st = perf.stats || {};
     value('k-cash', num(p.cash), 'U');
     $('k-cash-sub').textContent = o.live ? '执行钱包现金 ' + usd(o.execution_cash) : '策略本金 ' + usd(L.cash);
+    value('k-pnl-today', tdy.settled ? signed(tdy.pnl) : '—');
+    $('k-pnl-today-sub').textContent = tdy.rounds ? '赢 ' + num(tdy.wins, 0) + ' 输 ' + num(tdy.losses, 0) + '，胜率 ' + rate(tdy) : '今天暂无下单';
+    value('k-pnl-all', all.settled ? signed(all.pnl) : '—');
+    const ret = perf.return_pct !== null && perf.return_pct !== undefined ? '，收益率 ' + (perf.return_pct > 0 ? '+' : '') + num(perf.return_pct, 1) + '%' : '';
+    $('k-pnl-all-sub').textContent = all.rounds ? all.rounds + ' 期，胜率 ' + rate(all) + ret : '暂无已结算场次';
+    value('k-dd', all.settled ? usd(st.max_drawdown) : '—');
+    $('k-dd-sub').textContent = all.settled ? '最大连胜 ' + num(st.max_win_streak, 0) + ' · 最大连亏 ' + num(st.max_loss_streak, 0) : '';
     value('k-loss', num(p.loss), 'U');
     $('k-loss-sub').textContent = '北京时间当日，已实现部分';
     value('k-open', p.open + ' / ' + L.max_markets, '个');
     $('k-open-sub').textContent = '持仓成本 ' + usd(p.open_basis) + '，已平仓 ' + p.closed + ' 个';
     value('k-orders', num(m.orders, 0), '笔');
     $('k-orders-sub').textContent = '未完成 ' + m.incomplete + '，失败 ' + m.failed;
+
+    if (changed('overview-perf', perf)) {
+      lastPerf = perf;
+      const pts = st.points || [];
+      $('o-curve-sub').textContent = pts.length ? '已结算 ' + pts.length + ' 期累计盈亏' : '';
+      put('o-curve', equityChart(pts));
+      drawOverviewRank();
+    }
 
     // can_open: today's realized loss plus the cost of open positions stays under the limit.
     const used = Number(p.loss) + Number(p.open_basis);
@@ -495,10 +598,24 @@
     select.value = reasons.includes(current) ? current : '';
     drawDecisions();
   }
+  const ROUTINE_BUY_SKIP = new Set(['未首次跨线', '被动买入', '仅观察', '等待同向确认', '历史补账', '重复', '空批次']);
   function drawDecisions() {
     const reason = $('d-reason').value;
     const hide = $('d-history').checked;
-    const rows = decisionRows.filter((d) => (!reason || d.reason === reason) && !(hide && d.history));
+    const missedOnly = $('d-missed').checked;
+    const q = $('d-search').value.trim().toLowerCase();
+    const rows = decisionRows.filter((d) => {
+      if (reason && d.reason !== reason) return false;
+      if (hide && d.history) return false;
+      if (missedOnly && (d.history || d.side !== 'BUY' || d.intent || ROUTINE_BUY_SKIP.has(d.reason))) return false;
+      if (q) {
+        const hit = String(d.wallet || '').toLowerCase().includes(q)
+          || String(d.name || '').toLowerCase().includes(q)
+          || String(d.market || '').toLowerCase().includes(q);
+        if (!hit) return false;
+      }
+      return true;
+    });
     $('d-count').textContent = '显示 ' + rows.length + ' / ' + decisionRows.length + ' 条（最新 200 条）';
     put('d-table', table([
       { label: '观察时间', cell: (d) => when(d.observed_ms) },
@@ -583,13 +700,29 @@
     ], rows, { empty });
   }
   function renderReview(v) {
+    reviewData = v;
     const sel = $('v-day');
     if (changed('review-days', [v.days, v.today])) {
       sel.replaceChildren(...v.days.map((d) => h('option', { value: d, text: d === v.today ? d + '（今天）' : d })));
     }
     sel.value = v.day;
+    const leaderSel = $('v-leader');
+    const prevLeader = leaderSel.value;
+    const leaders = new Map();
+    for (const r of [...(v.rounds || []), ...(v.missed || [])]) {
+      if (r.leader && !leaders.has(r.leader)) leaders.set(r.leader, r.name || short(r.leader));
+    }
+    const leaderOpts = [...leaders.entries()].sort((a, b) => a[1].localeCompare(b[1]));
+    leaderSel.replaceChildren(
+      h('option', { value: '', text: '全部钱包' }),
+      ...leaderOpts.map(([addr, name]) => h('option', { value: addr, text: name })),
+    );
+    leaderSel.value = leaders.has(prevLeader) ? prevLeader : '';
+
     const t = v.summary;
     const o = v.overall;
+    const st = v.stats || {};
+    const dst = v.day_stats || {};
     $('v-sub').textContent = o.rounds ? '开始以来 ' + o.rounds + ' 期，盈亏 ' + (o.settled ? signed(o.pnl) : '—') + '，胜率 ' + rate(o) : '还没有下单的场次';
     value('v-pnl', t.settled ? signed(t.pnl) : '—');
     $('v-pnl-sub').textContent = t.rounds ? '有结果的 ' + t.settled + ' 期，共花 ' + usd(t.cost) : '当天没有下单';
@@ -597,44 +730,19 @@
     $('v-rate-sub').textContent = t.settled ? '赢 ' + t.wins + ' 输 ' + t.losses + (t.flat ? ' 平 ' + t.flat : '') : '';
     value('v-rounds', String(t.rounds), '期');
     $('v-rounds-sub').textContent = t.waiting ? t.waiting + ' 期还没有结果' : (t.rounds ? '全部有结果' : '');
+    const showDd = t.settled ? dst : st;
+    value('v-dd', o.settled ? usd(showDd.max_drawdown) : '—');
+    $('v-dd-sub').textContent = t.settled
+      ? '当天连胜 ' + num(dst.max_win_streak, 0) + ' · 连亏 ' + num(dst.max_loss_streak, 0) + '（全部最大回撤 ' + usd(st.max_drawdown) + '）'
+      : (o.settled ? '全部最大连胜 ' + num(st.max_win_streak, 0) + ' · 最大连亏 ' + num(st.max_loss_streak, 0) : '');
     value('v-delay', v.delay_ms === null || v.delay_ms === undefined ? '—' : ms(v.delay_ms), v.delay_ms === null || v.delay_ms === undefined ? null : '毫秒');
     $('v-delay-sub').textContent = v.live ? '从目标成交的出块到接口回复' : '从目标成交的出块到模拟下单记账';
-    put('v-table', table([
-      { label: '市场', cell: (x) => x.market },
-      { label: '时段', cell: (x) => x.window },
-      { label: '盈亏', num: true, cell: (x) => (x.pnl === null ? '—' : h('strong', { text: signed(x.pnl) })) },
-      { label: '结果', cell: roundState },
-      { label: '跟随', cell: (x) => who(x.leader, x.name) },
-      { label: '买', cell: (x) => (DIR[x.dir] || x.dir) + (x.reversed ? '，之后反手' : '') },
-      { label: '胜方', cell: (x) => (x.winner ? DIR[x.winner] || x.winner : '—') },
-      { label: '对方均价', num: true, cell: (x) => x.leader_price },
-      { label: '我们均价', num: true, cell: (x) => x.price || '—' },
-      { label: '出块到下单', num: true, cell: (x) => (x.delay_ms === null || x.delay_ms === undefined ? '—' : ms(x.delay_ms) + ' 毫秒') },
-      { label: '买入花费', num: true, cell: (x) => usd(x.cost) },
-      { label: '卖出所得', num: true, cell: (x) => (x.sells ? usd(x.proceeds) : '—') },
-      { label: '结算可兑付', num: true, cell: (x) => (x.winner && x.payout !== null ? usd(x.payout) : '—') },
-      { label: '对方之后卖出', wrap: true, cell: (x) => (x.exits ? x.exits.replace(/^对方之后卖出 /, '') : '—') },
-    ], v.rounds, { empty: v.day === v.today ? '今天还没有下单的场次' : '这一天没有下单的场次' }));
-    const missed = v.missed || [];
-    const missedTotal = v.missed_total || missed.length;
-    $('v-missed-sub').textContent = missedTotal
-      ? '共 ' + num(missedTotal, 0) + ' 处' + (missedTotal > missed.length ? '，显示最新 ' + missed.length + ' 处' : '') + '，含下单未成交与跨线未开仓'
-      : '没有未买上的记录';
-    put('v-missed', table([
-      { label: '时间', cell: (m) => when(m.time_ms) },
-      { label: '市场', cell: (m) => m.market },
-      { label: '时段', cell: (m) => m.window },
-      { label: '跟随', cell: (m) => who(m.leader, m.name) },
-      { label: '方向', cell: (m) => '买' + (DIR[m.dir] || m.dir) },
-      { label: '情况', cell: (m) => chip(m.kind === 'order' ? 'serious' : 'warning', m.kind === 'order' ? '下单未成' : '未开仓') },
-      { label: '原因', wrap: true, cell: (m) => m.reason },
-      { label: '笔数', num: true, cell: (m) => num(m.count, 0) },
-      {
-        label: '对方均价 / 限价',
-        num: true,
-        cell: (m) => (m.leader_price || m.limit ? (m.leader_price || '—') + ' / ' + (m.limit || '—') : '—'),
-      },
-    ], missed, { empty: v.day === v.today ? '今天没有未买上的记录' : '这一天没有未买上的记录' }));
+    const pts = st.points || [];
+    $('v-curve-sub').textContent = pts.length
+      ? '全部已结算 ' + pts.length + ' 期 · 最大回撤 ' + usd(st.max_drawdown) + ' · 最大连亏 ' + num(st.max_loss_streak, 0) + ' 期'
+      : '';
+    put('v-curve', equityChart(pts));
+    drawReviewTables();
     put('v-leaders', tallyTable(v.leaders, '这一天没有下单'));
     put('v-overall', tallyTable(v.overall_leaders, '还没有下单的场次'));
     $('v-fills').textContent = v.fills ? '这一天跟踪市场里的实时成交 ' + num(v.fills, 0) + ' 笔，跟单 ' + num(v.followed, 0) + ' 笔。' : '这一天没有实时成交记录。';
@@ -658,18 +766,76 @@
       { label: '市场', cell: (r) => r.market },
     ], frozen) : null);
   }
+  function drawReviewTables() {
+    const v = reviewData;
+    if (!v) return;
+    const leader = $('v-leader').value;
+    const rounds = (v.rounds || []).filter((x) => !leader || x.leader === leader);
+    const missed = (v.missed || []).filter((m) => !leader || m.leader === leader);
+    put('v-table', table([
+      { label: '市场', cell: (x) => x.market },
+      { label: '时段', cell: (x) => x.window },
+      { label: '盈亏', num: true, cell: (x) => (x.pnl === null ? '—' : h('strong', { text: signed(x.pnl) })) },
+      { label: '结果', cell: roundState },
+      { label: '跟随', cell: (x) => who(x.leader, x.name) },
+      { label: '买', cell: (x) => (DIR[x.dir] || x.dir) + (x.reversed ? '，之后反手' : '') },
+      { label: '胜方', cell: (x) => (x.winner ? DIR[x.winner] || x.winner : '—') },
+      { label: '对方均价', num: true, cell: (x) => x.leader_price },
+      { label: '我们均价', num: true, cell: (x) => x.price || '—' },
+      { label: '出块到下单', num: true, cell: (x) => (x.delay_ms === null || x.delay_ms === undefined ? '—' : ms(x.delay_ms) + ' 毫秒') },
+      { label: '买入花费', num: true, cell: (x) => usd(x.cost) },
+      { label: '卖出所得', num: true, cell: (x) => (x.sells ? usd(x.proceeds) : '—') },
+      { label: '结算可兑付', num: true, cell: (x) => (x.winner && x.payout !== null ? usd(x.payout) : '—') },
+      { label: '对方之后卖出', wrap: true, cell: (x) => (x.exits ? x.exits.replace(/^对方之后卖出 /, '') : '—') },
+    ], rounds, { empty: leader ? '该钱包这一天没有下单的场次' : (v.day === v.today ? '今天还没有下单的场次' : '这一天没有下单的场次') }));
+    const missedTotal = leader ? missed.length : (v.missed_total || missed.length);
+    $('v-missed-sub').textContent = missedTotal
+      ? '共 ' + num(missedTotal, 0) + ' 处' + (missedTotal > missed.length ? '，显示最新 ' + missed.length + ' 处' : '') + '，含下单未成交与跨线未开仓'
+      : '没有未买上的记录';
+    put('v-missed', table([
+      { label: '时间', cell: (m) => when(m.time_ms) },
+      { label: '市场', cell: (m) => m.market },
+      { label: '时段', cell: (m) => m.window },
+      { label: '跟随', cell: (m) => who(m.leader, m.name) },
+      { label: '方向', cell: (m) => '买' + (DIR[m.dir] || m.dir) },
+      { label: '情况', cell: (m) => chip(m.kind === 'order' ? 'serious' : 'warning', m.kind === 'order' ? '下单未成' : '未开仓') },
+      { label: '原因', wrap: true, cell: (m) => m.reason },
+      { label: '笔数', num: true, cell: (m) => num(m.count, 0) },
+      {
+        label: '对方均价 / 限价',
+        num: true,
+        cell: (m) => (m.leader_price || m.limit ? (m.leader_price || '—') + ' / ' + (m.limit || '—') : '—'),
+      },
+    ], missed, { empty: leader ? '该钱包这一天没有未买上的记录' : (v.day === v.today ? '今天没有未买上的记录' : '这一天没有未买上的记录') }));
+  }
 
   // ---------- alerts ----------
   const KIND = {
     紧急停止: 'critical', 暂停新开仓: 'warning', 市场已冻结: 'serious', 本地恢复: 'good',
     数据源状态: 'neutral', 复核队列已满: 'warning', 未买上: 'warning',
   };
+  const ALERT_GROUPS = {
+    risk: new Set(['紧急停止', '暂停新开仓', '市场已冻结', '数据源状态', '复核队列已满', '本地恢复']),
+    missed: new Set(['未买上']),
+    trade: new Set(['实盘意图', '模拟跟单', '本人订单核对', '本场复盘', '首笔观察', '跳过']),
+    follow: new Set(['跟单名单已修改', '观察账号已添加', '自动跟单已开启', '自动跟单已关闭', '新关联账号', '余额超线', '风控已修改']),
+  };
   function renderAlerts(list) {
-    if (!list.length) {
-      put('alerts', h('li', { class: 'empty', text: '还没有提醒' }));
+    alertRows = list || [];
+    drawAlerts();
+  }
+  function drawAlerts() {
+    const group = $('a-filter').value;
+    const allowed = group ? ALERT_GROUPS[group] : null;
+    const rows = allowed ? alertRows.filter((a) => allowed.has(a.kind)) : alertRows;
+    $('a-count').textContent = alertRows.length
+      ? '显示 ' + rows.length + ' / ' + alertRows.length + ' 条（最新 100 条提醒，与 Telegram 收到的内容相同）'
+      : '最新 100 条提醒，与 Telegram 收到的内容相同。';
+    if (!rows.length) {
+      put('alerts', h('li', { class: 'empty', text: group ? '该分类下没有提醒' : '还没有提醒' }));
       return;
     }
-    put('alerts', ...list.map((a) => h('li', { class: 'alert' },
+    put('alerts', ...rows.map((a) => h('li', { class: 'alert' },
       h('div', { class: 'alert-head' },
         KIND[a.kind] ? chip(KIND[a.kind], a.kind) : h('span', { class: 'chip plain', text: a.kind }),
         h('span', { class: 'muted small', text: when(a.time_ms) }),
@@ -691,31 +857,32 @@
     const rel = ago(Date.now() - a.last_bet_ms);
     return h('span', { title: rel ? rel : '' }, when(a.last_bet_ms) + suffix);
   }
-  function renderWatch(w) {
-    watchView = w;
-    const block = blockText(w.head);
-    const head = block ? '，截至区块 ' + block : '';
-    $('w-sub').textContent = '图谱账号 ' + w.accounts.length + ' 个，待复核 ' + w.candidates.length + ' 个，公共路径地址 ' + w.public + ' 个，合约 ' + w.contracts + ' 个，外部大额阈值 ' + usd(w.threshold) + head;
+  function drawWatchAccounts() {
+    const w = watchView;
+    if (!w) return;
     const edit = editable();
-    $('w-note').textContent = edit
-      ? '跟单的账号主动买入满足跟单条件时' + (w.live ? '，机器人用执行钱包的真钱下单' : '，模拟盘跟单') + '；只观察的账号只监控资金往来和余额。这里改的跟单名单从机器人的下一笔决策起生效，发 Telegram 提醒，重启后保留。'
-      : '机器人换上新版本后，才能在这里修改跟单名单和导入地址（' + (w.live ? '实盘：sudo bash live.sh start' : '重启模拟盘') + '）。';
-    $('w-follow').textContent = '跟单 ' + w.follow_count + ' 个';
-    $('import-check').disabled = !edit;
-    const auto = !!w.follow_auto;
-    put('auto-state', chip(auto ? 'good' : 'neutral', auto ? '已打开' : '已关闭'));
-    $('auto-note').textContent = '打开后，机器人核实的新关联账号（资金来自观察账号，并且已是 Predict 账号）会自动加入跟单'
-      + (w.live ? '，满足跟单条件时用执行钱包的真钱下单' : '')
-      + '。每加入一个都发 Telegram 提醒，可以在下面的表格里取消。只对打开后核实的账号生效，打开前已经在观察的账号不变；待复核地址要等核实后才会加入。';
-    $('auto-toggle').textContent = auto ? '关闭自动跟单' : '打开自动跟单';
-    $('auto-toggle').className = auto ? '' : 'primary';
-    $('auto-toggle').disabled = !edit;
     const followed = w.live ? '实盘跟单' : '模拟跟单';
+    const q = $('w-search').value.trim().toLowerCase();
+    const onlyFollow = $('w-only-follow').checked;
     // Followed first, then named before unnamed.
-    const accounts = [...w.accounts].sort((a, b) => Number(b.follow) - Number(a.follow)
-      || Number(!a.name) - Number(!b.name)
-      || String(a.name || '').localeCompare(String(b.name || ''))
-      || String(a.address).localeCompare(String(b.address)));
+    const accounts = [...w.accounts]
+      .filter((a) => {
+        if (onlyFollow && !a.follow) return false;
+        if (q) {
+          const hit = String(a.address || '').toLowerCase().includes(q)
+            || String(a.name || '').toLowerCase().includes(q)
+            || String(GROUP[a.group] || a.group || '').toLowerCase().includes(q);
+          if (!hit) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => Number(b.follow) - Number(a.follow)
+        || Number(!a.name) - Number(!b.name)
+        || String(a.name || '').localeCompare(String(b.name || ''))
+        || String(a.address).localeCompare(String(b.address)));
+    $('w-follow').textContent = (q || onlyFollow)
+      ? '显示 ' + accounts.length + ' / ' + w.accounts.length + ' 个（跟单 ' + w.follow_count + ' 个）'
+      : '跟单 ' + w.follow_count + ' 个';
     put('w-accounts', table([
       { label: '名称', cell: (a) => a.name || '—' },
       { label: '分组', cell: (a) => h('span', { title: a.group || '' }, GROUP[a.group] || a.group || '—') },
@@ -725,7 +892,27 @@
       { label: '最近确认现金', num: true, cell: (a) => (a.cash === null || a.cash === undefined ? '未知' : usd(a.cash)) },
       { label: '资金路径', num: true, cell: (a) => (a.hops ? a.hops + ' 跳' : '—') },
       edit && { label: '操作', cell: (a) => mini(a.follow ? '取消跟单' : '跟单', { 'data-address': a.address, 'data-follow': String(!a.follow) }) },
-    ].filter(Boolean), accounts, { empty: '没有观察账号' }));
+    ].filter(Boolean), accounts, { empty: (q || onlyFollow) ? '没有符合条件的账号' : '没有观察账号' }));
+  }
+  function renderWatch(w) {
+    watchView = w;
+    const block = blockText(w.head);
+    const head = block ? '，截至区块 ' + block : '';
+    $('w-sub').textContent = '图谱账号 ' + w.accounts.length + ' 个，待复核 ' + w.candidates.length + ' 个，公共路径地址 ' + w.public + ' 个，合约 ' + w.contracts + ' 个，外部大额阈值 ' + usd(w.threshold) + head;
+    const edit = editable();
+    $('w-note').textContent = edit
+      ? '跟单的账号主动买入满足跟单条件时' + (w.live ? '，机器人用执行钱包的真钱下单' : '，模拟盘跟单') + '；只观察的账号只监控资金往来和余额。这里改的跟单名单从机器人的下一笔决策起生效，发 Telegram 提醒，重启后保留。'
+      : '机器人换上新版本后，才能在这里修改跟单名单和导入地址（' + (w.live ? '实盘：sudo bash live.sh start' : '重启模拟盘') + '）。';
+    $('import-check').disabled = !edit;
+    const auto = !!w.follow_auto;
+    put('auto-state', chip(auto ? 'good' : 'neutral', auto ? '已打开' : '已关闭'));
+    $('auto-note').textContent = '打开后，机器人核实的新关联账号（资金来自观察账号，并且已是 Predict 账号）会自动加入跟单'
+      + (w.live ? '，满足跟单条件时用执行钱包的真钱下单' : '')
+      + '。每加入一个都发 Telegram 提醒，可以在下面的表格里取消。只对打开后核实的账号生效，打开前已经在观察的账号不变；待复核地址要等核实后才会加入。';
+    $('auto-toggle').textContent = auto ? '关闭自动跟单' : '打开自动跟单';
+    $('auto-toggle').className = auto ? '' : 'primary';
+    $('auto-toggle').disabled = !edit;
+    drawWatchAccounts();
     put('w-candidates', table([
       { label: '地址', cell: (c) => address(c.address) },
       { label: '原因', wrap: true, cell: (c) => c.reason },
@@ -755,10 +942,21 @@
 
   // ---------- follow list ----------
   // The server says what saving would do, the person confirms, then it saves. Returns true
-  // once saved. `report` shows a refusal.
-  async function saveFollow(items, report = (text) => flash(text, 'bad')) {
+  // once saved. `report` shows a refusal. `opts` may carry `baseRevision` (must match the
+  // check's revision so concurrent edits in another window cannot be silently undone) and
+  // `stillValid` (returns false if the user edited the form or logged out in flight).
+  async function saveFollow(items, report = (text) => flash(text, 'bad'), opts = {}) {
+    const { baseRevision = null, stillValid = () => true } = opts;
+    const session = token;
+    const valid = () => !!token && token === session && stillValid();
     try {
       const plan = await api('/api/follow', 'POST', { items, check: true });
+      if (!valid()) return false;
+      if (baseRevision && plan.revision && plan.revision !== baseRevision) {
+        report('跟单名单刚才已在其他窗口或设备修改，已刷新最新列表，请重新核对后再操作');
+        refresh();
+        return false;
+      }
       const problems = [
         ...plan.rows.filter((r) => r.refused).map((r) => short(r.address) + '：' + r.refused),
         ...plan.problems,
@@ -782,7 +980,7 @@
           ? '注意：加入跟单后，' + who + '主动买入满足跟单条件时，机器人会用执行钱包的真钱下单。'
           : '加入跟单后，' + who + '主动买入满足跟单条件时，模拟盘会跟单。');
       }
-      if (drops) lines.push('取消跟单后不再跟' + (drops > 1 ? '它们' : '它') + '开新仓，已有持仓仍会跟随减仓。');
+      if (drops) lines.push('取消跟单后不再跟' + (drops > 1 ? '它们' : '它') + '开新仓，已有持仓仍跟随它减仓。');
       if (rows.some((r) => r.state !== 'account')) lines.push('新加的账号一般 15 秒内开始实时跟踪。');
       lines.push('保存后从机器人的下一笔决策起生效，Telegram 会收到提醒。跟单账号 ' + plan.before + ' → ' + plan.count + ' 个。');
       const ok = await confirmed({
@@ -791,8 +989,10 @@
         ok: adds ? '确认跟单' : '确认保存',
         danger: adds && plan.live,
       });
-      if (!ok) return false;
-      const view = await api('/api/follow', 'POST', { items });
+      if (!ok || !valid()) return false;
+      const payload = plan.revision ? { items, revision: plan.revision } : { items };
+      const view = await api('/api/follow', 'POST', payload);
+      if (!token || token !== session) return false;
       drawn.delete('watch');
       if (tab === 'watch') renderWatch(view);
       const done = view.changes || [];
@@ -804,7 +1004,10 @@
         logout('令牌已失效，请重新输入');
         return false;
       }
-      report(err.message);
+      if (valid()) {
+        report(err.message);
+        if (err.message && err.message.includes('其他窗口或设备修改')) refresh();
+      }
       return false;
     }
   }
@@ -817,9 +1020,14 @@
         return;
       }
       if (!b.dataset.address || !editable()) return;
+      const baseRevision = watchView && watchView.follow_revision ? watchView.follow_revision : null;
       b.disabled = true;
       try {
-        await saveFollow([{ address: b.dataset.address, follow: b.dataset.follow === 'true' }]);
+        await saveFollow(
+          [{ address: b.dataset.address, follow: b.dataset.follow === 'true' }],
+          (text) => flash(text, 'bad'),
+          { baseRevision },
+        );
       } finally {
         b.disabled = false;
       }
@@ -865,6 +1073,10 @@
   const STATE = { new: '新地址', candidate: '待复核地址', account: '已在观察', invalid: '地址无效' };
   // The rows of the last check, each with the person's choice.
   let importRows = null;
+  let importRevision = null;
+  // Monotonic token incremented on every edit, cancel, logout, or new check so stale
+  // in-flight /api/follow responses cannot overwrite newer input or open a wrong confirm box.
+  let importSeq = 0;
   function importError(text) {
     $('import-error').textContent = text || '';
     $('import-error').hidden = !text;
@@ -894,7 +1106,9 @@
     return { items, bad };
   }
   function closeImport(clear) {
+    importSeq += 1;
     importRows = null;
+    importRevision = null;
     $('import-result').hidden = true;
     $('import-table').replaceChildren();
     importError('');
@@ -943,7 +1157,13 @@
     if (importRows && importRows[i]) importRows[i].choice = e.target.value === 'follow';
   });
   $('import-text').addEventListener('input', () => {
-    if (importRows) closeImport(false);
+    // Always bump importSeq even while an earlier check is still in flight.
+    if (importRows) {
+      closeImport(false);
+    } else {
+      importSeq += 1;
+      importError('');
+    }
   });
   $('import-form').addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -956,15 +1176,19 @@
     }
     if (!items.length) return importError('请先粘贴地址');
     if (items.length > most.items) return importError('一次最多 ' + most.items + ' 个地址，现在有 ' + items.length + ' 个');
+    const seq = ++importSeq;
+    const session = token;
     const button = $('import-check');
     button.disabled = true;
     try {
       const plan = await api('/api/follow', 'POST', { items, check: true });
+      if (seq !== importSeq || !token || token !== session) return;
+      importRevision = plan.revision || null;
       importRows = plan.rows.map((r, index) => ({ ...r, index, choice: r.state === 'account' && r.followed }));
       drawImport();
     } catch (err) {
       if (err instanceof AuthError) return logout('令牌已失效，请重新输入');
-      importError(err.message);
+      if (seq === importSeq && token && token === session) importError(err.message);
     } finally {
       button.disabled = !editable();
     }
@@ -972,13 +1196,23 @@
   $('import-cancel').addEventListener('click', () => closeImport(false));
   $('import-save').addEventListener('click', async () => {
     if (!importRows) return;
-    const items = importRows.filter((r) => !r.refused).map((r) => ({
-      address: r.address, follow: !!r.choice, name: r.state === 'account' ? '' : r.name || '',
-    }));
+    const seq = importSeq;
+    // Only send addresses that are newly added or whose follow status the user actually changed,
+    // so an untouched already-followed row cannot silently re-follow an address unfollowed elsewhere.
+    const items = importRows
+      .filter((r) => !r.refused && (r.state !== 'account' || !!r.choice !== !!r.followed))
+      .map((r) => ({
+        address: r.address, follow: !!r.choice, name: r.state === 'account' ? '' : r.name || '',
+      }));
+    if (!items.length) return importError('没有改动');
     const button = $('import-save');
     button.disabled = true;
     try {
-      if (await saveFollow(items, importError)) closeImport(true);
+      const saved = await saveFollow(items, importError, {
+        baseRevision: importRevision,
+        stillValid: () => seq === importSeq,
+      });
+      if (saved && seq === importSeq) closeImport(true);
     } finally {
       button.disabled = !importRows;
     }
@@ -1209,9 +1443,21 @@
     reviewDay = today && today.value === e.target.value ? '' : e.target.value;
     refresh();
   });
+  $('v-leader').addEventListener('change', drawReviewTables);
   $('d-reason').addEventListener('change', drawDecisions);
+  $('d-search').addEventListener('input', drawDecisions);
+  $('d-missed').addEventListener('change', drawDecisions);
   $('d-history').addEventListener('change', drawDecisions);
+  $('a-filter').addEventListener('change', drawAlerts);
+  $('w-search').addEventListener('input', drawWatchAccounts);
+  $('w-only-follow').addEventListener('change', drawWatchAccounts);
   $('s-orders').addEventListener('change', drawSignals);
+  for (const b of document.querySelectorAll('[data-rank]')) {
+    b.addEventListener('click', () => {
+      rankWindow = b.dataset.rank;
+      drawOverviewRank();
+    });
+  }
   $('reasons-toggle').addEventListener('click', () => {
     const table = $('reasons-table').hidden;
     $('reasons-table').hidden = !table;
@@ -1284,7 +1530,36 @@
     token = null;
     sessionStorage.removeItem(KEY);
     clearTimeout(timer);
+    clearTimeout(notice);
+    busy = false;
+    again = false;
     drawn.clear();
+    closeImport(true);
+    editBase = null;
+    limitsView = null;
+    $('limits-form').hidden = true;
+    $('limits-error').textContent = '';
+    $('limits-error').hidden = true;
+    if ($('confirm').open) $('confirm').close('cancel');
+    watchView = null;
+    decisionRows = [];
+    signalRows = [];
+    alertRows = [];
+    reviewData = null;
+    lastPerf = null;
+    rankWindow = 'all';
+    reviewDay = '';
+    $('d-reason').value = '';
+    $('d-search').value = '';
+    $('d-missed').checked = false;
+    $('d-history').checked = false;
+    $('v-leader').value = '';
+    $('a-filter').value = '';
+    $('w-search').value = '';
+    $('w-only-follow').checked = false;
+    $('s-orders').checked = false;
+    banner('');
+    hideTip();
     showLogin(message);
   }
   async function enter(candidate) {

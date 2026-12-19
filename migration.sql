@@ -62,5 +62,6 @@ CREATE TABLE IF NOT EXISTS timings(
 CREATE TABLE IF NOT EXISTS latency_runs(
   id INTEGER PRIMARY KEY, started_ms INTEGER NOT NULL, report TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS intents_status ON intents(status);
 PRAGMA user_version=1;
 COMMIT;

@@ -513,3 +513,49 @@ fn follow_list_and_watch_report_show_recent_bet_time() -> Result<()> {
     assert_eq!(find(&e)["last_bet_ms"], Value::Null);
     Ok(())
 }
+
+#[test]
+fn concurrent_follow_list_edits_are_rejected_by_revision() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let c = db::memory()?;
+    adopt(&c, &cfg, &w, &configured(&cfg, &w, false), T)?;
+    let a = w.signals().into_iter().next().context("signal")?;
+    let extra = addr(0x77);
+    // Window 1 inspects the follow list at revision R1.
+    let r1 = revision(&c, &cfg, &w)?;
+    let checked = check(&c, &cfg, &w, &[item(&extra, true, "新号")])?;
+    assert_eq!(checked["revision"], json!(r1));
+    // Window 2 unfollows `a`, moving the revision forward to R2.
+    change_checked(&c, &cfg, &w, &[item(&a, false, "")], By::Web, T, Some(&r1))?;
+    assert_eq!(has(&c, &a)?, Some(false));
+    let r2 = revision(&c, &cfg, &w)?;
+    assert_ne!(r1, r2);
+    // Window 1 tries to save its stale edit (which would have re-followed `a`) using R1: refused.
+    let err = change_checked(
+        &c,
+        &cfg,
+        &w,
+        &[item(&a, true, ""), item(&extra, true, "新号")],
+        By::Web,
+        T + 1,
+        Some(&r1),
+    )
+    .unwrap_err();
+    let why = err.downcast_ref::<Refused>().context("refused")?.0.as_str();
+    assert!(why.contains("其他窗口或设备修改"), "{why}");
+    assert_eq!(has(&c, &a)?, Some(false));
+    assert_eq!(has(&c, &extra)?, Some(false));
+    // Re-checking against R2 succeeds without touching `a`.
+    change_checked(
+        &c,
+        &cfg,
+        &w,
+        &[item(&extra, true, "新号")],
+        By::Web,
+        T + 2,
+        Some(&r2),
+    )?;
+    assert_eq!(has(&c, &a)?, Some(false));
+    assert_eq!(has(&c, &extra)?, Some(true));
+    Ok(())
+}

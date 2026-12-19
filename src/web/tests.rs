@@ -1307,3 +1307,87 @@ async fn the_cluster_page_turns_automatic_following_on_and_off() -> Result<()> {
     assert!(sent[1].contains("已关闭"), "{}", sent[1]);
     Ok(())
 }
+
+#[tokio::test]
+async fn concurrent_follow_revision_conflict_and_review_cache_invalidation() -> Result<()> {
+    let s = Console::start(false).await?;
+    let cfg = Config::load("config.json")?;
+    let w = Watchlist::load("watchlist.json")?;
+    let leader = w.signals().into_iter().next().context("signal")?;
+    let fresh = format!("0x{:040x}", 0xbeef_u64);
+    let mut c = db::open(&s.path)?;
+    db::write(&mut c, |c| {
+        follow::adopt(c, &cfg, &w, &follow::configured(&cfg, &w, false), now())?;
+        Ok(())
+    })?;
+
+    // Watch exposes follow_revision; check returns the same revision.
+    let w1 = s.get("/api/watch", Some(TOKEN)).await?;
+    let rev1 = w1.body["follow_revision"]
+        .as_str()
+        .context("follow_revision")?
+        .to_owned();
+    let chk = s
+        .post_json(
+            "/api/follow",
+            &json!({"items": [{"address": fresh, "follow": true}], "check": true}),
+        )
+        .await?;
+    assert_eq!(chk.status, 200);
+    assert_eq!(chk.body["revision"], json!(rev1));
+
+    // Another window unfollows `leader`, advancing revision.
+    let drop_res = s
+        .post_json(
+            "/api/follow",
+            &json!({"items": [{"address": leader, "follow": false}], "revision": rev1}),
+        )
+        .await?;
+    assert_eq!(drop_res.status, 200, "{}", drop_res.body);
+    let rev2 = drop_res.body["follow_revision"]
+        .as_str()
+        .context("rev2")?
+        .to_owned();
+    assert_ne!(rev1, rev2);
+
+    // First window attempts to save with stale `rev1`: HTTP 409 Conflict, nothing overwritten.
+    let stale = s
+        .post_json(
+            "/api/follow",
+            &json!({"items": [{"address": leader, "follow": true}, {"address": fresh, "follow": true}], "revision": rev1}),
+        )
+        .await?;
+    assert_eq!(stale.status, 409, "{}", stale.body);
+    assert!(
+        stale.body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("其他窗口或设备修改"),
+        "{}",
+        stale.body
+    );
+    assert_eq!(follow::has(&c, &leader)?, Some(false));
+    assert_eq!(follow::has(&c, &fresh)?, Some(false));
+
+    // Overview carries P2 `performance` stats and rankings; review carries `stats`/`day_stats`/`rankings`
+    // and invalidates its cache immediately when the console pauses opening.
+    let ov = s.get("/api/overview", Some(TOKEN)).await?;
+    assert!(ov.body["performance"]["today"].is_object());
+    assert!(ov.body["performance"]["stats"]["points"].is_array());
+    assert!(ov.body["performance"]["rankings"]["all"].is_array());
+    let r1 = s.get("/api/review", Some(TOKEN)).await?;
+    assert_eq!(r1.status, 200);
+    assert!(r1.body["stats"]["points"].is_array());
+    assert!(r1.body["day_stats"]["points"].is_array());
+    assert!(r1.body["rankings"]["h24"].is_array());
+    // Same response served from cache, then immediately reflects a control write.
+    let r2 = s.get("/api/review", Some(TOKEN)).await?;
+    assert_eq!(r1.body["controls_total"], r2.body["controls_total"]);
+    assert_eq!(s.post("/api/control/pause", "").await?.status, 200);
+    let r3 = s.get("/api/review", Some(TOKEN)).await?;
+    assert_eq!(
+        r3.body["controls_total"],
+        json!(r1.body["controls_total"].as_u64().unwrap_or(0) + 1)
+    );
+    Ok(())
+}

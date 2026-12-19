@@ -261,7 +261,21 @@ struct FollowChange {
     items: Vec<Item>,
     #[serde(default)]
     check: bool,
+    #[serde(default)]
+    revision: Option<String>,
 }
+
+struct ReviewCache {
+    day: Option<i64>,
+    today: i64,
+    data_version: i64,
+    running: bool,
+    cached_at: i64,
+    value: Value,
+}
+/// Today's cached review refreshes at least this often even without DB writes (e.g., when a
+/// frozen market closes). Past days stay cached until SQLite reports a write (`data_version`).
+const REVIEW_CACHE_MS: i64 = 10_000;
 
 pub struct App {
     cfg: Config,
@@ -272,6 +286,7 @@ pub struct App {
     /// Views read through a connection that SQLite refuses to write with.
     reader: Mutex<Connection>,
     writer: Mutex<Connection>,
+    review_cache: Mutex<Option<ReviewCache>>,
 }
 impl App {
     pub fn new(
@@ -305,7 +320,14 @@ impl App {
             hosts,
             reader: Mutex::new(reader),
             writer: Mutex::new(writer),
+            review_cache: Mutex::new(None),
         }))
+    }
+    fn clear_review_cache(&self) {
+        *self
+            .review_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
     }
     fn host_allowed(&self, value: &str) -> bool {
         !value.contains('@')
@@ -467,7 +489,40 @@ impl App {
                 View::Alerts => report::alerts(&c, ALERTS),
                 View::Watch => report::watch(&c, &app.cfg, &app.w),
                 View::Latency => report::latency(&c, &app.w, LATENCY_RUNS, DECISIONS),
-                View::Review(day) => review::view(&c, &app.cfg, &app.w, day, now()),
+                View::Review(day) => {
+                    let t = now();
+                    let today = crate::units::beijing_day(t);
+                    let dv: i64 = c.pragma_query_value(None, "data_version", |r| r.get(0))?;
+                    let running = db::running(&c, t)?;
+                    {
+                        let guard = app
+                            .review_cache
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        if let Some(hit) = guard.as_ref()
+                            && hit.day == day
+                            && hit.today == today
+                            && hit.data_version == dv
+                            && hit.running == running
+                            && (day.is_some_and(|d| d != today)
+                                || t.saturating_sub(hit.cached_at) < REVIEW_CACHE_MS)
+                        {
+                            return Ok(hit.value.clone());
+                        }
+                    }
+                    let computed = review::view(&c, &app.cfg, &app.w, day, t)?;
+                    *app.review_cache
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(ReviewCache {
+                        day,
+                        today,
+                        data_version: dv,
+                        running,
+                        cached_at: t,
+                        value: computed.clone(),
+                    });
+                    Ok(computed)
+                }
             }
         })
         .await??;
@@ -553,6 +608,7 @@ impl App {
             let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
             follow::set_auto(&tx, change.on, now())?;
             tx.commit()?;
+            app.clear_review_cache();
             report::watch(&c, &app.cfg, &app.w)
         });
         match saved.await? {
@@ -573,15 +629,17 @@ impl App {
         }
         let mut c = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let lines = follow::change(
+        let lines = follow::change_checked(
             &tx,
             &self.cfg,
             &self.w,
             &change.items,
             follow::By::Web,
             now(),
+            change.revision.as_deref(),
         )?;
         tx.commit()?;
+        self.clear_review_cache();
         let mut view = report::watch(&c, &self.cfg, &self.w)?;
         view["changes"] = json!(lines);
         Ok(view)
@@ -595,6 +653,7 @@ impl App {
         let lines = risk::change(&tx, &self.cfg, &change.base, &change.limits, now())?;
         if !change.check {
             tx.commit()?;
+            self.clear_review_cache();
             return report::overview(&c, &self.cfg, &self.w);
         }
         let mut notes = vec![];
@@ -639,6 +698,7 @@ impl App {
         if !applied {
             return Ok(None);
         }
+        self.clear_review_cache();
         Ok(Some(report::overview(&c, &self.cfg, &self.w)?))
     }
 }

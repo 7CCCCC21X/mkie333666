@@ -139,6 +139,37 @@ struct Scan {
     entry: (Amount, Amount),
 }
 
+/// Loads all saved market winners in one prefix scan instead of one query per round.
+fn load_winners(c: &Connection) -> Result<HashMap<String, Direction>> {
+    let mut out = HashMap::new();
+    let mut q = c.prepare_cached(
+        "SELECT substr(key,8),value FROM kv WHERE key>'winner:' AND key<'winner;'",
+    )?;
+    for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (id, raw) = row?;
+        if let Ok(dir) = serde_json::from_str::<Direction>(&raw) {
+            out.insert(id, dir);
+        }
+    }
+    Ok(out)
+}
+/// Saved `(start, end)` window timestamps keyed by market id.
+type MarketMetas = HashMap<String, (Option<i64>, Option<i64>)>;
+/// Loads all saved market `(start, end)` windows in one prefix scan instead of one query per round.
+fn load_metas(c: &Connection) -> Result<MarketMetas> {
+    let mut out = HashMap::new();
+    let mut q = c.prepare_cached(
+        "SELECT substr(key,13),value FROM kv WHERE key>'market_meta:' AND key<'market_meta;'",
+    )?;
+    for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (id, raw) = row?;
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            out.insert(id, (v["start"].as_i64(), v["end"].as_i64()));
+        }
+    }
+    Ok(out)
+}
+
 /// Every round with an entry that filled or still waits, oldest first; or only `market`'s.
 pub fn rounds(c: &Connection, market: Option<&str>) -> Result<Vec<Round>> {
     let live = db::flag(c, "live")?;
@@ -222,12 +253,30 @@ pub fn rounds(c: &Connection, market: Option<&str>) -> Result<Vec<Round>> {
             }
         }
     }
+    let (winners, metas) = if market.is_none() && found.len() > 1 {
+        (Some(load_winners(c)?), Some(load_metas(c)?))
+    } else {
+        (None, None)
+    };
     let mut out = Vec::with_capacity(found.len());
     for Scan { mut x, held, entry } in found {
-        x.winner = db::get::<Direction>(c, &format!("winner:{}", x.market))?;
-        if let Some(meta) = db::get::<Value>(c, &format!("market_meta:{}", x.market))? {
-            x.start = meta["start"].as_i64();
-            x.end = meta["end"].as_i64();
+        x.winner = match &winners {
+            Some(map) => map.get(&x.market).copied(),
+            None => db::get::<Direction>(c, &format!("winner:{}", x.market))?,
+        };
+        match &metas {
+            Some(map) => {
+                if let Some(&(start, end)) = map.get(&x.market) {
+                    x.start = start;
+                    x.end = end;
+                }
+            }
+            None => {
+                if let Some(meta) = db::get::<Value>(c, &format!("market_meta:{}", x.market))? {
+                    x.start = meta["start"].as_i64();
+                    x.end = meta["end"].as_i64();
+                }
+            }
         }
         let left = |d: Direction| Some(held[side(d)]).filter(|n| *n >= MIN_SHARES);
         let sold_out = held.iter().all(|n| *n < MIN_SHARES);
@@ -468,13 +517,11 @@ struct Missed {
     leader_price: Option<String>,
     limit: Option<String>,
 }
-fn market_window(c: &Connection, market: &str, fallback_ms: i64) -> Result<String> {
-    if let Some(meta) = db::get::<Value>(c, &format!("market_meta:{market}"))?
-        && let (Some(start), Some(end)) = (meta["start"].as_i64(), meta["end"].as_i64())
-    {
-        return Ok(format!("{}–{}", clock(start), clock(end)));
+fn window_from_meta(metas: &MarketMetas, market: &str, fallback_ms: i64) -> String {
+    if let Some(&(Some(start), Some(end))) = metas.get(market) {
+        return format!("{}–{}", clock(start), clock(end));
     }
-    Ok(clock(fallback_ms))
+    clock(fallback_ms)
 }
 fn is_routine_buy_skip(reason: &str) -> bool {
     matches!(
@@ -487,6 +534,7 @@ fn is_routine_buy_skip(reason: &str) -> bool {
 fn missed(c: &Connection, cfg: &Config, day: i64, from: i64, to: i64) -> Result<Vec<Missed>> {
     type Key = (String, String, String, &'static str, String);
     let mut grouped: HashMap<Key, Missed> = HashMap::new();
+    let metas = load_metas(c)?;
     // 1. BUY intents that were reserved/sent but ended cancelled or failed with zero fill.
     let mut q = c.prepare_cached(
         "SELECT i.status,i.data,d.decided_ms,d.observed_ms
@@ -503,8 +551,7 @@ fn missed(c: &Connection, cfg: &Config, day: i64, from: i64, to: i64) -> Result<
             continue;
         }
         let at: Option<i64> = r.get::<_, Option<i64>>(2)?.or(r.get(3)?);
-        let meta = db::get::<Value>(c, &format!("market_meta:{}", i.market))?;
-        let end = meta.as_ref().and_then(|v| v["end"].as_i64());
+        let (start, end) = metas.get(&i.market).copied().unwrap_or((None, None));
         let item_day = end.or(at).map(beijing_day);
         if item_day != Some(day) {
             continue;
@@ -513,7 +560,7 @@ fn missed(c: &Connection, cfg: &Config, day: i64, from: i64, to: i64) -> Result<
         if time_ms >= to {
             continue;
         }
-        let window = match (meta.as_ref().and_then(|v| v["start"].as_i64()), end) {
+        let window = match (start, end) {
             (Some(start), Some(end)) => format!("{}–{}", clock(start), clock(end)),
             _ => clock(time_ms),
         };
@@ -590,7 +637,7 @@ fn missed(c: &Connection, cfg: &Config, day: i64, from: i64, to: i64) -> Result<
                 }
             }
             None => {
-                let window = market_window(c, &market, observed_ms)?;
+                let window = window_from_meta(&metas, &market, observed_ms);
                 grouped.insert(
                     key,
                     Missed {
@@ -651,6 +698,19 @@ fn missed_line(x: &Missed, name: &str) -> String {
 fn now_lines(c: &Connection, t: i64) -> Result<Vec<String>> {
     let resume = resume_command(db::flag(c, "live")?);
     let mut lines = vec![];
+    // Once a daemon has ever written a heartbeat (or `started`), stopping or stalling it must
+    // never read as "开仓正常".
+    match db::get::<i64>(c, "heartbeat")? {
+        Some(0) => lines.push("程序已停止运行，当前不会自动跟单".into()),
+        Some(beat) if !db::running(c, t)? => lines.push(format!(
+            "程序心跳已中断（最后心跳 {}），可能已退出或卡住，当前不会自动跟单",
+            clock(beat)
+        )),
+        None if db::get::<i64>(c, "started")?.is_some() => {
+            lines.push("程序未运行，当前不会自动跟单".into());
+        }
+        _ => {}
+    }
     if db::flag(c, "emergency")? {
         lines.push(format!(
             "紧急停止中，全部自动交易已冻结。核对持仓后在服务器上执行 {resume} 解除"
@@ -718,9 +778,12 @@ fn events(c: &Connection, from: i64, to: i64) -> Result<Events> {
         controls: vec![],
         frozen: vec![],
     };
+    // Manual pauses from CLI/web also emit a `control:Pause:...` alert alongside the `audit`
+    // row below; exclude `control:%` here so each manual pause is counted once.
     let mut q = c.prepare_cached(
         "SELECT created_ms,kind,body FROM alerts
-         WHERE kind IN ('暂停新开仓','市场已冻结') AND created_ms>=? AND created_ms<?",
+         WHERE ((kind='暂停新开仓' AND id NOT LIKE 'control:%') OR kind='市场已冻结')
+           AND created_ms>=? AND created_ms<?",
     )?;
     let mut rows = q.query([from, to])?;
     while let Some(r) = rows.next()? {
@@ -957,9 +1020,326 @@ pub fn settled(c: &Connection, cfg: &Config, market: &str) -> Result<Option<Stri
 /// Days the console lists.
 const DAYS: usize = 120;
 
+/// Rounded USDT float for chart coordinates only; displayed money always uses exact integer `money()`.
+fn wei_f64(w: i128) -> f64 {
+    ((w as f64 / 1e18) * 100.0).round() / 100.0
+}
+
+/// Cumulative PnL curve, max drawdown, and win/loss streaks across chronologically ordered rounds.
+fn curve_and_stats(list: &[&Round]) -> Value {
+    let mut cum: i128 = 0;
+    let mut peak: i128 = 0;
+    let mut max_dd: i128 = 0;
+    let mut cur_win: usize = 0;
+    let mut cur_loss: usize = 0;
+    let mut max_win: usize = 0;
+    let mut max_loss: usize = 0;
+    let mut raw_points: Vec<Value> = vec![];
+    for x in list {
+        let Some(p) = x.pnl().filter(|_| !x.open) else {
+            continue;
+        };
+        cum += p;
+        if cum > peak {
+            peak = cum;
+        }
+        let dd = peak - cum;
+        if dd > max_dd {
+            max_dd = dd;
+        }
+        match p.signum() {
+            1 => {
+                cur_win += 1;
+                cur_loss = 0;
+                max_win = max_win.max(cur_win);
+            }
+            -1 => {
+                cur_loss += 1;
+                cur_win = 0;
+                max_loss = max_loss.max(cur_loss);
+            }
+            _ => {
+                cur_win = 0;
+                cur_loss = 0;
+            }
+        }
+        let ts = x.end.or(x.first_ms).unwrap_or(0);
+        raw_points.push(json!({
+            "time_ms": ts,
+            "market": x.market,
+            "window": x.window(),
+            "pnl": wei_f64(p),
+            "pnl_text": money(p),
+            "cum": wei_f64(cum),
+            "cum_text": money(cum),
+            "drawdown": wei_f64(dd),
+        }));
+    }
+    const MAX_POINTS: usize = 120;
+    let points = if raw_points.len() > MAX_POINTS {
+        let step = (raw_points.len() - 1) as f64 / (MAX_POINTS - 1) as f64;
+        (0..MAX_POINTS)
+            .map(|i| raw_points[((i as f64) * step).round() as usize].clone())
+            .collect()
+    } else {
+        raw_points
+    };
+    let current_streak: i64 = if cur_win > 0 {
+        cur_win as i64
+    } else {
+        -(cur_loss as i64)
+    };
+    json!({
+        "max_drawdown": short(Amount(max_dd.unsigned_abs())),
+        "max_win_streak": max_win,
+        "max_loss_streak": max_loss,
+        "current_streak": current_streak,
+        "points": points,
+    })
+}
+
+fn round_time(x: &Round) -> i64 {
+    x.end.or(x.first_ms).unwrap_or(0)
+}
+
+fn leaderboard(c: &Connection, names: &Names, all: &[Round], t: i64) -> Result<Value> {
+    let bets = crate::follow::last_bets(c)?;
+    let build = |since: Option<i64>| {
+        let rows = by_leader(
+            all.iter()
+                .filter(|x| since.is_none_or(|from| round_time(x) >= from)),
+        );
+        rows.into_iter()
+            .map(|(a, tally)| {
+                let mut v = tally.json();
+                let last = bets.get(&a).and_then(crate::follow::LastBet::latest);
+                v["leader"] = json!(a);
+                v["name"] = json!(names.of(&a));
+                v["last_bet_ms"] = json!(last.map(|(ms, _)| ms));
+                v["last_bet_tracked"] = json!(last.and_then(|(_, tr)| tr));
+                v
+            })
+            .collect::<Vec<_>>()
+    };
+    Ok(json!({
+        "h24": build(Some(t.saturating_sub(86_400_000))),
+        "d7": build(Some(t.saturating_sub(7 * 86_400_000))),
+        "all": build(None),
+    }))
+}
+
+/// Compact performance summary for the web console Overview tab (today & overall PnL, return %,
+/// drawdown, equity curve, and multi-window wallet leaderboard).
+pub fn overview_summary(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Value> {
+    let names = Names::new(&Graph::load(c, w)?);
+    let all = rounds(c, None)?;
+    let today = beijing_day(t);
+    let (mut today_tally, mut overall_tally) = (Tally::default(), Tally::default());
+    for x in &all {
+        overall_tally.add(x);
+        if x.day() == Some(today) {
+            today_tally.add(x);
+        }
+    }
+    let risk = crate::risk::Risk::load(c, cfg)?;
+    let return_pct = if risk.capital > ZERO && overall_tally.settled > 0 {
+        let pct = (overall_tally.pnl as f64 / risk.capital.0 as f64) * 100.0;
+        Some((pct * 10.0).round() / 10.0)
+    } else {
+        None
+    };
+    let all_refs = all.iter().collect::<Vec<_>>();
+    Ok(json!({
+        "today": today_tally.json(),
+        "overall": overall_tally.json(),
+        "return_pct": return_pct,
+        "stats": curve_and_stats(&all_refs),
+        "rankings": leaderboard(c, &names, &all, t)?,
+    }))
+}
+
+/// Telegram `/rank` page: wallet leaderboard over last 24h, 7d, and all time.
+pub fn rank_page(c: &Connection, w: &Watchlist, t: i64) -> Result<String> {
+    let names = Names::new(&Graph::load(c, w)?);
+    let all = rounds(c, None)?;
+    let mut s = String::from("钱包表现排行（按净盈亏排序）\n");
+    if all.is_empty() {
+        s.push_str("\n还没有下单的场次。");
+        return Ok(s);
+    }
+    let windows = [
+        ("近 24 小时", Some(t.saturating_sub(86_400_000)), 8usize),
+        ("近 7 天", Some(t.saturating_sub(7 * 86_400_000)), 8usize),
+        ("全部", None, 10usize),
+    ];
+    for (title, since, limit) in windows {
+        let rows = by_leader(
+            all.iter()
+                .filter(|x| since.is_none_or(|from| round_time(x) >= from)),
+        );
+        writeln!(s, "\n【{title}】").ok();
+        if rows.is_empty() {
+            s.push_str("暂无下单场次\n");
+            continue;
+        }
+        for (idx, (a, tally)) in rows.iter().take(limit).enumerate() {
+            writeln!(s, "{}. {}：{}", idx + 1, names.of(a), tally.line()).ok();
+        }
+        if rows.len() > limit {
+            writeln!(s, "…另有 {} 个钱包", rows.len() - limit).ok();
+        }
+    }
+    s.push_str("\n发送 /wallet 用户名或地址 可查看单个钱包详情。");
+    Ok(s.trim_end().to_owned())
+}
+
+/// Telegram `/wallet <query>` page: detailed stats, follow state, recent bet time, recent
+/// rounds, and today's missed buys for a single matched wallet.
+pub fn wallet_page(
+    c: &Connection,
+    cfg: &Config,
+    w: &Watchlist,
+    query: &str,
+    t: i64,
+) -> Result<String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(
+            "用法：/wallet 用户名或地址前缀\n例如：/wallet andy8989 或 /wallet 0x94c250ca".into(),
+        );
+    }
+    let ql = q.to_ascii_lowercase();
+    let g = Graph::load(c, w)?;
+    let names = Names::new(&g);
+    let followed = crate::follow::list(c, cfg, w)?;
+    let all = rounds(c, None)?;
+    let mut candidates = BTreeMap::<String, String>::new();
+    for (a, acc) in &g.accounts {
+        candidates.insert(a.clone(), clip(&acc.name, 20));
+    }
+    for x in &all {
+        candidates
+            .entry(x.leader.clone())
+            .or_insert_with(|| names.of(&x.leader));
+    }
+    let mut exact = vec![];
+    let mut partial = vec![];
+    for (a, name) in &candidates {
+        let nl = name.to_ascii_lowercase();
+        if a == &ql || (!nl.is_empty() && nl == ql) {
+            exact.push(a.clone());
+        } else if a.starts_with(&ql) || a.contains(&ql) || nl.contains(&ql) {
+            partial.push(a.clone());
+        }
+    }
+    let matches = if !exact.is_empty() { exact } else { partial };
+    if matches.is_empty() {
+        return Ok(format!(
+            "没有找到匹配“{}”的钱包。发送 /list 查看完整跟单名单。",
+            clip(q, 32)
+        ));
+    }
+    if matches.len() > 1 {
+        let mut s = format!(
+            "匹配到 {} 个钱包，请输入更精确的用户名或地址：\n",
+            matches.len()
+        );
+        for a in matches.iter().take(8) {
+            writeln!(s, "{} {a}", names.of(a)).ok();
+        }
+        return Ok(s.trim_end().to_owned());
+    }
+    let addr = &matches[0];
+    let display = names.of(addr);
+    let live = db::flag(c, "live")?;
+    let role = if followed.contains(addr) {
+        if live { "实盘跟单" } else { "模拟跟单" }
+    } else if g.accounts.contains_key(addr) {
+        "仅观察"
+    } else {
+        "历史跟单对象"
+    };
+    let cash = g
+        .balances
+        .get(addr)
+        .map_or_else(|| "未知".to_owned(), |n| format!("{} U", short(*n)));
+    let bets = crate::follow::last_bets(c)?;
+    let recent_bet = match bets.get(addr).and_then(crate::follow::LastBet::latest) {
+        Some((ms, tracked)) => {
+            let full = bjt(ms);
+            let stamp = if beijing_day(ms) == beijing_day(t) {
+                full.get(11..16)
+            } else {
+                full.get(5..16)
+            }
+            .unwrap_or(&full);
+            if tracked == Some(false) {
+                format!("{stamp}（其他市场）")
+            } else {
+                stamp.to_owned()
+            }
+        }
+        None => "暂无".to_owned(),
+    };
+    let mine = all.iter().filter(|x| &x.leader == addr).collect::<Vec<_>>();
+    let tally_since = |since: Option<i64>| {
+        let mut tly = Tally::default();
+        for x in &mine {
+            if since.is_none_or(|from| round_time(x) >= from) {
+                tly.add(x);
+            }
+        }
+        tly
+    };
+    let t24 = tally_since(Some(t.saturating_sub(86_400_000)));
+    let t7 = tally_since(Some(t.saturating_sub(7 * 86_400_000)));
+    let tall = tally_since(None);
+    let mut s = format!(
+        "钱包详情：{display}\n{addr}\n状态：{role} · 最近确认现金 {cash} · 最近投注 {recent_bet}\n"
+    );
+    writeln!(
+        s,
+        "\n【战绩】\n近 24 小时：{}\n近 7 天：{}\n全部：{}",
+        if t24.rounds == 0 {
+            "暂无".to_owned()
+        } else {
+            t24.line()
+        },
+        if t7.rounds == 0 {
+            "暂无".to_owned()
+        } else {
+            t7.line()
+        },
+        if tall.rounds == 0 {
+            "暂无".to_owned()
+        } else {
+            format!("{}，共花 {} U", tall.line(), short(tall.cost))
+        }
+    )
+    .ok();
+    if !mine.is_empty() {
+        s.push_str("\n【最近场次（新的在上）】");
+        for x in mine.iter().rev().take(5) {
+            write!(s, "\n\n{}", text(x, &display)).ok();
+        }
+    }
+    let today = beijing_day(t);
+    let missed_mine = missed(c, cfg, today, day_start(today), t.saturating_add(1))?
+        .into_iter()
+        .filter(|m| &m.leader == addr)
+        .collect::<Vec<_>>();
+    if !missed_mine.is_empty() {
+        s.push_str("\n\n【今天未买上】");
+        for m in missed_mine.iter().take(3) {
+            write!(s, "\n{}", missed_line(m, &display)).ok();
+        }
+    }
+    Ok(s.trim_end().to_owned())
+}
+
 /// The console's 复盘 page for a Beijing day, today by default: its rounds and totals, each
-/// followed account's share that day and overall, missed buy attempts, and why the other
-/// fills were not followed.
+/// followed account's share that day and overall, missed buy attempts, equity curve, rankings,
+/// and why the other fills were not followed.
 pub fn view(
     c: &Connection,
     cfg: &Config,
@@ -1039,6 +1419,8 @@ pub fn view(
         day_start(day + 1).min(t.saturating_add(1)),
     )?;
     let skip = e.controls.len().saturating_sub(CONTROLS_SHOWN);
+    let day_refs = of(day).collect::<Vec<_>>();
+    let all_refs = all.iter().collect::<Vec<_>>();
     Ok(json!({
         "live": db::flag(c, "live")?,
         "day": date(day), "today": date(today),
@@ -1051,6 +1433,9 @@ pub fn view(
         "leaders": people(by_leader(of(day))),
         "overall": total.json(),
         "overall_leaders": people(by_leader(all.iter())),
+        "stats": curve_and_stats(&all_refs),
+        "day_stats": curve_and_stats(&day_refs),
+        "rankings": leaderboard(c, &names, &all, t)?,
         "fills": f.all, "followed": f.followed,
         "reasons": f.skipped.into_iter().map(|(r, n)| json!({"reason": r, "count": n})).collect::<Vec<_>>(),
         // What holds opening back now, whichever day is shown.

@@ -29,14 +29,16 @@ pub enum Page {
     Decisions,
     Orders,
     Review,
+    Rank,
     List,
 }
 impl Page {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Check,
         Self::Decisions,
         Self::Orders,
         Self::Review,
+        Self::Rank,
         Self::List,
     ];
     /// Its button, and how its replies are named.
@@ -46,6 +48,7 @@ impl Page {
             Self::Decisions => "最近决策",
             Self::Orders => "订单持仓",
             Self::Review => "复盘",
+            Self::Rank => "钱包排行",
             Self::List => "跟单名单",
         }
     }
@@ -55,6 +58,7 @@ impl Page {
             Self::Decisions => "/decisions",
             Self::Orders => "/orders",
             Self::Review => "/review",
+            Self::Rank => "/rank",
             Self::List => "/list",
         }
     }
@@ -181,7 +185,7 @@ const ADD_BUTTON: &str = "添加跟单";
 /// A confirmation counts only this soon after the tap that asked for it.
 const CONFIRM_MS: i64 = 60_000;
 /// The list behind Telegram's menu button. Picking one sends it at once, like typing it.
-const MENU: [(&str, &str); 12] = [
+const MENU: [(&str, &str); 14] = [
     ("status", "查看数据源、暂停状态和持仓"),
     (
         "check",
@@ -189,8 +193,13 @@ const MENU: [(&str, &str); 12] = [
     ),
     ("decisions", "最近决策：目标的每笔成交跟了没有，没跟的原因"),
     ("orders", "订单持仓：现金、当前持仓和最近订单的结果"),
-    ("review", "复盘：今天每一期的盈亏、胜率和跟单对象"),
-    ("list", "跟单名单：现在跟单的账号和修改方法"),
+    ("review", "复盘：今天每一期的盈亏、胜率、未买上和跟单对象"),
+    ("rank", "钱包排行：近 24 小时、7 天和全部的跟单钱包胜率盈亏"),
+    (
+        "wallet",
+        "单钱包详情：/wallet 用户名或地址，查看战绩和最近投注",
+    ),
+    ("list", "跟单名单：现在跟单的账号、最近投注时间和修改方法"),
     ("follow", "加入跟单：发送后直接回复地址，核对后确认才保存"),
     ("unfollow", "取消跟单：发送后直接回复地址，核对后确认才保存"),
     ("watch", "只观察：发送后直接回复地址，核对后确认才保存"),
@@ -203,14 +212,15 @@ const MENU_TEXT: &str = "按钮在输入框下方：
 全面检查：运行、版本、数据源、市场、资金、持仓、信号、延迟和提醒，有问题的排在最前
 最近决策：目标钱包最近 10 笔实时成交，跟了没有，没跟的原因
 订单持仓：现金、当前持仓和最近 8 笔订单的结果
-复盘：今天每一期的盈亏、胜率、跟单对象的成绩，以及没跟的原因
-跟单名单：现在跟单的账号和修改方法
+复盘：今天每一期的盈亏、胜率、未买上情况、跟单对象成绩和没跟原因
+钱包排行：按近 24 小时、7 天、全部统计各钱包胜率与净盈亏（/wallet 用户名或地址 看单钱包详情）
+跟单名单：现在跟单的账号、最近投注时间和修改方法
 添加跟单：弹出回复框，直接回复要跟单的地址
 暂停开仓：不再开新仓，仍会跟随减仓
 紧急停止：冻结全部自动交易，包括减仓
 暂停开仓和紧急停止要在 60 秒内再点一次确认。解除只能在服务器上操作。
 输入框旁的“菜单”里也有这些指令，选中后立即执行，不再确认。
-私信机器人：点“添加跟单”或发送 /follow、/watch、/unfollow，在弹出的回复框里发地址，一行一个，地址后面可以写备注。也可以写成 /follow 地址 备注 一次发完。机器人先核对，60 秒内点确认才保存。";
+私信机器人：点“添加跟单”或发送 /follow、/watch、/unfollow，在弹出的回复框里发地址，一行一个，地址后面可以写备注。也可以写成 /follow 地址 备注 一次发完。机器人先核对，60 秒内点带编号的确认按钮才保存。";
 
 /// The two risk-reducing actions a chat can take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -324,10 +334,12 @@ impl Mode {
         }
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Ask {
     Status,
     Page(Page),
+    /// `/wallet <query>`: inspect one wallet's stats and recent rounds.
+    Wallet(String),
     Menu,
     /// A typed command, or one picked from the menu list: runs at once.
     Now(Act),
@@ -344,8 +356,27 @@ enum Ask {
     Prompt(Mode),
     /// A reply to that prompt: its text holds the addresses.
     Reply(Mode),
-    /// The button that saves a checked change.
-    Apply(Mode),
+    /// The button that saves a checked change, carrying its unique confirmation code.
+    Apply(Mode, Option<i64>),
+}
+/// Room reserved for the "【实盘 · 机器人状态】YYYY-MM-DD HH:MM:SS 北京时间\n" alert header.
+const CONFIRM_HEADER_MARGIN: usize = 80;
+
+fn parse_apply(text: &str) -> Option<(Mode, Option<i64>)> {
+    for mode in Mode::ALL {
+        let label = mode.confirm_button();
+        if text == label {
+            return Some((mode, None));
+        }
+        if let Some(rest) = text.strip_prefix(label)
+            && let Some(code) = rest.trim().strip_prefix('#')
+            && let Ok(id) = code.parse::<i64>()
+            && id > 0
+        {
+            return Some((mode, Some(id)));
+        }
+    }
+    None
 }
 /// The text after a change command, or all of it without one.
 fn addresses(text: &str) -> &str {
@@ -359,14 +390,17 @@ fn addresses(text: &str) -> &str {
 fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
     // A change command carries its addresses after it, on its line or the next ones.
     let first = text.split_whitespace().next().unwrap_or_default();
-    if let Some(name) = command(first, me)
-        && let Some(mode) = Mode::ALL.into_iter().find(|m| m.command() == name)
-    {
-        return Some(if addresses(text).trim().is_empty() {
-            Ask::Prompt(mode)
-        } else {
-            Ask::Change(mode)
-        });
+    if let Some(name) = command(first, me) {
+        if name == "/wallet" {
+            return Some(Ask::Wallet(addresses(text).trim().to_owned()));
+        }
+        if let Some(mode) = Mode::ALL.into_iter().find(|m| m.command() == name) {
+            return Some(if addresses(text).trim().is_empty() {
+                Ask::Prompt(mode)
+            } else {
+                Ask::Change(mode)
+            });
+        }
     }
     Some(match command(text, me) {
         Some("/status") => Ask::Status,
@@ -393,12 +427,7 @@ fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
                         }
                     })
                 })
-                .or_else(|| {
-                    Mode::ALL
-                        .into_iter()
-                        .find(|m| m.confirm_button() == text)
-                        .map(Ask::Apply)
-                })
+                .or_else(|| parse_apply(text).map(|(m, code)| Ask::Apply(m, code)))
                 // Buttons keep their meaning while the reply box is open.
                 .or_else(|| replied.map(Ask::Reply))
                 .or_else(|| {
@@ -415,14 +444,15 @@ fn buttons(rows: &[&[&str]]) -> Value {
         .collect()
 }
 /// The reply to addresses sent after /follow, /watch or /unfollow, and what its button saves:
-/// nothing when there is nothing to save.
+/// nothing when there is nothing to save or when the confirmation text would be truncated.
 fn checked(
     c: &Connection,
     cfg: &Config,
     w: &Watchlist,
     mode: Mode,
     text: &str,
-) -> Result<(String, Vec<Item>)> {
+    code: i64,
+) -> Result<(String, Vec<Item>, String)> {
     let (items, bad) = follow::parse(addresses(text), mode == Mode::Follow);
     if items.len() > follow::MOST_ITEMS {
         return Ok((
@@ -432,6 +462,7 @@ fn checked(
                 items.len()
             ),
             vec![],
+            String::new(),
         ));
     }
     let p = follow::preview(c, cfg, w, &items, mode == Mode::Unfollow)?;
@@ -445,11 +476,11 @@ fn checked(
     }
     if !p.problems.is_empty() {
         reply.push_str(&format!("\n不能保存：{}", p.problems.join("；")));
-        return Ok((reply, vec![]));
+        return Ok((reply, vec![], String::new()));
     }
     if p.save.is_empty() {
         reply.push_str("\n没有需要保存的改动。");
-        return Ok((reply, vec![]));
+        return Ok((reply, vec![], String::new()));
     }
     reply.push_str(&format!("\n保存后跟单 {} 个账号", p.count));
     reply.push_str(match mode {
@@ -459,10 +490,21 @@ fn checked(
         Mode::Unfollow => "。取消跟单的账号不再开新仓，已有持仓仍跟随它减仓。",
     });
     reply.push_str(&format!(
-        "\n60 秒内点“{}”保存，点“取消”放弃。",
+        "\n60 秒内点“{} #{code}”保存，点“取消”放弃。",
         mode.confirm_button()
     ));
-    Ok((reply, p.save))
+    // Never let a user confirm addresses that Telegram would truncate off the message.
+    if reply.encode_utf16().count() + CONFIRM_HEADER_MARGIN > MESSAGE_UNITS {
+        return Ok((
+            format!(
+                "这次待核对的 {} 个地址清单超过 Telegram 单条消息上限，无法完整显示全部内容，因此没有进入确认，也没有保存任何改动。请分批发送（建议每次 20 个以内）。",
+                p.save.len()
+            ),
+            vec![],
+            String::new(),
+        ));
+    }
+    Ok((reply, p.save, p.revision))
 }
 /// The prompt for addresses. Telegram opens its reply box on it, so the addresses can
 /// simply be sent. Leaving the list asks which accounts, so it shows them.
@@ -565,6 +607,91 @@ fn fit(text: &str) -> String {
         .collect();
     kept.push_str(CUT);
     kept
+}
+/// Maximum Telegram messages one long read-only report may split across.
+const MAX_PAGES: usize = 10;
+/// Room reserved at the end of each page for `\n（第 i/N 页）`.
+const PAGE_FOOT_MARGIN: usize = 24;
+/// Splits an overlong message on newline boundaries so long read-only reports
+/// (`/list`, `/review`, `/rank`) arrive complete instead of losing trailing lines.
+/// Short messages are returned unchanged as a single item.
+fn split_pages(text: &str) -> Vec<String> {
+    let units = |s: &str| s.encode_utf16().count();
+    if units(text) <= MESSAGE_UNITS {
+        return vec![text.to_owned()];
+    }
+    let room = MESSAGE_UNITS - PAGE_FOOT_MARGIN;
+    let mut pages: Vec<String> = vec![];
+    let mut cur = String::new();
+    let mut cur_u = 0usize;
+    let mut overflowed = false;
+    for line in text.split('\n') {
+        if overflowed {
+            break;
+        }
+        let line_u = units(line);
+        let sep_u = usize::from(!cur.is_empty());
+        if cur_u + sep_u + line_u <= room {
+            if !cur.is_empty() {
+                cur.push('\n');
+                cur_u += 1;
+            }
+            cur.push_str(line);
+            cur_u += line_u;
+            continue;
+        }
+        if !cur.is_empty() {
+            if pages.len() + 1 >= MAX_PAGES {
+                overflowed = true;
+                break;
+            }
+            pages.push(std::mem::take(&mut cur));
+            cur_u = 0;
+        }
+        if line_u <= room {
+            cur.push_str(line);
+            cur_u = line_u;
+        } else {
+            for ch in line.chars() {
+                let u = ch.len_utf16();
+                if cur_u + u > room {
+                    if pages.len() + 1 >= MAX_PAGES {
+                        overflowed = true;
+                        break;
+                    }
+                    pages.push(std::mem::take(&mut cur));
+                    cur_u = 0;
+                }
+                cur.push(ch);
+                cur_u += u;
+            }
+        }
+    }
+    if !cur.is_empty() || pages.is_empty() {
+        pages.push(cur);
+    }
+    if pages.len() == 1 && !overflowed {
+        return pages;
+    }
+    let total = pages.len();
+    for (i, page) in pages.iter_mut().enumerate() {
+        let foot = format!("\n（第 {}/{total} 页）", i + 1);
+        if i + 1 == total && overflowed {
+            let keep = MESSAGE_UNITS - units(CUT) - units(&foot);
+            let mut used = 0;
+            let kept: String = page
+                .chars()
+                .take_while(|c| {
+                    used += c.len_utf16();
+                    used <= keep
+                })
+                .collect();
+            *page = format!("{kept}{CUT}{foot}");
+        } else {
+            page.push_str(&foot);
+        }
+    }
+    pages
 }
 /// Alerts that arrive without a sound: routine news nobody has to act on at once.
 /// Anything that stops trading, needs a person or concerns real money still rings.
@@ -825,8 +952,9 @@ impl Bot {
     /// showing the last keyboard it received, so other alerts carry none.
     fn keyboard(&self, alert: &str) -> Option<Value> {
         let reply = alert.strip_prefix(self.scope.as_str())?.strip_prefix(':')?;
-        let tag = reply.rsplit(':').next();
-        if let Some(mode) = Mode::ALL.into_iter().find(|m| tag == Some(m.ask_tag())) {
+        let parts: Vec<&str> = reply.split(':').collect();
+        let last = parts.last().copied();
+        if let Some(mode) = Mode::ALL.into_iter().find(|m| last == Some(m.ask_tag())) {
             // As if the person had picked this message and tapped “reply”.
             return Some(json!({
                 "force_reply": true,
@@ -835,17 +963,26 @@ impl Bot {
         }
         let confirm = Act::ALL
             .into_iter()
-            .find(|act| tag == Some(act.tag()))
-            .map(Act::confirm_button)
+            .find(|act| last == Some(act.tag()))
+            .map(|act| act.confirm_button().to_owned())
             .or_else(|| {
+                // `<chat>:<msg>:confirm_follow:<code_id>` binds the button to that specific request.
+                if parts.len() >= 4
+                    && let Some(tag) = parts.get(parts.len() - 2).copied()
+                    && let Some(code) = last
+                    && code.parse::<i64>().is_ok()
+                    && let Some(mode) = Mode::ALL.into_iter().find(|m| m.tag() == tag)
+                {
+                    return Some(format!("{} #{code}", mode.confirm_button()));
+                }
                 Mode::ALL
                     .into_iter()
-                    .find(|m| tag == Some(m.tag()))
-                    .map(Mode::confirm_button)
+                    .find(|m| last == Some(m.tag()))
+                    .map(|m| m.confirm_button().to_owned())
             });
         if let Some(button) = confirm {
             return Some(json!({
-                "keyboard": buttons(&[&[button], &[CANCEL_BUTTON]]),
+                "keyboard": buttons(&[&[button.as_str()], &[CANCEL_BUTTON]]),
                 "resize_keyboard": true,
                 "one_time_keyboard": true,
             }));
@@ -858,7 +995,7 @@ impl Bot {
                     Page::Orders.title(),
                     Page::Review.title(),
                 ],
-                &[Page::List.title(), ADD_BUTTON],
+                &[Page::List.title(), Page::Rank.title(), ADD_BUTTON],
                 &[Act::Pause.button(), Act::Emergency.button()],
             ]),
             "resize_keyboard": true,
@@ -874,29 +1011,47 @@ impl Bot {
         if !self.chats.contains(&job.chat) {
             return SendResult::Rejected(403);
         }
-        let text = fit(&job.text);
-        let mut message =
-            json!({"chat_id":job.chat,"text":text,"link_preview_options":{"is_disabled":true}});
-        if let Some(keyboard) = self.keyboard(&job.id) {
-            message["reply_markup"] = keyboard;
-        }
-        if quiet(&job.kind, &job.text) {
-            message["disable_notification"] = json!(true);
-        }
-        let codes = codes(&text);
-        let marked = !codes.is_empty();
-        if marked {
-            message["entities"] = json!(codes);
-        }
-        match self.post(&message).await {
-            // Telegram refuses the whole message over a mark it cannot place. The text
-            // matters more than the marks, so it goes again without them.
-            SendResult::Rejected(400) if marked => {
-                message.as_object_mut().map(|m| m.remove("entities"));
-                self.post(&message).await
+        // Long read-only pages (/list, /review, /rank) are split cleanly on newline boundaries
+        // instead of dropping trailing lines. Confirmation messages never exceed one page.
+        let pages = split_pages(&job.text);
+        let quiet_msg = quiet(&job.kind, &job.text);
+        let keyboard = self.keyboard(&job.id);
+        let total = pages.len();
+        for (idx, chunk) in pages.into_iter().enumerate() {
+            let text = fit(&chunk);
+            let mut message = json!({
+                "chat_id": job.chat,
+                "text": text,
+                "link_preview_options": {"is_disabled": true}
+            });
+            // Attach the reply keyboard only on the last page so the final chat state keeps it.
+            if idx + 1 == total
+                && let Some(kb) = &keyboard
+            {
+                message["reply_markup"] = kb.clone();
             }
-            result => result,
+            if quiet_msg {
+                message["disable_notification"] = json!(true);
+            }
+            let codes = codes(&text);
+            let marked = !codes.is_empty();
+            if marked {
+                message["entities"] = json!(codes);
+            }
+            let res = match self.post(&message).await {
+                // Telegram refuses the whole message over a mark it cannot place. The text
+                // matters more than the marks, so it goes again without them.
+                SendResult::Rejected(400) if marked => {
+                    message.as_object_mut().map(|m| m.remove("entities"));
+                    self.post(&message).await
+                }
+                result => result,
+            };
+            if res != SendResult::Sent {
+                return res;
+            }
         }
+        SendResult::Sent
     }
     async fn post(&self, message: &Value) -> SendResult {
         match self.call("sendMessage", message.clone()).await {
@@ -992,8 +1147,9 @@ impl Bot {
             return Ok(false);
         }
         // A page reads a lot, so it is built before the write lock that fills wait on.
-        let mut page = match asked {
-            Ask::Page(page) => Some(self.page(db, page)),
+        let mut page = match &asked {
+            Ask::Page(page) => Some(self.page(db, *page)),
+            Ask::Wallet(query) => Some(self.wallet_detail(db, query)),
             _ => None,
         };
         db::write(db, |c| {
@@ -1015,9 +1171,9 @@ impl Bot {
             let waiting_key = format!("{}:confirm:{chat}:{user}", self.scope);
             let waiting = db::get::<(String, i64)>(c, &waiting_key)?;
             c.execute("DELETE FROM kv WHERE key=?", [&waiting_key])?;
-            // The addresses a checked change saves once confirmed.
+            // The addresses and follow-list revision a checked change saves once confirmed.
             let plan_key = format!("{}:plan:{chat}:{user}", self.scope);
-            let planned = db::get::<Vec<Item>>(c, &plan_key)?;
+            let planned = db::get::<Value>(c, &plan_key)?;
             c.execute("DELETE FROM kv WHERE key=?", [&plan_key])?;
             let asked_for = |tag: &str| {
                 waiting.as_ref().is_some_and(|(waits, asked_at)| {
@@ -1027,7 +1183,7 @@ impl Bot {
             let mut key = format!("{}:{chat}:{message}", self.scope);
             let text = match asked {
                 Ask::Status => report(c, "当前状态")?,
-                Ask::Page(_) => page.take().unwrap_or_default(),
+                Ask::Page(_) | Ask::Wallet(_) => page.take().unwrap_or_default(),
                 Ask::Menu => MENU_TEXT.to_owned(),
                 Ask::Cancel => "已取消，没有执行任何操作。".to_owned(),
                 Ask::Confirm(act) => {
@@ -1047,12 +1203,12 @@ impl Bot {
                     db::control(c, act.control())?;
                     report(c, act.done())?
                 }
-                Ask::Change(_) | Ask::Paste | Ask::Apply(_) | Ask::Prompt(_) | Ask::Reply(_)
+                Ask::Change(_) | Ask::Paste | Ask::Apply(_, _) | Ask::Prompt(_) | Ask::Reply(_)
                     if !private =>
                 {
                     "跟单名单只能在和机器人的私信里修改，请私信机器人。".to_owned()
                 }
-                Ask::Change(mode) | Ask::Apply(mode) | Ask::Prompt(mode) | Ask::Reply(mode)
+                Ask::Change(mode) | Ask::Apply(mode, _) | Ask::Prompt(mode) | Ask::Reply(mode)
                     if self.settings.is_none() =>
                 {
                     format!(
@@ -1072,36 +1228,61 @@ impl Bot {
                         _ => Mode::Follow,
                     };
                     let (cfg, w) = self.settings.as_deref().context("缺少设置")?;
-                    let (reply, save) = checked(c, cfg, w, mode, text)?;
+                    let (reply, save, revision) = checked(c, cfg, w, mode, text, message)?;
                     if !save.is_empty() {
-                        db::put(c, &waiting_key, &(mode.tag(), time))?;
-                        db::put(c, &plan_key, &save)?;
-                        key = format!("{key}:{}", mode.tag());
+                        let tag = format!("{}:{message}", mode.tag());
+                        db::put(c, &waiting_key, &(tag.as_str(), time))?;
+                        db::put(c, &plan_key, &json!({"items": save, "revision": revision}))?;
+                        key = format!("{key}:{tag}");
                     }
                     reply
                 }
-                Ask::Apply(mode) => match planned.filter(|_| asked_for(mode.tag())) {
-                    Some(items) => {
-                        let (cfg, w) = self.settings.as_deref().context("缺少设置")?;
-                        match follow::change(c, cfg, w, &items, By::Telegram(user), time) {
-                            Ok(_) => format!(
-                                "已保存，下一笔决策起生效。现在跟单 {} 个账号。",
-                                follow::list(c, cfg, w)?.len()
-                            ),
-                            // Checked again in this transaction: the list or the graph can
-                            // have changed since.
-                            Err(e) => match e.downcast_ref::<Refused>() {
-                                Some(why) => format!("没有保存：{}", why.0),
-                                None => return Err(e),
-                            },
+                Ask::Apply(mode, code) => {
+                    let matched = code.is_some_and(|id| {
+                        let tag = format!("{}:{id}", mode.tag());
+                        asked_for(&tag)
+                    });
+                    let parsed = if matched {
+                        planned.and_then(|v| {
+                            let items: Vec<Item> =
+                                serde_json::from_value(v["items"].clone()).ok()?;
+                            let revision = v["revision"].as_str().map(str::to_owned);
+                            Some((items, revision))
+                        })
+                    } else {
+                        None
+                    };
+                    match parsed {
+                        Some((items, revision)) => {
+                            let (cfg, w) = self.settings.as_deref().context("缺少设置")?;
+                            match follow::change_checked(
+                                c,
+                                cfg,
+                                w,
+                                &items,
+                                By::Telegram(user),
+                                time,
+                                revision.as_deref(),
+                            ) {
+                                Ok(_) => format!(
+                                    "已保存，下一笔决策起生效。现在跟单 {} 个账号。",
+                                    follow::list(c, cfg, w)?.len()
+                                ),
+                                // Checked again in this transaction: the list or the graph can
+                                // have changed since.
+                                Err(e) => match e.downcast_ref::<Refused>() {
+                                    Some(why) => format!("没有保存：{}", why.0),
+                                    None => return Err(e),
+                                },
+                            }
                         }
+                        None => format!(
+                            "没有保存：要先发送 {} 和地址，再在 60 秒内点最新核对消息里的“{}”按钮。需要的话请重新发送。",
+                            mode.command(),
+                            mode.confirm_button()
+                        ),
                     }
-                    None => format!(
-                        "没有保存：要先发送 {} 和地址，再在 60 秒内点“{}”。需要的话请重新发送。",
-                        mode.command(),
-                        mode.confirm_button()
-                    ),
-                },
+                }
             };
             // Reply only to the chat issuing the command.
             if db::emit(c, &key, "机器人状态", time, &text)? {
@@ -1132,6 +1313,15 @@ impl Bot {
         };
         crate::check::snapshot(db, |c| pages(c, page))
             .unwrap_or_else(|e| format!("{}没有完成：{e:#}", page.title()))
+    }
+    /// Single-wallet performance & activity detail for `/wallet <query>`, built on one snapshot.
+    fn wallet_detail(&self, db: &mut Connection, query: &str) -> String {
+        let Some(settings) = &self.settings else {
+            return "单钱包详情只能在常驻进程里使用".to_owned();
+        };
+        let (cfg, w) = settings.as_ref();
+        crate::check::snapshot(db, |c| crate::review::wallet_page(c, cfg, w, query, now()))
+            .unwrap_or_else(|e| format!("单钱包详情没有完成：{e:#}"))
     }
     /// Fill the menu button's list, for the allowed chats only. Telegram keeps the list,
     /// so a failure here only waits for the next start; typed commands work regardless.
@@ -1537,6 +1727,7 @@ mod tests {
             "订单持仓",
             "复盘",
             "跟单名单",
+            "钱包排行",
             "添加跟单",
             "暂停开仓",
             "紧急停止",
@@ -1668,7 +1859,7 @@ mod tests {
             json!([
                 [{"text":"状态"},{"text":"全面检查"}],
                 [{"text":"最近决策"},{"text":"订单持仓"},{"text":"复盘"}],
-                [{"text":"跟单名单"},{"text":"添加跟单"}],
+                [{"text":"跟单名单"},{"text":"钱包排行"},{"text":"添加跟单"}],
                 [{"text":"暂停开仓"},{"text":"紧急停止"}]
             ])
         );
@@ -1770,6 +1961,8 @@ mod tests {
                     "decisions",
                     "orders",
                     "review",
+                    "rank",
+                    "wallet",
                     "list",
                     "follow",
                     "unfollow",
@@ -1896,6 +2089,7 @@ mod tests {
             "订单持仓",
             "复盘",
             "跟单名单",
+            "钱包排行",
             "添加跟单",
             "暂停开仓",
             "紧急停止",
@@ -2060,15 +2254,15 @@ mod tests {
         );
         assert!(
             reply.contains(&format!(
-                "\n保存后跟单 {} 个账号。\n60 秒内点“确认跟单”保存",
+                "\n保存后跟单 {} 个账号。\n60 秒内点“确认跟单 #2”保存",
                 before + 1
             )),
             "{reply}"
         );
-        assert_eq!(keys, ["确认跟单", "取消"]);
+        assert_eq!(keys, ["确认跟单 #2", "取消"]);
         assert_eq!(follow::has(&c, &lower)?, Some(false));
         // Its button saves it, and the change is alerted with who asked.
-        let (reply, _) = dm(&bot, &mut c, 3, 7, "确认跟单")?.unwrap();
+        let (reply, _) = dm(&bot, &mut c, 3, 7, &keys[0])?.unwrap();
         assert!(
             reply.ends_with(&format!(
                 "已保存，下一笔决策起生效。现在跟单 {} 个账号。",
@@ -2095,10 +2289,10 @@ mod tests {
             (Some("telegram"), Some(7))
         );
         // The button again has nothing waiting.
-        let (reply, _) = dm(&bot, &mut c, 4, 7, "确认跟单")?.unwrap();
+        let (reply, _) = dm(&bot, &mut c, 4, 7, &keys[0])?.unwrap();
         assert!(
             reply.ends_with(
-                "没有保存：要先发送 /follow 和地址，再在 60 秒内点“确认跟单”。需要的话请重新发送。"
+                "没有保存：要先发送 /follow 和地址，再在 60 秒内点最新核对消息里的“确认跟单”按钮。需要的话请重新发送。"
             ),
             "{reply}"
         );
@@ -2127,11 +2321,11 @@ mod tests {
             reply.contains("\n加入跟单前的核对：\n新增并加入跟单："),
             "{reply}"
         );
-        assert_eq!(keys, ["确认跟单", "取消"]);
+        assert_eq!(keys, ["确认跟单 #1", "取消"]);
         // Anything else sent in between ends the wait.
         let (reply, _) = dm(&bot, &mut c, 2, 7, "/status")?.unwrap();
         assert!(reply.contains("当前状态"));
-        let (reply, _) = dm(&bot, &mut c, 3, 7, "确认跟单")?.unwrap();
+        let (reply, _) = dm(&bot, &mut c, 3, 7, &keys[0])?.unwrap();
         assert!(reply.contains("没有保存：要先发送 /follow"), "{reply}");
         assert_eq!(follow::has(&c, other)?, Some(false));
         // Watching only.
@@ -2140,12 +2334,13 @@ mod tests {
             reply.contains("\n新增观察：观察丙 ") && reply.contains("只观察的账号不跟单"),
             "{reply}"
         );
-        assert_eq!(keys, ["确认只观察", "取消"]);
+        assert_eq!(keys, ["确认只观察 #4", "取消"]);
         // The other change's button does not save this one.
-        let (reply, _) = dm(&bot, &mut c, 5, 7, "确认跟单")?.unwrap();
+        let (reply, _) = dm(&bot, &mut c, 5, 7, "确认跟单 #4")?.unwrap();
         assert!(reply.contains("没有保存"), "{reply}");
-        dm(&bot, &mut c, 6, 7, &format!("/watch {other}"))?.unwrap();
-        let (reply, _) = dm(&bot, &mut c, 7, 7, "确认只观察")?.unwrap();
+        let (_, watch_keys) = dm(&bot, &mut c, 6, 7, &format!("/watch {other}"))?.unwrap();
+        assert_eq!(watch_keys, ["确认只观察 #6", "取消"]);
+        let (reply, _) = dm(&bot, &mut c, 7, 7, &watch_keys[0])?.unwrap();
         assert!(reply.contains("已保存"), "{reply}");
         assert_eq!(follow::has(&c, other)?, Some(false));
         assert!(
@@ -2173,15 +2368,15 @@ mod tests {
             reply.contains("取消跟单，继续观察：") && reply.contains("已有持仓仍跟随它减仓"),
             "{reply}"
         );
-        assert_eq!(keys, ["确认取消跟单", "取消"]);
-        dm(&bot, &mut c, 10, 7, "确认取消跟单")?.unwrap();
+        assert_eq!(keys, ["确认取消跟单 #9", "取消"]);
+        dm(&bot, &mut c, 10, 7, &keys[0])?.unwrap();
         assert_eq!(follow::has(&c, &followed)?, Some(false));
         assert_eq!(follow::list(&c, &cfg, &w)?.len(), w.signals().len() - 1);
         // Cancel drops a checked change.
-        dm(&bot, &mut c, 11, 7, &format!("/follow {followed}"))?.unwrap();
+        let (_, follow_keys) = dm(&bot, &mut c, 11, 7, &format!("/follow {followed}"))?.unwrap();
         let (reply, _) = dm(&bot, &mut c, 12, 7, "取消")?.unwrap();
         assert!(reply.contains("已取消"));
-        let (reply, _) = dm(&bot, &mut c, 13, 7, "确认跟单")?.unwrap();
+        let (reply, _) = dm(&bot, &mut c, 13, 7, &follow_keys[0])?.unwrap();
         assert!(reply.contains("没有保存"));
         assert_eq!(follow::has(&c, &followed)?, Some(false));
         Ok(())
@@ -2209,8 +2404,8 @@ mod tests {
             reply.contains("\n加入跟单前的核对：\n新增并加入跟单：鲸鱼丁 "),
             "{reply}"
         );
-        assert_eq!(keys, ["确认跟单", "取消"]);
-        let (reply, _) = dm(&bot, &mut c, 3, 7, "确认跟单")?.unwrap();
+        assert_eq!(keys, ["确认跟单 #2", "取消"]);
+        let (reply, _) = dm(&bot, &mut c, 3, 7, &keys[0])?.unwrap();
         assert!(reply.contains("已保存"), "{reply}");
         assert_eq!(follow::has(&c, new)?, Some(true));
         // A reply that holds no address says so and saves nothing.
@@ -2230,7 +2425,7 @@ mod tests {
         assert_eq!(keys, ["回复：0x 地址 备注，一行一个"]);
         let (reply, keys) = dm_reply(&bot, &mut c, 7, 7, other, Some(&watch))?.unwrap();
         assert!(reply.contains("\n新增观察："), "{reply}");
-        assert_eq!(keys, ["确认只观察", "取消"]);
+        assert_eq!(keys, ["确认只观察 #7", "取消"]);
         // /unfollow alone lists the accounts to pick from.
         let (leave, keys) = dm(&bot, &mut c, 8, 7, "/unfollow")?.unwrap();
         assert!(
@@ -2241,8 +2436,8 @@ mod tests {
         assert_eq!(keys, ["回复：0x 地址，一行一个"]);
         let (reply, keys) = dm_reply(&bot, &mut c, 9, 7, &followed, Some(&leave))?.unwrap();
         assert!(reply.contains("取消跟单，继续观察："), "{reply}");
-        assert_eq!(keys, ["确认取消跟单", "取消"]);
-        dm(&bot, &mut c, 10, 7, "确认取消跟单")?.unwrap();
+        assert_eq!(keys, ["确认取消跟单 #9", "取消"]);
+        dm(&bot, &mut c, 10, 7, &keys[0])?.unwrap();
         assert_eq!(follow::has(&c, &followed)?, Some(false));
         // A reply to another message of the bot is an address pasted alone: it follows.
         let (reply, _) =
@@ -2304,15 +2499,15 @@ mod tests {
             ),
             "{reply}"
         );
-        assert!(!keys.contains(&"确认跟单".to_owned()));
+        assert!(!keys.iter().any(|k| k.starts_with("确认跟单")));
         let (reply, _) = dm(&bot, &mut c, 5, 7, &format!("/follow 0x12345 {other}"))?.unwrap();
         assert!(reply.contains("不是完整的地址，已跳过：0x12345"), "{reply}");
         // A wait older than a minute is over.
-        dm(&bot, &mut c, 6, 7, &format!("/follow {other}"))?.unwrap();
+        let (_, expired_keys) = dm(&bot, &mut c, 6, 7, &format!("/follow {other}"))?.unwrap();
         let key = format!("{}:confirm:7:7", bot.scope);
         let (tag, at) = db::get::<(String, i64)>(&c, &key)?.unwrap();
         db::put(&c, &key, &(tag, at - CONFIRM_MS - 1))?;
-        let (reply, _) = dm(&bot, &mut c, 7, 7, "确认跟单")?.unwrap();
+        let (reply, _) = dm(&bot, &mut c, 7, 7, &expired_keys[0])?.unwrap();
         assert!(reply.contains("没有保存"), "{reply}");
         assert_eq!(follow::has(&c, other)?, Some(false));
         // Live, the check says real money is at stake.
@@ -2352,14 +2547,16 @@ mod tests {
         let mut c = db::memory()?;
         let cfg = Config::load("config.json")?;
         let w = crate::config::Watchlist::load("watchlist.json")?;
+        let (cfg_p, w_p) = (cfg.clone(), w.clone());
         let pages: Pages = Arc::new(move |c: &Connection, page: Page| match page {
-            Page::Check => crate::check::text(c, &cfg, &w, now()),
-            Page::Decisions => crate::check::decisions(c, &cfg, &w, now()),
-            Page::Orders => crate::check::orders(c, &cfg, &w, now()),
-            Page::Review => crate::review::page(c, &cfg, &w, now()),
-            Page::List => crate::follow::text(c, &cfg, &w),
+            Page::Check => crate::check::text(c, &cfg_p, &w_p, now()),
+            Page::Decisions => crate::check::decisions(c, &cfg_p, &w_p, now()),
+            Page::Orders => crate::check::orders(c, &cfg_p, &w_p, now()),
+            Page::Review => crate::review::page(c, &cfg_p, &w_p, now()),
+            Page::Rank => crate::review::rank_page(c, &w_p, now()),
+            Page::List => crate::follow::text(c, &cfg_p, &w_p),
         });
-        let bot = test_bot()?.with_pages(pages);
+        let bot = test_bot()?.with_settings(cfg, w).with_pages(pages);
         bot.install(&c)?;
         let (reply, _) = tap(&bot, &mut c, 1, 7, "/check")?.unwrap();
         assert!(reply.contains("\n全面检查\n结论："), "{reply}");
@@ -2389,6 +2586,11 @@ mod tests {
             reply.contains("【今天】还没有下单的场次") && reply.contains("【昨天】没有下单的场次")
         );
         assert!(fit(&reply) == reply);
+        let (reply, _) = tap(&bot, &mut c, 6, 7, "/rank")?.unwrap();
+        assert!(reply.contains("\n钱包表现排行"), "{reply}");
+        assert!(fit(&reply) == reply);
+        let (reply, _) = tap(&bot, &mut c, 7, 7, "/wallet")?.unwrap();
+        assert!(reply.contains("用法：/wallet"), "{reply}");
         Ok(())
     }
 
@@ -2563,5 +2765,142 @@ mod tests {
             assert!(units(&cut) <= MESSAGE_UNITS);
         }
         assert!(CUT.contains("已截断"));
+    }
+
+    #[test]
+    fn batch_follow_refuses_when_confirmation_text_would_be_truncated() -> Result<()> {
+        let mut c = db::memory()?;
+        let (bot, cfg, w) = follow_bot(&c)?;
+        let before = follow::list(&c, &cfg, &w)?.len();
+        // 50 addresses each with a 32-character note exceeds Telegram's 4000-unit message limit.
+        let note = "备".repeat(32);
+        let batch = (1..=50_u32)
+            .map(|n| format!("0x{n:040x} {note}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (reply, keys) = dm(&bot, &mut c, 1, 7, &format!("/follow {batch}"))?.unwrap();
+        assert!(
+            reply.contains("超过 Telegram 单条消息上限") && reply.contains("没有保存任何改动"),
+            "{reply}"
+        );
+        // Must not enter confirmation state or offer a confirm button.
+        assert!(!keys.iter().any(|k| k.starts_with("确认跟单")));
+        let waiting = format!("{}:confirm:7:7", bot.scope);
+        assert!(db::get::<(String, i64)>(&c, &waiting)?.is_none());
+        assert_eq!(follow::list(&c, &cfg, &w)?.len(), before);
+        Ok(())
+    }
+
+    #[test]
+    fn follow_confirmation_buttons_cannot_cross_confirm_or_overwrite_concurrent_edits() -> Result<()>
+    {
+        let mut c = db::memory()?;
+        let (bot, cfg, w) = follow_bot(&c)?;
+        let a = "0x00000000000000000000000000000000000000a1";
+        let b = "0x00000000000000000000000000000000000000b2";
+        // User submits request A (msg #2), then before confirming submits request B (msg #3).
+        let (_, keys_a) = dm(&bot, &mut c, 2, 7, &format!("/follow {a}"))?.unwrap();
+        assert_eq!(keys_a, ["确认跟单 #2", "取消"]);
+        let (_, keys_b) = dm(&bot, &mut c, 3, 7, &format!("/follow {b}"))?.unwrap();
+        assert_eq!(keys_b, ["确认跟单 #3", "取消"]);
+        // Tapping A's stale button must NOT confirm B!
+        let (reply, _) = dm(&bot, &mut c, 4, 7, &keys_a[0])?.unwrap();
+        assert!(reply.contains("没有保存"), "{reply}");
+        assert_eq!(follow::has(&c, a)?, Some(false));
+        assert_eq!(follow::has(&c, b)?, Some(false));
+
+        // Bare "确认跟单" without the unique request code also refuses.
+        let (_, keys_b2) = dm(&bot, &mut c, 5, 7, &format!("/follow {b}"))?.unwrap();
+        assert_eq!(keys_b2, ["确认跟单 #5", "取消"]);
+        let (reply, _) = dm(&bot, &mut c, 6, 7, "确认跟单")?.unwrap();
+        assert!(reply.contains("没有保存"), "{reply}");
+        assert_eq!(follow::has(&c, b)?, Some(false));
+
+        // Concurrent edit via web console between Telegram check and confirm is refused.
+        let (_, keys_c) = dm(&bot, &mut c, 7, 7, &format!("/follow {a}"))?.unwrap();
+        let existing = w.signals().into_iter().next().unwrap();
+        follow::change(
+            &c,
+            &cfg,
+            &w,
+            &[Item {
+                address: existing.clone(),
+                follow: false,
+                name: String::new(),
+            }],
+            By::Web,
+            now(),
+        )?;
+        let (reply, _) = dm(&bot, &mut c, 8, 7, &keys_c[0])?.unwrap();
+        assert!(
+            reply.contains("没有保存：") && reply.contains("其他窗口或设备修改"),
+            "{reply}"
+        );
+        assert_eq!(follow::has(&c, a)?, Some(false));
+        assert_eq!(follow::has(&c, &existing)?, Some(false));
+
+        // Fresh check + matching unique button succeeds cleanly.
+        let (_, keys_ok) = dm(&bot, &mut c, 9, 7, &format!("/follow {b}"))?.unwrap();
+        let (reply, _) = dm(&bot, &mut c, 10, 7, &keys_ok[0])?.unwrap();
+        assert!(reply.contains("已保存"), "{reply}");
+        assert_eq!(follow::has(&c, b)?, Some(true));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn long_read_only_messages_are_split_into_complete_pages() -> Result<()> {
+        let mut c = db::memory()?;
+        let mut bot = test_bot()?;
+        bot.chats = vec![42];
+        // Build a long `/list`-style reply (90 addresses * ~55 chars > 4000 UTF-16 units).
+        let lines = (1..=90_u32)
+            .map(|n| format!("用户{n:02} 0x{n:040x} · 最近投注 08:15"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let pages = split_pages(&lines);
+        assert_eq!(pages.len(), 2);
+        assert!(
+            pages
+                .iter()
+                .all(|p| p.encode_utf16().count() <= MESSAGE_UNITS)
+        );
+        assert!(pages[0].ends_with("\n（第 1/2 页）"));
+        assert!(pages[1].ends_with("\n（第 2/2 页）"));
+        // Every single line from 01 to 90 survives across the pages.
+        let combined = pages.join("\n");
+        for n in 1..=90_u32 {
+            assert!(combined.contains(&format!("0x{n:040x}")), "missing {n}");
+        }
+
+        // Sending via bot.send delivers both pages and attaches the keyboard only to the last page.
+        let ok = (200, json!({"ok":true,"result":{"message_id":1}}));
+        let (base, task) = server(vec![ok.clone(), ok]).await?;
+        bot.base = base;
+        bot.install(&c)?;
+        let alert_id = format!("{}:42:10", bot.scope);
+        db::emit(&c, &alert_id, "机器人状态", 0, &lines)?;
+        assert!(bot.deliver(&mut c).await?);
+        let sent = task.await?;
+        assert_eq!(sent.len(), 2);
+        assert!(sent[0].get("reply_markup").is_none());
+        assert!(sent[1].get("reply_markup").is_some());
+        assert!(sent[0]["text"].as_str().unwrap().contains("（第 1/2 页）"));
+        assert!(sent[1]["text"].as_str().unwrap().contains("（第 2/2 页）"));
+        Ok(())
+    }
+
+    #[test]
+    fn wallet_command_returns_single_wallet_details() -> Result<()> {
+        let mut c = db::memory()?;
+        let (bot, _cfg, w) = follow_bot(&c)?;
+        let leader = w.signals().into_iter().next().unwrap();
+        let (reply, _) = dm(&bot, &mut c, 1, 7, &format!("/wallet {}", &leader[..10]))?.unwrap();
+        assert!(
+            reply.contains("钱包详情：") && reply.contains(&leader) && reply.contains("【战绩】"),
+            "{reply}"
+        );
+        let (usage, _) = dm(&bot, &mut c, 2, 7, "/wallet")?.unwrap();
+        assert!(usage.contains("用法：/wallet"), "{usage}");
+        Ok(())
     }
 }

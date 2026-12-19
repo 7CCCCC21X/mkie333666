@@ -52,6 +52,9 @@
     <section id="tab-overview" class="tab" role="tabpanel" aria-labelledby="t-overview">
       <div class="kpis">
         <div class="tile"><div class="label">策略现金</div><div class="value" id="k-cash">—</div><div class="sub" id="k-cash-sub"></div></div>
+        <div class="tile"><div class="label">今日净盈亏</div><div class="value" id="k-pnl-today">—</div><div class="sub" id="k-pnl-today-sub"></div></div>
+        <div class="tile"><div class="label">累计收益</div><div class="value" id="k-pnl-all">—</div><div class="sub" id="k-pnl-all-sub"></div></div>
+        <div class="tile"><div class="label">最大回撤</div><div class="value" id="k-dd">—</div><div class="sub" id="k-dd-sub"></div></div>
         <div class="tile"><div class="label">今日已实现亏损</div><div class="value" id="k-loss">—</div><div class="sub" id="k-loss-sub"></div></div>
         <div class="tile"><div class="label">持仓市场</div><div class="value" id="k-open">—</div><div class="sub" id="k-open-sub"></div></div>
         <div class="tile"><div class="label">策略订单</div><div class="value" id="k-orders">—</div><div class="sub" id="k-orders-sub"></div></div>
@@ -63,6 +66,27 @@
           <div class="meter-fill" id="risk-fill"></div>
         </div>
         <p class="meter-text" id="risk-text"></p>
+      </div>
+
+      <div class="grid2">
+        <div class="card">
+          <div class="card-head">
+            <h2>资金收益曲线</h2>
+            <span id="o-curve-sub" class="muted small"></span>
+          </div>
+          <div id="o-curve" class="chart-wrap"></div>
+        </div>
+        <div class="card flush">
+          <div class="card-head pad">
+            <h2>跟单钱包表现排行</h2>
+            <div class="seg" role="group" aria-label="排行时段">
+              <button type="button" class="mini" data-rank="h24" aria-pressed="false">24 小时</button>
+              <button type="button" class="mini" data-rank="d7" aria-pressed="false">7 天</button>
+              <button type="button" class="mini primary" data-rank="all" aria-pressed="true">全部</button>
+            </div>
+          </div>
+          <div id="o-rank" class="scroll"></div>
+        </div>
       </div>
 
       <div class="grid2">
@@ -148,6 +172,8 @@
     <section id="tab-decisions" class="tab" role="tabpanel" aria-labelledby="t-decisions" hidden>
       <div class="filters">
         <label>原因 <select id="d-reason"><option value="">全部</option></select></label>
+        <label>搜索 <input id="d-search" type="search" placeholder="用户名 / 地址 / 市场" spellcheck="false"></label>
+        <label class="check"><input id="d-missed" type="checkbox"> 只看未买上</label>
         <label class="check"><input id="d-history" type="checkbox"> 隐藏历史补账</label>
         <span id="d-count" class="muted small"></span>
       </div>
@@ -168,6 +194,7 @@
     <section id="tab-review" class="tab" role="tabpanel" aria-labelledby="t-review" hidden>
       <div class="filters">
         <label>日期（北京时间） <select id="v-day"></select></label>
+        <label>跟单对象 <select id="v-leader"><option value="">全部钱包</option></select></label>
         <span id="v-sub" class="muted small"></span>
       </div>
       <div class="card">
@@ -178,7 +205,12 @@
         <div class="tile"><div class="label">当天盈亏</div><div class="value" id="v-pnl">—</div><div class="sub" id="v-pnl-sub"></div></div>
         <div class="tile"><div class="label">胜率</div><div class="value" id="v-rate">—</div><div class="sub" id="v-rate-sub"></div></div>
         <div class="tile"><div class="label">下单场次</div><div class="value" id="v-rounds">—</div><div class="sub" id="v-rounds-sub"></div></div>
+        <div class="tile"><div class="label">最大回撤 / 连亏</div><div class="value" id="v-dd">—</div><div class="sub" id="v-dd-sub"></div></div>
         <div class="tile"><div class="label">出块到下单（中位数）</div><div class="value" id="v-delay">—</div><div class="sub" id="v-delay-sub"></div></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>累计收益曲线</h2><span id="v-curve-sub" class="muted small"></span></div>
+        <div id="v-curve" class="chart-wrap"></div>
       </div>
       <div class="card flush">
         <div class="card-head pad"><h2>每一期</h2><span class="muted small">新的在上。盈亏 = 卖出所得 + 结算可兑付 − 买入花费</span></div>
@@ -212,7 +244,16 @@
     </section>
 
     <section id="tab-alerts" class="tab" role="tabpanel" aria-labelledby="t-alerts" hidden>
-      <p class="muted small">最新 100 条提醒，与 Telegram 收到的内容相同。</p>
+      <div class="filters">
+        <label>分类 <select id="a-filter">
+          <option value="">全部</option>
+          <option value="risk">高风险与冻结</option>
+          <option value="missed">未买上</option>
+          <option value="trade">跟单与订单</option>
+          <option value="follow">跟单名单与资金</option>
+        </select></label>
+        <span id="a-count" class="muted small">最新 100 条提醒，与 Telegram 收到的内容相同。</span>
+      </div>
       <ol id="alerts" class="alerts"></ol>
     </section>
 
@@ -229,7 +270,14 @@
         </div>
       </div>
       <div class="card flush">
-        <div class="card-head pad"><h2>观察账号</h2><span id="w-follow" class="muted small"></span></div>
+        <div class="card-head pad">
+          <h2>观察账号</h2>
+          <div class="filters compact">
+            <input id="w-search" type="search" placeholder="搜名称或地址" spellcheck="false" aria-label="搜名称或地址">
+            <label class="check"><input id="w-only-follow" type="checkbox"> 仅看跟单中</label>
+            <span id="w-follow" class="muted small"></span>
+          </div>
+        </div>
         <div id="w-accounts" class="scroll"></div>
       </div>
       <div class="card flush">

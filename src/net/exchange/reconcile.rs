@@ -563,22 +563,33 @@ impl Exchange {
             && rests(attempted, job.submission.locked_until, now())
         {
             // A resting MARKET is unexpected even while running. Never cancel unrelated orders.
+            // Pause opening before attempting cancel, and only record cancel_requested once the
+            // venue accepts the cancel so a network error is retried on the next poll.
             let key = format!("job:{hash}");
-            let cancel = net
+            let need_cancel = net
                 .db
                 .atomic(move |c| {
-                    let mut sub = db::get::<Submission>(c, &key)?.context("无原始意图")?;
+                    let sub = db::get::<Submission>(c, &key)?.context("无原始意图")?;
                     if sub.cancel_requested {
                         return Ok(false);
                     }
-                    sub.cancel_requested = true;
-                    db::put(c, &key, &sub)?;
                     db::pause(c, &key, "保护性市价单仍在挂单，已请求移除并继续核对")?;
                     Ok(true)
                 })
                 .await?;
-            if cancel {
+            if need_cancel {
                 self.api.cancel_owned(&job.submission.plan).await?;
+                let key = format!("job:{hash}");
+                net.db
+                    .atomic(move |c| {
+                        let mut sub = db::get::<Submission>(c, &key)?.context("无原始意图")?;
+                        if !sub.cancel_requested {
+                            sub.cancel_requested = true;
+                            db::put(c, &key, &sub)?;
+                        }
+                        Ok(())
+                    })
+                    .await?;
             }
         }
         let r = self.evidence(net, job).await?;

@@ -501,6 +501,12 @@ fn follow_list_and_watch_report_show_recent_bet_time() -> Result<()> {
         "{d_line}"
     );
     assert!(e_line.ends_with("最近投注 暂无"), "{e_line}");
+    // Lines are ordered by most recent bet descending: b (T-30s) -> a (T-60s) -> d (T-1d) -> e (none).
+    let pos_of = |addr: &str| reply.lines().position(|l| l.contains(addr)).unwrap();
+    assert!(
+        pos_of(&b) < pos_of(&a) && pos_of(&a) < pos_of(&d) && pos_of(&d) < pos_of(&e),
+        "expected b -> a -> d -> e order:\n{reply}"
+    );
     let view = crate::report::watch(&c, &cfg, &w)?;
     let accounts = view["accounts"].as_array().context("accounts")?;
     let find = |addr: &str| accounts.iter().find(|x| x["address"] == addr).unwrap();

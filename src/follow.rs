@@ -798,8 +798,8 @@ pub fn lines(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Vec<String>>
         })
         .collect())
 }
-/// The follow list for a Telegram reply: each account with its name and recent bet time,
-/// then how to change it.
+/// The follow list for a Telegram reply: each account with its name and recent bet time
+/// sorted from most recently active to oldest (accounts without trades last), then how to change it.
 pub fn text(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<String> {
     text_at(c, cfg, w, now())
 }
@@ -814,17 +814,23 @@ fn text_at(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<String
                 .get(&a)
                 .map(|x| clip(&x.name, NAME))
                 .unwrap_or_default();
-            (name.is_empty(), name, a)
+            let last_ms = bets.get(&a).and_then(LastBet::latest).map(|(ms, _)| ms);
+            (last_ms, name.is_empty(), name, a)
         })
         .collect::<Vec<_>>();
-    named.sort();
+    named.sort_by(|x, y| {
+        y.0.cmp(&x.0)
+            .then_with(|| x.1.cmp(&y.1))
+            .then_with(|| x.2.cmp(&y.2))
+            .then_with(|| x.3.cmp(&y.3))
+    });
     let mode = if db::flag(c, "live")? {
         "实盘跟单"
     } else {
         "模拟跟单"
     };
     let mut s = format!("跟单名单：{} 个账号，{mode}\n", named.len());
-    for (_, name, a) in named {
+    for (_, _, name, a) in named {
         let recent = format_bet_time(t, bets.get(&a));
         if name.is_empty() {
             s.push_str(&format!("{a} · 最近投注 {recent}\n"));

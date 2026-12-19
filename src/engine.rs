@@ -95,6 +95,7 @@ pub struct Decision {
     pub intent: Option<String>,
     pub submit_us: Option<i64>,
     pub fill_us: Option<i64>,
+    pub note: Option<String>,
 }
 impl Decision {
     fn skip(reason: &'static str) -> Self {
@@ -103,6 +104,16 @@ impl Decision {
             intent: None,
             submit_us: None,
             fill_us: None,
+            note: None,
+        }
+    }
+    fn skip_note(reason: &'static str, note: String) -> Self {
+        Self {
+            reason,
+            intent: None,
+            submit_us: None,
+            fill_us: None,
+            note: Some(note),
         }
     }
 }
@@ -313,13 +324,24 @@ impl Engine {
         o: Observation<'_>,
         raw: &impl Serialize,
     ) -> Result<Decision> {
+        let why = o.history.then_some("确认日志补录");
+        self.ingest_with_note(c, o, raw, why)
+    }
+
+    pub fn ingest_with_note(
+        &self,
+        c: &Connection,
+        o: Observation<'_>,
+        raw: &impl Serialize,
+        history_why: Option<&str>,
+    ) -> Result<Decision> {
         let start = Instant::now();
         let f = o.fill;
         if !db::raw(c, "chain", &f.id, o.observed, raw)? {
             return Ok(Decision::skip("重复"));
         }
         matches::chain(c, f, o.now + self.cfg.reconcile_ms)?;
-        self.evaluate(c, o, start)
+        self.evaluate(c, o, start, history_why)
     }
 
     /// Consume one contiguous burst of a sell order, or a single immediate buy.
@@ -334,11 +356,26 @@ impl Engine {
         time: i64,
         history: bool,
     ) -> Result<Decision> {
+        let why = history.then_some("确认日志补录");
+        self.ingest_burst_reason(c, market, book, rows, time, history, why)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_burst_reason<T: Serialize>(
+        &self,
+        c: &Connection,
+        market: &Market,
+        book: Option<&Book>,
+        rows: &[(Fill, T, i64)],
+        time: i64,
+        history: bool,
+        history_why: Option<&str>,
+    ) -> Result<Decision> {
         let [(first, raw, observed), ..] = rows else {
             return Ok(Decision::skip("空批次"));
         };
         if rows.len() == 1 {
-            return self.ingest(
+            return self.ingest_with_note(
                 c,
                 Observation {
                     fill: first,
@@ -349,6 +386,7 @@ impl Engine {
                     history,
                 },
                 raw,
+                history_why,
             );
         }
         let start = Instant::now();
@@ -413,9 +451,16 @@ impl Engine {
                 history,
             },
             start,
+            history_why,
         )
     }
-    fn evaluate(&self, c: &Connection, o: Observation<'_>, start: Instant) -> Result<Decision> {
+    fn evaluate(
+        &self,
+        c: &Connection,
+        o: Observation<'_>,
+        start: Instant,
+        history_why: Option<&str>,
+    ) -> Result<Decision> {
         let f = o.fill;
         #[cfg(feature = "exchange")]
         let live = self.exchange.is_some();
@@ -426,7 +471,7 @@ impl Engine {
             f.market == o.market.id && f.qty > ZERO && f.cash > ZERO,
             "成交或市场 ID 无效"
         );
-        let decision = self.decide(c, &o)?;
+        let decision = self.decide(c, &o, history_why)?;
         let elapsed = start.elapsed().as_micros() as i64;
         let decision_us =
             elapsed - decision.submit_us.unwrap_or_default() - decision.fill_us.unwrap_or_default();
@@ -447,6 +492,10 @@ impl Engine {
                 decision.fill_us,
                 decision.intent
             ])?;
+        if let Some(ref detail) = decision.note {
+            c.prepare_cached("INSERT OR REPLACE INTO decision_notes VALUES(?,?)")?
+                .execute(params![f.id, detail])?;
+        }
         if !o.history && !self.cfg.own.contains(&f.wallet) && !self.cfg.blocked.contains(&f.wallet)
         {
             let first = format!("first:{}", f.wallet);
@@ -461,7 +510,10 @@ impl Engine {
                 && is_missed_buy_trigger(decision.reason);
             let skip = decision.intent.is_none()
                 && self.cfg.telegram_notify_skips
-                && !matches!(decision.reason, "未首次跨线" | "被动买入" | "仅观察");
+                && !matches!(
+                    decision.reason,
+                    "未首次跨线" | "本波已触发过" | "被动买入" | "仅观察"
+                );
             if is_first || trade || missed || skip {
                 let context =
                     db::get::<String>(c, &format!("context:{}", f.wallet))?.unwrap_or_default();
@@ -506,8 +558,14 @@ impl Engine {
                     (format!("decision:{}", f.id), "跳过")
                 };
                 let outcome = if decision.intent.is_none() && missed {
-                    let plain = crate::check::explain(decision.reason, &self.cfg);
-                    format!("未买上：{}", plain.trim_start_matches("没跟："))
+                    let eff_cfg = Risk::config(c, &self.cfg).unwrap_or_else(|_| self.cfg.clone());
+                    let plain = crate::check::explain(decision.reason, &eff_cfg);
+                    match &decision.note {
+                        Some(note) if !note.is_empty() => {
+                            format!("未买上：{}（{note}）", plain.trim_start_matches("没跟："))
+                        }
+                        _ => format!("未买上：{}", plain.trim_start_matches("没跟：")),
+                    }
                 } else if extra.is_empty() {
                     decision.reason.to_owned()
                 } else {
@@ -533,7 +591,12 @@ impl Engine {
         }
         Ok(decision)
     }
-    fn decide(&self, c: &Connection, o: &Observation<'_>) -> Result<Decision> {
+    fn decide(
+        &self,
+        c: &Connection,
+        o: &Observation<'_>,
+        history_why: Option<&str>,
+    ) -> Result<Decision> {
         let cfg = &self.cfg;
         let (f, m, time) = (o.fill, o.market, o.now);
         let key = format!("target:{}:{}", m.id, f.wallet);
@@ -589,6 +652,13 @@ impl Engine {
         };
         let follows = pending_entry
             || held.is_some_and(|p| p.leader == f.wallet && p.dir == f.dir && p.qty >= MIN_SHARES);
+        // The list in force decides whom to follow into a position. Also captured for
+        // historical backfill records so later `/unfollow` never erases past backfill stats.
+        let listed = match follow::has(c, &f.wallet)? {
+            Some(listed) => listed,
+            None => self.configured.contains(&f.wallet),
+        } && !cfg.own.contains(&f.wallet)
+            && !cfg.blocked.contains(&f.wallet);
         if o.history {
             if f.side == Side::Sell && follows {
                 db::pause(
@@ -597,17 +667,19 @@ impl Engine {
                     &format!("补漏发现卖出，需核对市场 {} 的退出", m.id),
                 )?;
             }
-            return Ok(Decision::skip("历史补账"));
+            let cause = history_why.unwrap_or("历史补账");
+            let role = if listed { "跟单中" } else { "仅观察" };
+            let flow = match (f.side, f.taker) {
+                (Side::Buy, true) => "主动买",
+                (Side::Sell, true) => "主动卖",
+                (_, false) => "被动挂单",
+            };
+            return Ok(Decision::skip_note(
+                "历史补账",
+                format!("{cause}｜{role}｜{flow} {} U", short(f.cash)),
+            ));
         }
-        // The list in force decides whom to follow into a position. The console can change
-        // it at any time. A position already opened after an account that has since left
-        // the list still follows its exit.
         let exits_ours = f.side == Side::Sell && follows;
-        let listed = match follow::has(c, &f.wallet)? {
-            Some(listed) => listed,
-            None => self.configured.contains(&f.wallet),
-        } && !cfg.own.contains(&f.wallet)
-            && !cfg.blocked.contains(&f.wallet);
         if !(listed || exits_ours) {
             return Ok(Decision::skip("仅观察"));
         }
@@ -644,9 +716,15 @@ impl Engine {
             if !f.taker {
                 return Ok(Decision::skip("被动买入"));
             }
+            // Live-editable risk parameters (including trigger, window, maxPrice, streaks).
+            let risk = Risk::load(c, cfg)?;
+            let eff_trigger = risk.effective_trigger(cfg);
+            let eff_window_ms = risk.effective_window_ms(cfg);
+            let eff_max_price = risk.effective_max_price(cfg);
+
             let wk = format!("win:{key}:{}", f.dir);
             let mut win = db::get::<Vec<Point>>(c, &wk)?.unwrap_or_default();
-            win.retain(|x| x.time > f.time - cfg.window_ms && x.time <= f.time);
+            win.retain(|x| x.time > f.time - eff_window_ms && x.time <= f.time);
             let previous = win.iter().try_fold(ZERO, |n, r| n.plus(r.cash))?;
             let total = previous.plus(f.cash)?;
             // One order arrives as many logs and block times only have whole seconds.
@@ -663,8 +741,26 @@ impl Engine {
                 });
             }
             db::put(c, &wk, &win)?;
-            if total < cfg.trigger || previous >= cfg.trigger {
-                return Ok(Decision::skip("未首次跨线"));
+            if previous >= eff_trigger {
+                return Ok(Decision::skip_note(
+                    "本波已触发过",
+                    format!(
+                        "{} 秒累计 {} U，本波已触发过",
+                        eff_window_ms / 1000,
+                        short(total)
+                    ),
+                ));
+            }
+            if total < eff_trigger {
+                return Ok(Decision::skip_note(
+                    "未首次跨线",
+                    format!(
+                        "{} 秒累计主动买 {} / {} U",
+                        eff_window_ms / 1000,
+                        short(total),
+                        short(eff_trigger)
+                    ),
+                ));
             }
             let qty = win.iter().try_fold(ZERO, |n, r| n.plus(r.qty))?;
             let vwap = total.ratio(ONE, qty)?;
@@ -703,8 +799,19 @@ impl Engine {
             if votes.len() < cfg.confirmations {
                 return Ok(Decision::skip("等待同向确认"));
             }
-            // The console can change these at any time. Few fills get this far.
-            let risk = Risk::load(c, cfg)?;
+            // Per-wallet streak cooldown and independent wallet risk limits.
+            let rules = crate::risk::wallet_rules(c)?;
+            let rule = rules.get(&f.wallet);
+            let streaks = crate::risk::StreakState::load(c, time)?;
+            if let Some(&until) = streaks.wallet_cooldown.get(&f.wallet)
+                && until > time
+            {
+                let cnt = streaks.wallet_losses.get(&f.wallet).copied().unwrap_or(0);
+                return Ok(Decision::skip_note(
+                    "钱包连亏冷却中",
+                    format!("连亏 {cnt} 期，冷却至 {}", clock(until)),
+                ));
+            }
             portfolio = Portfolio::load(c, cfg, time)?;
             let existing = portfolio.positions.get(&m.id);
             if let Some(p) = existing {
@@ -715,11 +822,33 @@ impl Engine {
                     return Ok(Decision::skip("旧仓未确认平仓"));
                 }
             }
-            let budget = risk.budget(total)?;
-            if !portfolio.can_open(&risk, &m.id, budget)? {
-                return Ok(Decision::skip("资金或风控限额"));
+            let budget = match rule.and_then(|r| r.fixed) {
+                Some(fixed) => fixed.min(risk.max_order),
+                None => risk.budget(total)?,
+            };
+            if let Some(cap) = rule.and_then(|r| r.daily_loss) {
+                let today_loss = streaks
+                    .wallet_daily_loss
+                    .get(&f.wallet)
+                    .copied()
+                    .unwrap_or(ZERO);
+                if today_loss.plus(budget)? > cap {
+                    return Ok(Decision::skip_note(
+                        "单钱包日亏损已满",
+                        format!(
+                            "该钱包今日已亏 {} U + {} U 超过独立上限 {} U",
+                            short(today_loss),
+                            short(budget),
+                            short(cap)
+                        ),
+                    ));
+                }
             }
-            let limit = cfg.max_price.min(vwap.plus(cfg.chase)?);
+            if let Some((reason, detail)) = portfolio.check_open(&risk, &m.id, budget)? {
+                return Ok(Decision::skip_note(reason, detail));
+            }
+            let wallet_max_price = rule.and_then(|r| r.max_price).unwrap_or(eff_max_price);
+            let limit = wallet_max_price.min(vwap.plus(cfg.chase)?);
             (existing, budget, limit, vwap)
         } else {
             let Some(p) = held.filter(|_| follows) else {
@@ -767,7 +896,21 @@ impl Engine {
             if !buy && target.get(f.dir) < m.leftover() {
                 db::pause(c, &f.id, "目标已经平仓，本策略未能退出")?;
             }
-            return Ok(Decision::skip("深度、限价或起订量"));
+            let note = if buy {
+                if q.qty == ZERO {
+                    format!("限价 {}，目标均价 {}", price(limit), price(vwap))
+                } else {
+                    format!(
+                        "限价 {} 下仅凑齐 {} / {} U",
+                        price(limit),
+                        short(q.cash),
+                        short(budget)
+                    )
+                }
+            } else {
+                format!("卖出底价 {}，可卖 {} 份", price(limit), short(q.qty))
+            };
+            return Ok(Decision::skip_note("深度、限价或起订量", note));
         }
         let seq = existing.map_or(1, |p| p.seq + 1);
         let intent = Intent::plan(f, seq, budget, limit, vwap, q);
@@ -785,6 +928,7 @@ impl Engine {
                 intent: Some(i.hash),
                 submit_us: None,
                 fill_us: None,
+                note: None,
             });
         }
         let started = Instant::now();
@@ -804,6 +948,7 @@ impl Engine {
             intent: Some(intent.hash),
             submit_us: Some(submission),
             fill_us: Some(confirm.elapsed().as_micros() as i64),
+            note: None,
         })
     }
 }
@@ -816,6 +961,15 @@ fn is_missed_buy_trigger(reason: &str) -> bool {
         reason,
         "深度、限价或起订量"
             | "资金或风控限额"
+            | "钱包余额不足"
+            | "策略现金不足"
+            | "单笔金额超限"
+            | "单场累计已满"
+            | "同时持仓已满"
+            | "当日亏损额度不足"
+            | "下单金额为 0"
+            | "钱包连亏冷却中"
+            | "单钱包日亏损已满"
             | "执行钱包未就绪或签名保护不满足"
             | "盘口过期"
             | "已暂停开仓"

@@ -159,6 +159,36 @@
               <span class="field"><input id="f-loss" inputmode="decimal" spellcheck="false" aria-describedby="h-loss"><span class="unit">U</span></span>
               <span class="hint" id="h-loss">北京时间当日已实现亏损 + 持仓成本 + 新的一单，不超过这个数</span>
             </div>
+            <div class="field-row">
+              <label for="f-max-price">最高买价</label>
+              <span class="field"><input id="f-max-price" inputmode="decimal" spellcheck="false" aria-describedby="h-max-price"></span>
+              <span class="hint" id="h-max-price">0 到 1 之间（例如 0.85），限制高价低赔率追单</span>
+            </div>
+            <div class="field-row">
+              <label for="f-trigger">触发门槛</label>
+              <span class="field"><input id="f-trigger" inputmode="decimal" spellcheck="false" aria-describedby="h-trigger"><span class="unit">U</span></span>
+              <span class="hint" id="h-trigger">目标钱包在触发窗口内主动买入满这个金额才跟单</span>
+            </div>
+            <div class="field-row">
+              <label for="f-window-sec">触发窗口</label>
+              <span class="field"><input id="f-window-sec" inputmode="numeric" spellcheck="false" aria-describedby="h-window-sec"><span class="unit">秒</span></span>
+              <span class="hint" id="h-window-sec">1 到 299 秒，默认 3 秒</span>
+            </div>
+            <div class="field-row">
+              <label for="f-max-loss-streak">全局连亏暂停</label>
+              <span class="field"><input id="f-max-loss-streak" inputmode="numeric" spellcheck="false" aria-describedby="h-max-loss-streak"><span class="unit">期</span></span>
+              <span class="hint" id="h-max-loss-streak">连续结算亏损满此期数后自动暂停新开仓（0 为关闭）</span>
+            </div>
+            <div class="field-row">
+              <label for="f-wallet-loss-streak">单钱包连亏冷却</label>
+              <span class="field"><input id="f-wallet-loss-streak" inputmode="numeric" spellcheck="false" aria-describedby="h-wallet-loss-streak"><span class="unit">期</span></span>
+              <span class="hint" id="h-wallet-loss-streak">同一跟单对象连亏满此期数后仅暂停该钱包（0 为关闭）</span>
+            </div>
+            <div class="field-row">
+              <label for="f-wallet-cooldown-mins">单钱包冷却时间</label>
+              <span class="field"><input id="f-wallet-cooldown-mins" inputmode="numeric" spellcheck="false" aria-describedby="h-wallet-cooldown-mins"><span class="unit">分钟</span></span>
+              <span class="hint" id="h-wallet-cooldown-mins">触发单钱包连亏后冷却时长（0 为默认 30 分钟，冷却期仍跟卖）</span>
+            </div>
             <p id="limits-error" class="error" role="alert" hidden></p>
             <div class="form-actions">
               <button id="limits-cancel" type="button">取消</button>
@@ -229,6 +259,10 @@
           <div class="card-head pad"><h2>按跟单对象</h2><span id="v-overall-sub" class="muted small">全部</span></div>
           <div id="v-overall" class="scroll"></div>
         </div>
+      </div>
+      <div class="card flush">
+        <div class="card-head pad"><h2>按买入价格区间</h2><span id="v-bands-sub" class="muted small">全部已结算场次，帮助判断高价追单的盈亏比</span></div>
+        <div id="v-bands" class="scroll"></div>
       </div>
       <div class="card">
         <h2>没跟的原因</h2>
@@ -351,6 +385,38 @@
     <button id="confirm-cancel" type="button" class="ghost">取消</button>
     <button id="confirm-ok" type="button" class="primary">确认</button>
   </div>
+</dialog>
+<dialog id="rule-dialog" aria-labelledby="rule-title">
+  <form id="rule-form" class="limits-form" autocomplete="off" novalidate>
+    <h2 id="rule-title">单钱包独立风控</h2>
+    <p id="rule-sub" class="muted small"></p>
+    <div class="field-row">
+      <label for="wr-fixed">每单固定金额</label>
+      <span class="field"><input id="wr-fixed" inputmode="decimal" spellcheck="false" placeholder="留空沿用全局"><span class="unit">U</span></span>
+    </div>
+    <div class="field-row">
+      <label for="wr-max-price">最高买价</label>
+      <span class="field"><input id="wr-max-price" inputmode="decimal" spellcheck="false" placeholder="留空沿用全局"></span>
+    </div>
+    <div class="field-row">
+      <label for="wr-daily-loss">单钱包日亏损上限</label>
+      <span class="field"><input id="wr-daily-loss" inputmode="decimal" spellcheck="false" placeholder="留空沿用全局"><span class="unit">U</span></span>
+    </div>
+    <div class="field-row">
+      <label for="wr-loss-streak">连亏冷却期数</label>
+      <span class="field"><input id="wr-loss-streak" inputmode="numeric" spellcheck="false" placeholder="留空沿用全局，0 关闭"><span class="unit">期</span></span>
+    </div>
+    <div class="field-row">
+      <label for="wr-cooldown-mins">冷却时长</label>
+      <span class="field"><input id="wr-cooldown-mins" inputmode="numeric" spellcheck="false" placeholder="留空沿用全局"><span class="unit">分钟</span></span>
+    </div>
+    <p id="rule-error" class="error" role="alert" hidden></p>
+    <div class="dialog-actions">
+      <button id="rule-clear" type="button" class="ghost">恢复默认</button>
+      <button id="rule-cancel" type="button" class="ghost">取消</button>
+      <button id="rule-save" type="submit" class="primary">保存</button>
+    </div>
+  </form>
 </dialog>
 <div id="tooltip" class="tooltip" role="tooltip" hidden></div>
 </body>

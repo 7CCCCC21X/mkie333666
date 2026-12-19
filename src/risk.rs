@@ -10,13 +10,13 @@ use crate::{
     config::Config,
     db,
     orders::Portfolio,
-    units::{Amount, ONE, ZERO},
+    units::{Amount, ONE, ZERO, beijing_day, clock, short},
 };
 use anyhow::{Result, bail};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 
 /// The limits in force.
 const IN_FORCE: &str = "risk";
@@ -24,16 +24,26 @@ const IN_FORCE: &str = "risk";
 const CONFIGURED: &str = "risk_file";
 /// The capital the strategy's cash was last set to.
 const CAPITAL: &str = "capital";
+/// Per-wallet independent risk overrides.
+const WALLET_RULES: &str = "wallet_rules";
+/// Runtime consecutive-loss and per-wallet daily loss tracker.
+const STREAK_STATE: &str = "streak_state";
 /// Typing errors stop here. A real allotment is far smaller.
 const MOST: u128 = 1_000_000;
 const MOST_MARKETS: usize = 100;
+const MOST_STREAK: u32 = 20;
+const MOST_COOLDOWN_MINS: u32 = 1440;
 /// The alert kind of every change.
 pub const CHANGED: &str = "风控已修改";
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Risk {
-    /// The strategy's allotment. Its cash starts here and moves by the difference when it changes.
+    /// The strategy's allotment (paper mode only). Live mode spends directly from wallet cash.
     pub capital: Amount,
     /// The amount of every entry while `ratio` is zero.
     pub fixed: Amount,
@@ -45,6 +55,132 @@ pub struct Risk {
     pub max_markets: usize,
     /// Today's realized loss, the cost of open positions and a new entry stay within this.
     pub loss: Amount,
+    /// Optional live-editable trigger threshold (U) in `window_ms`; None inherits config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<Amount>,
+    /// Optional live-editable trigger window in ms; None inherits config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_ms: Option<i64>,
+    /// Optional live-editable max buy price (0..=1); None inherits config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_price: Option<Amount>,
+    /// Auto-pause new entries after this many consecutive settled losses globally (0 = off).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub max_loss_streak: u32,
+    /// Cool down a specific wallet after this many consecutive settled losses (0 = off).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub wallet_loss_streak: u32,
+    /// Minutes to cool down a wallet after hitting `wallet_loss_streak` (0 = default 30 min).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub wallet_cooldown_mins: u32,
+}
+
+/// Optional per-wallet independent risk overrides. Unset fields inherit global limits.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WalletRule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed: Option<Amount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_price: Option<Amount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_loss: Option<Amount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loss_streak: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown_mins: Option<u32>,
+}
+impl WalletRule {
+    pub fn is_empty(&self) -> bool {
+        self.fixed.is_none()
+            && self.max_price.is_none()
+            && self.daily_loss.is_none()
+            && self.loss_streak.is_none()
+            && self.cooldown_mins.is_none()
+    }
+    pub fn problems(&self) -> Vec<String> {
+        let most = Amount(MOST * ONE.0);
+        let mut p = vec![];
+        if let Some(v) = self.fixed
+            && (v == ZERO || v > most)
+        {
+            p.push(format!("单钱包每单金额必须在 0 到 {MOST} U 之间"));
+        }
+        if let Some(v) = self.max_price
+            && (v == ZERO || v > ONE)
+        {
+            p.push("单钱包最高买价必须在 0 到 1 之间".into());
+        }
+        if let Some(v) = self.daily_loss
+            && (v == ZERO || v > most)
+        {
+            p.push(format!("单钱包日亏损上限必须在 0 到 {MOST} U 之间"));
+        }
+        if let Some(v) = self.loss_streak
+            && v > MOST_STREAK
+        {
+            p.push(format!("单钱包连亏次数上限最多 {MOST_STREAK} 次"));
+        }
+        if let Some(v) = self.cooldown_mins
+            && (v == 0 || v > MOST_COOLDOWN_MINS)
+        {
+            p.push(format!(
+                "单钱包冷却时间必须在 1 到 {MOST_COOLDOWN_MINS} 分钟之间"
+            ));
+        }
+        p
+    }
+    pub fn describe(&self) -> String {
+        let mut parts = vec![];
+        if let Some(v) = self.fixed {
+            parts.push(format!("每单 {} U", short(v)));
+        }
+        if let Some(v) = self.max_price {
+            parts.push(format!("最高买价 {v}"));
+        }
+        if let Some(v) = self.daily_loss {
+            parts.push(format!("日亏损上限 {} U", short(v)));
+        }
+        if let Some(v) = self.loss_streak {
+            parts.push(if v == 0 {
+                "关闭连亏冷却".into()
+            } else {
+                format!("连亏 {v} 期冷却")
+            });
+        }
+        if let Some(v) = self.cooldown_mins {
+            parts.push(format!("冷却 {v} 分钟"));
+        }
+        if parts.is_empty() {
+            "沿用全局风控".into()
+        } else {
+            parts.join("，")
+        }
+    }
+}
+
+/// Persisted runtime consecutive-loss streaks, per-wallet daily losses, and cooldown deadlines.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct StreakState {
+    pub day: i64,
+    pub global_losses: u32,
+    pub wallet_losses: BTreeMap<String, u32>,
+    pub wallet_daily_loss: BTreeMap<String, Amount>,
+    pub wallet_cooldown: BTreeMap<String, i64>,
+}
+impl StreakState {
+    pub fn load(c: &Connection, time: i64) -> Result<Self> {
+        let day = beijing_day(time);
+        let mut s = db::get::<Self>(c, STREAK_STATE)?.unwrap_or_default();
+        if day > s.day {
+            s.day = day;
+            s.wallet_daily_loss.clear();
+        }
+        Ok(s)
+    }
+    pub fn save(&self, c: &Connection) -> Result<()> {
+        db::put(c, STREAK_STATE, self)
+    }
 }
 
 /// A change the limits do not allow. The text is meant for the person who asked.
@@ -67,6 +203,12 @@ impl Risk {
             max_market: cfg.max_market,
             max_markets: cfg.max_markets,
             loss: cfg.loss,
+            trigger: None,
+            window_ms: None,
+            max_price: None,
+            max_loss_streak: 0,
+            wallet_loss_streak: 0,
+            wallet_cooldown_mins: 0,
         }
     }
     pub fn apply(&self, cfg: &mut Config) {
@@ -77,6 +219,36 @@ impl Risk {
         cfg.max_market = self.max_market;
         cfg.max_markets = self.max_markets;
         cfg.loss = self.loss;
+        if let Some(v) = self.trigger {
+            cfg.trigger = v;
+        }
+        if let Some(v) = self.window_ms {
+            cfg.window_ms = v;
+        }
+        if let Some(v) = self.max_price {
+            cfg.max_price = v;
+        }
+    }
+    pub fn effective_trigger(&self, cfg: &Config) -> Amount {
+        self.trigger.unwrap_or(cfg.trigger)
+    }
+    pub fn effective_window_ms(&self, cfg: &Config) -> i64 {
+        self.window_ms.unwrap_or(cfg.window_ms)
+    }
+    pub fn effective_max_price(&self, cfg: &Config) -> Amount {
+        self.max_price.unwrap_or(cfg.max_price)
+    }
+    /// Compares two configured snapshots, ignoring deprecated `capital` in live mode
+    /// and treating `None` optional overrides as equal to `cfg` defaults.
+    pub fn same_for(&self, other: &Self, cfg: &Config, live: bool) -> bool {
+        let norm = |r: &Self| Self {
+            capital: if live { ZERO } else { r.capital },
+            trigger: Some(r.effective_trigger(cfg)),
+            window_ms: Some(r.effective_window_ms(cfg)),
+            max_price: Some(r.effective_max_price(cfg)),
+            ..r.clone()
+        };
+        norm(self) == norm(other)
     }
     /// The limits in force: those in the ledger, else the configured ones.
     pub fn load(c: &Connection, cfg: &Config) -> Result<Self> {
@@ -184,6 +356,27 @@ impl Risk {
                 }
             }
         }
+        if let Some(tr) = self.trigger
+            && (tr == ZERO || tr > most)
+        {
+            p.push(format!("触发门槛必须在 0 到 {MOST} U 之间"));
+        }
+        if let Some(w) = self.window_ms
+            && !(1000..300_000).contains(&w)
+        {
+            p.push("触发窗口必须在 1 到 299 秒之间".into());
+        }
+        if let Some(mp) = self.max_price
+            && (mp == ZERO || mp > ONE)
+        {
+            p.push("最高买价必须在 0 到 1 之间（例如 0.85）".into());
+        }
+        if self.max_loss_streak > MOST_STREAK || self.wallet_loss_streak > MOST_STREAK {
+            p.push(format!("连续亏损保护次数最多 {MOST_STREAK} 次"));
+        }
+        if self.wallet_cooldown_mins > MOST_COOLDOWN_MINS {
+            p.push(format!("钱包冷却时间最多 {MOST_COOLDOWN_MINS} 分钟"));
+        }
         p
     }
     /// Whether `new` allows more money at risk anywhere.
@@ -191,6 +384,7 @@ impl Risk {
         self.raises_for(new, false)
     }
     pub fn raises_for(&self, new: &Self, live: bool) -> bool {
+        let weaker_streak = |old: u32, cur: u32| old > 0 && (cur == 0 || cur > old);
         (!live && new.capital > self.capital)
             || new.largest() > self.largest()
             || new.max_order > self.max_order
@@ -199,6 +393,11 @@ impl Risk {
             || new.loss > self.loss
             || (new.ratio > ZERO) != (self.ratio > ZERO)
             || new.ratio > self.ratio
+            || matches!((self.trigger, new.trigger), (Some(o), Some(n)) if n < o)
+            || matches!((self.window_ms, new.window_ms), (Some(o), Some(n)) if n > o)
+            || matches!((self.max_price, new.max_price), (Some(o), Some(n)) if n > o)
+            || weaker_streak(self.max_loss_streak, new.max_loss_streak)
+            || weaker_streak(self.wallet_loss_streak, new.wallet_loss_streak)
     }
     /// One line per change, old → new.
     pub fn changes(&self, new: &Self) -> Vec<String> {
@@ -241,6 +440,72 @@ impl Risk {
             ));
         }
         amount(&mut lines, "亏损上限", self.loss, new.loss);
+        if self.trigger != new.trigger
+            && let Some(n) = new.trigger
+        {
+            match self.trigger {
+                Some(o) => lines.push(format!("触发门槛：{o} → {n} U")),
+                None => lines.push(format!("触发门槛：调整为 {n} U")),
+            }
+        }
+        if self.window_ms != new.window_ms
+            && let Some(n) = new.window_ms
+        {
+            match self.window_ms {
+                Some(o) => lines.push(format!("触发窗口：{} → {} 秒", o / 1000, n / 1000)),
+                None => lines.push(format!("触发窗口：调整为 {} 秒", n / 1000)),
+            }
+        }
+        if self.max_price != new.max_price
+            && let Some(n) = new.max_price
+        {
+            match self.max_price {
+                Some(o) => lines.push(format!("最高买价：{o} → {n}")),
+                None => lines.push(format!("最高买价：调整为 {n}")),
+            }
+        }
+        if self.max_loss_streak != new.max_loss_streak {
+            let fmt_s = |n: u32| {
+                if n == 0 {
+                    "关闭".to_owned()
+                } else {
+                    format!("连亏 {n} 期自动暂停")
+                }
+            };
+            lines.push(format!(
+                "全局连亏保护：{} → {}",
+                fmt_s(self.max_loss_streak),
+                fmt_s(new.max_loss_streak)
+            ));
+        }
+        if self.wallet_loss_streak != new.wallet_loss_streak {
+            let fmt_w = |n: u32| {
+                if n == 0 {
+                    "关闭".to_owned()
+                } else {
+                    format!("连亏 {n} 期冷却")
+                }
+            };
+            lines.push(format!(
+                "单钱包连亏保护：{} → {}",
+                fmt_w(self.wallet_loss_streak),
+                fmt_w(new.wallet_loss_streak)
+            ));
+        }
+        if self.wallet_cooldown_mins != new.wallet_cooldown_mins {
+            let fmt_m = |n: u32| {
+                if n == 0 {
+                    "默认 30 分钟".to_owned()
+                } else {
+                    format!("{n} 分钟")
+                }
+            };
+            lines.push(format!(
+                "单钱包冷却时长：{} → {}",
+                fmt_m(self.wallet_cooldown_mins),
+                fmt_m(new.wallet_cooldown_mins)
+            ));
+        }
         lines
     }
 }
@@ -251,14 +516,16 @@ pub fn configured(c: &Connection, cfg: &Config) -> Result<Risk> {
 }
 /// The limits a start with `cfg` puts in force: the configured ones on a first start and
 /// whenever they differ from those of the last start, otherwise those in force.
+/// In live mode, changes to the deprecated `capital` field never reset console edits.
 pub fn next_start(c: &Connection, cfg: &Config) -> Result<Risk> {
+    let live = db::flag(c, "live")?;
     let configured = Risk::of(cfg);
     Ok(
         match (
             db::get::<Risk>(c, CONFIGURED)?,
             db::get::<Risk>(c, IN_FORCE)?,
         ) {
-            (Some(last), Some(current)) if last == configured => current,
+            (Some(last), Some(current)) if last.same_for(&configured, cfg, live) => current,
             _ => configured,
         },
     )
@@ -307,7 +574,7 @@ pub fn change(
     }
     let live = db::flag(c, "live")?;
     let current = Risk::load(c, cfg)?;
-    if current != *base {
+    if !current.same_for(base, cfg, live) {
         bail!(Refused(
             "风控刚被修改过，页面上的数值已过期。请刷新后重新修改".into()
         ));
@@ -317,11 +584,21 @@ pub fn change(
         // Live mode spends directly from the execution wallet; keep capital unchanged.
         new.capital = current.capital;
     }
+    // Normalize overrides equal to config defaults back to None when unchanged.
+    if new.trigger == Some(cfg.trigger) && current.trigger.is_none() {
+        new.trigger = None;
+    }
+    if new.window_ms == Some(cfg.window_ms) && current.window_ms.is_none() {
+        new.window_ms = None;
+    }
+    if new.max_price == Some(cfg.max_price) && current.max_price.is_none() {
+        new.max_price = None;
+    }
     let problems = new.problems_for(live);
     if !problems.is_empty() {
         bail!(Refused(problems.join("；")));
     }
-    if current == new {
+    if current.same_for(&new, cfg, live) {
         bail!(Refused("没有改动".into()));
     }
     let lines = put_in_force(c, cfg, &new, time)?;
@@ -338,6 +615,120 @@ pub fn change(
         ),
     )?;
     Ok(lines)
+}
+
+/// All configured per-wallet independent risk overrides.
+pub fn wallet_rules(c: &Connection) -> Result<BTreeMap<String, WalletRule>> {
+    Ok(db::get(c, WALLET_RULES)?.unwrap_or_default())
+}
+
+/// Sets or clears one wallet's independent risk rule from the console.
+pub fn set_wallet_rule(
+    c: &Connection,
+    wallet: &str,
+    rule: Option<WalletRule>,
+    time: i64,
+) -> Result<String> {
+    let addr = wallet.trim().to_ascii_lowercase();
+    if addr.len() != 42 || !addr.starts_with("0x") {
+        bail!(Refused("钱包地址格式不正确".into()));
+    }
+    let mut all = wallet_rules(c)?;
+    let desc = match rule {
+        Some(r) if !r.is_empty() => {
+            let probs = r.problems();
+            if !probs.is_empty() {
+                bail!(Refused(probs.join("；")));
+            }
+            let d = r.describe();
+            all.insert(addr.clone(), r);
+            d
+        }
+        _ => {
+            all.remove(&addr);
+            "恢复沿用全局风控".into()
+        }
+    };
+    db::put(c, WALLET_RULES, &all)?;
+    let who = crate::monitor::display_name(c, &addr)?;
+    let msg = format!("单钱包风控已更新：{who}（{addr}）\n规则：{desc}");
+    db::audit(c, "wallet_rule", json!({"wallet": addr, "desc": desc}))?;
+    db::emit(c, &alert_id(c), CHANGED, time, &msg)?;
+    Ok(msg)
+}
+
+/// Records one finished round's outcome (on settlement or full exit), updating global and
+/// per-wallet consecutive loss streaks, per-wallet daily loss, cooldowns, and auto-pause.
+pub fn record_round_result(
+    c: &Connection,
+    cfg: &Config,
+    leader: &str,
+    cost: Amount,
+    credit: Amount,
+    time: i64,
+) -> Result<()> {
+    if cost == ZERO {
+        return Ok(());
+    }
+    let risk = Risk::load(c, cfg)?;
+    let rules = wallet_rules(c)?;
+    let rule = rules.get(leader);
+    let mut state = StreakState::load(c, time)?;
+    if credit >= cost {
+        state.global_losses = 0;
+        state.wallet_losses.insert(leader.to_owned(), 0);
+        state.wallet_cooldown.remove(leader);
+    } else {
+        let loss_amt = cost.saturating_sub(credit);
+        state.global_losses = state.global_losses.saturating_add(1);
+        let ws = state.wallet_losses.entry(leader.to_owned()).or_insert(0);
+        *ws = ws.saturating_add(1);
+        let w_streak = *ws;
+        let prev_loss = state.wallet_daily_loss.get(leader).copied().unwrap_or(ZERO);
+        state
+            .wallet_daily_loss
+            .insert(leader.to_owned(), prev_loss.plus(loss_amt)?);
+
+        // Per-wallet consecutive-loss cooldown.
+        let w_cap = rule
+            .and_then(|r| r.loss_streak)
+            .unwrap_or(risk.wallet_loss_streak);
+        if w_cap > 0 && w_streak >= w_cap {
+            let mins =
+                rule.and_then(|r| r.cooldown_mins)
+                    .unwrap_or(if risk.wallet_cooldown_mins > 0 {
+                        risk.wallet_cooldown_mins
+                    } else {
+                        30
+                    });
+            let until = time.saturating_add(i64::from(mins) * 60_000);
+            state.wallet_cooldown.insert(leader.to_owned(), until);
+            let who = crate::monitor::display_name(c, leader)?;
+            db::emit(
+                c,
+                &format!("cooldown:{leader}:{until}"),
+                "钱包风控冷却",
+                time,
+                &format!(
+                    "{who} 连续亏损 {w_streak} 期，已暂停跟随该钱包开仓 {mins} 分钟（至 {}，已有仓位仍会跟随减仓）",
+                    clock(until)
+                ),
+            )?;
+        }
+
+        // Global consecutive-loss auto-pause.
+        if risk.max_loss_streak > 0 && state.global_losses >= risk.max_loss_streak {
+            db::pause(
+                c,
+                &format!("streak:{}:{time}", state.global_losses),
+                &format!(
+                    "全局连续亏损 {} 期（已达上限 {} 期），已自动暂停开仓，仍会跟随减仓",
+                    state.global_losses, risk.max_loss_streak
+                ),
+            )?;
+        }
+    }
+    state.save(c)
 }
 
 /// Named after the audit row just written, which no other change shares, even within

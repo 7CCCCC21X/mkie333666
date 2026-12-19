@@ -298,7 +298,8 @@
     const st = perf.stats || {};
     $('k-cash-label').textContent = o.live ? '钱包余额' : '策略现金';
     value('k-cash', num(o.live && o.execution_cash !== null && o.execution_cash !== undefined ? o.execution_cash : p.cash), 'U');
-    $('k-cash-sub').textContent = o.live ? '执行钱包 USDT 全部可用（自动同步）' : '策略本金 ' + usd(L.cash);
+    const unred = o.live && Number(perf.unredeemed) > 0 ? '（另有待兑付赢单约 ' + usd(perf.unredeemed) + '）' : '';
+    $('k-cash-sub').textContent = o.live ? '执行钱包 USDT 全部可用' + unred : '策略本金 ' + usd(L.cash);
     value('k-pnl-today', tdy.settled ? signed(tdy.pnl) : '—');
     $('k-pnl-today-sub').textContent = tdy.rounds ? '赢 ' + num(tdy.wins, 0) + ' 输 ' + num(tdy.losses, 0) + '，胜率 ' + rate(tdy) : '今天暂无下单';
     value('k-pnl-all', all.settled ? signed(all.pnl) : '—');
@@ -460,10 +461,17 @@
     const F = L.configured;
     // Spaced the way Chinese text sets a Latin word.
     const file = o.live ? '风控文件' : ' config.json ';
-    limitsView = { R, live: !!o.live, editable: !!L.editable, cash: o.portfolio.cash, wallet: o.execution_cash };
+    limitsView = { R, L, live: !!o.live, editable: !!L.editable, cash: o.portfolio.cash, wallet: o.execution_cash };
     // A value set on the console shows the configured one next to it.
     const was = (same, text) => (same ? null : h('span', { class: 'was', text: file.trimStart() + '里是 ' + text }));
     const differs = (k) => norm(R[k]) !== norm(F[k]);
+    const streakParts = [];
+    if (L.max_loss_streak > 0) streakParts.push('全局连亏 ' + L.max_loss_streak + ' 期自动暂停');
+    if (L.wallet_loss_streak > 0) {
+      streakParts.push('单钱包连亏 ' + L.wallet_loss_streak + ' 期冷却 ' + (L.wallet_cooldown_mins || 30) + ' 分钟');
+    }
+    const st = L.streaks || {};
+    if (st.global_losses > 0) streakParts.push('当前连亏 ' + st.global_losses + ' 期');
     const pairs = [
       o.live
         ? ['可用资金', '执行钱包全部可用（' + usd(o.execution_cash) + '，自动同步）']
@@ -476,14 +484,14 @@
       ['触发', '单账号 ' + num(L.window_ms / 1000, 1) + ' 秒内主动买入累计 ' + usd(L.trigger)],
       ['同向确认', L.confirmations + ' 个账号'],
       ['追价与最高买价', '追价 ' + num(L.chase, 4) + '，最高 ' + num(L.max_price, 4)],
+      ['连亏保护', streakParts.length ? streakParts.join('；') : '未开启（可在下方修改）'],
       ['收盘前停止开仓', num(L.cutoff_ms / 1000, 1) + ' 秒'],
     ];
     kv('limits', pairs);
     const restart = o.live ? '改风控文件后执行 sudo bash live.sh start' : '改 config.json 后重启模拟盘';
-    const editableItems = o.live ? '下单金额至亏损上限这五项' : '前六项';
     $('limits-note').textContent = L.editable
-      ? editableItems + '可以点“修改资金参数”调整，保存后从机器人的下一笔决策起生效，并发 Telegram 提醒。其余几项' + restart + '。在服务器上改了' + file + '里这些项中的任何一项再重启，全部以文件为准。'
-      : '机器人换上新版本后，' + editableItems + '才能在这里调整（' + (o.live ? '实盘：sudo bash live.sh start' : '重启模拟盘') + '）。';
+      ? '金额风控、最高买价、触发门槛/窗口和连亏保护均可点“修改资金参数”在线调整，保存后从下一笔决策起生效，并发 Telegram 提醒。其余几项' + restart + '。在服务器上改了' + file + '里这些项中的任何一项再重启，全部以文件为准。'
+      : '机器人换上新版本后，才能在这里在线调整风控参数（' + (o.live ? '实盘：sudo bash live.sh start' : '重启模拟盘') + '）。';
     const editing = !$('limits-form').hidden;
     $('limits-edit').hidden = !L.editable || editing;
     if (editing && !L.editable) closeLimits(false);
@@ -500,7 +508,7 @@
     { key: 'loss', id: 'f-loss', name: '亏损上限' },
   ];
   const AMOUNT = /^\d{1,7}(\.\d{1,18})?$/;
-  const COUNT = /^\d{1,3}$/;
+  const COUNT = /^\d{1,4}$/;
   // The limits in force when the form opened. A change made meanwhile is refused.
   let editBase = null;
   function limitsError(text) {
@@ -520,6 +528,15 @@
     for (const f of FIELDS) {
       $(f.id).value = String(v.R[f.key]);
       $(f.id).removeAttribute('aria-invalid');
+    }
+    $('f-max-price').value = String(v.R.maxPrice !== undefined ? v.R.maxPrice : v.L.max_price);
+    $('f-trigger').value = String(v.R.trigger !== undefined ? v.R.trigger : v.L.trigger);
+    $('f-window-sec').value = String(Math.round((v.R.windowMs !== undefined ? v.R.windowMs : v.L.window_ms) / 1000));
+    $('f-max-loss-streak').value = String(v.R.maxLossStreak || 0);
+    $('f-wallet-loss-streak').value = String(v.R.walletLossStreak || 0);
+    $('f-wallet-cooldown-mins').value = String(v.R.walletCooldownMins || 0);
+    for (const id of ['f-max-price', 'f-trigger', 'f-window-sec', 'f-max-loss-streak', 'f-wallet-loss-streak', 'f-wallet-cooldown-mins']) {
+      $(id).removeAttribute('aria-invalid');
     }
     $('row-capital').hidden = v.live;
     $('f-mode').value = Number(v.R.ratio) > 0 ? 'ratio' : 'fixed';
@@ -543,6 +560,7 @@
   function readLimits() {
     const ratio = $('f-mode').value === 'ratio';
     const isLive = !!(limitsView && limitsView.live);
+    const L = (limitsView && limitsView.L) || {};
     const out = {};
     const bad = [];
     for (const f of FIELDS) {
@@ -561,8 +579,48 @@
       if (!ok) bad.push(f.name);
       else out[f.key] = f.count ? Number(text) : norm(text);
     }
+    const readDecOpt = (id, label, key, defVal) => {
+      const inp = $(id);
+      const t = inp.value.trim();
+      if (!AMOUNT.test(t)) {
+        inp.setAttribute('aria-invalid', 'true');
+        bad.push(label);
+        return;
+      }
+      inp.removeAttribute('aria-invalid');
+      const v = norm(t);
+      if (editBase[key] !== undefined || v !== norm(defVal)) out[key] = v;
+    };
+    readDecOpt('f-max-price', '最高买价', 'maxPrice', L.max_price);
+    readDecOpt('f-trigger', '触发门槛', 'trigger', L.trigger);
+    const winInp = $('f-window-sec');
+    const winTxt = winInp.value.trim();
+    if (!COUNT.test(winTxt) || Number(winTxt) < 1 || Number(winTxt) >= 300) {
+      winInp.setAttribute('aria-invalid', 'true');
+      bad.push('触发窗口');
+    } else {
+      winInp.removeAttribute('aria-invalid');
+      const msVal = Number(winTxt) * 1000;
+      if (editBase.windowMs !== undefined || msVal !== Number(L.window_ms)) out.windowMs = msVal;
+    }
+    for (const [id, label, key] of [
+      ['f-max-loss-streak', '全局连亏暂停', 'maxLossStreak'],
+      ['f-wallet-loss-streak', '单钱包连亏冷却', 'walletLossStreak'],
+      ['f-wallet-cooldown-mins', '单钱包冷却时间', 'walletCooldownMins'],
+    ]) {
+      const inp = $(id);
+      const t = inp.value.trim() || '0';
+      if (!COUNT.test(t)) {
+        inp.setAttribute('aria-invalid', 'true');
+        bad.push(label);
+      } else {
+        inp.removeAttribute('aria-invalid');
+        const n = Number(t);
+        if (n > 0) out[key] = n;
+      }
+    }
     if (bad.length) {
-      limitsError(bad.join('、') + '：请填写数字，金额最多 18 位小数，市场个数填整数');
+      limitsError(bad.join('、') + '：请填写有效数字（触发窗口 1–299 秒，最高买价 0–1）');
       return null;
     }
     return out;
@@ -613,7 +671,7 @@
     select.value = reasons.includes(current) ? current : '';
     drawDecisions();
   }
-  const ROUTINE_BUY_SKIP = new Set(['未首次跨线', '被动买入', '仅观察', '等待同向确认', '历史补账', '重复', '空批次']);
+  const ROUTINE_BUY_SKIP = new Set(['未首次跨线', '本波已触发过', '被动买入', '仅观察', '等待同向确认', '历史补账', '重复', '空批次']);
   function drawDecisions() {
     const reason = $('d-reason').value;
     const hide = $('d-history').checked;
@@ -626,7 +684,8 @@
       if (q) {
         const hit = String(d.wallet || '').toLowerCase().includes(q)
           || String(d.name || '').toLowerCase().includes(q)
-          || String(d.market || '').toLowerCase().includes(q);
+          || String(d.market || '').toLowerCase().includes(q)
+          || String(d.detail || '').toLowerCase().includes(q);
         if (!hit) return false;
       }
       return true;
@@ -638,7 +697,14 @@
       { label: '市场', cell: (d) => d.market },
       { label: '买卖', cell: (d) => SIDE[d.side] || d.side },
       { label: '方向', cell: (d) => DIR[d.dir] || d.dir },
-      { label: '结果', cell: (d) => (d.intent ? h('strong', { text: reasonLabel(d.reason) }) : reasonLabel(d.reason)) },
+      {
+        label: '结果',
+        wrap: true,
+        cell: (d) => {
+          const base = d.intent ? h('strong', { text: reasonLabel(d.reason) }) : reasonLabel(d.reason);
+          return d.detail ? h('span', null, base, h('span', { class: 'muted small', text: '（' + d.detail + '）' })) : base;
+        },
+      },
       { label: '出块到观察', num: true, cell: (d) => (d.history ? '历史补账' : num((d.observed_ms - d.source_ms) / 1000, 1) + ' 秒') },
       { label: '决策耗时（微秒）', num: true, cell: (d) => num(d.decision_us, 0) },
       { label: '订单', cell: (d) => (d.intent ? h('span', { class: 'mono', title: d.intent, text: short(d.intent) }) : '') },
@@ -761,6 +827,15 @@
     drawReviewTables();
     put('v-leaders', tallyTable(v.leaders, '这一天没有下单'));
     put('v-overall', tallyTable(v.overall_leaders, '还没有下单的场次'));
+    put('v-bands', table([
+      { label: '买入价格区间', cell: (b) => b.band },
+      { label: '场次', num: true, cell: (b) => num(b.rounds, 0) },
+      { label: '赢', num: true, cell: (b) => num(b.wins, 0) },
+      { label: '输', num: true, cell: (b) => num(b.losses, 0) },
+      { label: '胜率', num: true, cell: rate },
+      { label: '盈亏', num: true, cell: (b) => (b.settled ? h('strong', { text: signed(b.pnl) }) : '—') },
+      { label: '买入花费', num: true, cell: (b) => usd(b.cost) },
+    ], v.price_bands || [], { empty: '还没有已结算场次' }));
     $('v-fills').textContent = v.fills ? '这一天跟踪市场里的实时成交 ' + num(v.fills, 0) + ' 笔，跟单 ' + num(v.followed, 0) + ' 笔。' : '这一天没有实时成交记录。';
     put('v-reasons', v.reasons.length ? table([
       { label: '原因', wrap: true, cell: (r) => r.reason.replace(/^没跟：/, '') },
@@ -815,7 +890,7 @@
       { label: '跟随', cell: (m) => who(m.leader, m.name) },
       { label: '方向', cell: (m) => '买' + (DIR[m.dir] || m.dir) },
       { label: '情况', cell: (m) => chip(m.kind === 'order' ? 'serious' : 'warning', m.kind === 'order' ? '下单未成' : '未开仓') },
-      { label: '原因', wrap: true, cell: (m) => m.reason },
+      { label: '原因', wrap: true, cell: (m) => (m.detail ? m.reason + '（' + m.detail + '）' : m.reason) },
       { label: '笔数', num: true, cell: (m) => num(m.count, 0) },
       {
         label: '对方均价 / 限价',
@@ -828,10 +903,10 @@
   // ---------- alerts ----------
   const KIND = {
     紧急停止: 'critical', 暂停新开仓: 'warning', 市场已冻结: 'serious', 本地恢复: 'good',
-    数据源状态: 'neutral', 复核队列已满: 'warning', 未买上: 'warning',
+    数据源状态: 'neutral', 复核队列已满: 'warning', 未买上: 'warning', 钱包风控冷却: 'warning',
   };
   const ALERT_GROUPS = {
-    risk: new Set(['紧急停止', '暂停新开仓', '市场已冻结', '数据源状态', '复核队列已满', '本地恢复', '机器人状态', '机器人启动', '每日巡检']),
+    risk: new Set(['紧急停止', '暂停新开仓', '市场已冻结', '数据源状态', '复核队列已满', '本地恢复', '机器人状态', '机器人启动', '每日巡检', '钱包风控冷却']),
     missed: new Set(['未买上']),
     trade: new Set(['实盘意图', '模拟跟单', '本人订单核对', '本期复盘', '首笔观察', '跳过']),
     follow: new Set(['跟单名单已修改', '观察账号已添加', '自动跟单已开启', '自动跟单已关闭', '新关联账号', '余额超线', '风控已修改', '关联路径待复核']),
@@ -873,6 +948,13 @@
     const rel = ago(Date.now() - a.last_bet_ms);
     return h('span', { title: rel ? rel : '' }, when(a.last_bet_ms) + suffix);
   }
+  function walletRuleCell(a) {
+    const parts = [];
+    if (a.cooldown_until) parts.push(chip('warning', '冷却至 ' + when(a.cooldown_until)));
+    if (a.rule_text) parts.push(h('span', { class: 'small', text: a.rule_text }));
+    if (!parts.length) return h('span', { class: 'muted', text: '沿用全局' });
+    return h('span', null, ...parts.flatMap((el, idx) => (idx ? [' ', el] : [el])));
+  }
   function drawWatchAccounts() {
     const w = watchView;
     if (!w) return;
@@ -904,10 +986,17 @@
       { label: '分组', cell: (a) => h('span', { title: a.group || '' }, GROUP[a.group] || a.group || '—') },
       { label: '地址', cell: (a) => address(a.address) },
       { label: '跟单', cell: (a) => (a.follow ? chip('good', followed) : '仅观察') },
+      { label: '独立风控', wrap: true, cell: walletRuleCell },
       { label: '最近投注', cell: lastBetCell },
       { label: '最近确认现金', num: true, cell: (a) => (a.cash === null || a.cash === undefined ? '未知' : usd(a.cash)) },
       { label: '资金路径', num: true, cell: (a) => (a.hops ? a.hops + ' 跳' : '—') },
-      edit && { label: '操作', cell: (a) => mini(a.follow ? '取消跟单' : '跟单', { 'data-address': a.address, 'data-follow': String(!a.follow) }) },
+      edit && {
+        label: '操作',
+        cell: (a) => h('span', null,
+          mini(a.follow ? '取消跟单' : '跟单', { 'data-address': a.address, 'data-follow': String(!a.follow) }),
+          ' ',
+          mini('风控', { 'data-rule-address': a.address })),
+      },
     ].filter(Boolean), accounts, { empty: (q || onlyFollow) ? '没有符合条件的账号' : '没有观察账号' }));
   }
   function renderWatch(w) {
@@ -1031,12 +1120,87 @@
       return false;
     }
   }
+  let ruleWallet = null;
+  function ruleError(text) {
+    $('rule-error').textContent = text || '';
+    $('rule-error').hidden = !text;
+  }
+  function openWalletRule(addr) {
+    if (!watchView || !editable()) return;
+    const acc = (watchView.accounts || []).find((a) => a.address === addr);
+    if (!acc) return;
+    ruleWallet = addr;
+    const r = acc.rule || {};
+    $('rule-title').textContent = '单钱包风控 · ' + (acc.name || short(addr));
+    $('rule-sub').textContent = addr + '（留空项沿用全局风控；立即从下一笔决策生效）';
+    $('wr-fixed').value = r.fixed !== undefined && r.fixed !== null ? String(r.fixed) : '';
+    $('wr-max-price').value = r.maxPrice !== undefined && r.maxPrice !== null ? String(r.maxPrice) : '';
+    $('wr-daily-loss').value = r.dailyLoss !== undefined && r.dailyLoss !== null ? String(r.dailyLoss) : '';
+    $('wr-loss-streak').value = r.lossStreak !== undefined && r.lossStreak !== null ? String(r.lossStreak) : '';
+    $('wr-cooldown-mins').value = r.cooldownMins !== undefined && r.cooldownMins !== null ? String(r.cooldownMins) : '';
+    ruleError('');
+    $('rule-dialog').showModal();
+    $('wr-fixed').focus();
+  }
+  async function submitWalletRule(rule) {
+    if (!ruleWallet) return;
+    const wallet = ruleWallet;
+    $('rule-save').disabled = true;
+    $('rule-clear').disabled = true;
+    ruleError('');
+    try {
+      const view = await api('/api/wallet-rule', 'POST', { wallet, rule });
+      $('rule-dialog').close();
+      ruleWallet = null;
+      drawn.delete('watch');
+      if (tab === 'watch') renderWatch(view);
+      flash(rule ? '单钱包独立风控已保存' : '已恢复该钱包为全局风控', 'ok');
+      refresh();
+    } catch (err) {
+      if (err instanceof AuthError) return logout('令牌已失效，请重新输入');
+      ruleError(err.message);
+    } finally {
+      $('rule-save').disabled = false;
+      $('rule-clear').disabled = false;
+    }
+  }
+  $('rule-cancel').addEventListener('click', () => {
+    ruleWallet = null;
+    $('rule-dialog').close();
+  });
+  $('rule-clear').addEventListener('click', () => submitWalletRule(null));
+  $('rule-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const rule = {};
+    const bad = [];
+    for (const [id, key, label, isCount] of [
+      ['wr-fixed', 'fixed', '每单金额', false],
+      ['wr-max-price', 'maxPrice', '最高买价', false],
+      ['wr-daily-loss', 'dailyLoss', '日亏损上限', false],
+      ['wr-loss-streak', 'lossStreak', '连亏冷却期数', true],
+      ['wr-cooldown-mins', 'cooldownMins', '冷却时长', true],
+    ]) {
+      const t = $(id).value.trim();
+      if (!t) continue;
+      if (!(isCount ? COUNT : AMOUNT).test(t)) {
+        bad.push(label);
+      } else {
+        rule[key] = isCount ? Number(t) : norm(t);
+      }
+    }
+    if (bad.length) return ruleError(bad.join('、') + '：格式不正确');
+    submitWalletRule(Object.keys(rule).length ? rule : null);
+  });
   for (const id of ['w-accounts', 'w-candidates', 'w-external']) {
     $(id).addEventListener('click', async (e) => {
       const b = e.target.closest('button');
       if (!b || !$(id).contains(b)) return;
       if (b.dataset.import) {
         prefillImport(b.dataset.import);
+        return;
+      }
+      if (b.dataset.ruleAddress) {
+        openWalletRule(b.dataset.ruleAddress);
         return;
       }
       if (!b.dataset.address || !editable()) return;
@@ -1248,7 +1412,7 @@
   }
   const spreadCols = (label, extra = []) => [
     { label, cell: (r) => r[0] },
-    ...['p50', 'p90', 'p99', 'max'].map((k) => ({ label: k === 'max' ? '最大' : k.toUpperCase(), num: true, cell: (r) => ms(r[1] && r[1][k]) })),
+    ...['p50', 'p90', 'p95', 'p99', 'max'].map((k) => ({ label: k === 'max' ? '最大' : k.toUpperCase(), num: true, cell: (r) => ms(r[1] && r[1][k]) })),
     ...extra,
   ];
   const samples = { label: '样本', num: true, cell: (r) => (r[1] ? num(r[1].n, 0) : '—') };
@@ -1561,6 +1725,8 @@
     $('limits-error').textContent = '';
     $('limits-error').hidden = true;
     if ($('confirm').open) $('confirm').close('cancel');
+    ruleWallet = null;
+    if ($('rule-dialog').open) $('rule-dialog').close();
     watchView = null;
     decisionRows = [];
     signalRows = [];

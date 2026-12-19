@@ -146,6 +146,28 @@ pub fn bjt(ms: i64) -> String {
 pub fn beijing_day(ms: i64) -> i64 {
     ms.saturating_add(28_800_000).div_euclid(86_400_000)
 }
+/// "22:31" in Beijing time.
+pub fn clock(ms: i64) -> String {
+    let full = bjt(ms);
+    let part = full.get(11..16).map(str::to_owned);
+    part.unwrap_or(full)
+}
+/// At most two decimals, as people read money and shares: "150.06", "50", "0.5".
+pub fn short(a: Amount) -> String {
+    let cents = a.0 / (SCALE / 100);
+    let (whole, frac) = (cents / 100, cents % 100);
+    match frac {
+        0 => format!("{whole}"),
+        _ if frac % 10 == 0 => format!("{whole}.{}", frac / 10),
+        _ => format!("{whole}.{frac:02}"),
+    }
+}
+/// A price to three decimals, as the venue ticks: "0.52", "0.515".
+pub fn price(a: Amount) -> String {
+    let milli = a.0 / (SCALE / 1000);
+    let text = format!("{}.{:03}", milli / 1000, milli % 1000);
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
 pub fn hex(s: &str, bytes: usize) -> bool {
     s.len() == 2 + bytes * 2 && s.starts_with("0x") && s[2..].bytes().all(|b| b.is_ascii_hexdigit())
 }

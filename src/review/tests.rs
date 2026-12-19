@@ -1115,3 +1115,218 @@ fn review_and_missed_pages_diagnose_freeze_reason_missed_sell_backfill_and_zero_
     );
     Ok(())
 }
+
+#[test]
+fn live_return_pct_is_invariant_before_and_after_redemption_and_now_lines_check_wallet_readiness()
+-> Result<()> {
+    let (c, cfg, w) = ledger()?;
+    db::put(&c, "live", &true)?;
+
+    // P1 Bug 4: live ledger with heartbeat alive, cash=0, funds_ready=false, wallet_ready=false
+    // must NEVER report "开仓正常".
+    db::put(&c, "heartbeat", &(T - 2_000))?;
+    db::put(&c, "execution_cash", &"0")?;
+    db::put(&c, "funds_ready", &false)?;
+    db::put(&c, "wallet_ready", &false)?;
+    let blocked = page(&c, &cfg, &w, T)?;
+    assert!(!blocked.contains("【现在】开仓正常"), "{blocked}");
+    assert!(
+        blocked.contains("执行钱包资金未就绪")
+            && blocked.contains("执行钱包连接未就绪")
+            && blocked.contains("执行钱包只有 0 U"),
+        "{blocked}"
+    );
+
+    // Restoring wallet readiness and balance brings 【现在】 back to 开仓正常.
+    db::put(&c, "funds_ready", &true)?;
+    db::put(&c, "wallet_ready", &true)?;
+    db::put(&c, "execution_cash", &"100")?;
+    let ready = page(&c, &cfg, &w, T)?;
+    assert!(ready.contains("【现在】开仓正常"), "{ready}");
+
+    // P1 Bug 3: 100 U starting wallet -> buy 50 U (60 shares) -> settle WIN (60 U payout, +10 U).
+    // return_pct must be 10.0% BOTH before redemption (cash=50 U) AND after redemption (cash=110 U).
+    market(&c, "9100", 60_000)?;
+    order(
+        &c,
+        "9100",
+        1,
+        LEADER,
+        (Side::Buy, U),
+        "FILLED",
+        ("50", "60", "0"),
+        T - 120_000,
+    )?;
+    let mut pf = crate::orders::Portfolio::load(&c, &cfg, T)?;
+    pf.cash = a("50");
+    pf.positions.insert(
+        "9100".into(),
+        crate::orders::Position {
+            leader: LEADER.into(),
+            dir: U,
+            qty: a("60"),
+            basis: a("50"),
+            spent: a("50"),
+            opens: 1,
+            sold: false,
+            seq: 1,
+        },
+    );
+    pf.save(&c)?;
+    db::put(&c, "execution_cash", &"50")?;
+    db::put(&c, "cash_dirty", &false)?;
+    let m9100 = crate::protocol::Market {
+        id: "9100".into(),
+        asset: "BTC".into(),
+        seconds: 300,
+        start: T - 360_000,
+        end: T - 60_000,
+        tokens: BTreeMap::new(),
+        exchange: "0x0".into(),
+        precision: 3,
+        fee_rate_bps: 0,
+        fee_exponent: 0,
+        min_qty: MIN_SHARES,
+        min_value: ONE,
+        is_neg_risk: false,
+        is_yield_bearing: false,
+        valid_until: T,
+    };
+    crate::orders::settle(&c, &cfg, &m9100, U, T)?;
+
+    // Before on-chain redemption: wallet still shows 50 U, unredeemed winning payout is 60 U.
+    let before = overview_summary(&c, &cfg, &w, T)?;
+    assert_eq!(before["unredeemed"], json!("60"));
+    assert_eq!(before["return_pct"], json!(10.0), "{before}");
+
+    // After on-chain redemption: wallet increases to 110 U, unredeemed drops to 0.
+    db::put(&c, "execution_cash", &"110")?;
+    let after = overview_summary(&c, &cfg, &w, T)?;
+    assert_eq!(after["unredeemed"], json!("0"));
+    assert_eq!(after["return_pct"], json!(10.0), "{after}");
+    Ok(())
+}
+
+#[test]
+fn missed_pagination_reason_filter_backfill_unfollow_preservation_and_price_bands() -> Result<()> {
+    let (c, cfg, w) = ledger()?;
+    let dropped_wallet = "0x00000000000000000000000000000000000000d9";
+
+    // 1. P1 Bug 5: 25 missed buys paginate across page 1 (1–20) and page 2 (21–25),
+    // and support keyword reason filtering with decision_notes details.
+    for idx in 1..=25_u32 {
+        let m = format!("70{idx:02}");
+        market(&c, &m, i64::from(30 - idx) * 60_000)?;
+        let (reason, detail) = if idx <= 5 {
+            ("钱包余额不足", format!("钱包余额 10 U，需要 {idx}0 U"))
+        } else {
+            ("冻结", String::new())
+        };
+        let id = format!("miss:{idx}");
+        c.execute(
+            "INSERT INTO decisions VALUES(?,?,?,'BUY','U',?,?,?,0,?,40,NULL,NULL,NULL)",
+            params![
+                id,
+                m,
+                LEADER,
+                T - i64::from(idx) * 1000,
+                T - i64::from(idx) * 1000,
+                T - i64::from(idx) * 1000,
+                reason
+            ],
+        )?;
+        if !detail.is_empty() {
+            c.execute(
+                "INSERT INTO decision_notes VALUES(?,?)",
+                params![id, detail],
+            )?;
+        }
+    }
+    let p1 = missed_page(&c, &cfg, &w, "", T)?;
+    assert!(
+        p1.contains("第 1/2 页") && p1.contains("发 /missed 2 看下一页"),
+        "{p1}"
+    );
+    let p2 = missed_page(&c, &cfg, &w, "2", T)?;
+    assert!(
+        p2.contains("第 2/2 页") && p2.contains("第 21–25 条") && p2.contains("返回首页"),
+        "{p2}"
+    );
+    let filtered = missed_page(&c, &cfg, &w, "余额", T)?;
+    assert!(
+        filtered.contains("筛选“余额”")
+            && filtered.contains("共 5 处")
+            && filtered.contains("钱包余额 10 U")
+            && !filtered.contains("市场冻结"),
+        "{filtered}"
+    );
+
+    // 2. Backfill records with `decision_notes` retain active/passive + cause breakdown even if
+    // the wallet is later unfollowed.
+    market(&c, "7901", 60_000)?;
+    c.execute(
+        "INSERT INTO decisions VALUES('bf-1','7901',?,'BUY','U',?,?,?,1,'历史补账',40,NULL,NULL,NULL)",
+        params![dropped_wallet, T - 50_000, T - 50_000, T - 50_000],
+    )?;
+    c.execute(
+        "INSERT INTO decision_notes VALUES('bf-1','目标持仓待核验｜跟单中｜主动买 600 U')",
+        [],
+    )?;
+    c.execute(
+        "INSERT INTO decisions VALUES('bf-2','7901',?,'BUY','U',?,?,?,1,'历史补账',40,NULL,NULL,NULL)",
+        params![dropped_wallet, T - 49_000, T - 49_000, T - 49_000],
+    )?;
+    c.execute(
+        "INSERT INTO decision_notes VALUES('bf-2','目标持仓待核验｜跟单中｜被动挂单 200 U')",
+        [],
+    )?;
+    // `dropped_wallet` is NOT in `followed`, yet historical backfill stays intact.
+    let rev = page(&c, &cfg, &w, T)?;
+    assert!(
+        rev.contains("历史补录 2 笔（主动买 1 笔，被动 1 笔）")
+            && rev.contains("目标持仓待核验")
+            && rev.contains("市场 7901"),
+        "{rev}"
+    );
+
+    // 3. Price bands separate low-odds vs high-price entries cleanly.
+    market(&c, "7951", 120_000)?;
+    order(
+        &c,
+        "7951",
+        1,
+        LEADER,
+        (Side::Buy, U),
+        "FILLED",
+        ("40", "100", "0"),
+        T - 130_000,
+    )?;
+    db::put(&c, "winner:7951", &U)?;
+    market(&c, "7952", 60_000)?;
+    order(
+        &c,
+        "7952",
+        1,
+        LEADER,
+        (Side::Buy, D),
+        "FILLED",
+        ("92", "100", "0"),
+        T - 70_000,
+    )?;
+    db::put(&c, "winner:7952", &U)?;
+    let ov = overview_summary(&c, &cfg, &w, T)?;
+    let bands = ov["price_bands"].as_array().unwrap();
+    assert_eq!(bands.len(), 2, "{bands:?}");
+    assert_eq!(bands[0]["band"], "0.30–0.50");
+    assert_eq!(bands[0]["pnl"], "+60");
+    assert_eq!(bands[1]["band"], "0.85–0.95");
+    assert_eq!(bands[1]["pnl"], "-92");
+    let rev2 = page(&c, &cfg, &w, T)?;
+    assert!(
+        rev2.contains("按买入价格区间：")
+            && rev2.contains("0.30–0.50：")
+            && rev2.contains("0.85–0.95："),
+        "{rev2}"
+    );
+    Ok(())
+}

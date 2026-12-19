@@ -66,11 +66,17 @@ fn names(g: &Graph) -> BTreeMap<&str, String> {
 /// the console sends them back, `configured` as the config or risk file set them.
 fn limits(c: &Connection, cfg: &Config) -> Result<Value> {
     let risk = Risk::load(c, cfg)?;
+    let streaks = risk::StreakState::load(c, now())?;
     Ok(json!({
         "cash":risk.capital,"fixed":risk.fixed,"ratio":risk.ratio,"max_order":risk.max_order,
         "max_market":risk.max_market,"max_markets":risk.max_markets,"loss":risk.loss,
-        "trigger":cfg.trigger,"window_ms":cfg.window_ms,"confirmations":cfg.confirmations,
-        "chase":cfg.chase,"max_price":cfg.max_price,"cutoff_ms":cfg.cutoff,
+        "trigger":risk.effective_trigger(cfg),"window_ms":risk.effective_window_ms(cfg),
+        "confirmations":cfg.confirmations,
+        "chase":cfg.chase,"max_price":risk.effective_max_price(cfg),"cutoff_ms":cfg.cutoff,
+        "max_loss_streak":risk.max_loss_streak,
+        "wallet_loss_streak":risk.wallet_loss_streak,
+        "wallet_cooldown_mins":risk.wallet_cooldown_mins,
+        "streaks":streaks,
         "risk":risk,"configured":risk::configured(c,cfg)?,"editable":risk::editable(c)?,
     }))
 }
@@ -157,7 +163,10 @@ pub fn decisions(c: &Connection, w: &Watchlist, limit: usize) -> Result<Value> {
     let g = Graph::load(c, w)?;
     let names = names(&g);
     let mut q = c.prepare(
-        "SELECT id,market,wallet,side,outcome,source_ms,observed_ms,decided_ms,history,reason,decision_us,submit_us,fill_us,intent FROM decisions ORDER BY rowid DESC LIMIT ?",
+        "SELECT d.id,d.market,d.wallet,d.side,d.outcome,d.source_ms,d.observed_ms,d.decided_ms,
+                d.history,d.reason,d.decision_us,d.submit_us,d.fill_us,d.intent,n.detail
+         FROM decisions d LEFT JOIN decision_notes n ON n.id=d.id
+         ORDER BY d.rowid DESC LIMIT ?",
     )?;
     let mut rows = q.query([limit as i64])?;
     let mut list = vec![];
@@ -169,7 +178,7 @@ pub fn decisions(c: &Connection, w: &Watchlist, limit: usize) -> Result<Value> {
             "source_ms":r.get::<_,i64>(5)?,"observed_ms":r.get::<_,i64>(6)?,"decided_ms":r.get::<_,i64>(7)?,
             "history":r.get::<_,bool>(8)?,"reason":r.get::<_,String>(9)?,"decision_us":r.get::<_,i64>(10)?,
             "submit_us":r.get::<_,Option<i64>>(11)?,"fill_us":r.get::<_,Option<i64>>(12)?,
-            "intent":r.get::<_,Option<String>>(13)?,
+            "intent":r.get::<_,Option<String>>(13)?,"detail":r.get::<_,Option<String>>(14)?,
         }));
     }
     Ok(json!(list))
@@ -207,20 +216,30 @@ pub fn alerts(c: &Connection, limit: usize) -> Result<Value> {
 /// external balances above the threshold.
 pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
     // The ledger says whose list this is, as in `status` and the follow-list check.
+    let t = now();
     let live = db::flag(c, "live")?;
     let g = Graph::load(c, w)?;
     let followed = follow::list(c, cfg, w)?;
     let bets = follow::last_bets(c)?;
+    let rules = risk::wallet_rules(c)?;
+    let streaks = risk::StreakState::load(c, t)?;
     let accounts = g
         .accounts
         .iter()
         .map(|(a, x)| {
             let last = bets.get(a).and_then(follow::LastBet::latest);
+            let rule = rules.get(a);
+            let cooldown_until = streaks.wallet_cooldown.get(a).copied().filter(|&u| u > t);
             json!({
                 "address":a,"name":clean(&x.name),"group":clean(&x.group),"follow":followed.contains(a),
                 "cash":g.balances.get(a),"hops":g.paths.get(a).map(Vec::len),
                 "last_bet_ms":last.map(|(ms, _)| ms),
                 "last_bet_tracked":last.and_then(|(_, tracked)| tracked),
+                "rule":rule,
+                "rule_text":rule.map(risk::WalletRule::describe),
+                "cooldown_until":cooldown_until,
+                "wallet_losses":streaks.wallet_losses.get(a).copied().unwrap_or(0),
+                "wallet_daily_loss":streaks.wallet_daily_loss.get(a),
             })
         })
         .collect::<Vec<_>>();
@@ -258,7 +277,7 @@ pub fn spread(mut v: Vec<f64>) -> Value {
     v.sort_by(f64::total_cmp);
     let round = |x: f64| (x * 100.0).round() / 100.0;
     let at = |p: usize| round(v[(p * v.len()).div_ceil(100) - 1]);
-    json!({"n":v.len(),"p50":at(50),"p90":at(90),"p99":at(99),"max":round(v[v.len() - 1])})
+    json!({"n":v.len(),"p50":at(50),"p90":at(90),"p95":at(95),"p99":at(99),"max":round(v[v.len() - 1])})
 }
 
 /// Saved latency tests, newest first, and how long recent realtime signals spent in

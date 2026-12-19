@@ -341,15 +341,19 @@ fn store_snapshot(
         "SELECT EXISTS(SELECT 1 FROM kv WHERE key>'proof_height:' AND key<'proof_height;' AND CAST(value AS INTEGER)>?)",
     )?
     .query_row([height as i64], |r| r.get(0))?;
+    let pending = db::pending(c, None)?;
     db::put(c, "funds_ready", &ok)?;
-    if !newer_fill {
+    // Never overwrite `execution_cash` while an order is pending or a newer confirmed fill
+    // has not yet appeared in this block's snapshot: otherwise `orders::reconcile` could read
+    // an already-deducted on-chain balance and deduct the fill cost a second time.
+    if !newer_fill && !pending {
         db::put(c, "execution_cash", &cash)?;
-        if !db::pending(c, None)? {
-            db::put(c, "cash_dirty", &false)?;
-            if db::flag(c, "live")? {
-                p.cash = cash;
-                p.save(c)?;
-            }
+        db::put(c, "execution_cash_height", &height)?;
+        db::put(c, "cash_dirty", &false)?;
+        if db::flag(c, "live")? {
+            crate::orders::reconcile_unredeemed(c, cash)?;
+            p.cash = cash;
+            p.save(c)?;
         }
     }
     Ok(())
@@ -523,6 +527,7 @@ mod tests {
             max_market: amount("100"),
             max_markets: 2,
             loss: amount("300"),
+            ..crate::risk::Risk::of(&cfg)
         };
         assert!(risk.problems_for(true).is_empty());
         assert!(synced.can_open(&risk, "88", amount("50"))?);
@@ -545,6 +550,107 @@ mod tests {
             amount("500")
         );
         assert!(!db::flag(&c, "cash_dirty")?);
+
+        // P0 Bug 1 regression: wallet starts at 17.34 U, places a 5 U PENDING buy, and on-chain
+        // USDT drops to 12.34 U BEFORE orders::reconcile runs. Cash must end at 12.34 U, never 7.34 U.
+        let c2 = db::memory()?;
+        db::put(&c2, "live", &true)?;
+        store_snapshot(&c2, &cfg, now(), 200, amount("17.34"), true, vec![])?;
+        let fill = crate::protocol::Fill {
+            id: "buy:99:1".into(),
+            tx: "0x1".into(),
+            hash: "0x01".into(),
+            block: 200,
+            index: 1,
+            time: now(),
+            market: "99".into(),
+            wallet: "0x00000000000000000000000000000000000000aa".into(),
+            side: crate::protocol::Side::Buy,
+            dir: crate::protocol::Direction::U,
+            taker: true,
+            qty: amount("10"),
+            cash: amount("5"),
+            fee: ZERO,
+        };
+        let q = crate::orders::Quote {
+            qty: amount("10"),
+            cash: amount("5"),
+            avg: amount("0.5"),
+            worst: amount("0.5"),
+            full: true,
+            ..crate::orders::Quote::default()
+        };
+        let mut intent = crate::orders::Intent::plan(
+            &fill,
+            1,
+            amount("5"),
+            amount("0.55"),
+            amount("0.5"),
+            q.clone(),
+        );
+        intent.status = crate::orders::Status::Pending;
+        assert!(intent.reserve(&c2)?);
+        // Wallet snapshot arrives while order is still PENDING: must not overwrite pre-reconcile cash.
+        store_snapshot(&c2, &cfg, now(), 201, amount("12.34"), true, vec![])?;
+        assert_eq!(
+            crate::orders::live_cash(&c2)?,
+            Some(amount("17.34")),
+            "snapshot must not overwrite execution_cash while an order is PENDING"
+        );
+        // Reconcile deducts 5 U exactly once -> 12.34 U.
+        crate::orders::reconcile(
+            &c2,
+            &cfg,
+            &intent.hash,
+            crate::orders::Status::Filled,
+            crate::orders::Receipt {
+                cash: amount("5"),
+                qty: amount("10"),
+                fee_asset: ZERO,
+            },
+            now(),
+        )?;
+        assert_eq!(
+            crate::orders::Portfolio::load(&c2, &cfg, now())?.cash,
+            amount("12.34")
+        );
+        // Second defense: even if execution_cash was already updated at height >= proof_height,
+        // reconciling the fill must not deduct the buy cost a second time.
+        let mut intent2 = crate::orders::Intent::plan(
+            &crate::protocol::Fill {
+                id: "buy:100:1".into(),
+                market: "100".into(),
+                ..fill
+            },
+            1,
+            amount("5"),
+            amount("0.55"),
+            amount("0.5"),
+            q,
+        );
+        intent2.status = crate::orders::Status::Pending;
+        assert!(intent2.reserve(&c2)?);
+        db::put(&c2, "execution_cash", &"7.34")?;
+        db::put(&c2, "execution_cash_height", &205u64)?;
+        db::put(&c2, "cash_dirty", &false)?;
+        db::put(&c2, "proof_height:100", &205u64)?;
+        crate::orders::reconcile(
+            &c2,
+            &cfg,
+            &intent2.hash,
+            crate::orders::Status::Filled,
+            crate::orders::Receipt {
+                cash: amount("5"),
+                qty: amount("10"),
+                fee_asset: ZERO,
+            },
+            now(),
+        )?;
+        assert_eq!(
+            crate::orders::Portfolio::load(&c2, &cfg, now())?.cash,
+            amount("7.34"),
+            "already-included on-chain fill must not be deducted a second time"
+        );
         Ok(())
     }
 

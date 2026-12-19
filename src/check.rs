@@ -2,6 +2,7 @@
 //! and the daily report), 最近决策 and 订单持仓. They only read the ledger. Nothing
 //! here may fail a chat command: one that failed would be asked for again after every
 //! restart, so `snapshot` turns an error or a panic into the reply.
+pub(crate) use crate::units::{clock, price, short};
 use crate::{
     config::{Config, Watchlist, daily_minute},
     db, follow,
@@ -11,7 +12,7 @@ use crate::{
     protocol::{MIN_SHARES, Side},
     report, review,
     risk::Risk,
-    units::{Amount, ONE, SCALE, ZERO, beijing_day, bjt, clip},
+    units::{Amount, ONE, ZERO, beijing_day, bjt, clip},
 };
 use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension};
@@ -63,22 +64,6 @@ fn when(t: i64, ms: i64) -> String {
     .map(str::to_owned);
     part.unwrap_or(full)
 }
-/// "22:31" in Beijing time.
-pub(crate) fn clock(ms: i64) -> String {
-    let full = bjt(ms);
-    let part = full.get(11..16).map(str::to_owned);
-    part.unwrap_or(full)
-}
-/// At most two decimals, as people read money and shares: "150.06", "50", "0.5".
-pub(crate) fn short(a: Amount) -> String {
-    let cents = a.0 / (SCALE / 100);
-    let (whole, frac) = (cents / 100, cents % 100);
-    match frac {
-        0 => format!("{whole}"),
-        _ if frac % 10 == 0 => format!("{whole}.{}", frac / 10),
-        _ => format!("{whole}.{frac:02}"),
-    }
-}
 fn yes(flag: bool) -> &'static str {
     if flag { "是" } else { "否" }
 }
@@ -106,12 +91,6 @@ fn stamp(t: i64, ms: i64) -> String {
     }
     .map(str::to_owned);
     part.unwrap_or(full)
-}
-/// A price to three decimals, as the venue ticks: "0.52", "0.515".
-pub(crate) fn price(a: Amount) -> String {
-    let milli = a.0 / (SCALE / 1000);
-    let text = format!("{}.{:03}", milli / 1000, milli % 1000);
-    text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 /// When the Beijing day of `t` began.
 fn day_start(t: i64) -> i64 {
@@ -379,6 +358,7 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
 
     // Money and limits, and whether the next entry fits them.
     s.push_str("\n【资金与风控】\n");
+    let risk = Risk::load(c, cfg)?;
     let basis = open.iter().try_fold(ZERO, |n, (_, x)| n.plus(x.basis))?;
     let budget = (cfg.ratio == ZERO).then(|| cfg.fixed.min(cfg.max_order));
     if live {
@@ -425,19 +405,39 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
         if !funds || !wallet {
             blocked.push("执行钱包未就绪".to_owned());
         }
-        if let (Some(cash), Some(b)) = (cash, budget) {
+        if let Some(cash) = cash {
             let avail = if db::flag(c, "cash_dirty")? {
                 pf.cash
             } else {
                 cash
             };
-            if avail < b {
+            if let Some(b) = budget
+                && avail < b
+            {
                 blocked.push(format!("执行钱包只有 {} U", short(avail)));
                 p.push(format!(
                     "执行钱包只有 {} U，不够一单 {} U",
                     short(avail),
                     short(b)
                 ));
+            } else if avail > ZERO {
+                // Flag live risk limits that no longer protect the real wallet balance.
+                if cfg.loss > avail {
+                    p.push(format!(
+                        "今日亏损上限 {} U 超过执行钱包余额 {} U，建议调低以起到日止损保护",
+                        short(cfg.loss),
+                        short(avail)
+                    ));
+                }
+                if let Some(b) = budget
+                    && b.0.saturating_mul(5) > avail.0
+                {
+                    p.push(format!(
+                        "单笔 {} U 超过执行钱包余额 {} U 的 20%，连亏时回撤较大",
+                        short(b),
+                        short(avail)
+                    ));
+                }
             }
         }
     }
@@ -477,13 +477,54 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
         short(cfg.max_market),
         cfg.max_markets
     )?;
-    writeln!(
+    write!(
         s,
         "跟单条件：{} 秒内主动买入满 {} U，{} 个钱包同向",
         cfg.window_ms / 1000,
         short(cfg.trigger),
         cfg.confirmations
     )?;
+    if risk.max_price.is_some() {
+        write!(s, "，最高买价 {}", price(cfg.max_price))?;
+    }
+    s.push('\n');
+    let streaks = crate::risk::StreakState::load(c, t)?;
+    let cooling: Vec<String> = streaks
+        .wallet_cooldown
+        .iter()
+        .filter(|(_, until)| **until > t)
+        .map(|(a, until)| format!("{}（至 {}）", name(a), clock(*until)))
+        .collect();
+    if risk.max_loss_streak > 0
+        || risk.wallet_loss_streak > 0
+        || streaks.global_losses > 0
+        || !cooling.is_empty()
+    {
+        let mut parts = vec![];
+        if risk.max_loss_streak > 0 {
+            parts.push(format!(
+                "全局连亏 {} / {} 期暂停",
+                streaks.global_losses, risk.max_loss_streak
+            ));
+        } else if streaks.global_losses > 0 {
+            parts.push(format!("当前全局连亏 {} 期", streaks.global_losses));
+        }
+        if risk.wallet_loss_streak > 0 {
+            let mins = if risk.wallet_cooldown_mins > 0 {
+                risk.wallet_cooldown_mins
+            } else {
+                30
+            };
+            parts.push(format!(
+                "单钱包连亏 {} 期冷却 {} 分钟",
+                risk.wallet_loss_streak, mins
+            ));
+        }
+        if !cooling.is_empty() {
+            parts.push(format!("冷却中：{}", cooling.join("、")));
+        }
+        writeln!(s, "连亏保护：{}", parts.join("；"))?;
+    }
     // The part of Portfolio::can_open that does not depend on the market or the signal.
     let room = cfg.loss.saturating_sub(pf.loss.plus(basis)?);
     if pf.loss >= cfg.loss {
@@ -670,6 +711,24 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
                 write!(s, "，下单 {} ms", p50("order"))?;
             }
             writeln!(s, "，从出块算起共 {} ms", p50("total"))?;
+            if n >= 2 {
+                write!(
+                    s,
+                    "长尾延迟（出块到完成）：P95 {} ms，P99 {} ms，最大 {} ms",
+                    ms(&stages["total"]["p95"]),
+                    ms(&stages["total"]["p99"]),
+                    ms(&stages["total"]["max"])
+                )?;
+                if stages["order"]["n"].as_u64().is_some_and(|m| m >= 2) {
+                    write!(
+                        s,
+                        "；下单 P95 {} ms，P99 {} ms",
+                        ms(&stages["order"]["p95"]),
+                        ms(&stages["order"]["p99"])
+                    )?;
+                }
+                s.push('\n');
+            }
         }
         _ => s.push_str("实时成交：还没有样本\n"),
     }
@@ -754,6 +813,12 @@ pub(crate) fn explain(reason: &str, cfg: &Config) -> String {
                 short(cfg.trigger)
             );
         }
+        "本波已触发过" => {
+            return format!(
+                "没跟：这一波 {} 秒内已触发过跟单，不再重复追单",
+                cfg.window_ms / 1000
+            );
+        }
         "等待同向确认" => {
             return format!("没跟：要 {} 个钱包同向，还在等", cfg.confirmations);
         }
@@ -782,6 +847,15 @@ pub(crate) fn explain(reason: &str, cfg: &Config) -> String {
         }
         "旧仓未确认平仓" => "没跟：这一场的旧仓还没确认卖完",
         "资金或风控限额" => "没跟：资金或风控额度不够（单笔、单场、持仓场数或当日亏损）",
+        "钱包余额不足" => "没跟：执行钱包余额不足",
+        "策略现金不足" => "没跟：策略现金不足",
+        "单笔金额超限" => "没跟：计算出的下单金额超过单笔上限",
+        "单场累计已满" => "没跟：这一场累计买入已达单场上限",
+        "同时持仓已满" => "没跟：同时持仓市场数已满",
+        "当日亏损额度不足" => "没跟：今日剩余亏损额度不够开这一单",
+        "下单金额为 0" => "没跟：计算出的下单金额为 0",
+        "钱包连亏冷却中" => "没跟：该钱包连续亏损，正在冷却期暂停跟单",
+        "单钱包日亏损已满" => "没跟：该钱包今日亏损已达单钱包独立上限",
         "无对应策略仓位" => "没跟：我们没有跟这个钱包这一方向的仓位",
         "卖出信号过期" => "没跟卖：信号太旧，已暂停开仓，请核对持仓",
         "盘口过期" => "没跟：盘口数据太旧",
@@ -838,8 +912,11 @@ pub fn decisions(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<
     let names = Names::new(&Graph::load(c, w)?);
     let mut s = String::from("最近决策（新的在上）\n");
     let mut q = c.prepare_cached(
-        "SELECT d.market,d.wallet,d.side,d.outcome,d.observed_ms,d.reason,i.status
-         FROM decisions d LEFT JOIN intents i ON i.hash=d.intent WHERE d.history=0
+        "SELECT d.market,d.wallet,d.side,d.outcome,d.observed_ms,d.reason,i.status,n.detail
+         FROM decisions d
+         LEFT JOIN intents i ON i.hash=d.intent
+         LEFT JOIN decision_notes n ON n.id=d.id
+         WHERE d.history=0
          ORDER BY d.rowid DESC LIMIT ?",
     )?;
     let mut rows = q.query([RECENT_DECISIONS])?;
@@ -847,7 +924,8 @@ pub fn decisions(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<
     while let Some(r) = rows.next()? {
         let (market, wallet, side, dir): (String, String, String, String) =
             (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
-        let (at, reason, status): (i64, String, Option<String>) = (r.get(4)?, r.get(5)?, r.get(6)?);
+        let (at, reason, status, detail): (i64, String, Option<String>, Option<String>) =
+            (r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?);
         write!(
             s,
             "\n{} {} {} · {}\n→ {}",
@@ -857,6 +935,9 @@ pub fn decisions(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<
             clip(&market, 20),
             explain(&reason, cfg)
         )?;
+        if let Some(detail) = detail.filter(|x| !x.is_empty()) {
+            write!(s, "（{detail}）")?;
+        }
         if let Some(status) = status {
             write!(s, "，订单{}", order_state(&status))?;
         }
@@ -1889,9 +1970,31 @@ mod tests {
         let (_, cfg, _) = ledger(true)?;
         let engine = include_str!("engine.rs");
         let mut checked = 0;
-        // Every reason the engine can record is a literal passed to Decision::skip.
-        for part in engine.split("Decision::skip(\"").skip(1) {
-            let reason = part.split('"').next().unwrap_or_default();
+        // Every reason the engine can record is a literal passed to Decision::skip or skip_note.
+        for pat in ["Decision::skip(\"", "Decision::skip_note(\""] {
+            for part in engine.split(pat).skip(1) {
+                let reason = part.split('"').next().unwrap_or_default();
+                let plain = explain(reason, &cfg);
+                assert!(
+                    plain != clip(reason, 30) && plain.chars().count() > 4,
+                    "{reason}"
+                );
+                checked += 1;
+            }
+        }
+        for reason in [
+            "未首次跨线",
+            "本波已触发过",
+            "钱包余额不足",
+            "策略现金不足",
+            "单笔金额超限",
+            "单场累计已满",
+            "同时持仓已满",
+            "当日亏损额度不足",
+            "下单金额为 0",
+            "钱包连亏冷却中",
+            "单钱包日亏损已满",
+        ] {
             let plain = explain(reason, &cfg);
             assert!(
                 plain != clip(reason, 30) && plain.chars().count() > 4,
@@ -1899,7 +2002,7 @@ mod tests {
             );
             checked += 1;
         }
-        assert!(checked >= 15, "{checked}");
+        assert!(checked >= 25, "{checked}");
         assert_eq!(explain("BUY", &cfg), "跟单买入");
         assert_eq!(explain("SELL", &cfg), "跟随卖出");
         let mut cfg = cfg;

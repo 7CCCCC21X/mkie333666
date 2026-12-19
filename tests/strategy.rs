@@ -635,12 +635,17 @@ fn equal_block_seconds_share_a_window_point_without_moving_any_crossing() -> Res
             let total = previous.plus(f.cash)?;
             reference.push((f.time, f.qty, f.cash));
             let reason = s.play(&f, false)?;
-            if total < trigger || previous >= trigger {
+            if previous >= trigger {
+                assert_eq!(reason, "本波已触发过", "log {index}");
+                continue;
+            }
+            if total < trigger {
                 assert_eq!(reason, "未首次跨线", "log {index}");
                 continue;
             }
             crossings += 1;
             assert_ne!(reason, "未首次跨线", "log {index}");
+            assert_ne!(reason, "本波已触发过", "log {index}");
             if reason == "BUY" {
                 bought += 1;
                 let qty = reference.iter().try_fold(ZERO, |n, p| n.plus(p.1))?;
@@ -1499,5 +1504,179 @@ fn live_mode_uses_execution_wallet_balance_and_ignores_strategy_capital_cap() ->
     orders::settle(&s.c, &s.e.cfg, &s.m, U, s.m.end)?;
     assert_eq!(Portfolio::load(&s.c, &s.e.cfg, s.m.end)?.cash, a("237.21"));
     assert_eq!(Portfolio::load(&s.c, &s.e.cfg, s.m.end)?.loss, ZERO);
+    Ok(())
+}
+
+#[test]
+fn live_restart_changing_deprecated_capital_preserves_console_risk_limits() -> Result<()> {
+    let mut s = Sim::new()?;
+    db::put(&s.c, "live", &true)?;
+    // Initial live risk file: fixed=50, max_order=50, max_market=150, loss=10000, legacy capital=100.
+    s.e.cfg.cash = a("100");
+    s.e.cfg.fixed = a("50");
+    s.e.cfg.max_order = a("50");
+    s.e.cfg.max_market = a("150");
+    s.e.cfg.loss = a("10000");
+    risk::adopt(&s.c, &s.e.cfg, s.t)?;
+
+    // Console lowers live risk to fixed=5, loss=20.
+    let base = Risk::load(&s.c, &s.e.cfg)?;
+    let console_risk = Risk {
+        fixed: a("5"),
+        max_order: a("5"),
+        max_market: a("10"),
+        loss: a("20"),
+        ..base.clone()
+    };
+    risk::change(&s.c, &s.e.cfg, &base, &console_risk, s.t + 1000)?;
+    assert_eq!(Risk::load(&s.c, &s.e.cfg)?.fixed, a("5"));
+    assert_eq!(Risk::load(&s.c, &s.e.cfg)?.loss, a("20"));
+
+    // P0 Bug 2 regression: removing/changing deprecated `capital` in the live risk file and
+    // restarting MUST NOT overwrite the console's `fixed=5, loss=20` back to `50 / 10000`.
+    s.e.cfg.cash = a("0");
+    risk::adopt(&s.c, &s.e.cfg, s.t + 2000)?;
+    let after = Risk::load(&s.c, &s.e.cfg)?;
+    assert_eq!(after.fixed, a("5"));
+    assert_eq!(after.loss, a("20"));
+
+    // A genuine edit to an active field (e.g. loss=500) in the risk file DOES take precedence.
+    s.e.cfg.loss = a("500");
+    risk::adopt(&s.c, &s.e.cfg, s.t + 3000)?;
+    let overridden = Risk::load(&s.c, &s.e.cfg)?;
+    assert_eq!(overridden.fixed, a("50"));
+    assert_eq!(overridden.loss, a("500"));
+    Ok(())
+}
+
+#[test]
+fn consecutive_loss_protection_wallet_rules_and_granular_skip_notes() -> Result<()> {
+    let mut s = Sim::new()?;
+    s.e.cfg.cash = a("100");
+    s.e.cfg.loss = a("50");
+    s.e.cfg.fixed = a("5");
+    s.e.cfg.max_order = a("10");
+    s.e.cfg.max_market = a("20");
+    s.e.cfg.max_markets = 2;
+    risk::adopt(&s.c, &s.e.cfg, s.t)?;
+
+    // Configure global streak pause = 3, per-wallet streak cooldown = 2 (30 mins), live max_price = 0.85.
+    let base = Risk::load(&s.c, &s.e.cfg)?;
+    let next = Risk {
+        max_price: Some(a("0.85")),
+        max_loss_streak: 3,
+        wallet_loss_streak: 2,
+        wallet_cooldown_mins: 30,
+        ..base.clone()
+    };
+    risk::change(&s.c, &s.e.cfg, &base, &next, s.t)?;
+
+    // Wallet 0 gets independent rule: fixed=3 U, max_price=0.70, daily_loss=6 U.
+    let w0 = s.w.accounts[0].address.clone();
+    risk::set_wallet_rule(
+        &s.c,
+        &w0,
+        Some(risk::WalletRule {
+            fixed: Some(a("3")),
+            max_price: Some(a("0.7")),
+            daily_loss: Some(a("6")),
+            loss_streak: None,
+            cooldown_mins: None,
+        }),
+        s.t,
+    )?;
+
+    // 1. Sub-threshold fill records granular detail in `decision_notes`.
+    assert_eq!(s.apply(s.f(1, 0, U, Buy, "400"))?, "未首次跨线");
+    let note1: String = s.c.query_row(
+        "SELECT detail FROM decision_notes WHERE id=?",
+        [s.f(1, 0, U, Buy, "400").id],
+        |r| r.get(0),
+    )?;
+    assert!(note1.contains("3 秒累计主动买"), "{note1}");
+
+    // 2. Price above wallet 0's independent max_price (0.70) is skipped with concrete note.
+    s.b.asks = vec![(a("0.75"), a("200"))];
+    let mut hi = s.f(2, 0, U, Buy, "1000");
+    hi.cash = a("750");
+    hi.time = s.t + 5_000;
+    s.t += 5_000;
+    s.b.time = s.t;
+    assert_eq!(s.apply(hi.clone())?, "深度、限价或起订量");
+    let note2: String = s.c.query_row(
+        "SELECT detail FROM decision_notes WHERE id=?",
+        [&hi.id],
+        |r| r.get(0),
+    )?;
+    assert!(note2.contains("限价 0.7"), "{note2}");
+
+    // 3. Normal entry uses wallet 0's independent fixed=3 U (not global 5 U).
+    s.b.asks = vec![(a("0.5"), a("200"))];
+    s.t += 5_000;
+    s.b.time = s.t;
+    let mut f3 = s.f(3, 0, U, Buy, "1000");
+    f3.time = s.t;
+    assert_eq!(s.apply(f3)?, "BUY");
+    let pos = Portfolio::load(&s.c, &s.e.cfg, s.t)?.positions[&s.m.id].clone();
+    assert_eq!(
+        pos.basis,
+        a("3"),
+        "wallet rule fixed=3 U must override global 5 U"
+    );
+
+    // 4. Follow-up buy in the same 3-second wave records distinct "本波已触发过".
+    let mut f4 = s.f(4, 0, U, Buy, "1000");
+    f4.time = s.t;
+    assert_eq!(s.apply(f4)?, "本波已触发过");
+
+    // Settle Market 1 as LOSS #1 for wallet 0 (-3 U).
+    orders::settle(&s.c, &s.e.cfg, &s.m, D, s.m.end)?;
+
+    // Market 2: wallet 0 enters and settles as LOSS #2 (-3 U) -> triggers wallet 0 cooldown!
+    s.m.id = "m2".into();
+    s.m.start = s.m.end;
+    s.m.end = s.m.start + 300_000;
+    s.m.valid_until = s.m.end;
+    s.t = s.m.start + 10_000;
+    s.b.time = s.t;
+    let mut f5 = s.f(5, 0, U, Buy, "1000");
+    f5.time = s.t;
+    assert_eq!(s.apply(f5)?, "BUY");
+    orders::settle(&s.c, &s.e.cfg, &s.m, D, s.m.end)?;
+    assert!(!db::flag(&s.c, "pause")?, "global pause is at 3, not 2");
+
+    // Market 3: wallet 0 is now in cooldown ("钱包连亏冷却中"), while wallet 1 can still open!
+    s.m.id = "m3".into();
+    s.m.start = s.m.end;
+    s.m.end = s.m.start + 300_000;
+    s.m.valid_until = s.m.end;
+    s.t = s.m.start + 10_000;
+    s.b.time = s.t;
+    let mut f6 = s.f(6, 0, U, Buy, "1000");
+    f6.time = s.t;
+    assert_eq!(s.apply(f6)?, "钱包连亏冷却中");
+
+    // Wallet 1 opens (global fixed=5 U) and loses -> global streak hits 3 -> auto-pause!
+    let mut f7 = s.f(7, 1, U, Buy, "1000");
+    f7.time = s.t;
+    assert_eq!(s.apply(f7)?, "BUY");
+    orders::settle(&s.c, &s.e.cfg, &s.m, D, s.m.end)?;
+    assert!(
+        db::flag(&s.c, "pause")?,
+        "3rd consecutive global loss must auto-pause opening"
+    );
+
+    // Clear global pause & advance past 30-min cooldown: wallet 0 now hits its independent
+    // daily_loss cap (6 U lost already + 3 U > 5 U cap -> "单钱包日亏损已满").
+    db::put(&s.c, "pause", &false)?;
+    s.m.id = "m4".into();
+    s.m.start = s.m.end + 35 * 60_000;
+    s.m.end = s.m.start + 300_000;
+    s.m.valid_until = s.m.end;
+    s.t = s.m.start + 10_000;
+    s.b.time = s.t;
+    let mut f8 = s.f(8, 0, U, Buy, "1000");
+    f8.time = s.t;
+    assert_eq!(s.apply(f8)?, "单钱包日亏损已满");
     Ok(())
 }

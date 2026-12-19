@@ -639,7 +639,7 @@ async fn money_limits_change_after_a_check_from_the_page_only() -> Result<()> {
     let mut number = new.clone();
     number["loss"] = json!(20);
     let mut extra = new.clone();
-    extra["trigger"] = json!("100");
+    extra["unknownField"] = json!("100");
     for body in [
         json!({"base": base, "limits": number}),
         json!({"base": base, "limits": extra}),
@@ -1423,5 +1423,94 @@ async fn concurrent_follow_revision_conflict_and_review_cache_invalidation() -> 
         r3.body["controls_total"],
         json!(r1.body["controls_total"].as_u64().unwrap_or(0) + 1)
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn extended_limits_and_wallet_rule_api_work_end_to_end() -> Result<()> {
+    let s = Console::start(true).await?;
+    let cfg = Config::load("config.json")?;
+    let mut c = db::open(&s.path)?;
+    db::write(&mut c, |c| risk::adopt(c, &cfg, now()))?;
+    db::put(&c, "execution_cash", &json!("300"))?;
+
+    // 1. Live-edit maxPrice, trigger, windowMs, and streak protections via POST /api/limits.
+    let o1 = s.get("/api/overview", Some(TOKEN)).await?.body;
+    let base = o1["limits"]["risk"].clone();
+    let mut new = base.clone();
+    new["maxPrice"] = json!("0.85");
+    new["trigger"] = json!("600");
+    new["windowMs"] = json!(5000);
+    new["maxLossStreak"] = json!(3);
+    new["walletLossStreak"] = json!(2);
+    new["walletCooldownMins"] = json!(45);
+    let chk = s
+        .post_json(
+            "/api/limits",
+            &json!({"base": base, "limits": new, "check": true}),
+        )
+        .await?;
+    assert_eq!(chk.status, 200, "{}", chk.body);
+    assert!(
+        chk.body["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l.as_str().unwrap_or("").contains("最高买价")),
+        "{}",
+        chk.body
+    );
+    let saved = s
+        .post_json("/api/limits", &json!({"base": base, "limits": new}))
+        .await?;
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    assert_eq!(saved.body["limits"]["max_price"], json!("0.85"));
+    assert_eq!(saved.body["limits"]["trigger"], json!("600"));
+    assert_eq!(saved.body["limits"]["window_ms"], json!(5000));
+    assert_eq!(saved.body["limits"]["max_loss_streak"], json!(3));
+    assert_eq!(saved.body["limits"]["wallet_loss_streak"], json!(2));
+    assert_eq!(saved.body["limits"]["wallet_cooldown_mins"], json!(45));
+
+    // 2. Set and clear an independent per-wallet rule via POST /api/wallet-rule.
+    let target = Watchlist::load("watchlist.json")?.accounts[0]
+        .address
+        .clone();
+    let set_res = s
+        .post_json(
+            "/api/wallet-rule",
+            &json!({
+                "wallet": target,
+                "rule": {"fixed": "12", "maxPrice": "0.8", "dailyLoss": "30", "lossStreak": 2, "cooldownMins": 60}
+            }),
+        )
+        .await?;
+    assert_eq!(set_res.status, 200, "{}", set_res.body);
+    let acc = set_res.body["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["address"] == json!(target))
+        .unwrap();
+    assert_eq!(acc["rule"]["fixed"], json!("12"));
+    assert_eq!(acc["rule"]["maxPrice"], json!("0.8"));
+    assert!(
+        acc["rule_text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("每单 12 U"),
+        "{acc}"
+    );
+    // Clear the rule back to global defaults.
+    let clr_res = s
+        .post_json("/api/wallet-rule", &json!({"wallet": target, "rule": null}))
+        .await?;
+    assert_eq!(clr_res.status, 200, "{}", clr_res.body);
+    let acc2 = clr_res.body["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["address"] == json!(target))
+        .unwrap();
+    assert!(acc2["rule"].is_null());
     Ok(())
 }

@@ -265,6 +265,15 @@ struct FollowChange {
     revision: Option<String>,
 }
 
+/// Sets or clears independent risk overrides for one watched wallet.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WalletRuleChange {
+    wallet: String,
+    #[serde(default)]
+    rule: Option<risk::WalletRule>,
+}
+
 struct ReviewCache {
     day: Option<i64>,
     today: i64,
@@ -476,6 +485,12 @@ impl App {
                 }
                 return self.follow_auto(req).await;
             }
+            "/api/wallet-rule" => {
+                if get {
+                    return Ok(not_allowed("POST"));
+                }
+                return self.wallet_rule(req).await;
+            }
             _ => {
                 let action = match path.as_str() {
                     "/api/control/pause" => Control::Pause,
@@ -667,6 +682,35 @@ impl App {
             },
         }
     }
+    /// Sets or clears independent per-wallet risk overrides. Returns the updated cluster page.
+    async fn wallet_rule(self: Arc<Self>, req: Request<Incoming>) -> Result<Reply> {
+        let body = match body(req, limit("/api/wallet-rule")).await {
+            Ok(body) => body,
+            Err(reply) => return Ok(reply),
+        };
+        let Ok(change) = serde_json::from_slice::<WalletRuleChange>(&body) else {
+            return Ok(error(StatusCode::BAD_REQUEST, "单钱包风控的格式不对"));
+        };
+        let Ok(wallet) = crate::units::address(&change.wallet) else {
+            return Ok(error(StatusCode::BAD_REQUEST, "钱包地址格式错误"));
+        };
+        let app = self.clone();
+        let saved = tokio::task::spawn_blocking(move || {
+            let mut c = app.writer.lock().unwrap_or_else(PoisonError::into_inner);
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            risk::set_wallet_rule(&tx, &wallet, change.rule, now())?;
+            tx.commit()?;
+            app.clear_caches();
+            report::watch(&c, &app.cfg, &app.w)
+        });
+        match saved.await? {
+            Ok(view) => Ok(json_reply(StatusCode::OK, &view)),
+            Err(e) => match e.downcast_ref::<Refused>() {
+                Some(refused) => Ok(error(StatusCode::CONFLICT, &refused.0)),
+                None => Err(e),
+            },
+        }
+    }
     /// A check reads one snapshot and saves nothing. A change is checked again in the
     /// transaction that saves it, and the reply is the cluster page with the change.
     fn change_follow(&self, change: &FollowChange) -> Result<Value> {
@@ -709,12 +753,19 @@ impl App {
             .and_then(|v| v.as_str().and_then(|x| x.parse::<Amount>().ok()));
         if self.live
             && let Some(cash) = wallet
-            && cash < change.limits.largest()
         {
-            notes.push(format!(
-                "执行钱包现在有 {cash} U 现金，不够一单 {} U。钱包现金不够一单时不会下单",
-                change.limits.largest()
-            ));
+            if cash < change.limits.largest() {
+                notes.push(format!(
+                    "执行钱包现在有 {cash} U 现金，不够一单 {} U。钱包现金不够一单时不会下单",
+                    change.limits.largest()
+                ));
+            }
+            if change.limits.loss > cash {
+                notes.push(format!(
+                    "今日亏损上限 {} U 超过当前执行钱包余额 {cash} U，建议调低以起到日止损保护",
+                    change.limits.loss
+                ));
+            }
         }
         Ok(json!({
             "changes": lines,

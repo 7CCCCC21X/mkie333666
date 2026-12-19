@@ -542,6 +542,7 @@ struct Missed {
     dir: String,
     kind: &'static str,
     reason: String,
+    detail: Option<String>,
     count: usize,
     leader_price: Option<String>,
     limit: Option<String>,
@@ -555,7 +556,14 @@ fn window_from_meta(metas: &MarketMetas, market: &str, fallback_ms: i64) -> Stri
 fn is_routine_buy_skip(reason: &str) -> bool {
     matches!(
         reason,
-        "未首次跨线" | "被动买入" | "仅观察" | "等待同向确认" | "历史补账" | "重复" | "空批次"
+        "未首次跨线"
+            | "本波已触发过"
+            | "被动买入"
+            | "仅观察"
+            | "等待同向确认"
+            | "历史补账"
+            | "重复"
+            | "空批次"
     )
 }
 fn is_routine_sell_skip(reason: &str) -> bool {
@@ -603,12 +611,22 @@ fn short_skip_reason(raw: &str, cfg: &Config) -> String {
     match raw {
         "被动买入" => "挂单被吃（只跟主动买）".into(),
         "未首次跨线" => format!("3 秒内主动买不到 {} U", short(cfg.trigger)),
+        "本波已触发过" => "本波已触发过".into(),
         "仅观察" => "仅观察（未加入跟单）".into(),
         "等待同向确认" => format!("等 {} 个钱包同向确认", cfg.confirmations),
         "深度、限价或起订量" => "盘口深度不够或超限价".into(),
         "冻结" => "市场冻结或有未完成订单".into(),
         "已暂停开仓" => "已暂停开仓".into(),
         "资金或风控限额" => "资金或风控额度不够".into(),
+        "钱包余额不足" => "钱包余额不足".into(),
+        "策略现金不足" => "策略现金不足".into(),
+        "单笔金额超限" => "单笔金额超限".into(),
+        "单场累计已满" => "单场累计已满".into(),
+        "同时持仓已满" => "同时持仓已满".into(),
+        "当日亏损额度不足" => "当日亏损额度不足".into(),
+        "下单金额为 0" => "下单金额为 0".into(),
+        "钱包连亏冷却中" => "连亏冷却中".into(),
+        "单钱包日亏损已满" => "单钱包日亏损已满".into(),
         "目标双边持仓" => "目标同时持有涨和跌".into(),
         "集群去重或反手次数已满" => "本场已有仓或反手已满".into(),
         "临近收盘" => format!("离收盘不到 {} 秒", cfg.cutoff / 1000),
@@ -712,6 +730,7 @@ fn missed_side(
                         dir,
                         kind: "order",
                         reason,
+                        detail: None,
                         count: 1,
                         leader_price: lp,
                         limit: lim,
@@ -723,14 +742,28 @@ fn missed_side(
     // 2. Realtime decisions skipped for actionable reasons (not routine noise).
     let side_sql = if want == Side::Buy { "BUY" } else { "SELL" };
     let mut q = c.prepare_cached(
-        "SELECT market,wallet,outcome,observed_ms,reason FROM decisions
-         WHERE history=0 AND side=? AND intent IS NULL AND observed_ms>=? AND observed_ms<?
-         ORDER BY rowid",
+        "SELECT d.market,d.wallet,d.outcome,d.observed_ms,d.reason,n.detail
+         FROM decisions d LEFT JOIN decision_notes n ON n.id=d.id
+         WHERE d.history=0 AND d.side=? AND d.intent IS NULL AND d.observed_ms>=? AND d.observed_ms<?
+         ORDER BY d.rowid",
     )?;
     let mut rows = q.query(rusqlite::params![side_sql, from, to])?;
     while let Some(r) = rows.next()? {
-        let (market, wallet, dir, observed_ms, raw_reason): (String, String, String, i64, String) =
-            (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
+        let (market, wallet, dir, observed_ms, raw_reason, detail): (
+            String,
+            String,
+            String,
+            i64,
+            String,
+            Option<String>,
+        ) = (
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+        );
         let routine = if want == Side::Buy {
             is_routine_buy_skip(&raw_reason)
         } else {
@@ -740,6 +773,7 @@ fn missed_side(
             continue;
         }
         let reason = describe_skip(&raw_reason, &market, cfg, freezes);
+        let detail = detail.filter(|x| !x.is_empty());
         let key: Key = (
             market.clone(),
             wallet.clone(),
@@ -750,8 +784,11 @@ fn missed_side(
         match grouped.get_mut(&key) {
             Some(entry) => {
                 entry.count += 1;
-                if observed_ms > entry.time_ms {
+                if observed_ms >= entry.time_ms {
                     entry.time_ms = observed_ms;
+                    if detail.is_some() {
+                        entry.detail = detail;
+                    }
                 }
             }
             None => {
@@ -766,6 +803,7 @@ fn missed_side(
                         dir,
                         kind: "skip",
                         reason,
+                        detail,
                         count: 1,
                         leader_price: None,
                         limit: None,
@@ -809,6 +847,9 @@ fn missed_side_line(x: &Missed, name: &str, verb: &str) -> String {
     if let Some(lim) = &x.limit {
         notes.push(format!("限价 {lim}"));
     }
+    if let Some(detail) = &x.detail {
+        notes.push(detail.clone());
+    }
     if x.count > 1 {
         notes.push(format!("{} 笔", x.count));
     }
@@ -818,7 +859,8 @@ fn missed_side_line(x: &Missed, name: &str, verb: &str) -> String {
     s
 }
 
-/// Followed-wallet buys caught only via history backfill (e.g. after a WebSocket outage).
+/// Followed-wallet buys caught only via history backfill (e.g. after a WebSocket outage or
+/// while target inventory verification / REST reconciliation was catching up).
 struct BackfillMiss {
     time_ms: i64,
     market: String,
@@ -826,6 +868,57 @@ struct BackfillMiss {
     leader: String,
     dir: String,
     count: usize,
+    active_count: usize,
+    passive_count: usize,
+    has_detail: bool,
+    causes: BTreeMap<String, usize>,
+}
+impl BackfillMiss {
+    fn top_cause(&self) -> String {
+        self.causes
+            .iter()
+            .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
+            .map_or_else(|| "断线历史补账".to_owned(), |(k, _)| k.clone())
+    }
+    fn summary_line(&self, name: &str) -> String {
+        let dir = if self.dir == "U" { "涨" } else { "跌" };
+        if !self.has_detail {
+            return format!(
+                "{} 市场 {}（{}）· {name} 买{dir} → 断线历史补账未实时跟单（{} 笔）",
+                clock(self.time_ms),
+                self.market,
+                self.window,
+                self.count
+            );
+        }
+        let mut parts = vec![];
+        if self.active_count > 0 {
+            parts.push(format!("主动买 {} 笔", self.active_count));
+        }
+        if self.passive_count > 0 {
+            parts.push(format!("被动挂单 {} 笔", self.passive_count));
+        }
+        let flow = if parts.is_empty() {
+            format!("{} 笔", self.count)
+        } else {
+            parts.join("，")
+        };
+        format!(
+            "{} 市场 {}（{}）· {name} 买{dir} → {}（{flow}）",
+            clock(self.time_ms),
+            self.market,
+            self.window,
+            self.top_cause()
+        )
+    }
+}
+/// Parses a backfill `decision_notes` entry (`"{cause}｜{role}｜{flow} {amt} U"`).
+fn parse_backfill_note(detail: Option<&str>) -> Option<(&str, &str, &str)> {
+    let mut parts = detail?.split('｜');
+    let cause = parts.next()?.trim();
+    let role = parts.next()?.trim();
+    let flow = parts.next()?.trim();
+    (!cause.is_empty() && !role.is_empty()).then_some((cause, role, flow))
 }
 fn backfill_missed(
     c: &Connection,
@@ -836,38 +929,58 @@ fn backfill_missed(
 ) -> Result<Vec<BackfillMiss>> {
     let mut grouped: HashMap<(String, String, String), BackfillMiss> = HashMap::new();
     let mut q = c.prepare_cached(
-        "SELECT market,wallet,outcome,observed_ms FROM decisions
-         WHERE history=1 AND side='BUY' AND reason='历史补账' AND observed_ms>=? AND observed_ms<?
-         ORDER BY rowid",
+        "SELECT d.market,d.wallet,d.outcome,d.observed_ms,n.detail
+         FROM decisions d LEFT JOIN decision_notes n ON n.id=d.id
+         WHERE d.history=1 AND d.side='BUY' AND d.reason='历史补账'
+           AND d.observed_ms>=? AND d.observed_ms<?
+         ORDER BY d.rowid",
     )?;
     let mut rows = q.query([from, to])?;
     while let Some(r) = rows.next()? {
-        let (market, wallet, dir, observed_ms): (String, String, String, i64) =
-            (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
-        if !followed.contains(&wallet) {
+        let (market, wallet, dir, observed_ms, detail): (
+            String,
+            String,
+            String,
+            i64,
+            Option<String>,
+        ) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
+        let parsed = parse_backfill_note(detail.as_deref());
+        // Preserve historical backfill attribution even if the wallet was later unfollowed:
+        // rows written with a note record whether the wallet was followed at that time.
+        let was_followed = match parsed {
+            Some((_, role, _)) => role == "跟单中",
+            None => followed.contains(&wallet),
+        };
+        if !was_followed {
             continue;
         }
         let key = (market.clone(), wallet.clone(), dir.clone());
-        match grouped.get_mut(&key) {
-            Some(entry) => {
-                entry.count += 1;
-                if observed_ms > entry.time_ms {
-                    entry.time_ms = observed_ms;
-                }
+        let entry = grouped.entry(key).or_insert_with(|| {
+            let window = window_from_meta(metas, &market, observed_ms);
+            BackfillMiss {
+                time_ms: observed_ms,
+                market,
+                window,
+                leader: wallet,
+                dir,
+                count: 0,
+                active_count: 0,
+                passive_count: 0,
+                has_detail: false,
+                causes: BTreeMap::new(),
             }
-            None => {
-                let window = window_from_meta(metas, &market, observed_ms);
-                grouped.insert(
-                    key,
-                    BackfillMiss {
-                        time_ms: observed_ms,
-                        market,
-                        window,
-                        leader: wallet,
-                        dir,
-                        count: 1,
-                    },
-                );
+        });
+        entry.count += 1;
+        if observed_ms > entry.time_ms {
+            entry.time_ms = observed_ms;
+        }
+        if let Some((cause, _, flow)) = parsed {
+            entry.has_detail = true;
+            *entry.causes.entry(cause.to_owned()).or_insert(0) += 1;
+            if flow.starts_with("主动") {
+                entry.active_count += 1;
+            } else {
+                entry.passive_count += 1;
             }
         }
     }
@@ -904,17 +1017,18 @@ fn wallet_misses(
     }
     let mut map: BTreeMap<String, Acc> = BTreeMap::new();
     let mut q = c.prepare_cached(
-        "SELECT wallet,history,reason FROM decisions
-         WHERE side='BUY' AND observed_ms>=? AND observed_ms<?",
+        "SELECT d.wallet,d.history,d.reason,n.detail
+         FROM decisions d LEFT JOIN decision_notes n ON n.id=d.id
+         WHERE d.side='BUY' AND d.observed_ms>=? AND d.observed_ms<?",
     )?;
     let mut rows = q.query([from, to])?;
     while let Some(r) = rows.next()? {
-        let (wallet, history, raw_reason): (String, bool, String) =
-            (r.get(0)?, r.get(1)?, r.get(2)?);
+        let (wallet, history, raw_reason, detail): (String, bool, String, Option<String>) =
+            (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
         if only_wallet.is_some_and(|w| w != wallet) {
             continue;
         }
-        let acc = map.entry(wallet).or_insert_with(|| Acc {
+        let acc = map.entry(wallet.clone()).or_insert_with(|| Acc {
             realtime_buys: 0,
             copied_buys: 0,
             backfill_buys: 0,
@@ -923,7 +1037,13 @@ fn wallet_misses(
         });
         if history {
             if raw_reason == "历史补账" {
-                acc.backfill_buys += 1;
+                let was_followed = match parse_backfill_note(detail.as_deref()) {
+                    Some((_, role, _)) => role == "跟单中",
+                    None => followed.contains(&wallet),
+                };
+                if was_followed {
+                    acc.backfill_buys += 1;
+                }
             }
             continue;
         }
@@ -961,9 +1081,8 @@ fn wallet_misses(
     let mut out = vec![];
     for (wallet, acc) in map {
         let is_followed = followed.contains(&wallet);
-        let has_unfollowed = !acc.reasons.is_empty()
-            || (is_followed && acc.backfill_buys > 0)
-            || acc.other_market_ms.is_some();
+        let has_unfollowed =
+            !acc.reasons.is_empty() || acc.backfill_buys > 0 || acc.other_market_ms.is_some();
         if !has_unfollowed {
             continue;
         }
@@ -1014,8 +1133,8 @@ fn wallet_miss_line(x: &WalletMiss, name: &str) -> String {
             parts.push(format!("另有未跟买入：{top}"));
         }
     }
-    if x.is_followed && x.backfill_buys > 0 {
-        parts.push(format!("{} 笔因断线历史补账错过", x.backfill_buys));
+    if x.backfill_buys > 0 {
+        parts.push(format!("{} 笔历史补录未实时跟单", x.backfill_buys));
     }
     if let Some(ms) = x.other_market_ms {
         let prefix = if x.realtime_buys == 0 && x.backfill_buys == 0 {
@@ -1029,18 +1148,25 @@ fn wallet_miss_line(x: &WalletMiss, name: &str) -> String {
 }
 
 /// What holds opening back right now, a line each, or that nothing does.
-fn now_lines(c: &Connection, t: i64) -> Result<Vec<String>> {
-    let resume = resume_command(db::flag(c, "live")?);
+/// Unified with `/check` so live wallet readiness, balance, daily loss cap, and data source
+/// faults are never misreported as "开仓正常".
+fn now_lines(c: &Connection, cfg: &Config, t: i64) -> Result<Vec<String>> {
+    let cfg = &crate::risk::Risk::config(c, cfg)?;
+    let live = db::flag(c, "live")?;
+    let resume = resume_command(live);
     let mut lines = vec![];
+    let beat = db::get::<i64>(c, "heartbeat")?;
+    let started = db::get::<i64>(c, "started")?;
+    let has_daemon = beat.is_some() || started.is_some();
     // Once a daemon has ever written a heartbeat (or `started`), stopping or stalling it must
     // never read as "开仓正常".
-    match db::get::<i64>(c, "heartbeat")? {
+    match beat {
         Some(0) => lines.push("程序已停止运行，当前不会自动跟单".into()),
-        Some(beat) if !db::running(c, t)? => lines.push(format!(
+        Some(b) if !db::running(c, t)? => lines.push(format!(
             "程序心跳已中断（最后心跳 {}），可能已退出或卡住，当前不会自动跟单",
-            clock(beat)
+            clock(b)
         )),
-        None if db::get::<i64>(c, "started")?.is_some() => {
+        None if started.is_some() => {
             lines.push("程序未运行，当前不会自动跟单".into());
         }
         _ => {}
@@ -1060,6 +1186,78 @@ fn now_lines(c: &Connection, t: i64) -> Result<Vec<String>> {
     }
     if db::pending(c, None)? {
         lines.push("有订单在等结果，核对完才开新仓".into());
+    }
+    // Live wallet readiness and balance checks matching `/check`.
+    let pf = crate::orders::Portfolio::load(c, cfg, t)?;
+    let open: Vec<_> = pf
+        .positions
+        .iter()
+        .filter(|(_, x)| x.qty >= MIN_SHARES)
+        .collect();
+    let basis = open.iter().try_fold(ZERO, |n, (_, x)| n.plus(x.basis))?;
+    let budget = (cfg.ratio == ZERO).then(|| cfg.fixed.min(cfg.max_order));
+    if live {
+        let funds_set = db::get::<bool>(c, "funds_ready")?;
+        let wallet_set = db::get::<bool>(c, "wallet_ready")?;
+        if funds_set == Some(false) || (has_daemon && funds_set != Some(true)) {
+            lines.push("执行钱包资金未就绪，期间不会下单".into());
+        }
+        if wallet_set == Some(false) || (has_daemon && wallet_set != Some(true)) {
+            lines.push("执行钱包连接未就绪，期间不会下单".into());
+        }
+        if let (Some(cash), Some(b)) = (crate::orders::live_cash(c)?, budget) {
+            let avail = if db::flag(c, "cash_dirty")? {
+                pf.cash
+            } else {
+                cash
+            };
+            if avail < b {
+                lines.push(format!(
+                    "执行钱包只有 {} U，不够一单 {} U",
+                    short(avail),
+                    short(b)
+                ));
+            }
+        }
+    } else if let Some(b) = budget
+        && b > pf.cash
+        && db::get::<Value>(c, "portfolio")?.is_some()
+    {
+        lines.push(format!(
+            "策略现金只有 {} U，不够一单 {} U",
+            short(pf.cash),
+            short(b)
+        ));
+    }
+    let room = cfg.loss.saturating_sub(pf.loss.plus(basis)?);
+    if pf.loss >= cfg.loss {
+        lines.push(format!(
+            "今日已实现亏损 {} U 已达上限 {} U，今天不再开新仓",
+            short(pf.loss),
+            short(cfg.loss)
+        ));
+    } else if let Some(b) = budget
+        && b > room
+    {
+        lines.push(format!(
+            "今日亏损额度只剩 {} U，不够一单 {} U",
+            short(room),
+            short(b)
+        ));
+    }
+    if open.len() >= cfg.max_markets {
+        lines.push(format!("已在 {} 个市场持仓，名额已满", open.len()));
+    }
+    // Unhealthy data sources currently flagged down.
+    let mut down = vec![];
+    let mut q = c.prepare_cached(
+        "SELECT substr(key,8) FROM kv WHERE key>'health:' AND key<'health;' AND value='false' ORDER BY key",
+    )?;
+    for row in q.query_map([], |r| r.get::<_, String>(0))? {
+        down.push(row?);
+    }
+    if !down.is_empty() {
+        lines.push(format!("数据源异常：{}", down.join("、")));
     }
     // A market frozen while it still trades, or before it opens.
     let mut q = c.prepare_cached(
@@ -1207,6 +1405,33 @@ fn exits(c: &Connection, cfg: &Config, x: &Round) -> Result<Option<String>> {
     )))
 }
 
+/// Summarizes total backfill rows, active vs passive breakdown, and top causes.
+fn backfill_overview(list: &[BackfillMiss]) -> (usize, usize, usize, bool, String) {
+    let mut total = 0usize;
+    let mut active = 0usize;
+    let mut passive = 0usize;
+    let mut has_detail = false;
+    let mut causes: BTreeMap<&str, usize> = BTreeMap::new();
+    for b in list {
+        total += b.count;
+        active += b.active_count;
+        passive += b.passive_count;
+        has_detail |= b.has_detail;
+        for (k, v) in &b.causes {
+            *causes.entry(k.as_str()).or_insert(0) += *v;
+        }
+    }
+    let mut top: Vec<_> = causes.into_iter().collect();
+    top.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    let cause_text = top
+        .into_iter()
+        .take(3)
+        .map(|(k, n)| format!("{k} {n} 笔"))
+        .collect::<Vec<_>>()
+        .join("、");
+    (total, active, passive, has_detail, cause_text)
+}
+
 /// 复盘 for Telegram: what holds opening back now, quick issue triage, the chosen day's
 /// rounds, missed buys/sells, per-wallet unfollowed diagnosis, history backfill misses, pauses
 /// and frozen markets.
@@ -1220,6 +1445,7 @@ pub fn page_for(c: &Connection, cfg: &Config, w: &Watchlist, arg: &str, t: i64) 
     let Some(day) = parse_day_arg(arg, today) else {
         return Ok("用法：/review、/review 昨天 或 /review 2026-12-18".into());
     };
+    let cfg = &crate::risk::Risk::config(c, cfg)?;
     let is_today = day == today;
     let from = day_start(day);
     let to = if is_today {
@@ -1252,7 +1478,7 @@ pub fn page_for(c: &Connection, cfg: &Config, w: &Watchlist, arg: &str, t: i64) 
         format!("复盘 · {}", date(day))
     };
     let mut s = format!("{title}\n【现在】");
-    s.push_str(&now_lines(c, t)?.join("\n"));
+    s.push_str(&now_lines(c, cfg, t)?.join("\n"));
 
     // Problem-first triage right under 【现在】 so operators spot misses without scrolling.
     let mut flags = vec![];
@@ -1272,8 +1498,14 @@ pub fn page_for(c: &Connection, cfg: &Config, w: &Watchlist, arg: &str, t: i64) 
         }
     }
     if !backfills.is_empty() {
-        let n: usize = backfills.iter().map(|b| b.count).sum();
-        flags.push(format!("断线补漏错过 {n} 笔跟单买单"));
+        let (total, active, passive, has_detail, _) = backfill_overview(&backfills);
+        if has_detail {
+            flags.push(format!(
+                "历史补录 {total} 笔（主动买 {active} 笔，被动 {passive} 笔）"
+            ));
+        } else {
+            flags.push(format!("断线补漏错过 {total} 笔跟单买单"));
+        }
     }
     let frozen_n: usize = e.frozen.iter().map(|x| x.1).sum();
     if frozen_n > 0 {
@@ -1316,13 +1548,20 @@ pub fn page_for(c: &Connection, cfg: &Config, w: &Watchlist, arg: &str, t: i64) 
         for (a, x) in by_leader(of(day)) {
             write!(s, "\n{}：{}", names.of(&a), x.line()).ok();
         }
-        let list = of(day).collect::<Vec<_>>();
-        if list.len() > SHOWN {
+        let day_list = of(day).collect::<Vec<_>>();
+        let bands = price_band_tallies(&day_list);
+        if bands.len() > 1 {
+            s.push_str("\n\n按买入价格区间：");
+            for (label, tly) in &bands {
+                write!(s, "\n{label}：{}", tly.line()).ok();
+            }
+        }
+        if day_list.len() > SHOWN {
             write!(s, "\n\n最近 {SHOWN} 期，新的在上：").ok();
         } else {
             s.push_str("\n\n每一期，新的在上：");
         }
-        for x in list.iter().rev().take(SHOWN) {
+        for x in day_list.iter().rev().take(SHOWN) {
             write!(s, "\n\n{}", text(x, &names.of(&x.leader))).ok();
             if let Some(line) = exits(c, cfg, x)? {
                 write!(s, "\n{line}").ok();
@@ -1396,24 +1635,24 @@ pub fn page_for(c: &Connection, cfg: &Config, w: &Watchlist, arg: &str, t: i64) 
         }
     }
     if !backfills.is_empty() {
-        write!(
-            s,
-            "\n\n断线补漏错过的跟单买入（{} 处，新的在上）：",
-            backfills.len()
-        )
-        .ok();
-        for b in backfills.iter().take(5) {
-            let dir = if b.dir == "U" { "涨" } else { "跌" };
+        let (_, active, passive, has_detail, cause_text) = backfill_overview(&backfills);
+        if has_detail {
             write!(
                 s,
-                "\n{} 市场 {}（{}）· {} 买{dir} → 断线历史补账未实时跟单（{} 笔）",
-                clock(b.time_ms),
-                b.market,
-                b.window,
-                names.of(&b.leader),
-                b.count
+                "\n\n历史补录未实时跟单（{} 处，主动买 {active} 笔 / 被动 {passive} 笔；主因：{cause_text}）：",
+                backfills.len()
             )
             .ok();
+        } else {
+            write!(
+                s,
+                "\n\n断线补漏错过的跟单买入（{} 处，新的在上）：",
+                backfills.len()
+            )
+            .ok();
+        }
+        for b in backfills.iter().take(5) {
+            write!(s, "\n{}", b.summary_line(&names.of(&b.leader))).ok();
         }
     }
     if !e.controls.is_empty() {
@@ -1480,8 +1719,56 @@ fn find_wallets(g: &Graph, names: &Names, all: &[Round], query: &str) -> Vec<Str
     if !exact.is_empty() { exact } else { partial }
 }
 
-/// Dedicated Telegram `/missed [昨天|YYYY-MM-DD|用户名或地址]` diagnostic page answering
-/// "who placed orders and why didn't the bot follow?" without opening the web console.
+/// Parses an optional Telegram pagination token (`2`, `p2`, `第2页`).
+fn parse_page_token(tok: &str) -> Option<usize> {
+    let t = tok.trim();
+    let digits = t
+        .strip_prefix('p')
+        .or_else(|| t.strip_prefix('P'))
+        .or_else(|| t.strip_prefix('第').and_then(|s| s.strip_suffix('页')))
+        .unwrap_or(t);
+    if digits.is_empty() || digits.len() > 2 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<usize>().ok().filter(|&n| n >= 1)
+}
+
+fn is_reason_keyword(q: &str) -> bool {
+    const KEYS: &[&str] = &[
+        "余额",
+        "现金",
+        "资金",
+        "风控",
+        "限额",
+        "单笔",
+        "单场",
+        "持仓",
+        "亏损",
+        "冻结",
+        "盘口",
+        "深度",
+        "限价",
+        "起订",
+        "冷却",
+        "连亏",
+        "暂停",
+        "过期",
+        "收盘",
+        "补账",
+        "补录",
+        "未成交",
+        "作废",
+        "失败",
+        "双边",
+        "反手",
+        "未就绪",
+        "卖出",
+    ];
+    KEYS.iter().any(|k| q.contains(k))
+}
+
+/// Dedicated Telegram `/missed [昨天|YYYY-MM-DD] [用户名/地址|原因关键词] [页码]` diagnostic page
+/// answering "who placed orders and why didn't the bot follow?" with full pagination and filtering.
 pub fn missed_page(
     c: &Connection,
     cfg: &Config,
@@ -1489,6 +1776,7 @@ pub fn missed_page(
     arg: &str,
     t: i64,
 ) -> Result<String> {
+    let cfg = &crate::risk::Risk::config(c, cfg)?;
     let today = beijing_day(t);
     let trimmed = arg.trim();
     let g = Graph::load(c, w)?;
@@ -1496,38 +1784,44 @@ pub fn missed_page(
     let followed = crate::follow::list(c, cfg, w)?;
     let all = rounds(c, None)?;
 
-    // Argument can be a date ("昨天", "2026-12-18", "12-18"), a wallet query,
-    // or both combined (e.g. "昨天 0x871e" or "0x871e 2026-12-18").
-    let (day, only_wallet) = if let Some(d) = parse_day_arg(trimmed, today) {
-        (d, None)
-    } else {
-        let mut day = today;
-        let mut wallet_query = trimmed;
-        let mut matches = find_wallets(&g, &names, &all, wallet_query);
-        if matches.is_empty() {
-            if let Some((first, rest)) = trimmed.split_once(char::is_whitespace)
-                && !rest.trim().is_empty()
-                && let Some(d) = parse_day_arg(first, today)
-            {
-                day = d;
-                wallet_query = rest.trim();
-                matches = find_wallets(&g, &names, &all, wallet_query);
-            } else if let Some((rest, last)) = trimmed.rsplit_once(char::is_whitespace)
-                && !rest.trim().is_empty()
-                && let Some(d) = parse_day_arg(last, today)
-            {
-                day = d;
-                wallet_query = rest.trim();
-                matches = find_wallets(&g, &names, &all, wallet_query);
-            }
-        }
-        if matches.is_empty() {
-            return Ok(format!(
-                "没有找到匹配“{}”的日期或钱包。\n用法：/missed、/missed 昨天、/missed 2026-12-18、/missed 用户名/地址 或 /missed 昨天 用户名/地址",
-                clip(wallet_query, 32)
-            ));
-        }
-        if matches.len() > 1 {
+    let mut tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let mut page_num: usize = 1;
+    if let Some(last) = tokens.last().copied()
+        && let Some(p) = parse_page_token(last)
+    {
+        page_num = p;
+        tokens.pop();
+    } else if let Some(first) = tokens.first().copied()
+        && let Some(p) = parse_page_token(first)
+    {
+        page_num = p;
+        tokens.remove(0);
+    }
+
+    let mut day = today;
+    let mut explicit_day: Option<String> = None;
+    if let Some(first) = tokens.first().copied()
+        && let Some(d) = parse_day_arg(first, today)
+    {
+        day = d;
+        explicit_day = Some(first.to_owned());
+        tokens.remove(0);
+    } else if let Some(last) = tokens.last().copied()
+        && let Some(d) = parse_day_arg(last, today)
+    {
+        day = d;
+        explicit_day = Some(last.to_owned());
+        tokens.pop();
+    }
+
+    let rest = tokens.join(" ");
+    let mut only_wallet: Option<String> = None;
+    let mut reason_filter: Option<String> = None;
+    if !rest.is_empty() {
+        let matches = find_wallets(&g, &names, &all, &rest);
+        if matches.len() == 1 {
+            only_wallet = Some(matches[0].clone());
+        } else if matches.len() > 1 {
             let mut s = format!(
                 "匹配到 {} 个钱包，请输入更精确的用户名或地址：\n",
                 matches.len()
@@ -1536,9 +1830,22 @@ pub fn missed_page(
                 writeln!(s, "{} {a}", names.of(a)).ok();
             }
             return Ok(s.trim_end().to_owned());
+        } else if let Some(kw) = rest
+            .strip_prefix("原因:")
+            .or_else(|| rest.strip_prefix("原因："))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            reason_filter = Some(kw.to_owned());
+        } else if is_reason_keyword(&rest) {
+            reason_filter = Some(rest.clone());
+        } else {
+            return Ok(format!(
+                "没有找到匹配“{}”的日期、钱包或原因关键词。\n用法：/missed [昨天|YYYY-MM-DD] [用户名/地址|原因关键词] [页码]\n例如：/missed 2、/missed 昨天 2、/missed 余额、/missed 昨天 用户名",
+                clip(&rest, 32)
+            ));
         }
-        (day, Some(matches[0].clone()))
-    };
+    }
 
     let is_today = day == today;
     let from = day_start(day);
@@ -1555,22 +1862,44 @@ pub fn missed_page(
     });
 
     let filter = only_wallet.as_deref();
+    let kw = reason_filter.as_deref();
+    let matches_kw = |m: &Missed| {
+        kw.is_none_or(|k| {
+            m.reason.contains(k) || m.detail.as_deref().is_some_and(|d| d.contains(k))
+        })
+    };
     let missed_buys: Vec<Missed> = missed_side(c, cfg, day, from, to, Side::Buy, &metas, &freezes)?
         .into_iter()
-        .filter(|m| filter.is_none_or(|a| m.leader == a))
+        .filter(|m| filter.is_none_or(|a| m.leader == a) && matches_kw(m))
         .collect();
     let missed_sell: Vec<Missed> = missed_sells(c, cfg, day, from, to, &metas, &freezes)?
         .into_iter()
-        .filter(|m| filter.is_none_or(|a| m.leader == a))
+        .filter(|m| filter.is_none_or(|a| m.leader == a) && matches_kw(m))
         .collect();
     let backfills: Vec<BackfillMiss> = backfill_missed(c, from, to, &metas, &followed)?
         .into_iter()
-        .filter(|b| filter.is_none_or(|a| b.leader == a))
+        .filter(|b| {
+            filter.is_none_or(|a| b.leader == a)
+                && kw.is_none_or(|k| {
+                    k.contains("补账")
+                        || k.contains("补录")
+                        || b.causes.keys().any(|c| c.contains(k))
+                })
+        })
         .collect();
-    let wallets = wallet_misses(c, cfg, from, to, &followed, &copied_wallets, filter)?;
+    let wallets = if kw.is_none() {
+        wallet_misses(c, cfg, from, to, &followed, &copied_wallets, filter)?
+    } else {
+        vec![]
+    };
     let e = events(c, from, to)?;
 
-    let heading = match filter {
+    let total_pages = missed_buys.len().div_ceil(MISSED_PAGE_SHOWN).max(1);
+    let cur_page = page_num.clamp(1, total_pages);
+    let page_start = (cur_page - 1) * MISSED_PAGE_SHOWN;
+    let page_end = (page_start + MISSED_PAGE_SHOWN).min(missed_buys.len());
+
+    let mut heading = match filter {
         Some(a) if is_today => format!(
             "未跟排查 · {}（今天 {}）",
             names.of(a),
@@ -1583,7 +1912,16 @@ pub fn missed_page(
         ),
         None => format!("未跟排查 · {}", date(day)),
     };
-    let mut s = format!("{heading}\n【当前状态】{}", now_lines(c, t)?.join("\n"));
+    if let Some(k) = kw {
+        write!(heading, " · 筛选“{k}”").ok();
+    }
+    if total_pages > 1 {
+        write!(heading, " · 第 {cur_page}/{total_pages} 页").ok();
+    }
+    let mut s = format!(
+        "{heading}\n【当前状态】{}",
+        now_lines(c, cfg, t)?.join("\n")
+    );
 
     if let Some(a) = filter {
         let role = if followed.contains(a) {
@@ -1597,7 +1935,7 @@ pub fn missed_page(
     }
 
     let mut any = false;
-    if !missed_sell.is_empty() {
+    if cur_page == 1 && !missed_sell.is_empty() {
         any = true;
         write!(
             s,
@@ -1611,45 +1949,48 @@ pub fn missed_page(
     }
     if !missed_buys.is_empty() {
         any = true;
-        let showing = missed_buys.len().min(MISSED_PAGE_SHOWN);
+        let pager = if total_pages > 1 {
+            format!(
+                "，第 {cur_page}/{total_pages} 页（第 {}–{} 条）",
+                page_start + 1,
+                page_end
+            )
+        } else {
+            String::new()
+        };
         write!(
             s,
-            "\n\n【已下单未成交 / 跨线被拦截（共 {} 处{}，新的在上）】",
-            missed_buys.len(),
-            if missed_buys.len() > showing {
-                format!("，显示最新 {showing} 处")
-            } else {
-                String::new()
-            }
+            "\n\n【已下单未成交 / 跨线被拦截（共 {} 处{pager}，新的在上）】",
+            missed_buys.len()
         )
         .ok();
-        for x in missed_buys.iter().take(MISSED_PAGE_SHOWN) {
+        for x in &missed_buys[page_start..page_end] {
             write!(s, "\n{}", missed_line(x, &names.of(&x.leader))).ok();
         }
     }
-    if !backfills.is_empty() {
+    if cur_page == 1 && !backfills.is_empty() {
         any = true;
-        write!(
-            s,
-            "\n\n【断线补漏错过的买入（共 {} 处，新的在上）】",
-            backfills.len()
-        )
-        .ok();
-        for b in backfills.iter().take(10) {
-            let dir = if b.dir == "U" { "涨" } else { "跌" };
+        let (_, active, passive, has_detail, cause_text) = backfill_overview(&backfills);
+        if has_detail {
             write!(
                 s,
-                "\n{} 市场 {}（{}）· {} 买{dir} → 断线历史补账未实时跟单（{} 笔）",
-                clock(b.time_ms),
-                b.market,
-                b.window,
-                names.of(&b.leader),
-                b.count
+                "\n\n【历史补录未实时跟单（共 {} 处，主动买 {active} 笔 / 被动 {passive} 笔；主因：{cause_text}）】",
+                backfills.len()
+            )
+            .ok();
+        } else {
+            write!(
+                s,
+                "\n\n【断线补漏错过的买入（共 {} 处，新的在上）】",
+                backfills.len()
             )
             .ok();
         }
+        for b in backfills.iter().take(10) {
+            write!(s, "\n{}", b.summary_line(&names.of(&b.leader))).ok();
+        }
     }
-    if !wallets.is_empty() {
+    if cur_page == 1 && !wallets.is_empty() {
         any = true;
         let section = if filter.is_some() {
             "【全部没跟原因汇总】".to_owned()
@@ -1664,7 +2005,7 @@ pub fn missed_page(
             write!(s, "\n{}", wallet_miss_line(wm, &names.of(&wm.wallet))).ok();
         }
     }
-    if filter.is_none() && !e.frozen.is_empty() {
+    if cur_page == 1 && filter.is_none() && kw.is_none() && !e.frozen.is_empty() {
         any = true;
         let n: usize = e.frozen.iter().map(|x| x.1).sum();
         write!(s, "\n\n【冻结市场 {n} 次】").ok();
@@ -1675,7 +2016,34 @@ pub fn missed_page(
     if !any {
         s.push_str("\n\n这一天没有未买上、漏卖或有下单却 0 跟单的记录。");
     }
-    s.push_str("\n\n发 /missed 昨天、/missed YYYY-MM-DD 或 /missed 用户名/地址 可继续排查。");
+    let mut cmd_prefix = vec![];
+    if let Some(d) = explicit_day {
+        cmd_prefix.push(d);
+    }
+    if !rest.is_empty() {
+        cmd_prefix.push(rest);
+    }
+    let prefix = if cmd_prefix.is_empty() {
+        String::new()
+    } else {
+        format!("{} ", cmd_prefix.join(" "))
+    };
+    if cur_page < total_pages {
+        write!(
+            s,
+            "\n\n发 /missed {prefix}{} 看下一页（第 {cur_page}/{total_pages} 页）。",
+            cur_page + 1
+        )
+        .ok();
+    } else if total_pages > 1 {
+        write!(
+            s,
+            "\n\n已到最后一页（第 {cur_page}/{total_pages} 页），发 /missed {prefix}1 返回首页。"
+        )
+        .ok();
+    } else {
+        s.push_str("\n\n发 /missed 昨天、/missed 余额、/missed 用户名 或 /missed 2 可筛选与翻页。");
+    }
     Ok(s)
 }
 
@@ -1792,6 +2160,62 @@ fn curve_and_stats(list: &[&Round]) -> Value {
     })
 }
 
+/// Entry-price bands for diagnosing risk/reward across odds levels.
+const PRICE_BANDS: [(&str, u128, u128); 6] = [
+    ("0.00–0.30", 0, 300_000_000_000_000_000),
+    (
+        "0.30–0.50",
+        300_000_000_000_000_000,
+        500_000_000_000_000_000,
+    ),
+    (
+        "0.50–0.70",
+        500_000_000_000_000_000,
+        700_000_000_000_000_000,
+    ),
+    (
+        "0.70–0.85",
+        700_000_000_000_000_000,
+        850_000_000_000_000_000,
+    ),
+    (
+        "0.85–0.95",
+        850_000_000_000_000_000,
+        950_000_000_000_000_000,
+    ),
+    ("0.95–1.00", 950_000_000_000_000_000, u128::MAX),
+];
+
+fn price_band_tallies(list: &[&Round]) -> Vec<(&'static str, Tally)> {
+    let mut tallies: Vec<(&'static str, Tally)> = PRICE_BANDS
+        .iter()
+        .map(|(label, _, _)| (*label, Tally::default()))
+        .collect();
+    for x in list {
+        let Some(p) = x.price else {
+            continue;
+        };
+        if let Some(idx) = PRICE_BANDS
+            .iter()
+            .position(|(_, lo, hi)| p.0 >= *lo && p.0 < *hi)
+        {
+            tallies[idx].1.add(x);
+        }
+    }
+    tallies.into_iter().filter(|(_, t)| t.rounds > 0).collect()
+}
+
+fn price_bands_json(list: &[&Round]) -> Vec<Value> {
+    price_band_tallies(list)
+        .into_iter()
+        .map(|(band, tally)| {
+            let mut v = tally.json();
+            v["band"] = json!(band);
+            v
+        })
+        .collect()
+}
+
 /// Lightweight domain-specific stamp of tables/keys that affect review & performance metrics,
 /// intentionally ignoring frequent `heartbeat`, `head`, `books`, and `delivery` writes so the
 /// 4-second daemon heartbeat never busts console caches.
@@ -1829,8 +2253,12 @@ impl StatsStamp {
         let mut h = DefaultHasher::new();
         let mut q = c.prepare_cached(
             "SELECT key,value FROM kv
-             WHERE key IN ('pause','emergency','reorg','live','risk','follow_list','graph')
+             WHERE key IN ('pause','emergency','reorg','live','risk','follow_list','graph',
+                           'execution_cash','funds_ready','wallet_ready','streak_state',
+                           'wallet_rules','unredeemed_ref_cash')
                 OR (key>='last_bet_' AND key<'last_bet`')
+                OR (key>'unredeemed:' AND key<'unredeemed;')
+                OR (key>'health:' AND key<'health;')
              ORDER BY key",
         )?;
         for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
@@ -1884,7 +2312,7 @@ fn leaderboard(c: &Connection, names: &Names, all: &[Round], t: i64) -> Result<V
 }
 
 /// Compact performance summary for the web console Overview tab (today & overall PnL, return %,
-/// drawdown, equity curve, and multi-window wallet leaderboard).
+/// drawdown, equity curve, price-band breakdown, and multi-window wallet leaderboard).
 pub fn overview_summary(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Value> {
     let names = Names::new(&Graph::load(c, w)?);
     let all = rounds(c, None)?;
@@ -1898,6 +2326,7 @@ pub fn overview_summary(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> 
     }
     let risk = crate::risk::Risk::load(c, cfg)?;
     let live = db::flag(c, "live")?;
+    let mut unredeemed = ZERO;
     let base_wei: Option<i128> = if live {
         crate::orders::live_cash(c)?.and_then(|wallet| {
             let pf = crate::orders::Portfolio::load(c, cfg, t).ok()?;
@@ -1907,7 +2336,12 @@ pub fn overview_summary(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> 
                 .filter(|x| x.qty >= MIN_SHARES)
                 .try_fold(ZERO, |acc, x| acc.plus(x.basis))
                 .ok()?;
-            let equity = i128::try_from(wallet.plus(open_basis).ok()?.0).ok()?;
+            // Include settled winning payouts not yet redeemed into execution_cash so the
+            // implied starting equity stays invariant before vs after on-chain redemption.
+            let pending_payout = crate::orders::live_unredeemed(c, wallet).ok()?;
+            unredeemed = pending_payout;
+            let equity_amt = wallet.plus(open_basis).ok()?.plus(pending_payout).ok()?;
+            let equity = i128::try_from(equity_amt.0).ok()?;
             let base = equity.saturating_sub(overall_tally.pnl);
             (base > 0).then_some(base)
         })
@@ -1924,12 +2358,21 @@ pub fn overview_summary(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> 
     } else {
         None
     };
+    let roi_on_spent = if overall_tally.cost > ZERO && overall_tally.settled > 0 {
+        let pct = (overall_tally.pnl as f64 / overall_tally.cost.0 as f64) * 100.0;
+        Some((pct * 10.0).round() / 10.0)
+    } else {
+        None
+    };
     let all_refs = all.iter().collect::<Vec<_>>();
     Ok(json!({
         "today": today_tally.json(),
         "overall": overall_tally.json(),
         "return_pct": return_pct,
+        "roi_on_spent": roi_on_spent,
+        "unredeemed": short(unredeemed),
         "stats": curve_and_stats(&all_refs),
+        "price_bands": price_bands_json(&all_refs),
         "rankings": leaderboard(c, &names, &all, t)?,
     }))
 }
@@ -2053,6 +2496,16 @@ pub fn wallet_page(
     let mut s = format!(
         "钱包详情：{display}\n{addr}\n状态：{role} · 最近确认现金 {cash} · 最近投注 {recent_bet}\n"
     );
+    let rules = crate::risk::wallet_rules(c)?;
+    if let Some(rule) = rules.get(addr) {
+        writeln!(s, "独立风控：{}", rule.describe()).ok();
+    }
+    let streaks = crate::risk::StreakState::load(c, t)?;
+    if let Some(&until) = streaks.wallet_cooldown.get(addr)
+        && until > t
+    {
+        writeln!(s, "风控状态：连亏冷却中（至 {} 恢复开仓）", clock(until)).ok();
+    }
     writeln!(
         s,
         "\n【战绩】\n近 24 小时：{}\n近 7 天：{}\n全部：{}",
@@ -2114,7 +2567,7 @@ fn missed_days(c: &Connection, today: i64, metas: &MarketMetas) -> Result<Vec<i6
         "SELECT DISTINCT ((observed_ms + 28800000) / 86400000)
          FROM decisions
          WHERE observed_ms >= ? AND history = 0 AND side = 'BUY' AND intent IS NULL
-           AND reason NOT IN ('未首次跨线','被动买入','仅观察','等待同向确认','历史补账','重复','空批次')",
+           AND reason NOT IN ('未首次跨线','本波已触发过','被动买入','仅观察','等待同向确认','历史补账','重复','空批次')",
     )?;
     for row in q.query_map([oldest], |r| r.get::<_, i64>(0))? {
         out.push(row?);
@@ -2144,7 +2597,7 @@ fn missed_days(c: &Connection, today: i64, metas: &MarketMetas) -> Result<Vec<i6
 
 /// The console's 复盘 page for a Beijing day, today by default: its rounds and totals, each
 /// followed account's share that day and overall, missed buy attempts, equity curve, rankings,
-/// and why the other fills were not followed.
+/// price-band performance, and why the other fills were not followed.
 pub fn view(
     c: &Connection,
     cfg: &Config,
@@ -2152,6 +2605,7 @@ pub fn view(
     day: Option<i64>,
     t: i64,
 ) -> Result<Value> {
+    let cfg = &crate::risk::Risk::config(c, cfg)?;
     let names = Names::new(&Graph::load(c, w)?);
     let all = rounds(c, None)?;
     let metas = load_metas(c)?;
@@ -2215,6 +2669,7 @@ pub fn view(
                 "dir": x.dir,
                 "kind": x.kind,
                 "reason": x.reason,
+                "detail": x.detail,
                 "count": x.count,
                 "leader_price": x.leader_price,
                 "limit": x.limit,
@@ -2243,11 +2698,13 @@ pub fn view(
         "overall_leaders": people(by_leader(all.iter())),
         "stats": curve_and_stats(&all_refs),
         "day_stats": curve_and_stats(&day_refs),
+        "price_bands": price_bands_json(&all_refs),
+        "day_price_bands": price_bands_json(&day_refs),
         "rankings": leaderboard(c, &names, &all, t)?,
         "fills": f.all, "followed": f.followed,
         "reasons": f.skipped.into_iter().map(|(r, n)| json!({"reason": r, "count": n})).collect::<Vec<_>>(),
         // What holds opening back now, whichever day is shown.
-        "now": now_lines(c, t)?,
+        "now": now_lines(c, cfg, t)?,
         "controls": e.controls.iter().skip(skip).map(|(at, what)| json!({"time_ms": at, "text": what})).collect::<Vec<_>>(),
         "controls_total": e.controls.len(),
         "frozen": e.frozen.iter().map(|(why, n, at, market)| json!({"reason": why, "count": n, "last_ms": at, "market": market})).collect::<Vec<_>>(),

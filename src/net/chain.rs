@@ -535,7 +535,7 @@ impl Network {
                     };
                     let fill = log.decode(m)?;
                     let t = now();
-                    engine.ingest(
+                    engine.ingest_with_note(
                         c,
                         Observation {
                             fill: &fill,
@@ -546,6 +546,7 @@ impl Network {
                             history: true,
                         },
                         &log,
+                        Some("确认日志补录"),
                     )?;
                 }
                 graph.save(c)?;
@@ -693,12 +694,33 @@ impl Network {
                     db::get::<i64>(c, &format!("cursor:marketId:{}", m.id))?.is_some_and(recent);
                 let verified =
                     db::get::<i64>(c, &format!("verified:{}:{}", m.id, owner))?.is_some_and(recent);
-                let unsafe_source = !verified
-                    || !rest_ready
-                    || !can_trade
-                    || db::get::<bool>(c, "health:BSC RPC")? != Some(true)
-                    || db::flag(c, "reorg")?;
-                engine.ingest_burst(c, &m, b.as_ref(), &rows, t, unsafe_source)?;
+                let mut why = vec![];
+                if !verified {
+                    why.push("目标持仓待核验");
+                }
+                if !rest_ready {
+                    why.push("REST对账过期");
+                }
+                if !can_trade {
+                    why.push("断线重连追块中");
+                }
+                if db::get::<bool>(c, "health:BSC RPC")? != Some(true) {
+                    why.push("RPC节点异常");
+                }
+                if db::flag(c, "reorg")? {
+                    why.push("链重组冻结");
+                }
+                let unsafe_source = !why.is_empty();
+                let history_why = unsafe_source.then(|| why.join("、"));
+                engine.ingest_burst_reason(
+                    c,
+                    &m,
+                    b.as_ref(),
+                    &rows,
+                    t,
+                    unsafe_source,
+                    history_why.as_deref(),
+                )?;
                 Ok(())
             })
             .await

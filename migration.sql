@@ -63,5 +63,9 @@ CREATE TABLE IF NOT EXISTS latency_runs(
   id INTEGER PRIMARY KEY, started_ms INTEGER NOT NULL, report TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS intents_status ON intents(status);
+-- Concrete numeric/cause details for skipped and backfilled decisions. Older versions ignore it.
+CREATE TABLE IF NOT EXISTS decision_notes(
+  id TEXT PRIMARY KEY, detail TEXT NOT NULL
+) WITHOUT ROWID;
 PRAGMA user_version=1;
 COMMIT;

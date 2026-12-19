@@ -176,6 +176,7 @@ async fn serve(
                 Page::Decisions => check::decisions(c, &cfg, &w, now()),
                 Page::Orders => check::orders(c, &cfg, &w, now()),
                 Page::Review => review::page(c, &cfg, &w, now()),
+                Page::Missed => review::missed_page(c, &cfg, &w, "", now()),
                 Page::Rank => review::rank_page(c, &w, now()),
                 Page::List => follow::text(c, &cfg, &w),
             }))

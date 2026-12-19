@@ -952,3 +952,166 @@ fn review_fixes_for_curve_count_missed_days_long_wallet_name_and_heartbeat_stamp
     assert_ne!(s2, s3, "pause change must invalidate StatsStamp");
     Ok(())
 }
+
+#[test]
+fn review_and_missed_pages_diagnose_freeze_reason_missed_sell_backfill_and_zero_copy_wallets()
+-> Result<()> {
+    let (c, cfg, w) = ledger()?;
+    let wallet_passive = "0x00000000000000000000000000000000000000b1";
+    let wallet_watch = "0x00000000000000000000000000000000000000b2";
+    let wallet_other = "0x00000000000000000000000000000000000000b3";
+
+    let mut g = Graph::load(&c, &w)?;
+    for (addr, name, signal) in [
+        (LEADER, "鲸鱼主号", true),
+        (wallet_passive, "被动大户", true),
+        (wallet_watch, "观察大佬", false),
+        (wallet_other, "其他盘玩家", true),
+    ] {
+        g.accounts.insert(
+            addr.into(),
+            crate::config::Account {
+                address: addr.into(),
+                group: "manual".into(),
+                name: name.into(),
+                paper_signal: signal,
+            },
+        );
+    }
+    g.save(&c)?;
+    let mut followed = crate::follow::configured(&cfg, &w, false);
+    followed.insert(LEADER.into());
+    followed.insert(wallet_passive.into());
+    followed.insert(wallet_other.into());
+    followed.remove(wallet_watch);
+    crate::follow::adopt(&c, &cfg, &w, &followed, T - 3_600_000)?;
+
+    // Today's market 8801 had a freeze alert (db::lock_with format), a frozen BUY skip, and a missed SELL.
+    market(&c, "8801", 60_000)?;
+    market(&c, "8802", 180_000)?;
+    db::emit(
+        &c,
+        "freeze:8801",
+        "市场已冻结",
+        T - 130_000,
+        "市场 8801\n链上份额与目标成交账本不符，需先核对",
+    )?;
+    c.execute(
+        "INSERT INTO decisions VALUES('f-buy','8801',?,'BUY','U',?,?,?,0,'冻结',40,NULL,NULL,NULL)",
+        params![LEADER, T - 120_200, T - 120_000, T - 120_000],
+    )?;
+    c.execute(
+        "INSERT INTO decisions VALUES('f-sell','8801',?,'SELL','U',?,?,?,0,'盘口不满足',40,NULL,NULL,NULL)",
+        params![LEADER, T - 90_200, T - 90_000, T - 90_000],
+    )?;
+    // History-backfill missed buy for followed LEADER (history=1, reason='历史补账').
+    c.execute(
+        "INSERT INTO decisions VALUES('hist-1','8802',?,'BUY','D',?,?,?,1,'历史补账',40,NULL,NULL,NULL)",
+        params![LEADER, T - 180_200, T - 180_000, T - 180_000],
+    )?;
+
+    // Zero-copy wallets today: passive + below-threshold, watch-only, and non-BTC-5m market.
+    c.execute(
+        "INSERT INTO decisions VALUES('p-1','8801',?,'BUY','U',?,?,?,0,'被动买入',40,NULL,NULL,NULL)",
+        params![wallet_passive, T - 110_200, T - 110_000, T - 110_000],
+    )?;
+    c.execute(
+        "INSERT INTO decisions VALUES('p-2','8801',?,'BUY','U',?,?,?,0,'被动买入',40,NULL,NULL,NULL)",
+        params![wallet_passive, T - 105_200, T - 105_000, T - 105_000],
+    )?;
+    c.execute(
+        "INSERT INTO decisions VALUES('p-3','8801',?,'BUY','U',?,?,?,0,'未首次跨线',40,NULL,NULL,NULL)",
+        params![wallet_passive, T - 100_200, T - 100_000, T - 100_000],
+    )?;
+    c.execute(
+        "INSERT INTO decisions VALUES('w-1','8801',?,'BUY','D',?,?,?,0,'仅观察',40,NULL,NULL,NULL)",
+        params![wallet_watch, T - 95_200, T - 95_000, T - 95_000],
+    )?;
+    db::put(&c, &format!("last_bet_other:{wallet_other}"), &(T - 50_000))?;
+
+    // Yesterday's missed buy for wallet_passive on market 8700.
+    let yday_ms = T - 86_400_000;
+    market(&c, "8700", 86_400_000)?;
+    c.execute(
+        "INSERT INTO decisions VALUES('y-1','8700',?,'BUY','U',?,?,?,0,'深度、限价或起订量',40,NULL,NULL,NULL)",
+        params![wallet_passive, yday_ms - 200, yday_ms, yday_ms],
+    )?;
+
+    // 1. Default `/review` surfaces problems at the top with concrete causes.
+    let rev = page(&c, &cfg, &w, T)?;
+    assert!(
+        rev.contains("【问题速览】")
+            && rev.contains("⚠️ 未跟卖出 1 处")
+            && rev.contains("未买上 1 处")
+            && rev.contains("冻结市场 1 次")
+            && rev.contains("断线补漏错过 1 笔跟单买单"),
+        "{rev}"
+    );
+    assert!(
+        rev.contains("市场已冻结：链上份额与目标成交账本不符，需先核对"),
+        "{rev}"
+    );
+    assert!(
+        rev.contains("⚠️ 今天未跟上卖出（1 处") && rev.contains("市场 8801"),
+        "{rev}"
+    );
+    assert!(
+        rev.contains("有下单但今天 0 跟单的钱包")
+            && rev.contains("被动大户")
+            && rev.contains("观察大佬")
+            && rev.contains("仅观察（未加入跟单）")
+            && rev.contains("其他盘玩家")
+            && rev.contains("仅在其他非跟踪市场投注"),
+        "{rev}"
+    );
+    assert!(
+        rev.contains("断线补漏错过的跟单买入") && rev.contains("市场 8802"),
+        "{rev}"
+    );
+
+    // 2. Dated `/review 昨天` and `/review 2026-12-15` show yesterday's missed buy cleanly.
+    let y_rel = page_for(&c, &cfg, &w, "昨天", T)?;
+    let y_abs = page_for(&c, &cfg, &w, "2026-12-15", T)?;
+    assert!(
+        y_rel.contains("复盘 · 2026-12-15")
+            && y_rel.contains("市场 8700")
+            && y_rel.contains("被动大户"),
+        "{y_rel}"
+    );
+    assert_eq!(y_rel, y_abs);
+    assert!(page_for(&c, &cfg, &w, "明天", T)?.contains("用法：/review"));
+
+    // 3. Dedicated `/missed` page, wallet filter, and combined `<date> <wallet>` filter.
+    let missed_all = missed_page(&c, &cfg, &w, "", T)?;
+    assert!(
+        missed_all.contains("未跟排查 · 今天 12-16")
+            && missed_all.contains("⚠️ 未跟上卖出")
+            && missed_all.contains("市场已冻结：链上份额与目标成交账本不符，需先核对")
+            && missed_all.contains("被动大户")
+            && missed_all.contains("观察大佬")
+            && missed_all.contains("其他盘玩家")
+            && missed_all.contains("断线补漏错过的买入"),
+        "{missed_all}"
+    );
+    let missed_one = missed_page(&c, &cfg, &w, "被动大户", T)?;
+    assert!(
+        missed_one.contains("被动大户")
+            && missed_one.contains("挂单被吃（只跟主动买） 2 笔")
+            && missed_one.contains("3 秒内主动买不到 500 U 1 笔"),
+        "{missed_one}"
+    );
+    let missed_yday_wallet = missed_page(&c, &cfg, &w, "昨天 被动大户", T)?;
+    assert!(
+        missed_yday_wallet.contains("未跟排查 · 被动大户（2026-12-15）")
+            && missed_yday_wallet.contains("市场 8700"),
+        "{missed_yday_wallet}"
+    );
+
+    // 4. `/wallet` detail includes today's skip-reason breakdown.
+    let detail = wallet_page(&c, &cfg, &w, "被动大户", T)?;
+    assert!(
+        detail.contains("【今天没跟的原因】") && detail.contains("挂单被吃（只跟主动买） 2 笔"),
+        "{detail}"
+    );
+    Ok(())
+}

@@ -29,15 +29,17 @@ pub enum Page {
     Decisions,
     Orders,
     Review,
+    Missed,
     Rank,
     List,
 }
 impl Page {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Check,
         Self::Decisions,
         Self::Orders,
         Self::Review,
+        Self::Missed,
         Self::Rank,
         Self::List,
     ];
@@ -48,6 +50,7 @@ impl Page {
             Self::Decisions => "最近决策",
             Self::Orders => "订单持仓",
             Self::Review => "复盘",
+            Self::Missed => "未跟排查",
             Self::Rank => "钱包排行",
             Self::List => "跟单名单",
         }
@@ -58,6 +61,7 @@ impl Page {
             Self::Decisions => "/decisions",
             Self::Orders => "/orders",
             Self::Review => "/review",
+            Self::Missed => "/missed",
             Self::Rank => "/rank",
             Self::List => "/list",
         }
@@ -185,7 +189,7 @@ const ADD_BUTTON: &str = "添加跟单";
 /// A confirmation counts only this soon after the tap that asked for it.
 const CONFIRM_MS: i64 = 60_000;
 /// The list behind Telegram's menu button. Picking one sends it at once, like typing it.
-const MENU: [(&str, &str); 14] = [
+const MENU: [(&str, &str); 15] = [
     ("status", "查看数据源、暂停状态和持仓"),
     (
         "check",
@@ -193,7 +197,14 @@ const MENU: [(&str, &str); 14] = [
     ),
     ("decisions", "最近决策：目标的每笔成交跟了没有，没跟的原因"),
     ("orders", "订单持仓：现金、当前持仓和最近订单的结果"),
-    ("review", "复盘：今天每一期的盈亏、胜率、未买上和跟单对象"),
+    (
+        "review",
+        "复盘：问题速览、盈亏胜率与未跟原因，支持 /review 昨天 或日期",
+    ),
+    (
+        "missed",
+        "未跟排查：谁下单没跟上及原因，支持 /missed 昨天 或 用户名",
+    ),
     ("rank", "钱包排行：近 24 小时、7 天和全部的跟单钱包胜率盈亏"),
     (
         "wallet",
@@ -210,9 +221,10 @@ const MENU: [(&str, &str); 14] = [
 const MENU_TEXT: &str = "按钮在输入框下方：
 状态：查看数据源、暂停状态和持仓
 全面检查：运行、版本、数据源、市场、资金、持仓、信号、延迟和提醒，有问题的排在最前
+未跟排查：快速看今天谁下单没跟上、未跟上卖出、断线补漏错过和 0 跟单钱包原因（支持 /missed 昨天 或 /missed 用户名）
 最近决策：目标钱包最近 10 笔实时成交，跟了没有，没跟的原因
 订单持仓：现金、当前持仓和最近 8 笔订单的结果
-复盘：今天每一期的盈亏、胜率、未买上情况、跟单对象成绩和没跟原因
+复盘：顶部问题速览 + 每一期盈亏胜率 + 未跟原因（支持 /review 昨天 或 /review 2026-12-18）
 钱包排行：按近 24 小时、7 天、全部统计各钱包胜率与净盈亏（/wallet 用户名或地址 看单钱包详情）
 跟单名单：现在跟单的账号、最近投注时间和修改方法
 添加跟单：弹出回复框，直接回复要跟单的地址
@@ -340,6 +352,10 @@ enum Ask {
     Page(Page),
     /// `/wallet <query>`: inspect one wallet's stats and recent rounds.
     Wallet(String),
+    /// `/review <day>`: inspect a specific day's review (e.g. `昨天` or `2026-12-18`).
+    ReviewDay(String),
+    /// `/missed <arg>`: diagnose missed copies for a day and/or wallet.
+    MissedFor(String),
     Menu,
     /// A typed command, or one picked from the menu list: runs at once.
     Now(Act),
@@ -393,6 +409,18 @@ fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
     if let Some(name) = command(first, me) {
         if name == "/wallet" {
             return Some(Ask::Wallet(addresses(text).trim().to_owned()));
+        }
+        if name == "/review" {
+            let arg = addresses(text).trim();
+            if !arg.is_empty() {
+                return Some(Ask::ReviewDay(arg.to_owned()));
+            }
+        }
+        if name == "/missed" {
+            let arg = addresses(text).trim();
+            if !arg.is_empty() {
+                return Some(Ask::MissedFor(arg.to_owned()));
+            }
         }
         if let Some(mode) = Mode::ALL.into_iter().find(|m| m.command() == name) {
             return Some(if addresses(text).trim().is_empty() {
@@ -994,7 +1022,7 @@ impl Bot {
         }
         Some(json!({
             "keyboard": buttons(&[
-                &[STATUS_BUTTON, Page::Check.title()],
+                &[STATUS_BUTTON, Page::Check.title(), Page::Missed.title()],
                 &[
                     Page::Decisions.title(),
                     Page::Orders.title(),
@@ -1005,7 +1033,7 @@ impl Bot {
             ]),
             "resize_keyboard": true,
             "is_persistent": true,
-            "input_field_placeholder": "点下方按钮，或发送 /status、/check",
+            "input_field_placeholder": "点下方按钮，或发送 /status、/missed、/review",
         }))
     }
     pub async fn send(&self, job: &Delivery) -> SendResult {
@@ -1214,6 +1242,8 @@ impl Bot {
         let mut page = match &asked {
             Ask::Page(page) => Some(self.page(db, *page)),
             Ask::Wallet(query) => Some(self.wallet_detail(db, query)),
+            Ask::ReviewDay(arg) => Some(self.review_day(db, arg)),
+            Ask::MissedFor(arg) => Some(self.missed_detail(db, arg)),
             _ => None,
         };
         db::write(db, |c| {
@@ -1247,7 +1277,9 @@ impl Bot {
             let mut key = format!("{}:{chat}:{message}", self.scope);
             let text = match asked {
                 Ask::Status => report(c, "当前状态")?,
-                Ask::Page(_) | Ask::Wallet(_) => page.take().unwrap_or_default(),
+                Ask::Page(_) | Ask::Wallet(_) | Ask::ReviewDay(_) | Ask::MissedFor(_) => {
+                    page.take().unwrap_or_default()
+                }
                 Ask::Menu => MENU_TEXT.to_owned(),
                 Ask::Cancel => "已取消，没有执行任何操作。".to_owned(),
                 Ask::Confirm(act) => {
@@ -1387,6 +1419,24 @@ impl Bot {
         let (cfg, w) = settings.as_ref();
         crate::check::snapshot(db, |c| crate::review::wallet_page(c, cfg, w, query, now()))
             .unwrap_or_else(|e| format!("单钱包详情没有完成：{e:#}"))
+    }
+    /// Dated review for `/review <day>`, built on one snapshot.
+    fn review_day(&self, db: &mut Connection, arg: &str) -> String {
+        let Some(settings) = &self.settings else {
+            return "按日期复盘只能在常驻进程里使用".to_owned();
+        };
+        let (cfg, w) = settings.as_ref();
+        crate::check::snapshot(db, |c| crate::review::page_for(c, cfg, w, arg, now()))
+            .unwrap_or_else(|e| format!("复盘没有完成：{e:#}"))
+    }
+    /// Missed-copy diagnostic for `/missed <day|wallet>`, built on one snapshot.
+    fn missed_detail(&self, db: &mut Connection, arg: &str) -> String {
+        let Some(settings) = &self.settings else {
+            return "未跟排查只能在常驻进程里使用".to_owned();
+        };
+        let (cfg, w) = settings.as_ref();
+        crate::check::snapshot(db, |c| crate::review::missed_page(c, cfg, w, arg, now()))
+            .unwrap_or_else(|e| format!("未跟排查没有完成：{e:#}"))
     }
     /// Fill the menu button's list, for the allowed chats only. Telegram keeps the list,
     /// so a failure here only waits for the next start; typed commands work regardless.
@@ -1788,6 +1838,7 @@ mod tests {
         let main = [
             "状态",
             "全面检查",
+            "未跟排查",
             "最近决策",
             "订单持仓",
             "复盘",
@@ -1922,7 +1973,7 @@ mod tests {
         assert_eq!(
             menu["keyboard"],
             json!([
-                [{"text":"状态"},{"text":"全面检查"}],
+                [{"text":"状态"},{"text":"全面检查"},{"text":"未跟排查"}],
                 [{"text":"最近决策"},{"text":"订单持仓"},{"text":"复盘"}],
                 [{"text":"跟单名单"},{"text":"钱包排行"},{"text":"添加跟单"}],
                 [{"text":"暂停开仓"},{"text":"紧急停止"}]
@@ -2026,6 +2077,7 @@ mod tests {
                     "decisions",
                     "orders",
                     "review",
+                    "missed",
                     "rank",
                     "wallet",
                     "list",
@@ -2150,6 +2202,7 @@ mod tests {
         let main = [
             "状态",
             "全面检查",
+            "未跟排查",
             "最近决策",
             "订单持仓",
             "复盘",
@@ -2618,6 +2671,7 @@ mod tests {
             Page::Decisions => crate::check::decisions(c, &cfg_p, &w_p, now()),
             Page::Orders => crate::check::orders(c, &cfg_p, &w_p, now()),
             Page::Review => crate::review::page(c, &cfg_p, &w_p, now()),
+            Page::Missed => crate::review::missed_page(c, &cfg_p, &w_p, "", now()),
             Page::Rank => crate::review::rank_page(c, &w_p, now()),
             Page::List => crate::follow::text(c, &cfg_p, &w_p),
         });
@@ -2656,6 +2710,13 @@ mod tests {
         assert!(fit(&reply) == reply);
         let (reply, _) = tap(&bot, &mut c, 7, 7, "/wallet")?.unwrap();
         assert!(reply.contains("用法：/wallet"), "{reply}");
+        let (reply, _) = tap(&bot, &mut c, 8, 7, "未跟排查")?.unwrap();
+        assert!(reply.contains("\n未跟排查 · 今天 "), "{reply}");
+        assert!(fit(&reply) == reply);
+        let (reply, _) = tap(&bot, &mut c, 9, 7, "/missed 昨天")?.unwrap();
+        assert!(reply.contains("\n未跟排查 · 20"), "{reply}");
+        let (reply, _) = tap(&bot, &mut c, 10, 7, "/review 昨天")?.unwrap();
+        assert!(reply.contains("\n复盘 · 20"), "{reply}");
         Ok(())
     }
 
@@ -3082,6 +3143,59 @@ mod tests {
             body2.contains("不在跟单名单里，没有改动") && !body2.contains("确认跟单"),
             "{body2}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn missed_and_dated_review_commands_diagnose_problems() -> Result<()> {
+        let mut c = db::memory()?;
+        let (bot, cfg, w) = follow_bot(&c)?;
+        let leader = w.signals().into_iter().next().unwrap();
+        let t = now();
+        // Record a freeze alert (db::lock_with format) + a frozen BUY skip + a passive BUY skip today.
+        db::emit(
+            &c,
+            "freeze:9901",
+            "市场已冻结",
+            t - 60_000,
+            "市场 9901\n链上份额与目标成交账本不符，需先核对",
+        )?;
+        c.execute(
+            "INSERT INTO decisions VALUES('tg-miss-1','9901',?,'BUY','U',?,?,?,0,'冻结',40,NULL,NULL,NULL)",
+            params![leader, t - 30_200, t - 30_000, t - 30_000],
+        )?;
+        c.execute(
+            "INSERT INTO decisions VALUES('tg-miss-2','9901',?,'BUY','U',?,?,?,0,'被动买入',40,NULL,NULL,NULL)",
+            params![leader, t - 20_200, t - 20_000, t - 20_000],
+        )?;
+        let (cfg_p, w_p) = (cfg.clone(), w.clone());
+        let bot = bot.with_pages(Arc::new(move |c: &Connection, page: Page| match page {
+            Page::Review => crate::review::page(c, &cfg_p, &w_p, now()),
+            Page::Missed => crate::review::missed_page(c, &cfg_p, &w_p, "", now()),
+            _ => Ok(String::new()),
+        }));
+        let (rev, _) = dm(&bot, &mut c, 1, 7, "/review")?.unwrap();
+        assert!(
+            rev.contains("【问题速览】")
+                && rev.contains("未买上 1 处")
+                && rev.contains("市场已冻结：链上份额与目标成交账本不符，需先核对"),
+            "{rev}"
+        );
+        let (missed, _) = dm(&bot, &mut c, 2, 7, "未跟排查")?.unwrap();
+        assert!(
+            missed.contains("未跟排查 · 今天 ")
+                && missed.contains("市场已冻结：链上份额与目标成交账本不符，需先核对"),
+            "{missed}"
+        );
+        let (missed_w, _) = dm(&bot, &mut c, 3, 7, &format!("/missed {}", &leader[..10]))?.unwrap();
+        assert!(
+            missed_w.contains(&leader) && missed_w.contains("挂单被吃（只跟主动买） 1 笔"),
+            "{missed_w}"
+        );
+        let (rev_y, _) = dm(&bot, &mut c, 4, 7, "/review 昨天")?.unwrap();
+        assert!(rev_y.contains("复盘 · 20"), "{rev_y}");
+        let (rev_bad, _) = dm(&bot, &mut c, 5, 7, "/review 明天")?.unwrap();
+        assert!(rev_bad.contains("用法：/review"), "{rev_bad}");
         Ok(())
     }
 }

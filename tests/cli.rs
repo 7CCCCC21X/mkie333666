@@ -353,7 +353,7 @@ fn live_kill_switch_and_health_work_when_the_risk_file_no_longer_loads() -> Resu
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     assert_eq!(bodies.len(), 2);
-    assert!(bodies[0].0 == "暂停新开仓" && bodies[0].1.contains("策略现金"));
+    assert!(bodies[0].0 == "暂停新开仓" && bodies[0].1.contains("钱包余额"));
     assert!(bodies[1].0 == "紧急停止" && bodies[1].1.contains("无法读取"));
     // A stopped process fails the health check whatever the settings.
     db::put(&c, "heartbeat", &0)?;

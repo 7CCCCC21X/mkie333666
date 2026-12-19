@@ -240,6 +240,7 @@ impl TestRun {
             orders_clear: true,
         };
         db::put(&c, "funds:77", &state)?;
+        db::put(&c, "execution_cash", &state.cash)?;
         db::write(&mut c, |c| Ok(self.net.engine.ingest(c, ob, &f)?.intent))
     }
     fn take(&self) -> Result<Option<Job>> {

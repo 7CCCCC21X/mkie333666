@@ -102,34 +102,59 @@ pub struct Position {
     pub sold: bool,
     pub seq: u32,
 }
+/// Live execution wallet's last confirmed on-chain USDT balance, if known.
+pub fn live_cash(c: &Connection) -> Result<Option<Amount>> {
+    Ok(db::get::<serde_json::Value>(c, "execution_cash")?
+        .and_then(|v| v.as_str().and_then(|x| x.parse::<Amount>().ok())))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Portfolio {
     pub cash: Amount,
     pub day: i64,
     pub loss: Amount,
     pub positions: std::collections::BTreeMap<String, Position>,
+    #[serde(skip)]
+    live: bool,
 }
 impl Portfolio {
     pub fn load(c: &Connection, cfg: &Config, time: i64) -> Result<Self> {
         let day = beijing_day(time);
+        let live = db::flag(c, "live")?;
         let mut p = match db::get::<Self>(c, "portfolio")? {
             Some(p) => p,
-            // Nothing booked yet: the cash is the capital in force.
+            // Nothing booked yet: live uses real wallet cash; paper uses configured capital.
             None => Self {
-                cash: db::get(c, "capital")?.unwrap_or(cfg.cash),
+                cash: if live {
+                    live_cash(c)?.unwrap_or(ZERO)
+                } else {
+                    db::get(c, "capital")?.unwrap_or(cfg.cash)
+                },
                 loss: ZERO,
                 day,
                 positions: Default::default(),
+                live,
             },
         };
+        p.live = live;
+        // In live mode there is no separate virtual strategy capital cap: the execution wallet's
+        // confirmed on-chain USDT balance is directly spendable whenever no fill is awaiting sync.
+        if live
+            && !db::pending(c, None)?
+            && !db::flag(c, "cash_dirty")?
+            && let Some(wallet) = live_cash(c)?
+        {
+            p.cash = wallet;
+        }
         if day > p.day {
             p.day = day;
             p.loss = ZERO;
         }
         Ok(p)
     }
-    pub fn summary(&self) -> String {
-        let mut text = format!("策略现金 {} U，今日已实现亏损 {} U", self.cash, self.loss);
+    pub fn summary_for(&self, live: bool) -> String {
+        let label = if live { "钱包余额" } else { "策略现金" };
+        let mut text = format!("{label} {} U，今日已实现亏损 {} U", self.cash, self.loss);
         for (id, pos) in self.positions.iter().filter(|(_, p)| p.qty > ZERO) {
             text.push_str(&format!(
                 "\n市场 {id}  {} {} 份，成本 {} U",
@@ -140,9 +165,13 @@ impl Portfolio {
         }
         text
     }
+    pub fn summary(&self) -> String {
+        self.summary_for(self.live)
+    }
     pub fn save(&self, c: &Connection) -> Result<()> {
+        let live = self.live || db::flag(c, "live")?;
         db::put(c, "portfolio", self)?;
-        db::put(c, "portfolio_summary", &self.summary())
+        db::put(c, "portfolio_summary", &self.summary_for(live))
     }
     pub fn can_open(&self, risk: &Risk, id: &str, budget: Amount) -> Result<bool> {
         let open = self.positions.values().filter(|p| p.qty >= MIN_SHARES);
@@ -161,6 +190,12 @@ impl Portfolio {
     }
     fn realize(&mut self, cost: Amount, credit: Amount) -> Result<()> {
         self.cash = self.cash.plus(credit)?;
+        self.loss = self.loss.plus(cost)?.saturating_sub(credit);
+        Ok(())
+    }
+    /// Live market settlement updates realized loss without adding unredeemed shares to cash;
+    /// actual redeemed USDT becomes spendable as soon as the on-chain wallet check reads it.
+    fn realize_loss_only(&mut self, cost: Amount, credit: Amount) -> Result<()> {
         self.loss = self.loss.plus(cost)?.saturating_sub(credit);
         Ok(())
     }
@@ -334,8 +369,16 @@ pub fn reconcile(
         (delta > ZERO && cash > ZERO) || (delta == ZERO && cash == ZERO && fee == ZERO),
         "回报缺少相应的成交增量"
     );
+    let live = db::flag(c, "live")?;
     let mut portfolio = Portfolio::load(c, cfg, time)?;
     if delta > ZERO {
+        if live
+            && prev.qty == ZERO
+            && !db::flag(c, "cash_dirty")?
+            && let Some(wallet) = live_cash(c)?
+        {
+            portfolio.cash = wallet;
+        }
         match intent.side {
             Side::Buy => {
                 if prev.qty == ZERO {
@@ -373,7 +416,14 @@ pub fn reconcile(
                 p.basis = p.basis.plus(cash)?;
                 p.spent = p.spent.plus(cash)?;
                 p.seq = intent.seq;
-                portfolio.cash = portfolio.cash.minus(cash)?;
+                portfolio.cash = if live {
+                    portfolio.cash.saturating_sub(cash)
+                } else {
+                    portfolio.cash.minus(cash)?
+                };
+                if live {
+                    db::put(c, "cash_dirty", &true)?;
+                }
             }
             Side::Sell => {
                 ensure!(
@@ -395,6 +445,9 @@ pub fn reconcile(
                 p.seq = intent.seq;
                 portfolio.realize(cost, cash.minus(fee)?)?;
                 portfolio.write_off_leftover(&intent.market)?;
+                if live {
+                    db::put(c, "cash_dirty", &true)?;
+                }
             }
         }
     }
@@ -455,13 +508,18 @@ pub fn settle(
         ensure!(existing == winner, "结算方向冲突");
         return Ok(());
     }
+    let live = db::flag(c, "live")?;
     let mut p = Portfolio::load(c, cfg, time)?;
     if let Some(pos) = p.positions.get_mut(&m.id) {
         let paid = if pos.dir == winner { pos.qty } else { ZERO };
         let basis = pos.basis;
         pos.qty = ZERO;
         pos.basis = ZERO;
-        p.realize(basis, paid)?;
+        if live {
+            p.realize_loss_only(basis, paid)?;
+        } else {
+            p.realize(basis, paid)?;
+        }
         p.save(c)?;
     }
     db::put(c, &key, &winner)?;

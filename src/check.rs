@@ -425,24 +425,37 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
         if !funds || !wallet {
             blocked.push("执行钱包未就绪".to_owned());
         }
-        if let (Some(cash), Some(b)) = (cash, budget)
-            && cash < b
-        {
-            blocked.push(format!("执行钱包只有 {} U", short(cash)));
-            p.push(format!(
-                "执行钱包只有 {} U，不够一单 {} U",
-                short(cash),
-                short(b)
-            ));
+        if let (Some(cash), Some(b)) = (cash, budget) {
+            let avail = if db::flag(c, "cash_dirty")? {
+                pf.cash
+            } else {
+                cash
+            };
+            if avail < b {
+                blocked.push(format!("执行钱包只有 {} U", short(avail)));
+                p.push(format!(
+                    "执行钱包只有 {} U，不够一单 {} U",
+                    short(avail),
+                    short(b)
+                ));
+            }
         }
     }
-    writeln!(
-        s,
-        "策略本金 {} U，现金 {} U，持仓成本 {} U",
-        short(cfg.cash),
-        short(pf.cash),
-        short(basis)
-    )?;
+    if live {
+        writeln!(
+            s,
+            "可用余额：执行钱包全部可用（持仓成本 {} U）",
+            short(basis)
+        )?;
+    } else {
+        writeln!(
+            s,
+            "策略本金 {} U，现金 {} U，持仓成本 {} U",
+            short(cfg.cash),
+            short(pf.cash),
+            short(basis)
+        )?;
+    }
     writeln!(
         s,
         "今日已实现亏损 {} / {} U",
@@ -481,7 +494,7 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
             short(cfg.loss)
         ));
     } else if let Some(b) = budget {
-        if b > pf.cash {
+        if !live && b > pf.cash {
             blocked.push(format!("策略现金只有 {} U", short(pf.cash)));
             p.push(format!(
                 "策略现金 {} U 不够一单 {} U",
@@ -893,21 +906,27 @@ pub fn orders(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Str
         .collect();
     let basis = open.iter().try_fold(ZERO, |n, (_, x)| n.plus(x.basis))?;
     let mut s = String::from("订单持仓\n");
-    writeln!(
-        s,
-        "策略现金 {} U，持仓成本 {} U，今日已实现亏损 {} / {} U",
-        short(pf.cash),
-        short(basis),
-        short(pf.loss),
-        short(cfg.loss)
-    )?;
     if live {
-        let cash = db::get::<Value>(c, "execution_cash")?
-            .and_then(|v| v.as_str().and_then(|x| x.parse::<Amount>().ok()));
-        match cash {
-            Some(x) => writeln!(s, "执行钱包 {} U", short(x))?,
-            None => s.push_str("执行钱包余额未知\n"),
-        }
+        let cash_text = match crate::orders::live_cash(c)? {
+            Some(_) => format!("{} U", short(pf.cash)),
+            None => "未知".to_owned(),
+        };
+        writeln!(
+            s,
+            "钱包余额 {cash_text}，持仓成本 {} U，今日已实现亏损 {} / {} U",
+            short(basis),
+            short(pf.loss),
+            short(cfg.loss)
+        )?;
+    } else {
+        writeln!(
+            s,
+            "策略现金 {} U，持仓成本 {} U，今日已实现亏损 {} / {} U",
+            short(pf.cash),
+            short(basis),
+            short(pf.loss),
+            short(cfg.loss)
+        )?;
     }
     writeln!(s, "\n【持仓】{} 个", open.len())?;
     for (id, x) in &open {
@@ -1200,7 +1219,7 @@ mod tests {
 
 【资金与风控】
 执行钱包：150.06 U；资金就绪 是；钱包连接 是
-策略本金 100 U，现金 100 U，持仓成本 0 U
+可用余额：执行钱包全部可用（持仓成本 0 U）
 今日已实现亏损 0 / 20 U
 每单固定 5 U；单个市场最多 10 U，同时最多 1 个市场
 跟单条件：3 秒内主动买入满 500 U，1 个钱包同向
@@ -1237,7 +1256,6 @@ mod tests {
             crate::risk::adopt(c, &cfg, T)?;
             let base = Risk::of(&cfg);
             let new = Risk {
-                capital: a("120"),
                 fixed: a("8"),
                 max_order: a("8"),
                 max_market: a("16"),
@@ -1249,7 +1267,7 @@ mod tests {
         })?;
         let report = text(&c, &cfg, &w, T)?;
         for line in [
-            "\n策略本金 120 U，现金 120 U，持仓成本 0 U\n",
+            "\n可用余额：执行钱包全部可用（持仓成本 0 U）\n",
             "\n今日已实现亏损 0 / 30 U\n",
             "\n每单固定 8 U；单个市场最多 16 U，同时最多 2 个市场\n",
             "\n下一单：额度够，可以开（亏损额度还剩 30 U）\n",
@@ -1257,8 +1275,9 @@ mod tests {
             assert!(report.contains(line), "{line}\n{report}");
         }
         assert!(
-            orders(&c, &cfg, &w, T)?
-                .starts_with("订单持仓\n策略现金 120 U，持仓成本 0 U，今日已实现亏损 0 / 30 U\n")
+            orders(&c, &cfg, &w, T)?.starts_with(
+                "订单持仓\n钱包余额 150.06 U，持仓成本 0 U，今日已实现亏损 0 / 30 U\n"
+            )
         );
         Ok(())
     }
@@ -1563,7 +1582,7 @@ mod tests {
         let report = text(&c, &cfg, &w, T)?;
         let name = Graph::load(&c, &w)?.accounts[LEADER].name.clone();
         for line in [
-            "策略本金 100 U，现金 95 U，持仓成本 5 U".to_owned(),
+            "可用余额：执行钱包全部可用（持仓成本 5 U）".to_owned(),
             "下一单：暂时开不了（已在 1 个市场持仓，名额已满）".to_owned(),
             format!("持仓：市场 5263346 涨 9.61 份，成本 5 U，跟随 {name}"),
             "订单：今日 1 笔，累计 1 笔（全部成交 1，失败 0）".to_owned(),
@@ -1899,7 +1918,7 @@ mod tests {
         let name = Graph::load(&c, &w)?.accounts[LEADER].name.clone();
         assert_eq!(
             orders(&c, &cfg, &w, T)?,
-            "订单持仓\n策略现金 100 U，持仓成本 0 U，今日已实现亏损 0 / 20 U\n执行钱包 150.06 U\n\n【持仓】0 个\n\n【最近订单】\n还没有订单"
+            "订单持仓\n钱包余额 150.06 U，持仓成本 0 U，今日已实现亏损 0 / 20 U\n\n【持仓】0 个\n\n【最近订单】\n还没有订单"
         );
         let mut pf = Portfolio::load(&c, &cfg, T)?;
         (pf.cash, pf.loss) = (a("88.5"), a("1.5"));
@@ -2012,8 +2031,7 @@ mod tests {
         )?;
         let expected = format!(
             "订单持仓
-策略现金 88.5 U，持仓成本 6.5 U，今日已实现亏损 1.5 / 20 U
-执行钱包 150.06 U
+钱包余额 88.5 U，持仓成本 6.5 U，今日已实现亏损 1.5 / 20 U
 
 【持仓】2 个
 市场 5263336 跌 4 份，成本 1.5 U，跟随 0x00000000…，已收盘，等待结算，已冻结

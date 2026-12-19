@@ -1428,3 +1428,76 @@ fn cleared_wallet_no_longer_confirms_multi_wallet_entry() -> Result<()> {
     assert_eq!(s.count()?, 1);
     Ok(())
 }
+
+#[test]
+fn live_mode_uses_execution_wallet_balance_and_ignores_strategy_capital_cap() -> Result<()> {
+    let mut s = Sim::new()?;
+    db::put(&s.c, "live", &true)?;
+    // Old live ledger had small capital=50 and low virtual cash=36.73, while real wallet has 337.21 U.
+    s.e.cfg.cash = a("50");
+    risk::adopt(&s.c, &s.e.cfg, s.t)?;
+    let mut p = Portfolio::load(&s.c, &s.e.cfg, s.t)?;
+    p.cash = a("36.73");
+    p.save(&s.c)?;
+    db::put(&s.c, "execution_cash", &"337.21")?;
+
+    // Portfolio::load immediately uses live execution_cash without being capped by capital=50.
+    let loaded = Portfolio::load(&s.c, &s.e.cfg, s.t)?;
+    assert_eq!(loaded.cash, a("337.21"));
+    assert!(loaded.summary().starts_with("钱包余额 337.21 U"));
+
+    // Web console can raise single-order above old capital=50 without touching capital or cash.
+    let base = Risk::load(&s.c, &s.e.cfg)?;
+    let new = Risk {
+        fixed: a("100"),
+        max_order: a("100"),
+        max_market: a("200"),
+        loss: a("300"),
+        ..base.clone()
+    };
+    let lines = risk::change(&s.c, &s.e.cfg, &base, &new, s.t)?;
+    assert!(!lines.iter().any(|l| l.contains("策略本金")));
+    assert_eq!(Portfolio::load(&s.c, &s.e.cfg, s.t)?.cash, a("337.21"));
+
+    // Live fill decrements cash with saturating_sub and sets cash_dirty so stale execution_cash
+    // does not overwrite the post-buy cash before the next on-chain snapshot.
+    let mut intent = Intent::plan(
+        &s.f(1, 0, U, Buy, "1000"),
+        1,
+        a("100"),
+        a("0.55"),
+        a("0.5"),
+        orders::Quote {
+            qty: a("200"),
+            cash: a("100"),
+            fee: a("1"),
+            fee_in_received_asset: a("2"),
+            avg: a("0.5"),
+            worst: a("0.5"),
+            impact: "0".into(),
+            full: true,
+        },
+    );
+    intent.status = Status::Pending;
+    assert!(intent.reserve(&s.c)?);
+    orders::reconcile(
+        &s.c,
+        &s.e.cfg,
+        &intent.hash,
+        Status::Filled,
+        Receipt {
+            cash: a("100"),
+            qty: a("200"),
+            fee_asset: a("2"),
+        },
+        s.t,
+    )?;
+    assert!(db::flag(&s.c, "cash_dirty")?);
+    assert_eq!(Portfolio::load(&s.c, &s.e.cfg, s.t)?.cash, a("237.21"));
+
+    // Live settlement updates realized loss without adding unredeemed winning shares to cash.
+    orders::settle(&s.c, &s.e.cfg, &s.m, U, s.m.end)?;
+    assert_eq!(Portfolio::load(&s.c, &s.e.cfg, s.m.end)?.cash, a("237.21"));
+    assert_eq!(Portfolio::load(&s.c, &s.e.cfg, s.m.end)?.loss, ZERO);
+    Ok(())
+}

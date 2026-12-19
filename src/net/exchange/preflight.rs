@@ -279,7 +279,7 @@ impl Exchange {
         }
         let cfg = net.cfg.clone();
         net.db
-            .atomic(move |c| store_snapshot(c, &cfg, t, cash, orders_clear, states))
+            .atomic(move |c| store_snapshot(c, &cfg, t, h, cash, orders_clear, states))
             .await
     }
     pub(super) async fn balances(&self, net: &Network) -> Result<()> {
@@ -311,12 +311,13 @@ fn store_snapshot(
     c: &rusqlite::Connection,
     cfg: &crate::config::Config,
     t: i64,
+    height: u64,
     cash: Amount,
     orders_clear: bool,
     states: Vec<(String, State)>,
 ) -> Result<()> {
     ensure!(!db::flag(c, "reorg")?, "链重组停机中");
-    let p = crate::orders::Portfolio::load(c, cfg, t)?;
+    let mut p = crate::orders::Portfolio::load(c, cfg, t)?;
     let mut ok = orders_clear;
     for (id, s) in states {
         if let Some(pos) = p.positions.get(&id) {
@@ -336,8 +337,21 @@ fn store_snapshot(
         }
         db::put(c, &format!("funds:{id}"), &s)?;
     }
+    let newer_fill: bool = c.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM kv WHERE key>'proof_height:' AND key<'proof_height;' AND CAST(value AS INTEGER)>?)",
+    )?
+    .query_row([height as i64], |r| r.get(0))?;
     db::put(c, "funds_ready", &ok)?;
-    db::put(c, "execution_cash", &cash)?;
+    if !newer_fill {
+        db::put(c, "execution_cash", &cash)?;
+        if !db::pending(c, None)? {
+            db::put(c, "cash_dirty", &false)?;
+            if db::flag(c, "live")? {
+                p.cash = cash;
+                p.save(c)?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -458,7 +472,15 @@ mod tests {
                 nonce: "0".into(),
                 orders_clear: true,
             };
-            store_snapshot(&c, &cfg, now(), s.cash, true, vec![("77".into(), s)])
+            store_snapshot(
+                &c,
+                &cfg,
+                now(),
+                height,
+                s.cash,
+                true,
+                vec![("77".into(), s)],
+            )
         };
         // Our buy was confirmed through block 52. Shares read at block 50 miss it.
         db::put(&c, "proof_height:77", &52u64)?;
@@ -470,6 +492,59 @@ mod tests {
         // Shares missing at a block after every fill of ours lock the market.
         check(54, "5")?;
         assert!(!db::flag(&c, "funds_ready")? && db::flag(&c, "lock:77")?);
+        Ok(())
+    }
+
+    #[test]
+    fn live_wallet_cash_syncs_directly_without_strategy_capital_cap() -> Result<()> {
+        let (cfg, _) = settings()?;
+        let c = db::memory()?;
+        db::put(&c, "live", &true)?;
+        // Simulate an existing live ledger with a tiny old capital (10 U) and low virtual cash (36.73 U).
+        db::put(&c, "capital", &amount("10"))?;
+        let mut p = crate::orders::Portfolio::load(&c, &cfg, now())?;
+        p.cash = amount("36.73");
+        p.save(&c)?;
+
+        // On-chain wallet snapshot reads 337.21 U -> Portfolio.cash and summary sync immediately.
+        store_snapshot(&c, &cfg, now(), 100, amount("337.21"), true, vec![])?;
+        let synced = crate::orders::Portfolio::load(&c, &cfg, now())?;
+        assert_eq!(synced.cash, amount("337.21"));
+        assert!(
+            db::get::<String>(&c, "portfolio_summary")?
+                .unwrap_or_default()
+                .starts_with("钱包余额 337.21 U")
+        );
+        let risk = crate::risk::Risk {
+            capital: amount("10"),
+            fixed: amount("50"),
+            ratio: ZERO,
+            max_order: amount("50"),
+            max_market: amount("100"),
+            max_markets: 2,
+            loss: amount("300"),
+        };
+        assert!(risk.problems_for(true).is_empty());
+        assert!(synced.can_open(&risk, "88", amount("50"))?);
+
+        // Stale snapshot older than a confirmed fill must NOT overwrite a post-fill cash balance.
+        db::put(&c, "proof_height:88", &105u64)?;
+        db::put(&c, "cash_dirty", &true)?;
+        let mut after_buy = synced;
+        after_buy.cash = amount("287.21");
+        after_buy.save(&c)?;
+        store_snapshot(&c, &cfg, now(), 104, amount("337.21"), true, vec![])?;
+        assert_eq!(
+            crate::orders::Portfolio::load(&c, &cfg, now())?.cash,
+            amount("287.21")
+        );
+        // Once the wallet check reaches block 105+, cash syncs and clears cash_dirty.
+        store_snapshot(&c, &cfg, now(), 105, amount("500"), true, vec![])?;
+        assert_eq!(
+            crate::orders::Portfolio::load(&c, &cfg, now())?.cash,
+            amount("500")
+        );
+        assert!(!db::flag(&c, "cash_dirty")?);
         Ok(())
     }
 

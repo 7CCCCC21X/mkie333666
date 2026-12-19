@@ -296,8 +296,9 @@
     const tdy = perf.today || {};
     const all = perf.overall || {};
     const st = perf.stats || {};
-    value('k-cash', num(p.cash), 'U');
-    $('k-cash-sub').textContent = o.live ? '执行钱包现金 ' + usd(o.execution_cash) : '策略本金 ' + usd(L.cash);
+    $('k-cash-label').textContent = o.live ? '钱包余额' : '策略现金';
+    value('k-cash', num(o.live && o.execution_cash !== null && o.execution_cash !== undefined ? o.execution_cash : p.cash), 'U');
+    $('k-cash-sub').textContent = o.live ? '执行钱包 USDT 全部可用（自动同步）' : '策略本金 ' + usd(L.cash);
     value('k-pnl-today', tdy.settled ? signed(tdy.pnl) : '—');
     $('k-pnl-today-sub').textContent = tdy.rounds ? '赢 ' + num(tdy.wins, 0) + ' 输 ' + num(tdy.losses, 0) + '，胜率 ' + rate(tdy) : '今天暂无下单';
     value('k-pnl-all', all.settled ? signed(all.pnl) : '—');
@@ -464,7 +465,9 @@
     const was = (same, text) => (same ? null : h('span', { class: 'was', text: file.trimStart() + '里是 ' + text }));
     const differs = (k) => norm(R[k]) !== norm(F[k]);
     const pairs = [
-      ['策略本金', [usd(L.cash), was(!differs('capital'), usd(F.capital))]],
+      o.live
+        ? ['可用资金', '执行钱包全部可用（' + usd(o.execution_cash) + '，自动同步）']
+        : ['策略本金', [usd(L.cash), was(!differs('capital'), usd(F.capital))]],
       ['下单金额', [sizeText(R), was(sizeText(R) === sizeText(F), sizeText(F))]],
       ['单笔上限', [usd(L.max_order), was(!differs('maxOrder'), usd(F.maxOrder))]],
       ['每期累计买入', [usd(L.max_market), was(!differs('maxMarket'), usd(F.maxMarket))]],
@@ -477,9 +480,10 @@
     ];
     kv('limits', pairs);
     const restart = o.live ? '改风控文件后执行 sudo bash live.sh start' : '改 config.json 后重启模拟盘';
+    const editableItems = o.live ? '下单金额至亏损上限这五项' : '前六项';
     $('limits-note').textContent = L.editable
-      ? '前六项可以点“修改资金参数”调整，保存后从机器人的下一笔决策起生效，并发 Telegram 提醒。其余几项' + restart + '。在服务器上改了' + file + '里这六项中的任何一项再重启，六项全部以文件为准。'
-      : '机器人换上新版本后，前六项才能在这里调整（' + (o.live ? '实盘：sudo bash live.sh start' : '重启模拟盘') + '）。';
+      ? editableItems + '可以点“修改资金参数”调整，保存后从机器人的下一笔决策起生效，并发 Telegram 提醒。其余几项' + restart + '。在服务器上改了' + file + '里这些项中的任何一项再重启，全部以文件为准。'
+      : '机器人换上新版本后，' + editableItems + '才能在这里调整（' + (o.live ? '实盘：sudo bash live.sh start' : '重启模拟盘') + '）。';
     const editing = !$('limits-form').hidden;
     $('limits-edit').hidden = !L.editable || editing;
     if (editing && !L.editable) closeLimits(false);
@@ -517,13 +521,16 @@
       $(f.id).value = String(v.R[f.key]);
       $(f.id).removeAttribute('aria-invalid');
     }
+    $('row-capital').hidden = v.live;
     $('f-mode').value = Number(v.R.ratio) > 0 ? 'ratio' : 'fixed';
     showMode();
     limitsError('');
-    $('limits-form-sub').textContent = '现在策略现金 ' + usd(v.cash) + (v.live ? '，执行钱包现金 ' + usd(v.wallet) : '') + '。保存前会先列出改动，确认后才生效。';
+    $('limits-form-sub').textContent = v.live
+      ? '执行钱包可用余额 ' + usd(v.wallet) + '（全部可用，自动同步）。保存前会先列出改动，确认后才生效。'
+      : '现在策略现金 ' + usd(v.cash) + '。保存前会先列出改动，确认后才生效。';
     $('limits-form').hidden = false;
     $('limits-edit').hidden = true;
-    $('f-capital').focus();
+    (v.live ? $('f-mode') : $('f-capital')).focus();
   }
   function closeLimits(focus = true) {
     $('limits-form').hidden = true;
@@ -535,9 +542,14 @@
   // The form as the server takes it, or null after marking what cannot be read.
   function readLimits() {
     const ratio = $('f-mode').value === 'ratio';
+    const isLive = !!(limitsView && limitsView.live);
     const out = {};
     const bad = [];
     for (const f of FIELDS) {
+      if (f.key === 'capital' && isLive) {
+        out.capital = String(editBase.capital);
+        continue;
+      }
       const input = $(f.id);
       let text = input.value.trim();
       // Of the fixed amount and the ratio, the one not in use keeps its value or is zero.

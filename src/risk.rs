@@ -98,7 +98,7 @@ impl Risk {
         .min(self.max_order))
     }
     /// The largest entry these limits can make.
-    fn largest(&self) -> Amount {
+    pub fn largest(&self) -> Amount {
         if self.ratio > ZERO {
             self.max_order
         } else {
@@ -108,27 +108,43 @@ impl Risk {
     /// Why the console may not set these limits, one reason each. Limits that could never
     /// open an entry are refused too: they would look like a working setting.
     pub fn problems(&self) -> Vec<String> {
+        self.problems_for(false)
+    }
+    pub fn problems_for(&self, live: bool) -> Vec<String> {
         let most = Amount(MOST * ONE.0);
         let mut p = vec![];
-        if [self.capital, self.max_order, self.max_market, self.loss].contains(&ZERO)
-            || self.max_markets == 0
-        {
+        let zero_bad = if live {
+            [self.max_order, self.max_market, self.loss].contains(&ZERO) || self.max_markets == 0
+        } else {
+            [self.capital, self.max_order, self.max_market, self.loss].contains(&ZERO)
+                || self.max_markets == 0
+        };
+        if zero_bad {
             p.push(
-                "策略本金、单笔上限、每期累计买入和亏损上限都要大于 0，同时持仓市场至少 1 个"
-                    .to_owned(),
+                if live {
+                    "单笔上限、每期累计买入和亏损上限都要大于 0，同时持仓市场至少 1 个"
+                } else {
+                    "策略本金、单笔上限、每期累计买入和亏损上限都要大于 0，同时持仓市场至少 1 个"
+                }
+                .to_owned(),
             );
         }
-        if [
-            self.capital,
-            self.fixed,
-            self.max_order,
-            self.max_market,
-            self.loss,
-        ]
-        .iter()
-        .any(|a| *a > most)
-            || self.max_markets > MOST_MARKETS
-        {
+        let over_most = if live {
+            [self.fixed, self.max_order, self.max_market, self.loss]
+                .iter()
+                .any(|a| *a > most)
+        } else {
+            [
+                self.capital,
+                self.fixed,
+                self.max_order,
+                self.max_market,
+                self.loss,
+            ]
+            .iter()
+            .any(|a| *a > most)
+        };
+        if over_most || self.max_markets > MOST_MARKETS {
             p.push(format!(
                 "金额最多 {MOST} U，同时持仓市场最多 {MOST_MARKETS} 个"
             ));
@@ -153,11 +169,16 @@ impl Risk {
             } else {
                 format!("每单金额 {top} U")
             };
-            for (name, cap) in [
-                ("每期累计买入", self.max_market),
-                ("亏损上限", self.loss),
-                ("策略本金", self.capital),
-            ] {
+            let caps: &[(&str, Amount)] = if live {
+                &[("每期累计买入", self.max_market), ("亏损上限", self.loss)]
+            } else {
+                &[
+                    ("每期累计买入", self.max_market),
+                    ("亏损上限", self.loss),
+                    ("策略本金", self.capital),
+                ]
+            };
+            for &(name, cap) in caps {
                 if cap > ZERO && top > cap {
                     p.push(format!("{what} 超过{name} {cap} U，这样的一单开不出来"));
                 }
@@ -167,7 +188,10 @@ impl Risk {
     }
     /// Whether `new` allows more money at risk anywhere.
     pub fn raises(&self, new: &Self) -> bool {
-        new.capital > self.capital
+        self.raises_for(new, false)
+    }
+    pub fn raises_for(&self, new: &Self, live: bool) -> bool {
+        (!live && new.capital > self.capital)
             || new.largest() > self.largest()
             || new.max_order > self.max_order
             || new.max_market > self.max_market
@@ -178,6 +202,9 @@ impl Risk {
     }
     /// One line per change, old → new.
     pub fn changes(&self, new: &Self) -> Vec<String> {
+        self.changes_for(new, false)
+    }
+    pub fn changes_for(&self, new: &Self, live: bool) -> Vec<String> {
         fn amount(lines: &mut Vec<String>, name: &str, old: Amount, new: Amount) {
             if old != new {
                 lines.push(format!("{name}：{old} → {new} U"));
@@ -191,7 +218,9 @@ impl Risk {
             }
         };
         let mut lines = vec![];
-        amount(&mut lines, "策略本金", self.capital, new.capital);
+        if !live {
+            amount(&mut lines, "策略本金", self.capital, new.capital);
+        }
         let (from, to) = (size(self), size(new));
         if from != to {
             lines.push(format!("每单金额：{from} → {to}"));
@@ -276,20 +305,26 @@ pub fn change(
                 .into()
         ));
     }
+    let live = db::flag(c, "live")?;
     let current = Risk::load(c, cfg)?;
     if current != *base {
         bail!(Refused(
             "风控刚被修改过，页面上的数值已过期。请刷新后重新修改".into()
         ));
     }
-    let problems = new.problems();
+    let mut new = new.clone();
+    if live {
+        // Live mode spends directly from the execution wallet; keep capital unchanged.
+        new.capital = current.capital;
+    }
+    let problems = new.problems_for(live);
     if !problems.is_empty() {
         bail!(Refused(problems.join("；")));
     }
-    if current == *new {
+    if current == new {
         bail!(Refused("没有改动".into()));
     }
-    let lines = put_in_force(c, cfg, new, time)?;
+    let lines = put_in_force(c, cfg, &new, time)?;
     db::audit(c, "risk", json!({"by": "web", "from": current, "to": new}))?;
     db::emit(
         c,
@@ -310,9 +345,10 @@ pub fn change(
 fn alert_id(c: &Connection) -> String {
     format!("limits:{}", c.last_insert_rowid())
 }
-/// Puts `new` in force. A new capital moves the strategy's cash by the difference, and one
-/// below the money already in positions is refused. Returns one line per change.
+/// Puts `new` in force. In paper mode a new capital moves the strategy's cash by the
+/// difference; in live mode cash always tracks the execution wallet directly.
 fn put_in_force(c: &Connection, cfg: &Config, new: &Risk, time: i64) -> Result<Vec<String>> {
+    let live = db::flag(c, "live")?;
     let capital = db::get::<Amount>(c, CAPITAL)?;
     let old = match db::get::<Risk>(c, IN_FORCE)? {
         Some(old) => old,
@@ -322,8 +358,9 @@ fn put_in_force(c: &Connection, cfg: &Config, new: &Risk, time: i64) -> Result<V
             ..Risk::of(cfg)
         },
     };
-    let mut lines = old.changes(new);
-    if let Some(from) = capital
+    let mut lines = old.changes_for(new, live);
+    if !live
+        && let Some(from) = capital
         && from != new.capital
     {
         let mut p = Portfolio::load(c, cfg, time)?;

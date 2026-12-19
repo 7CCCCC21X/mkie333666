@@ -51,7 +51,7 @@
   <main id="main">
     <section id="tab-overview" class="tab" role="tabpanel" aria-labelledby="t-overview">
       <div class="kpis">
-        <div class="tile"><div class="label">策略现金</div><div class="value" id="k-cash">—</div><div class="sub" id="k-cash-sub"></div></div>
+        <div class="tile"><div class="label" id="k-cash-label">策略现金</div><div class="value" id="k-cash">—</div><div class="sub" id="k-cash-sub"></div></div>
         <div class="tile"><div class="label">今日净盈亏</div><div class="value" id="k-pnl-today">—</div><div class="sub" id="k-pnl-today-sub"></div></div>
         <div class="tile"><div class="label">累计收益</div><div class="value" id="k-pnl-all">—</div><div class="sub" id="k-pnl-all-sub"></div></div>
         <div class="tile"><div class="label">最大回撤</div><div class="value" id="k-dd">—</div><div class="sub" id="k-dd-sub"></div></div>
@@ -123,7 +123,7 @@
           <p id="limits-note" class="muted small"></p>
           <form id="limits-form" class="limits-form" autocomplete="off" novalidate hidden>
             <p class="muted small" id="limits-form-sub"></p>
-            <div class="field-row">
+            <div class="field-row" id="row-capital">
               <label for="f-capital">策略本金</label>
               <span class="field"><input id="f-capital" inputmode="decimal" spellcheck="false" aria-describedby="h-capital"><span class="unit">U</span></span>
               <span class="hint" id="h-capital">策略现金按差额增减，不能低于持仓占用的资金</span>

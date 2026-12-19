@@ -565,7 +565,8 @@ async fn money_limits_change_after_a_check_from_the_page_only() -> Result<()> {
     let cfg = Config::load("config.json")?;
     let mut c = db::open(&s.path)?;
     db::write(&mut c, |c| risk::adopt(c, &cfg, now()))?;
-    db::put(&c, "execution_cash", &json!("50"))?;
+    // Wallet has 5 U, less than the proposed 8 U order -> check warns about wallet cash.
+    db::put(&c, "execution_cash", &json!("5"))?;
     assert_eq!(
         s.get("/api/overview", Some(TOKEN)).await?.body["limits"]["editable"],
         json!(true)
@@ -587,8 +588,23 @@ async fn money_limits_change_after_a_check_from_the_page_only() -> Result<()> {
         a.body["notes"][0]
             .as_str()
             .unwrap_or_default()
-            .contains("执行钱包现在有 50 U 现金")
+            .contains("执行钱包现在有 5 U 现金，不够一单 8 U")
     );
+    // Raising single-order above old capital (100 U) is allowed in live mode when wallet covers it.
+    db::put(&c, "execution_cash", &json!("300"))?;
+    let mut big = base.clone();
+    big["fixed"] = json!("150");
+    big["maxOrder"] = json!("150");
+    big["maxMarket"] = json!("300");
+    big["loss"] = json!("300");
+    let big_check = s
+        .post_json(
+            "/api/limits",
+            &json!({"base": base, "limits": big, "check": true}),
+        )
+        .await?;
+    assert_eq!(big_check.status, 200, "{}", big_check.body);
+    assert_eq!(big_check.body["notes"], json!([]));
     assert_eq!(s.risk()?, Risk::of(&cfg));
     assert!(s.alerts(risk::CHANGED)?.is_empty());
 

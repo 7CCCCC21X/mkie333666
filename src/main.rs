@@ -7,7 +7,7 @@ use predict_cluster::{
     follow,
     monitor::Graph,
     net::{self, Network, http::ReadClients},
-    orders::Portfolio,
+    orders::{self, Portfolio},
     replay,
     report::status,
     review, risk,
@@ -224,6 +224,9 @@ async fn serve(
         }
         bot.install(c)?;
         risk::adopt(c, &cfg, now())?;
+        if live && orders::live_cash(c)?.is_some() && !db::pending(c, None)? {
+            orders::Portfolio::load(c, &cfg, now())?.save(c)?;
+        }
         follow::adopt(c, &cfg, &w, &follow::configured(&cfg, &w, live), now())?;
         let signals = follow::list(c, &cfg, &w)?.len();
         db::put(c, "heartbeat", &now())?;

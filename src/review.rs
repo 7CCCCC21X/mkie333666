@@ -1897,8 +1897,29 @@ pub fn overview_summary(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> 
         }
     }
     let risk = crate::risk::Risk::load(c, cfg)?;
-    let return_pct = if risk.capital > ZERO && overall_tally.settled > 0 {
-        let pct = (overall_tally.pnl as f64 / risk.capital.0 as f64) * 100.0;
+    let live = db::flag(c, "live")?;
+    let base_wei: Option<i128> = if live {
+        crate::orders::live_cash(c)?.and_then(|wallet| {
+            let pf = crate::orders::Portfolio::load(c, cfg, t).ok()?;
+            let open_basis = pf
+                .positions
+                .values()
+                .filter(|x| x.qty >= MIN_SHARES)
+                .try_fold(ZERO, |acc, x| acc.plus(x.basis))
+                .ok()?;
+            let equity = i128::try_from(wallet.plus(open_basis).ok()?.0).ok()?;
+            let base = equity.saturating_sub(overall_tally.pnl);
+            (base > 0).then_some(base)
+        })
+    } else {
+        (risk.capital > ZERO)
+            .then_some(i128::try_from(risk.capital.0).ok())
+            .flatten()
+    };
+    let return_pct = if let Some(base) = base_wei
+        && overall_tally.settled > 0
+    {
+        let pct = (overall_tally.pnl as f64 / base as f64) * 100.0;
         Some((pct * 10.0).round() / 10.0)
     } else {
         None

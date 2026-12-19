@@ -28,6 +28,9 @@ use venue::Venue;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Limits {
+    /// Kept optional for backwards compatibility with existing risk.json files;
+    /// live trading spends directly from the execution wallet's on-chain USDT balance.
+    #[serde(default)]
     capital: Amount,
     max_order: Amount,
     max_market: Amount,
@@ -51,8 +54,7 @@ struct Limits {
 impl Limits {
     fn apply(self, c: &mut Config) -> Result<()> {
         ensure!(
-            self.capital > ZERO
-                && self.trigger > ZERO
+            self.trigger > ZERO
                 && self.max_order > ZERO
                 && self.max_market > ZERO
                 && self.max_markets > 0

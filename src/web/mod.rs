@@ -709,13 +709,18 @@ impl App {
             .and_then(|v| v.as_str().and_then(|x| x.parse::<Amount>().ok()));
         if self.live
             && let Some(cash) = wallet
-            && cash < change.limits.capital
+            && cash < change.limits.largest()
         {
             notes.push(format!(
-                "执行钱包现在有 {cash} U 现金，比策略本金少。钱包现金不够一单时不会下单"
+                "执行钱包现在有 {cash} U 现金，不够一单 {} U。钱包现金不够一单时不会下单",
+                change.limits.largest()
             ));
         }
-        Ok(json!({"changes": lines, "raises": old.raises(&change.limits), "notes": notes}))
+        Ok(json!({
+            "changes": lines,
+            "raises": old.raises_for(&change.limits, self.live),
+            "notes": notes
+        }))
     }
     /// The same change and alert as the command line, marked as coming from the web.
     fn apply(&self, action: Control) -> Result<Option<Value>> {

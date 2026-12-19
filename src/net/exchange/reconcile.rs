@@ -48,6 +48,19 @@ struct Job {
     intent: Intent,
     send: bool,
 }
+fn status_cn(status: Status, buy: bool) -> &'static str {
+    match status {
+        Status::Filled => "已成交",
+        Status::PartialCancelled => "部分成交，其余已撤",
+        Status::Cancelled if buy => "未买上（已作废）",
+        Status::Cancelled => "未成交（已作废）",
+        Status::Failed if buy => "未买上（失败）",
+        Status::Failed => "失败",
+        Status::Pending => "待成交",
+        Status::Unknown => "状态未知",
+    }
+}
+
 fn allowed(c: &Connection, i: &Intent, sub: &Submission, t: i64) -> Result<bool> {
     // The list in force when the order goes out. Every live start stores one.
     let listed = follow::has(c, &i.leader)?.unwrap_or(false);
@@ -116,7 +129,18 @@ fn claim(c: &Connection, cfg: &Config, time: i64) -> Result<Option<Job>> {
             || !db::flag(c, "funds_ready")?)
     {
         orders::reconcile(c, cfg, &hash, Status::Cancelled, Receipt::default(), time)?;
-        db::pause(c, &hash, "保护状态变化或信号已过期，提交前已作废")?;
+        let leader = crate::monitor::display_name(c, &intent.leader)?;
+        let action = if p.buy { "未买上，" } else { "" };
+        db::pause(
+            c,
+            &hash,
+            &format!(
+                "市场 {} · 跟随 {leader} · {}{} · {action}保护状态变化或信号已过期，提交前已作废",
+                intent.market,
+                intent.side.cn(),
+                intent.dir.cn()
+            ),
+        )?;
         return Ok(None);
     }
     Ok(Some(Job {
@@ -440,7 +464,22 @@ impl Exchange {
                 if i.status == Status::Pending {
                     let t = now();
                     orders::reconcile(c, &cfg, &key, Status::Cancelled, Receipt::default(), t)?;
-                    db::pause(c, &key, &format!("订单未发出（{why}），已作废"))?;
+                    let leader = crate::monitor::display_name(c, &i.leader)?;
+                    let action = if i.side == Side::Buy {
+                        "未买上，"
+                    } else {
+                        ""
+                    };
+                    db::pause(
+                        c,
+                        &key,
+                        &format!(
+                            "市场 {} · 跟随 {leader} · {}{} · {action}订单未发出（{why}），已作废",
+                            i.market,
+                            i.side.cn(),
+                            i.dir.cn()
+                        ),
+                    )?;
                 }
                 Ok(())
             })
@@ -482,13 +521,19 @@ impl Exchange {
                     )?;
                 }
                 let portfolio = Portfolio::load(c, &cfg, t)?;
+                let leader = crate::monitor::display_name(c, &current.leader)?;
+                let action = if current.side == Side::Buy {
+                    "未买上，"
+                } else {
+                    ""
+                };
                 db::emit(
                     c,
                     &format!("receipt:{hash}:expired"),
                     "本人订单核对",
                     t,
                     &format!(
-                        "市场 {} · {}{} · 交易所查不到此订单，签名已过期且链上没有成交，已作废\n订单 {hash}\n{}",
+                        "市场 {} · 跟随 {leader} · {}{} · {action}交易所查不到此订单，签名已过期且链上没有成交，已作废\n订单 {hash}\n{}",
                         current.market,
                         current.side.cn(),
                         current.dir.cn(),
@@ -593,8 +638,10 @@ impl Exchange {
                 }
             }
             let portfolio=Portfolio::load(c,&cfg,t)?;
+            let leader = crate::monitor::display_name(c, &current.leader)?;
+            let label = status_cn(status, expected.buy);
             db::emit(c,&format!("receipt:{hash}:{status:?}:{}",r.qty.0),"本人订单核对",t,
-                &format!("市场 {} · {}{} · {status:?}\n订单 {hash}\n本次 {delta} 份，累计 {} 份，{} U，费用 {} {}\n{}",
+                &format!("市场 {} · 跟随 {leader} · {}{} · {label}\n订单 {hash}\n本次 {delta} 份，累计 {} 份，{} U，费用 {} {}\n{}",
                     current.market,current.side.cn(),current.dir.cn(),r.qty,r.cash,r.fee_asset,if expected.buy{"份"}else{"U"},portfolio.summary()))?;
             Ok(!matches!(status,Status::Pending|Status::Unknown))
         }).await?;
@@ -607,7 +654,22 @@ impl Exchange {
     pub(super) async fn orders(&self, net: &Network) -> Result<()> {
         loop {
             let cfg = Arc::clone(&net.cfg);
-            let job = net.db.urgent(move |c| claim(c, &cfg, now())).await?;
+            // Most 2s ticks find nothing open. Check the partial index read-only before taking
+            // an IMMEDIATE write lock on the priority lane.
+            let job = net
+                .db
+                .urgent_run(move |c| {
+                    let has_open: bool = c
+                        .prepare_cached(
+                            "SELECT EXISTS(SELECT 1 FROM intents WHERE status IN ('UNKNOWN','PENDING'))",
+                        )?
+                        .query_row([], |r| r.get(0))?;
+                    if !has_open {
+                        return Ok(None);
+                    }
+                    db::write(c, |tx| claim(tx, &cfg, now()))
+                })
+                .await?;
             if let Some(j) = job {
                 let result = if j.send {
                     self.dispatch(net, &j).await

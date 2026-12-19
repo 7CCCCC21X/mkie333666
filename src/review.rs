@@ -442,12 +442,210 @@ fn fills(c: &Connection, cfg: &Config, from: i64, to: i64) -> Result<Fills> {
 
 /// Rounds a Telegram review lists, newest first.
 const SHOWN: usize = 6;
+/// Missed buy attempts a Telegram review lists, newest first.
+const MISSED_SHOWN: usize = 6;
+/// Missed buy attempts the console lists per day, newest first.
+const MISSED_CONSOLE: usize = 100;
 /// Skip reasons it lists, the commonest first. The rest are added up in one line.
 const REASONS: usize = 8;
 /// Pauses, stops and resumptions it lists, the newest.
 const EVENTS: usize = 8;
 /// The console lists more of them.
 const CONTROLS_SHOWN: usize = 100;
+
+/// A missed followable buy attempt: either a BUY order that ended unfilled (cancelled/failed)
+/// or one or more realtime BUY signals blocked before order creation, grouped per
+/// (market, leader, direction, kind, reason).
+struct Missed {
+    time_ms: i64,
+    market: String,
+    window: String,
+    leader: String,
+    dir: String,
+    kind: &'static str,
+    reason: String,
+    count: usize,
+    leader_price: Option<String>,
+    limit: Option<String>,
+}
+fn market_window(c: &Connection, market: &str, fallback_ms: i64) -> Result<String> {
+    if let Some(meta) = db::get::<Value>(c, &format!("market_meta:{market}"))?
+        && let (Some(start), Some(end)) = (meta["start"].as_i64(), meta["end"].as_i64())
+    {
+        return Ok(format!("{}–{}", clock(start), clock(end)));
+    }
+    Ok(clock(fallback_ms))
+}
+fn is_routine_buy_skip(reason: &str) -> bool {
+    matches!(
+        reason,
+        "未首次跨线" | "被动买入" | "仅观察" | "等待同向确认" | "历史补账" | "重复" | "空批次"
+    )
+}
+/// Collects missed buy attempts for a Beijing day: unfilled CANCELLED/FAILED BUY orders and
+/// actionable skipped realtime BUY signals, grouped to prevent spam and sorted newest first.
+fn missed(c: &Connection, cfg: &Config, day: i64, from: i64, to: i64) -> Result<Vec<Missed>> {
+    type Key = (String, String, String, &'static str, String);
+    let mut grouped: HashMap<Key, Missed> = HashMap::new();
+    // 1. BUY intents that were reserved/sent but ended cancelled or failed with zero fill.
+    let mut q = c.prepare_cached(
+        "SELECT i.status,i.data,d.decided_ms,d.observed_ms
+         FROM intents i LEFT JOIN decisions d ON d.id=i.source
+         WHERE i.status IN ('CANCELLED','FAILED') ORDER BY i.rowid",
+    )?;
+    let mut rows = q.query([])?;
+    while let Some(r) = rows.next()? {
+        let status: String = r.get(0)?;
+        let Ok(i) = serde_json::from_str::<Intent>(r.get_ref(1)?.as_str()?) else {
+            continue;
+        };
+        if i.side != Side::Buy || i.filled.qty > ZERO {
+            continue;
+        }
+        let at: Option<i64> = r.get::<_, Option<i64>>(2)?.or(r.get(3)?);
+        let meta = db::get::<Value>(c, &format!("market_meta:{}", i.market))?;
+        let end = meta.as_ref().and_then(|v| v["end"].as_i64());
+        let item_day = end.or(at).map(beijing_day);
+        if item_day != Some(day) {
+            continue;
+        }
+        let time_ms = at.or(end).unwrap_or(from);
+        if time_ms >= to {
+            continue;
+        }
+        let window = match (meta.as_ref().and_then(|v| v["start"].as_i64()), end) {
+            (Some(start), Some(end)) => format!("{}–{}", clock(start), clock(end)),
+            _ => clock(time_ms),
+        };
+        let reason = match status.as_str() {
+            "FAILED" => "已下单但失败，未成交".to_owned(),
+            _ => "已下单但未成交，已作废".to_owned(),
+        };
+        let dir = i.dir.to_string();
+        let key: Key = (
+            i.market.clone(),
+            i.leader.clone(),
+            dir.clone(),
+            "order",
+            reason.clone(),
+        );
+        let lp = (i.vwap > ZERO).then(|| price(i.vwap));
+        let lim = (i.limit > ZERO).then(|| price(i.limit));
+        match grouped.get_mut(&key) {
+            Some(entry) => {
+                entry.count += 1;
+                if time_ms >= entry.time_ms {
+                    entry.time_ms = time_ms;
+                    entry.leader_price = lp;
+                    entry.limit = lim;
+                }
+            }
+            None => {
+                grouped.insert(
+                    key,
+                    Missed {
+                        time_ms,
+                        market: i.market,
+                        window,
+                        leader: i.leader,
+                        dir,
+                        kind: "order",
+                        reason,
+                        count: 1,
+                        leader_price: lp,
+                        limit: lim,
+                    },
+                );
+            }
+        }
+    }
+    // 2. Realtime BUY decisions skipped for actionable reasons (not routine noise).
+    let mut q = c.prepare_cached(
+        "SELECT market,wallet,outcome,observed_ms,reason FROM decisions
+         WHERE history=0 AND side='BUY' AND intent IS NULL AND observed_ms>=? AND observed_ms<?
+         ORDER BY rowid",
+    )?;
+    let mut rows = q.query([from, to])?;
+    while let Some(r) = rows.next()? {
+        let (market, wallet, dir, observed_ms, raw_reason): (String, String, String, i64, String) =
+            (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
+        if is_routine_buy_skip(&raw_reason) {
+            continue;
+        }
+        let reason = explain(&raw_reason, cfg)
+            .trim_start_matches("没跟：")
+            .to_owned();
+        let key: Key = (
+            market.clone(),
+            wallet.clone(),
+            dir.clone(),
+            "skip",
+            reason.clone(),
+        );
+        match grouped.get_mut(&key) {
+            Some(entry) => {
+                entry.count += 1;
+                if observed_ms > entry.time_ms {
+                    entry.time_ms = observed_ms;
+                }
+            }
+            None => {
+                let window = market_window(c, &market, observed_ms)?;
+                grouped.insert(
+                    key,
+                    Missed {
+                        time_ms: observed_ms,
+                        market,
+                        window,
+                        leader: wallet,
+                        dir,
+                        kind: "skip",
+                        reason,
+                        count: 1,
+                        leader_price: None,
+                        limit: None,
+                    },
+                );
+            }
+        }
+    }
+    let mut list: Vec<Missed> = grouped.into_values().collect();
+    list.sort_by(|a, b| {
+        b.time_ms
+            .cmp(&a.time_ms)
+            .then_with(|| (b.kind == "order").cmp(&(a.kind == "order")))
+            .then_with(|| b.count.cmp(&a.count))
+    });
+    Ok(list)
+}
+fn missed_line(x: &Missed, name: &str) -> String {
+    let dir = match x.dir.as_str() {
+        "U" => "涨",
+        "D" => "跌",
+        _ => "",
+    };
+    let mut s = format!(
+        "{} 市场 {}（{}）· 跟随 {name} 买{dir} → {}",
+        clock(x.time_ms),
+        x.market,
+        x.window,
+        x.reason
+    );
+    let mut notes = vec![];
+    if let Some(lp) = &x.leader_price {
+        notes.push(format!("对方均价 {lp}"));
+    }
+    if let Some(lim) = &x.limit {
+        notes.push(format!("限价 {lim}"));
+    }
+    if x.count > 1 {
+        notes.push(format!("{} 笔", x.count));
+    }
+    if !notes.is_empty() {
+        write!(s, "（{}）", notes.join("，")).ok();
+    }
+    s
+}
 
 /// What holds opening back right now, a line each, or that nothing does.
 fn now_lines(c: &Connection, t: i64) -> Result<Vec<String>> {
@@ -613,9 +811,9 @@ fn exits(c: &Connection, cfg: &Config, x: &Round) -> Result<Option<String>> {
 }
 
 /// 复盘 for Telegram, in one message: what holds opening back now; today's rounds and what
-/// they made, each followed account's share, the followed account's sells in each round and
-/// why each other fill was not followed; today's pauses and frozen markets; then yesterday
-/// and everything, a line each.
+/// they made, each followed account's share, missed buy attempts, the followed account's sells
+/// in each round and why each other fill was not followed; today's pauses and frozen markets;
+/// then yesterday and everything, a line each.
 pub fn page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<String> {
     let names = Names::new(&Graph::load(c, w)?);
     let all = rounds(c, None)?;
@@ -653,6 +851,22 @@ pub fn page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
             if let Some(line) = exits(c, cfg, x)? {
                 write!(s, "\n{line}").ok();
             }
+        }
+    }
+    let missed_buys = missed(c, cfg, today, day_start(today), t.saturating_add(1))?;
+    if !missed_buys.is_empty() {
+        if missed_buys.len() > MISSED_SHOWN {
+            write!(
+                s,
+                "\n\n今天未买上（共 {} 处，最近 {MISSED_SHOWN} 处，新的在上）：",
+                missed_buys.len()
+            )
+            .ok();
+        } else {
+            write!(s, "\n\n今天未买上（{} 处，新的在上）：", missed_buys.len()).ok();
+        }
+        for x in missed_buys.iter().take(MISSED_SHOWN) {
+            write!(s, "\n{}", missed_line(x, &names.of(&x.leader))).ok();
         }
     }
     let f = fills(c, cfg, day_start(today), t.saturating_add(1))?;
@@ -731,24 +945,7 @@ pub fn settled(c: &Connection, cfg: &Config, market: &str) -> Result<Option<Stri
     let Some(x) = rounds(c, Some(market))?.into_iter().next() else {
         return Ok(None);
     };
-    let context = db::get::<String>(c, &format!("context:{}", x.leader))?.unwrap_or_default();
-    // "name · group · …". An account without a name starts with the dot.
-    let name = if context.starts_with('·') {
-        ""
-    } else {
-        context
-            .split(" · ")
-            .next()
-            .map(str::trim)
-            .unwrap_or_default()
-    };
-    let name = if name.is_empty() {
-        x.leader
-            .get(..10)
-            .map_or_else(|| x.leader.clone(), |s| format!("{s}…"))
-    } else {
-        clip(name, 20)
-    };
+    let name = crate::monitor::display_name(c, &x.leader)?;
     let mut s = text(&x, &name);
     if let Some(line) = exits(c, cfg, &x)? {
         s.push('\n');
@@ -761,7 +958,8 @@ pub fn settled(c: &Connection, cfg: &Config, market: &str) -> Result<Option<Stri
 const DAYS: usize = 120;
 
 /// The console's 复盘 page for a Beijing day, today by default: its rounds and totals, each
-/// followed account's share that day and overall, and why the other fills were not followed.
+/// followed account's share that day and overall, missed buy attempts, and why the other
+/// fills were not followed.
 pub fn view(
     c: &Connection,
     cfg: &Config,
@@ -807,6 +1005,34 @@ pub fn view(
         list.push(v);
     }
     list.reverse();
+    let missed_buys = missed(
+        c,
+        cfg,
+        day,
+        day_start(day),
+        day_start(day + 1).min(t.saturating_add(1)),
+    )?;
+    let missed_total = missed_buys.len();
+    let missed_rows = missed_buys
+        .into_iter()
+        .take(MISSED_CONSOLE)
+        .map(|x| {
+            let name = names.of(&x.leader);
+            json!({
+                "time_ms": x.time_ms,
+                "market": x.market,
+                "window": x.window,
+                "leader": x.leader,
+                "name": name,
+                "dir": x.dir,
+                "kind": x.kind,
+                "reason": x.reason,
+                "count": x.count,
+                "leader_price": x.leader_price,
+                "limit": x.limit,
+            })
+        })
+        .collect::<Vec<_>>();
     let e = events(
         c,
         day_start(day),
@@ -820,6 +1046,8 @@ pub fn view(
         "summary": tally.json(),
         "delay_ms": delays.get(delays.len() / 2),
         "rounds": list,
+        "missed": missed_rows,
+        "missed_total": missed_total,
         "leaders": people(by_leader(of(day))),
         "overall": total.json(),
         "overall_leaders": people(by_leader(all.iter())),

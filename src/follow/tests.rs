@@ -453,3 +453,63 @@ fn new_associated_accounts_are_followed_only_while_automatic_following_is_on() -
     assert_eq!(has(&c, &addr(0x55))?, Some(false));
     Ok(())
 }
+
+#[test]
+fn follow_list_and_watch_report_show_recent_bet_time() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let c = db::memory()?;
+    adopt(&c, &cfg, &w, &configured(&cfg, &w, false), T)?;
+    let a = w.accounts[0].address.clone();
+    let b = w.accounts[1].address.clone();
+    let d = w.accounts[2].address.clone();
+    let e = w.accounts[3].address.clone();
+    // Tracked-market bet today.
+    c.execute(
+        "INSERT INTO decisions VALUES('d1','m1',?,'BUY','U',?,?,?,0,'BUY',40,NULL,NULL,NULL)",
+        rusqlite::params![a, T - 60_000, T - 59_000, T - 58_000],
+    )?;
+    // Tracked bet earlier, plus a newer bet in another market.
+    c.execute(
+        "INSERT INTO decisions VALUES('d2','m1',?,'BUY','U',?,?,?,0,'BUY',40,NULL,NULL,NULL)",
+        rusqlite::params![b, T - 120_000, T - 119_000, T - 118_000],
+    )?;
+    db::put(&c, &format!("last_bet_other:{b}"), &(T - 30_000))?;
+    // Historical bet only known from signer REST scan yesterday.
+    db::put(&c, &format!("last_bet_api:{d}"), &(T - 86_400_000))?;
+    let reply = text_at(&c, &cfg, &w, T)?;
+    let line_of = |addr: &str| {
+        reply
+            .lines()
+            .find(|l| l.contains(addr))
+            .unwrap_or("")
+            .to_owned()
+    };
+    let a_line = line_of(&a);
+    let b_line = line_of(&b);
+    let d_line = line_of(&d);
+    let e_line = line_of(&e);
+    assert!(
+        a_line.contains("最近投注 ") && !a_line.contains("暂无") && !a_line.contains("其他市场"),
+        "{a_line}"
+    );
+    assert!(
+        b_line.contains("最近投注 ") && b_line.contains("（其他市场）"),
+        "{b_line}"
+    );
+    assert!(
+        d_line.contains("最近投注 12-") && !d_line.contains("其他市场"),
+        "{d_line}"
+    );
+    assert!(e_line.ends_with("最近投注 暂无"), "{e_line}");
+    let view = crate::report::watch(&c, &cfg, &w)?;
+    let accounts = view["accounts"].as_array().context("accounts")?;
+    let find = |addr: &str| accounts.iter().find(|x| x["address"] == addr).unwrap();
+    assert_eq!(find(&a)["last_bet_ms"], json!(T - 60_000));
+    assert_eq!(find(&a)["last_bet_tracked"], json!(true));
+    assert_eq!(find(&b)["last_bet_ms"], json!(T - 30_000));
+    assert_eq!(find(&b)["last_bet_tracked"], json!(false));
+    assert_eq!(find(&d)["last_bet_ms"], json!(T - 86_400_000));
+    assert_eq!(find(&d)["last_bet_tracked"], Value::Null);
+    assert_eq!(find(&e)["last_bet_ms"], Value::Null);
+    Ok(())
+}

@@ -333,6 +333,13 @@ impl Writer {
     ) -> Result<T> {
         Self::send(&self.first, move |c| write(c, f)).await
     }
+    /// Runs on the priority lane without opening a write transaction until the caller needs one.
+    pub async fn urgent_run<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        Self::send(&self.first, f).await
+    }
 }
 
 #[cfg(test)]

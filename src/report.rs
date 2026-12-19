@@ -194,13 +194,17 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
     let live = db::flag(c, "live")?;
     let g = Graph::load(c, w)?;
     let followed = follow::list(c, cfg, w)?;
+    let bets = follow::last_bets(c)?;
     let accounts = g
         .accounts
         .iter()
         .map(|(a, x)| {
+            let last = bets.get(a).and_then(follow::LastBet::latest);
             json!({
                 "address":a,"name":clean(&x.name),"group":clean(&x.group),"follow":followed.contains(a),
                 "cash":g.balances.get(a),"hops":g.paths.get(a).map(Vec::len),
+                "last_bet_ms":last.map(|(ms, _)| ms),
+                "last_bet_tracked":last.and_then(|(_, tracked)| tracked),
             })
         })
         .collect::<Vec<_>>();

@@ -3029,3 +3029,91 @@ async fn latency_test_times_each_block_alone_and_saves_hosts_only() -> Result<()
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn review_once_backfills_predict_usernames_without_overwriting_notes() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let unnamed = format!("0x{:040x}", 0x94c2u32);
+    let noted = format!("0x{:040x}", 0x871eu32);
+    let missing = format!("0x{:040x}", 0x4040u32);
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = hits.clone();
+    let u = unnamed.clone();
+    let n = noted.clone();
+    let mock = Mock::start(move |path, _| {
+        if path.contains("/v1/account/") {
+            count.fetch_add(1, SeqCst);
+            if path.contains(&u) {
+                return (
+                    200,
+                    json!({"data":{"address":u,"username":"whale_94c2\u{202e}"}}),
+                );
+            }
+            if path.contains(&n) {
+                return (
+                    200,
+                    json!({"data":{"address":n,"username":"should_not_overwrite"}}),
+                );
+            }
+            return (404, Value::Null);
+        }
+        (404, Value::Null)
+    })
+    .await?;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("names.sqlite");
+    let net = Network::new(
+        &path,
+        cfg.clone(),
+        w.clone(),
+        ReadClients::local(mock.url.clone(), local_ws().await?.1)?,
+        vec![],
+    )?;
+    let c = db::open(&path)?;
+    crate::follow::adopt(
+        &c,
+        &cfg,
+        &w,
+        &crate::follow::configured(&cfg, &w, false),
+        now(),
+    )?;
+    crate::follow::change(
+        &c,
+        &cfg,
+        &w,
+        &[
+            crate::follow::Item {
+                address: unnamed.clone(),
+                follow: true,
+                name: String::new(),
+            },
+            crate::follow::Item {
+                address: noted.clone(),
+                follow: true,
+                name: "手动备注".into(),
+            },
+            crate::follow::Item {
+                address: missing.clone(),
+                follow: false,
+                name: String::new(),
+            },
+        ],
+        crate::follow::By::Web,
+        now(),
+    )?;
+    // Works even before a chain head is recorded.
+    net.review_once().await?;
+    let g = Graph::load(&c, &w)?;
+    assert_eq!(g.accounts[&unnamed].name, "whale_94c2");
+    assert_eq!(g.accounts[&noted].name, "手动备注");
+    assert_eq!(g.accounts[&missing].name, "");
+    assert_eq!(
+        crate::monitor::context_name(&c, &unnamed)?.as_deref(),
+        Some("whale_94c2")
+    );
+    assert_eq!(hits.load(SeqCst), 2);
+    // Second tick skips the recently 404'd account until cooldown expires.
+    net.review_once().await?;
+    assert_eq!(hits.load(SeqCst), 2);
+    Ok(())
+}

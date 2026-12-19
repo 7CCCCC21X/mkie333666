@@ -1369,3 +1369,43 @@ fn late_sale_or_mixed_accounts_cannot_be_merged() -> Result<()> {
     assert_eq!(s.count()?, 1);
     Ok(())
 }
+
+#[test]
+fn missed_buy_emits_quiet_deduped_alert_with_username_and_unmapped_tracks_last_bet() -> Result<()> {
+    let mut s = Sim::new()?;
+    let wallet = s.w.accounts[0].address.clone();
+    db::put(&s.c, &format!("first:{wallet}"), &true)?;
+    db::put(
+        &s.c,
+        &format!("context:{wallet}"),
+        "whale_u · 模拟跟单 · 最近确认现金 1000 U\n直接关注",
+    )?;
+    // Empty book makes a crossing BUY miss on depth/limit/min-qty.
+    s.b.asks.clear();
+    assert_eq!(s.apply(s.f(1, 0, U, Buy, "1000"))?, "深度、限价或起订量");
+    // Second wave past the window still deduplicates the missed-buy alert for this market+wallet+dir+reason.
+    s.advance(4_000);
+    assert_eq!(s.apply(s.f(2, 0, U, Buy, "1000"))?, "深度、限价或起订量");
+    let missed: Vec<String> =
+        s.c.prepare("SELECT body FROM alerts WHERE kind='未买上' ORDER BY rowid")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+    assert_eq!(missed.len(), 1);
+    assert!(
+        missed[0].contains(&format!("whale_u {wallet}"))
+            && missed[0].contains("未买上：盘口深度不够、价格超过限价或不到起订量"),
+        "{}",
+        missed[0]
+    );
+    // Unmapped fill records per-wallet last_bet_other timestamp.
+    let sample = std::fs::read_to_string("fixtures/orderfilled.jsonl")?;
+    let log: Log = serde_json::from_str(sample.lines().next().unwrap())?;
+    let owner = log.owner()?;
+    let at = log.time()?;
+    s.e.unmapped(&s.c, &log, s.t)?;
+    assert_eq!(
+        db::get::<i64>(&s.c, &format!("last_bet_other:{owner}"))?,
+        Some(at)
+    );
+    Ok(())
+}

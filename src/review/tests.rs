@@ -615,3 +615,129 @@ fn the_page_says_what_holds_opening_back_and_what_happened_today() -> Result<()>
     assert!(s.contains("\n【现在】开仓正常\n"), "{s}");
     Ok(())
 }
+
+#[test]
+fn missed_buys_appear_in_review_page_and_console_view() -> Result<()> {
+    let (c, cfg, w) = ledger()?;
+    market(&c, "51", 120_000)?;
+    market(&c, "52", 60_000)?;
+    // Unfilled cancelled BUY order with reference price and limit.
+    let source = "fill:51:1";
+    let mut i = Intent {
+        id: "cluster:51:1".into(),
+        hash: "hash:51:1".into(),
+        market: "51".into(),
+        source: source.into(),
+        leader: LEADER.into(),
+        dir: U,
+        side: Side::Buy,
+        seq: 1,
+        target_qty: ZERO,
+        requested: a("50"),
+        limit: a("0.73"),
+        vwap: a("0.72"),
+        slippage: String::new(),
+        expected: Quote::default(),
+        shares: None,
+        status: crate::orders::Status::Cancelled,
+        filled: Receipt::default(),
+    };
+    c.execute(
+        "INSERT INTO intents VALUES(?,?,?,?,?,?)",
+        params![
+            i.id,
+            i.hash,
+            i.market,
+            "CANCELLED",
+            i.source,
+            serde_json::to_string(&i)?
+        ],
+    )?;
+    c.execute(
+        "INSERT INTO decisions VALUES(?,?,?,'BUY','U',?,?,?,0,'BUY',40,100000,NULL,?)",
+        params![
+            source,
+            "51",
+            LEADER,
+            T - 100_000,
+            T - 99_800,
+            T - 99_700,
+            i.hash
+        ],
+    )?;
+    // Also a FAILED BUY intent in market 52.
+    i.id = "cluster:52:1".into();
+    i.hash = "hash:52:1".into();
+    i.market = "52".into();
+    i.source = "fill:52:1".into();
+    i.leader = OTHER.into();
+    i.dir = D;
+    i.status = crate::orders::Status::Failed;
+    c.execute(
+        "INSERT INTO intents VALUES(?,?,?,?,?,?)",
+        params![
+            i.id,
+            i.hash,
+            i.market,
+            "FAILED",
+            i.source,
+            serde_json::to_string(&i)?
+        ],
+    )?;
+    c.execute(
+        "INSERT INTO decisions VALUES(?,?,?,'BUY','D',?,?,?,0,'BUY',40,100000,NULL,?)",
+        params![
+            i.source,
+            "52",
+            OTHER,
+            T - 50_000,
+            T - 49_800,
+            T - 49_700,
+            i.hash
+        ],
+    )?;
+    // Actionable skipped BUY signals (2 depth misses + 3 frozen fills) plus routine noise.
+    skipped(&c, 1, "深度、限价或起订量", T - 30_000)?;
+    skipped(&c, 2, "深度、限价或起订量", T - 20_000)?;
+    for n in 3..6 {
+        skipped(&c, n, "冻结", T - 10_000 + i64::from(n) * 100)?;
+    }
+    skipped(&c, 10, "未首次跨线", T - 5_000)?;
+    skipped(&c, 11, "被动买入", T - 4_000)?;
+    skipped(&c, 12, "仅观察", T - 3_000)?;
+    // None of these filled, so PnL rounds stay empty.
+    assert!(rounds(&c, None)?.is_empty());
+    let name = Names::new(&Graph::load(&c, &w)?).of(LEADER);
+    let s = page(&c, &cfg, &w, T)?;
+    for expected in [
+        "今天未买上（4 处，新的在上）：".to_owned(),
+        format!("市场 51（22:25–22:30）· 跟随 {name} 买涨 → 已下单但未成交，已作废（对方均价 0.72，限价 0.73）"),
+        "市场 52（22:26–22:31）· 跟随 0x00000000… 买跌 → 已下单但失败，未成交（对方均价 0.72，限价 0.73）".to_owned(),
+        format!("跟随 {name} 买涨 → 盘口深度不够、价格超过限价或不到起订量（2 笔）"),
+        format!("跟随 {name} 买涨 → 紧急停止、链重组、市场冻结或这一场有未完成订单（3 笔）"),
+    ] {
+        assert!(s.contains(&expected), "{expected}\n{s}");
+    }
+    // Routine skips appear in the aggregate summary, not in the missed-buy list.
+    let missed_block = s
+        .split("今天未买上")
+        .nth(1)
+        .unwrap()
+        .split("今天跟踪市场里的实时成交")
+        .next()
+        .unwrap();
+    assert!(!missed_block.contains("被动") && !missed_block.contains("不到 500 U"));
+    let v = view(&c, &cfg, &w, None, T)?;
+    assert_eq!(v["missed_total"], 4);
+    let rows = v["missed"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0]["kind"], "skip");
+    assert_eq!(rows[0]["count"], 3);
+    assert_eq!(rows[1]["count"], 2);
+    assert_eq!(rows[2]["kind"], "order");
+    assert_eq!(rows[2]["market"], "52");
+    assert_eq!(rows[3]["kind"], "order");
+    assert_eq!(rows[3]["leader_price"], "0.72");
+    assert_eq!(rows[3]["limit"], "0.73");
+    Ok(())
+}

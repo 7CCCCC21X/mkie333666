@@ -261,6 +261,11 @@ impl Engine {
             seen.wallet.clone_from(&wallet);
         }
         db::put(c, "elsewhere", &seen)?;
+        let last_key = format!("last_bet_other:{wallet}");
+        let prev = db::get::<i64>(c, &last_key).ok().flatten().unwrap_or(0);
+        if at > prev {
+            db::put(c, &last_key, &at)?;
+        }
         let first = format!("first:{wallet}");
         if self.cfg.telegram_notify_first_fill
             && !self.cfg.own.contains(&wallet)
@@ -269,13 +274,18 @@ impl Engine {
         {
             let (asset, side) = log.asset()?;
             let info = db::get::<String>(c, &format!("context:{wallet}"))?.unwrap_or_default();
+            let who = match crate::monitor::context_name(c, &wallet)? {
+                Some(name) => format!("{name} {wallet}"),
+                None => wallet.clone(),
+            };
+            let detail = info.trim_start_matches('·').trim_start();
             db::emit(
                 c,
                 &first,
                 "首笔观察",
                 observed,
                 &format!(
-                    "{wallet}\n{info}\n目标{}单，方向未映射，仅归档\nToken {asset}\nhttps://predict.fun/profile/{wallet}\nhttps://bscscan.com/tx/{}",
+                    "{who}\n{detail}\n目标{}单，方向未映射，仅归档\nToken {asset}\nhttps://predict.fun/profile/{wallet}\nhttps://bscscan.com/tx/{}",
                     side.cn(),
                     log.transaction_hash
                 ),
@@ -433,12 +443,21 @@ impl Engine {
                 db::put(c, &first, &true)?;
             }
             let trade = decision.intent.is_some() && self.cfg.telegram_notify_trades;
+            let missed = decision.intent.is_none()
+                && f.side == Side::Buy
+                && self.cfg.telegram_notify_trades
+                && is_missed_buy_trigger(decision.reason);
             let skip = decision.intent.is_none()
                 && self.cfg.telegram_notify_skips
                 && !matches!(decision.reason, "未首次跨线" | "被动买入" | "仅观察");
-            if is_first || trade || skip {
+            if is_first || trade || missed || skip {
                 let context =
                     db::get::<String>(c, &format!("context:{}", f.wallet))?.unwrap_or_default();
+                let who = match crate::monitor::context_name(c, &f.wallet)? {
+                    Some(name) => format!("{name} {}", f.wallet),
+                    None => f.wallet.clone(),
+                };
+                let detail = context.trim_start_matches('·').trim_start();
                 let extra = if let Some(ref hash) = decision.intent {
                     let i = Intent::by_hash(c, hash)?.expect("reserved and reconciled");
                     if live {
@@ -455,26 +474,45 @@ impl Engine {
                 } else {
                     String::new()
                 };
+                let (alert_id, kind) = if is_first {
+                    (format!("decision:{}", f.id), "首笔观察")
+                } else if trade {
+                    (
+                        format!("decision:{}", f.id),
+                        if live { "实盘意图" } else { "模拟跟单" },
+                    )
+                } else if missed {
+                    // At most one quiet missed-buy alert per (market, wallet, dir, reason).
+                    (
+                        format!(
+                            "missed:{}:{}:{}:{}",
+                            f.market, f.wallet, f.dir, decision.reason
+                        ),
+                        "未买上",
+                    )
+                } else {
+                    (format!("decision:{}", f.id), "跳过")
+                };
+                let outcome = if decision.intent.is_none() && missed {
+                    let plain = crate::check::explain(decision.reason, &self.cfg);
+                    format!("未买上：{}", plain.trim_start_matches("没跟："))
+                } else if extra.is_empty() {
+                    decision.reason.to_owned()
+                } else {
+                    format!("{} {extra}", decision.reason)
+                };
                 db::emit(
                     c,
-                    &format!("decision:{}", f.id),
-                    if is_first {
-                        "首笔观察"
-                    } else if trade {
-                        if live { "实盘意图" } else { "模拟跟单" }
-                    } else {
-                        "跳过"
-                    },
+                    &alert_id,
+                    kind,
                     o.now,
                     &format!(
-                        "{}\n{context}\n市场 {} · 目标{}{}，{} U / {} 份\n{} {extra}\nhttps://predict.fun/profile/{}\nhttps://bscscan.com/tx/{}",
-                        f.wallet,
+                        "{who}\n{detail}\n市场 {} · 目标{}{}，{} U / {} 份\n{outcome}\nhttps://predict.fun/profile/{}\nhttps://bscscan.com/tx/{}",
                         f.market,
                         f.side.cn(),
                         f.dir.cn(),
                         f.cash,
                         f.qty,
-                        decision.reason,
                         f.wallet,
                         f.tx
                     ),
@@ -746,4 +784,25 @@ impl Engine {
             fill_us: Some(confirm.elapsed().as_micros() as i64),
         })
     }
+}
+
+/// Realtime BUY skip reasons after crossing the entry trigger: real followable signals that
+/// failed to open a position, unlike routine noise (passive fills, below trigger, watch-only)
+/// or pre-trigger market-wide blocks (frozen/untradable) that can repeat on every fill.
+fn is_missed_buy_trigger(reason: &str) -> bool {
+    matches!(
+        reason,
+        "深度、限价或起订量"
+            | "资金或风控限额"
+            | "执行钱包未就绪或签名保护不满足"
+            | "盘口过期"
+            | "已暂停开仓"
+            | "有未完成订单"
+            | "买入信号过期"
+            | "临近收盘"
+            | "目标双边持仓"
+            | "集群去重或反手次数已满"
+            | "旧仓未确认平仓"
+            | "意图已被占用"
+    )
 }

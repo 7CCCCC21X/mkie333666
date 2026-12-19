@@ -556,3 +556,30 @@ fn permission(
         (false, _) => "仅观察",
     }
 }
+
+/// The account's display name read from its saved alert context, if one was recorded.
+/// "name · group · …". An account without a name starts with the dot.
+pub fn context_name(c: &Connection, wallet: &str) -> Result<Option<String>> {
+    let Some(context) = db::get::<String>(c, &format!("context:{wallet}"))? else {
+        return Ok(None);
+    };
+    if context.starts_with('·') {
+        return Ok(None);
+    }
+    let raw = context
+        .split(" · ")
+        .next()
+        .map(str::trim)
+        .unwrap_or_default();
+    let name = clip(raw, 20);
+    Ok((!name.is_empty()).then_some(name))
+}
+
+/// The account's display name from its saved context, or the start of its address.
+pub fn display_name(c: &Connection, wallet: &str) -> Result<String> {
+    Ok(context_name(c, wallet)?.unwrap_or_else(|| {
+        wallet
+            .get(..10)
+            .map_or_else(|| wallet.to_owned(), |s| format!("{s}…"))
+    }))
+}

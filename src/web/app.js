@@ -92,8 +92,18 @@
     });
   }
   function who(addr, name) {
-    if (!name) return address(addr);
-    return h('span', { title: addr || '' }, name);
+    const known = name && (!addr || name !== addr.slice(0, 10) + '…');
+    if (typeof addr === 'string' && ADDRESS.test(addr)) {
+      return h('a', {
+        class: known ? null : 'mono',
+        href: 'https://predict.fun/profile/' + encodeURIComponent(addr),
+        target: '_blank',
+        rel: 'noopener noreferrer',
+        title: addr,
+        text: known ? name : short(addr),
+      });
+    }
+    return h('span', { title: addr || '' }, name || '—');
   }
   // cols: { label, num, wrap, cell(row) }
   function table(cols, rows, opts = {}) {
@@ -605,6 +615,26 @@
       { label: '结算可兑付', num: true, cell: (x) => (x.winner && x.payout !== null ? usd(x.payout) : '—') },
       { label: '对方之后卖出', wrap: true, cell: (x) => (x.exits ? x.exits.replace(/^对方之后卖出 /, '') : '—') },
     ], v.rounds, { empty: v.day === v.today ? '今天还没有下单的场次' : '这一天没有下单的场次' }));
+    const missed = v.missed || [];
+    const missedTotal = v.missed_total || missed.length;
+    $('v-missed-sub').textContent = missedTotal
+      ? '共 ' + num(missedTotal, 0) + ' 处' + (missedTotal > missed.length ? '，显示最新 ' + missed.length + ' 处' : '') + '，含下单未成交与跨线未开仓'
+      : '没有未买上的记录';
+    put('v-missed', table([
+      { label: '时间', cell: (m) => when(m.time_ms) },
+      { label: '市场', cell: (m) => m.market },
+      { label: '时段', cell: (m) => m.window },
+      { label: '跟随', cell: (m) => who(m.leader, m.name) },
+      { label: '方向', cell: (m) => '买' + (DIR[m.dir] || m.dir) },
+      { label: '情况', cell: (m) => chip(m.kind === 'order' ? 'serious' : 'warning', m.kind === 'order' ? '下单未成' : '未开仓') },
+      { label: '原因', wrap: true, cell: (m) => m.reason },
+      { label: '笔数', num: true, cell: (m) => num(m.count, 0) },
+      {
+        label: '对方均价 / 限价',
+        num: true,
+        cell: (m) => (m.leader_price || m.limit ? (m.leader_price || '—') + ' / ' + (m.limit || '—') : '—'),
+      },
+    ], missed, { empty: v.day === v.today ? '今天没有未买上的记录' : '这一天没有未买上的记录' }));
     put('v-leaders', tallyTable(v.leaders, '这一天没有下单'));
     put('v-overall', tallyTable(v.overall_leaders, '还没有下单的场次'));
     $('v-fills').textContent = v.fills ? '这一天跟踪市场里的实时成交 ' + num(v.fills, 0) + ' 笔，跟单 ' + num(v.followed, 0) + ' 笔。' : '这一天没有实时成交记录。';
@@ -632,7 +662,7 @@
   // ---------- alerts ----------
   const KIND = {
     紧急停止: 'critical', 暂停新开仓: 'warning', 市场已冻结: 'serious', 本地恢复: 'good',
-    数据源状态: 'neutral', 复核队列已满: 'warning',
+    数据源状态: 'neutral', 复核队列已满: 'warning', 未买上: 'warning',
   };
   function renderAlerts(list) {
     if (!list.length) {
@@ -655,6 +685,12 @@
   let watchView = null;
   const editable = () => !!(watchView && watchView.follow_editable);
   const mini = (text, data) => h('button', { type: 'button', class: 'mini', ...data, text });
+  function lastBetCell(a) {
+    if (!a.last_bet_ms) return h('span', { class: 'muted', text: '暂无' });
+    const suffix = a.last_bet_tracked === false ? '（其他市场）' : '';
+    const rel = ago(Date.now() - a.last_bet_ms);
+    return h('span', { title: rel ? rel : '' }, when(a.last_bet_ms) + suffix);
+  }
   function renderWatch(w) {
     watchView = w;
     const block = blockText(w.head);
@@ -685,6 +721,7 @@
       { label: '分组', cell: (a) => h('span', { title: a.group || '' }, GROUP[a.group] || a.group || '—') },
       { label: '地址', cell: (a) => address(a.address) },
       { label: '跟单', cell: (a) => (a.follow ? chip('good', followed) : '仅观察') },
+      { label: '最近投注', cell: lastBetCell },
       { label: '最近确认现金', num: true, cell: (a) => (a.cash === null || a.cash === undefined ? '未知' : usd(a.cash)) },
       { label: '资金路径', num: true, cell: (a) => (a.hops ? a.hops + ' 跳' : '—') },
       edit && { label: '操作', cell: (a) => mini(a.follow ? '取消跟单' : '跟单', { 'data-address': a.address, 'data-follow': String(!a.follow) }) },

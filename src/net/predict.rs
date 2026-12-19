@@ -2,7 +2,7 @@
 use super::{Network, backoff, http::ReadClients, socket};
 use crate::{
     config::Config,
-    db, matches,
+    db, follow, matches,
     monitor::Graph,
     orders,
     protocol::{Book, Direction, MIN_SHARES, Market, keccak, mark, outcome_id, scalar, timestamp},
@@ -20,6 +20,19 @@ use tokio::time::{MissedTickBehavior, interval, sleep};
 const ARCHIVE_MS: u64 = 100;
 /// Queued snapshots beyond this make the feed wait for the writer.
 pub(super) const ARCHIVE_BACKLOG: usize = 4096;
+/// How long to wait before re-checking Predict for a username on an unnamed account.
+const NAME_RETRY_MS: i64 = 6 * 3_600_000;
+/// Maximum unnamed accounts queried per review tick to avoid API bursts.
+const NAME_BATCH: usize = 5;
+
+fn profile_name(profile: &Value) -> String {
+    let raw = profile["username"]
+        .as_str()
+        .or_else(|| profile["name"].as_str())
+        .or_else(|| profile["displayName"].as_str())
+        .unwrap_or_default();
+    clip(raw, follow::NAME)
+}
 
 fn field<'a>(v: &'a Value, names: &[&str]) -> Result<&'a Value> {
     names
@@ -692,10 +705,7 @@ impl Network {
             .find_map(|k| v.get(*k).and_then(Value::as_str))
             .is_some_and(|id| id.eq_ignore_ascii_case(&a))
         });
-        let name = profile
-            .and_then(|v| v["username"].as_str().or(v["name"].as_str()))
-            .unwrap_or_default()
-            .to_owned();
+        let name = profile.map(profile_name).unwrap_or_default();
         let mut contract = false;
         let mut balance = None;
         if confirmed {
@@ -748,6 +758,67 @@ impl Network {
         self.cache.write().await.wallets(&self.watch, &graph);
         Ok(())
     }
+    /// Backfills Predict usernames for accounts added without a manual note, without
+    /// overwriting any name already saved. Each missing profile waits `NAME_RETRY_MS`.
+    async fn refresh_names(&self, g: &Graph) -> Result<()> {
+        let unnamed: Vec<String> = g
+            .accounts
+            .iter()
+            .filter(|(_, x)| x.name.trim().is_empty())
+            .map(|(a, _)| a.clone())
+            .collect();
+        if unnamed.is_empty() {
+            return Ok(());
+        }
+        let cfg = self.cfg.clone();
+        let w = self.watch.clone();
+        let t = now();
+        let due = self
+            .db
+            .run(move |c| {
+                let followed = follow::list(c, &cfg, &w)?;
+                let mut list = vec![];
+                for a in unnamed {
+                    let last = db::get::<i64>(c, &format!("name_checked:{a}"))?.unwrap_or(0);
+                    if last == 0 || t.saturating_sub(last) >= NAME_RETRY_MS {
+                        list.push((!followed.contains(&a), a));
+                    }
+                }
+                list.sort();
+                Ok(list
+                    .into_iter()
+                    .take(NAME_BATCH)
+                    .map(|(_, a)| a)
+                    .collect::<Vec<_>>())
+            })
+            .await?;
+        for a in due {
+            let data = self.http.get(&format!("account/{a}"), &[]).await?;
+            let resolved = data
+                .as_ref()
+                .and_then(|d| d.get("data"))
+                .map(profile_name)
+                .unwrap_or_default();
+            let watch = self.watch.clone();
+            let checked = now();
+            self.db
+                .atomic(move |c| {
+                    db::put(c, &format!("name_checked:{a}"), &checked)?;
+                    if !resolved.is_empty() {
+                        let mut g = Graph::load(c, &watch)?;
+                        if let Some(account) = g.accounts.get_mut(&a)
+                            && account.name.trim().is_empty()
+                        {
+                            account.name = resolved;
+                            g.save(c)?;
+                        }
+                    }
+                    Ok(())
+                })
+                .await?;
+        }
+        Ok(())
+    }
     pub async fn review_once(&self) -> Result<()> {
         let w = self.watch.clone();
         let (g, head) = self
@@ -759,6 +830,7 @@ impl Network {
                 ))
             })
             .await?;
+        self.refresh_names(&g).await?;
         let Some(head) = head else { return Ok(()) };
         for a in g.waiting(now(), 5) {
             self.check_candidate(a.clone(), &g.candidates[&a], head.height)
@@ -869,6 +941,7 @@ impl Network {
                     let a = id.clone();
                     self.db
                         .atomic(move |c| {
+                            let mut latest = 0i64;
                             for payload in &batch {
                                 let matched = std::iter::once(&payload["taker"])
                                     .chain(payload["makers"].as_array().into_iter().flatten())
@@ -880,6 +953,19 @@ impl Network {
                                 if matched {
                                     let key = keccak(format!("{a}:{payload}"));
                                     db::raw(c, "signer", &key, stamp, payload)?;
+                                    if let Ok(ts) =
+                                        field(payload, &["executedAt", "createdAt", "timestamp"])
+                                            .and_then(timestamp)
+                                    {
+                                        latest = latest.max(ts);
+                                    }
+                                }
+                            }
+                            if latest > 0 {
+                                let last_key = format!("last_bet_api:{a}");
+                                let prev = db::get::<i64>(c, &last_key).ok().flatten().unwrap_or(0);
+                                if latest > prev {
+                                    db::put(c, &last_key, &latest)?;
                                 }
                             }
                             Ok(())

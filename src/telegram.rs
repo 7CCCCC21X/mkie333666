@@ -609,7 +609,7 @@ fn codes(text: &str) -> Vec<Value> {
 }
 fn quiet(kind: &str, text: &str) -> bool {
     match kind {
-        "跳过" | "首笔观察" | "模拟跟单" => true,
+        "跳过" | "未买上" | "首笔观察" | "模拟跟单" => true,
         // A paper round's review is routine. A live one is about real money.
         crate::orders::REVIEW => text.starts_with("【模拟"),
         // The line after the header names the source and what happened to it.
@@ -2108,7 +2108,10 @@ mod tests {
             _ => Ok(String::new()),
         }));
         let (reply, _) = dm(&bot, &mut c, 5, 7, "跟单名单")?.unwrap();
-        assert!(reply.contains(&format!("\n鲸鱼乙 {lower}\n")), "{reply}");
+        assert!(
+            reply.contains(&format!("\n鲸鱼乙 {lower} · 最近投注 暂无\n")),
+            "{reply}"
+        );
         Ok(())
     }
 
@@ -2394,6 +2397,7 @@ mod tests {
         let head = |kind: &str| format!("【实盘 · {kind}】2026-12-16 22:31:34 北京时间\n");
         for (kind, body, silent) in [
             ("跳过", "0xabc 未首次跨线", true),
+            ("未买上", "0xabc 未买上：盘口深度不够", true),
             ("首笔观察", "0xabc 首次成交", true),
             ("模拟跟单", "模拟成交 5 份", true),
             ("数据源状态", "BSC RPC 已恢复，中断 1 分 15 秒", true),

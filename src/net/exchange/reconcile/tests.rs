@@ -803,3 +803,32 @@ fn a_filled_buy_may_get_fewer_shares_within_its_slippage_but_a_sell_sells_its_si
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn order_receipt_alert_includes_leader_username_and_chinese_status() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    let c = db::open(&t.path)?;
+    let leader = t.net.watch.accounts[0].address.clone();
+    db::put(
+        &c,
+        &format!("context:{leader}"),
+        "whale_live · 实盘跟单 · 最近确认现金 1000 U",
+    )?;
+    let h = t.plan(amount("50"))?.unwrap();
+    let j = t.take()?.unwrap();
+    t.x.dispatch(&t.net, &j).await?;
+    let j = t.take()?.unwrap();
+    t.x.poll(&t.net, &j).await?;
+    let body: String = c.query_row(
+        "SELECT body FROM alerts WHERE kind='本人订单核对' ORDER BY rowid DESC LIMIT 1",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(
+        body.contains("跟随 whale_live · 买涨 · 已成交") && body.contains(&h),
+        "{body}"
+    );
+    assert_eq!(status_cn(Status::Cancelled, true), "未买上（已作废）");
+    assert_eq!(status_cn(Status::Failed, true), "未买上（失败）");
+    Ok(())
+}

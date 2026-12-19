@@ -17,13 +17,13 @@ use crate::{
     db,
     monitor::Graph,
     risk::Refused,
-    units::{address, clip},
+    units::{address, beijing_day, bjt, clip, now},
 };
 use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The list in force. `has` spells this key in its query.
 pub const IN_FORCE: &str = "follow";
@@ -623,6 +623,90 @@ pub const HOW: &str = "加入跟单：点“添加跟单”或发送 /follow，�
 也可以把地址写在指令后面一次发完，例如 /follow 地址 备注
 一行一个地址，备注可以不写，一次最多 50 个。机器人先核对，60 秒内点确认才保存。只能在和机器人的私信里修改，网页控制台的“集群”页也能改。";
 
+/// Most recent fill timestamps observed for a wallet across tracked markets, other on-chain
+/// markets, and Predict's REST signer scan.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LastBet {
+    pub tracked_ms: Option<i64>,
+    pub other_ms: Option<i64>,
+    pub api_ms: Option<i64>,
+}
+impl LastBet {
+    /// Returns `(timestamp_ms, tracked_flag)`: `Some(true)` for tracked markets,
+    /// `Some(false)` when a newer fill was seen in another market, `None` when sourced
+    /// only from REST signer history whose market type was not checked.
+    pub(crate) fn latest(&self) -> Option<(i64, Option<bool>)> {
+        let mut best: Option<(i64, Option<bool>)> = None;
+        if let Some(ms) = self.tracked_ms {
+            best = Some((ms, Some(true)));
+        }
+        if let Some(ms) = self.other_ms
+            && best.is_none_or(|(old, _)| ms > old)
+        {
+            best = Some((ms, Some(false)));
+        }
+        if let Some(ms) = self.api_ms
+            && best.is_none_or(|(old, _)| ms > old.saturating_add(5_000))
+        {
+            best = Some((ms, None));
+        }
+        best
+    }
+}
+
+/// Reads each wallet's most recent known bet timestamp from `decisions` and `kv`.
+pub(crate) fn last_bets(c: &Connection) -> Result<BTreeMap<String, LastBet>> {
+    let mut out = BTreeMap::<String, LastBet>::new();
+    let mut q = c.prepare_cached(
+        "SELECT wallet, MAX(source_ms) FROM decisions WHERE source_ms > 0 GROUP BY wallet",
+    )?;
+    for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+        let (wallet, ms) = row?;
+        out.entry(wallet).or_default().tracked_ms = Some(ms);
+    }
+    let mut q = c.prepare_cached(
+        "SELECT substr(key,16), value FROM kv WHERE key>'last_bet_other:' AND key<'last_bet_other;'",
+    )?;
+    for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (wallet, raw) = row?;
+        if let Ok(ms) = serde_json::from_str::<i64>(&raw)
+            && ms > 0
+        {
+            out.entry(wallet).or_default().other_ms = Some(ms);
+        }
+    }
+    let mut q = c.prepare_cached(
+        "SELECT substr(key,14), value FROM kv WHERE key>'last_bet_api:' AND key<'last_bet_api;'",
+    )?;
+    for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (wallet, raw) = row?;
+        if let Ok(ms) = serde_json::from_str::<i64>(&raw)
+            && ms > 0
+        {
+            out.entry(wallet).or_default().api_ms = Some(ms);
+        }
+    }
+    Ok(out)
+}
+
+fn format_bet_time(t: i64, bet: Option<&LastBet>) -> String {
+    let Some((ms, tracked)) = bet.and_then(LastBet::latest) else {
+        return "暂无".to_owned();
+    };
+    let full = bjt(ms);
+    let stamp = if beijing_day(ms) == beijing_day(t) {
+        full.get(11..16)
+    } else {
+        full.get(5..16)
+    }
+    .unwrap_or(&full);
+    if tracked == Some(false) {
+        format!("{stamp}（其他市场）")
+    } else {
+        stamp.to_owned()
+    }
+}
+
 /// The followed accounts, one line each: named ones first, by name, then bare addresses.
 pub fn lines(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Vec<String>> {
     let g = Graph::load(c, w)?;
@@ -649,18 +733,39 @@ pub fn lines(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Vec<String>>
         })
         .collect())
 }
-/// The follow list for a Telegram reply: each account with its name, then how to change it.
+/// The follow list for a Telegram reply: each account with its name and recent bet time,
+/// then how to change it.
 pub fn text(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<String> {
-    let followed = lines(c, cfg, w)?;
+    text_at(c, cfg, w, now())
+}
+fn text_at(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<String> {
+    let g = Graph::load(c, w)?;
+    let bets = last_bets(c)?;
+    let mut named = list(c, cfg, w)?
+        .into_iter()
+        .map(|a| {
+            let name = g
+                .accounts
+                .get(&a)
+                .map(|x| clip(&x.name, NAME))
+                .unwrap_or_default();
+            (name.is_empty(), name, a)
+        })
+        .collect::<Vec<_>>();
+    named.sort();
     let mode = if db::flag(c, "live")? {
         "实盘跟单"
     } else {
         "模拟跟单"
     };
-    let mut s = format!("跟单名单：{} 个账号，{mode}\n", followed.len());
-    for line in followed {
-        s.push_str(&line);
-        s.push('\n');
+    let mut s = format!("跟单名单：{} 个账号，{mode}\n", named.len());
+    for (_, name, a) in named {
+        let recent = format_bet_time(t, bets.get(&a));
+        if name.is_empty() {
+            s.push_str(&format!("{a} · 最近投注 {recent}\n"));
+        } else {
+            s.push_str(&format!("{name} {a} · 最近投注 {recent}\n"));
+        }
     }
     let auto = if auto(c)? { "已打开" } else { "已关闭" };
     s.push_str(&format!("新关联账号自动跟单：{auto}\n\n{HOW}"));

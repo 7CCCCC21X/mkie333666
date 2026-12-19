@@ -293,11 +293,11 @@ impl Exchange {
                 .into_iter()
                 .filter(|m| m.end > t)
                 .collect::<Vec<_>>();
-            let ok = self.snapshot(net, ms).await.is_ok();
-            if !ok {
+            let state = self.snapshot(net, ms).await.map_err(|e| format!("{e:#}"));
+            if state.is_err() {
                 net.db.atomic(|c| db::put(c, "funds_ready", &false)).await?
             }
-            net.health("执行钱包核对", ok).await?;
+            net.health_of("执行钱包核对", state).await?;
             let wait = Duration::from_millis(net.cfg.review_ms.min(3000));
             tokio::select! {_=self.recheck.notified()=>{},_=sleep(wait)=>{}}
         }

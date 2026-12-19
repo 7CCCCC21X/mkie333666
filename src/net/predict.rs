@@ -906,14 +906,14 @@ impl Network {
     pub async fn matches_loop(&self) -> Result<()> {
         loop {
             let t = now();
-            let mut ok = true;
+            let mut state = Ok(());
             for m in self.relevant(t).await.iter().filter(|m| m.start <= t) {
-                if self.scan(Some(m), None).await.is_err() {
-                    ok = false;
+                if let Err(e) = self.scan(Some(m), None).await {
+                    state = Err(format!("市场 {}：{e:#}", m.id));
                     self.invalidate(&m.id).await?;
                 }
             }
-            self.health("成交对账", ok).await?;
+            self.health_of("成交对账", state).await?;
             self.db
                 .atomic(move |c| matches::check_due(c, now()))
                 .await?;
@@ -926,8 +926,9 @@ impl Network {
             let targets = self.cache.read().await.targets.clone();
             if !targets.is_empty() {
                 let address = targets.iter().nth(index % targets.len()).unwrap();
-                let ok = self.scan(None, Some(address)).await.is_ok();
-                self.health("按地址补账", ok).await?;
+                let state = self.scan(None, Some(address)).await;
+                self.health_of("按地址补账", state.map_err(|e| format!("{e:#}")))
+                    .await?;
                 index = index.wrapping_add(1);
             }
             sleep(Duration::from_millis(self.cfg.review_ms)).await

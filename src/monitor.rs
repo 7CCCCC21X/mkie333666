@@ -13,6 +13,11 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub type Balances = BTreeMap<String, Amount>;
+/// Key prefix: when an account was first saved in the graph. The confirmed chain sync
+/// reads the graph before each block range and fetches the fills of its accounts, so an
+/// account's fills are on the chain side from the next range on. That range starts at a
+/// confirmed block, which is older than the moment of saving. Accounts never leave the graph.
+pub const TRACKED: &str = "tracked:";
 /// A candidate that is still not a Predict account a week after the funding that made
 /// it one is no longer asked about. New funding from a watched account adds it again.
 pub const CANDIDATE_TTL_MS: i64 = 7 * 86_400_000;
@@ -68,7 +73,16 @@ impl Graph {
     pub fn save(&self, db: &Connection) -> Result<()> {
         // A small materialized alert context avoids a profile lookup or full graph read on the fill path.
         let (live, followed) = (db::flag(db, "live")?, follow::stored(db)?);
+        // Accounts saved before these times were kept count as tracked all along.
+        let kept: bool = db
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM kv WHERE key>=?1||':' AND key<?1||';')")?
+            .query_row([TRACKED.trim_end_matches(':')], |r| r.get(0))?;
+        let time = if kept { now() } else { 0 };
         for (a, account) in &self.accounts {
+            let since = format!("{TRACKED}{a}");
+            if db::get::<i64>(db, &since)?.is_none() {
+                db::put(db, &since, &time)?;
+            }
             let group = permission(live, followed.as_ref(), a, account);
             let cash = self
                 .balances

@@ -5,7 +5,7 @@ use crate::{
     net::chain::{ANNOUNCED_RETRY_MS, Head},
     protocol::{Direction, FILLED, TRANSFER, keccak, topic_address},
     replay::Simulation,
-    units::{Amount, ZERO, beijing_day, hex_height},
+    units::{Amount, ONE, ZERO, beijing_day, hex_height},
 };
 use anyhow::Context;
 use futures_util::SinkExt;
@@ -678,6 +678,67 @@ async fn rest_overlap_same_millisecond_late_pages_and_dynamic_market_metadata() 
     );
     assert_eq!(crate::matches::check_due(&db, time + 90_000)?, 1);
     assert!(db::flag(&db, "lock:77")?);
+    Ok(())
+}
+
+/// How 2026-12-19 went: an address is added in Telegram while a market runs. The next REST
+/// scan of the market lists its fill from 20 s before, which the chain sync never fetched:
+/// the market stays open. A later fill that only REST shows still freezes it.
+#[tokio::test]
+async fn an_address_added_mid_market_leaves_the_market_open() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let m = market()?;
+    let added = format!("0x{:040x}", 0xadd);
+    let time = now();
+    let later = Arc::new(AtomicBool::new(false));
+    let (late, signer) = (later.clone(), added.clone());
+    let mock = Mock::start(move |path, _| {
+        assert!(path.contains("marketId=77"), "{path}");
+        let row = |id: u64, t: i64| json!({"marketId":77,"id":id,"executedAt":t,"transactionHash":keccak(format!("tx{id}")),
+            "taker":{"signer":signer,"quoteType":"Bid","outcome":"Up","amount":"100","hash":keccak(format!("o{id}")),"price":"0.57","fee":"0"},"makers":[]});
+        let mut rows = vec![row(1, time - 20_000)];
+        if late.load(SeqCst) {
+            rows.push(row(2, time + 15_000));
+        }
+        (200, json!({"data":rows}))
+    })
+    .await?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("state");
+    let net = Network::new(
+        &path,
+        cfg.clone(),
+        w.clone(),
+        ReadClients::local(mock.url.clone(), local_ws().await?.1)?,
+        vec![m.clone()],
+    )?;
+    let mut c = db::open(&path)?;
+    db::write(&mut c, |c| {
+        // A running bot: the list is in the ledger and the chain sync has saved its graph.
+        crate::follow::adopt(
+            c,
+            &cfg,
+            &w,
+            &crate::follow::configured(&cfg, &w, true),
+            time,
+        )?;
+        Graph::load(c, &w)?.save(c)?;
+        let item = crate::follow::Item {
+            address: added.clone(),
+            follow: true,
+            name: String::new(),
+        };
+        crate::follow::change(c, &cfg, &w, &[item], crate::follow::By::Telegram(1), now())
+    })?;
+    // The next sync or review hands the feeds the new wallet.
+    net.cache.write().await.wallets(&w, &Graph::load(&c, &w)?);
+    net.scan(Some(&m), None).await?;
+    assert_eq!(crate::matches::check_due(&c, now() + 90_000)?, 0);
+    assert!(!db::flag(&c, "lock:77")?);
+    later.store(true, SeqCst);
+    net.scan(Some(&m), None).await?;
+    assert_eq!(crate::matches::check_due(&c, now() + 90_000)?, 1);
+    assert!(db::flag(&c, "lock:77")?);
     Ok(())
 }
 
@@ -1387,10 +1448,40 @@ async fn shares_are_compared_with_the_fills_only_in_blocks_before_the_end() -> R
     }
     assert_eq!(reads.load(SeqCst), 0);
     assert!(!db::flag(&c, "lock:77")?);
-    // A block before the end still is. A difference freezes the market and says by how much.
+    // A block before the end still is. Shares the fills do not explain, such as the fee
+    // the venue pays back, set the ledger to the chain.
     db::put(&c, "head", &head(m.end - 1))?;
     net.positions_once().await?;
     assert_eq!(reads.load(SeqCst), 1);
+    assert!(!db::flag(&c, "lock:77")?);
+    for a in &accounts {
+        assert_eq!(
+            crate::engine::Engine::target_qty(&c, "77", a, Direction::D)?,
+            Some(amount("5"))
+        );
+    }
+    // Fewer shares than the fills, on the side a position of ours follows, freeze the
+    // market and say by how much.
+    let first = accounts.iter().next().unwrap();
+    c.execute("DELETE FROM kv WHERE key=?", [format!("target:77:{first}")])?;
+    crate::engine::Engine::verify_target(&c, "77", first, 1, [amount("6"), ZERO], now())?;
+    let mut p = crate::orders::Portfolio::load(&c, &net.cfg, now())?;
+    p.positions.insert(
+        "77".into(),
+        crate::orders::Position {
+            leader: first.clone(),
+            dir: Direction::U,
+            qty: ONE,
+            basis: ONE,
+            spent: ONE,
+            opens: 1,
+            sold: false,
+            seq: 1,
+        },
+    );
+    p.save(&c)?;
+    net.positions_once().await?;
+    assert_eq!(reads.load(SeqCst), 2);
     assert!(db::flag(&c, "lock:77")?);
     // Below the alert's header line.
     let bodies = c
@@ -1398,11 +1489,10 @@ async fn shares_are_compared_with_the_fills_only_in_blocks_before_the_end() -> R
         .query_map([], |r| r.get::<_, String>(0))?
         .map(|b| Ok(b?.split_once('\n').context("no header")?.1.to_owned()))
         .collect::<Result<Vec<_>>>()?;
-    let first = accounts.iter().next().unwrap();
     assert_eq!(
         bodies,
         [format!(
-            "市场 77\n链上份额与目标成交账本不符，需先核对\n{first}\n按成交记录：涨 0 份，跌 0 份\n链上（区块 10）：涨 5 份，跌 5 份"
+            "市场 77\n链上份额与目标成交账本不符，需先核对\n{first}\n按成交记录：涨 6 份，跌 0 份\n链上（区块 10）：涨 5 份，跌 5 份"
         )]
     );
     Ok(())

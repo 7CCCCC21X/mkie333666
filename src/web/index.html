@@ -117,7 +117,10 @@
         <div class="card" id="limits-card">
           <div class="card-head">
             <h2>风控参数</h2>
-            <button id="limits-edit" type="button" hidden>修改资金参数</button>
+            <div class="actions">
+              <button id="limits-instant" type="button" hidden>开启即时跟单</button>
+              <button id="limits-edit" type="button" hidden>修改资金参数</button>
+            </div>
           </div>
           <dl id="limits" class="kv"></dl>
           <p id="limits-note" class="muted small"></p>
@@ -139,7 +142,7 @@
             <div class="field-row" id="row-ratio" hidden>
               <label for="f-ratio">比例</label>
               <span class="field"><input id="f-ratio" inputmode="decimal" spellcheck="false" aria-describedby="h-ratio"></span>
-              <span class="hint" id="h-ratio">例如 0.01：目标买入 500 U 时跟 5 U，不超过单笔上限</span>
+              <span class="hint" id="h-ratio">例如 0.1（10%）：目标买 500 U 时跟 50 U，不超过单笔上限</span>
             </div>
             <div class="field-row">
               <label for="f-max-order">单笔上限</label>
@@ -165,11 +168,16 @@
               <span class="hint" id="h-max-price">0 到 1 之间（例如 0.85），限制高价低赔率追单</span>
             </div>
             <div class="field-row">
+              <label for="f-trigger-mode">触发模式</label>
+              <span class="field"><select id="f-trigger-mode"><option value="threshold">按窗口金额门槛触发</option><option value="instant">即时跟单（一有主动买入就自动跟）</option></select></span>
+              <span class="hint">开启即时跟单后不再要求窗口内买满门槛，出块即跟</span>
+            </div>
+            <div class="field-row" id="row-trigger">
               <label for="f-trigger">触发门槛</label>
               <span class="field"><input id="f-trigger" inputmode="decimal" spellcheck="false" aria-describedby="h-trigger"><span class="unit">U</span></span>
               <span class="hint" id="h-trigger">目标钱包在触发窗口内主动买入满这个金额才跟单</span>
             </div>
-            <div class="field-row">
+            <div class="field-row" id="row-window">
               <label for="f-window-sec">触发窗口</label>
               <span class="field"><input id="f-window-sec" inputmode="numeric" spellcheck="false" aria-describedby="h-window-sec"><span class="unit">秒</span></span>
               <span class="hint" id="h-window-sec">1 到 299 秒，默认 3 秒</span>

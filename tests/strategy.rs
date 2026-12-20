@@ -1897,3 +1897,55 @@ fn wallet_daily_loss_counts_open_exposure_and_cooling_wallet_cannot_vote() -> Re
     assert_eq!(s2.apply(s2.f(11, 1, U, Buy, "1000"))?, "等待同向确认");
     Ok(())
 }
+
+#[test]
+fn instant_follow_copies_immediately_without_window_threshold_and_respects_ratio() -> Result<()> {
+    let mut s = Sim::new()?;
+    risk::adopt(&s.c, &s.e.cfg, s.t)?;
+
+    // 1. Default threshold mode: 40 U buy (< 500 U trigger) is skipped as 未首次跨线.
+    let mut small = s.f(1, 0, U, Buy, "80");
+    small.cash = a("40");
+    assert_eq!(s.apply(small)?, "未首次跨线");
+
+    // 2. Enable instant_follow + 10% ratio (max_order 5 U): passive maker buy is STILL skipped,
+    //    but a 40 U active buy immediately triggers a 4 U copied order (40 * 0.1 = 4 U).
+    let base = risk::Risk::load(&s.c, &s.e.cfg)?;
+    let mut next = base.clone();
+    next.instant_follow = true;
+    next.ratio = a("0.1");
+    risk::change(&s.c, &s.e.cfg, &base, &next, s.t)?;
+
+    let mut passive = s.f(2, 0, U, Buy, "80");
+    passive.cash = a("40");
+    passive.taker = false;
+    assert_eq!(s.apply(passive)?, "被动买入");
+
+    let mut active = s.f(3, 0, U, Buy, "80");
+    active.cash = a("40");
+    assert_eq!(s.apply(active)?, "BUY");
+    let pos = Portfolio::load(&s.c, &s.e.cfg, s.t)?.positions[&s.m.id].clone();
+    assert_eq!(pos.basis, a("4"), "expected 40 U * 10% = 4 U");
+
+    // 3. Second active buy in the same market & direction is still deduped cleanly.
+    let mut dup = s.f(4, 0, U, Buy, "80");
+    dup.cash = a("40");
+    assert_eq!(s.apply(dup)?, "集群去重或反手次数已满");
+
+    // 4. Restart with unchanged config (or money-only config change) preserves instant_follow.
+    let mut cfg2 = s.e.cfg.clone();
+    cfg2.loss = a("25");
+    let _ = risk::adopt(&s.c, &cfg2, s.t + 1_000)?;
+    let after = risk::Risk::load(&s.c, &cfg2)?;
+    assert!(after.instant_follow);
+
+    // 5. Turning instant_follow back off restores the 500 U threshold gate on a new market.
+    let mut off = after.clone();
+    off.instant_follow = false;
+    risk::change(&s.c, &cfg2, &after, &off, s.t + 2_000)?;
+    s.m.id = "m-after-off".into();
+    let mut small2 = s.f(5, 0, U, Buy, "80");
+    small2.cash = a("40");
+    assert_eq!(s.apply(small2)?, "未首次跨线");
+    Ok(())
+}

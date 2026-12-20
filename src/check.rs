@@ -517,13 +517,23 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
         short(cfg.max_market),
         cfg.max_markets
     )?;
-    write!(
-        s,
-        "跟单条件：{} 秒内主动买入满 {} U，{} 个钱包同向",
-        cfg.window_ms / 1000,
-        short(cfg.trigger),
-        cfg.confirmations
-    )?;
+    if risk.instant_follow {
+        write!(
+            s,
+            "跟单条件：即时跟单（一有主动买入就自动跟，已关闭 {} 秒满 {} U 门槛），{} 个钱包同向",
+            cfg.window_ms / 1000,
+            short(cfg.trigger),
+            cfg.confirmations
+        )?;
+    } else {
+        write!(
+            s,
+            "跟单条件：{} 秒内主动买入满 {} U，{} 个钱包同向",
+            cfg.window_ms / 1000,
+            short(cfg.trigger),
+            cfg.confirmations
+        )?;
+    }
     if risk.max_price.is_some() {
         write!(s, "，最高买价 {}", price(cfg.max_price))?;
     }

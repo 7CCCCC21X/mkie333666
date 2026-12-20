@@ -716,54 +716,62 @@ impl Engine {
             if !f.taker {
                 return Ok(Decision::skip("被动买入"));
             }
-            // Live-editable risk parameters (including trigger, window, maxPrice, streaks).
+            // Live-editable risk parameters (including instant_follow, trigger, window, maxPrice, streaks).
             let risk = Risk::load(c, cfg)?;
             let eff_trigger = risk.effective_trigger(cfg);
             let eff_window_ms = risk.effective_window_ms(cfg);
             let eff_max_price = risk.effective_max_price(cfg);
 
-            let wk = format!("win:{key}:{}", f.dir);
-            let mut win = db::get::<Vec<Point>>(c, &wk)?.unwrap_or_default();
-            win.retain(|x| x.time > f.time - eff_window_ms && x.time <= f.time);
-            let previous = win.iter().try_fold(ZERO, |n, r| n.plus(r.cash))?;
-            let total = previous.plus(f.cash)?;
-            // One order arrives as many logs and block times only have whole seconds.
-            // Points expire by timestamp alone, so adding up equal timestamps keeps
-            // every total while the stored window stays a few points long.
-            if let Some(point) = win.iter_mut().find(|x| x.time == f.time) {
-                point.qty = point.qty.plus(f.qty)?;
-                point.cash = point.cash.plus(f.cash)?;
+            let (total, vwap) = if risk.instant_follow {
+                // Instant-follow switch enabled: copy immediately on any active buy fill
+                // without waiting to accumulate `eff_trigger` U within `eff_window_ms`.
+                let vwap = f.cash.ratio(ONE, f.qty)?;
+                (f.cash, vwap)
             } else {
-                win.push(Point {
-                    time: f.time,
-                    qty: f.qty,
-                    cash: f.cash,
-                });
-            }
-            db::put(c, &wk, &win)?;
-            if previous >= eff_trigger {
-                return Ok(Decision::skip_note(
-                    "本波已触发过",
-                    format!(
-                        "{} 秒累计 {} U，本波已触发过",
-                        eff_window_ms / 1000,
-                        short(total)
-                    ),
-                ));
-            }
-            if total < eff_trigger {
-                return Ok(Decision::skip_note(
-                    "未首次跨线",
-                    format!(
-                        "{} 秒累计主动买 {} / {} U",
-                        eff_window_ms / 1000,
-                        short(total),
-                        short(eff_trigger)
-                    ),
-                ));
-            }
-            let qty = win.iter().try_fold(ZERO, |n, r| n.plus(r.qty))?;
-            let vwap = total.ratio(ONE, qty)?;
+                let wk = format!("win:{key}:{}", f.dir);
+                let mut win = db::get::<Vec<Point>>(c, &wk)?.unwrap_or_default();
+                win.retain(|x| x.time > f.time - eff_window_ms && x.time <= f.time);
+                let previous = win.iter().try_fold(ZERO, |n, r| n.plus(r.cash))?;
+                let total = previous.plus(f.cash)?;
+                // One order arrives as many logs and block times only have whole seconds.
+                // Points expire by timestamp alone, so adding up equal timestamps keeps
+                // every total while the stored window stays a few points long.
+                if let Some(point) = win.iter_mut().find(|x| x.time == f.time) {
+                    point.qty = point.qty.plus(f.qty)?;
+                    point.cash = point.cash.plus(f.cash)?;
+                } else {
+                    win.push(Point {
+                        time: f.time,
+                        qty: f.qty,
+                        cash: f.cash,
+                    });
+                }
+                db::put(c, &wk, &win)?;
+                if previous >= eff_trigger {
+                    return Ok(Decision::skip_note(
+                        "本波已触发过",
+                        format!(
+                            "{} 秒累计 {} U，本波已触发过",
+                            eff_window_ms / 1000,
+                            short(total)
+                        ),
+                    ));
+                }
+                if total < eff_trigger {
+                    return Ok(Decision::skip_note(
+                        "未首次跨线",
+                        format!(
+                            "{} 秒累计主动买 {} / {} U",
+                            eff_window_ms / 1000,
+                            short(total),
+                            short(eff_trigger)
+                        ),
+                    ));
+                }
+                let qty = win.iter().try_fold(ZERO, |n, r| n.plus(r.qty))?;
+                let vwap = total.ratio(ONE, qty)?;
+                (total, vwap)
+            };
             // Each its own reason, so that a review can say which one held an entry back.
             // Rows written before this kept them as one: 暂停、过期或临近结束.
             if db::flag(c, "pause")? {

@@ -5,8 +5,8 @@ use crate::{
     config::{Config, Watchlist},
     db::{self, Control},
     follow::{self, By, Item},
-    risk::Refused,
-    units::{beijing_day, now},
+    risk::{self, Refused, Risk},
+    units::{Amount, ONE, ZERO, beijing_day, now, short},
 };
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::Client;
@@ -186,10 +186,17 @@ const STATUS_BUTTON: &str = "状态";
 const CANCEL_BUTTON: &str = "取消";
 /// Opens a reply box for addresses to follow, like /follow sent alone.
 const ADD_BUTTON: &str = "添加跟单";
+/// Shows current copy-sizing and trigger settings with quick commands.
+const SETTINGS_BUTTON: &str = "跟单设置";
+/// One-tap toggle check for instant-follow mode (copy on any active buy without 3s/500U threshold).
+const INSTANT_BUTTON: &str = "即时跟单";
+/// Confirmation button prefix for risk/sizing/trigger changes in private chat.
+const RISK_CONFIRM_BUTTON: &str = "确认修改风控";
+const RISK_CONFIRM_TAG: &str = "confirm_risk";
 /// A confirmation counts only this soon after the tap that asked for it.
 const CONFIRM_MS: i64 = 60_000;
 /// The list behind Telegram's menu button. Picking one sends it at once, like typing it.
-const MENU: [(&str, &str); 15] = [
+const MENU: [(&str, &str); 19] = [
     ("status", "查看数据源、暂停状态和持仓"),
     (
         "check",
@@ -211,6 +218,19 @@ const MENU: [(&str, &str); 15] = [
         "单钱包详情：/wallet 用户名或地址，查看我的跟单盈亏胜率和最近投注",
     ),
     ("list", "跟单名单：当前跟单地址、我的盈亏胜率和最近投注时间"),
+    (
+        "settings",
+        "跟单设置：查看当前下单比例/固定金额与即时跟单开关",
+    ),
+    (
+        "ratio",
+        "设置跟单比例：如 /ratio 10% 50（目标买入额 10%，上限 50 U）",
+    ),
+    ("fixed", "设置每单固定金额：如 /fixed 20（或 /fixed 20 50）"),
+    (
+        "instant",
+        "即时跟单开关：/instant on|off（开启后一有主动买入就自动跟）",
+    ),
     ("follow", "加入跟单：发送后直接回复地址，核对后确认才保存"),
     ("unfollow", "取消跟单：发送后直接回复地址，核对后确认才保存"),
     ("watch", "只观察：发送后直接回复地址，核对后确认才保存"),
@@ -228,11 +248,16 @@ const MENU_TEXT: &str = "按钮在输入框下方：
 钱包排行：按近 24 小时、7 天、全部统计我跟各钱包的胜率、ROI 与净盈亏（/wallet 用户名或地址 看单钱包详情）
 跟单名单：现在跟单的账号、我的跟单盈亏胜率、最近投注时间和修改方法
 添加跟单：弹出回复框，直接回复要跟单的地址
+跟单设置：查看当前的下单方式（固定金额/按比例）、单笔上限和即时跟单开关
+即时跟单：一键核对并切换“一有主动买入就自动跟”（开启后不再要求 3 秒内买满 500 U）
 暂停开仓：不再开新仓，仍会跟随减仓
 紧急停止：冻结全部自动交易，包括减仓
 暂停开仓和紧急停止要在 60 秒内再点一次确认。解除只能在服务器上操作。
 输入框旁的“菜单”里也有这些指令，选中后立即执行，不再确认。
-私信机器人：点“添加跟单”或发送 /follow、/watch、/unfollow，在弹出的回复框里发地址，一行一个，地址后面可以写备注。也可以写成 /follow 地址 备注 一次发完。机器人先核对，60 秒内点带编号的确认按钮才保存。";
+私信机器人：
+• 改跟单名单：点“添加跟单”或发 /follow、/watch、/unfollow，核对后 60 秒内点确认保存。
+• 设跟单比例/固定金额：发 /ratio 10% 50（按目标 10%，上限 50 U）或 /fixed 20（每单固定 20 U）。
+• 切换即时跟单：点“即时跟单”或发 /instant on / /instant off。";
 
 /// The two risk-reducing actions a chat can take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -356,6 +381,16 @@ enum Ask {
     ReviewDay(String),
     /// `/missed <arg>`: diagnose missed copies for a day and/or wallet.
     MissedFor(String),
+    /// `/settings` or `/config` or `跟单设置`: show current sizing & trigger settings.
+    Settings,
+    /// `/ratio <pct_or_dec> [max_order]`: configure copy ratio (private chat, confirmed).
+    Ratio(String),
+    /// `/fixed <amount> [max_order]`: configure fixed order size (private chat, confirmed).
+    Fixed(String),
+    /// `/instant [on|off]` or `即时跟单`: toggle instant-follow mode (private chat, confirmed).
+    Instant(String),
+    /// Confirmation button for a checked risk/sizing/trigger change.
+    ApplyRisk(Option<i64>),
     Menu,
     /// A typed command, or one picked from the menu list: runs at once.
     Now(Act),
@@ -394,6 +429,19 @@ fn parse_apply(text: &str) -> Option<(Mode, Option<i64>)> {
     }
     None
 }
+fn parse_apply_risk(text: &str) -> Option<Option<i64>> {
+    if text == RISK_CONFIRM_BUTTON {
+        return Some(None);
+    }
+    if let Some(rest) = text.strip_prefix(RISK_CONFIRM_BUTTON)
+        && let Some(code) = rest.trim().strip_prefix('#')
+        && let Ok(id) = code.parse::<i64>()
+        && id > 0
+    {
+        return Some(Some(id));
+    }
+    None
+}
 /// The text after a change command, or all of it without one.
 fn addresses(text: &str) -> &str {
     let text = text.trim();
@@ -422,6 +470,15 @@ fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
                 return Some(Ask::MissedFor(arg.to_owned()));
             }
         }
+        if name == "/ratio" {
+            return Some(Ask::Ratio(addresses(text).trim().to_owned()));
+        }
+        if name == "/fixed" {
+            return Some(Ask::Fixed(addresses(text).trim().to_owned()));
+        }
+        if name == "/instant" {
+            return Some(Ask::Instant(addresses(text).trim().to_owned()));
+        }
         if let Some(mode) = Mode::ALL.into_iter().find(|m| m.command() == name) {
             return Some(if addresses(text).trim().is_empty() {
                 Ask::Prompt(mode)
@@ -432,6 +489,7 @@ fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
     }
     Some(match command(text, me) {
         Some("/status") => Ask::Status,
+        Some("/settings" | "/config") => Ask::Settings,
         Some("/start" | "/menu") => Ask::Menu,
         Some("/pause" | "/stop_open") => Ask::Now(Act::Pause),
         Some("/emergency") => Ask::Now(Act::Emergency),
@@ -440,6 +498,8 @@ fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
             STATUS_BUTTON => Ask::Status,
             CANCEL_BUTTON => Ask::Cancel,
             ADD_BUTTON => Ask::Prompt(Mode::Follow),
+            SETTINGS_BUTTON => Ask::Settings,
+            INSTANT_BUTTON => Ask::Instant(String::new()),
             text => Page::ALL
                 .into_iter()
                 .find(|p| p.title() == text)
@@ -456,6 +516,7 @@ fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
                     })
                 })
                 .or_else(|| parse_apply(text).map(|(m, code)| Ask::Apply(m, code)))
+                .or_else(|| parse_apply_risk(text).map(Ask::ApplyRisk))
                 // Buttons keep their meaning while the reply box is open.
                 .or_else(|| replied.map(Ask::Reply))
                 .or_else(|| {
@@ -470,6 +531,386 @@ fn buttons(rows: &[&[&str]]) -> Value {
     rows.iter()
         .map(|row| Value::Array(row.iter().map(|text| json!({ "text": text })).collect()))
         .collect()
+}
+
+fn format_ratio(r: Amount) -> String {
+    let pct = Amount(r.0.saturating_mul(100));
+    format!("{r}（{}%）", short(pct))
+}
+
+fn parse_usdt(raw: &str) -> Option<Amount> {
+    let s = raw.trim();
+    let s = s
+        .strip_suffix("USDT")
+        .or_else(|| s.strip_suffix("usdt"))
+        .or_else(|| s.strip_suffix('U'))
+        .or_else(|| s.strip_suffix('u'))
+        .unwrap_or(s)
+        .trim();
+    if s.is_empty() {
+        return None;
+    }
+    s.parse::<Amount>().ok()
+}
+
+/// Parses a ratio argument as either a percentage (`10%`, `5.5%`, `100%`) or a decimal (`0.1`).
+fn parse_ratio(raw: &str) -> std::result::Result<Amount, String> {
+    let s = raw.trim();
+    if let Some(num) = s.strip_suffix('%').or_else(|| s.strip_suffix('％')) {
+        let pct = num
+            .trim()
+            .parse::<Amount>()
+            .map_err(|_| format!("比例格式不对：{s}。请写成如 10% 或 0.1"))?;
+        if pct > Amount(100 * ONE.0) {
+            return Err("比例最多 100%（即目标买入额的 1 倍）".into());
+        }
+        return Ok(Amount(pct.0 / 100));
+    }
+    let val = s
+        .parse::<Amount>()
+        .map_err(|_| format!("比例格式不对：{s}。请写成如 10% 或 0.1"))?;
+    if val > ONE {
+        return Err(format!(
+            "比例不能大于 1（100%）。如果你是想按 {s}% 跟单，请写成 /ratio {s}% 或 /ratio {}",
+            Amount(val.0 / 100)
+        ));
+    }
+    Ok(val)
+}
+
+/// Read-only view of current copy-sizing and trigger settings, plus copy-pasteable commands.
+fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
+    let live = db::flag(c, "live")?;
+    let risk = Risk::load(c, cfg)?;
+    let eff_trigger = risk.effective_trigger(cfg);
+    let eff_window_s = risk.effective_window_ms(cfg) / 1000;
+    let eff_max_price = risk.effective_max_price(cfg);
+    let sizing = if risk.ratio > ZERO {
+        format!(
+            "按比例：目标买入额 × {}，单笔上限 {} U",
+            format_ratio(risk.ratio),
+            short(risk.max_order)
+        )
+    } else {
+        format!(
+            "固定金额：每单 {} U（单笔上限 {} U）",
+            short(risk.fixed.min(risk.max_order)),
+            short(risk.max_order)
+        )
+    };
+    let trigger = if risk.instant_follow {
+        format!(
+            "即时跟单（已开启）：目标一有主动买入就自动跟（已关闭 {eff_window_s} 秒满 {} U 门槛）",
+            short(eff_trigger)
+        )
+    } else {
+        format!(
+            "按门槛触发（即时跟单已关闭）：{eff_window_s} 秒内主动买入满 {} U 才跟",
+            short(eff_trigger)
+        )
+    };
+    let streak = {
+        let mut parts = vec![];
+        if risk.max_loss_streak > 0 {
+            parts.push(format!("全局连亏 {} 期暂停", risk.max_loss_streak));
+        }
+        if risk.wallet_loss_streak > 0 {
+            let mins = if risk.wallet_cooldown_mins > 0 {
+                risk.wallet_cooldown_mins
+            } else {
+                30
+            };
+            parts.push(format!(
+                "单钱包连亏 {} 期冷却 {mins} 分钟",
+                risk.wallet_loss_streak
+            ));
+        }
+        if parts.is_empty() {
+            "未开启".into()
+        } else {
+            parts.join("；")
+        }
+    };
+    let mode = if live { "实盘" } else { "模拟" };
+    Ok(format!(
+        "跟单设置（{mode}）\n\
+下单方式：{sizing}\n\
+触发模式：{trigger}\n\
+资金风控：每期累计最多 {} U · 同时最多 {} 个市场 · 当日亏损上限 {} U\n\
+买价与连亏：最高买价 {} · 连亏保护：{streak}\n\n\
+快捷修改（私信机器人发送，核对后点确认保存）：\n\
+• /ratio 10% 50 — 按目标买入额 10% 跟单，单笔上限 50 U（也可写 /ratio 0.1 50 或 /ratio 10%）\n\
+• /fixed 20 — 切回每单固定 20 U（也可 /fixed 20 50 同时设单笔上限）\n\
+• /instant on — 开启即时跟单（一有主动买入就自动跟）\n\
+• /instant off — 关闭即时跟单（恢复 {eff_window_s} 秒满 {} U 门槛）\n\
+• 直接点下方“即时跟单”按钮可一键核对切换",
+        short(risk.max_market),
+        risk.max_markets,
+        short(risk.loss),
+        crate::check::price(eff_max_price),
+        short(eff_trigger),
+    ))
+}
+
+/// Validates and formats a proposed Telegram risk update. Returns `(reply, Some((base, new)))`
+/// when ready for user confirmation, or `(reply, None)` when refused or informational only.
+fn preview_risk_change(
+    c: &Connection,
+    cfg: &Config,
+    title: &str,
+    new: Risk,
+    extra: Option<String>,
+    code: i64,
+) -> Result<(String, Option<(Risk, Risk)>)> {
+    if !risk::editable(c)? {
+        return Ok((
+            "机器人还在用旧版本，改了也不会生效。请先重启换上新版本（实盘：sudo bash live.sh start），再在这里修改"
+                .into(),
+            None,
+        ));
+    }
+    let live = db::flag(c, "live")?;
+    let current = Risk::load(c, cfg)?;
+    let mut next = new;
+    if live {
+        next.capital = current.capital;
+    }
+    let problems = next.problems_for(live);
+    if !problems.is_empty() {
+        return Ok((format!("不能保存：{}", problems.join("；")), None));
+    }
+    if current.same_for(&next, cfg, live) {
+        return Ok(("当前已经是这个设置，没有改动。".into(), None));
+    }
+    let changes = current.changes_with(&next, cfg, live);
+    let mut reply = format!("{title}前的核对：\n{}", changes.join("\n"));
+    if let Some(note) = extra
+        && !note.is_empty()
+    {
+        reply.push('\n');
+        reply.push_str(&note);
+    }
+    if live && current.raises_with(&next, cfg, live) {
+        reply.push_str("\n⚠️ 实盘提醒：本次修改会提高下单敞口或触发频率，请仔细核对。");
+    }
+    reply.push_str(&format!(
+        "\n60 秒内点“{RISK_CONFIRM_BUTTON} #{code}”保存，点“{CANCEL_BUTTON}”放弃。"
+    ));
+    Ok((reply, Some((current, next))))
+}
+
+fn preview_ratio(
+    c: &Connection,
+    cfg: &Config,
+    arg: &str,
+    code: i64,
+) -> Result<(String, Option<(Risk, Risk)>)> {
+    let parts: Vec<&str> = arg.split_whitespace().collect();
+    let current = Risk::load(c, cfg)?;
+    if parts.is_empty() {
+        let now_mode = if current.ratio > ZERO {
+            format!(
+                "当前：按目标买入额 × {}，单笔上限 {} U",
+                format_ratio(current.ratio),
+                short(current.max_order)
+            )
+        } else {
+            format!(
+                "当前：每单固定 {} U（单笔上限 {} U）",
+                short(current.fixed.min(current.max_order)),
+                short(current.max_order)
+            )
+        };
+        return Ok((
+            format!(
+                "设置跟单比例\n{now_mode}\n\n用法：\n\
+• /ratio 10% 50 — 按目标买入额 10% 跟单，单笔上限 50 U\n\
+• /ratio 0.05 30 — 按目标买入额 5% 跟单，单笔上限 30 U\n\
+• /ratio 10% — 按 10% 跟单，保持当前单笔上限 {} U\n\
+• /fixed 20 — 切回每单固定 20 U",
+                short(current.max_order)
+            ),
+            None,
+        ));
+    }
+    if parts.len() > 2 {
+        return Ok((
+            "参数太多。用法：/ratio 10% 50（第一个是比例，第二个可选为单笔上限 U）".into(),
+            None,
+        ));
+    }
+    let first = parts[0].to_ascii_lowercase();
+    if matches!(first.as_str(), "0" | "0%" | "0％" | "off" | "关" | "关闭") {
+        let mut next = current.clone();
+        next.ratio = ZERO;
+        if let Some(cap_str) = parts.get(1) {
+            let Some(cap) = parse_usdt(cap_str) else {
+                return Ok((
+                    format!("单笔上限格式不对：{cap_str}，请填正数（如 50）"),
+                    None,
+                ));
+            };
+            next.max_order = cap;
+        }
+        return preview_risk_change(
+            c,
+            cfg,
+            "关闭按比例跟单",
+            next,
+            Some(format!(
+                "将恢复每单固定 {} U（如需改固定金额可发 /fixed 金额）",
+                short(current.fixed)
+            )),
+            code,
+        );
+    }
+    let ratio = match parse_ratio(parts[0]) {
+        Ok(r) => r,
+        Err(msg) => return Ok((msg, None)),
+    };
+    let mut next = current.clone();
+    next.ratio = ratio;
+    if let Some(cap_str) = parts.get(1) {
+        let Some(cap) = parse_usdt(cap_str) else {
+            return Ok((
+                format!("单笔上限格式不对：{cap_str}，请填正数（如 50）"),
+                None,
+            ));
+        };
+        next.max_order = cap;
+    }
+    let sample = |u: u128| -> String {
+        let target = Amount(u * ONE.0);
+        let mine = next.budget(target).unwrap_or(ZERO);
+        format!("目标 {u} U → 我跟 {} U", short(mine))
+    };
+    let extra = format!(
+        "按比例 ×{}、单笔上限 {} U 示例：{}；{}；{}",
+        format_ratio(next.ratio),
+        short(next.max_order),
+        sample(100),
+        sample(500),
+        sample(2000),
+    );
+    preview_risk_change(c, cfg, "修改跟单比例", next, Some(extra), code)
+}
+
+fn preview_fixed(
+    c: &Connection,
+    cfg: &Config,
+    arg: &str,
+    code: i64,
+) -> Result<(String, Option<(Risk, Risk)>)> {
+    let parts: Vec<&str> = arg.split_whitespace().collect();
+    let current = Risk::load(c, cfg)?;
+    if parts.is_empty() {
+        return Ok((
+            format!(
+                "设置每单固定金额\n当前：{}（单笔上限 {} U）\n\n用法：\n\
+• /fixed 20 — 切回每单固定 20 U（需不超过单笔上限）\n\
+• /fixed 20 50 — 每单固定 20 U，同时设单笔上限为 50 U",
+                if current.ratio > ZERO {
+                    format!("按比例 × {}", format_ratio(current.ratio))
+                } else {
+                    format!("每单固定 {} U", short(current.fixed.min(current.max_order)))
+                },
+                short(current.max_order)
+            ),
+            None,
+        ));
+    }
+    if parts.len() > 2 {
+        return Ok((
+            "参数太多。用法：/fixed 20（或 /fixed 20 50 同时设置单笔上限）".into(),
+            None,
+        ));
+    }
+    let Some(fixed) = parse_usdt(parts[0]) else {
+        return Ok((
+            format!("金额格式不对：{}，请填正数（如 20）", parts[0]),
+            None,
+        ));
+    };
+    let mut next = current.clone();
+    next.ratio = ZERO;
+    next.fixed = fixed;
+    if let Some(cap_str) = parts.get(1) {
+        let Some(cap) = parse_usdt(cap_str) else {
+            return Ok((
+                format!("单笔上限格式不对：{cap_str}，请填正数（如 50）"),
+                None,
+            ));
+        };
+        next.max_order = cap;
+    } else if fixed > next.max_order {
+        return Ok((
+            format!(
+                "不能保存：每单金额 {} U 超过当前单笔上限 {} U。如需一起调高单笔上限，请发送：/fixed {} {}",
+                short(fixed),
+                short(next.max_order),
+                short(fixed),
+                short(fixed)
+            ),
+            None,
+        ));
+    }
+    preview_risk_change(c, cfg, "修改每单固定金额", next, None, code)
+}
+
+fn preview_instant(
+    c: &Connection,
+    cfg: &Config,
+    arg: &str,
+    code: i64,
+) -> Result<(String, Option<(Risk, Risk)>)> {
+    let current = Risk::load(c, cfg)?;
+    let eff_trigger = current.effective_trigger(cfg);
+    let eff_window_s = current.effective_window_ms(cfg) / 1000;
+    let target = match arg.trim().to_ascii_lowercase().as_str() {
+        "" => !current.instant_follow,
+        "on" | "1" | "true" | "open" | "开" | "开启" => true,
+        "off" | "0" | "false" | "close" | "关" | "关闭" => false,
+        other => {
+            return Ok((
+                format!(
+                    "无法识别：{other}\n用法：/instant on（开启即时跟单）或 /instant off（关闭，恢复 {eff_window_s} 秒满 {} U 门槛），直接发 /instant 可一键切换。",
+                    short(eff_trigger)
+                ),
+                None,
+            ));
+        }
+    };
+    if target == current.instant_follow {
+        let msg = if current.instant_follow {
+            "即时跟单已经是开启状态（目标一有主动买入就自动跟）。如需恢复门槛模式，请发 /instant off。"
+                .into()
+        } else {
+            format!(
+                "即时跟单已经是关闭状态（当前为 {eff_window_s} 秒内主动买入满 {} U 才跟）。如需开启，请发 /instant on。",
+                short(eff_trigger)
+            )
+        };
+        return Ok((msg, None));
+    }
+    let mut next = current.clone();
+    next.instant_follow = target;
+    let extra = if target {
+        format!(
+            "开启后：目标钱包任意一笔主动买入出块就立刻触发跟单，不再要求 {eff_window_s} 秒内买满 {} U。\n（被动挂单过滤、单笔/单场/日亏损上限、最高买价和同场去重等风控仍保持生效）",
+            short(eff_trigger)
+        )
+    } else {
+        format!(
+            "关闭后：恢复按时间窗口与金额门槛触发（{eff_window_s} 秒内主动买入累计满 {} U 才跟单）。",
+            short(eff_trigger)
+        )
+    };
+    let title = if target {
+        "开启即时跟单"
+    } else {
+        "关闭即时跟单"
+    };
+    preview_risk_change(c, cfg, title, next, Some(extra), code)
 }
 /// The reply to addresses sent after /follow, /watch or /unfollow, and what its button saves:
 /// nothing when there is nothing to save or when the confirmation text would be truncated.
@@ -999,14 +1440,18 @@ impl Bot {
             .find(|act| last == Some(act.tag()))
             .map(|act| act.confirm_button().to_owned())
             .or_else(|| {
-                // `<chat>:<msg>:confirm_follow:<code_id>` binds the button to that specific request.
+                // `<chat>:<msg>:confirm_follow:<code_id>` or `confirm_risk:<code_id>` binds the button.
                 if parts.len() >= 4
                     && let Some(tag) = parts.get(parts.len() - 2).copied()
                     && let Some(code) = last
                     && code.parse::<i64>().is_ok()
-                    && let Some(mode) = Mode::ALL.into_iter().find(|m| m.tag() == tag)
                 {
-                    return Some(format!("{} #{code}", mode.confirm_button()));
+                    if tag == RISK_CONFIRM_TAG {
+                        return Some(format!("{RISK_CONFIRM_BUTTON} #{code}"));
+                    }
+                    if let Some(mode) = Mode::ALL.into_iter().find(|m| m.tag() == tag) {
+                        return Some(format!("{} #{code}", mode.confirm_button()));
+                    }
                 }
                 Mode::ALL
                     .into_iter()
@@ -1029,11 +1474,12 @@ impl Bot {
                     Page::Review.title(),
                 ],
                 &[Page::List.title(), Page::Rank.title(), ADD_BUTTON],
+                &[SETTINGS_BUTTON, INSTANT_BUTTON],
                 &[Act::Pause.button(), Act::Emergency.button()],
             ]),
             "resize_keyboard": true,
             "is_persistent": true,
-            "input_field_placeholder": "点下方按钮，或发送 /status、/missed、/review",
+            "input_field_placeholder": "点下方按钮，或发 /ratio、/instant、/settings",
         }))
     }
     pub async fn send(&self, job: &Delivery) -> SendResult {
@@ -1244,6 +1690,7 @@ impl Bot {
             Ask::Wallet(query) => Some(self.wallet_detail(db, query)),
             Ask::ReviewDay(arg) => Some(self.review_day(db, arg)),
             Ask::MissedFor(arg) => Some(self.missed_detail(db, arg)),
+            Ask::Settings => Some(self.settings_view(db)),
             _ => None,
         };
         db::write(db, |c| {
@@ -1277,9 +1724,11 @@ impl Bot {
             let mut key = format!("{}:{chat}:{message}", self.scope);
             let text = match asked {
                 Ask::Status => report(c, "当前状态")?,
-                Ask::Page(_) | Ask::Wallet(_) | Ask::ReviewDay(_) | Ask::MissedFor(_) => {
-                    page.take().unwrap_or_default()
-                }
+                Ask::Page(_)
+                | Ask::Wallet(_)
+                | Ask::ReviewDay(_)
+                | Ask::MissedFor(_)
+                | Ask::Settings => page.take().unwrap_or_default(),
                 Ask::Menu => MENU_TEXT.to_owned(),
                 Ask::Cancel => "已取消，没有执行任何操作。".to_owned(),
                 Ask::Confirm(act) => {
@@ -1298,6 +1747,62 @@ impl Bot {
                 Ask::Now(act) => {
                     db::control(c, act.control())?;
                     report(c, act.done())?
+                }
+                Ask::Ratio(_) | Ask::Fixed(_) | Ask::Instant(_) | Ask::ApplyRisk(_) if !private => {
+                    "跟单参数只能在和机器人的私信里修改，请私信机器人。".to_owned()
+                }
+                Ask::Ratio(_) | Ask::Fixed(_) | Ask::Instant(_) | Ask::ApplyRisk(_)
+                    if self.settings.is_none() =>
+                {
+                    "跟单参数只能由常驻进程修改，请在运行机器人的服务器上操作。".to_owned()
+                }
+                Ask::Ratio(_) | Ask::Fixed(_) | Ask::Instant(_) => {
+                    let (cfg, _) = self.settings.as_deref().context("缺少设置")?;
+                    let (reply, plan) = match &asked {
+                        Ask::Ratio(arg) => preview_ratio(c, cfg, arg, message)?,
+                        Ask::Fixed(arg) => preview_fixed(c, cfg, arg, message)?,
+                        Ask::Instant(arg) => preview_instant(c, cfg, arg, message)?,
+                        _ => unreachable!(),
+                    };
+                    if let Some((base, next)) = plan {
+                        let tag = format!("{RISK_CONFIRM_TAG}:{message}");
+                        db::put(c, &waiting_key, &(tag.as_str(), time))?;
+                        db::put(c, &plan_key, &json!({"base": base, "new": next}))?;
+                        key = format!("{key}:{tag}");
+                    }
+                    reply
+                }
+                Ask::ApplyRisk(code) => {
+                    let matched = code.is_some_and(|id| {
+                        let tag = format!("{RISK_CONFIRM_TAG}:{id}");
+                        asked_for(&tag)
+                    });
+                    let parsed = if matched {
+                        planned.and_then(|v| {
+                            let base: Risk = serde_json::from_value(v["base"].clone()).ok()?;
+                            let next: Risk = serde_json::from_value(v["new"].clone()).ok()?;
+                            Some((base, next))
+                        })
+                    } else {
+                        None
+                    };
+                    match parsed {
+                        Some((base, next)) => {
+                            let (cfg, _) = self.settings.as_deref().context("缺少设置")?;
+                            match risk::change_from_telegram(c, cfg, &base, &next, user, time) {
+                                Ok(lines) => {
+                                    format!("已保存，下一笔决策起生效：\n{}", lines.join("\n"))
+                                }
+                                Err(e) => match e.downcast_ref::<Refused>() {
+                                    Some(why) => format!("没有保存：{}", why.0),
+                                    None => return Err(e),
+                                },
+                            }
+                        }
+                        None => format!(
+                            "没有保存：请先发送 /ratio、/fixed 或 /instant，再在 60 秒内点最新核对消息里的“{RISK_CONFIRM_BUTTON}”按钮。"
+                        ),
+                    }
                 }
                 Ask::Change(_) | Ask::Paste | Ask::Apply(_, _) | Ask::Prompt(_) | Ask::Reply(_)
                     if !private =>
@@ -1437,6 +1942,15 @@ impl Bot {
         let (cfg, w) = settings.as_ref();
         crate::check::snapshot(db, |c| crate::review::missed_page(c, cfg, w, arg, now()))
             .unwrap_or_else(|e| format!("未跟排查没有完成：{e:#}"))
+    }
+    /// Current copy-sizing and trigger settings for `/settings`, built on one snapshot.
+    fn settings_view(&self, db: &mut Connection) -> String {
+        let Some(settings) = &self.settings else {
+            return "跟单设置只能在常驻进程里使用".to_owned();
+        };
+        let (cfg, _) = settings.as_ref();
+        crate::check::snapshot(db, |c| settings_page(c, cfg))
+            .unwrap_or_else(|e| format!("跟单设置没有完成：{e:#}"))
     }
     /// Fill the menu button's list, for the allowed chats only. Telegram keeps the list,
     /// so a failure here only waits for the next start; typed commands work regardless.
@@ -1845,6 +2359,8 @@ mod tests {
             "跟单名单",
             "钱包排行",
             "添加跟单",
+            "跟单设置",
+            "即时跟单",
             "暂停开仓",
             "紧急停止",
         ];
@@ -1976,6 +2492,7 @@ mod tests {
                 [{"text":"状态"},{"text":"全面检查"},{"text":"未跟排查"}],
                 [{"text":"最近决策"},{"text":"订单持仓"},{"text":"复盘"}],
                 [{"text":"跟单名单"},{"text":"钱包排行"},{"text":"添加跟单"}],
+                [{"text":"跟单设置"},{"text":"即时跟单"}],
                 [{"text":"暂停开仓"},{"text":"紧急停止"}]
             ])
         );
@@ -2081,6 +2598,10 @@ mod tests {
                     "rank",
                     "wallet",
                     "list",
+                    "settings",
+                    "ratio",
+                    "fixed",
+                    "instant",
                     "follow",
                     "unfollow",
                     "watch",
@@ -2209,6 +2730,8 @@ mod tests {
             "跟单名单",
             "钱包排行",
             "添加跟单",
+            "跟单设置",
+            "即时跟单",
             "暂停开仓",
             "紧急停止",
         ];
@@ -3196,6 +3719,114 @@ mod tests {
         assert!(rev_y.contains("复盘 · 20"), "{rev_y}");
         let (rev_bad, _) = dm(&bot, &mut c, 5, 7, "/review 明天")?.unwrap();
         assert!(rev_bad.contains("用法：/review"), "{rev_bad}");
+        Ok(())
+    }
+
+    #[test]
+    fn telegram_settings_ratio_fixed_and_instant_follow_commands() -> Result<()> {
+        let mut c = db::memory()?;
+        let (mut bot, cfg, w) = follow_bot(&c)?;
+        risk::adopt(&c, &cfg, now())?;
+        bot.chats.push(42);
+        bot.install(&c)?;
+
+        // 1. `/settings` shows current sizing & trigger status cleanly.
+        let (s0, _) = dm(&bot, &mut c, 1, 7, "/settings")?.unwrap();
+        assert!(
+            s0.contains("跟单设置")
+                && s0.contains("固定金额：每单 5 U")
+                && s0.contains("即时跟单已关闭")
+                && s0.contains("/ratio 10% 50")
+                && s0.contains("/instant on"),
+            "{s0}"
+        );
+
+        // 2. Group chat cannot modify ratio or instant-follow.
+        let (grp, _) = tap(&bot, &mut c, 2, 7, "/ratio 10% 8")?.unwrap();
+        assert!(grp.contains("只能在和机器人的私信里修改"), "{grp}");
+        let (grp_i, _) = tap(&bot, &mut c, 3, 7, "/instant on")?.unwrap();
+        assert!(grp_i.contains("只能在和机器人的私信里修改"), "{grp_i}");
+
+        // 3. Typing `/ratio 10` without `%` gives a clear helpful hint instead of a cryptic error.
+        let (hint, _) = dm(&bot, &mut c, 4, 7, "/ratio 10")?.unwrap();
+        assert!(
+            hint.contains("/ratio 10%") && hint.contains("/ratio 0.1"),
+            "{hint}"
+        );
+
+        // 4. `/ratio 10% 8` previews diff + examples + bound confirmation button.
+        let (p_ratio, keys_ratio) = dm(&bot, &mut c, 10, 7, "/ratio 10% 8")?.unwrap();
+        assert!(
+            p_ratio.contains("修改跟单比例前的核对")
+                && p_ratio.contains("目标买入额 × 0.1")
+                && p_ratio.contains("目标 100 U → 我跟 8 U")
+                && p_ratio.contains("确认修改风控 #10"),
+            "{p_ratio}"
+        );
+        assert_eq!(keys_ratio, ["确认修改风控 #10", "取消"]);
+
+        // 5. Cross-confirm guard: issuing `/instant on` (#11) supersedes #10, so #10 cannot apply #11.
+        let (p_inst, keys_inst) = dm(&bot, &mut c, 11, 7, "/instant on")?.unwrap();
+        assert!(p_inst.contains("开启即时跟单前的核对"), "{p_inst}");
+        assert_eq!(keys_inst, ["确认修改风控 #11", "取消"]);
+        let (stale_confirm, _) = dm(&bot, &mut c, 12, 7, "确认修改风控 #10")?.unwrap();
+        assert!(stale_confirm.contains("没有保存"), "{stale_confirm}");
+        assert!(!Risk::load(&c, &cfg)?.instant_follow);
+
+        // 6. Tapping `即时跟单` button toggles instant_follow with confirmation.
+        let (p_btn, keys_btn) = dm(&bot, &mut c, 13, 7, "即时跟单")?.unwrap();
+        assert!(p_btn.contains("开启即时跟单前的核对"), "{p_btn}");
+        assert_eq!(keys_btn, ["确认修改风控 #13", "取消"]);
+        let (saved_inst, _) = dm(&bot, &mut c, 14, 7, "确认修改风控 #13")?.unwrap();
+        assert!(
+            saved_inst.contains("已保存，下一笔决策起生效") && saved_inst.contains("即时跟单"),
+            "{saved_inst}"
+        );
+        assert!(Risk::load(&c, &cfg)?.instant_follow);
+        let chk = crate::check::text(&c, &cfg, &w, now())?;
+        assert!(chk.contains("跟单条件：即时跟单"), "{chk}");
+
+        // 7. Apply `/ratio 10% 8` cleanly and verify `/settings` reflects both changes.
+        let (_, _) = dm(&bot, &mut c, 15, 7, "/ratio 10% 8")?.unwrap();
+        let (saved_ratio, _) = dm(&bot, &mut c, 16, 7, "确认修改风控 #15")?.unwrap();
+        assert!(
+            saved_ratio.contains("已保存，下一笔决策起生效"),
+            "{saved_ratio}"
+        );
+        let r = Risk::load(&c, &cfg)?;
+        assert_eq!(r.ratio, "0.1".parse()?);
+        assert_eq!(r.max_order, "8".parse()?);
+        assert!(r.instant_follow);
+        let (s1, _) = dm(&bot, &mut c, 17, 7, "跟单设置")?.unwrap();
+        assert!(
+            s1.contains("按比例：目标买入额 × 0.1（10%），单笔上限 8 U")
+                && s1.contains("即时跟单（已开启）"),
+            "{s1}"
+        );
+
+        // 8. Switch back to fixed amount via `/fixed 6` (keeping instant_follow on).
+        let (p_fix, keys_fix) = dm(&bot, &mut c, 18, 7, "/fixed 6")?.unwrap();
+        assert!(p_fix.contains("修改每单固定金额前的核对"), "{p_fix}");
+        assert_eq!(keys_fix, ["确认修改风控 #18", "取消"]);
+        let (saved_fix, _) = dm(&bot, &mut c, 19, 7, "确认修改风控 #18")?.unwrap();
+        assert!(
+            saved_fix.contains("已保存，下一笔决策起生效"),
+            "{saved_fix}"
+        );
+        let r2 = Risk::load(&c, &cfg)?;
+        assert_eq!(r2.ratio, ZERO);
+        assert_eq!(r2.fixed, "6".parse()?);
+        assert!(r2.instant_follow);
+
+        // 9. Turn instant_follow back off via `/instant off`.
+        let (p_off, _) = dm(&bot, &mut c, 20, 7, "/instant off")?.unwrap();
+        assert!(p_off.contains("关闭即时跟单前的核对"), "{p_off}");
+        let (saved_off, _) = dm(&bot, &mut c, 21, 7, "确认修改风控 #20")?.unwrap();
+        assert!(
+            saved_off.contains("已保存，下一笔决策起生效"),
+            "{saved_off}"
+        );
+        assert!(!Risk::load(&c, &cfg)?.instant_follow);
         Ok(())
     }
 }

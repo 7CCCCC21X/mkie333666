@@ -59,6 +59,9 @@ pub const CHANGED: &str = "风控已修改";
 fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
+fn is_false(v: &bool) -> bool {
+    !*v
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -75,6 +78,9 @@ pub struct Risk {
     pub max_markets: usize,
     /// Today's realized loss, the cost of open positions and a new entry stay within this.
     pub loss: Amount,
+    /// When true, copy immediately on any active buy fill without requiring `trigger` U in `window_ms`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub instant_follow: bool,
     /// Optional live-editable trigger threshold (U) in `window_ms`; None inherits config.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger: Option<Amount>,
@@ -223,6 +229,7 @@ impl Risk {
             max_market: cfg.max_market,
             max_markets: cfg.max_markets,
             loss: cfg.loss,
+            instant_follow: false,
             trigger: None,
             window_ms: None,
             max_price: None,
@@ -413,6 +420,7 @@ impl Risk {
             || new.loss > self.loss
             || (new.ratio > ZERO) != (self.ratio > ZERO)
             || new.ratio > self.ratio
+            || (!self.instant_follow && new.instant_follow)
             || matches!((self.trigger, new.trigger), (Some(o), Some(n)) if n < o)
             || matches!((self.window_ms, new.window_ms), (Some(o), Some(n)) if n > o)
             || matches!((self.max_price, new.max_price), (Some(o), Some(n)) if n > o)
@@ -473,6 +481,23 @@ impl Risk {
             ));
         }
         amount(&mut lines, "亏损上限", self.loss, new.loss);
+        if self.instant_follow != new.instant_follow {
+            let threshold_desc = match cfg {
+                Some(cfg) => format!(
+                    "按金额门槛（{} 秒内主动买满 {} U）",
+                    new.effective_window_ms(cfg) / 1000,
+                    short(new.effective_trigger(cfg))
+                ),
+                None => "按金额门槛".to_owned(),
+            };
+            if new.instant_follow {
+                lines.push(format!(
+                    "触发模式：{threshold_desc} → 即时跟单（一有主动买入就自动跟）"
+                ));
+            } else {
+                lines.push(format!("触发模式：即时跟单 → {threshold_desc}"));
+            }
+        }
         if let Some(cfg) = cfg {
             let (ot, nt) = (self.effective_trigger(cfg), new.effective_trigger(cfg));
             if ot != nt {
@@ -588,7 +613,8 @@ pub fn next_start(c: &Connection, cfg: &Config) -> Result<Risk> {
     }
     let mut next = if !money_same {
         Risk {
-            // Preserve console streak protections which have no config-file counterpart.
+            // Preserve console streak protections & instant_follow which have no config-file counterpart.
+            instant_follow: current.instant_follow,
             max_loss_streak: current.max_loss_streak,
             wallet_loss_streak: current.wallet_loss_streak,
             wallet_cooldown_mins: current.wallet_cooldown_mins,
@@ -680,6 +706,39 @@ pub fn change(
     new: &Risk,
     time: i64,
 ) -> Result<Vec<String>> {
+    change_by(c, cfg, base, new, "web", "来自网页控制台", time)
+}
+
+/// A change confirmed in a private Telegram chat by an allowlisted user. Shares the same
+/// optimistic concurrency (`base`), validation, audit trail, and alert delivery as the web console.
+pub fn change_from_telegram(
+    c: &Connection,
+    cfg: &Config,
+    base: &Risk,
+    new: &Risk,
+    user: i64,
+    time: i64,
+) -> Result<Vec<String>> {
+    change_by(
+        c,
+        cfg,
+        base,
+        new,
+        &format!("tg:{user}"),
+        &format!("来自 Telegram（用户 {user}）"),
+        time,
+    )
+}
+
+fn change_by(
+    c: &Connection,
+    cfg: &Config,
+    base: &Risk,
+    new: &Risk,
+    by_audit: &str,
+    by_label: &str,
+    time: i64,
+) -> Result<Vec<String>> {
     if !editable(c)? {
         bail!(Refused(
             "机器人还在用旧版本，改了也不会生效。请先重启换上新版本（实盘：sudo bash live.sh start），再在这里修改"
@@ -717,14 +776,18 @@ pub fn change(
         bail!(Refused("没有改动".into()));
     }
     let lines = put_in_force(c, cfg, &new, time)?;
-    db::audit(c, "risk", json!({"by": "web", "from": current, "to": new}))?;
+    db::audit(
+        c,
+        "risk",
+        json!({"by": by_audit, "from": current, "to": new}),
+    )?;
     db::emit(
         c,
         &alert_id(c),
         CHANGED,
         time,
         &format!(
-            "来自网页控制台，下一笔决策起生效\n{}\n{}",
+            "{by_label}，下一笔决策起生效\n{}\n{}",
             lines.join("\n"),
             Portfolio::load(c, cfg, time)?.summary()
         ),

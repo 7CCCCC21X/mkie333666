@@ -1579,5 +1579,29 @@ async fn extended_limits_and_wallet_rule_api_work_end_to_end() -> Result<()> {
     assert_eq!(chk.body["preview"]["effective_order"], json!("4"));
     assert_eq!(chk.body["preview"]["available_cash"], json!("12.34"));
     assert_eq!(chk.body["preview"]["cash_losses"], json!(3));
+
+    // 4. Toggle instantFollow on and off via /api/limits (one-click switch in Web Console).
+    let mut inst_on = base_dirty.clone();
+    inst_on["instantFollow"] = json!(true);
+    let chk_inst = s
+        .post_json(
+            "/api/limits",
+            &json!({"base": base_dirty, "limits": inst_on, "check": true}),
+        )
+        .await?;
+    assert_eq!(chk_inst.status, 200, "{}", chk_inst.body);
+    assert_eq!(chk_inst.body["raises"], json!(true), "{}", chk_inst.body);
+    let saved_inst = s
+        .post_json(
+            "/api/limits",
+            &json!({"base": base_dirty, "limits": inst_on}),
+        )
+        .await?;
+    assert_eq!(saved_inst.status, 200, "{}", saved_inst.body);
+    assert_eq!(saved_inst.body["limits"]["instant_follow"], json!(true));
+    assert_eq!(
+        saved_inst.body["limits"]["risk"]["instantFollow"],
+        json!(true)
+    );
     Ok(())
 }

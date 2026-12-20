@@ -85,6 +85,7 @@ fn limits(c: &Connection, cfg: &Config) -> Result<Value> {
     Ok(json!({
         "cash":risk.capital,"fixed":risk.fixed,"ratio":risk.ratio,"max_order":risk.max_order,
         "max_market":risk.max_market,"max_markets":risk.max_markets,"loss":risk.loss,
+        "instant_follow":risk.instant_follow,
         "trigger":risk.effective_trigger(cfg),"window_ms":risk.effective_window_ms(cfg),
         "confirmations":cfg.confirmations,
         "chase":cfg.chase,"max_price":risk.effective_max_price(cfg),"cutoff_ms":cfg.cutoff,

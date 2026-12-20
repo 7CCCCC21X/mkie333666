@@ -481,7 +481,14 @@
     const f = frac.replace(/0+$/, '');
     return f ? w + '.' + f : w;
   }
-  const sizeText = (r) => (Number(r.ratio) > 0 ? '按目标买入额比例 ' + r.ratio + '，不超过单笔上限' : '固定 ' + usd(r.fixed));
+  const sizeText = (r) => {
+    const rv = Number(r.ratio);
+    if (rv > 0) {
+      const pct = norm((rv * 100).toFixed(4));
+      return '按目标买入额比例 ' + r.ratio + '（' + pct + '%），不超过单笔上限';
+    }
+    return '固定 ' + usd(r.fixed);
+  };
   function renderLimits(o) {
     const L = o.limits;
     const R = L.risk;
@@ -499,6 +506,9 @@
     }
     const st = L.streaks || {};
     if (st.global_losses > 0) streakParts.push('当前连亏 ' + st.global_losses + ' 期');
+    const triggerCell = L.instant_follow
+      ? [chip('good', '即时跟单'), ' 一有主动买入就自动跟（已关闭 ' + num(L.window_ms / 1000, 1) + ' 秒满 ' + usd(L.trigger) + ' 门槛）']
+      : '单账号 ' + num(L.window_ms / 1000, 1) + ' 秒内主动买入累计 ' + usd(L.trigger);
     const pairs = [
       o.live
         ? ['可用资金', '执行钱包全部可用（' + usd(o.execution_cash) + '，自动同步）']
@@ -508,7 +518,7 @@
       ['每期累计买入', [usd(L.max_market), was(!differs('maxMarket'), usd(F.maxMarket))]],
       ['同时持仓市场', [L.max_markets + ' 个', was(R.maxMarkets === F.maxMarkets, F.maxMarkets + ' 个')]],
       ['亏损与持仓成本上限', [usd(L.loss) + '（北京时间当日）', was(!differs('loss'), usd(F.loss))]],
-      ['触发', '单账号 ' + num(L.window_ms / 1000, 1) + ' 秒内主动买入累计 ' + usd(L.trigger)],
+      ['触发', triggerCell],
       ['同向确认', L.confirmations + ' 个账号'],
       ['追价与最高买价', '追价 ' + num(L.chase, 4) + '，最高 ' + num(L.max_price, 4)],
       ['连亏保护', streakParts.length ? streakParts.join('；') : '未开启（可在下方修改）'],
@@ -517,10 +527,13 @@
     kv('limits', pairs);
     const restart = o.live ? '改风控文件后执行 sudo bash live.sh start' : '改 config.json 后重启模拟盘';
     $('limits-note').textContent = L.editable
-      ? '金额风控、最高买价、触发门槛/窗口和连亏保护均可点“修改资金参数”在线调整，保存后从下一笔决策起生效，并发 Telegram 提醒。其余几项' + restart + '。在服务器上改了' + file + '里这些项中的任何一项再重启，全部以文件为准。'
+      ? '金额风控、即时跟单开关、最高买价、触发门槛/窗口和连亏保护均可在线调整（也支持 Telegram 私信发 /ratio、/fixed、/instant），保存后从下一笔决策起生效。其余几项' + restart + '。在服务器上改了' + file + '里这些项中的任何一项再重启，全部以文件为准。'
       : '机器人换上新版本后，才能在这里在线调整风控参数（' + (o.live ? '实盘：sudo bash live.sh start' : '重启模拟盘') + '）。';
     const editing = !$('limits-form').hidden;
     $('limits-edit').hidden = !L.editable || editing;
+    $('limits-instant').hidden = !L.editable || editing;
+    $('limits-instant').textContent = L.instant_follow ? '关闭即时跟单' : '开启即时跟单';
+    $('limits-instant').className = L.instant_follow ? '' : 'primary';
     if (editing && !L.editable) closeLimits(false);
   }
 
@@ -548,6 +561,11 @@
     $('row-ratio').hidden = !ratio;
     if (ratio && Number($('f-ratio').value) === 0) $('f-ratio').value = '';
   }
+  function showTriggerMode() {
+    const instant = $('f-trigger-mode').value === 'instant';
+    $('row-trigger').hidden = instant;
+    $('row-window').hidden = instant;
+  }
   function openLimits() {
     if (!limitsView || !limitsView.editable) return;
     const v = limitsView;
@@ -557,6 +575,7 @@
       $(f.id).removeAttribute('aria-invalid');
     }
     $('f-max-price').value = String(v.R.maxPrice !== undefined ? v.R.maxPrice : v.L.max_price);
+    $('f-trigger-mode').value = v.R.instantFollow ? 'instant' : 'threshold';
     $('f-trigger').value = String(v.R.trigger !== undefined ? v.R.trigger : v.L.trigger);
     $('f-window-sec').value = String(Math.round((v.R.windowMs !== undefined ? v.R.windowMs : v.L.window_ms) / 1000));
     $('f-max-loss-streak').value = String(v.R.maxLossStreak || 0);
@@ -568,24 +587,29 @@
     $('row-capital').hidden = v.live;
     $('f-mode').value = Number(v.R.ratio) > 0 ? 'ratio' : 'fixed';
     showMode();
+    showTriggerMode();
     limitsError('');
     $('limits-form-sub').textContent = v.live
       ? '执行钱包可用余额 ' + usd(v.wallet) + '（全部可用，自动同步）。保存前会先列出改动，确认后才生效。'
       : '现在策略现金 ' + usd(v.cash) + '。保存前会先列出改动，确认后才生效。';
     $('limits-form').hidden = false;
     $('limits-edit').hidden = true;
+    $('limits-instant').hidden = true;
     (v.live ? $('f-mode') : $('f-capital')).focus();
   }
   function closeLimits(focus = true) {
     $('limits-form').hidden = true;
     editBase = null;
     limitsError('');
-    $('limits-edit').hidden = !(limitsView && limitsView.editable);
+    const show = !!(limitsView && limitsView.editable);
+    $('limits-edit').hidden = !show;
+    $('limits-instant').hidden = !show;
     if (focus && !$('limits-edit').hidden) $('limits-edit').focus();
   }
   // The form as the server takes it, or null after marking what cannot be read.
   function readLimits() {
     const ratio = $('f-mode').value === 'ratio';
+    const instant = $('f-trigger-mode').value === 'instant';
     const isLive = !!(limitsView && limitsView.live);
     const L = (limitsView && limitsView.L) || {};
     const out = {};
@@ -606,6 +630,7 @@
       if (!ok) bad.push(f.name);
       else out[f.key] = f.count ? Number(text) : norm(text);
     }
+    if (instant) out.instantFollow = true;
     const readDecOpt = (id, label, key, defVal) => {
       const inp = $(id);
       const t = inp.value.trim();
@@ -619,16 +644,21 @@
       if (editBase[key] !== undefined || v !== norm(defVal)) out[key] = v;
     };
     readDecOpt('f-max-price', '最高买价', 'maxPrice', L.max_price);
-    readDecOpt('f-trigger', '触发门槛', 'trigger', L.trigger);
-    const winInp = $('f-window-sec');
-    const winTxt = winInp.value.trim();
-    if (!COUNT.test(winTxt) || Number(winTxt) < 1 || Number(winTxt) >= 300) {
-      winInp.setAttribute('aria-invalid', 'true');
-      bad.push('触发窗口');
+    if (instant) {
+      if (editBase.trigger !== undefined) out.trigger = editBase.trigger;
+      if (editBase.windowMs !== undefined) out.windowMs = editBase.windowMs;
     } else {
-      winInp.removeAttribute('aria-invalid');
-      const msVal = Number(winTxt) * 1000;
-      if (editBase.windowMs !== undefined || msVal !== Number(L.window_ms)) out.windowMs = msVal;
+      readDecOpt('f-trigger', '触发门槛', 'trigger', L.trigger);
+      const winInp = $('f-window-sec');
+      const winTxt = winInp.value.trim();
+      if (!COUNT.test(winTxt) || Number(winTxt) < 1 || Number(winTxt) >= 300) {
+        winInp.setAttribute('aria-invalid', 'true');
+        bad.push('触发窗口');
+      } else {
+        winInp.removeAttribute('aria-invalid');
+        const msVal = Number(winTxt) * 1000;
+        if (editBase.windowMs !== undefined || msVal !== Number(L.window_ms)) out.windowMs = msVal;
+      }
     }
     for (const [id, label, key] of [
       ['f-max-loss-streak', '全局连亏暂停', 'maxLossStreak'],
@@ -651,6 +681,39 @@
       return null;
     }
     return out;
+  }
+  async function toggleInstantFollow() {
+    if (!limitsView || !limitsView.editable) return;
+    const base = limitsView.R;
+    const nextOn = !base.instantFollow;
+    const limits = { ...base };
+    if (nextOn) limits.instantFollow = true;
+    else delete limits.instantFollow;
+    const btn = $('limits-instant');
+    btn.disabled = true;
+    try {
+      const check = await api('/api/limits', 'POST', { base, limits, check: true });
+      const lines = [...check.changes];
+      lines.push(nextOn
+        ? '开启后：目标钱包任意一笔主动买入出块即跟单，不再等待窗口内买满门槛。'
+        : '关闭后：恢复按时间窗口与金额门槛触发。');
+      lines.push(...check.notes.map((n) => '注意：' + n));
+      const ok = await confirmed({
+        title: nextOn ? '开启即时跟单？' : '关闭即时跟单？',
+        text: lines.join('\n') + '\n\n保存后从下一笔决策起生效，Telegram 会收到提醒。',
+        ok: nextOn ? '确认开启' : '确认关闭',
+        danger: limitsView.live && nextOn,
+      });
+      if (!ok) return;
+      renderOverview(await api('/api/limits', 'POST', { base, limits }));
+      flash(nextOn ? '已开启即时跟单，下一笔决策起生效' : '已关闭即时跟单，恢复门槛触发', 'ok');
+      refresh();
+    } catch (err) {
+      if (err instanceof AuthError) return logout('令牌已失效，请重新输入');
+      flash(err.message, 'bad');
+    } finally {
+      btn.disabled = false;
+    }
   }
   async function saveLimits(e) {
     e.preventDefault();
@@ -693,9 +756,11 @@
     }
   }
   $('limits-edit').addEventListener('click', openLimits);
+  $('limits-instant').addEventListener('click', toggleInstantFollow);
   $('limits-cancel').addEventListener('click', () => closeLimits());
   $('limits-form').addEventListener('submit', saveLimits);
   $('f-mode').addEventListener('change', showMode);
+  $('f-trigger-mode').addEventListener('change', showTriggerMode);
 
   // ---------- decisions ----------
   function renderDecisions(list) {

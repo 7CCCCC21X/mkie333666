@@ -261,6 +261,15 @@
     svg.append(firstLbl, lastLbl);
     return svg;
   }
+  function roiText(r) {
+    if (!r || r.roi === null || r.roi === undefined) return '—';
+    return (r.roi > 0 ? '+' : '') + num(r.roi, 1) + '%';
+  }
+  function pnlBadge(r) {
+    if (!r || !r.settled) return '—';
+    const cls = String(r.pnl).startsWith('+') ? 'pnl-pos' : String(r.pnl).startsWith('-') ? 'pnl-neg' : null;
+    return h('strong', { class: cls, text: signed(r.pnl) });
+  }
   function drawOverviewRank() {
     if (!lastPerf || !lastPerf.rankings) return;
     const rows = lastPerf.rankings[rankWindow] || [];
@@ -269,19 +278,14 @@
       b.className = 'mini' + (on ? ' primary' : '');
       b.setAttribute('aria-pressed', String(on));
     }
+    const followLbl = live ? '实盘跟单' : '模拟跟单';
     put('o-rank', table([
       { label: '钱包', cell: (r) => who(r.leader, r.name) },
-      { label: '场次', num: true, cell: (r) => num(r.rounds, 0) },
-      { label: '胜率', num: true, cell: rate },
-      {
-        label: '净盈亏',
-        num: true,
-        cell: (r) => {
-          if (!r.settled) return '—';
-          const cls = String(r.pnl).startsWith('+') ? 'pnl-pos' : String(r.pnl).startsWith('-') ? 'pnl-neg' : null;
-          return h('strong', { class: cls, text: signed(r.pnl) });
-        },
-      },
+      { label: '状态', cell: (r) => (r.follow ? chip('good', followLbl) : h('span', { class: 'muted', text: '已停跟' })) },
+      { label: '场次（赢/输）', num: true, cell: (r) => (r.settled ? num(r.rounds, 0) + '（' + num(r.wins, 0) + '/' + num(r.losses, 0) + '）' : num(r.rounds, 0)) },
+      { label: '我的胜率', num: true, cell: rate },
+      { label: '我的盈亏', num: true, cell: pnlBadge },
+      { label: 'ROI', num: true, cell: roiText },
       { label: '买入花费', num: true, cell: (r) => usd(r.cost) },
       { label: '最近投注', cell: lastBetCell },
     ], rows, { empty: '该时段暂无跟单记录' }));
@@ -804,11 +808,13 @@
   function tallyTable(rows, empty) {
     return table([
       { label: '跟单对象', cell: (r) => who(r.leader, r.name) },
+      { label: '状态', cell: (r) => (r.follow ? chip('good', '跟单中') : chip('warn', '已停跟')) },
       { label: '场次', num: true, cell: (r) => num(r.rounds, 0) },
       { label: '赢', num: true, cell: (r) => num(r.wins, 0) },
       { label: '输', num: true, cell: (r) => num(r.losses, 0) },
-      { label: '胜率', num: true, cell: rate },
-      { label: '盈亏', num: true, cell: (r) => (r.settled ? h('strong', { text: signed(r.pnl) }) : '—') },
+      { label: '我的胜率', num: true, cell: rate },
+      { label: '我的盈亏', num: true, cell: pnlBadge },
+      { label: 'ROI', num: true, cell: roiText },
       { label: '买入花费', num: true, cell: (r) => usd(r.cost) },
     ], rows, { empty });
   }
@@ -1002,6 +1008,32 @@
     if (!parts.length) return h('span', { class: 'muted', text: '沿用全局' });
     return h('span', null, ...parts.flatMap((el, idx) => (idx ? [' ', el] : [el])));
   }
+  function myPerfRateCell(a) {
+    const p = a.my_perf;
+    if (!p || !p.rounds) return h('span', { class: 'muted', text: '—' });
+    const tipParts = ['买入花费 ' + usd(p.cost)];
+    if (p.payoff_ratio !== null && p.payoff_ratio !== undefined) {
+      tipParts.push('盈亏比 ' + num(p.payoff_ratio, 2) + '（均赢 ' + usd(p.avg_win) + ' / 均亏 ' + usd(p.avg_loss) + '）');
+    }
+    if (p.h24 && p.h24.settled) tipParts.push('近 24h：' + p.h24.wins + '赢' + p.h24.losses + '输 ' + signed(p.h24.pnl));
+    if (p.d7 && p.d7.settled) tipParts.push('近 7 天：' + p.d7.wins + '赢' + p.d7.losses + '输 ' + signed(p.d7.pnl));
+    if (!p.settled) {
+      return h('span', { class: 'muted small', title: tipParts.join(' · '), text: num(p.rounds, 0) + ' 期（待结算）' });
+    }
+    const wr = p.win_rate === null || p.win_rate === undefined ? '' : ' · ' + p.win_rate + '%';
+    const text = num(p.rounds, 0) + ' 期（' + num(p.wins, 0) + '赢' + num(p.losses, 0) + '输）' + wr;
+    return h('span', { title: tipParts.join(' · '), text });
+  }
+  function myPerfPnlCell(a) {
+    const p = a.my_perf;
+    if (!p || !p.settled) return h('span', { class: 'muted', text: '—' });
+    const sub = [];
+    if (p.roi !== null && p.roi !== undefined) sub.push('ROI ' + (p.roi > 0 ? '+' : '') + num(p.roi, 1) + '%');
+    if (p.today_settled > 0 && p.today_rounds < p.rounds) sub.push('今日 ' + signed(p.today_pnl));
+    return h('span', null,
+      pnlBadge(p),
+      sub.length ? h('span', { class: 'muted small', text: ' ' + sub.join(' · ') }) : '');
+  }
   function drawWatchAccounts() {
     const w = watchView;
     if (!w) return;
@@ -1009,7 +1041,11 @@
     const followed = w.live ? '实盘跟单' : '模拟跟单';
     const q = $('w-search').value.trim().toLowerCase();
     const onlyFollow = $('w-only-follow').checked;
-    // Followed first, then named before unnamed.
+    const sortBy = $('w-sort') ? $('w-sort').value : 'default';
+    const cmpDefault = (a, b) => Number(b.follow) - Number(a.follow)
+      || Number(!a.name) - Number(!b.name)
+      || String(a.name || '').localeCompare(String(b.name || ''))
+      || String(a.address).localeCompare(String(b.address));
     const accounts = [...w.accounts]
       .filter((a) => {
         if (onlyFollow && !a.follow) return false;
@@ -1021,10 +1057,35 @@
         }
         return true;
       })
-      .sort((a, b) => Number(b.follow) - Number(a.follow)
-        || Number(!a.name) - Number(!b.name)
-        || String(a.name || '').localeCompare(String(b.name || ''))
-        || String(a.address).localeCompare(String(b.address)));
+      .sort((a, b) => {
+        const pa = a.my_perf;
+        const pb = b.my_perf;
+        if (sortBy === 'pnl_desc') {
+          return Number(!!(pb && pb.settled)) - Number(!!(pa && pa.settled))
+            || ((pb ? pb.pnl_num : 0) - (pa ? pa.pnl_num : 0))
+            || cmpDefault(a, b);
+        }
+        if (sortBy === 'pnl_asc') {
+          return Number(!!(pb && pb.settled)) - Number(!!(pa && pa.settled))
+            || ((pa ? pa.pnl_num : 0) - (pb ? pb.pnl_num : 0))
+            || cmpDefault(a, b);
+        }
+        if (sortBy === 'rate_desc') {
+          const ha = pa && pa.win_rate !== null && pa.win_rate !== undefined;
+          const hb = pb && pb.win_rate !== null && pb.win_rate !== undefined;
+          return Number(!!hb) - Number(!!ha)
+            || ((hb ? pb.win_rate : -1) - (ha ? pa.win_rate : -1))
+            || ((pb ? pb.rounds : 0) - (pa ? pa.rounds : 0))
+            || cmpDefault(a, b);
+        }
+        if (sortBy === 'rounds_desc') {
+          return ((pb ? pb.rounds : 0) - (pa ? pa.rounds : 0)) || cmpDefault(a, b);
+        }
+        if (sortBy === 'bet_desc') {
+          return (Number(b.last_bet_ms || 0) - Number(a.last_bet_ms || 0)) || cmpDefault(a, b);
+        }
+        return cmpDefault(a, b);
+      });
     $('w-follow').textContent = (q || onlyFollow)
       ? '显示 ' + accounts.length + ' / ' + w.accounts.length + ' 个（跟单 ' + w.follow_count + ' 个）'
       : '跟单 ' + w.follow_count + ' 个';
@@ -1033,6 +1094,8 @@
       { label: '分组', cell: (a) => h('span', { title: a.group || '' }, GROUP[a.group] || a.group || '—') },
       { label: '地址', cell: (a) => address(a.address) },
       { label: '跟单', cell: (a) => (a.follow ? chip('good', followed) : '仅观察') },
+      { label: '我的跟单（胜率）', cell: myPerfRateCell },
+      { label: '我的盈亏', num: true, cell: myPerfPnlCell },
       { label: '独立风控', wrap: true, cell: walletRuleCell },
       { label: '最近投注', cell: lastBetCell },
       { label: '最近确认现金', num: true, cell: (a) => (a.cash === null || a.cash === undefined ? '未知' : usd(a.cash)) },
@@ -1688,6 +1751,7 @@
   $('a-filter').addEventListener('change', drawAlerts);
   $('w-search').addEventListener('input', drawWatchAccounts);
   $('w-only-follow').addEventListener('change', drawWatchAccounts);
+  $('w-sort').addEventListener('change', drawWatchAccounts);
   $('s-orders').addEventListener('change', drawSignals);
   for (const b of document.querySelectorAll('[data-rank]')) {
     b.addEventListener('click', () => {
@@ -1797,6 +1861,7 @@
     $('a-filter').value = '';
     $('w-search').value = '';
     $('w-only-follow').checked = false;
+    $('w-sort').value = 'default';
     $('s-orders').checked = false;
     banner('');
     hideTip();

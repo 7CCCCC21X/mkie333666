@@ -1538,3 +1538,189 @@ fn live_return_pct_handles_pre_settle_and_multi_market_redemptions_plus_missed_a
     );
     Ok(())
 }
+
+#[test]
+fn per_wallet_copied_pnl_winrate_roi_across_surfaces() -> Result<()> {
+    use anyhow::Context;
+    let (c, cfg, w) = ledger()?;
+    // Follow LEADER and a silent wallet, while leaving OTHER unfollowed.
+    let silent = w
+        .signals()
+        .into_iter()
+        .find(|a| a != LEADER && a != OTHER)
+        .context("silent signal")?;
+    let mut active = std::collections::BTreeSet::new();
+    active.insert(LEADER.to_owned());
+    active.insert(silent.clone());
+    crate::follow::adopt(&c, &cfg, &w, &active, T)?;
+
+    // LEADER: 2 wins (+5 U each on 5 U cost), 1 loss (-4 U on 4 U cost) => net +6 U on 14 U settled cost (ROI +42.9%, 67%, payoff 1.25).
+    market(&c, "7101", 86_400_000 + 300_000)?;
+    order(
+        &c,
+        "7101",
+        1,
+        LEADER,
+        (Side::Buy, U),
+        "FILLED",
+        ("5", "10", "0"),
+        T - 86_400_000 - 310_000,
+    )?;
+    db::put(&c, "winner:7101", &U)?;
+
+    market(&c, "7102", 600_000)?;
+    order(
+        &c,
+        "7102",
+        1,
+        LEADER,
+        (Side::Buy, U),
+        "FILLED",
+        ("5", "10", "0"),
+        T - 610_000,
+    )?;
+    db::put(&c, "winner:7102", &U)?;
+
+    market(&c, "7103", 300_000)?;
+    order(
+        &c,
+        "7103",
+        1,
+        LEADER,
+        (Side::Buy, U),
+        "FILLED",
+        ("4", "8", "0"),
+        T - 310_000,
+    )?;
+    db::put(&c, "winner:7103", &D)?;
+
+    // Plus 1 open/unsettled round (cost 10 U): must NOT dilute settled ROI (+42.9%).
+    market(&c, "7104", -60_000)?;
+    order(
+        &c,
+        "7104",
+        1,
+        LEADER,
+        (Side::Buy, U),
+        "FILLED",
+        ("10", "20", "0"),
+        T - 10_000,
+    )?;
+
+    // Unfollowed OTHER: 1 settled loss (-4 U on 4 U cost => ROI -100.0%).
+    market(&c, "7105", 120_000)?;
+    order(
+        &c,
+        "7105",
+        1,
+        OTHER,
+        (Side::Buy, D),
+        "FILLED",
+        ("4", "8", "0"),
+        T - 130_000,
+    )?;
+    db::put(&c, "winner:7105", &U)?;
+
+    // 1. wallet_perf_map computes settled ROI without open-round dilution.
+    let perf = wallet_perf_map(&c, T)?;
+    let lp = perf.get(LEADER).context("leader perf")?;
+    assert_eq!(
+        (lp.all.rounds, lp.all.settled, lp.all.wins, lp.all.losses),
+        (4, 3, 2, 1)
+    );
+    assert_eq!(lp.all.rate(), Some(67));
+    assert_eq!(lp.all.roi(), Some(42.9));
+    assert_eq!(lp.all.payoff_ratio(), Some(1.25));
+    assert!(!perf.contains_key(&silent));
+
+    // 2. `/rank` distinguishes followed vs unfollowed, includes ROI, and notes silent followed wallets.
+    let rank = rank_page(&c, &w, T)?;
+    assert!(
+        rank.contains("[跟单中]")
+            && rank.contains("[已停跟]")
+            && rank.contains("ROI +42.9%")
+            && rank.contains("ROI -100.0%")
+            && rank.contains("当前跟单中还有 1 个地址暂未产生跟单场次"),
+        "{rank}"
+    );
+
+    // 3. `/wallet` labels copied stats clearly and displays ROI, avg win/loss, and payoff ratio.
+    let wd = wallet_page(&c, &cfg, &w, LEADER, T)?;
+    assert!(
+        wd.contains("【战绩】（我跟该钱包的盈亏与胜率）")
+            && wd.contains("收益质量：ROI +42.9% · 均赢 5 U · 均亏 4 U · 盈亏比 1.25"),
+        "{wd}"
+    );
+
+    // 4. Overview rankings & Review leader tables expose follow status and ROI.
+    let ov = overview_summary(&c, &cfg, &w, T)?;
+    let all_rank = ov["rankings"]["all"].as_array().context("rankings.all")?;
+    let r_leader = all_rank
+        .iter()
+        .find(|x| x["leader"] == LEADER)
+        .context("leader rank row")?;
+    let r_other = all_rank
+        .iter()
+        .find(|x| x["leader"] == OTHER)
+        .context("other rank row")?;
+    assert_eq!(r_leader["follow"], json!(true));
+    assert_eq!(r_leader["roi"], json!(42.9));
+    assert_eq!(r_leader["payoff_ratio"], json!(1.25));
+    assert_eq!(r_other["follow"], json!(false));
+    assert_eq!(r_other["roi"], json!(-100.0));
+
+    let rv = view(&c, &cfg, &w, None, T)?;
+    let ol = rv["overall_leaders"]
+        .as_array()
+        .context("overall_leaders")?;
+    assert_eq!(
+        ol.iter().find(|x| x["leader"] == LEADER).unwrap()["follow"],
+        json!(true)
+    );
+    assert_eq!(
+        ol.iter().find(|x| x["leader"] == OTHER).unwrap()["follow"],
+        json!(false)
+    );
+
+    // 5. Telegram `/list` & `/unfollow` lines + `/api/watch` expose per-wallet copied stats.
+    let list_text = crate::follow::text(&c, &cfg, &w)?;
+    assert!(
+        list_text.contains("我的跟单汇总（1/2 个已有成交）：4 期，赢 2 输 1，胜率 67%，盈亏 +6 U，1 期还没有结果（ROI +42.9%）")
+            && list_text.contains("  └ 我的跟单：4 期，赢 2 输 1，胜率 67%，盈亏 +6 U，1 期还没有结果（ROI +42.9%"),
+        "{list_text}"
+    );
+    let flines = crate::follow::lines(&c, &cfg, &w)?;
+    let l_entry = flines
+        .iter()
+        .find(|l| l.contains(LEADER))
+        .context("leader line")?;
+    let s_entry = flines
+        .iter()
+        .find(|l| l.contains(&silent))
+        .context("silent line")?;
+    assert!(
+        l_entry.contains("· 我跟 4 期 胜率 67% 盈亏 +6 U"),
+        "{l_entry}"
+    );
+    assert!(!s_entry.contains("· 我跟"), "{s_entry}");
+
+    let watch = crate::report::watch(&c, &cfg, &w)?;
+    let accounts = watch["accounts"].as_array().context("watch accounts")?;
+    let w_leader = accounts
+        .iter()
+        .find(|x| x["address"] == LEADER)
+        .context("watch leader")?;
+    let w_silent = accounts
+        .iter()
+        .find(|x| x["address"] == silent)
+        .context("watch silent")?;
+    assert_eq!(w_leader["my_perf"]["rounds"], json!(4));
+    assert_eq!(w_leader["my_perf"]["wins"], json!(2));
+    assert_eq!(w_leader["my_perf"]["losses"], json!(1));
+    assert_eq!(w_leader["my_perf"]["win_rate"], json!(67));
+    assert_eq!(w_leader["my_perf"]["pnl"], json!("+6"));
+    assert_eq!(w_leader["my_perf"]["roi"], json!(42.9));
+    assert_eq!(w_leader["my_perf"]["payoff_ratio"], json!(1.25));
+    assert!(w_silent["my_perf"].is_null(), "{}", w_silent["my_perf"]);
+    Ok(())
+}

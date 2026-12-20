@@ -240,6 +240,7 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
     let rules = risk::wallet_rules(c)?;
     let rules_rev = risk::wallet_rules_revision(c)?;
     let streaks = risk::StreakState::load(c, t)?;
+    let perf_map = crate::review::wallet_perf_map(c, t)?;
     let accounts = g
         .accounts
         .iter()
@@ -270,6 +271,7 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
                 "cash":g.balances.get(a),"hops":g.paths.get(a).map(Vec::len),
                 "last_bet_ms":last.map(|(ms, _)| ms),
                 "last_bet_tracked":last.and_then(|(_, tracked)| tracked),
+                "my_perf":perf_map.get(a).map(crate::review::WalletPerf::json),
                 "rule":rule,
                 "rule_text":rule.map(risk::WalletRule::describe),
                 "cooldown_until":cooldown_until,

@@ -308,6 +308,14 @@
           <h2>观察账号</h2>
           <div class="filters compact">
             <input id="w-search" type="search" placeholder="搜名称或地址" spellcheck="false" aria-label="搜名称或地址">
+            <select id="w-sort" aria-label="排序方式">
+              <option value="default">排序：默认（跟单优先）</option>
+              <option value="pnl_desc">排序：我的盈亏（高 → 低）</option>
+              <option value="pnl_asc">排序：我的盈亏（低 → 高）</option>
+              <option value="rate_desc">排序：我的胜率（高 → 低）</option>
+              <option value="rounds_desc">排序：跟单场次（多 → 少）</option>
+              <option value="bet_desc">排序：最近投注（新 → 旧）</option>
+            </select>
             <label class="check"><input id="w-only-follow" type="checkbox"> 仅看跟单中</label>
             <span id="w-follow" class="muted small"></span>
           </div>

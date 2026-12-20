@@ -772,9 +772,11 @@ fn format_bet_time(t: i64, bet: Option<&LastBet>) -> String {
     }
 }
 
-/// The followed accounts, one line each: named ones first, by name, then bare addresses.
+/// The followed accounts, one entry each: named ones first, by name, then bare addresses,
+/// annotated with my copied PnL and win rate whenever that address has copied rounds.
 pub fn lines(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Vec<String>> {
     let g = Graph::load(c, w)?;
+    let perf = crate::review::wallet_perf_map(c, now())?;
     let mut named = list(c, cfg, w)?
         .into_iter()
         .map(|a| {
@@ -790,22 +792,27 @@ pub fn lines(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Vec<String>>
     Ok(named
         .into_iter()
         .map(|(_, name, a)| {
-            if name.is_empty() {
-                a
+            let base = if name.is_empty() {
+                a.clone()
             } else {
                 format!("{name} {a}")
+            };
+            match perf.get(&a).filter(|p| p.all.rounds > 0) {
+                Some(p) => format!("{base} · 我跟 {}", p.short_line()),
+                None => base,
             }
         })
         .collect())
 }
-/// The follow list for a Telegram reply: each account with its name and recent bet time
-/// sorted from most recently active to oldest (accounts without trades last), then how to change it.
+/// The follow list for a Telegram reply: each account with its name, recent bet time,
+/// and my copied PnL & win rate sorted from most recently active to oldest, then how to change it.
 pub fn text(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<String> {
     text_at(c, cfg, w, now())
 }
 fn text_at(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<String> {
     let g = Graph::load(c, w)?;
     let bets = last_bets(c)?;
+    let perf = crate::review::wallet_perf_map(c, t)?;
     let mut named = list(c, cfg, w)?
         .into_iter()
         .map(|a| {
@@ -830,12 +837,47 @@ fn text_at(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<String
         "模拟跟单"
     };
     let mut s = format!("跟单名单：{} 个账号，{mode}\n", named.len());
+    let mut agg = crate::review::Tally::default();
+    let mut active_wallets = 0usize;
+    for (_, _, _, a) in &named {
+        if let Some(p) = perf.get(a)
+            && p.all.rounds > 0
+        {
+            active_wallets += 1;
+            agg.rounds += p.all.rounds;
+            agg.settled += p.all.settled;
+            agg.wins += p.all.wins;
+            agg.losses += p.all.losses;
+            agg.pnl += p.all.pnl;
+            agg.cost = agg.cost.plus(p.all.cost).unwrap_or(agg.cost);
+            agg.settled_cost = agg
+                .settled_cost
+                .plus(p.all.settled_cost)
+                .unwrap_or(agg.settled_cost);
+        }
+    }
+    if active_wallets > 0 {
+        let roi_part = match agg.roi() {
+            Some(r) => format!("（ROI {}{r:.1}%）", if r > 0.0 { "+" } else { "" }),
+            None => String::new(),
+        };
+        s.push_str(&format!(
+            "我的跟单汇总（{active_wallets}/{} 个已有成交）：{}{roi_part}\n",
+            named.len(),
+            agg.line()
+        ));
+    }
     for (_, _, name, a) in named {
         let recent = format_bet_time(t, bets.get(&a));
         if name.is_empty() {
             s.push_str(&format!("{a} · 最近投注 {recent}\n"));
         } else {
             s.push_str(&format!("{name} {a} · 最近投注 {recent}\n"));
+        }
+        if let Some(p) = perf.get(&a)
+            && p.all.rounds > 0
+        {
+            s.push_str(&format!("  └ 我的跟单：{}\n", p.compact_line()));
         }
     }
     let auto = if auto(c)? { "已打开" } else { "已关闭" };

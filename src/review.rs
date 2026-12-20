@@ -370,36 +370,69 @@ pub fn text(x: &Round, name: &str) -> String {
     s
 }
 
-/// What a set of rounds made.
+/// What a set of rounds made (my copied results).
 #[derive(Default)]
-struct Tally {
-    rounds: usize,
-    settled: usize,
-    wins: usize,
-    losses: usize,
-    pnl: i128,
-    cost: Amount,
+pub struct Tally {
+    pub rounds: usize,
+    pub settled: usize,
+    pub wins: usize,
+    pub losses: usize,
+    pub pnl: i128,
+    pub cost: Amount,
+    pub settled_cost: Amount,
+    pub win_sum: i128,
+    pub loss_sum: i128,
 }
 impl Tally {
-    fn add(&mut self, x: &Round) {
+    pub(crate) fn add(&mut self, x: &Round) {
         self.rounds += 1;
         self.cost = self.cost.plus(x.cost).unwrap_or(self.cost);
         if let Some(n) = x.pnl().filter(|_| !x.open) {
             self.settled += 1;
+            self.settled_cost = self.settled_cost.plus(x.cost).unwrap_or(self.settled_cost);
             self.pnl += n;
             match n.signum() {
-                1 => self.wins += 1,
-                -1 => self.losses += 1,
+                1 => {
+                    self.wins += 1;
+                    self.win_sum += n;
+                }
+                -1 => {
+                    self.losses += 1;
+                    self.loss_sum += -n;
+                }
                 _ => {}
             }
         }
     }
     /// Wins among the rounds that won or lost, in whole percent.
-    fn rate(&self) -> Option<usize> {
+    pub fn rate(&self) -> Option<usize> {
         let decided = self.wins + self.losses;
         (decided > 0).then(|| (self.wins * 100 + decided / 2) / decided)
     }
-    fn line(&self) -> String {
+    /// Net PnL divided by settled bought cost, in percent to one decimal place.
+    pub fn roi(&self) -> Option<f64> {
+        if self.settled > 0 && self.settled_cost > ZERO {
+            let pct = (self.pnl as f64 / self.settled_cost.0 as f64) * 100.0;
+            Some((pct * 10.0).round() / 10.0)
+        } else {
+            None
+        }
+    }
+    pub fn avg_win(&self) -> Option<Amount> {
+        (self.wins > 0).then(|| Amount((self.win_sum / self.wins as i128).unsigned_abs()))
+    }
+    pub fn avg_loss(&self) -> Option<Amount> {
+        (self.losses > 0).then(|| Amount((self.loss_sum / self.losses as i128).unsigned_abs()))
+    }
+    pub fn payoff_ratio(&self) -> Option<f64> {
+        match (self.avg_win(), self.avg_loss()) {
+            (Some(w), Some(l)) if l > ZERO => {
+                Some(((w.0 as f64 / l.0 as f64) * 100.0).round() / 100.0)
+            }
+            _ => None,
+        }
+    }
+    pub fn line(&self) -> String {
         let mut s = format!("{} 期", self.rounds);
         if self.settled > 0 {
             write!(s, "，赢 {} 输 {}", self.wins, self.losses).ok();
@@ -413,14 +446,106 @@ impl Tally {
         }
         s
     }
-    fn json(&self) -> Value {
+    pub fn json(&self) -> Value {
         json!({
             "rounds": self.rounds, "settled": self.settled, "waiting": self.rounds - self.settled,
             "wins": self.wins, "losses": self.losses, "flat": self.settled - self.wins - self.losses,
-            "win_rate": self.rate(), "pnl": money(self.pnl), "cost": short(self.cost),
+            "win_rate": self.rate(), "pnl": money(self.pnl), "pnl_num": wei_f64(self.pnl),
+            "cost": short(self.cost), "roi": self.roi(),
+            "avg_win": self.avg_win().map(short), "avg_loss": self.avg_loss().map(short),
+            "payoff_ratio": self.payoff_ratio(),
         })
     }
 }
+
+/// My own copied trading performance (PnL, win rate, ROI, payoff ratio) when following one wallet.
+#[derive(Default)]
+pub struct WalletPerf {
+    pub all: Tally,
+    pub today: Tally,
+    pub h24: Tally,
+    pub d7: Tally,
+}
+impl WalletPerf {
+    pub fn compact_line(&self) -> String {
+        let mut s = self.all.line();
+        let mut extra = vec![];
+        if let Some(roi) = self.all.roi() {
+            let sign = if roi > 0.0 { "+" } else { "" };
+            extra.push(format!("ROI {sign}{roi:.1}%"));
+        }
+        if self.today.settled > 0 && self.today.rounds < self.all.rounds {
+            extra.push(format!("今日 {} U", money(self.today.pnl)));
+        }
+        if !extra.is_empty() {
+            write!(s, "（{}）", extra.join("，")).ok();
+        }
+        s
+    }
+    pub fn short_line(&self) -> String {
+        if self.all.settled == 0 {
+            format!("{} 期未结算", self.all.rounds)
+        } else {
+            let mut s = format!("{} 期", self.all.rounds);
+            if let Some(rate) = self.all.rate() {
+                write!(s, " 胜率 {rate}%").ok();
+            }
+            write!(s, " 盈亏 {} U", money(self.all.pnl)).ok();
+            s
+        }
+    }
+    pub fn json(&self) -> Value {
+        json!({
+            "rounds": self.all.rounds,
+            "settled": self.all.settled,
+            "waiting": self.all.rounds - self.all.settled,
+            "wins": self.all.wins,
+            "losses": self.all.losses,
+            "flat": self.all.settled - self.all.wins - self.all.losses,
+            "win_rate": self.all.rate(),
+            "pnl": money(self.all.pnl),
+            "pnl_num": wei_f64(self.all.pnl),
+            "cost": short(self.all.cost),
+            "roi": self.all.roi(),
+            "avg_win": self.all.avg_win().map(short),
+            "avg_loss": self.all.avg_loss().map(short),
+            "payoff_ratio": self.all.payoff_ratio(),
+            "today_rounds": self.today.rounds,
+            "today_settled": self.today.settled,
+            "today_wins": self.today.wins,
+            "today_losses": self.today.losses,
+            "today_win_rate": self.today.rate(),
+            "today_pnl": money(self.today.pnl),
+            "h24": self.h24.json(),
+            "d7": self.d7.json(),
+        })
+    }
+}
+
+/// Computes my copied-trading performance per followed wallet across all time, today, 24h, and 7d.
+pub fn wallet_perf_map(c: &Connection, t: i64) -> Result<BTreeMap<String, WalletPerf>> {
+    let all = rounds(c, None)?;
+    let today = beijing_day(t);
+    let from_24h = t.saturating_sub(86_400_000);
+    let from_7d = t.saturating_sub(7 * 86_400_000);
+    let mut map = BTreeMap::<String, WalletPerf>::new();
+    for x in &all {
+        let entry = map.entry(x.leader.clone()).or_default();
+        entry.all.add(x);
+        if x.day() == Some(today) {
+            entry.today.add(x);
+        }
+        let rt = round_time(x);
+        if rt >= from_24h {
+            entry.h24.add(x);
+        }
+        if rt >= from_7d {
+            entry.d7.add(x);
+        }
+    }
+    Ok(map)
+}
+
 /// Each followed account's tally, the best first.
 fn by_leader<'a>(list: impl Iterator<Item = &'a Round>) -> Vec<(String, Tally)> {
     let mut map: BTreeMap<&str, Tally> = BTreeMap::new();
@@ -2441,8 +2566,27 @@ fn round_time(x: &Round) -> i64 {
     x.end.or(x.first_ms).unwrap_or(0)
 }
 
-fn leaderboard(c: &Connection, names: &Names, all: &[Round], t: i64) -> Result<Value> {
+fn followed_hint(c: &Connection, w: &Watchlist) -> Result<std::collections::BTreeSet<String>> {
+    if let Some(list) = crate::follow::stored(c)? {
+        return Ok(list);
+    }
+    let live = db::flag(c, "live")?;
+    Ok(if live {
+        w.live_allowlist.iter().cloned().collect()
+    } else {
+        w.signals()
+    })
+}
+
+fn leaderboard(
+    c: &Connection,
+    w: &Watchlist,
+    names: &Names,
+    all: &[Round],
+    t: i64,
+) -> Result<Value> {
     let bets = crate::follow::last_bets(c)?;
+    let followed = followed_hint(c, w)?;
     let build = |since: Option<i64>| {
         let rows = by_leader(
             all.iter()
@@ -2454,6 +2598,7 @@ fn leaderboard(c: &Connection, names: &Names, all: &[Round], t: i64) -> Result<V
                 let last = bets.get(&a).and_then(crate::follow::LastBet::latest);
                 v["leader"] = json!(a);
                 v["name"] = json!(names.of(&a));
+                v["follow"] = json!(followed.contains(&a));
                 v["last_bet_ms"] = json!(last.map(|(ms, _)| ms));
                 v["last_bet_tracked"] = json!(last.and_then(|(_, tr)| tr));
                 v
@@ -2516,12 +2661,7 @@ pub fn overview_summary(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> 
     } else {
         None
     };
-    let roi_on_spent = if overall_tally.cost > ZERO && overall_tally.settled > 0 {
-        let pct = (overall_tally.pnl as f64 / overall_tally.cost.0 as f64) * 100.0;
-        Some((pct * 10.0).round() / 10.0)
-    } else {
-        None
-    };
+    let roi_on_spent = overall_tally.roi();
     let all_refs = all.iter().collect::<Vec<_>>();
     Ok(json!({
         "today": today_tally.json(),
@@ -2531,23 +2671,24 @@ pub fn overview_summary(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> 
         "unredeemed": short(unredeemed),
         "stats": curve_and_stats(&all_refs),
         "price_bands": price_bands_json(&all_refs),
-        "rankings": leaderboard(c, &names, &all, t)?,
+        "rankings": leaderboard(c, w, &names, &all, t)?,
     }))
 }
 
-/// Telegram `/rank` page: wallet leaderboard over last 24h, 7d, and all time.
+/// Telegram `/rank` page: my copied PnL, win rate, and ROI per wallet over 24h, 7d, and all time.
 pub fn rank_page(c: &Connection, w: &Watchlist, t: i64) -> Result<String> {
     let names = Names::new(&Graph::load(c, w)?);
+    let followed = followed_hint(c, w)?;
     let all = rounds(c, None)?;
-    let mut s = String::from("钱包表现排行（按净盈亏排序）\n");
+    let mut s = String::from("钱包表现排行（我跟各地址的盈亏与胜率，按净盈亏排序）\n");
     if all.is_empty() {
         s.push_str("\n还没有下单的场次。");
         return Ok(s);
     }
     let windows = [
-        ("近 24 小时", Some(t.saturating_sub(86_400_000)), 8usize),
-        ("近 7 天", Some(t.saturating_sub(7 * 86_400_000)), 8usize),
-        ("全部", None, 10usize),
+        ("近 24 小时", Some(t.saturating_sub(86_400_000)), 10usize),
+        ("近 7 天", Some(t.saturating_sub(7 * 86_400_000)), 10usize),
+        ("全部", None, 15usize),
     ];
     for (title, since, limit) in windows {
         let rows = by_leader(
@@ -2560,13 +2701,44 @@ pub fn rank_page(c: &Connection, w: &Watchlist, t: i64) -> Result<String> {
             continue;
         }
         for (idx, (a, tally)) in rows.iter().take(limit).enumerate() {
-            writeln!(s, "{}. {}：{}", idx + 1, names.of(a), tally.line()).ok();
+            let tag = if followed.contains(a) {
+                "[跟单中]"
+            } else {
+                "[已停跟]"
+            };
+            let roi_part = match tally.roi() {
+                Some(r) => format!(
+                    "（花 {} U，ROI {}{r:.1}%）",
+                    short(tally.cost),
+                    if r > 0.0 { "+" } else { "" }
+                ),
+                None if tally.cost > ZERO => format!("（花 {} U）", short(tally.cost)),
+                None => String::new(),
+            };
+            writeln!(
+                s,
+                "{}. {} {tag}：{}{roi_part}",
+                idx + 1,
+                names.of(a),
+                tally.line()
+            )
+            .ok();
         }
         if rows.len() > limit {
             writeln!(s, "…另有 {} 个钱包", rows.len() - limit).ok();
         }
     }
-    s.push_str("\n发送 /wallet 用户名或地址 可查看单个钱包详情。");
+    let copied: std::collections::BTreeSet<&str> = all.iter().map(|x| x.leader.as_str()).collect();
+    let silent = followed
+        .iter()
+        .filter(|a| !copied.contains(a.as_str()))
+        .count();
+    if silent > 0 {
+        writeln!(s, "\n当前跟单中还有 {silent} 个地址暂未产生跟单场次。").ok();
+    }
+    s.push_str(
+        "\n发送 /wallet 用户名或地址 查看单个钱包详情，/list 看完整跟单名单，/unfollow 取消跟单。",
+    );
     Ok(s.trim_end().to_owned())
 }
 
@@ -2725,7 +2897,7 @@ pub fn wallet_page(
     }
     writeln!(
         s,
-        "\n【战绩】\n近 24 小时：{}\n近 7 天：{}\n全部：{}",
+        "\n【战绩】（我跟该钱包的盈亏与胜率）\n近 24 小时：{}\n近 7 天：{}\n全部：{}",
         if t24.rounds == 0 {
             "暂无".to_owned()
         } else {
@@ -2743,6 +2915,24 @@ pub fn wallet_page(
         }
     )
     .ok();
+    if tall.settled > 0 {
+        let mut metrics = vec![];
+        if let Some(roi) = tall.roi() {
+            metrics.push(format!("ROI {}{roi:.1}%", if roi > 0.0 { "+" } else { "" }));
+        }
+        if let Some(w_avg) = tall.avg_win() {
+            metrics.push(format!("均赢 {} U", short(w_avg)));
+        }
+        if let Some(l_avg) = tall.avg_loss() {
+            metrics.push(format!("均亏 {} U", short(l_avg)));
+        }
+        if let Some(pr) = tall.payoff_ratio() {
+            metrics.push(format!("盈亏比 {pr:.2}"));
+        }
+        if !metrics.is_empty() {
+            writeln!(s, "收益质量：{}", metrics.join(" · ")).ok();
+        }
+    }
     if !mine.is_empty() {
         s.push_str("\n【最近场次（新的在上）】");
         for x in mine.iter().rev().take(5) {
@@ -2846,12 +3036,14 @@ pub fn view(
     all.iter().for_each(|x| total.add(x));
     let mut delays = of(day).filter_map(|x| x.delay_ms).collect::<Vec<_>>();
     delays.sort_unstable();
+    let followed = crate::follow::list(c, cfg, w)?;
     let people = |rows: Vec<(String, Tally)>| {
         rows.into_iter()
             .map(|(a, x)| {
                 let mut v = x.json();
                 v["leader"] = json!(a);
                 v["name"] = json!(names.of(&a));
+                v["follow"] = json!(followed.contains(&a));
                 v
             })
             .collect::<Vec<_>>()
@@ -2917,7 +3109,7 @@ pub fn view(
         "day_stats": curve_and_stats(&day_refs),
         "price_bands": price_bands_json(&all_refs),
         "day_price_bands": price_bands_json(&day_refs),
-        "rankings": leaderboard(c, &names, &all, t)?,
+        "rankings": leaderboard(c, w, &names, &all, t)?,
         "fills": f.all, "followed": f.followed,
         "reasons": f.skipped.into_iter().map(|(r, n)| json!({"reason": r, "count": n})).collect::<Vec<_>>(),
         // What holds opening back now, whichever day is shown.

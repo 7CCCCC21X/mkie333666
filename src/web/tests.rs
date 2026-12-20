@@ -1700,5 +1700,27 @@ async fn watch_snapshot_revision_matches_rules_and_overview_exposes_order_split_
     assert_eq!(em.body["emergency"], json!(true));
     assert_eq!(em.body["paused"], json!(true));
     assert!(s.flag("emergency")?);
+
+    // Ended historical frozen markets fold into `ended_locks`, while active ones stay in `sources`.
+    let t = now();
+    db::write(&mut c, |tx| {
+        db::put(
+            tx,
+            "market_meta:5300001",
+            &json!({"id":"5300001","start":t - 600_000,"end":t - 300_000}),
+        )?;
+        db::put(tx, "lock:5300001", &true)?;
+        db::put(
+            tx,
+            "market_meta:5399999",
+            &json!({"id":"5399999","start":t - 60_000,"end":t + 240_000}),
+        )?;
+        db::put(tx, "lock:5399999", &true)?;
+        Ok(())
+    })?;
+    let ov_locks = s.get("/api/overview", Some(TOKEN)).await?;
+    assert_eq!(ov_locks.body["ended_locks"], json!(1));
+    assert!(ov_locks.body["sources"].get("lock:5300001").is_none());
+    assert_eq!(ov_locks.body["sources"]["lock:5399999"], json!(true));
     Ok(())
 }

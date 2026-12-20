@@ -27,11 +27,37 @@ fn load_exit_gaps(c: &Connection) -> Result<BTreeMap<String, crate::engine::Exit
 }
 
 pub fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
+    let t = now();
     let g = Graph::load(c, w)?;
     let live = db::flag(c, "live")?;
     let beat = db::get::<i64>(c, "heartbeat")?;
+    let p = Portfolio::load(c, cfg, t)?;
+    let exit_gaps = load_exit_gaps(c)?;
+    let pending_markets: std::collections::BTreeSet<String> = {
+        let mut q = c.prepare_cached(
+            "SELECT DISTINCT market FROM intents WHERE status IN ('UNKNOWN','PENDING')",
+        )?;
+        q.query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let mut active_meta = std::collections::BTreeSet::<String>::new();
+    let mut has_any_meta = false;
+    {
+        let mut q = c.prepare_cached(
+            "SELECT substr(key,13),value FROM kv WHERE key>'market_meta:' AND key<'market_meta;'",
+        )?;
+        for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (id, raw) = row?;
+            has_any_meta = true;
+            if let Ok(v) = serde_json::from_str::<Value>(&raw)
+                && v["end"].as_i64().is_some_and(|end| end > t)
+            {
+                active_meta.insert(id);
+            }
+        }
+    }
     let mut health = serde_json::Map::new();
-    for (lo, hi) in [("health:", "health;"), ("why:", "why;"), ("lock:", "lock;")] {
+    for (lo, hi) in [("health:", "health;"), ("why:", "why;")] {
         let mut q = c.prepare_cached("SELECT key,value FROM kv WHERE key>?1 AND key<?2")?;
         for row in q.query_map([lo, hi], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -40,8 +66,35 @@ pub fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
             health.insert(key, serde_json::from_str(&v)?);
         }
     }
+    // Keep active frozen markets (still running, open position, or unresolved order) in `sources`;
+    // fold already-ended historical locks into `ended_locks` so they never alarm the console header.
+    let mut ended_locks = 0usize;
+    {
+        let mut q =
+            c.prepare_cached("SELECT key,value FROM kv WHERE key>'lock:' AND key<'lock;'")?;
+        for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (key, raw) = row?;
+            let val: Value = serde_json::from_str(&raw)?;
+            if val != Value::Bool(true) {
+                continue;
+            }
+            let id = key.strip_prefix("lock:").unwrap_or_default();
+            let has_open = p.positions.get(id).is_some_and(|x| x.qty > ZERO);
+            let has_pending = pending_markets.contains(id);
+            let has_winner = db::get::<Value>(c, &format!("winner:{id}"))?.is_some();
+            let still_matters = has_open
+                || has_pending
+                || active_meta.contains(id)
+                || (!has_any_meta && !has_winner);
+            if still_matters {
+                health.insert(key, val);
+            } else {
+                ended_locks += 1;
+            }
+        }
+    }
     // Outages that ended before they were alerted, counted for today only.
-    let today = beijing_day(now());
+    let today = beijing_day(t);
     let mut q = c.prepare_cached("SELECT key,value FROM kv WHERE key>'brief:' AND key<'brief;'")?;
     for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
         let (key, v) = row?;
@@ -50,9 +103,6 @@ pub fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
             health.insert(key, brief["count"].clone());
         }
     }
-    let t = now();
-    let p = Portfolio::load(c, cfg, t)?;
-    let exit_gaps = load_exit_gaps(c)?;
     let cash_dirty = db::flag(c, "cash_dirty")?;
     let exec_cash_val = db::get::<Value>(c, "execution_cash")?;
     let available_cash = if live {
@@ -77,6 +127,7 @@ pub fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
         "pending":db::pending(c,None)?,"portfolio":p,"exit_gaps":exit_gaps,
         "telegram":if db::get::<Vec<i64>>(c,"routes")?.is_some_and(|v|!v.is_empty()){"enabled"}else{"preview"},
         "delivery":db::notifications(c)?,"metrics":db::metrics(c,false)?,"sources":health,
+        "ended_locks":ended_locks,
         "ws_degraded":db::get::<Value>(c,"ws_degraded")?,
     }))
 }

@@ -31,7 +31,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 3
-      start_period: 5s
+      start_period: 60s
   # Optional paper web console, started by name: docker compose --profile web up -d web.
   # Published on this host's loopback only.
   web:
@@ -102,7 +102,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 3
-      start_period: 5s
+      start_period: 60s
   # Live web console, only when started by name: sudo bash live.sh web
   # The same image as live, reading and pausing the live ledger. It never gets the key:
   # of /etc/predict-live only the risk file is mounted, which the live settings need.

@@ -480,6 +480,9 @@
         items.push(h('li', null, chip('warning', 'WSS ' + host + ' 异常（其余节点仍在运行）：' + why)));
       }
     }
+    if (Number(o.ended_locks) > 0) {
+      items.push(h('li', null, h('span', { class: 'chip plain', text: '已结束市场历史冻结 ' + num(o.ended_locks, 0) + ' 个（不影响新市场）' })));
+    }
     if (!items.length) {
       items.push(h('li', { class: 'muted', text: o.feed === 'network' ? '数据源尚未报告状态' : '离线模式，没有连接外部数据源' }));
     }

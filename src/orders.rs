@@ -27,7 +27,8 @@ pub struct Quote {
     pub impact: String,
     pub full: bool,
 }
-/// For a buy, budget is cash. For a sell, it is strategy-owned net shares.
+/// For a buy, budget is cash (optionally capped at `max_shares` for TargetShares mode).
+/// For a sell, budget is strategy-owned net shares.
 /// All fee estimates are rounded against the strategy independently at each level.
 pub fn quote(
     m: &Market,
@@ -36,6 +37,19 @@ pub fn quote(
     side: Side,
     budget: Amount,
     limit: Amount,
+) -> Result<Quote> {
+    quote_capped(m, b, dir, side, budget, limit, None)
+}
+
+/// Like `quote`, optionally capping buy fill quantity at `max_shares` (TargetShares sizing mode).
+pub fn quote_capped(
+    m: &Market,
+    b: &Book,
+    dir: Direction,
+    side: Side,
+    budget: Amount,
+    limit: Amount,
+    max_shares: Option<Amount>,
 ) -> Result<Quote> {
     let levels = b.levels(dir, side)?;
     let mut q = Quote::default();
@@ -46,12 +60,16 @@ pub fn quote(
         if (buy && price > limit) || (!buy && price < limit) {
             break;
         }
-        let take = if buy {
+        let mut take = if buy {
             budget.minus(q.cash)?.ratio(ONE, price)?
         } else {
             budget.minus(q.qty)?
         }
         .min(size);
+        if buy && let Some(cap) = max_shares {
+            let rem_shares = cap.saturating_sub(q.qty);
+            take = take.min(rem_shares);
+        }
         if take == ZERO {
             break;
         }
@@ -101,7 +119,7 @@ pub fn quote(
         q.avg = q.cash.ratio(ONE, q.qty)?;
         q.impact = q.avg.diff(best);
         q.full = if side == Side::Buy {
-            q.cash == budget
+            q.cash == budget || max_shares.is_some_and(|cap| cap > ZERO && q.qty >= cap)
         } else {
             q.qty == budget
         };
@@ -152,6 +170,43 @@ pub struct Position {
     pub leg_cost: Amount,
     #[serde(default)]
     pub leg_proceeds: Amount,
+    /// Legacy CTF buy fees paid in outcome shares on the active leg (upper bound on verifiable fee rebates).
+    #[serde(default, skip_serializing_if = "is_zero_amount")]
+    pub buy_fee_shares: Amount,
+    /// Verifiable fee-rebate shares credited on the active leg from the execution wallet's first post-fill snapshot.
+    #[serde(default, skip_serializing_if = "is_zero_amount")]
+    pub rebate_shares: Amount,
+    /// Block height of the legacy CTF BUY fill that opened/added to this leg (never bumped by SELLs or polls).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub buy_proof_height: u64,
+    /// Highest `buy_proof_height` already checked for a same-block fee rebate on this leg, preventing later
+    /// manual buys or post-sell snapshots from ever being misattributed as fee rebates.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub rebate_checked_height: u64,
+    /// Pre-existing manual shares on the execution wallet captured before our BUY order was submitted,
+    /// subtracted when computing post-fill surplus so manual holdings are never absorbed into strategy qty.
+    #[serde(default, skip_serializing_if = "is_zero_amount")]
+    pub pre_buy_shares: Amount,
+}
+fn is_zero_amount(a: &Amount) -> bool {
+    *a == ZERO
+}
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+/// Persisted per-market verifiable legacy taker fee-rebate shares by direction (`kv["rebate:{market}"]`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FeeRebateSummary {
+    #[serde(default)]
+    pub up: Amount,
+    #[serde(default)]
+    pub down: Amount,
+    #[serde(default)]
+    pub total: Amount,
+    #[serde(default)]
+    pub height: u64,
+    #[serde(default)]
+    pub time: i64,
 }
 impl Position {
     /// Worst-case remaining round loss exposure for this open position: total cost of the
@@ -704,6 +759,21 @@ pub struct Intent {
     /// Conservative USDT fee hold reserved on Predict v2 BUY intents (`predict_max_fee`).
     #[serde(default)]
     pub fee_hold: Amount,
+    /// Optional human-readable sizing summary (e.g. "按目标金额 10%" / "固定 50 U") for receipts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sizing: Option<String>,
+    /// Target's triggering buy cash amount (USDT), for copy-ratio receipt transparency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_cash: Option<Amount>,
+    /// True when dynamic partial-depth shrinking reduced this order's budget to available depth.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shrunk: bool,
+    /// Milliseconds waited in orderbook limit-wait before book recovered and order was submitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waited_ms: Option<i64>,
+    /// Pre-existing manual shares held by the execution wallet on `dir` before BUY submission.
+    #[serde(default, skip_serializing_if = "is_zero_amount")]
+    pub pre_buy_shares: Amount,
 }
 impl Intent {
     pub fn plan(
@@ -736,6 +806,11 @@ impl Intent {
             shares: None,
             fee_in_cash: f.fee_in_cash || f.side == Side::Sell,
             fee_hold: ZERO,
+            sizing: None,
+            target_cash: None,
+            shrunk: false,
+            waited_ms: None,
+            pre_buy_shares: ZERO,
         }
     }
     pub fn receipt(&self) -> Receipt {
@@ -916,6 +991,11 @@ pub fn reconcile(
                         seq: 0,
                         leg_cost: ZERO,
                         leg_proceeds: ZERO,
+                        buy_fee_shares: ZERO,
+                        rebate_shares: ZERO,
+                        buy_proof_height: 0,
+                        rebate_checked_height: 0,
+                        pre_buy_shares: ZERO,
                     });
                 ensure!(p.leader == intent.leader, "跟随账号不匹配");
                 if prev.qty == ZERO {
@@ -925,12 +1005,26 @@ pub fn reconcile(
                     p.sold = false;
                     p.leg_cost = ZERO;
                     p.leg_proceeds = ZERO;
+                    p.buy_fee_shares = ZERO;
+                    p.rebate_shares = ZERO;
+                    p.buy_proof_height = 0;
+                    p.rebate_checked_height = 0;
+                    p.pre_buy_shares = intent.pre_buy_shares;
                 }
                 ensure!(p.dir == intent.dir, "不能混合不同方向的持仓");
                 p.qty = p.qty.plus(net_shares)?;
                 p.basis = p.basis.plus(total_cash)?;
                 p.spent = p.spent.plus(total_cash)?;
                 p.leg_cost = p.leg_cost.plus(total_cash)?;
+                if !intent.fee_in_cash && fee > ZERO {
+                    p.buy_fee_shares = p.buy_fee_shares.plus(fee)?;
+                    if let Some(bh) =
+                        db::get::<u64>(c, &format!("buy_proof_height:{}", intent.market))?
+                        && bh > 0
+                    {
+                        p.buy_proof_height = p.buy_proof_height.max(bh);
+                    }
+                }
                 p.seq = intent.seq;
                 if live {
                     if already_in_wallet {
@@ -1025,6 +1119,11 @@ pub fn reconcile(
                 pos.leg_cost = ZERO;
                 pos.leg_proceeds = ZERO;
             }
+            pos.buy_fee_shares = ZERO;
+            pos.rebate_shares = ZERO;
+            pos.buy_proof_height = 0;
+            pos.rebate_checked_height = 0;
+            pos.pre_buy_shares = ZERO;
             c.execute(
                 "DELETE FROM kv WHERE key IN (?1,?2)",
                 params![
@@ -1087,6 +1186,133 @@ pub fn reconcile(
     }
     Ok(delta)
 }
+
+/// Verifies and attributes a same-block legacy taker fee rebate (shares transferred back by the
+/// venue alongside a legacy CTF BUY match, e.g. 10% of the recorded share fee) to the strategy
+/// position, strictly refusing unverified, pre-existing, post-sell, or later-block manual shares.
+///
+/// Safety invariants:
+/// 1. Only runs when the market has no pending/unknown orders, `!pos.sold`, `pos.buy_proof_height > 0`,
+///    and `snapshot_height >= pos.buy_proof_height`.
+/// 2. Runs at most once per `pos.buy_proof_height` (`pos.rebate_checked_height < pos.buy_proof_height`):
+///    subsequent SELLs, failed polls, or later-block manual buys never re-open this window.
+/// 3. Subtracts `pos.pre_buy_shares` (captured before BUY submission) so pre-existing manual shares
+///    on the execution wallet are never absorbed into strategy `qty` or sold by the bot.
+/// 4. Strictly bounded by `pos.buy_fee_shares - pos.rebate_shares` (zero for Predict v2 buys or
+///    zero-fee buys): any surplus exceeding the recorded legacy share fee is rejected and audited
+///    as `extra_shares_unattributed` without touching `pos.qty`.
+pub fn reconcile_fee_rebate_in(
+    c: &Connection,
+    p: &mut Portfolio,
+    market: &str,
+    dir: Direction,
+    actual: Amount,
+    snapshot_height: u64,
+    time: i64,
+) -> Result<Amount> {
+    if db::pending(c, Some(market))? {
+        return Ok(ZERO);
+    }
+    let Some(pos) = p.positions.get_mut(market) else {
+        return Ok(ZERO);
+    };
+    let buy_height = pos.buy_proof_height;
+    if pos.sold
+        || pos.dir != dir
+        || pos.qty < MIN_SHARES
+        || buy_height == 0
+        || snapshot_height < buy_height
+        || pos.rebate_checked_height >= buy_height
+    {
+        return Ok(ZERO);
+    }
+    let expected_total = pos.qty.plus(pos.pre_buy_shares)?;
+    let extra = actual.saturating_sub(expected_total);
+    let max_rebate = pos.buy_fee_shares.saturating_sub(pos.rebate_shares);
+    if extra == ZERO {
+        pos.rebate_checked_height = buy_height;
+        p.save(c)?;
+        return Ok(ZERO);
+    }
+    if max_rebate == ZERO || extra > max_rebate {
+        let ledger_qty = pos.qty;
+        let pre_buy = pos.pre_buy_shares;
+        pos.rebate_checked_height = buy_height;
+        p.save(c)?;
+        db::audit(
+            c,
+            "extra_shares_unattributed",
+            json!({
+                "market": market,
+                "dir": dir,
+                "ledger": ledger_qty,
+                "pre_buy_shares": pre_buy,
+                "actual": actual,
+                "extra": extra,
+                "max_rebate": max_rebate,
+                "height": snapshot_height,
+            }),
+        )?;
+        return Ok(ZERO);
+    }
+    let qty_before = pos.qty;
+    let sold = pos.sold;
+    pos.qty = pos.qty.plus(extra)?;
+    pos.rebate_shares = pos.rebate_shares.plus(extra)?;
+    pos.rebate_checked_height = buy_height;
+    let qty_after = pos.qty;
+    let buy_fee = pos.buy_fee_shares;
+    let total_rebate = pos.rebate_shares;
+    p.save(c)?;
+    if !sold {
+        for prefix in ["goal", "ideal_goal"] {
+            let k = format!("{prefix}:{market}:{dir}");
+            if let Some(prev_goal) = db::get::<Amount>(c, &k)? {
+                db::put(c, &k, &prev_goal.plus(extra)?)?;
+            }
+        }
+    }
+    let rkey = format!("rebate:{market}");
+    let mut summary = db::get::<FeeRebateSummary>(c, &rkey)?.unwrap_or_default();
+    match dir {
+        Direction::U => summary.up = summary.up.plus(extra)?,
+        Direction::D => summary.down = summary.down.plus(extra)?,
+    }
+    summary.total = summary.total.plus(extra)?;
+    summary.height = snapshot_height;
+    summary.time = time;
+    db::put(c, &rkey, &summary)?;
+    db::audit(
+        c,
+        "fee_rebate",
+        json!({
+            "market": market,
+            "dir": dir,
+            "extra": extra,
+            "buy_fee": buy_fee,
+            "total_rebate": total_rebate,
+            "qty_before": qty_before,
+            "qty_after": qty_after,
+            "height": snapshot_height,
+        }),
+    )?;
+    Ok(extra)
+}
+
+/// Standalone wrapper around `reconcile_fee_rebate_in` that loads the current portfolio.
+pub fn reconcile_fee_rebate(
+    c: &Connection,
+    cfg: &Config,
+    market: &str,
+    dir: Direction,
+    actual: Amount,
+    snapshot_height: u64,
+    time: i64,
+) -> Result<Amount> {
+    let mut p = Portfolio::load(c, cfg, time)?;
+    reconcile_fee_rebate_in(c, &mut p, market, dir, actual, snapshot_height, time)
+}
+
 pub fn settle(
     c: &Connection,
     cfg: &Config,
@@ -1124,6 +1350,11 @@ pub fn settle(
         pos.basis = ZERO;
         pos.leg_cost = ZERO;
         pos.leg_proceeds = ZERO;
+        pos.buy_fee_shares = ZERO;
+        pos.rebate_shares = ZERO;
+        pos.buy_proof_height = 0;
+        pos.rebate_checked_height = 0;
+        pos.pre_buy_shares = ZERO;
         let has_other_open = p.positions.values().any(|x| x.qty >= MIN_SHARES);
         if live {
             p.realize_loss_only(basis, paid)?;

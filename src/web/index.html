@@ -133,7 +133,12 @@
             </div>
             <div class="field-row">
               <label for="f-mode">下单方式</label>
-              <span class="field"><select id="f-mode"><option value="fixed">每单固定金额</option><option value="ratio">按目标买入额的比例</option></select></span>
+              <span class="field"><select id="f-mode">
+                <option value="fixed">每单固定金额</option>
+                <option value="target_cash">按目标买入金额比例</option>
+                <option value="target_shares">按目标成交份额比例</option>
+                <option value="balance">按自身可用余额比例</option>
+              </select></span>
             </div>
             <div class="field-row" id="row-fixed">
               <label for="f-fixed">每单金额</label>
@@ -142,11 +147,16 @@
             <div class="field-row" id="row-ratio" hidden>
               <label for="f-ratio">比例</label>
               <span class="field"><input id="f-ratio" inputmode="decimal" spellcheck="false" aria-describedby="h-ratio"></span>
-              <span class="hint" id="h-ratio">例如 0.1（10%）：目标买 500 U 时跟 50 U，不超过单笔上限</span>
+              <span class="hint" id="h-ratio">例如 0.1（10%）：目标金额/目标份额/可用余额 × 比例，且不超过单笔上限</span>
             </div>
             <div class="field-row">
               <label for="f-max-order">单笔上限</label>
               <span class="field"><input id="f-max-order" inputmode="decimal" spellcheck="false"><span class="unit">U</span></span>
+            </div>
+            <div class="field-row">
+              <label for="f-max-balance-pct">单笔余额占比上限</label>
+              <span class="field"><input id="f-max-balance-pct" inputmode="decimal" spellcheck="false" aria-describedby="h-max-balance-pct"></span>
+              <span class="hint" id="h-max-balance-pct">0 为关闭；例如 0.1 表示单笔最多用可用余额的 10%（与单笔上限取更小值）</span>
             </div>
             <div class="field-row">
               <label for="f-max-market">每期累计买入</label>
@@ -166,6 +176,26 @@
               <label for="f-max-price">最高买价</label>
               <span class="field"><input id="f-max-price" inputmode="decimal" spellcheck="false" aria-describedby="h-max-price"></span>
               <span class="hint" id="h-max-price">0 到 1 之间（例如 0.85），限制高价低赔率追单</span>
+            </div>
+            <div class="field-row">
+              <label for="f-max-chase-pct">相对追价上限</label>
+              <span class="field"><input id="f-max-chase-pct" inputmode="decimal" spellcheck="false" aria-describedby="h-max-chase-pct"></span>
+              <span class="hint" id="h-max-chase-pct">0 为关闭；例如 0.2 表示低价档追价不超过目标均价 +20%（且不超过固定追价）</span>
+            </div>
+            <div class="field-row">
+              <label for="f-dynamic-shrink">盘口不足动态缩单</label>
+              <span class="field"><select id="f-dynamic-shrink"><option value="off">关闭（必须全额凑齐）</option><option value="on">开启（深度略少时缩单一次成交）</option></select></span>
+              <span class="hint">例如预算 50 U、限价内可买 49.98 U 时自动缩单一次买入，绝不拆单追买</span>
+            </div>
+            <div class="field-row" id="row-min-fill-ratio" hidden>
+              <label for="f-min-fill-ratio">缩单最低比例</label>
+              <span class="field"><input id="f-min-fill-ratio" inputmode="decimal" spellcheck="false" aria-describedby="h-min-fill-ratio"></span>
+              <span class="hint" id="h-min-fill-ratio">0.5 到 1 之间（默认 0.95，即至少凑齐 95% 才缩单买入）</span>
+            </div>
+            <div class="field-row">
+              <label for="f-limit-wait-ms">限价回落短等</label>
+              <span class="field"><input id="f-limit-wait-ms" inputmode="numeric" spellcheck="false" aria-describedby="h-limit-wait-ms"><span class="unit">毫秒</span></span>
+              <span class="hint" id="h-limit-wait-ms">0 为关闭；建议测试 100–500（最大 2000），仅在卖价略高/深度不足时按盘口推送触发，不重复下单</span>
             </div>
             <div class="field-row">
               <label for="f-trigger-mode">触发模式</label>

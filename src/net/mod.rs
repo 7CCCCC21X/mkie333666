@@ -841,13 +841,38 @@ impl Network {
         }
         self.read_loop().await
     }
+    async fn wait_expiry_loop(&self) -> Result<()> {
+        let wake = self.engine.wait_notify();
+        // Reload & expire any orphaned `kv["pending_waits"]` persisted before a restart/crash.
+        self.engine.mark_waits_dirty();
+        loop {
+            let Some(deadline) = self.engine.next_wait_deadline() else {
+                wake.notified().await;
+                continue;
+            };
+            let delay_ms = deadline.saturating_sub(now()).max(0) as u64;
+            if delay_ms > 0 {
+                tokio::select! {
+                    _ = wake.notified() => continue,
+                    _ = sleep(Duration::from_millis(delay_ms.saturating_add(2))) => {}
+                }
+            }
+            let engine = Arc::clone(&self.engine);
+            if let Err(e) = self.db.urgent(move |c| engine.expire_waits(c, now())).await {
+                eprintln!("限价回落超时清理失败：{e:#}");
+                self.engine.mark_waits_dirty();
+                sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
     async fn read_loop(&self) -> Result<()> {
         tokio::try_join!(
             self.sync_loop(),
             self.chain_race_loop(),
             self.mark_loop(),
             self.positions_loop(),
-            self.predict_loop()
+            self.predict_loop(),
+            self.wait_expiry_loop()
         )?;
         Ok(())
     }

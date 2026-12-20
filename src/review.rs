@@ -66,6 +66,8 @@ pub struct Round {
     pub fee: Amount,
     /// USDT paid as the fee on PREDICT v2 buys. `cost` already includes it.
     pub fee_cash: Amount,
+    /// Verifiable legacy taker fee-rebate shares credited on-chain for this round.
+    pub rebate: Amount,
 }
 impl Round {
     /// What the round made, in wei of USDT, negative for a loss. Once its payout is known.
@@ -103,6 +105,7 @@ impl Round {
             "buys": self.buys, "sells": self.sells,
             "cost": short(self.cost), "bought": short(self.bought), "sold": short(self.sold),
             "proceeds": short(self.proceeds), "payout": self.payout.map(short),
+            "rebate": short(self.rebate),
             "pnl": self.pnl().filter(|_| !self.open).map(money),
             "price": self.price.map(price), "leader_price": price(self.leader_price),
             "delay_ms": self.delay_ms, "open": self.open, "state": self.state(),
@@ -136,8 +139,10 @@ fn side(d: Direction) -> usize {
 /// A round while its orders are read.
 struct Scan {
     x: Round,
-    /// Shares held per direction, net of fees.
-    held: [Amount; 2],
+    /// Net shares bought per direction (after legacy buy fee, before rebates/sells).
+    bought_net: [Amount; 2],
+    /// Shares sold per direction.
+    sold_dir: [Amount; 2],
     /// Cost and gross shares of the first direction's buys.
     entry: (Amount, Amount),
 }
@@ -168,6 +173,21 @@ fn load_metas(c: &Connection) -> Result<MarketMetas> {
         let (id, raw) = row?;
         if let Ok(v) = serde_json::from_str::<Value>(&raw) {
             out.insert(id, (v["start"].as_i64(), v["end"].as_i64()));
+        }
+    }
+    Ok(out)
+}
+
+/// Loads all saved verifiable legacy taker fee rebates in one prefix scan.
+fn load_rebates(c: &Connection) -> Result<HashMap<String, crate::orders::FeeRebateSummary>> {
+    let mut out = HashMap::new();
+    let mut q = c.prepare_cached(
+        "SELECT substr(key,8),value FROM kv WHERE key>'rebate:' AND key<'rebate;'",
+    )?;
+    for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (id, raw) = row?;
+        if let Ok(summary) = serde_json::from_str::<crate::orders::FeeRebateSummary>(&raw) {
+            out.insert(id, summary);
         }
     }
     Ok(out)
@@ -221,8 +241,10 @@ pub fn rounds(c: &Connection, market: Option<&str>) -> Result<Vec<Round>> {
                         reversed: false,
                         fee: ZERO,
                         fee_cash: ZERO,
+                        rebate: ZERO,
                     },
-                    held: [ZERO; 2],
+                    bought_net: [ZERO; 2],
+                    sold_dir: [ZERO; 2],
                     entry: (ZERO, ZERO),
                 });
                 at.insert(i.market.clone(), found.len() - 1);
@@ -235,7 +257,7 @@ pub fn rounds(c: &Connection, market: Option<&str>) -> Result<Vec<Round>> {
         if f.qty == ZERO {
             continue;
         }
-        let held = &mut s.held[side(i.dir)];
+        let d_idx = side(i.dir);
         match i.side {
             Side::Buy => {
                 s.x.buys += 1;
@@ -243,11 +265,12 @@ pub fn rounds(c: &Connection, market: Option<&str>) -> Result<Vec<Round>> {
                     // PREDICT v2 charges buyer fees in USDT on top of quote cash; full shares are credited.
                     s.x.cost = s.x.cost.plus(f.cash)?.plus(f.fee_asset)?;
                     s.x.fee_cash = s.x.fee_cash.plus(f.fee_asset)?;
-                    *held = held.plus(f.qty)?;
+                    s.bought_net[d_idx] = s.bought_net[d_idx].plus(f.qty)?;
                 } else {
                     s.x.cost = s.x.cost.plus(f.cash)?;
                     s.x.fee = s.x.fee.plus(f.fee_asset)?;
-                    *held = held.plus(f.qty.saturating_sub(f.fee_asset))?;
+                    s.bought_net[d_idx] =
+                        s.bought_net[d_idx].plus(f.qty.saturating_sub(f.fee_asset))?;
                 }
                 s.x.bought = s.x.bought.plus(f.qty)?;
                 if i.dir == s.x.dir {
@@ -260,17 +283,43 @@ pub fn rounds(c: &Connection, market: Option<&str>) -> Result<Vec<Round>> {
                 s.x.sells += 1;
                 s.x.sold = s.x.sold.plus(f.qty)?;
                 s.x.proceeds = s.x.proceeds.plus(f.cash.saturating_sub(f.fee_asset))?;
-                *held = held.saturating_sub(f.qty);
+                s.sold_dir[d_idx] = s.sold_dir[d_idx].plus(f.qty)?;
             }
         }
     }
-    let (winners, metas) = if market.is_none() && found.len() > 1 {
-        (Some(load_winners(c)?), Some(load_metas(c)?))
+    let (winners, metas, rebates) = if market.is_none() && found.len() > 1 {
+        (
+            Some(load_winners(c)?),
+            Some(load_metas(c)?),
+            Some(load_rebates(c)?),
+        )
     } else {
-        (None, None)
+        (None, None, None)
     };
     let mut out = Vec::with_capacity(found.len());
-    for Scan { mut x, held, entry } in found {
+    for Scan {
+        mut x,
+        bought_net,
+        sold_dir,
+        entry,
+    } in found
+    {
+        let rebate = match &rebates {
+            Some(map) => map.get(&x.market).cloned(),
+            None => db::get::<crate::orders::FeeRebateSummary>(c, &format!("rebate:{}", x.market))?,
+        };
+        let mut held = bought_net;
+        if let Some(rb) = rebate {
+            if rb.up > ZERO {
+                held[0] = held[0].plus(rb.up)?;
+            }
+            if rb.down > ZERO {
+                held[1] = held[1].plus(rb.down)?;
+            }
+            x.rebate = rb.total;
+        }
+        held[0] = held[0].saturating_sub(sold_dir[0]);
+        held[1] = held[1].saturating_sub(sold_dir[1]);
         x.winner = match &winners {
             Some(map) => map.get(&x.market).copied(),
             None => db::get::<Direction>(c, &format!("winner:{}", x.market))?,
@@ -341,21 +390,20 @@ pub fn text(x: &Round, name: &str) -> String {
         s.push_str("，之后反手");
     }
     if let Some(ours) = x.price {
-        // A gap under a tenth of a cent reads as none.
-        let gap = match ours.cmp(&x.leader_price) {
-            Ordering::Greater => Some(("贵", ours.saturating_sub(x.leader_price))),
-            Ordering::Less => Some(("便宜", x.leader_price.saturating_sub(ours))),
-            Ordering::Equal => None,
-        }
-        .map(|(word, d)| (word, price(d)))
-        .filter(|(_, d)| d != "0")
-        .map(|(word, d)| format!("，{word} {d}"))
-        .unwrap_or_default();
+        // Round both prices half-up to the venue's 3-decimal tick and derive the shown gap
+        // from those rounded ticks so displayed prices and gap always reconcile cleanly.
+        let ours_m = crate::units::round_milli(ours);
+        let leader_m = crate::units::round_milli(x.leader_price);
+        let gap = match ours_m.cmp(&leader_m) {
+            Ordering::Greater => format!("，贵 {}", crate::units::format_milli(ours_m - leader_m)),
+            Ordering::Less => format!("，便宜 {}", crate::units::format_milli(leader_m - ours_m)),
+            Ordering::Equal => String::new(),
+        };
         write!(
             s,
             "，对方均价 {}，我们 {}{gap}",
-            price(x.leader_price),
-            price(ours)
+            crate::units::format_milli(leader_m),
+            crate::units::format_milli(ours_m)
         )
         .ok();
     }
@@ -365,7 +413,13 @@ pub fn text(x: &Round, name: &str) -> String {
     write!(s, "\n买入 {} 份，花 {} U", short(x.bought), short(x.cost)).ok();
     // LEGACY keeps buy fees in shares; PREDICT v2 charges buy fees in USDT.
     if let Some(fee) = Some(short(x.fee)).filter(|f| f != "0") {
-        write!(s, "，手续费 {fee} 份").ok();
+        if let Some(reb) = Some(short(x.rebate)).filter(|r| r != "0") {
+            write!(s, "，手续费 {fee} 份（返还 {reb} 份）").ok();
+        } else {
+            write!(s, "，手续费 {fee} 份").ok();
+        }
+    } else if let Some(reb) = Some(short(x.rebate)).filter(|r| r != "0") {
+        write!(s, "，返还手续费 {reb} 份").ok();
     }
     if let Some(fee_u) = Some(short(x.fee_cash)).filter(|f| f != "0") {
         write!(s, "，手续费 {fee_u} U").ok();
@@ -766,6 +820,7 @@ fn short_skip_reason(raw: &str, cfg: &Config) -> String {
         "钱包连亏冷却中" => "连亏冷却中".into(),
         "单钱包日亏损已满" => "单钱包日亏损已满".into(),
         "目标双边持仓" => "目标同时持有涨和跌".into(),
+        "等待期间目标已减仓" => "等待回落期间目标已卖出".into(),
         "集群去重或反手次数已满" => "本场已有仓或反手已满".into(),
         "临近收盘" => format!("离收盘不到 {} 秒", cfg.cutoff / 1000),
         "买入信号过期" => "买入信号过期".into(),
@@ -2706,13 +2761,15 @@ impl StatsStamp {
              WHERE key IN ('pause','emergency','reorg','live','risk','follow',
                            'muted_accounts','watch_graph','execution_cash','cash_dirty','funds_ready',
                            'wallet_ready','streak_state','wallet_rules','unredeemed_pending',
-                           'unredeemed_ref_cash','live_cash_baseline','monitor_tier_cfg')
+                           'unredeemed_ref_cash','live_cash_baseline','monitor_tier_cfg',
+                           'pending_waits')
                 OR (key>='last_bet_' AND key<'last_bet`')
                 OR (key>'activity_status:' AND key<'activity_status;')
                 OR (key>'wallet_mon:' AND key<'wallet_mon;')
                 OR (key>'other_day:' AND key<'other_day;')
                 OR (key>'predict_exists:' AND key<'predict_exists;')
                 OR (key>'unredeemed:' AND key<'unredeemed;')
+                OR (key>'rebate:' AND key<'rebate;')
                 OR (key>'health:' AND key<'health;')
              ORDER BY key",
         )?;

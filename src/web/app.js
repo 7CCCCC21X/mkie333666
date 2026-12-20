@@ -760,7 +760,12 @@
     const rv = Number(r.ratio);
     if (rv > 0) {
       const pct = norm((rv * 100).toFixed(4));
-      return '按目标买入额比例 ' + r.ratio + '（' + pct + '%），不超过单笔上限';
+      const modeLabel = r.sizingMode === 'target_shares'
+        ? '按目标成交份额比例'
+        : r.sizingMode === 'balance'
+          ? '按自身可用余额比例'
+          : '按目标买入额比例';
+      return modeLabel + ' ' + r.ratio + '（' + pct + '%），不超过单笔上限';
     }
     return '固定 ' + usd(r.fixed);
   };
@@ -785,25 +790,41 @@
     const triggerCell = L.instant_follow
       ? [chip('good', '即时跟单'), ' 跳过 ' + num(L.window_ms / 1000, 1) + ' 秒满 ' + usd(L.trigger) + ' 门槛' + confirmNote]
       : '单账号 ' + num(L.window_ms / 1000, 1) + ' 秒内主动买入累计 ' + usd(L.trigger);
+    const balPct = Number(L.max_balance_pct || 0);
+    const chasePct = Number(L.max_chase_pct || 0);
+    const maxOrderExtra = balPct > 0 ? '（且 ≤ 余额 ' + norm((balPct * 100).toFixed(2)) + '%）' : '';
+    const chaseExtra = chasePct > 0 ? '，相对上限 +' + norm((chasePct * 100).toFixed(2)) + '%' : '';
+    const execParts = [];
+    if (L.dynamic_shrink) {
+      execParts.push('动态缩单（≥ ' + norm((Number(L.min_fill_ratio || 0.95) * 100).toFixed(2)) + '%）');
+    } else {
+      execParts.push('缩单关闭');
+    }
+    if (Number(L.limit_wait_ms || 0) > 0) {
+      execParts.push('限价短等 ' + L.limit_wait_ms + ' ms');
+    } else {
+      execParts.push('限价短等关闭');
+    }
     const pairs = [
       o.live
         ? ['可用资金', '执行钱包全部可用（' + usd(o.execution_cash) + '，自动同步）']
         : ['策略本金', [usd(L.cash), was(!differs('capital'), usd(F.capital))]],
       ['下单金额', [sizeText(R), was(sizeText(R) === sizeText(F), sizeText(F))]],
-      ['单笔上限', [usd(L.max_order), was(!differs('maxOrder'), usd(F.maxOrder))]],
+      ['单笔上限', [usd(L.max_order) + maxOrderExtra, was(!differs('maxOrder'), usd(F.maxOrder))]],
       ['每期累计买入', [usd(L.max_market), was(!differs('maxMarket'), usd(F.maxMarket))]],
       ['同时持仓市场', [L.max_markets + ' 个', was(R.maxMarkets === F.maxMarkets, F.maxMarkets + ' 个')]],
       ['亏损与持仓成本上限', [usd(L.loss) + '（北京时间当日）', was(!differs('loss'), usd(F.loss))]],
       ['触发', triggerCell],
       ['同向确认', L.confirmations + ' 个账号'],
-      ['追价与最高买价', '追价 ' + num(L.chase, 4) + '，最高 ' + num(L.max_price, 4)],
+      ['追价与最高买价', '追价 ' + num(L.chase, 4) + chaseExtra + '，最高 ' + num(L.max_price, 4)],
+      ['盘口缩单与短等', execParts.join(' · ')],
       ['连亏保护', streakParts.length ? streakParts.join('；') : '未开启（可在下方修改）'],
       ['收盘前停止开仓', num(L.cutoff_ms / 1000, 1) + ' 秒'],
     ];
     kv('limits', pairs);
     const restart = o.live ? '改风控文件后执行 sudo bash live.sh start' : '改 config.json 后重启模拟盘';
     $('limits-note').textContent = L.editable
-      ? '金额风控、即时跟单开关、最高买价、触发门槛/窗口和连亏保护均可在线调整（也支持 Telegram 私信发 /ratio、/fixed、/instant），保存后从下一笔决策起生效。其余几项' + restart + '。在服务器上改了' + file + '里这些项中的任何一项再重启，全部以文件为准。'
+      ? '金额风控、比例模式、余额占比上限、相对追价上限、动态缩单、限价短等、即时跟单和连亏保护均可在线调整（也支持 Telegram 私信发 /ratio、/fixed、/instant、/cap、/shrink、/wait），保存后从下一笔决策起生效。其余几项' + restart + '。在服务器上改了' + file + '里这些项中的任何一项再重启，全部以文件为准。'
       : '机器人换上新版本后，才能在这里在线调整风控参数（' + (o.live ? '实盘：sudo bash live.sh start' : '重启模拟盘') + '）。';
     const editing = !$('limits-form').hidden;
     $('limits-edit').hidden = !L.editable || editing;
@@ -832,10 +853,14 @@
     $('limits-error').hidden = !text;
   }
   function showMode() {
-    const ratio = $('f-mode').value === 'ratio';
+    const mode = $('f-mode').value;
+    const ratio = mode !== 'fixed';
     $('row-fixed').hidden = ratio;
     $('row-ratio').hidden = !ratio;
     if (ratio && Number($('f-ratio').value) === 0) $('f-ratio').value = '';
+  }
+  function showShrink() {
+    $('row-min-fill-ratio').hidden = $('f-dynamic-shrink').value !== 'on';
   }
   function showTriggerMode() {
     const instant = $('f-trigger-mode').value === 'instant';
@@ -854,6 +879,11 @@
       $(f.id).value = String(v.R[f.key]);
       $(f.id).removeAttribute('aria-invalid');
     }
+    $('f-max-balance-pct').value = String(v.R.maxBalancePct !== undefined ? v.R.maxBalancePct : '0');
+    $('f-max-chase-pct').value = String(v.R.maxChasePct !== undefined ? v.R.maxChasePct : '0');
+    $('f-dynamic-shrink').value = v.R.dynamicShrink ? 'on' : 'off';
+    $('f-min-fill-ratio').value = String(v.R.minFillRatio !== undefined ? v.R.minFillRatio : (v.L.min_fill_ratio || '0.95'));
+    $('f-limit-wait-ms').value = String(v.R.limitWaitMs || 0);
     $('f-max-price').value = String(v.R.maxPrice !== undefined ? v.R.maxPrice : v.L.max_price);
     $('f-trigger-mode').value = v.R.instantFollow ? 'instant' : 'threshold';
     $('f-trigger').value = String(v.R.trigger !== undefined ? v.R.trigger : v.L.trigger);
@@ -862,12 +892,17 @@
     $('f-max-loss-streak').value = String(v.R.maxLossStreak || 0);
     $('f-wallet-loss-streak').value = String(v.R.walletLossStreak || 0);
     $('f-wallet-cooldown-mins').value = String(v.R.walletCooldownMins || 0);
-    for (const id of ['f-max-price', 'f-trigger', 'f-window-sec', 'f-max-loss-streak', 'f-wallet-loss-streak', 'f-wallet-cooldown-mins']) {
+    for (const id of [
+      'f-max-balance-pct', 'f-max-chase-pct', 'f-min-fill-ratio', 'f-limit-wait-ms',
+      'f-max-price', 'f-trigger', 'f-window-sec', 'f-max-loss-streak',
+      'f-wallet-loss-streak', 'f-wallet-cooldown-mins',
+    ]) {
       $(id).removeAttribute('aria-invalid');
     }
     $('row-capital').hidden = v.live;
-    $('f-mode').value = Number(v.R.ratio) > 0 ? 'ratio' : 'fixed';
+    $('f-mode').value = Number(v.R.ratio) > 0 ? (v.R.sizingMode || 'target_cash') : 'fixed';
     showMode();
+    showShrink();
     showTriggerMode();
     limitsError('');
     $('limits-form-sub').textContent = v.live
@@ -890,8 +925,10 @@
   }
   // The form as the server takes it, or null after marking what cannot be read.
   function readLimits() {
-    const ratio = $('f-mode').value === 'ratio';
+    const mode = $('f-mode').value;
+    const ratio = mode !== 'fixed';
     const instant = $('f-trigger-mode').value === 'instant';
+    const shrinkOn = $('f-dynamic-shrink').value === 'on';
     const isLive = !!(limitsView && limitsView.live);
     const L = (limitsView && limitsView.L) || {};
     const out = {};
@@ -917,7 +954,47 @@
       limitsError('按比例跟单时，比例必须大于 0（若要切回固定金额，请改选“每单固定金额”）');
       return null;
     }
+    if (ratio && mode !== 'target_cash') out.sizingMode = mode;
     if (instant) out.instantFollow = true;
+    const readDecZeroOpt = (id, label, key) => {
+      const inp = $(id);
+      const t = inp.value.trim() || '0';
+      if (!AMOUNT.test(t) || Number(t) > 1) {
+        inp.setAttribute('aria-invalid', 'true');
+        bad.push(label);
+        return;
+      }
+      inp.removeAttribute('aria-invalid');
+      const v = norm(t);
+      if (Number(v) > 0) out[key] = v;
+    };
+    readDecZeroOpt('f-max-balance-pct', '单笔余额占比上限', 'maxBalancePct');
+    readDecZeroOpt('f-max-chase-pct', '相对追价上限', 'maxChasePct');
+    if (shrinkOn) {
+      out.dynamicShrink = true;
+      const mfr = $('f-min-fill-ratio');
+      const mt = mfr.value.trim() || '0.95';
+      if (!AMOUNT.test(mt) || Number(mt) < 0.5 || Number(mt) > 1) {
+        mfr.setAttribute('aria-invalid', 'true');
+        bad.push('缩单最低比例');
+      } else {
+        mfr.removeAttribute('aria-invalid');
+        const mv = norm(mt);
+        if (mv !== '0.95') out.minFillRatio = mv;
+      }
+    }
+    {
+      const lw = $('f-limit-wait-ms');
+      const wt = lw.value.trim() || '0';
+      if (!COUNT.test(wt) || Number(wt) > 2000) {
+        lw.setAttribute('aria-invalid', 'true');
+        bad.push('限价回落短等');
+      } else {
+        lw.removeAttribute('aria-invalid');
+        const n = Number(wt);
+        if (n > 0) out.limitWaitMs = n;
+      }
+    }
     const readDecOpt = (id, label, key, defVal) => {
       const inp = $(id);
       const t = inp.value.trim();
@@ -965,7 +1042,7 @@
       }
     }
     if (bad.length) {
-      limitsError(bad.join('、') + '：请填写有效数字（触发窗口 1–299 秒，最高买价 0–1）');
+      limitsError(bad.join('、') + '：请填写有效数字（比例/上限 0–1，缩单最低 0.5–1，短等 0–2000 毫秒，窗口 1–299 秒）');
       return null;
     }
     return out;
@@ -1064,6 +1141,7 @@
   $('limits-cancel').addEventListener('click', () => closeLimits());
   $('limits-form').addEventListener('submit', saveLimits);
   $('f-mode').addEventListener('change', showMode);
+  $('f-dynamic-shrink').addEventListener('change', showShrink);
   $('f-trigger-mode').addEventListener('change', showTriggerMode);
 
   // ---------- decisions ----------

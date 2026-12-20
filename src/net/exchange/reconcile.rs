@@ -424,9 +424,14 @@ impl Exchange {
                     intent,
                     send: false,
                 };
+                let mut buy_fill_height = 0u64;
                 for row in logs {
                     if db::raw(c, "own", &format!("{}:{}", j.hash, row.id()?), now(), &row)? {
+                        let (blk, _) = row.order()?;
                         fold(&row, &j, &mut e.receipt)?;
+                        if j.intent.side == Side::Buy && !j.intent.fee_in_cash {
+                            buy_fill_height = buy_fill_height.max(blk);
+                        }
                     }
                 }
                 let height = last.height;
@@ -437,6 +442,14 @@ impl Exchange {
                 let mark = format!("proof_height:{}", j.intent.market);
                 if db::get::<u64>(c, &mark)?.is_none_or(|n| n < height) {
                     db::put(c, &mark, &height)?;
+                }
+                // Dedicated BUY-only proof height so SELLs or zero-fill polls never re-open
+                // the legacy fee-rebate verification window.
+                if buy_fill_height > 0 {
+                    let bmark = format!("buy_proof_height:{}", j.intent.market);
+                    if db::get::<u64>(c, &bmark)?.is_none_or(|n| n < buy_fill_height) {
+                        db::put(c, &bmark, &buy_fill_height)?;
+                    }
                 }
                 Ok(e.receipt)
             })
@@ -857,8 +870,53 @@ impl Exchange {
             let leader = crate::monitor::display_name(c, &current.leader)?;
             let label = status_cn(status, expected.buy);
             let fee_unit = if expected.buy && !current.fee_in_cash { "份" } else { "U" };
+            let detail_line = if expected.buy && r.qty > ZERO {
+                let our_avg = r.cash.ratio(ONE, r.qty).unwrap_or(expected.price);
+                let tm = round_milli(current.vwap);
+                let om = round_milli(our_avg);
+                let gap = match om.cmp(&tm) {
+                    std::cmp::Ordering::Less => format!("（便宜 {}）", format_milli(tm - om)),
+                    std::cmp::Ordering::Greater => format!("（贵 {}）", format_milli(om - tm)),
+                    std::cmp::Ordering::Equal => "（同价）".to_owned(),
+                };
+                let share_pct = if current.target_qty > ZERO {
+                    r.qty
+                        .ratio(ONE, current.target_qty)
+                        .ok()
+                        .map(|ratio| format!("，占目标份额 {}", crate::risk::format_pct(ratio)))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let net_shares = if current.fee_in_cash {
+                    r.qty
+                } else {
+                    r.qty.saturating_sub(r.fee_asset)
+                };
+                let mode_tag = current
+                    .sizing
+                    .as_deref()
+                    .map(|s| format!("方式：{s} · "))
+                    .unwrap_or_default();
+                let mut flags = String::new();
+                if current.shrunk {
+                    flags.push_str(" · 已缩单");
+                }
+                if let Some(ms) = current.waited_ms {
+                    flags.push_str(&format!(" · 等回落 {ms}ms"));
+                }
+                format!(
+                    "\n{mode_tag}预算 {} U{flags} · 目标均价 {}，我方均价 {}{gap} · 净持 {} 份{share_pct}",
+                    short(current.requested),
+                    format_milli(tm),
+                    format_milli(om),
+                    short(net_shares),
+                )
+            } else {
+                String::new()
+            };
             db::emit(c,&format!("receipt:{hash}:{status:?}:{}",r.qty.0),"本人订单核对",t,
-                &format!("市场 {} · 跟随 {leader} · {}{} · {label}\n订单 {hash}\n本次 {delta} 份，累计 {} 份，{} U，费用 {} {fee_unit}\n{}",
+                &format!("市场 {} · 跟随 {leader} · {}{} · {label}\n订单 {hash}\n本次 {delta} 份，累计 {} 份，{} U，费用 {} {fee_unit}{detail_line}\n{}",
                     current.market,current.side.cn(),current.dir.cn(),r.qty,r.cash,r.fee_asset,portfolio.summary()))?;
             Ok(!matches!(status,Status::Pending|Status::Unknown))
         }).await?;

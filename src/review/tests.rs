@@ -60,6 +60,11 @@ fn order(
         shares: None,
         fee_in_cash: side == Side::Sell,
         fee_hold: ZERO,
+        sizing: None,
+        target_cash: None,
+        shrunk: false,
+        waited_ms: None,
+        pre_buy_shares: ZERO,
         status: serde_json::from_value(json!(status))?,
         filled: Receipt {
             cash: a(cash),
@@ -300,11 +305,16 @@ fn a_rest_under_the_smallest_order_is_written_off() -> Result<()> {
     // A gap under a tenth of a cent is not shown, a larger one is.
     let mut y = x.clone();
     y.leader_price = a("0.4996");
-    assert!(text(&y, "甲").contains("对方均价 0.499，我们 0.5，出块"));
+    assert!(text(&y, "甲").contains("对方均价 0.5，我们 0.5，出块"));
     y.leader_price = a("0.498");
     assert!(text(&y, "甲").contains("对方均价 0.498，我们 0.5，贵 0.002，出块"));
     y.leader_price = a("0.53");
     assert!(text(&y, "甲").contains("我们 0.5，便宜 0.03，出块"));
+    // Market 5364604 repeating-decimal avg price rounds half-up cleanly (0.03 vs 0.02, diff 0.01).
+    let mut z = x.clone();
+    z.leader_price = a("0.029999999999999999");
+    z.price = Some(a("0.02"));
+    assert!(text(&z, "甲").contains("对方均价 0.03，我们 0.02，便宜 0.01，出块"));
     // Selling the winner's shares and settling pays only what is left.
     let (c, ..) = ledger()?;
     market(&c, "7", 60_000)?;
@@ -643,6 +653,11 @@ fn missed_buys_appear_in_review_page_and_console_view() -> Result<()> {
         shares: None,
         fee_in_cash: false,
         fee_hold: ZERO,
+        sizing: None,
+        target_cash: None,
+        shrunk: false,
+        waited_ms: None,
+        pre_buy_shares: ZERO,
         status: crate::orders::Status::Cancelled,
         filled: Receipt::default(),
     };
@@ -1176,6 +1191,11 @@ fn live_return_pct_is_invariant_before_and_after_redemption_and_now_lines_check_
             seq: 1,
             leg_cost: a("50"),
             leg_proceeds: ZERO,
+            buy_fee_shares: ZERO,
+            rebate_shares: ZERO,
+            buy_proof_height: 0,
+            rebate_checked_height: 0,
+            pre_buy_shares: ZERO,
         },
     );
     pf.save(&c)?;

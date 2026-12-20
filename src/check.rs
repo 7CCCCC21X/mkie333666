@@ -504,12 +504,26 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
     )?;
     match budget {
         Some(b) => write!(s, "每单固定 {} U", short(b))?,
-        None => write!(
+        None => {
+            let mode_basis = match risk.sizing_mode {
+                crate::risk::SizingMode::TargetCash => "目标买入额",
+                crate::risk::SizingMode::TargetShares => "目标买入份额",
+                crate::risk::SizingMode::Balance => "可用余额",
+            };
+            write!(
+                s,
+                "每单为{mode_basis} × {}，最多 {} U",
+                cfg.ratio,
+                short(cfg.max_order)
+            )?;
+        }
+    }
+    if risk.max_balance_pct > ZERO {
+        write!(
             s,
-            "每单为目标买入额 × {}，最多 {} U",
-            cfg.ratio,
-            short(cfg.max_order)
-        )?,
+            "，且不超过余额 {}",
+            crate::risk::format_pct(risk.max_balance_pct)
+        )?;
     }
     writeln!(
         s,
@@ -536,6 +550,23 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
     }
     if risk.max_price.is_some() {
         write!(s, "，最高买价 {}", price(cfg.max_price))?;
+    }
+    if risk.max_chase_pct > ZERO {
+        write!(
+            s,
+            "，相对追价上限 +{}",
+            crate::risk::format_pct(risk.max_chase_pct)
+        )?;
+    }
+    if risk.dynamic_shrink {
+        write!(
+            s,
+            "，动态缩单 ≥ {}",
+            crate::risk::format_pct(risk.effective_min_fill_ratio())
+        )?;
+    }
+    if risk.limit_wait_ms > 0 {
+        write!(s, "，限价短等 {} ms", risk.limit_wait_ms)?;
     }
     s.push('\n');
     let streaks = crate::risk::StreakState::load(c, t)?;
@@ -914,6 +945,8 @@ pub(crate) fn explain(reason: &str, cfg: &Config) -> String {
         "市场不符或不可交易" => "没跟：市场不对、不在交易时段、信息过期或已结算",
         "冻结" => "没跟：紧急停止、链重组、市场冻结或这一场有未完成订单",
         "目标双边持仓" => "没跟：目标同时持有涨和跌",
+        "等待期间目标已减仓" => "没跟：等待限价回落期间目标已卖出减仓",
+        "等待限价回落" => "等待中：盘口卖价略高或深度略少，短暂等待回落至限价内",
         "集群去重或反手次数已满" => {
             "没跟：这一场已有持仓（跟的别人或同一方向），或反手次数已满"
         }
@@ -1625,6 +1658,11 @@ mod tests {
                 seq: 1,
                 leg_cost: a("5"),
                 leg_proceeds: ZERO,
+                buy_fee_shares: ZERO,
+                rebate_shares: ZERO,
+                buy_proof_height: 0,
+                rebate_checked_height: 0,
+                pre_buy_shares: ZERO,
             },
         );
         // A leftover under the smallest order is not an open position.
@@ -1641,6 +1679,11 @@ mod tests {
                 seq: 1,
                 leg_cost: ZERO,
                 leg_proceeds: ZERO,
+                buy_fee_shares: ZERO,
+                rebate_shares: ZERO,
+                buy_proof_height: 0,
+                rebate_checked_height: 0,
+                pre_buy_shares: ZERO,
             },
         );
         pf.save(&c)?;
@@ -1905,6 +1948,11 @@ mod tests {
             shares: None,
             fee_in_cash: side == Side::Sell,
             fee_hold: ZERO,
+            sizing: None,
+            target_cash: None,
+            shrunk: false,
+            waited_ms: None,
+            pre_buy_shares: ZERO,
             status,
             filled: Receipt {
                 cash: a(cash),
@@ -2114,6 +2162,11 @@ mod tests {
             seq: 1,
             leg_cost: a(basis),
             leg_proceeds: ZERO,
+            buy_fee_shares: ZERO,
+            rebate_shares: ZERO,
+            buy_proof_height: 0,
+            rebate_checked_height: 0,
+            pre_buy_shares: ZERO,
         };
         pf.positions.insert(
             "5263346".into(),

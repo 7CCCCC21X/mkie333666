@@ -424,12 +424,20 @@ enum Ask {
     MissedFor(String),
     /// `/settings` or `/config` or `跟单设置`: show current sizing & trigger settings.
     Settings,
-    /// `/ratio <pct_or_dec> [max_order]`: configure copy ratio (private chat, confirmed).
+    /// `/ratio <pct_or_dec> [max_order] [cash|shares|balance]`: configure copy ratio & sizing mode.
     Ratio(String),
     /// `/fixed <amount> [max_order]`: configure fixed order size (private chat, confirmed).
     Fixed(String),
     /// `/instant [on|off]` or `即时跟单`: toggle instant-follow mode (private chat, confirmed).
     Instant(String),
+    /// `/cap <pct_or_off>`: configure single-order available-balance percentage cap (0 = off).
+    Cap(String),
+    /// `/shrink <on [95%]|off>`: configure dynamic partial-depth shrinking.
+    Shrink(String),
+    /// `/wait <ms|off>`: configure orderbook-triggered limit-wait duration (0–2000 ms).
+    Wait(String),
+    /// `/chasepct <pct_or_off>`: configure relative slippage cap above target avg price.
+    ChasePct(String),
     /// Confirmation button for a checked risk/sizing/trigger change.
     ApplyRisk(Option<i64>),
     Menu,
@@ -535,6 +543,18 @@ fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
         }
         if name == "/instant" {
             return Some(Ask::Instant(addresses(text).trim().to_owned()));
+        }
+        if name == "/cap" {
+            return Some(Ask::Cap(addresses(text).trim().to_owned()));
+        }
+        if name == "/shrink" {
+            return Some(Ask::Shrink(addresses(text).trim().to_owned()));
+        }
+        if name == "/wait" {
+            return Some(Ask::Wait(addresses(text).trim().to_owned()));
+        }
+        if name == "/chasepct" {
+            return Some(Ask::ChasePct(addresses(text).trim().to_owned()));
         }
         if let Some(mode) = Mode::ALL.into_iter().find(|m| m.command() == name) {
             return Some(if addresses(text).trim().is_empty() {
@@ -650,15 +670,25 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
     let eff_trigger = risk.effective_trigger(cfg);
     let eff_window_s = risk.effective_window_ms(cfg) / 1000;
     let eff_max_price = risk.effective_max_price(cfg);
+    let bal_cap = if risk.max_balance_pct > ZERO {
+        format!("，余额占比 ≤ {}", risk::format_pct(risk.max_balance_pct))
+    } else {
+        String::new()
+    };
     let sizing = if risk.ratio > ZERO {
+        let mode_basis = match risk.sizing_mode {
+            risk::SizingMode::TargetCash => "目标买入额",
+            risk::SizingMode::TargetShares => "目标买入份额",
+            risk::SizingMode::Balance => "可用余额",
+        };
         format!(
-            "按比例：目标买入额 × {}，单笔上限 {} U",
+            "按比例：{mode_basis} × {}，单笔上限 {} U{bal_cap}",
             format_ratio(risk.ratio),
             short(risk.max_order)
         )
     } else {
         format!(
-            "固定金额：每单 {} U（单笔上限 {} U）",
+            "固定金额：每单 {} U（单笔上限 {} U{bal_cap}）",
             short(risk.fixed.min(risk.max_order)),
             short(risk.max_order)
         )
@@ -678,6 +708,31 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
             "按门槛触发（即时跟单已关闭）：{eff_window_s} 秒内主动买入满 {} U 才跟{confirm_note}",
             short(eff_trigger)
         )
+    };
+    let exec_opts = {
+        let mut parts = vec![];
+        if risk.max_chase_pct > ZERO {
+            parts.push(format!(
+                "相对追价上限 +{}",
+                risk::format_pct(risk.max_chase_pct)
+            ));
+        } else {
+            parts.push("相对追价关闭".into());
+        }
+        if risk.dynamic_shrink {
+            parts.push(format!(
+                "动态缩单 ≥ {}",
+                risk::format_pct(risk.effective_min_fill_ratio())
+            ));
+        } else {
+            parts.push("缩单关闭".into());
+        }
+        if risk.limit_wait_ms > 0 {
+            parts.push(format!("限价短等 {} ms", risk.limit_wait_ms));
+        } else {
+            parts.push("短等关闭".into());
+        }
+        parts.join(" · ")
     };
     let streak = {
         let mut parts = vec![];
@@ -706,13 +761,17 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
         "跟单设置（{mode}）\n\
 下单方式：{sizing}\n\
 触发模式：{trigger}\n\
+执行保护：{exec_opts}\n\
 资金风控：每期累计最多 {} U · 同时最多 {} 个市场 · 当日亏损上限 {} U\n\
 买价与连亏：最高买价 {} · 连亏保护：{streak}\n\n\
 快捷修改（私信机器人发送，核对后点确认保存）：\n\
-• /ratio 10% 50 — 按目标买入额 10% 跟单，单笔上限 50 U（也可写 /ratio 0.1 50 或 /ratio 10%）\n\
+• /ratio 10% 50 — 按目标买入额 10% 跟单，单笔上限 50 U（可加 shares 或 balance 切换按份额/按余额）\n\
 • /fixed 20 — 切回每单固定 20 U（也可 /fixed 20 50 同时设单笔上限）\n\
-• /instant on — 开启即时跟单（跳过金额门槛，仍受同向确认与风控限制）\n\
-• /instant off — 关闭即时跟单（恢复 {eff_window_s} 秒满 {} U 门槛）\n\
+• /cap 10% — 单笔不超过可用余额 10%（/cap off 关闭）\n\
+• /shrink on 95% — 盘口略不足时自动缩单（/shrink off 关闭）\n\
+• /wait 250 — 盘口超限价时短等 250ms 按推送触发（/wait off 关闭）\n\
+• /chasepct 20% — 低价档相对追价上限 +20%（/chasepct off 关闭）\n\
+• /instant on — 开启即时跟单（/instant off 恢复 {eff_window_s} 秒满 {} U 门槛）\n\
 • 直接点下方“即时跟单”按钮可一键核对切换",
         short(risk.max_market),
         risk.max_markets,
@@ -780,7 +839,8 @@ fn preview_ratio(
     if parts.is_empty() {
         let now_mode = if current.ratio > ZERO {
             format!(
-                "当前：按目标买入额 × {}，单笔上限 {} U",
+                "当前：{} × {}，单笔上限 {} U",
+                current.sizing_mode.cn(),
                 format_ratio(current.ratio),
                 short(current.max_order)
             )
@@ -795,17 +855,18 @@ fn preview_ratio(
             format!(
                 "设置跟单比例\n{now_mode}\n\n用法：\n\
 • /ratio 10% 50 — 按目标买入额 10% 跟单，单笔上限 50 U\n\
-• /ratio 0.05 30 — 按目标买入额 5% 跟单，单笔上限 30 U\n\
-• /ratio 10% — 按 10% 跟单，保持当前单笔上限 {} U\n\
+• /ratio 10% 50 shares — 按目标成交份额 10% 跟单（低价不超买份额）\n\
+• /ratio 5% 50 balance — 按自身可用余额 5% 跟单\n\
+• /ratio 10% — 按 10% 跟单，保持当前模式与单笔上限 {} U\n\
 • /fixed 20 — 切回每单固定 20 U",
                 short(current.max_order)
             ),
             None,
         ));
     }
-    if parts.len() > 2 {
+    if parts.len() > 3 {
         return Ok((
-            "参数太多。用法：/ratio 10% 50（第一个是比例，第二个可选为单笔上限 U）".into(),
+            "参数太多。用法：/ratio 10% [单笔上限U] [cash|shares|balance]".into(),
             None,
         ));
     }
@@ -847,28 +908,48 @@ fn preview_ratio(
     };
     let mut next = current.clone();
     next.ratio = ratio;
-    if let Some(cap_str) = parts.get(1) {
-        let Some(cap) = parse_usdt(cap_str) else {
+    for extra_arg in &parts[1..] {
+        if let Some(m) = risk::SizingMode::parse(extra_arg) {
+            next.sizing_mode = m;
+        } else if let Some(cap) = parse_usdt(extra_arg) {
+            next.max_order = cap;
+        } else {
             return Ok((
-                format!("单笔上限格式不对：{cap_str}，请填正数（如 50）"),
+                format!(
+                    "无法识别参数：{extra_arg}。单笔上限请填正数（如 50），模式可填 cash / shares / balance"
+                ),
                 None,
             ));
-        };
-        next.max_order = cap;
+        }
     }
-    let sample = |u: u128| -> String {
-        let target = Amount(u * ONE.0);
-        let mine = next.budget(target).unwrap_or(ZERO);
-        format!("目标 {u} U → 我跟 {} U", short(mine))
+    let extra = match next.sizing_mode {
+        risk::SizingMode::TargetCash => {
+            let sample = |u: u128| -> String {
+                let target = Amount(u * ONE.0);
+                let mine = next.budget(target).unwrap_or(ZERO);
+                format!("目标 {u} U → 我跟 {} U", short(mine))
+            };
+            format!(
+                "按目标金额 ×{}、单笔上限 {} U 示例：{}；{}；{}",
+                format_ratio(next.ratio),
+                short(next.max_order),
+                sample(100),
+                sample(500),
+                sample(2000),
+            )
+        }
+        risk::SizingMode::TargetShares => format!(
+            "按目标份额 ×{}、单笔上限 {} U：买入份额不超过对方份额的 {}（我方价格更便宜时按实际低价少花 U，不超买份额）",
+            format_ratio(next.ratio),
+            short(next.max_order),
+            format_ratio(next.ratio),
+        ),
+        risk::SizingMode::Balance => format!(
+            "按可用余额 ×{}、单笔上限 {} U：每单按自身可用余额比例计算，与对方单笔体量解耦",
+            format_ratio(next.ratio),
+            short(next.max_order),
+        ),
     };
-    let extra = format!(
-        "按比例 ×{}、单笔上限 {} U 示例：{}；{}；{}",
-        format_ratio(next.ratio),
-        short(next.max_order),
-        sample(100),
-        sample(500),
-        sample(2000),
-    );
     preview_risk_change(c, cfg, "修改跟单比例", next, Some(extra), code)
 }
 
@@ -993,6 +1074,166 @@ fn preview_instant(
         "关闭即时跟单"
     };
     preview_risk_change(c, cfg, title, next, Some(extra), code)
+}
+
+fn preview_cap(
+    c: &Connection,
+    cfg: &Config,
+    arg: &str,
+    code: i64,
+) -> Result<(String, Option<(Risk, Risk)>)> {
+    let current = Risk::load(c, cfg)?;
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        let cur = if current.max_balance_pct > ZERO {
+            format!(
+                "当前：单笔不超过可用余额 {}",
+                risk::format_pct(current.max_balance_pct)
+            )
+        } else {
+            "当前：关闭（仅按单笔上限约束）".into()
+        };
+        return Ok((
+            format!("{cur}\n用法：/cap 10%（单笔最多用余额 10%）或 /cap off（关闭）"),
+            None,
+        ));
+    }
+    let mut next = current.clone();
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "0" | "0%" | "off" | "关" | "关闭") {
+        next.max_balance_pct = ZERO;
+    } else {
+        match parse_ratio(trimmed) {
+            Ok(r) if r > ZERO => next.max_balance_pct = r,
+            Ok(_) => next.max_balance_pct = ZERO,
+            Err(msg) => return Ok((msg, None)),
+        }
+    }
+    preview_risk_change(c, cfg, "修改单笔余额占比上限", next, None, code)
+}
+
+fn preview_chase_pct(
+    c: &Connection,
+    cfg: &Config,
+    arg: &str,
+    code: i64,
+) -> Result<(String, Option<(Risk, Risk)>)> {
+    let current = Risk::load(c, cfg)?;
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        let cur = if current.max_chase_pct > ZERO {
+            format!(
+                "当前：不超过目标均价 +{}",
+                risk::format_pct(current.max_chase_pct)
+            )
+        } else {
+            "当前：关闭（仅用固定追价）".into()
+        };
+        return Ok((
+            format!("{cur}\n用法：/chasepct 20%（低价档最多追价 +20%）或 /chasepct off（关闭）"),
+            None,
+        ));
+    }
+    let mut next = current.clone();
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "0" | "0%" | "off" | "关" | "关闭") {
+        next.max_chase_pct = ZERO;
+    } else {
+        match parse_ratio(trimmed) {
+            Ok(r) if r > ZERO => next.max_chase_pct = r,
+            Ok(_) => next.max_chase_pct = ZERO,
+            Err(msg) => return Ok((msg, None)),
+        }
+    }
+    preview_risk_change(c, cfg, "修改相对追价上限", next, None, code)
+}
+
+fn preview_shrink(
+    c: &Connection,
+    cfg: &Config,
+    arg: &str,
+    code: i64,
+) -> Result<(String, Option<(Risk, Risk)>)> {
+    let current = Risk::load(c, cfg)?;
+    let parts: Vec<&str> = arg.split_whitespace().collect();
+    if parts.is_empty() {
+        let cur = if current.dynamic_shrink {
+            format!(
+                "当前：开启（限价内至少凑齐 {} 才缩单一次买入）",
+                risk::format_pct(current.effective_min_fill_ratio())
+            )
+        } else {
+            "当前：关闭（必须全额凑齐预算）".into()
+        };
+        return Ok((
+            format!(
+                "{cur}\n用法：/shrink on [95%]（开启，最低比例 50%–100%）或 /shrink off（关闭）"
+            ),
+            None,
+        ));
+    }
+    let mut next = current.clone();
+    match parts[0].to_ascii_lowercase().as_str() {
+        "off" | "0" | "false" | "关" | "关闭" => {
+            next.dynamic_shrink = false;
+            next.min_fill_ratio = ZERO;
+        }
+        "on" | "1" | "true" | "开" | "开启" => {
+            next.dynamic_shrink = true;
+            if let Some(r_str) = parts.get(1) {
+                match parse_ratio(r_str) {
+                    Ok(r) if r == ZERO => {
+                        return Ok(("最低凑齐比例必须在 50%–100% 之间，不能填 0%".into(), None));
+                    }
+                    Ok(r) => next.min_fill_ratio = r,
+                    Err(msg) => return Ok((msg, None)),
+                }
+            }
+        }
+        other => {
+            return Ok((
+                format!("无法识别：{other}\n用法：/shrink on 95% 或 /shrink off"),
+                None,
+            ));
+        }
+    }
+    preview_risk_change(c, cfg, "修改动态缩单", next, None, code)
+}
+
+fn preview_wait(
+    c: &Connection,
+    cfg: &Config,
+    arg: &str,
+    code: i64,
+) -> Result<(String, Option<(Risk, Risk)>)> {
+    let current = Risk::load(c, cfg)?;
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        let cur = if current.limit_wait_ms > 0 {
+            format!("当前：开启（最长等 {} 毫秒）", current.limit_wait_ms)
+        } else {
+            "当前：关闭（立即判定）".into()
+        };
+        return Ok((
+            format!("{cur}\n用法：/wait 250（建议 100–500 ms，最大 2000）或 /wait off（关闭）"),
+            None,
+        ));
+    }
+    let mut next = current.clone();
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "0" | "off" | "关" | "关闭") {
+        next.limit_wait_ms = 0;
+    } else {
+        let digits = lower.trim_end_matches("ms").trim();
+        let Ok(ms) = digits.parse::<u32>() else {
+            return Ok((
+                format!("时长格式不对：{trimmed}，请填毫秒数（如 250）或 off"),
+                None,
+            ));
+        };
+        next.limit_wait_ms = ms;
+    }
+    preview_risk_change(c, cfg, "修改限价回落短等", next, None, code)
 }
 /// The reply to addresses sent after /follow, /watch or /unfollow, and what its button saves:
 /// nothing when there is nothing to save or when the confirmation text would be truncated.
@@ -1925,20 +2166,46 @@ impl Bot {
                     db::control(c, act.control())?;
                     report(c, act.done())?
                 }
-                Ask::Ratio(_) | Ask::Fixed(_) | Ask::Instant(_) | Ask::ApplyRisk(_) if !private => {
+                Ask::Ratio(_)
+                | Ask::Fixed(_)
+                | Ask::Instant(_)
+                | Ask::Cap(_)
+                | Ask::Shrink(_)
+                | Ask::Wait(_)
+                | Ask::ChasePct(_)
+                | Ask::ApplyRisk(_)
+                    if !private =>
+                {
                     "跟单参数只能在和机器人的私信里修改，请私信机器人。".to_owned()
                 }
-                Ask::Ratio(_) | Ask::Fixed(_) | Ask::Instant(_) | Ask::ApplyRisk(_)
+                Ask::Ratio(_)
+                | Ask::Fixed(_)
+                | Ask::Instant(_)
+                | Ask::Cap(_)
+                | Ask::Shrink(_)
+                | Ask::Wait(_)
+                | Ask::ChasePct(_)
+                | Ask::ApplyRisk(_)
                     if self.settings.is_none() =>
                 {
                     "跟单参数只能由常驻进程修改，请在运行机器人的服务器上操作。".to_owned()
                 }
-                Ask::Ratio(_) | Ask::Fixed(_) | Ask::Instant(_) => {
+                Ask::Ratio(_)
+                | Ask::Fixed(_)
+                | Ask::Instant(_)
+                | Ask::Cap(_)
+                | Ask::Shrink(_)
+                | Ask::Wait(_)
+                | Ask::ChasePct(_) => {
                     let (cfg, _) = self.settings.as_deref().context("缺少设置")?;
                     let (reply, plan) = match &asked {
                         Ask::Ratio(arg) => preview_ratio(c, cfg, arg, message)?,
                         Ask::Fixed(arg) => preview_fixed(c, cfg, arg, message)?,
                         Ask::Instant(arg) => preview_instant(c, cfg, arg, message)?,
+                        Ask::Cap(arg) => preview_cap(c, cfg, arg, message)?,
+                        Ask::Shrink(arg) => preview_shrink(c, cfg, arg, message)?,
+                        Ask::Wait(arg) => preview_wait(c, cfg, arg, message)?,
+                        Ask::ChasePct(arg) => preview_chase_pct(c, cfg, arg, message)?,
                         _ => unreachable!(),
                     };
                     if let Some((base, next)) = plan {
@@ -4314,6 +4581,89 @@ mod tests {
         assert_eq!(ask(expected_url, Some("Bot"), None), Some(Ask::Paste));
         let tx_url = format!("https://bscscan.com/tx/{}", crate::protocol::keccak("tx1"));
         assert_eq!(ask(&tx_url, Some("Bot"), None), None);
+        Ok(())
+    }
+
+    #[test]
+    fn telegram_execution_enhancement_commands_work_end_to_end() -> Result<()> {
+        let mut c = db::memory()?;
+        let (mut bot, cfg, w) = follow_bot(&c)?;
+        risk::adopt(&c, &cfg, now())?;
+        bot.chats.push(42);
+        bot.install(&c)?;
+
+        // Group chats must be refused for all new execution commands.
+        for (idx, cmd) in ["/cap 10%", "/shrink on 90%", "/wait 250", "/chasepct 20%"]
+            .iter()
+            .enumerate()
+        {
+            let (grp, _) = tap(&bot, &mut c, 2 + idx as i64, 7, cmd)?.unwrap();
+            assert!(grp.contains("私信"), "{cmd}: {grp}");
+        }
+
+        // 1. `/ratio 10% 8 shares` -> TargetShares mode.
+        let (p1, k1) = dm(&bot, &mut c, 10, 7, "/ratio 10% 8 shares")?.unwrap();
+        assert!(p1.contains("目标买入份额 × 0.1"), "{p1}");
+        assert_eq!(k1, ["确认修改风控 #10", "取消"]);
+        let (s1, _) = dm(&bot, &mut c, 11, 7, "确认修改风控 #10")?.unwrap();
+        assert!(s1.contains("已保存"), "{s1}");
+        assert_eq!(
+            Risk::load(&c, &cfg)?.sizing_mode,
+            risk::SizingMode::TargetShares
+        );
+
+        // 2. `/cap 10%` -> max_balance_pct = 0.1.
+        let (p2, _) = dm(&bot, &mut c, 12, 7, "/cap 10%")?.unwrap();
+        assert!(p2.contains("不超过可用余额 10%"), "{p2}");
+        dm(&bot, &mut c, 13, 7, "确认修改风控 #12")?.unwrap();
+        assert_eq!(Risk::load(&c, &cfg)?.max_balance_pct, "0.1".parse()?);
+
+        // 3. `/shrink on 90%` -> dynamic_shrink = true, min_fill_ratio = 0.9.
+        let (p3, _) = dm(&bot, &mut c, 14, 7, "/shrink on 90%")?.unwrap();
+        assert!(p3.contains("开启（最低凑齐 90%）"), "{p3}");
+        dm(&bot, &mut c, 15, 7, "确认修改风控 #14")?.unwrap();
+        let r3 = Risk::load(&c, &cfg)?;
+        assert!(r3.dynamic_shrink && r3.min_fill_ratio == "0.9".parse()?);
+
+        // 4. `/wait 250` -> limit_wait_ms = 250.
+        let (p4, _) = dm(&bot, &mut c, 16, 7, "/wait 250")?.unwrap();
+        assert!(p4.contains("开启（最长等 250 毫秒）"), "{p4}");
+        dm(&bot, &mut c, 17, 7, "确认修改风控 #16")?.unwrap();
+        assert_eq!(Risk::load(&c, &cfg)?.limit_wait_ms, 250);
+
+        // 5. `/chasepct 20%` -> max_chase_pct = 0.2.
+        let (p5, _) = dm(&bot, &mut c, 18, 7, "/chasepct 20%")?.unwrap();
+        assert!(p5.contains("不超过目标均价 +20%"), "{p5}");
+        dm(&bot, &mut c, 19, 7, "确认修改风控 #18")?.unwrap();
+        assert_eq!(Risk::load(&c, &cfg)?.max_chase_pct, "0.2".parse()?);
+
+        // 6. `/settings` & `/check` surface all enabled protections cleanly.
+        let (st, _) = dm(&bot, &mut c, 20, 7, "/settings")?.unwrap();
+        assert!(
+            st.contains("目标买入份额 × 0.1")
+                && st.contains("余额占比 ≤ 10%")
+                && st.contains("相对追价上限 +20%")
+                && st.contains("动态缩单 ≥ 90%")
+                && st.contains("限价短等 250 ms"),
+            "{st}"
+        );
+        let chk = crate::check::text(&c, &cfg, &w, now())?;
+        assert!(
+            chk.contains("目标买入份额")
+                && chk.contains("且不超过余额 10%")
+                && chk.contains("相对追价上限 +20%")
+                && chk.contains("动态缩单 ≥ 90%")
+                && chk.contains("限价短等 250 ms"),
+            "{chk}"
+        );
+        // 7. `/shrink on 0%` must be refused, and `/shrink off` clears `min_fill_ratio` to ZERO.
+        let (bad_s, _) = dm(&bot, &mut c, 21, 7, "/shrink on 0%")?.unwrap();
+        assert!(bad_s.contains("不能填 0%"), "{bad_s}");
+        let (off_s, _) = dm(&bot, &mut c, 22, 7, "/shrink off")?.unwrap();
+        assert!(off_s.contains("关闭（必须全额凑齐）"), "{off_s}");
+        dm(&bot, &mut c, 23, 7, "确认修改风控 #22")?.unwrap();
+        let r_off = Risk::load(&c, &cfg)?;
+        assert!(!r_off.dynamic_shrink && r_off.min_fill_ratio == ZERO);
         Ok(())
     }
 }

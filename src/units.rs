@@ -182,11 +182,19 @@ pub fn short(a: Amount) -> String {
         _ => format!("{whole}.{frac:02}"),
     }
 }
-/// A price to three decimals, as the venue ticks: "0.52", "0.515".
-pub fn price(a: Amount) -> String {
-    let milli = a.0 / (SCALE / 1000);
+/// Rounds an 18-decimal price half-up to the nearest thousandth (0.001) without overflow.
+pub fn round_milli(a: Amount) -> u128 {
+    let step = SCALE / 1000;
+    (a.0 / step).saturating_add(u128::from(a.0 % step >= step / 2))
+}
+/// Formats a rounded thousandths value as a trimmed decimal string: "0.52", "0.515", "0.03".
+pub fn format_milli(milli: u128) -> String {
     let text = format!("{}.{:03}", milli / 1000, milli % 1000);
     text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+/// A price rounded half-up to three decimals, as the venue ticks: "0.52", "0.515", "0.03".
+pub fn price(a: Amount) -> String {
+    format_milli(round_milli(a))
 }
 pub fn hex(s: &str, bytes: usize) -> bool {
     s.len() == 2 + bytes * 2 && s.starts_with("0x") && s[2..].bytes().all(|b| b.is_ascii_hexdigit())

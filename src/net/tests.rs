@@ -1480,6 +1480,11 @@ async fn shares_are_compared_with_the_fills_only_in_blocks_before_the_end() -> R
             seq: 1,
             leg_cost: ONE,
             leg_proceeds: ZERO,
+            buy_fee_shares: ZERO,
+            rebate_shares: ZERO,
+            buy_proof_height: 0,
+            rebate_checked_height: 0,
+            pre_buy_shares: ZERO,
         },
     );
     p.save(&c)?;

@@ -112,6 +112,11 @@ fn mk_intent(
         seq: 0,
         fee_in_cash,
         fee_hold: ZERO,
+        sizing: None,
+        target_cash: None,
+        shrunk: false,
+        waited_ms: None,
+        pre_buy_shares: ZERO,
     }
 }
 
@@ -1801,6 +1806,11 @@ fn s21_p1_portfolio_compaction_scales_to_10k_closed_markets() -> Result<()> {
                 seq: 2,
                 leg_cost: ZERO,
                 leg_proceeds: ZERO,
+                buy_fee_shares: ZERO,
+                rebate_shares: ZERO,
+                buy_proof_height: 0,
+                rebate_checked_height: 0,
+                pre_buy_shares: ZERO,
             },
         );
     }
@@ -2223,6 +2233,11 @@ fn bench_r21_closed_market_buy_latency() -> Result<()> {
                         seq: 2,
                         leg_cost: ZERO,
                         leg_proceeds: ZERO,
+                        buy_fee_shares: ZERO,
+                        rebate_shares: ZERO,
+                        buy_proof_height: 0,
+                        rebate_checked_height: 0,
+                        pre_buy_shares: ZERO,
                     },
                 );
             }

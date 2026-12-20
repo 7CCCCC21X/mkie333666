@@ -1978,3 +1978,104 @@ async fn monitor_tier_and_wake_endpoints_work_end_to_end() -> Result<()> {
     assert_eq!(db_body, raw_legacy);
     Ok(())
 }
+
+#[tokio::test]
+async fn execution_enhancement_limits_round_trip_via_api() -> Result<()> {
+    let s = Console::start(false).await?;
+    let cfg = Config::load("config.json")?;
+    let mut c = db::open(&s.path)?;
+    db::write(&mut c, |c| risk::adopt(c, &cfg, now()))?;
+
+    let o0 = s.get("/api/overview", Some(TOKEN)).await?.body;
+    let base = o0["limits"]["risk"].clone();
+    assert_eq!(o0["limits"]["sizing_mode"], json!("target_cash"));
+    assert_eq!(o0["limits"]["max_balance_pct"], json!("0"));
+    assert_eq!(o0["limits"]["max_chase_pct"], json!("0"));
+    assert_eq!(o0["limits"]["dynamic_shrink"], json!(false));
+    assert_eq!(o0["limits"]["min_fill_ratio"], json!("0.95"));
+    assert_eq!(o0["limits"]["limit_wait_ms"], json!(0));
+
+    let mut next = base.clone();
+    next["fixed"] = json!("0");
+    next["ratio"] = json!("0.1");
+    next["sizingMode"] = json!("target_shares");
+    next["maxBalancePct"] = json!("0.1");
+    next["maxChasePct"] = json!("0.2");
+    next["dynamicShrink"] = json!(true);
+    next["minFillRatio"] = json!("0.9");
+    next["limitWaitMs"] = json!(250);
+
+    // 1. Check lists human-readable diffs without persisting.
+    let chk = s
+        .post_json(
+            "/api/limits",
+            &json!({"base": base, "limits": next, "check": true}),
+        )
+        .await?;
+    assert_eq!(chk.status, 200, "{}", chk.body);
+    let changes = chk.body["changes"].to_string();
+    assert!(changes.contains("目标买入份额"), "{changes}");
+    assert!(changes.contains("单笔余额占比上限"), "{changes}");
+    assert!(changes.contains("相对追价上限"), "{changes}");
+    assert!(changes.contains("盘口不足动态缩单"), "{changes}");
+    assert!(changes.contains("限价回落短等"), "{changes}");
+    assert_eq!(s.risk()?, Risk::of(&cfg));
+
+    // 2. Save persists and surfaces immediately in /api/overview.
+    let saved = s
+        .post_json("/api/limits", &json!({"base": base, "limits": next}))
+        .await?;
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    let o1 = s.get("/api/overview", Some(TOKEN)).await?.body;
+    assert_eq!(o1["limits"]["sizing_mode"], json!("target_shares"));
+    assert_eq!(o1["limits"]["max_balance_pct"], json!("0.1"));
+    assert_eq!(o1["limits"]["max_chase_pct"], json!("0.2"));
+    assert_eq!(o1["limits"]["dynamic_shrink"], json!(true));
+    assert_eq!(o1["limits"]["min_fill_ratio"], json!("0.9"));
+    assert_eq!(o1["limits"]["limit_wait_ms"], json!(250));
+    assert_eq!(o1["limits"]["risk"]["sizingMode"], json!("target_shares"));
+    assert_eq!(o1["limits"]["risk"]["maxBalancePct"], json!("0.1"));
+    assert_eq!(o1["limits"]["risk"]["maxChasePct"], json!("0.2"));
+    assert_eq!(o1["limits"]["risk"]["dynamicShrink"], json!(true));
+    assert_eq!(o1["limits"]["risk"]["minFillRatio"], json!("0.9"));
+    assert_eq!(o1["limits"]["risk"]["limitWaitMs"], json!(250));
+
+    // 3. Invalid bounds are rejected with HTTP 409 and never mutate persisted state.
+    let current = o1["limits"]["risk"].clone();
+    for (field, bad_val) in [
+        ("limitWaitMs", json!(3000)),
+        ("minFillRatio", json!("0.3")),
+        ("maxBalancePct", json!("1.5")),
+        ("maxChasePct", json!("2")),
+    ] {
+        let mut bad = current.clone();
+        bad[field] = bad_val;
+        let r = s
+            .post_json("/api/limits", &json!({"base": current, "limits": bad}))
+            .await?;
+        assert_eq!(r.status, 409, "{field}: {}", r.body);
+        assert!(
+            r.body["error"].as_str().is_some_and(|e| !e.is_empty()),
+            "{field}: {}",
+            r.body
+        );
+    }
+
+    // 4. Switching to balance sizing and resetting helpers to defaults works cleanly.
+    let mut reset = current.clone();
+    reset["sizingMode"] = json!("balance");
+    reset["maxBalancePct"] = json!("0");
+    reset["maxChasePct"] = json!("0");
+    reset["dynamicShrink"] = json!(false);
+    reset["minFillRatio"] = json!("0.95");
+    reset["limitWaitMs"] = json!(0);
+    let r2 = s
+        .post_json("/api/limits", &json!({"base": current, "limits": reset}))
+        .await?;
+    assert_eq!(r2.status, 200, "{}", r2.body);
+    let o2 = s.get("/api/overview", Some(TOKEN)).await?.body;
+    assert_eq!(o2["limits"]["sizing_mode"], json!("balance"));
+    assert_eq!(o2["limits"]["dynamic_shrink"], json!(false));
+    assert_eq!(o2["limits"]["limit_wait_ms"], json!(0));
+    Ok(())
+}

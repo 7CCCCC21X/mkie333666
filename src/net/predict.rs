@@ -567,6 +567,21 @@ impl Network {
         let observed = now();
         ensure!(b.time <= observed + CLOCK_SKEW_MS, "未来盘口");
         if self.cache.write().await.book(id, b.clone()) {
+            // Fast path: single relaxed atomic load when no signal is waiting on limit pullback.
+            if self.engine.has_waits_for(id)
+                && let Some(market) = self.cache.read().await.markets.get(id).cloned()
+            {
+                let engine = std::sync::Arc::clone(&self.engine);
+                let book_now = b.clone();
+                if let Err(e) = self
+                    .db
+                    .urgent(move |c| engine.on_book_update(c, &market, &book_now, now()))
+                    .await
+                {
+                    eprintln!("市场 {id} 限价回落触发检查失败：{e:#}");
+                    self.engine.mark_waits_dirty();
+                }
+            }
             // Books are the busiest feed. One commit per update made the socket wait for
             // the disk and queued fill decisions behind each sync on the one writer thread.
             let row = (id.to_owned(), b.time, observed, serde_json::to_string(&b)?);

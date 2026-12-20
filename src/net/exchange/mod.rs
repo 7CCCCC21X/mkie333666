@@ -262,6 +262,11 @@ impl Exchange {
                 }
             }
             i.fee_hold = max_fee;
+            i.pre_buy_shares = if i.dir == crate::protocol::Direction::U {
+                state.up
+            } else {
+                state.down
+            };
         } else {
             let available = if i.dir == crate::protocol::Direction::U {
                 state.up

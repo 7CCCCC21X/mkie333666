@@ -53,14 +53,78 @@ const MOST: u128 = 1_000_000;
 const MOST_MARKETS: usize = 100;
 const MOST_STREAK: u32 = 20;
 const MOST_COOLDOWN_MINS: u32 = 1440;
+/// Maximum orderbook-triggered limit-wait duration in milliseconds.
+pub const MOST_LIMIT_WAIT_MS: u32 = 2000;
+/// Default minimum fillable ratio (95%) when dynamic partial-depth shrinking is enabled.
+pub const DEFAULT_MIN_FILL_RATIO: Amount = Amount(95 * ONE.0 / 100);
+/// Lowest permitted `min_fill_ratio` (50%) when dynamic shrinking is enabled.
+const MIN_ALLOWED_FILL_RATIO: Amount = Amount(50 * ONE.0 / 100);
 /// The alert kind of every change.
 pub const CHANGED: &str = "风控已修改";
 
 fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
+fn is_zero_amount(v: &Amount) -> bool {
+    *v == ZERO
+}
 fn is_false(v: &bool) -> bool {
     !*v
+}
+
+/// How proportional copy sizing computes the order budget when `ratio > 0`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SizingMode {
+    /// Target buy USDT amount × ratio (default — preserves legacy behavior).
+    #[default]
+    TargetCash,
+    /// Target bought shares × ratio (caps both budget and fill quantity to target_qty × ratio).
+    TargetShares,
+    /// Our own free available cash × ratio.
+    Balance,
+}
+impl SizingMode {
+    pub fn is_default(&self) -> bool {
+        *self == Self::TargetCash
+    }
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::TargetCash => "target_cash",
+            Self::TargetShares => "target_shares",
+            Self::Balance => "balance",
+        }
+    }
+    pub fn cn(&self) -> &'static str {
+        match self {
+            Self::TargetCash => "按目标金额比例",
+            Self::TargetShares => "按目标份额比例",
+            Self::Balance => "按可用余额比例",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "target_cash" | "cash" | "amount" | "金额" => Some(Self::TargetCash),
+            "target_shares" | "shares" | "qty" | "份额" => Some(Self::TargetShares),
+            "balance" | "equity" | "余额" => Some(Self::Balance),
+            _ => None,
+        }
+    }
+}
+
+/// Formats a decimal ratio (e.g. `0.1` -> `"10%"`, `0.025` -> `"2.5%"`, `0.149999999999999999` -> `"15%"`).
+pub fn format_pct(ratio: Amount) -> String {
+    let step = ONE.0 / 10_000;
+    let bps = ratio.0.saturating_add(step / 2) / step;
+    let whole = bps / 100;
+    let frac = bps % 100;
+    if frac == 0 {
+        format!("{whole}%")
+    } else if frac.is_multiple_of(10) {
+        format!("{whole}.{}%", frac / 10)
+    } else {
+        format!("{whole}.{frac:02}%")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,7 +134,7 @@ pub struct Risk {
     pub capital: Amount,
     /// The amount of every entry while `ratio` is zero.
     pub fixed: Amount,
-    /// Otherwise every entry is this share of the leader's buy.
+    /// Otherwise every entry scales by this ratio according to `sizing_mode`.
     pub ratio: Amount,
     pub max_order: Amount,
     /// Bought in one market in total.
@@ -99,6 +163,24 @@ pub struct Risk {
     /// Minutes to cool down a wallet after hitting `wallet_loss_streak` (0 = default 30 min).
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub wallet_cooldown_mins: u32,
+    /// Proportional sizing mode when `ratio > 0` (default: `target_cash`).
+    #[serde(default, skip_serializing_if = "SizingMode::is_default")]
+    pub sizing_mode: SizingMode,
+    /// Optional single-order cap as a fraction of our available cash (0 = off, e.g. 0.1 = 10%).
+    #[serde(default, skip_serializing_if = "is_zero_amount")]
+    pub max_balance_pct: Amount,
+    /// Optional relative slippage cap as a fraction of target avg price (0 = off, e.g. 0.2 = +20%).
+    #[serde(default, skip_serializing_if = "is_zero_amount")]
+    pub max_chase_pct: Amount,
+    /// When true, shrink an order down to available depth inside `limit` if >= `min_fill_ratio` (default: false).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dynamic_shrink: bool,
+    /// Minimum fillable ratio required for `dynamic_shrink` (0 = default 0.95; valid 0.50..=1.00).
+    #[serde(default, skip_serializing_if = "is_zero_amount")]
+    pub min_fill_ratio: Amount,
+    /// Orderbook-triggered limit-wait window in ms when a real-time BUY misses solely on ask > limit / depth (0 = off, max 2000).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub limit_wait_ms: u32,
 }
 
 /// Optional per-wallet independent risk overrides. Unset fields inherit global limits.
@@ -236,6 +318,12 @@ impl Risk {
             max_loss_streak: 0,
             wallet_loss_streak: 0,
             wallet_cooldown_mins: 0,
+            sizing_mode: SizingMode::TargetCash,
+            max_balance_pct: ZERO,
+            max_chase_pct: ZERO,
+            dynamic_shrink: false,
+            min_fill_ratio: ZERO,
+            limit_wait_ms: 0,
         }
     }
     pub fn apply(&self, cfg: &mut Config) {
@@ -265,6 +353,21 @@ impl Risk {
     pub fn effective_max_price(&self, cfg: &Config) -> Amount {
         self.max_price.unwrap_or(cfg.max_price)
     }
+    pub fn effective_min_fill_ratio(&self) -> Amount {
+        if self.min_fill_ratio > ZERO {
+            self.min_fill_ratio
+        } else {
+            DEFAULT_MIN_FILL_RATIO
+        }
+    }
+    /// Effective absolute chase cap above `vwap`, bounded by optional `max_chase_pct * vwap`.
+    pub fn effective_chase(&self, cfg: &Config, vwap: Amount) -> Result<Amount> {
+        if self.max_chase_pct > ZERO {
+            Ok(cfg.chase.min(vwap.cost(self.max_chase_pct)?))
+        } else {
+            Ok(cfg.chase)
+        }
+    }
     /// Compares two configured snapshots, ignoring deprecated `capital` in live mode
     /// and treating `None` optional overrides as equal to `cfg` defaults.
     pub fn same_for(&self, other: &Self, cfg: &Config, live: bool) -> bool {
@@ -273,6 +376,11 @@ impl Risk {
             trigger: Some(r.effective_trigger(cfg)),
             window_ms: Some(r.effective_window_ms(cfg)),
             max_price: Some(r.effective_max_price(cfg)),
+            min_fill_ratio: if !r.dynamic_shrink || r.min_fill_ratio == DEFAULT_MIN_FILL_RATIO {
+                ZERO
+            } else {
+                r.min_fill_ratio
+            },
             ..r.clone()
         };
         norm(self) == norm(other)
@@ -287,7 +395,7 @@ impl Risk {
         Self::load(c, &cfg)?.apply(&mut cfg);
         Ok(cfg)
     }
-    /// The entry for a leader's buy of `total`.
+    /// The entry for a leader's buy of `total` (TargetCash mode / legacy helper).
     pub fn budget(&self, total: Amount) -> Result<Amount> {
         Ok(if self.ratio > ZERO {
             total.cost(self.ratio)?
@@ -295,6 +403,48 @@ impl Risk {
             self.fixed
         }
         .min(self.max_order))
+    }
+    /// Computes `(cash_budget, optional_share_cap, sizing_label)` applying the selected
+    /// sizing mode (`target_cash` / `target_shares` / `balance`) plus triple budget protection:
+    /// `min(mode_budget, available_cash * max_balance_pct [if > 0], max_order)`.
+    pub fn budget_for(
+        &self,
+        target_cash: Amount,
+        target_qty: Amount,
+        limit: Amount,
+        available_cash: Amount,
+        wallet_fixed: Option<Amount>,
+    ) -> Result<(Amount, Option<Amount>, String)> {
+        let (raw_budget, share_cap, label) = if let Some(fixed) = wallet_fixed {
+            (fixed, None, format!("单钱包固定 {} U", short(fixed)))
+        } else if self.ratio == ZERO {
+            (self.fixed, None, format!("固定 {} U", short(self.fixed)))
+        } else {
+            let pct = format_pct(self.ratio);
+            match self.sizing_mode {
+                SizingMode::TargetCash => (
+                    target_cash.cost(self.ratio)?,
+                    None,
+                    format!("按目标金额 {pct}"),
+                ),
+                SizingMode::TargetShares => {
+                    let cap_shares = target_qty.cost(self.ratio)?;
+                    let max_cash = cap_shares.ceil_ratio(limit, ONE)?;
+                    (max_cash, Some(cap_shares), format!("按目标份额 {pct}"))
+                }
+                SizingMode::Balance => (
+                    available_cash.cost(self.ratio)?,
+                    None,
+                    format!("按可用余额 {pct}"),
+                ),
+            }
+        };
+        let mut capped = raw_budget.min(self.max_order);
+        if self.max_balance_pct > ZERO {
+            let bal_cap = available_cash.cost(self.max_balance_pct)?;
+            capped = capped.min(bal_cap);
+        }
+        Ok((capped, share_cap, label))
     }
     /// The largest entry these limits can make.
     pub fn largest(&self) -> Amount {
@@ -404,6 +554,20 @@ impl Risk {
         if self.wallet_cooldown_mins > MOST_COOLDOWN_MINS {
             p.push(format!("钱包冷却时间最多 {MOST_COOLDOWN_MINS} 分钟"));
         }
+        if self.max_balance_pct > ONE {
+            p.push("单笔占余额上限必须在 0 到 1 之间（例如 0.1 表示 10%）".into());
+        }
+        if self.max_chase_pct > ONE {
+            p.push("相对追价上限必须在 0 到 1 之间（例如 0.2 表示 20%）".into());
+        }
+        if self.min_fill_ratio > ZERO
+            && (self.min_fill_ratio < MIN_ALLOWED_FILL_RATIO || self.min_fill_ratio > ONE)
+        {
+            p.push("缩单最低比例必须在 0.5 到 1 之间（例如 0.95 表示 95%）".into());
+        }
+        if self.limit_wait_ms > MOST_LIMIT_WAIT_MS {
+            p.push(format!("限价回落等待时长最多 {MOST_LIMIT_WAIT_MS} 毫秒"));
+        }
         p
     }
     /// Whether `new` allows more money at risk anywhere.
@@ -412,6 +576,7 @@ impl Risk {
     }
     pub fn raises_for(&self, new: &Self, live: bool) -> bool {
         let weaker_streak = |old: u32, cur: u32| old > 0 && (cur == 0 || cur > old);
+        let weaker_cap = |old: Amount, cur: Amount| old > ZERO && (cur == ZERO || cur > old);
         let eff_cd = |m: u32| if m == 0 { 30 } else { m };
         (!live && new.capital > self.capital)
             || new.largest() > self.largest()
@@ -421,6 +586,13 @@ impl Risk {
             || new.loss > self.loss
             || (new.ratio > ZERO) != (self.ratio > ZERO)
             || new.ratio > self.ratio
+            || (new.ratio > ZERO && new.sizing_mode != self.sizing_mode)
+            || weaker_cap(self.max_balance_pct, new.max_balance_pct)
+            || weaker_cap(self.max_chase_pct, new.max_chase_pct)
+            || (!self.dynamic_shrink && new.dynamic_shrink)
+            || (new.dynamic_shrink
+                && new.effective_min_fill_ratio() < self.effective_min_fill_ratio())
+            || new.limit_wait_ms > self.limit_wait_ms
             || (!self.instant_follow && new.instant_follow)
             || matches!((self.trigger, new.trigger), (Some(o), Some(n)) if n < o)
             || matches!((self.window_ms, new.window_ms), (Some(o), Some(n)) if n > o)
@@ -454,7 +626,11 @@ impl Risk {
         }
         let size = |r: &Self| {
             if r.ratio > ZERO {
-                format!("目标买入额 × {}", r.ratio)
+                match r.sizing_mode {
+                    SizingMode::TargetCash => format!("目标买入额 × {}", r.ratio),
+                    SizingMode::TargetShares => format!("目标买入份额 × {}", r.ratio),
+                    SizingMode::Balance => format!("可用余额 × {}", r.ratio),
+                }
             } else {
                 format!("{} U", r.fixed)
             }
@@ -473,8 +649,28 @@ impl Risk {
                 self.fixed,
                 new.fixed,
             );
+        } else if self.sizing_mode != new.sizing_mode {
+            lines.push(format!(
+                "比例模式：{} → {}",
+                self.sizing_mode.cn(),
+                new.sizing_mode.cn()
+            ));
         }
         amount(&mut lines, "单笔上限", self.max_order, new.max_order);
+        if self.max_balance_pct != new.max_balance_pct {
+            let fmt_cap = |v: Amount| {
+                if v == ZERO {
+                    "关闭".to_owned()
+                } else {
+                    format!("不超过可用余额 {}", format_pct(v))
+                }
+            };
+            lines.push(format!(
+                "单笔余额占比上限：{} → {}",
+                fmt_cap(self.max_balance_pct),
+                fmt_cap(new.max_balance_pct)
+            ));
+        }
         amount(&mut lines, "每期累计买入", self.max_market, new.max_market);
         if self.max_markets != new.max_markets {
             lines.push(format!(
@@ -539,6 +735,51 @@ impl Risk {
                 }
             }
         }
+        if self.max_chase_pct != new.max_chase_pct {
+            let fmt_c = |v: Amount| {
+                if v == ZERO {
+                    "关闭（仅用固定追价）".to_owned()
+                } else {
+                    format!("不超过目标均价 +{}", format_pct(v))
+                }
+            };
+            lines.push(format!(
+                "相对追价上限：{} → {}",
+                fmt_c(self.max_chase_pct),
+                fmt_c(new.max_chase_pct)
+            ));
+        }
+        if self.dynamic_shrink != new.dynamic_shrink
+            || (new.dynamic_shrink
+                && self.effective_min_fill_ratio() != new.effective_min_fill_ratio())
+        {
+            let fmt_sh = |on: bool, r: Amount| {
+                if on {
+                    format!("开启（最低凑齐 {}）", format_pct(r))
+                } else {
+                    "关闭（必须全额凑齐）".to_owned()
+                }
+            };
+            lines.push(format!(
+                "盘口不足动态缩单：{} → {}",
+                fmt_sh(self.dynamic_shrink, self.effective_min_fill_ratio()),
+                fmt_sh(new.dynamic_shrink, new.effective_min_fill_ratio())
+            ));
+        }
+        if self.limit_wait_ms != new.limit_wait_ms {
+            let fmt_w = |ms: u32| {
+                if ms == 0 {
+                    "关闭（立即判定）".to_owned()
+                } else {
+                    format!("开启（最长等 {ms} 毫秒）")
+                }
+            };
+            lines.push(format!(
+                "限价回落短等：{} → {}",
+                fmt_w(self.limit_wait_ms),
+                fmt_w(new.limit_wait_ms)
+            ));
+        }
         if self.max_loss_streak != new.max_loss_streak {
             let fmt_s = |n: u32| {
                 if n == 0 {
@@ -593,7 +834,7 @@ pub fn configured(c: &Connection, cfg: &Config) -> Result<Risk> {
 /// whenever they differ from those of the last start, otherwise those in force.
 /// - In live mode, changes to the deprecated `capital` field never reset console edits.
 /// - Changes to file strategy fields (`trigger`, `window_ms`, `max_price`) take effect on restart.
-/// - Console consecutive-loss protections (not present in config files) are preserved across file edits.
+/// - Console consecutive-loss protections and execution helpers (not present in config files) are preserved across file edits.
 pub fn next_start(c: &Connection, cfg: &Config) -> Result<Risk> {
     let live = db::flag(c, "live")?;
     let configured = Risk::of(cfg);
@@ -615,11 +856,17 @@ pub fn next_start(c: &Connection, cfg: &Config) -> Result<Risk> {
     }
     let mut next = if !money_same {
         Risk {
-            // Preserve console streak protections & instant_follow which have no config-file counterpart.
+            // Preserve console streak protections & execution helpers which have no config-file counterpart.
             instant_follow: current.instant_follow,
             max_loss_streak: current.max_loss_streak,
             wallet_loss_streak: current.wallet_loss_streak,
             wallet_cooldown_mins: current.wallet_cooldown_mins,
+            sizing_mode: current.sizing_mode,
+            max_balance_pct: current.max_balance_pct,
+            max_chase_pct: current.max_chase_pct,
+            dynamic_shrink: current.dynamic_shrink,
+            min_fill_ratio: current.min_fill_ratio,
+            limit_wait_ms: current.limit_wait_ms,
             // Preserve unchanged strategy overrides when only money limits changed.
             trigger: current.trigger,
             window_ms: current.window_ms,
@@ -769,6 +1016,9 @@ fn change_by(
     }
     if new.max_price == Some(cfg.max_price) {
         new.max_price = None;
+    }
+    if !new.dynamic_shrink || new.min_fill_ratio == DEFAULT_MIN_FILL_RATIO {
+        new.min_fill_ratio = ZERO;
     }
     let problems = new.problems_for(live);
     if !problems.is_empty() {

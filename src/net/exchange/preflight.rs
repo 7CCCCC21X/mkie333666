@@ -382,20 +382,36 @@ fn store_snapshot(
     let mut p = crate::orders::Portfolio::load(c, cfg, t)?;
     let mut ok = orders_clear;
     for (id, s) in states {
+        let mut need_lock = false;
+        let mut check_rebate: Option<(crate::protocol::Direction, Amount)> = None;
         if let Some(pos) = p.positions.get(&id) {
             let actual = if pos.dir == crate::protocol::Direction::U {
                 s.up
             } else {
                 s.down
             };
-            if actual < pos.qty && !db::pending(c, Some(&id))? {
-                let newer =
-                    db::get::<u64>(c, &format!("proof_height:{id}"))?.is_some_and(|n| n > s.height);
-                if !newer {
-                    db::lock(c, &id, "本人可卖份额低于策略净持仓")?;
+            if !db::pending(c, Some(&id))? {
+                if actual < pos.qty {
+                    let newer = db::get::<u64>(c, &format!("proof_height:{id}"))?
+                        .is_some_and(|n| n > s.height);
+                    if !newer {
+                        need_lock = true;
+                    }
+                    ok = false;
+                } else if !pos.sold
+                    && pos.qty >= crate::protocol::MIN_SHARES
+                    && pos.buy_proof_height > 0
+                    && pos.rebate_checked_height < pos.buy_proof_height
+                {
+                    check_rebate = Some((pos.dir, actual));
                 }
-                ok = false;
             }
+        }
+        if need_lock {
+            db::lock(c, &id, "本人可卖份额低于策略净持仓")?;
+        }
+        if let Some((dir, actual)) = check_rebate {
+            crate::orders::reconcile_fee_rebate_in(c, &mut p, &id, dir, actual, s.height, t)?;
         }
         db::put(c, &format!("funds:{id}"), &s)?;
     }
@@ -529,6 +545,11 @@ mod tests {
                 seq: 1,
                 leg_cost: amount("5"),
                 leg_proceeds: ZERO,
+                buy_fee_shares: ZERO,
+                rebate_shares: ZERO,
+                buy_proof_height: 0,
+                rebate_checked_height: 0,
+                pre_buy_shares: ZERO,
             },
         );
         p.save(&c)?;

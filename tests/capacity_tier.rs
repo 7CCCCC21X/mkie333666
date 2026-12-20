@@ -354,6 +354,11 @@ fn zero_balance_safety_guardrails_and_exit_under_unfollow() -> Result<()> {
             spent: a("5"),
             leg_cost: a("5"),
             leg_proceeds: ZERO,
+            buy_fee_shares: ZERO,
+            rebate_shares: ZERO,
+            buy_proof_height: 0,
+            rebate_checked_height: 0,
+            pre_buy_shares: ZERO,
             opens: 1,
             sold: false,
             seq: 1,
@@ -423,6 +428,11 @@ fn zero_balance_safety_guardrails_and_exit_under_unfollow() -> Result<()> {
         shares: None,
         fee_in_cash: false,
         fee_hold: ZERO,
+        sizing: None,
+        target_cash: None,
+        shrunk: false,
+        waited_ms: None,
+        pre_buy_shares: ZERO,
     };
     c.execute(
         "INSERT INTO intents(id,hash,market,status,source,data) VALUES(?,?,?,?,?,?)",

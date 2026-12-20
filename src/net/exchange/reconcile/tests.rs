@@ -964,6 +964,11 @@ async fn claim_all_prioritizes_unsent_protective_sell_ahead_of_stale_unknown_ord
         shares: None,
         fee_in_cash: true,
         fee_hold: ZERO,
+        sizing: None,
+        target_cash: None,
+        shrunk: false,
+        waited_ms: None,
+        pre_buy_shares: ZERO,
     };
     let sell_sub = Submission {
         plan: sell_plan,
@@ -1185,6 +1190,11 @@ async fn predict_v2_malformed_evidence_log_errors_without_advancing_checkpoint()
             shares: None,
             fee_in_cash: true,
             fee_hold: amount("0.05"),
+            sizing: None,
+            target_cash: None,
+            shrunk: false,
+            waited_ms: None,
+            pre_buy_shares: ZERO,
         },
         submission: Submission {
             plan,

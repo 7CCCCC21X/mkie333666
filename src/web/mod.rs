@@ -67,6 +67,8 @@ const CONNECTIONS: usize = 32;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(20);
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 const BODY_LIMIT: usize = 1024;
+/// Risk updates send both `base` and `limits` snapshots with optional execution settings.
+const LIMITS_BODY_LIMIT: usize = 4096;
 /// A follow change lists up to `follow::MOST_ITEMS` addresses, each with a name.
 const FOLLOW_LIMIT: usize = 16 * 1024;
 /// A connection is asked to close after this long. Longer than 2m avoids churn under Cloud Shell's proxy.
@@ -1126,6 +1128,8 @@ impl App {
 fn limit(path: &str) -> usize {
     if path == "/api/follow" || path == "/api/mute" {
         FOLLOW_LIMIT
+    } else if path == "/api/limits" {
+        LIMITS_BODY_LIMIT
     } else {
         BODY_LIMIT
     }

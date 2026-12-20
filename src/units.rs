@@ -68,6 +68,51 @@ impl Amount {
         format!("{sign}{}", Amount(self.0.abs_diff(rhs.0)))
     }
 }
+
+/// Computes a target fill's VWAP (`cash / qty`) and recovers an exact market price tick ONLY
+/// when `cash / qty` falls below the immediately adjacent tick strictly due to integer wei
+/// truncation of on-chain `makerAmount`/`takerAmount` (never rounding genuine sub-tick averages
+/// upward).
+///
+/// Proof invariants for recovering `p_next = ((p_raw / tick) + 1) * tick`:
+/// 1. `tick > 0`, `p_raw` is not already a multiple of `tick`, and `p_next <= ONE`.
+/// 2. The exact cross-multiplied deficit `qty * p_next - cash * SCALE` is within the integer
+///    truncation envelope of `n = fill_count.clamp(1, 200)` fills: `n * (SCALE + p_next)`
+///    (at most 1 wei of USDT + 1 wei of shares per fill).
+/// 3. `p_next - p_raw <= (tick / 1_000_000).max(1)` (<= 0.0001% of one tick), so genuine
+///    sub-tick averages (e.g. `0.51999`) are never rounded up.
+pub fn exact_tick_vwap(cash: Amount, qty: Amount, tick: u128, fill_count: u32) -> Result<Amount> {
+    let raw = cash.ratio(ONE, qty)?;
+    if tick == 0 || raw.0.is_multiple_of(tick) {
+        return Ok(raw);
+    }
+    let Some(next_raw) = (raw.0 / tick)
+        .checked_add(1)
+        .and_then(|k| k.checked_mul(tick))
+    else {
+        return Ok(raw);
+    };
+    if next_raw > ONE.0 {
+        return Ok(raw);
+    }
+    let max_price_eps = (tick / 1_000_000).max(1);
+    if next_raw - raw.0 > max_price_eps {
+        return Ok(raw);
+    }
+    let lhs = U256::from(qty.0) * U256::from(next_raw);
+    let rhs = U256::from(cash.0) * U256::from(SCALE);
+    if lhs <= rhs {
+        return Ok(Amount(next_raw));
+    }
+    let deficit = lhs - rhs;
+    let n = U256::from(fill_count.clamp(1, 200) as u128);
+    let max_deficit = n * (U256::from(SCALE) + U256::from(next_raw));
+    if deficit <= max_deficit {
+        Ok(Amount(next_raw))
+    } else {
+        Ok(raw)
+    }
+}
 impl FromStr for Amount {
     type Err = anyhow::Error;
     fn from_str(s: &str) -> Result<Self> {
@@ -441,6 +486,47 @@ mod tests {
         // A JSON number never becomes an amount.
         assert!(serde_json::from_str::<Amount>("1").is_err());
         assert!(serde_json::from_str::<Amount>("0.5").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn exact_tick_vwap_recovers_only_wei_truncation() -> Result<()> {
+        let tick = SCALE / 100; // 0.01
+        // Real live trade 5366076 (22:35:19): cash/qty floored to 0.519999999999999999 -> exact 0.52.
+        let c1: Amount = "481.48148148148148148".parse()?;
+        let q1: Amount = "925.925925925925925924".parse()?;
+        assert_eq!(c1.ratio(ONE, q1)?, "0.519999999999999999".parse()?);
+        assert_eq!(exact_tick_vwap(c1, q1, tick, 1)?, "0.52".parse()?);
+
+        // Real live trade 5364604 (0.03): cash/qty floored to 0.029999999999999999 -> exact 0.03.
+        let c2: Amount = "85.714285714285714285".parse()?;
+        let q2: Amount = "2857.142857142857142856".parse()?;
+        assert_eq!(c2.ratio(ONE, q2)?, "0.029999999999999999".parse()?);
+        assert_eq!(exact_tick_vwap(c2, q2, tick, 1)?, "0.03".parse()?);
+
+        // Real live trade 5366161 boundary (0.45): 1-wei truncated -> exact 0.45.
+        let q3: Amount = "1111.111111111111111112".parse()?;
+        let c3 = q3.cost("0.45".parse()?)?;
+        assert_eq!(c3.ratio(ONE, q3)?, "0.449999999999999999".parse()?);
+        assert_eq!(exact_tick_vwap(c3, q3, tick, 1)?, "0.45".parse()?);
+
+        // Genuine sub-tick averages MUST NOT be rounded up to the next tick!
+        for (cash_s, qty_s) in [
+            ("51.9", "100"),
+            ("51.99", "100"),
+            ("51.999", "100"),
+            ("51.999999", "100"),
+            ("51.999999999", "100"),
+        ] {
+            let c: Amount = cash_s.parse()?;
+            let q: Amount = qty_s.parse()?;
+            let raw = c.ratio(ONE, q)?;
+            assert_eq!(
+                exact_tick_vwap(c, q, tick, 1)?,
+                raw,
+                "genuine sub-tick {cash_s}/{qty_s} must not round up"
+            );
+        }
         Ok(())
     }
 }

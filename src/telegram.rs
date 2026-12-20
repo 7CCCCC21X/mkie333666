@@ -445,6 +445,10 @@ enum Ask {
     ChasePct(String),
     /// `/mode <single|independent|quorum [N]>`: configure market copy mode.
     Mode(String),
+    /// `/add <0..10|off>`: configure same-wallet same-direction add-on cap.
+    Add(String),
+    /// `/requote <on|off>`: toggle bounded safe re-quote after confirmed zero-fill cancellation.
+    Requote(String),
     /// Confirmation button for a checked risk/sizing/trigger change.
     ApplyRisk(Option<i64>),
     Menu,
@@ -565,6 +569,12 @@ fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
         }
         if name == "/mode" {
             return Some(Ask::Mode(addresses(text).trim().to_owned()));
+        }
+        if name == "/add" {
+            return Some(Ask::Add(addresses(text).trim().to_owned()));
+        }
+        if name == "/requote" {
+            return Some(Ask::Requote(addresses(text).trim().to_owned()));
         }
         if let Some(mode) = Mode::ALL.into_iter().find(|m| m.command() == name) {
             return Some(if addresses(text).trim().is_empty() {
@@ -750,6 +760,14 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
         } else {
             parts.push("短等关闭".into());
         }
+        if risk.max_adds > 0 {
+            parts.push(format!("同向加仓 ≤ {} 次", risk.max_adds));
+        } else {
+            parts.push("同向加仓关闭".into());
+        }
+        if risk.requote_on_zero_fill {
+            parts.push("零成交安全重报开".into());
+        }
         parts.join(" · ")
     };
     let streak = {
@@ -788,8 +806,10 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
 • /ratio 10% 50 — 按目标买入额 10% 跟单，单笔上限 50 U（可加 shares 或 balance 切换按份额/按余额）\n\
 • /fixed 20 — 切回每单固定 20 U（也可 /fixed 20 50 同时设单笔上限）\n\
 • /cap 10% — 单笔不超过可用余额 10%（/cap off 关闭）\n\
-• /shrink on 95% — 盘口略不足时自动缩单（/shrink off 关闭）\n\
+• /shrink on 40% — 盘口不足时自动缩单（最低 10%–100%，/shrink off 关闭）\n\
 • /wait 250 — 盘口超限价时短等 250ms 按推送触发（/wait off 关闭）\n\
+• /requote on — 确认零成交作废后按盘口安全重报最多 1 次（需开启 /wait，/requote off 关闭）\n\
+• /add 2 — 允许同地址同方向连续加仓最多 2 次（/add off 恢复禁止加仓）\n\
 • /chasepct 20% — 低价档相对追价上限 +20%（/chasepct off 关闭）\n\
 • /instant on — 开启即时跟单（/instant off 恢复 {eff_window_s} 秒满 {} U 门槛）\n\
 • 直接点下方“即时跟单”按钮可一键核对切换",
@@ -1277,7 +1297,7 @@ fn preview_shrink(
         };
         return Ok((
             format!(
-                "{cur}\n用法：/shrink on [95%]（开启，最低比例 50%–100%）或 /shrink off（关闭）"
+                "{cur}\n用法：/shrink on [40%]（开启，最低比例 10%–100%，默认 95%）或 /shrink off（关闭）"
             ),
             None,
         ));
@@ -1293,7 +1313,7 @@ fn preview_shrink(
             if let Some(r_str) = parts.get(1) {
                 match parse_ratio(r_str) {
                     Ok(r) if r == ZERO => {
-                        return Ok(("最低凑齐比例必须在 50%–100% 之间，不能填 0%".into(), None));
+                        return Ok(("最低凑齐比例必须在 10%–100% 之间，不能填 0%".into(), None));
                     }
                     Ok(r) => next.min_fill_ratio = r,
                     Err(msg) => return Ok((msg, None)),
@@ -1302,7 +1322,7 @@ fn preview_shrink(
         }
         other => {
             return Ok((
-                format!("无法识别：{other}\n用法：/shrink on 95% 或 /shrink off"),
+                format!("无法识别：{other}\n用法：/shrink on 40% 或 /shrink off"),
                 None,
             ));
         }
@@ -1344,6 +1364,91 @@ fn preview_wait(
         next.limit_wait_ms = ms;
     }
     preview_risk_change(c, cfg, "修改限价回落短等", next, None, code)
+}
+
+fn preview_add(
+    c: &Connection,
+    cfg: &Config,
+    arg: &str,
+    code: i64,
+) -> Result<(String, Option<(Risk, Risk)>)> {
+    let current = Risk::load(c, cfg)?;
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        let cur = if current.max_adds > 0 {
+            format!(
+                "当前：允许同一钱包同方向连续加仓最多 {} 次",
+                current.max_adds
+            )
+        } else {
+            "当前：禁止同向加仓（仅开一次，防止重复建仓）".into()
+        };
+        return Ok((
+            format!(
+                "{cur}\n用法：/add 2（允许连续加仓 1–{} 次，仍受单场/余额/日亏上限约束）或 /add off（禁止加仓）",
+                risk::MOST_ADDS
+            ),
+            None,
+        ));
+    }
+    let mut next = current.clone();
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "0" | "off" | "关" | "关闭" | "禁止") {
+        next.max_adds = 0;
+    } else {
+        let digits = lower.trim_end_matches('次').trim();
+        let Ok(n) = digits.parse::<u32>() else {
+            return Ok((
+                format!(
+                    "次数格式不对：{trimmed}，请填 0–{} 的整数或 off",
+                    risk::MOST_ADDS
+                ),
+                None,
+            ));
+        };
+        next.max_adds = n;
+    }
+    preview_risk_change(c, cfg, "修改同向加仓上限", next, None, code)
+}
+
+fn preview_requote(
+    c: &Connection,
+    cfg: &Config,
+    arg: &str,
+    code: i64,
+) -> Result<(String, Option<(Risk, Risk)>)> {
+    let current = Risk::load(c, cfg)?;
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        let cur = if current.requote_on_zero_fill {
+            format!(
+                "当前：开启（确认 FOK 零成交作废后按盘口安全重报最多 1 次；当前短等 {} ms）",
+                current.limit_wait_ms
+            )
+        } else {
+            "当前：关闭（订单零成交作废后不再自动补单）".into()
+        };
+        return Ok((
+            format!("{cur}\n用法：/requote on（开启，需同时开启 /wait）或 /requote off（关闭）"),
+            None,
+        ));
+    }
+    let mut next = current.clone();
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "on" | "1" | "true" | "开" | "开启" => next.requote_on_zero_fill = true,
+        "off" | "0" | "false" | "关" | "关闭" => next.requote_on_zero_fill = false,
+        other => {
+            return Ok((
+                format!("无法识别：{other}\n用法：/requote on 或 /requote off"),
+                None,
+            ));
+        }
+    }
+    let note = (next.requote_on_zero_fill && next.limit_wait_ms == 0).then(|| {
+        "提示：当前限价短等已关闭，请同时发送 /wait 500 开启短等窗口，零成交重报才会生效".to_owned()
+    });
+    preview_risk_change(c, cfg, "修改零成交作废安全重报", next, note, code)
 }
 /// The reply to addresses sent after /follow, /watch or /unfollow, and what its button saves:
 /// nothing when there is nothing to save or when the confirmation text would be truncated.
@@ -2284,6 +2389,8 @@ impl Bot {
                 | Ask::Wait(_)
                 | Ask::ChasePct(_)
                 | Ask::Mode(_)
+                | Ask::Add(_)
+                | Ask::Requote(_)
                 | Ask::ApplyRisk(_)
                     if !private =>
                 {
@@ -2297,6 +2404,8 @@ impl Bot {
                 | Ask::Wait(_)
                 | Ask::ChasePct(_)
                 | Ask::Mode(_)
+                | Ask::Add(_)
+                | Ask::Requote(_)
                 | Ask::ApplyRisk(_)
                     if self.settings.is_none() =>
                 {
@@ -2309,7 +2418,9 @@ impl Bot {
                 | Ask::Shrink(_)
                 | Ask::Wait(_)
                 | Ask::ChasePct(_)
-                | Ask::Mode(_) => {
+                | Ask::Mode(_)
+                | Ask::Add(_)
+                | Ask::Requote(_) => {
                     let (cfg, _) = self.settings.as_deref().context("缺少设置")?;
                     let (reply, plan) = match &asked {
                         Ask::Ratio(arg) => preview_ratio(c, cfg, arg, message)?,
@@ -2320,6 +2431,8 @@ impl Bot {
                         Ask::Wait(arg) => preview_wait(c, cfg, arg, message)?,
                         Ask::ChasePct(arg) => preview_chase_pct(c, cfg, arg, message)?,
                         Ask::Mode(arg) => preview_mode(c, cfg, arg, message)?,
+                        Ask::Add(arg) => preview_add(c, cfg, arg, message)?,
+                        Ask::Requote(arg) => preview_requote(c, cfg, arg, message)?,
                         _ => unreachable!(),
                     };
                     if let Some((base, next)) = plan {
@@ -4835,6 +4948,61 @@ mod tests {
         let r3 = Risk::load(&c, &cfg)?;
         assert_eq!(r3.copy_mode, risk::CopyMode::SingleLeader);
         assert_eq!(r3.effective_confirmations(&cfg), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn telegram_shrink_40pct_add_and_requote_commands_work_safely() -> Result<()> {
+        let mut c = db::memory()?;
+        let (mut bot, cfg, _) = follow_bot(&c)?;
+        risk::adopt(&c, &cfg, now())?;
+        bot.chats.push(42);
+        bot.install(&c)?;
+
+        // Group chat must refuse /add and /requote.
+        let (grp_add, _) = tap(&bot, &mut c, 1, 7, "/add 2")?.unwrap();
+        assert!(grp_add.contains("私信"), "{grp_add}");
+        let (grp_rq, _) = tap(&bot, &mut c, 2, 7, "/requote on")?.unwrap();
+        assert!(grp_rq.contains("私信"), "{grp_rq}");
+
+        // `/shrink on 40%` now passes validation (10%–100%), while `/shrink on 5%` is rejected.
+        let (bad_s, _) = dm(&bot, &mut c, 3, 7, "/shrink on 5%")?.unwrap();
+        assert!(bad_s.contains("0.1 到 1"), "{bad_s}");
+        let (p_s, k_s) = dm(&bot, &mut c, 4, 7, "/shrink on 40%")?.unwrap();
+        assert!(p_s.contains("40%"), "{p_s}");
+        assert_eq!(k_s, ["确认修改风控 #4", "取消"]);
+        dm(&bot, &mut c, 5, 7, "确认修改风控 #4")?.unwrap();
+        let r1 = Risk::load(&c, &cfg)?;
+        assert!(r1.dynamic_shrink);
+        assert_eq!(r1.effective_min_fill_ratio(), "0.4".parse()?);
+
+        // `/add 2` enables consecutive add-ons up to 2, `/add 15` is rejected.
+        let (bad_a, _) = dm(&bot, &mut c, 6, 7, "/add 15")?.unwrap();
+        assert!(bad_a.contains("最多 10"), "{bad_a}");
+        let (p_a, k_a) = dm(&bot, &mut c, 7, 7, "/add 2")?.unwrap();
+        assert!(p_a.contains("最多加仓 2 次"), "{p_a}");
+        assert_eq!(k_a, ["确认修改风控 #7", "取消"]);
+        dm(&bot, &mut c, 8, 7, "确认修改风控 #7")?.unwrap();
+        assert_eq!(Risk::load(&c, &cfg)?.max_adds, 2);
+
+        // `/requote on` reminds user to enable /wait when limit_wait_ms == 0, and saves on confirm.
+        let (p_rq, k_rq) = dm(&bot, &mut c, 9, 7, "/requote on")?.unwrap();
+        assert!(
+            p_rq.contains("零成交作废安全重报") && p_rq.contains("/wait"),
+            "{p_rq}"
+        );
+        assert_eq!(k_rq, ["确认修改风控 #9", "取消"]);
+        dm(&bot, &mut c, 10, 7, "确认修改风控 #9")?.unwrap();
+        assert!(Risk::load(&c, &cfg)?.requote_on_zero_fill);
+
+        // `/settings` surfaces all new controls clearly.
+        let (st, _) = dm(&bot, &mut c, 11, 7, "/settings")?.unwrap();
+        assert!(
+            st.contains("动态缩单 ≥ 40%")
+                && st.contains("同向加仓 ≤ 2 次")
+                && st.contains("零成交安全重报开"),
+            "{st}"
+        );
         Ok(())
     }
 }

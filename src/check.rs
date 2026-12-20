@@ -571,6 +571,12 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
     if risk.limit_wait_ms > 0 {
         write!(s, "，限价短等 {} ms", risk.limit_wait_ms)?;
     }
+    if risk.max_adds > 0 {
+        write!(s, "，同地址最多加仓 {} 次", risk.max_adds)?;
+    }
+    if risk.requote_on_zero_fill {
+        s.push_str("，零成交安全重报开");
+    }
     s.push('\n');
     let streaks = crate::risk::StreakState::load(c, t)?;
     let cooling: Vec<String> = streaks
@@ -984,6 +990,7 @@ pub(crate) fn explain(reason: &str, cfg: &Config) -> String {
         "目标双边持仓" => "没跟：目标同时持有涨和跌",
         "等待期间目标已减仓" => "没跟：等待限价回落期间目标已卖出减仓",
         "等待限价回落" => "等待中：盘口卖价略高或深度略少，短暂等待回落至限价内",
+        "等待零成交重报" => "等待中：原单确认零成交，等待新盘口评估安全重报",
         "集群去重或反手次数已满" => {
             "没跟：这一场已有持仓（跟的别人或同一方向），或反手次数已满"
         }
@@ -1056,7 +1063,7 @@ pub fn decisions(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<
     let names = Names::new(&Graph::load(c, w)?);
     let mut s = String::from("最近决策（新的在上）\n");
     let mut q = c.prepare_cached(
-        "SELECT d.market,d.wallet,d.side,d.outcome,d.observed_ms,d.reason,i.status,n.detail
+        "SELECT d.market,d.wallet,d.side,d.outcome,d.observed_ms,d.reason,i.status,n.detail,i.data
          FROM decisions d
          LEFT JOIN intents i ON i.hash=d.intent
          LEFT JOIN decision_notes n ON n.id=d.id
@@ -1068,8 +1075,16 @@ pub fn decisions(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<
     while let Some(r) = rows.next()? {
         let (market, wallet, side, dir): (String, String, String, String) =
             (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
-        let (at, reason, status, detail): (i64, String, Option<String>, Option<String>) =
-            (r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?);
+        let (at, reason, status, detail, intent_data): (
+            i64,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = (r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?);
+        let parsed_intent = intent_data
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Intent>(raw).ok());
         write!(
             s,
             "\n{} {} {} · {}\n→ {}",
@@ -1083,7 +1098,21 @@ pub fn decisions(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<
             write!(s, "（{detail}）")?;
         }
         if let Some(status) = status {
-            write!(s, "，订单{}", order_state(&status))?;
+            if let Some(ref i) = parsed_intent
+                && i.terminal_reason.is_some()
+            {
+                write!(
+                    s,
+                    "，{}",
+                    crate::orders::terminal_reason_cn(
+                        i.terminal_reason.as_deref(),
+                        i.status,
+                        i.side == Side::Buy
+                    )
+                )?;
+            } else {
+                write!(s, "，订单{}", order_state(&status))?;
+            }
         }
         s.push('\n');
         shown += 1;
@@ -1718,6 +1747,7 @@ mod tests {
                 basis: a("5"),
                 spent: a("5"),
                 opens: 1,
+                adds: 0,
                 sold: false,
                 seq: 1,
                 leg_cost: a("5"),
@@ -1739,6 +1769,7 @@ mod tests {
                 basis: ZERO,
                 spent: a("5"),
                 opens: 1,
+                adds: 0,
                 sold: true,
                 seq: 1,
                 leg_cost: ZERO,
@@ -2017,6 +2048,11 @@ mod tests {
             shrunk: false,
             waited_ms: None,
             pre_buy_shares: ZERO,
+            is_add: false,
+            requote_attempt: 0,
+            terminal_reason: None,
+            submit_book: None,
+            exec_timing: None,
             status,
             filled: Receipt {
                 cash: a(cash),
@@ -2222,6 +2258,7 @@ mod tests {
             basis: a(basis),
             spent: a(basis),
             opens: 1,
+            adds: 0,
             sold: false,
             seq: 1,
             leg_cost: a(basis),

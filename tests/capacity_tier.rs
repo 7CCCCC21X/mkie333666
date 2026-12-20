@@ -360,6 +360,7 @@ fn zero_balance_safety_guardrails_and_exit_under_unfollow() -> Result<()> {
             rebate_checked_height: 0,
             pre_buy_shares: ZERO,
             opens: 1,
+            adds: 0,
             sold: false,
             seq: 1,
         },
@@ -433,6 +434,11 @@ fn zero_balance_safety_guardrails_and_exit_under_unfollow() -> Result<()> {
         shrunk: false,
         waited_ms: None,
         pre_buy_shares: ZERO,
+        is_add: false,
+        requote_attempt: 0,
+        terminal_reason: None,
+        submit_book: None,
+        exec_timing: None,
     };
     c.execute(
         "INSERT INTO intents(id,hash,market,status,source,data) VALUES(?,?,?,?,?,?)",

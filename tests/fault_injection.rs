@@ -117,6 +117,11 @@ fn mk_intent(
         shrunk: false,
         waited_ms: None,
         pre_buy_shares: ZERO,
+        is_add: false,
+        requote_attempt: 0,
+        terminal_reason: None,
+        submit_book: None,
+        exec_timing: None,
     }
 }
 
@@ -1797,6 +1802,7 @@ fn s21_p1_portfolio_compaction_scales_to_10k_closed_markets() -> Result<()> {
                 basis: ZERO,
                 spent: a("5"),
                 opens: 1,
+                adds: 0,
                 sold: true,
                 seq: 2,
                 leg_cost: ZERO,
@@ -2224,6 +2230,7 @@ fn bench_r21_closed_market_buy_latency() -> Result<()> {
                         basis: ZERO,
                         spent: a("5"),
                         opens: 1,
+                        adds: 0,
                         sold: true,
                         seq: 2,
                         leg_cost: ZERO,

@@ -969,6 +969,11 @@ async fn claim_all_prioritizes_unsent_protective_sell_ahead_of_stale_unknown_ord
         shrunk: false,
         waited_ms: None,
         pre_buy_shares: ZERO,
+        is_add: false,
+        requote_attempt: 0,
+        terminal_reason: None,
+        submit_book: None,
+        exec_timing: None,
     };
     let sell_sub = Submission {
         plan: sell_plan,
@@ -979,6 +984,7 @@ async fn claim_all_prioritizes_unsent_protective_sell_ahead_of_stale_unknown_ord
         attempted: None,
         cancel_requested: false,
         locked_until: None,
+        requote: None,
     };
     c.execute(
         "INSERT INTO intents VALUES(?,?,?,?,?,?)",
@@ -1195,6 +1201,11 @@ async fn predict_v2_malformed_evidence_log_errors_without_advancing_checkpoint()
             shrunk: false,
             waited_ms: None,
             pre_buy_shares: ZERO,
+            is_add: false,
+            requote_attempt: 0,
+            terminal_reason: None,
+            submit_book: None,
+            exec_timing: None,
         },
         submission: Submission {
             plan,
@@ -1205,6 +1216,7 @@ async fn predict_v2_malformed_evidence_log_errors_without_advancing_checkpoint()
             attempted: Some(now() - 500),
             cancel_requested: false,
             locked_until: None,
+            requote: None,
         },
         send: false,
     };
@@ -1287,5 +1299,79 @@ async fn startup_network_recovery_retains_expired_market_with_unresolved_intent(
         cache.markets.contains_key("987654"),
         "expired market with UNKNOWN intent must be recovered into cache on startup"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn zero_fill_expired_records_terminal_reason_timing_and_enqueues_bounded_requote()
+-> Result<()> {
+    // End-to-end live reconcile test:
+    // 1. Enable `limit_wait_ms = 500` + `requote_on_zero_fill = true`.
+    // 2. Plan & dispatch a BUY order; venue responds `EXPIRED` with 0 fills.
+    // 3. After block stability, `poll` marks Intent `CANCELLED` with `terminal_reason = "EXPIRED"`,
+    //    captures `SubmitBook` + `ExecTiming` (`submit_ms`, `venue_terminal_ms`, `confirm_ms`),
+    //    emits an alert naming `FOK 未撮合过期`, and enqueues exactly 1 bounded zero-fill requote.
+    let t = TestRun::init(false).await?;
+    {
+        let c = db::open(&t.path)?;
+        let mut r = crate::risk::Risk::load(&c, &t.net.cfg)?;
+        r.limit_wait_ms = 500;
+        r.requote_on_zero_fill = true;
+        db::put(&c, "risk", &r)?;
+    }
+    let hash = t.plan(amount("50"))?.expect("planned live buy");
+    *t.calls.status.lock().unwrap() = "EXPIRED".to_owned();
+    let j = t.take()?.expect("claimed buy job");
+    assert!(j.send);
+    assert!(
+        j.submission.requote.is_some(),
+        "primary buy carries requote context"
+    );
+    t.x.dispatch(&t.net, &j).await?;
+
+    // First poll sees EXPIRED and records `first_terminal_ms`; advance mock block clock relative
+    // to the first terminal observation so second poll finalizes `CANCELLED` + enqueues requote.
+    let j1 = t.take()?.expect("pending job for poll 1");
+    t.x.poll(&t.net, &j1).await?;
+    {
+        let c = db::open(&t.path)?;
+        let key = format!("terminal:{hash}");
+        let (state, qty, _) = db::get::<(String, Amount, i64)>(&c, &key)?.unwrap();
+        db::put(&c, &key, &(state, qty, now() - 10_000))?;
+    }
+    let j2 = t.take()?.expect("pending job for poll 2");
+    t.x.poll(&t.net, &j2).await?;
+
+    let c = db::open(&t.path)?;
+    let intent = Intent::by_hash(&c, &hash)?.expect("finalized intent");
+    assert_eq!(intent.status, Status::Cancelled);
+    assert_eq!(intent.filled.qty, ZERO);
+    assert_eq!(intent.terminal_reason.as_deref(), Some("EXPIRED"));
+    let sb = intent.submit_book.expect("pre-submit book snapshot stored");
+    assert!(sb.best_price > ZERO && sb.depth_cash > ZERO);
+    let et = intent.exec_timing.expect("stage timing stored");
+    assert!(et.submit_ms.is_some());
+    assert!(et.venue_terminal_ms.is_some());
+    assert!(et.confirm_ms.is_some());
+
+    // Alert distinguishes FOK expiry and notes requote queueing.
+    let body: String = c.query_row(
+        "SELECT body FROM alerts WHERE kind='本人订单核对' ORDER BY rowid DESC LIMIT 1",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(body.contains("FOK/IOC 未匹配过期 EXPIRED"), "{body}");
+    assert!(body.contains("提交前盘口"), "{body}");
+    assert!(body.contains("耗时分解"), "{body}");
+    assert!(body.contains("已入队安全重报评估"), "{body}");
+
+    // Pending waits now holds the single bounded requote `#rq1`.
+    let rq_decision: String = c.query_row(
+        "SELECT reason FROM decisions WHERE id=?",
+        [format!("{}#rq1", intent.source)],
+        |r| r.get(0),
+    )?;
+    assert_eq!(rq_decision, "等待零成交重报");
+    assert!(t.net.engine.has_waits());
     Ok(())
 }

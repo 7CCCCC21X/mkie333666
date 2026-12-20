@@ -1476,6 +1476,7 @@ async fn shares_are_compared_with_the_fills_only_in_blocks_before_the_end() -> R
             basis: ONE,
             spent: ONE,
             opens: 1,
+            adds: 0,
             sold: false,
             seq: 1,
             leg_cost: ONE,

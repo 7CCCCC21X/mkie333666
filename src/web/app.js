@@ -862,6 +862,14 @@
     } else {
       execParts.push('限价短等关闭');
     }
+    if (L.requote_on_zero_fill) {
+      execParts.push('零成交安全重报开');
+    }
+    if (Number(L.max_adds || 0) > 0) {
+      execParts.push('同向加仓 ≤ ' + L.max_adds + ' 次');
+    } else {
+      execParts.push('同向加仓关闭');
+    }
     const pairs = [
       ['跟单模式', copyModeCell],
       o.live
@@ -875,14 +883,14 @@
       ['触发', triggerCell],
       ['同向确认', copyMode === 'independent' ? '独立分仓（单钱包触发）' : L.confirmations + ' 个账号'],
       ['追价与最高买价', '追价 ' + num(L.chase, 4) + chaseExtra + '，最高 ' + num(L.max_price, 4)],
-      ['盘口缩单与短等', execParts.join(' · ')],
+      ['盘口执行保护', execParts.join(' · ')],
       ['连亏保护', streakParts.length ? streakParts.join('；') : '未开启（可在下方修改）'],
       ['收盘前停止开仓', num(L.cutoff_ms / 1000, 1) + ' 秒'],
     ];
     kv('limits', pairs);
     const restart = o.live ? '改风控文件后执行 sudo bash live.sh start' : '改 config.json 后重启模拟盘';
     $('limits-note').textContent = L.editable
-      ? '跟单模式、金额风控、比例模式、余额占比上限、相对追价上限、动态缩单、限价短等、即时跟单和连亏保护均可在线调整（也支持 Telegram 私信发 /mode、/ratio、/fixed、/instant、/cap、/shrink、/wait），保存后从下一笔决策起生效。其余几项' + restart + '。在服务器上改了' + file + '里这些项中的任何一项再重启，全部以文件为准。'
+      ? '跟单模式、金额风控、比例模式、余额占比上限、相对追价上限、动态缩单（10%–100%）、限价短等、零成交重报、同向加仓、即时跟单和连亏保护均可在线调整（也支持 Telegram 私信发 /mode、/ratio、/fixed、/instant、/cap、/shrink、/wait、/requote、/add），保存后从下一笔决策起生效。其余几项' + restart + '。在服务器上改了' + file + '里这些项中的任何一项再重启，全部以文件为准。'
       : '机器人换上新版本后，才能在这里在线调整风控参数（' + (o.live ? '实盘：sudo bash live.sh start' : '重启模拟盘') + '）。';
     const editing = !$('limits-form').hidden;
     $('limits-edit').hidden = !L.editable || editing;
@@ -951,6 +959,8 @@
     $('f-dynamic-shrink').value = v.R.dynamicShrink ? 'on' : 'off';
     $('f-min-fill-ratio').value = String(v.R.minFillRatio !== undefined ? v.R.minFillRatio : (v.L.min_fill_ratio || '0.95'));
     $('f-limit-wait-ms').value = String(v.R.limitWaitMs || 0);
+    $('f-requote-zero').value = v.R.requoteOnZeroFill ? 'on' : 'off';
+    $('f-max-adds').value = String(v.R.maxAdds || 0);
     $('f-max-price').value = String(v.R.maxPrice !== undefined ? v.R.maxPrice : v.L.max_price);
     $('f-trigger-mode').value = v.R.instantFollow ? 'instant' : 'threshold';
     $('f-trigger').value = String(v.R.trigger !== undefined ? v.R.trigger : v.L.trigger);
@@ -961,7 +971,7 @@
     $('f-wallet-cooldown-mins').value = String(v.R.walletCooldownMins || 0);
     for (const id of [
       'f-confirmations', 'f-max-balance-pct', 'f-max-chase-pct', 'f-min-fill-ratio', 'f-limit-wait-ms',
-      'f-max-price', 'f-trigger', 'f-window-sec', 'f-max-loss-streak',
+      'f-max-adds', 'f-max-price', 'f-trigger', 'f-window-sec', 'f-max-loss-streak',
       'f-wallet-loss-streak', 'f-wallet-cooldown-mins',
     ]) {
       $(id).removeAttribute('aria-invalid');
@@ -998,6 +1008,7 @@
     const ratio = mode !== 'fixed';
     const instant = $('f-trigger-mode').value === 'instant';
     const shrinkOn = $('f-dynamic-shrink').value === 'on';
+    const requoteOn = $('f-requote-zero').value === 'on';
     const isLive = !!(limitsView && limitsView.live);
     const L = (limitsView && limitsView.L) || {};
     const out = {};
@@ -1062,7 +1073,7 @@
       out.dynamicShrink = true;
       const mfr = $('f-min-fill-ratio');
       const mt = mfr.value.trim() || '0.95';
-      if (!AMOUNT.test(mt) || Number(mt) < 0.5 || Number(mt) > 1) {
+      if (!AMOUNT.test(mt) || Number(mt) < 0.1 || Number(mt) > 1) {
         mfr.setAttribute('aria-invalid', 'true');
         bad.push('缩单最低比例');
       } else {
@@ -1081,6 +1092,19 @@
         lw.removeAttribute('aria-invalid');
         const n = Number(wt);
         if (n > 0) out.limitWaitMs = n;
+      }
+    }
+    if (requoteOn) out.requoteOnZeroFill = true;
+    {
+      const ma = $('f-max-adds');
+      const at = ma.value.trim() || '0';
+      if (!COUNT.test(at) || Number(at) > 10) {
+        ma.setAttribute('aria-invalid', 'true');
+        bad.push('同地址同向加仓上限');
+      } else {
+        ma.removeAttribute('aria-invalid');
+        const n = Number(at);
+        if (n > 0) out.maxAdds = n;
       }
     }
     const readDecOpt = (id, label, key, defVal) => {
@@ -1130,7 +1154,7 @@
       }
     }
     if (bad.length) {
-      limitsError(bad.join('、') + '：请填写有效数字（比例/上限 0–1，同向确认 2–10，缩单最低 0.5–1，短等 0–2000 毫秒，窗口 1–299 秒）');
+      limitsError(bad.join('、') + '：请填写有效数字（比例/上限 0–1，同向确认 2–10，缩单最低 0.1–1，短等 0–2000 毫秒，加仓 0–10 次，窗口 1–299 秒）');
       return null;
     }
     return out;
@@ -1244,6 +1268,26 @@
     drawDecisions();
   }
   const ROUTINE_BUY_SKIP = new Set(['未首次跨线', '本波已触发过', '被动买入', '仅观察', '等待同向确认', '历史补账', '重复', '空批次']);
+  function formatExecHint(book, timing, side) {
+    const parts = [];
+    if (book && typeof book === 'object') {
+      const lbl = side === 'SELL' ? '买一' : '卖一';
+      if (book.best_price) parts.push('提交前' + lbl + ' ' + num(book.best_price, 4));
+      if (book.depth_cash) parts.push('限价深度 ' + usd(book.depth_cash));
+      if (book.book_age_ms !== null && book.book_age_ms !== undefined) parts.push('盘口 ' + num(book.book_age_ms, 0) + 'ms');
+    }
+    if (timing && typeof timing === 'object') {
+      if (timing.submit_ms !== null && timing.submit_ms !== undefined) parts.push('下单 ' + num(timing.submit_ms, 0) + 'ms');
+      if (timing.venue_terminal_ms !== null && timing.venue_terminal_ms !== undefined) parts.push('终态 ' + num(timing.venue_terminal_ms, 0) + 'ms');
+      if (timing.confirm_ms !== null && timing.confirm_ms !== undefined) parts.push('确认 ' + num(timing.confirm_ms, 0) + 'ms');
+    }
+    return parts.join(' · ');
+  }
+  function orderChip(status, reasonCn) {
+    const label = reasonCn || (ORDER[status] ? ORDER[status][1] : (status === 'CANCELLED' ? '已撤销' : String(status || '—')));
+    const kind = ORDER[status] ? ORDER[status][0] : (status === 'CANCELLED' ? 'serious' : 'neutral');
+    return chip(kind, label);
+  }
   function drawDecisions() {
     const reason = $('d-reason').value;
     const hide = $('d-history').checked;
@@ -1253,12 +1297,18 @@
     const rows = decisionRows.filter((d) => {
       if (reason && d.reason !== reason) return false;
       if (hide && d.history) return false;
-      if (missedOnly && (d.history || d.side !== 'BUY' || d.intent || ROUTINE_BUY_SKIP.has(d.reason))) return false;
+      if (missedOnly) {
+        const orderZeroMiss = d.intent && (d.intent_status === 'CANCELLED' || d.intent_status === 'FAILED')
+          && Number(d.filled_qty || 0) === 0;
+        const skippedMiss = !d.intent && !ROUTINE_BUY_SKIP.has(d.reason);
+        if (d.history || d.side !== 'BUY' || (!skippedMiss && !orderZeroMiss)) return false;
+      }
       if (q) {
         const hit = String(d.wallet || '').toLowerCase().includes(q)
           || String(d.name || '').toLowerCase().includes(q)
           || String(d.market || '').toLowerCase().includes(q)
-          || String(d.detail || '').toLowerCase().includes(q);
+          || String(d.detail || '').toLowerCase().includes(q)
+          || String(d.terminal_reason_cn || '').toLowerCase().includes(q);
         if (!hit) return false;
       }
       return true;
@@ -1274,8 +1324,27 @@
         label: '结果',
         wrap: true,
         cell: (d) => {
-          const base = d.intent ? h('strong', { text: reasonLabel(d.reason) }) : reasonLabel(d.reason);
-          return d.detail ? h('span', null, base, h('span', { class: 'muted small', text: '（' + d.detail + '）' })) : base;
+          const nodes = [];
+          nodes.push(d.intent ? h('strong', { text: reasonLabel(d.reason) }) : reasonLabel(d.reason));
+          if (d.is_add) nodes.push(' ', chip('neutral', '加仓'));
+          if (Number(d.requote_attempt || 0) > 0) nodes.push(' ', chip('warning', '重报#' + d.requote_attempt));
+          if (d.intent_status) {
+            const st = orderChip(d.intent_status, d.terminal_reason_cn);
+            const tip = formatExecHint(d.submit_book, d.exec_timing, d.side);
+            if (tip) st.title = tip;
+            nodes.push(' ', st);
+          }
+          const sub = [];
+          if (d.detail) sub.push(d.detail);
+          if (d.intent && Number(d.filled_cash || 0) > 0) sub.push('成交 ' + usd(d.filled_cash));
+          if (d.exec_timing && d.exec_timing.submit_ms !== null && d.exec_timing.submit_ms !== undefined) {
+            const cf = d.exec_timing.confirm_ms !== null && d.exec_timing.confirm_ms !== undefined
+              ? ' / 确认 ' + num(d.exec_timing.confirm_ms, 0) + 'ms'
+              : '';
+            sub.push('下单 ' + num(d.exec_timing.submit_ms, 0) + 'ms' + cf);
+          }
+          if (sub.length) nodes.push(h('span', { class: 'muted small', text: '（' + sub.join('；') + '）' }));
+          return nodes.length === 1 ? nodes[0] : h('span', null, ...nodes);
         },
       },
       { label: '出块到观察', num: true, cell: (d) => (d.history ? '历史补账' : num((d.observed_ms - d.source_ms) / 1000, 1) + ' 秒') },
@@ -1289,7 +1358,8 @@
     FILLED: ['good', '已成交'], PENDING: ['warning', '待成交'], UNKNOWN: ['critical', '状态未知'],
     PARTIAL_CANCELLED: ['serious', '部分成交后撤销'], FAILED: ['critical', '失败'],
   };
-  function orderState(s) {
+  function orderState(s, reasonCn) {
+    if (reasonCn) return orderChip(s, reasonCn);
     if (ORDER[s]) return chip(ORDER[s][0], ORDER[s][1]);
     return s === 'CANCELLED' ? '已撤销' : String(s);
   }
@@ -1316,14 +1386,36 @@
       { label: '剩余成本', num: true, cell: (p) => usd(p.basis) },
       { label: '本期累计买入', num: true, cell: (p) => usd(p.spent) },
       { label: '跟随账号', cell: (p) => who(p.leader, p.name) },
-      { label: '开仓次数', num: true, cell: (p) => p.opens },
+      {
+        label: '开仓 / 加仓',
+        num: true,
+        cell: (p) => (Number(p.adds || 0) > 0 ? p.opens + '（加仓 ' + p.adds + '）' : p.opens),
+      },
     ], d.positions, { empty: '还没有策略持仓', rowClass: (p) => (p.open ? null : 'dim') }));
     put('o-table', table([
-      { label: '订单', cell: (o) => h('span', { class: 'mono', title: o.hash || '', text: o.id }) },
+      {
+        label: '订单',
+        cell: (o) => {
+          const idEl = h('span', { class: 'mono', title: o.hash || '', text: o.id });
+          const tags = [];
+          if (o.is_add) tags.push(' ', chip('neutral', '加仓'));
+          if (Number(o.requote_attempt || 0) > 0) tags.push(' ', chip('warning', '重报#' + o.requote_attempt));
+          return tags.length ? h('span', null, idEl, ...tags) : idEl;
+        },
+      },
       { label: '市场', cell: (o) => o.market },
       { label: '买卖', cell: (o) => SIDE[o.side] || o.side },
       { label: '方向', cell: (o) => DIR[o.dir] || o.dir },
-      { label: '状态', cell: (o) => orderState(o.status) },
+      {
+        label: '状态',
+        wrap: true,
+        cell: (o) => {
+          const el = orderState(o.status, o.terminal_reason_cn);
+          const hint = formatExecHint(o.submit_book, o.exec_timing, o.side);
+          if (!hint) return el;
+          return h('span', { title: hint }, el, h('span', { class: 'muted small', text: ' ' + hint }));
+        },
+      },
       { label: '请求', num: true, cell: (o) => (o.side === 'BUY' ? usd(o.requested) : num(o.requested, 4) + ' 份') },
       { label: '限价', num: true, cell: (o) => num(o.limit, 4) },
       { label: '预期均价', num: true, cell: (o) => num(o.expected && o.expected.avg, 4) },
@@ -1441,6 +1533,46 @@
       { label: '市场', cell: (r) => r.market },
     ], frozen) : null);
   }
+  function summarizeMissedByMarketClient(missed, rounds) {
+    const map = new Map();
+    const filledByMarket = new Map();
+    for (const r of rounds) {
+      filledByMarket.set(r.market, (filledByMarket.get(r.market) || 0) + 1);
+    }
+    for (const m of missed) {
+      let row = map.get(m.market);
+      if (!row) {
+        row = {
+          market: m.market,
+          window: m.window || '',
+          filled_rounds: filledByMarket.get(m.market) || 0,
+          missed_total: 0,
+          order_unfilled: 0,
+          latest_ms: m.time_ms || 0,
+          causesMap: new Map(),
+        };
+        map.set(m.market, row);
+      }
+      const cnt = Number(m.count || 1);
+      row.missed_total += cnt;
+      if (m.kind === 'order') row.order_unfilled += cnt;
+      if ((m.time_ms || 0) > row.latest_ms) row.latest_ms = m.time_ms || 0;
+      row.causesMap.set(m.reason, (row.causesMap.get(m.reason) || 0) + cnt);
+    }
+    return [...map.values()]
+      .sort((a, b) => (b.latest_ms - a.latest_ms) || String(b.market).localeCompare(String(a.market)))
+      .map((row) => ({
+        market: row.market,
+        window: row.window,
+        filled_rounds: row.filled_rounds,
+        missed_total: row.missed_total,
+        order_unfilled: row.order_unfilled,
+        latest_ms: row.latest_ms,
+        causes: [...row.causesMap.entries()]
+          .sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]))
+          .map(([reason, count]) => ({ reason, count })),
+      }));
+  }
   function drawReviewTables() {
     const v = reviewData;
     if (!v) return;
@@ -1463,6 +1595,26 @@
       { label: '结算可兑付', num: true, cell: (x) => (x.winner && x.payout !== null ? usd(x.payout) : '—') },
       { label: '对方之后卖出', wrap: true, cell: (x) => (x.exits ? x.exits.replace(/^对方之后卖出 /, '') : '—') },
     ], rounds, { empty: leader ? '该钱包这一天没有下单的场次' : (v.day === v.today ? '今天还没有下单的场次' : '这一天没有下单的场次') }));
+    const byMarket = leader ? summarizeMissedByMarketClient(missed, rounds) : (v.missed_by_market || []);
+    if ($('v-missed-markets-sub')) {
+      $('v-missed-markets-sub').textContent = byMarket.length
+        ? '共 ' + num(byMarket.length, 0) + ' 个市场出现未买上（最新在上）'
+        : '这一天没有市场级漏单记录';
+    }
+    if ($('v-missed-markets')) {
+      put('v-missed-markets', table([
+        { label: '市场', cell: (r) => r.market },
+        { label: '时段', cell: (r) => r.window || '—' },
+        { label: '已成交', num: true, cell: (r) => (r.filled_rounds ? chip('good', num(r.filled_rounds, 0) + ' 场') : '0') },
+        { label: '未买上', num: true, cell: (r) => num(r.missed_total, 0) + ' 笔' },
+        { label: '下单未成', num: true, cell: (r) => (r.order_unfilled ? chip('serious', num(r.order_unfilled, 0) + ' 笔') : '0') },
+        {
+          label: '主要未买上原因',
+          wrap: true,
+          cell: (r) => (r.causes || []).map((c) => c.reason + ' ×' + num(c.count, 0)).join('；') || '—',
+        },
+      ], byMarket, { empty: leader ? '该钱包这一天没有市场级漏单' : '没有市场级漏单' }));
+    }
     const missedTotal = leader ? missed.length : (v.missed_total || missed.length);
     $('v-missed-sub').textContent = missedTotal
       ? '共 ' + num(missedTotal, 0) + ' 处' + (missedTotal > missed.length ? '，显示最新 ' + missed.length + ' 处' : '') + '，含下单未成交与跨线未开仓'
@@ -1974,6 +2126,7 @@
     $('wr-cooldown-mins').value = r.cooldownMins !== undefined && r.cooldownMins !== null ? String(r.cooldownMins) : '';
     $('wr-follow-sell').value = r.followSell === true ? 'true' : (r.followSell === false ? 'false' : '');
     $('wr-allow-reversal').value = r.allowReversal === true ? 'true' : (r.allowReversal === false ? 'false' : '');
+    $('wr-max-adds').value = r.maxAdds !== undefined && r.maxAdds !== null ? String(r.maxAdds) : '';
     ruleError('');
     $('rule-save').disabled = false;
     $('rule-clear').disabled = false;
@@ -2050,6 +2203,7 @@
       ['wr-daily-loss', 'dailyLoss', '日亏损上限', false],
       ['wr-loss-streak', 'lossStreak', '连亏冷却期数', true],
       ['wr-cooldown-mins', 'cooldownMins', '冷却时长', true],
+      ['wr-max-adds', 'maxAdds', '同向加仓上限', true],
     ]) {
       const t = $(id).value.trim();
       if (!t) continue;
@@ -2058,6 +2212,9 @@
       } else {
         rule[key] = isCount ? Number(t) : norm(t);
       }
+    }
+    if (rule.maxAdds !== undefined && rule.maxAdds > 10) {
+      bad.push('同向加仓上限（0–10）');
     }
     const fsVal = $('wr-follow-sell').value;
     if (fsVal === 'true') rule.followSell = true;

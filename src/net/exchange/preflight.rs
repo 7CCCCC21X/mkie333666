@@ -546,6 +546,7 @@ mod tests {
                 basis: amount("5"),
                 spent: amount("5"),
                 opens: 1,
+                adds: 0,
                 sold: false,
                 seq: 1,
                 leg_cost: amount("5"),

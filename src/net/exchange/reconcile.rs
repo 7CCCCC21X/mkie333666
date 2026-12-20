@@ -165,6 +165,7 @@ fn claim_all(c: &Connection, cfg: &Config, time: i64) -> Result<Vec<Job>> {
                 || !funds_ok_for(c, cfg, &intent, &sub, time)?)
         {
             orders::reconcile(c, cfg, &hash, Status::Cancelled, Receipt::default(), time)?;
+            Intent::update_meta(c, &hash, Some("VOID_BEFORE_SEND".into()), None, None, None)?;
             let leader = crate::monitor::display_name(c, &intent.leader)?;
             let action = if p.buy { "未买上，" } else { "" };
             db::pause(
@@ -568,6 +569,14 @@ impl Exchange {
                     || !funds_ok_for(c, &cfg, &intent, &sub, t)?
                 {
                     orders::reconcile(c, &cfg, &hash, Status::Cancelled, Receipt::default(), t)?;
+                    Intent::update_meta(
+                        c,
+                        &hash,
+                        Some("VOID_BEFORE_SEND".into()),
+                        None,
+                        None,
+                        None,
+                    )?;
                     db::pause(c, &hash, "签名前保护检查未通过，未提交订单")?;
                     return Ok(false);
                 }
@@ -602,6 +611,7 @@ impl Exchange {
                     "UPDATE decisions SET submit_us=? WHERE intent=?",
                     params![elapsed, hash_meta],
                 )?;
+                Intent::update_meta(c, &hash_meta, None, Some(elapsed / 1000), None, None)?;
                 let k = format!("job:{hash_meta}");
                 if let Some(until) = locked
                     && let Some(mut sub) = db::get::<Submission>(c, &k)?
@@ -633,6 +643,14 @@ impl Exchange {
                 if i.status == Status::Pending {
                     let t = now();
                     orders::reconcile(c, &cfg, &key, Status::Cancelled, Receipt::default(), t)?;
+                    Intent::update_meta(
+                        c,
+                        &key,
+                        Some(format!("NOT_SENT:{why}")),
+                        None,
+                        None,
+                        None,
+                    )?;
                     let leader = crate::monitor::display_name(c, &i.leader)?;
                     let action = if i.side == Side::Buy {
                         "未买上，"
@@ -665,6 +683,7 @@ impl Exchange {
         let hash = job.hash.clone();
         let expiration = job.submission.plan.expiration;
         let expected = job.submission.plan.clone();
+        let attempted_at = job.submission.attempted.unwrap_or(job.submission.created);
         let least = if expected.buy {
             expected.taker
         } else {
@@ -696,6 +715,14 @@ impl Exchange {
                 };
                 let t = now();
                 orders::reconcile(c, &cfg, &hash, final_status, r.clone(), t)?;
+                Intent::update_meta(
+                    c,
+                    &hash,
+                    (r.qty == ZERO).then(|| "UNANSWERED_EXPIRED".to_owned()),
+                    None,
+                    None,
+                    Some((t - attempted_at).max(0)),
+                )?;
                 db::put(c, "funds_ready", &false)?;
                 if current.side == Side::Sell
                     && missed_exit(final_status, current.requested, expected.amount)
@@ -766,8 +793,9 @@ impl Exchange {
         let cfg = net.cfg.clone();
         let attempted = job.submission.attempted.context("未调度订单")?;
         let mut cancel_err = None;
+        let mut cancel_requested_now = job.submission.cancel_requested;
         if state == "OPEN"
-            && !job.submission.cancel_requested
+            && !cancel_requested_now
             && rests(attempted, job.submission.locked_until, now())
         {
             // A resting MARKET is unexpected even while running. Never cancel unrelated orders.
@@ -788,6 +816,7 @@ impl Exchange {
             if need_cancel {
                 match self.api.cancel_owned(&job.submission.plan).await {
                     Ok(CancelOutcome::Removed | CancelOutcome::Noop) => {
+                        cancel_requested_now = true;
                         let key = format!("job:{hash}");
                         net.db
                             .atomic(move |c| {
@@ -822,29 +851,38 @@ impl Exchange {
         // confirmations. Require the same status and quantity on a subsequent
         // lookup, plus a canonical checkpoint newer than the first observation.
         let key = format!("terminal:{hash}");
+        let mut first_terminal_ms: Option<i64> = None;
         if matches!(
             result,
             Status::Cancelled | Status::Failed | Status::PartialCancelled
         ) {
             let proof = format!("proof:{hash}");
-            let stable = net
+            let state_copy = state.clone();
+            let (stable, first_ts) = net
                 .db
                 .atomic(move |c| {
                     if let Some((old, qty, first)) = db::get::<(String, Amount, i64)>(c, &key)?
-                        && old == state
+                        && old == state_copy
                         && qty == remote
                     {
                         let evidence = db::get::<Evidence>(c, &proof)?.unwrap_or_default();
-                        return Ok(evidence.checkpoint.is_some_and(|h| h.time > first));
+                        return Ok((
+                            evidence.checkpoint.is_some_and(|h| h.time > first),
+                            Some(first),
+                        ));
                     }
-                    db::put(c, &key, &(state, remote, t))?;
-                    Ok(false)
+                    db::put(c, &key, &(state_copy, remote, t))?;
+                    Ok((false, Some(t)))
                 })
                 .await?;
+            first_terminal_ms = first_ts;
             if !stable {
                 result = Status::Pending;
             }
         } else {
+            if result == Status::Filled {
+                first_terminal_ms = Some(t);
+            }
             net.db
                 .atomic(move |c| {
                     c.execute("DELETE FROM kv WHERE key=?", [key])?;
@@ -855,24 +893,101 @@ impl Exchange {
         if result == Status::Pending && t - attempted > cfg.reconcile_ms {
             self.unknown(net, &hash).await?;
         }
+        let terminal_code: Option<String> = if matches!(
+            result,
+            Status::Cancelled | Status::Failed | Status::PartialCancelled
+        ) {
+            Some(if cancel_requested_now && state == "CANCELLED" {
+                "BOT_CANCELLED".to_owned()
+            } else {
+                state.clone()
+            })
+        } else {
+            None
+        };
         let expected = job.submission.plan.clone();
-        let terminal = net.db.atomic(move |c|{
+        // `Market.valid_until` is intentionally skipped on serialization; use the live cached
+        // market terms (and verify unchanged terms) so a paused/mutated market can never re-quote.
+        let market_for_rq = {
+            let live_m = net
+                .cache
+                .read()
+                .await
+                .markets
+                .get(&job.submission.market.id)
+                .cloned();
+            live_m.filter(|m| {
+                let mut terms = job.submission.market.clone();
+                terms.valid_until = m.valid_until;
+                m == &terms
+            })
+        };
+        let requote_ctx = job.submission.requote.clone();
+        let (terminal, requote_queued) = net.db.atomic(move |c|{
             let current=Intent::by_hash(c,&hash)?.context("订单丢失")?;
             let status=if current.status==Status::Unknown && result==Status::Pending{Status::Unknown}else{result};
-            if status==current.status && r==current.filled{return Ok(false)}
+            if status==current.status && r==current.filled{return Ok((false,false))}
             let delta=orders::reconcile(c,&cfg,&hash,status,r.clone(),t)?;
             if !matches!(status,Status::Pending|Status::Unknown){
                 let sent = db::get::<i64>(c, &format!("transmit:{hash}"))?.unwrap_or(attempted);
-                c.execute("UPDATE decisions SET fill_us=max(0,?-coalesce(submit_us,0)) WHERE intent=?",params![(t-sent).max(0)*1000,hash])?;
+                let total_ms = (t-sent).max(0);
+                let venue_ms = first_terminal_ms.map(|ft| (ft - sent).max(0));
+                c.execute("UPDATE decisions SET fill_us=max(0,?-coalesce(submit_us,0)) WHERE intent=?",params![total_ms*1000,hash])?;
+                Intent::update_meta(c, &hash, terminal_code.clone(), None, venue_ms, Some(total_ms))?;
                 db::put(c,"funds_ready",&false)?;
                 if current.side==Side::Sell && missed_exit(status,current.requested,expected.amount){
                     db::pause(c,&format!("dust:{hash}"),"退出没有全部成交，已暂停开仓，请核对剩余持仓")?;
                 }
             }
+            let mut queued_rq = false;
+            if status == Status::Cancelled
+                && r.qty == ZERO
+                && expected.buy
+                && current.requote_attempt == 0
+                && let Some(ref live_market) = market_for_rq
+                && let Some(ref rq) = requote_ctx
+                && let Some(code) = terminal_code.as_deref()
+                && matches!(code, "EXPIRED" | "CANCELLED")
+            {
+                queued_rq = crate::engine::enqueue_zero_fill_requote(
+                    c,
+                    &cfg,
+                    live_market,
+                    &rq.fill,
+                    rq.total_cash,
+                    rq.total_qty,
+                    rq.vwap,
+                    rq.observed_ms,
+                    t,
+                    code,
+                )?;
+            }
             let portfolio=Portfolio::load(c,&cfg,t)?;
             let leader = crate::monitor::display_name(c, &current.leader)?;
-            let label = status_cn(status, expected.buy);
+            let label = orders::terminal_reason_cn(terminal_code.as_deref(), status, expected.buy);
             let fee_unit = if expected.buy && !current.fee_in_cash { "份" } else { "U" };
+            let updated_meta = Intent::by_hash(c, &hash)?.unwrap_or(current.clone());
+            let timing_line = updated_meta
+                .exec_timing
+                .as_ref()
+                .map(|et| {
+                    let mut p = Vec::new();
+                    if let Some(ms) = et.submit_ms {
+                        p.push(format!("下单响应 {ms}ms"));
+                    }
+                    if let Some(ms) = et.venue_terminal_ms {
+                        p.push(format!("交易所终态 {ms}ms"));
+                    }
+                    if let Some(ms) = et.confirm_ms {
+                        p.push(format!("链上确认 {ms}ms"));
+                    }
+                    if p.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\n耗时分解：{}", p.join(" · "))
+                    }
+                })
+                .unwrap_or_default();
             let detail_line = if expected.buy && r.qty > ZERO {
                 let our_avg = r.cash.ratio(ONE, r.qty).unwrap_or(expected.price);
                 let tm = round_milli(current.vwap);
@@ -902,21 +1017,47 @@ impl Exchange {
                     .map(|s| format!("方式：{s} · "))
                     .unwrap_or_default();
                 let mut flags = String::new();
+                if current.is_add {
+                    flags.push_str(" · 同向加仓");
+                }
                 if current.shrunk {
                     flags.push_str(" · 已缩单");
+                }
+                if current.requote_attempt > 0 {
+                    flags.push_str(" · 零成交重报");
                 }
                 if let Some(ms) = current.waited_ms {
                     flags.push_str(&format!(" · 等回落 {ms}ms"));
                 }
                 format!(
-                    "\n{mode_tag}预算 {} U{flags} · 目标均价 {}，我方均价 {}{gap} · 净持 {} 份{share_pct}",
+                    "\n{mode_tag}预算 {} U{flags} · 目标均价 {}，我方均价 {}{gap} · 净持 {} 份{share_pct}{timing_line}",
                     short(current.requested),
                     format_milli(tm),
                     format_milli(om),
                     short(net_shares),
                 )
+            } else if expected.buy && r.qty == ZERO && !matches!(status, Status::Pending | Status::Unknown) {
+                let book_part = updated_meta
+                    .submit_book
+                    .as_ref()
+                    .map(|sb| {
+                        format!(
+                            "\n提交前盘口：卖一 {}，最差 {}，限价 {}，限价内深度 {} U",
+                            price(sb.best_price),
+                            price(sb.worst_price),
+                            price(sb.limit),
+                            short(sb.depth_cash)
+                        )
+                    })
+                    .unwrap_or_default();
+                let rq_part = if queued_rq {
+                    "\n已入队安全重报评估（原信号仍有效，最多重报 1 次）"
+                } else {
+                    ""
+                };
+                format!("{book_part}{timing_line}{rq_part}")
             } else {
-                String::new()
+                timing_line
             };
             if current.side == Side::Buy && delta > ZERO {
                 crate::engine::maybe_emit_hedge_alert(c, &cfg, &current.market, t)?;
@@ -924,8 +1065,11 @@ impl Exchange {
             db::emit(c,&format!("receipt:{hash}:{status:?}:{}",r.qty.0),"本人订单核对",t,
                 &format!("市场 {} · 跟随 {leader} · {}{} · {label}\n订单 {hash}\n本次 {delta} 份，累计 {} 份，{} U，费用 {} {fee_unit}{detail_line}\n{}",
                     current.market,current.side.cn(),current.dir.cn(),r.qty,r.cash,r.fee_asset,portfolio.summary()))?;
-            Ok(!matches!(status,Status::Pending|Status::Unknown))
+            Ok((!matches!(status,Status::Pending|Status::Unknown), queued_rq))
         }).await?;
+        if requote_queued {
+            net.engine.mark_waits_dirty();
+        }
         if terminal {
             // Opening waits for a wallet check after every order. Check now, not in 3 s.
             self.recheck.notify_one();

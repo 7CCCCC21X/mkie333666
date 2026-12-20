@@ -1569,7 +1569,7 @@ fn legacy_risk_json_backward_compat_and_new_fields_validation() -> Result<()> {
     let mut bad = r.clone();
     bad.max_balance_pct = a("1.1");
     bad.max_chase_pct = a("1.5");
-    bad.min_fill_ratio = a("0.4");
+    bad.min_fill_ratio = a("0.05");
     bad.limit_wait_ms = 2500;
     let probs = bad.problems();
     assert_eq!(probs.len(), 4, "{probs:?}");

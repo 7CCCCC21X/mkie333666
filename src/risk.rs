@@ -57,8 +57,10 @@ const MOST_COOLDOWN_MINS: u32 = 1440;
 pub const MOST_LIMIT_WAIT_MS: u32 = 2000;
 /// Default minimum fillable ratio (95%) when dynamic partial-depth shrinking is enabled.
 pub const DEFAULT_MIN_FILL_RATIO: Amount = Amount(95 * ONE.0 / 100);
-/// Lowest permitted `min_fill_ratio` (50%) when dynamic shrinking is enabled.
-const MIN_ALLOWED_FILL_RATIO: Amount = Amount(50 * ONE.0 / 100);
+/// Lowest permitted `min_fill_ratio` (10%) when dynamic shrinking is enabled; exchange `min_value` & `min_qty` remain hard floors.
+const MIN_ALLOWED_FILL_RATIO: Amount = Amount(10 * ONE.0 / 100);
+/// Maximum permitted same-direction add-ons per wallet per market leg (0 = disabled).
+pub const MOST_ADDS: u32 = 10;
 /// The alert kind of every change.
 pub const CHANGED: &str = "风控已修改";
 
@@ -224,7 +226,7 @@ pub struct Risk {
     /// When true, shrink an order down to available depth inside `limit` if >= `min_fill_ratio` (default: false).
     #[serde(default, skip_serializing_if = "is_false")]
     pub dynamic_shrink: bool,
-    /// Minimum fillable ratio required for `dynamic_shrink` (0 = default 0.95; valid 0.50..=1.00).
+    /// Minimum fillable ratio required for `dynamic_shrink` (0 = default 0.95; valid 0.10..=1.00).
     #[serde(default, skip_serializing_if = "is_zero_amount")]
     pub min_fill_ratio: Amount,
     /// Orderbook-triggered limit-wait window in ms when a real-time BUY misses solely on ask > limit / depth (0 = off, max 2000).
@@ -236,6 +238,13 @@ pub struct Risk {
     /// Optional override for distinct same-direction confirming wallets (used in `quorum` mode, 2..=10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmations: Option<usize>,
+    /// Maximum same-direction add-ons allowed per wallet per open leg (0 = disabled; max 10).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub max_adds: u32,
+    /// When true (and `limit_wait_ms > 0`), allows at most 1 safe re-quote after a strictly confirmed
+    /// zero-fill terminal BUY (`EXPIRED`/`CANCELLED`, never `UNKNOWN`/`PENDING`) while signal is still valid.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub requote_on_zero_fill: bool,
 }
 
 /// Optional per-wallet independent risk overrides. Unset fields inherit global limits.
@@ -265,6 +274,8 @@ pub struct WalletRule {
     pub follow_sell: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_reversal: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_adds: Option<u32>,
 }
 impl WalletRule {
     pub fn is_empty(&self) -> bool {
@@ -279,6 +290,7 @@ impl WalletRule {
             && self.cooldown_mins.is_none()
             && self.follow_sell.is_none()
             && self.allow_reversal.is_none()
+            && self.max_adds.is_none()
     }
     pub fn problems(&self) -> Vec<String> {
         let most = Amount(MOST * ONE.0);
@@ -343,6 +355,11 @@ impl WalletRule {
                 "单钱包冷却时间必须在 1 到 {MOST_COOLDOWN_MINS} 分钟之间"
             ));
         }
+        if let Some(v) = self.max_adds
+            && v > MOST_ADDS
+        {
+            p.push(format!("单钱包同向加仓次数上限最多 {MOST_ADDS} 次"));
+        }
         p
     }
     pub fn describe(&self) -> String {
@@ -383,6 +400,13 @@ impl WalletRule {
         }
         if let Some(v) = self.allow_reversal {
             parts.push(if v { "允许反手" } else { "禁止反手" }.into());
+        }
+        if let Some(v) = self.max_adds {
+            parts.push(if v == 0 {
+                "禁止同向加仓".into()
+            } else {
+                format!("最多同向加仓 {v} 次")
+            });
         }
         if parts.is_empty() {
             "沿用全局风控".into()
@@ -451,6 +475,8 @@ impl Risk {
             limit_wait_ms: 0,
             copy_mode: CopyMode::SingleLeader,
             confirmations: None,
+            max_adds: 0,
+            requote_on_zero_fill: false,
         }
     }
     pub fn apply(&self, cfg: &mut Config) {
@@ -762,10 +788,13 @@ impl Risk {
         if self.min_fill_ratio > ZERO
             && (self.min_fill_ratio < MIN_ALLOWED_FILL_RATIO || self.min_fill_ratio > ONE)
         {
-            p.push("缩单最低比例必须在 0.5 到 1 之间（例如 0.95 表示 95%）".into());
+            p.push("缩单最低比例必须在 0.1 到 1 之间（例如 0.95 表示 95%，0.4 表示 40%）".into());
         }
         if self.limit_wait_ms > MOST_LIMIT_WAIT_MS {
             p.push(format!("限价回落等待时长最多 {MOST_LIMIT_WAIT_MS} 毫秒"));
+        }
+        if self.max_adds > MOST_ADDS {
+            p.push(format!("同地址同向加仓次数上限最多 {MOST_ADDS} 次"));
         }
         if let Some(c) = self.confirmations {
             if self.copy_mode == CopyMode::Quorum {
@@ -796,6 +825,8 @@ impl Risk {
                 && new.confirmations.unwrap_or(2) < self.confirmations.unwrap_or(2));
         (!live && new.capital > self.capital)
             || looser_mode
+            || new.max_adds > self.max_adds
+            || (!self.requote_on_zero_fill && new.requote_on_zero_fill)
             || new.largest() > self.largest()
             || new.max_order > self.max_order
             || new.max_market > self.max_market
@@ -1026,6 +1057,34 @@ impl Risk {
                 fmt_mode(new)
             ));
         }
+        if self.max_adds != new.max_adds {
+            let fmt_a = |n: u32| {
+                if n == 0 {
+                    "禁止同向加仓".to_owned()
+                } else {
+                    format!("最多加仓 {n} 次")
+                }
+            };
+            lines.push(format!(
+                "同地址同向加仓：{} → {}",
+                fmt_a(self.max_adds),
+                fmt_a(new.max_adds)
+            ));
+        }
+        if self.requote_on_zero_fill != new.requote_on_zero_fill {
+            let fmt_r = |on: bool| {
+                if on {
+                    "开启（确认零成交后最多重报 1 次）"
+                } else {
+                    "关闭"
+                }
+            };
+            lines.push(format!(
+                "零成交作废安全重报：{} → {}",
+                fmt_r(self.requote_on_zero_fill),
+                fmt_r(new.requote_on_zero_fill)
+            ));
+        }
         if self.max_loss_streak != new.max_loss_streak {
             let fmt_s = |n: u32| {
                 if n == 0 {
@@ -1115,6 +1174,8 @@ pub fn next_start(c: &Connection, cfg: &Config) -> Result<Risk> {
             limit_wait_ms: current.limit_wait_ms,
             copy_mode: current.copy_mode,
             confirmations: current.confirmations,
+            max_adds: current.max_adds,
+            requote_on_zero_fill: current.requote_on_zero_fill,
             // Preserve unchanged strategy overrides when only money limits changed.
             trigger: current.trigger,
             window_ms: current.window_ms,

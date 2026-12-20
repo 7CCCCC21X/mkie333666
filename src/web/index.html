@@ -206,12 +206,22 @@
             <div class="field-row" id="row-min-fill-ratio" hidden>
               <label for="f-min-fill-ratio">缩单最低比例</label>
               <span class="field"><input id="f-min-fill-ratio" inputmode="decimal" spellcheck="false" aria-describedby="h-min-fill-ratio"></span>
-              <span class="hint" id="h-min-fill-ratio">0.5 到 1 之间（默认 0.95，即至少凑齐 95% 才缩单买入）</span>
+              <span class="hint" id="h-min-fill-ratio">0.1 到 1 之间（默认 0.95；例如 0.4 表示至少凑齐 40%，仍受交易所起订量约束）</span>
             </div>
             <div class="field-row">
               <label for="f-limit-wait-ms">限价回落短等</label>
               <span class="field"><input id="f-limit-wait-ms" inputmode="numeric" spellcheck="false" aria-describedby="h-limit-wait-ms"><span class="unit">毫秒</span></span>
               <span class="hint" id="h-limit-wait-ms">0 为关闭；建议测试 100–500（最大 2000），仅在卖价略高/深度不足时按盘口推送触发，不重复下单</span>
+            </div>
+            <div class="field-row">
+              <label for="f-requote-zero">零成交作废安全重报</label>
+              <span class="field"><select id="f-requote-zero"><option value="off">关闭（作废后不再补单）</option><option value="on">开启（确认零成交后按盘口最多重报 1 次）</option></select></span>
+              <span class="hint">仅当 FOK 终态确认 0 成交（过期/交易所取消）且原信号仍在短等窗口内才重报；状态未知或部分成交绝不重报</span>
+            </div>
+            <div class="field-row">
+              <label for="f-max-adds">同地址同向加仓上限</label>
+              <span class="field"><input id="f-max-adds" inputmode="numeric" spellcheck="false" aria-describedby="h-max-adds"><span class="unit">次</span></span>
+              <span class="hint" id="h-max-adds">0 为禁止加仓（默认）；填 1–10 允许同一钱包同方向连续买入时按风控上限追加买入</span>
             </div>
             <div class="field-row">
               <label for="f-trigger-mode">触发模式</label>
@@ -300,6 +310,10 @@
       <div class="card flush">
         <div class="card-head pad"><h2>每一期</h2><span class="muted small">新的在上。盈亏 = 卖出所得 + 结算可兑付 − 买入花费</span></div>
         <div id="v-table" class="scroll"></div>
+      </div>
+      <div class="card flush">
+        <div class="card-head pad"><h2>按市场漏单汇总</h2><span id="v-missed-markets-sub" class="muted small">自动归类各市场成交与未买上原因</span></div>
+        <div id="v-missed-markets" class="scroll"></div>
       </div>
       <div class="card flush">
         <div class="card-head pad"><h2>未买上</h2><span id="v-missed-sub" class="muted small"></span></div>
@@ -534,6 +548,10 @@
         <option value="true">允许反手</option>
         <option value="false">禁止反手</option>
       </select></span>
+    </div>
+    <div class="field-row">
+      <label for="wr-max-adds">同向加仓上限</label>
+      <span class="field"><input id="wr-max-adds" inputmode="numeric" spellcheck="false" placeholder="留空沿用全局，0 禁止，最多 10"><span class="unit">次</span></span>
     </div>
     <p id="rule-error" class="error" role="alert" hidden></p>
     <div class="dialog-actions">

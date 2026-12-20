@@ -187,6 +187,9 @@ pub struct Position {
     /// subtracted when computing post-fill surplus so manual holdings are never absorbed into strategy qty.
     #[serde(default, skip_serializing_if = "is_zero_amount")]
     pub pre_buy_shares: Amount,
+    /// Number of same-direction add-ons executed on the current open leg (reset on reversal/close/settlement).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub adds: u32,
 }
 fn is_zero_amount(a: &Amount) -> bool {
     *a == ZERO
@@ -194,6 +197,133 @@ fn is_zero_amount(a: &Amount) -> bool {
 fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+/// Compact pre-submit orderbook & protection snapshot saved on every reserved intent.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SubmitBook {
+    pub best_price: Amount,
+    pub worst_price: Amount,
+    pub depth_cash: Amount,
+    pub depth_qty: Amount,
+    pub limit: Amount,
+    pub book_age_ms: i64,
+}
+impl SubmitBook {
+    /// Captures the visible book state within `limit` right before order reservation/signing.
+    pub fn capture(
+        m: &Market,
+        b: &Book,
+        dir: Direction,
+        side: Side,
+        limit: Amount,
+        worst_price: Amount,
+        now_ms: i64,
+    ) -> Result<Self> {
+        let levels = b.levels(dir, side)?;
+        let best_price = levels.first().map(|r| r.0).unwrap_or(ZERO);
+        let buy = side == Side::Buy;
+        let mut depth_qty = ZERO;
+        let mut depth_cash = ZERO;
+        for (p, q) in levels {
+            if !p.0.is_multiple_of(m.tick()) {
+                break;
+            }
+            if (buy && p > limit) || (!buy && p < limit) {
+                break;
+            }
+            depth_qty = depth_qty.plus(q)?;
+            depth_cash = depth_cash.plus(q.cost(p)?)?;
+        }
+        Ok(Self {
+            best_price,
+            worst_price,
+            depth_cash,
+            depth_qty,
+            limit,
+            book_age_ms: (now_ms - b.time).max(0),
+        })
+    }
+}
+
+/// Live order execution stage timings (all in milliseconds), separating HTTP submit latency
+/// from exchange terminal matching and on-chain confirmation latency.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExecTiming {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserved_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submit_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub venue_terminal_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_ms: Option<i64>,
+}
+
+/// Human-readable Chinese description of an order's exact terminal outcome, distinguishing
+/// exchange `EXPIRED`, exchange `CANCELLED`, bot-initiated cancel, `INVALIDATED`, and pre-send void.
+pub fn terminal_reason_cn(reason: Option<&str>, status: Status, buy: bool) -> String {
+    match reason {
+        Some("EXPIRED") => match status {
+            Status::PartialCancelled => "部分成交，其余 FOK/IOC 过期（EXPIRED）".into(),
+            _ if buy => "未买上（交易所 FOK/IOC 未匹配过期 EXPIRED）".into(),
+            _ => "未成交（交易所 FOK/IOC 过期 EXPIRED）".into(),
+        },
+        Some("CANCELLED") => match status {
+            Status::PartialCancelled => "部分成交，其余被交易所取消（CANCELLED）".into(),
+            _ if buy => "未买上（交易所取消 CANCELLED）".into(),
+            _ => "未成交（交易所取消 CANCELLED）".into(),
+        },
+        Some("BOT_CANCELLED") => match status {
+            Status::PartialCancelled => "部分成交，其余超时主动撤单".into(),
+            _ if buy => "未买上（挂单超时，机器人主动撤单）".into(),
+            _ => "未成交（挂单超时，机器人主动撤单）".into(),
+        },
+        Some("INVALIDATED") => match status {
+            Status::PartialCancelled => "部分成交，其余被交易所作废（INVALIDATED）".into(),
+            _ if buy => "未买上（交易所作废 INVALIDATED）".into(),
+            _ => "未成交（交易所作废 INVALIDATED）".into(),
+        },
+        Some("VOID_BEFORE_SEND") => {
+            if buy {
+                "未买上（提交前保护检查未通过，已作废）".into()
+            } else {
+                "未成交（提交前保护检查未通过，已作废）".into()
+            }
+        }
+        Some("UNANSWERED_EXPIRED") => {
+            if buy {
+                "未买上（接口未响应，签名过期且链上零成交）".into()
+            } else {
+                "未成交（接口未响应，签名过期且链上零成交）".into()
+            }
+        }
+        Some(other) if other.starts_with("NOT_SENT:") => {
+            let why = other.trim_start_matches("NOT_SENT:");
+            if buy {
+                format!("未买上（未发出：{why}）")
+            } else {
+                format!("未成交（未发出：{why}）")
+            }
+        }
+        _ => match status {
+            Status::Filled => "已成交".into(),
+            Status::PartialCancelled => "部分成交，其余已撤".into(),
+            Status::Cancelled if buy => "未买上（已作废）".into(),
+            Status::Cancelled => "未成交（已作废）".into(),
+            Status::Failed if buy => "未买上（失败）".into(),
+            Status::Failed => "失败".into(),
+            Status::Pending => "待成交".into(),
+            Status::Unknown => "状态未知".into(),
+        },
+    }
+}
+
 /// Persisted per-market verifiable legacy taker fee-rebate shares by direction (`kv["rebate:{market}"]`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FeeRebateSummary {
@@ -1039,6 +1169,21 @@ pub struct Intent {
     /// Pre-existing manual shares held by the execution wallet on `dir` before BUY submission.
     #[serde(default, skip_serializing_if = "is_zero_amount")]
     pub pre_buy_shares: Amount,
+    /// True when this BUY intent intentionally adds to an already-open same-direction position.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_add: bool,
+    /// Bounded re-quote counter (0 = primary signal, 1 = single safe re-quote after confirmed zero-fill).
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub requote_attempt: u8,
+    /// Exact venue/local terminal sub-reason (e.g. `EXPIRED`, `CANCELLED`, `BOT_CANCELLED`, `INVALIDATED`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_reason: Option<String>,
+    /// Pre-submit orderbook snapshot & protection summary captured at reservation time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submit_book: Option<SubmitBook>,
+    /// Stage timing breakdown (ms) separating HTTP submit from venue matching & chain confirmation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_timing: Option<ExecTiming>,
 }
 impl Intent {
     pub fn plan(
@@ -1076,7 +1221,43 @@ impl Intent {
             shrunk: false,
             waited_ms: None,
             pre_buy_shares: ZERO,
+            is_add: false,
+            requote_attempt: 0,
+            terminal_reason: None,
+            submit_book: None,
+            exec_timing: None,
         }
+    }
+    /// Atomically updates non-accounting telemetry/terminal metadata on an existing intent row.
+    pub fn update_meta(
+        c: &Connection,
+        hash: &str,
+        terminal_reason: Option<String>,
+        submit_ms: Option<i64>,
+        venue_terminal_ms: Option<i64>,
+        confirm_ms: Option<i64>,
+    ) -> Result<()> {
+        let Some(mut intent) = Self::by_hash(c, hash)? else {
+            return Ok(());
+        };
+        if let Some(reason) = terminal_reason {
+            intent.terminal_reason = Some(reason);
+        }
+        if submit_ms.is_some() || venue_terminal_ms.is_some() || confirm_ms.is_some() {
+            let timing = intent.exec_timing.get_or_insert_with(ExecTiming::default);
+            if let Some(v) = submit_ms {
+                timing.submit_ms = Some(v);
+            }
+            if let Some(v) = venue_terminal_ms {
+                timing.venue_terminal_ms = Some(v);
+            }
+            if let Some(v) = confirm_ms {
+                timing.confirm_ms = Some(v);
+            }
+        }
+        c.prepare_cached("UPDATE intents SET data=? WHERE hash=?")?
+            .execute(params![serde_json::to_string(&intent)?, hash])?;
+        Ok(())
     }
     pub fn receipt(&self) -> Receipt {
         Receipt {
@@ -1176,6 +1357,7 @@ pub fn reconcile(
     let live = db::flag(c, "live")?;
     let mut portfolio = Portfolio::load(c, cfg, time)?;
     let mut closed_round: Option<(String, Amount, Amount)> = None;
+    let mut buy_net_added = ZERO;
     if delta > ZERO {
         // Second defense against double-deduction: if the latest on-chain wallet snapshot
         // was already taken at or after this fill's confirmed block height, its balance
@@ -1221,6 +1403,7 @@ pub fn reconcile(
                     );
                     (delta.minus(fee)?, cash)
                 };
+                buy_net_added = net_shares;
                 let pre_cash = if live {
                     if already_in_wallet {
                         live_cash(c)?.unwrap_or(portfolio.cash).plus(total_cash)?
@@ -1295,20 +1478,30 @@ pub fn reconcile(
                         buy_proof_height: 0,
                         rebate_checked_height: 0,
                         pre_buy_shares: ZERO,
+                        adds: 0,
                     });
                 ensure!(p.leader == intent.leader, "跟随账号不匹配");
                 if prev.qty == ZERO {
-                    ensure!(p.qty == ZERO, "已有策略敞口");
-                    p.opens += 1;
-                    p.dir = intent.dir;
-                    p.sold = false;
-                    p.leg_cost = ZERO;
-                    p.leg_proceeds = ZERO;
-                    p.buy_fee_shares = ZERO;
-                    p.rebate_shares = ZERO;
-                    p.buy_proof_height = 0;
-                    p.rebate_checked_height = 0;
-                    p.pre_buy_shares = intent.pre_buy_shares;
+                    if intent.is_add && p.qty >= MIN_SHARES {
+                        ensure!(p.dir == intent.dir, "不能混合不同方向的持仓");
+                        p.adds = p.adds.saturating_add(1);
+                        // Permanently close snapshot rebate window once multiple buys stack on the
+                        // same leg so post-add snapshots can never mix pre-add and post-add shares.
+                        p.rebate_checked_height = u64::MAX;
+                    } else {
+                        ensure!(p.qty == ZERO, "已有策略敞口");
+                        p.opens += 1;
+                        p.adds = 0;
+                        p.dir = intent.dir;
+                        p.sold = false;
+                        p.leg_cost = ZERO;
+                        p.leg_proceeds = ZERO;
+                        p.buy_fee_shares = ZERO;
+                        p.rebate_shares = ZERO;
+                        p.buy_proof_height = 0;
+                        p.rebate_checked_height = 0;
+                        p.pre_buy_shares = intent.pre_buy_shares;
+                    }
                 }
                 if other_same_dir_open {
                     p.rebate_checked_height = u64::MAX;
@@ -1439,6 +1632,7 @@ pub fn reconcile(
             pos.buy_proof_height = 0;
             pos.rebate_checked_height = 0;
             pos.pre_buy_shares = ZERO;
+            pos.adds = 0;
             c.execute(
                 "DELETE FROM kv WHERE key IN (?1,?2)",
                 params![
@@ -1453,9 +1647,20 @@ pub fn reconcile(
         && let Some(ref pk) = active_pk
     {
         let qty = portfolio.positions[pk].qty;
-        db::put(c, &format!("goal:{pk}:{}", intent.dir), &qty)?;
-        db::put(c, &format!("ideal_goal:{pk}:{}", intent.dir), &qty)?;
-        c.execute("DELETE FROM kv WHERE key=?", [format!("exit_gap:{pk}")])?;
+        if intent.is_add {
+            for prefix in ["goal", "ideal_goal"] {
+                let k = format!("{prefix}:{pk}:{}", intent.dir);
+                let next_goal = match db::get::<Amount>(c, &k)? {
+                    Some(prev_goal) => prev_goal.plus(buy_net_added)?.min(qty),
+                    None => qty,
+                };
+                db::put(c, &k, &next_goal)?;
+            }
+        } else {
+            db::put(c, &format!("goal:{pk}:{}", intent.dir), &qty)?;
+            db::put(c, &format!("ideal_goal:{pk}:{}", intent.dir), &qty)?;
+            c.execute("DELETE FROM kv WHERE key=?", [format!("exit_gap:{pk}")])?;
+        }
     }
     portfolio.save(c)?;
     if r.qty > ZERO {
@@ -1709,6 +1914,7 @@ pub fn settle(
                 pos.buy_proof_height = 0;
                 pos.rebate_checked_height = 0;
                 pos.pre_buy_shares = ZERO;
+                pos.adds = 0;
                 total_basis = total_basis.plus(basis)?;
                 total_paid = total_paid.plus(paid)?;
                 if round_cost > ZERO {

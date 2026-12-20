@@ -206,6 +206,8 @@ fn limits(c: &Connection, cfg: &Config) -> Result<Value> {
         "dynamic_shrink":risk.dynamic_shrink,
         "min_fill_ratio":risk.effective_min_fill_ratio(),
         "limit_wait_ms":risk.limit_wait_ms,
+        "max_adds":risk.max_adds,
+        "requote_on_zero_fill":risk.requote_on_zero_fill,
         "instant_follow":risk.instant_follow,
         "trigger":risk.effective_trigger(cfg),"window_ms":risk.effective_window_ms(cfg),
         "confirmations":risk.effective_confirmations(cfg),
@@ -303,7 +305,7 @@ pub fn positions(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
         let market = crate::orders::pos_market(&key);
         rows.push(json!({
             "market":market,"position_key":key,"leader":x.leader,"name":names.get(x.leader.as_str()),"dir":x.dir,
-            "qty":x.qty,"basis":x.basis,"spent":x.spent,"opens":x.opens,"sold":x.sold,"open":x.qty>ZERO,
+            "qty":x.qty,"basis":x.basis,"spent":x.spent,"opens":x.opens,"adds":x.adds,"sold":x.sold,"open":x.qty>ZERO,
             "winner":db::get::<Value>(c,&format!("winner:{market}"))?,
             "locked":db::flag(c,&format!("lock:{market}"))?,
             "exit_gap":exit_gaps.get(key.as_str()).or_else(|| (key == market).then(|| exit_gaps.get(market)).flatten()),
@@ -312,7 +314,15 @@ pub fn positions(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
     let mut q = c.prepare("SELECT data FROM intents ORDER BY rowid DESC LIMIT 100")?;
     let mut orders = vec![];
     for data in q.query_map([], |r| r.get::<_, String>(0))? {
-        let mut order: Value = serde_json::from_str(&data?)?;
+        let raw = data?;
+        let mut order: Value = serde_json::from_str(&raw)?;
+        if let Ok(intent) = serde_json::from_str::<crate::orders::Intent>(&raw) {
+            order["terminal_reason_cn"] = json!(crate::orders::terminal_reason_cn(
+                intent.terminal_reason.as_deref(),
+                intent.status,
+                intent.side == crate::protocol::Side::Buy
+            ));
+        }
         if let Some(leader) = order["leader"].as_str() {
             order["name"] = json!(names.get(leader));
         }
@@ -324,20 +334,34 @@ pub fn positions(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
     }))
 }
 
-/// The newest fill decisions, with the account name for known wallets.
+/// The newest fill decisions, with the account name for known wallets and linked order terminal status.
 pub fn decisions(c: &Connection, w: &Watchlist, limit: usize) -> Result<Value> {
     let g = Graph::load(c, w)?;
     let names = names(&g);
     let mut q = c.prepare(
         "SELECT d.id,d.market,d.wallet,d.side,d.outcome,d.source_ms,d.observed_ms,d.decided_ms,
-                d.history,d.reason,d.decision_us,d.submit_us,d.fill_us,d.intent,n.detail
-         FROM decisions d LEFT JOIN decision_notes n ON n.id=d.id
+                d.history,d.reason,d.decision_us,d.submit_us,d.fill_us,d.intent,n.detail,i.status,i.data
+         FROM decisions d
+         LEFT JOIN decision_notes n ON n.id=d.id
+         LEFT JOIN intents i ON i.hash=d.intent
          ORDER BY d.rowid DESC LIMIT ?",
     )?;
     let mut rows = q.query([limit as i64])?;
     let mut list = vec![];
     while let Some(r) = rows.next()? {
         let wallet: String = r.get(2)?;
+        let intent_status: Option<String> = r.get(15)?;
+        let intent_data: Option<String> = r.get(16)?;
+        let parsed = intent_data
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<crate::orders::Intent>(s).ok());
+        let term_cn = parsed.as_ref().map(|i| {
+            crate::orders::terminal_reason_cn(
+                i.terminal_reason.as_deref(),
+                i.status,
+                i.side == crate::protocol::Side::Buy,
+            )
+        });
         list.push(json!({
             "id":r.get::<_,String>(0)?,"market":r.get::<_,String>(1)?,"name":names.get(wallet.as_str()),
             "wallet":wallet,"side":r.get::<_,String>(3)?,"dir":r.get::<_,String>(4)?,
@@ -345,6 +369,16 @@ pub fn decisions(c: &Connection, w: &Watchlist, limit: usize) -> Result<Value> {
             "history":r.get::<_,bool>(8)?,"reason":r.get::<_,String>(9)?,"decision_us":r.get::<_,i64>(10)?,
             "submit_us":r.get::<_,Option<i64>>(11)?,"fill_us":r.get::<_,Option<i64>>(12)?,
             "intent":r.get::<_,Option<String>>(13)?,"detail":r.get::<_,Option<String>>(14)?,
+            "intent_status":intent_status,
+            "terminal_reason":parsed.as_ref().and_then(|i| i.terminal_reason.as_deref()),
+            "terminal_reason_cn":term_cn,
+            "filled_qty":parsed.as_ref().map(|i| i.filled.qty),
+            "filled_cash":parsed.as_ref().map(|i| i.filled.cash),
+            "requested":parsed.as_ref().map(|i| i.requested),
+            "is_add":parsed.as_ref().is_some_and(|i| i.is_add),
+            "requote_attempt":parsed.as_ref().map_or(0, |i| i.requote_attempt),
+            "submit_book":parsed.as_ref().and_then(|i| i.submit_book.as_ref()),
+            "exec_timing":parsed.as_ref().and_then(|i| i.exec_timing.as_ref()),
         }));
     }
     Ok(json!(list))
@@ -468,6 +502,7 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
             let eff_allow_reversal = rule
                 .and_then(|r| r.allow_reversal)
                 .unwrap_or(cfg.reversals > 0);
+            let eff_max_adds = rule.and_then(|r| r.max_adds).unwrap_or(risk.max_adds);
             let mut row = json!({
                 "address":a,"name":clean(&x.name),"group":clean(&x.group),"follow":followed.contains(a),
                 "muted":is_muted,"predict_exists":predict_exists,
@@ -499,6 +534,7 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
                     "cooldown_mins":eff_cooldown,
                     "follow_sell":eff_follow_sell,
                     "allow_reversal":eff_allow_reversal,
+                    "max_adds":eff_max_adds,
                 },
             });
             row["tier"] = json!(tier_val.code());

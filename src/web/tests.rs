@@ -2042,7 +2042,7 @@ async fn execution_enhancement_limits_round_trip_via_api() -> Result<()> {
     let current = o1["limits"]["risk"].clone();
     for (field, bad_val) in [
         ("limitWaitMs", json!(3000)),
-        ("minFillRatio", json!("0.3")),
+        ("minFillRatio", json!("0.05")),
         ("maxBalancePct", json!("1.5")),
         ("maxChasePct", json!("2")),
     ] {
@@ -2199,6 +2199,7 @@ async fn independent_mode_wallet_rules_and_hedges_api_work_end_to_end() -> Resul
                 basis: "48".parse()?,
                 spent: "48".parse()?,
                 opens: 1,
+                adds: 0,
                 sold: false,
                 seq: 1,
                 leg_cost: "48".parse()?,
@@ -2219,6 +2220,7 @@ async fn independent_mode_wallet_rules_and_hedges_api_work_end_to_end() -> Resul
                 basis: "36".parse()?,
                 spent: "36".parse()?,
                 opens: 1,
+                adds: 0,
                 sold: false,
                 seq: 2,
                 leg_cost: "36".parse()?,
@@ -2318,5 +2320,166 @@ async fn limits_endpoint_accepts_full_payload_over_1kb_and_detects_confirmation_
             .any(|line| line.contains("同场多钱包模式：") && line.contains("需 2 个钱包同向")),
         "changes_with must report confirmation diff"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn web_api_roundtrips_addons_requote_shrink_40pct_and_missed_by_market() -> Result<()> {
+    let s = Console::start(false).await?;
+    let cfg = Config::load("config.json")?;
+    let w = Watchlist::load("watchlist.json")?;
+    let wa = w.accounts[0].address.clone();
+    let mut c = db::open(&s.path)?;
+    db::write(&mut c, |tx| {
+        risk::adopt(tx, &cfg, now())?;
+        follow::adopt(tx, &cfg, &w, &follow::configured(&cfg, &w, false), now())?;
+        Ok(())
+    })?;
+
+    // 1. Save minFillRatio=0.35, maxAdds=2, requoteOnZeroFill=true (preview notes missing limitWaitMs).
+    let base = s.get("/api/overview", Some(TOKEN)).await?.body["limits"]["risk"].clone();
+    let mut next = base.clone();
+    next["dynamicShrink"] = json!(true);
+    next["minFillRatio"] = json!("0.35");
+    next["maxAdds"] = json!(2);
+    next["requoteOnZeroFill"] = json!(true);
+    let chk = s
+        .post_json(
+            "/api/limits",
+            &json!({"base": base, "limits": next, "check": true}),
+        )
+        .await?;
+    assert_eq!(chk.status, 200, "{}", chk.body);
+    assert!(
+        chk.body["notes"].to_string().contains("限价回落短等"),
+        "expected limit_wait_ms reminder note: {}",
+        chk.body
+    );
+
+    next["limitWaitMs"] = json!(400);
+    let saved = s
+        .post_json("/api/limits", &json!({"base": base, "limits": next}))
+        .await?;
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    assert_eq!(saved.body["limits"]["min_fill_ratio"], json!("0.35"));
+    assert_eq!(saved.body["limits"]["max_adds"], json!(2));
+    assert_eq!(saved.body["limits"]["requote_on_zero_fill"], json!(true));
+
+    // Reject maxAdds > 10 with HTTP 409.
+    let base2 = saved.body["limits"]["risk"].clone();
+    let mut bad_adds = base2.clone();
+    bad_adds["maxAdds"] = json!(11);
+    let r_bad = s
+        .post_json("/api/limits", &json!({"base": base2, "limits": bad_adds}))
+        .await?;
+    assert_eq!(r_bad.status, 409, "{}", r_bad.body);
+
+    // 2. Per-wallet `maxAdds` round-trips via /api/wallet-rule.
+    let w0 = s.get("/api/watch", Some(TOKEN)).await?.body;
+    let rev = w0["wallet_rules_revision"].as_str().unwrap().to_owned();
+    let wr = s
+        .post_json(
+            "/api/wallet-rule",
+            &json!({"wallet": wa, "rule": {"maxAdds": 1}, "revision": rev}),
+        )
+        .await?;
+    assert_eq!(wr.status, 200, "{}", wr.body);
+    let acc_a = wr.body["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["address"] == wa)
+        .expect("wallet A row");
+    assert_eq!(acc_a["effective_rule"]["max_adds"], json!(1));
+    assert!(
+        acc_a["rule_text"]
+            .as_str()
+            .is_some_and(|t| t.contains("最多同向加仓 1 次")),
+        "{}",
+        acc_a["rule_text"]
+    );
+
+    // 3. `/api/decisions` returns linked intent status & terminal reason, and `/api/review` returns `missed_by_market`.
+    let t = now();
+    let hash = crate::protocol::keccak("web-exp-1");
+    let intent = crate::orders::Intent {
+        id: "cluster:5365692:1".into(),
+        hash: hash.clone(),
+        market: "5365692".into(),
+        source: "sig:web:1".into(),
+        leader: wa.clone(),
+        dir: crate::protocol::Direction::U,
+        side: crate::protocol::Side::Buy,
+        seq: 1,
+        target_qty: "1000".parse()?,
+        requested: "50".parse()?,
+        limit: "0.53".parse()?,
+        vwap: "0.52".parse()?,
+        slippage: "0".into(),
+        expected: crate::orders::Quote::default(),
+        status: crate::orders::Status::Cancelled,
+        filled: crate::orders::Receipt::default(),
+        shares: None,
+        fee_in_cash: false,
+        fee_hold: crate::units::ZERO,
+        sizing: None,
+        target_cash: Some("520".parse()?),
+        shrunk: false,
+        waited_ms: None,
+        pre_buy_shares: crate::units::ZERO,
+        is_add: false,
+        requote_attempt: 0,
+        terminal_reason: Some("EXPIRED".into()),
+        submit_book: Some(crate::orders::SubmitBook {
+            best_price: "0.52".parse()?,
+            worst_price: "0.53".parse()?,
+            limit: "0.53".parse()?,
+            depth_cash: "80".parse()?,
+            depth_qty: "153.84".parse()?,
+            book_age_ms: 12,
+        }),
+        exec_timing: Some(crate::orders::ExecTiming {
+            reserved_ms: Some(t - 1800),
+            submit_ms: Some(38),
+            venue_terminal_ms: Some(190),
+            confirm_ms: Some(3600),
+        }),
+    };
+    db::write(&mut c, |tx| {
+        tx.execute(
+            "INSERT INTO intents VALUES(?,?,?,?,?,?)",
+            rusqlite::params![
+                intent.id,
+                intent.hash,
+                intent.market,
+                "CANCELLED",
+                intent.source,
+                serde_json::to_string(&intent)?
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO decisions VALUES('sig:web:1','5365692',?,'BUY','U',?,?,?,0,'BUY',90,38000,3600000,?)",
+            rusqlite::params![wa, t - 2000, t - 1900, t - 1800, hash],
+        )?;
+        Ok(())
+    })?;
+
+    let decs = s.get("/api/decisions", Some(TOKEN)).await?.body;
+    let d0 = &decs.as_array().unwrap()[0];
+    assert_eq!(d0["intent_status"], json!("CANCELLED"));
+    assert_eq!(d0["terminal_reason"], json!("EXPIRED"));
+    assert!(
+        d0["terminal_reason_cn"]
+            .as_str()
+            .is_some_and(|s| s.contains("EXPIRED")),
+        "{d0}"
+    );
+    assert_eq!(d0["exec_timing"]["submit_ms"], json!(38));
+
+    let rev_view = s.get("/api/review", Some(TOKEN)).await?.body;
+    let by_m = rev_view["missed_by_market"].as_array().unwrap();
+    assert_eq!(by_m.len(), 1, "{by_m:?}");
+    assert_eq!(by_m[0]["market"], json!("5365692"));
+    assert_eq!(by_m[0]["order_unfilled"], json!(1));
     Ok(())
 }

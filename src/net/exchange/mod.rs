@@ -162,6 +162,14 @@ struct State {
     orders_clear: bool,
 }
 #[derive(Clone, Serialize, Deserialize)]
+struct RequoteContext {
+    fill: crate::protocol::Fill,
+    total_cash: Amount,
+    total_qty: Amount,
+    vwap: Amount,
+    observed_ms: i64,
+}
+#[derive(Clone, Serialize, Deserialize)]
 struct Submission {
     plan: Plan,
     market: Market,
@@ -174,6 +182,9 @@ struct Submission {
     /// order waits until then before it can match, and shows as open meanwhile.
     #[serde(default)]
     locked_until: Option<i64>,
+    /// Original signal context for bounded safe re-quote when a primary BUY ends strictly zero-fill EXPIRED/CANCELLED.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    requote: Option<RequoteContext>,
 }
 pub(crate) struct Exchange {
     api: Venue,
@@ -320,6 +331,13 @@ impl Exchange {
         if !i.reserve(c)? {
             return Ok(false);
         }
+        let requote = (plan.buy && i.requote_attempt == 0).then(|| RequoteContext {
+            fill: ob.fill.clone(),
+            total_cash: i.target_cash.unwrap_or(ob.fill.cash),
+            total_qty: i.target_qty,
+            vwap: i.vwap,
+            observed_ms: ob.observed,
+        });
         let job = Submission {
             plan,
             market: market.clone(),
@@ -329,6 +347,7 @@ impl Exchange {
             attempted: None,
             cancel_requested: false,
             locked_until: None,
+            requote,
         };
         db::put(c, &format!("job:{}", i.hash), &job)?;
         self.wake.notify_one();

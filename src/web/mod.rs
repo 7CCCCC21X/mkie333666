@@ -1033,6 +1033,12 @@ impl App {
                         ));
                     }
                 }
+                if change.limits.requote_on_zero_fill && change.limits.limit_wait_ms == 0 {
+                    notes.push(
+                        "零成交安全重报需要同时开启“限价回落短等”（例如 250–1000 毫秒）才会实际触发重报"
+                            .into(),
+                    );
+                }
                 let unit = change.limits.largest();
                 let cash_losses = available
                     .filter(|_| unit > crate::units::ZERO)

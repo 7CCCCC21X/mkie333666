@@ -943,12 +943,54 @@ fn missed_side(
             (Some(start), Some(end)) => format!("{}–{}", clock(start), clock(end)),
             _ => clock(time_ms),
         };
-        let reason = match (want, status.as_str()) {
-            (Side::Buy, "FAILED") => "已下单但失败，未成交".to_owned(),
-            (Side::Buy, _) => "已下单但未成交，已作废".to_owned(),
-            (Side::Sell, "FAILED") => "卖单提交失败，未成交".to_owned(),
-            (Side::Sell, _) => "卖单未成交，已作废".to_owned(),
+        let status_enum = match status.as_str() {
+            "FAILED" => crate::orders::Status::Failed,
+            "PARTIAL_CANCELLED" => crate::orders::Status::PartialCancelled,
+            _ => crate::orders::Status::Cancelled,
         };
+        let reason = if i.terminal_reason.is_some() {
+            crate::orders::terminal_reason_cn(
+                i.terminal_reason.as_deref(),
+                status_enum,
+                want == Side::Buy,
+            )
+        } else {
+            match (want, status.as_str()) {
+                (Side::Buy, "FAILED") => "已下单但失败，未成交".to_owned(),
+                (Side::Buy, _) => "已下单但未成交，已作废".to_owned(),
+                (Side::Sell, "FAILED") => "卖单提交失败，未成交".to_owned(),
+                (Side::Sell, _) => "卖单未成交，已作废".to_owned(),
+            }
+        };
+        let mut meta_parts = Vec::new();
+        if let Some(ref sb) = i.submit_book {
+            let side_lbl = if want == Side::Buy {
+                "卖一"
+            } else {
+                "买一"
+            };
+            meta_parts.push(format!(
+                "提交前{side_lbl} {}，深度 {} U",
+                price(sb.best_price),
+                short(sb.depth_cash)
+            ));
+        }
+        if let Some(ref et) = i.exec_timing {
+            let mut tp = Vec::new();
+            if let Some(ms) = et.submit_ms {
+                tp.push(format!("下单 {ms}ms"));
+            }
+            if let Some(ms) = et.venue_terminal_ms {
+                tp.push(format!("终态 {ms}ms"));
+            }
+            if let Some(ms) = et.confirm_ms {
+                tp.push(format!("确认 {ms}ms"));
+            }
+            if !tp.is_empty() {
+                meta_parts.push(tp.join(" · "));
+            }
+        }
+        let detail = (!meta_parts.is_empty()).then(|| meta_parts.join("｜"));
         let dir = i.dir.to_string();
         let key: Key = (
             i.market.clone(),
@@ -966,6 +1008,9 @@ fn missed_side(
                     entry.time_ms = time_ms;
                     entry.leader_price = lp;
                     entry.limit = lim;
+                    if detail.is_some() {
+                        entry.detail = detail;
+                    }
                 }
             }
             None => {
@@ -979,7 +1024,7 @@ fn missed_side(
                         dir,
                         kind: "order",
                         reason,
-                        detail: None,
+                        detail,
                         count: 1,
                         leader_price: lp,
                         limit: lim,
@@ -2475,6 +2520,42 @@ pub fn missed_page(
             }
             if !missed_buys.is_empty() {
                 any = true;
+                if cur_page == 1 {
+                    let day_rounds = rounds(c, None)?;
+                    let day_refs: Vec<&Round> =
+                        day_rounds.iter().filter(|r| r.day() == Some(day)).collect();
+                    let by_m = summarize_missed_by_market(&missed_buys, &day_refs);
+                    if !by_m.is_empty() {
+                        write!(
+                            s,
+                            "\n\n【按市场漏单汇总（共 {} 场，新的在上）】",
+                            by_m.len()
+                        )
+                        .ok();
+                        for row in by_m.iter().take(6) {
+                            let filled_tag = if row.filled_rounds > 0 {
+                                format!("已成交 {} 笔，", row.filled_rounds)
+                            } else {
+                                String::new()
+                            };
+                            let causes: Vec<String> = row
+                                .causes
+                                .iter()
+                                .take(3)
+                                .map(|(r, n)| format!("{r} {n}"))
+                                .collect();
+                            write!(
+                                s,
+                                "\n市场 {}（{}）：{filled_tag}未买上 {} 次（{}）",
+                                row.market,
+                                row.window,
+                                row.missed_total,
+                                causes.join("、")
+                            )
+                            .ok();
+                        }
+                    }
+                }
                 let pager = pager_text(missed_buys.len(), page_start, page_end);
                 write!(
                     s,
@@ -3312,6 +3393,13 @@ pub fn wallet_page(
     if rule.and_then(|r| r.allow_reversal) == Some(false) {
         extra_rules.push("不反手".into());
     }
+    if let Some(adds) = rule.and_then(|r| r.max_adds) {
+        extra_rules.push(if adds == 0 {
+            "禁止加仓".into()
+        } else {
+            format!("最多加仓 {adds} 次")
+        });
+    }
     let extra_suffix = if extra_rules.is_empty() {
         String::new()
     } else {
@@ -3508,6 +3596,22 @@ pub fn view(
         day_start(day),
         day_start(day + 1).min(t.saturating_add(1)),
     )?;
+    let day_refs = of(day).collect::<Vec<_>>();
+    let missed_by_market: Vec<Value> = summarize_missed_by_market(&missed_buys, &day_refs)
+        .into_iter()
+        .take(30)
+        .map(|row| {
+            json!({
+                "market": row.market,
+                "window": row.window,
+                "filled_rounds": row.filled_rounds,
+                "missed_total": row.missed_total,
+                "order_unfilled": row.order_unfilled,
+                "latest_ms": row.latest_ms,
+                "causes": row.causes.into_iter().map(|(reason, count)| json!({"reason": reason, "count": count})).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
     let missed_total = missed_buys.len();
     let missed_rows = missed_buys
         .into_iter()
@@ -3536,7 +3640,6 @@ pub fn view(
         day_start(day + 1).min(t.saturating_add(1)),
     )?;
     let skip = e.controls.len().saturating_sub(CONTROLS_SHOWN);
-    let day_refs = of(day).collect::<Vec<_>>();
     let all_refs = all.iter().collect::<Vec<_>>();
     Ok(json!({
         "live": db::flag(c, "live")?,
@@ -3547,6 +3650,7 @@ pub fn view(
         "rounds": list,
         "missed": missed_rows,
         "missed_total": missed_total,
+        "missed_by_market": missed_by_market,
         "leaders": people(by_leader(of(day))),
         "overall": total.json(),
         "overall_leaders": people(by_leader(all.iter())),
@@ -3563,6 +3667,74 @@ pub fn view(
         "controls_total": e.controls.len(),
         "frozen": e.frozen.iter().map(|(why, n, at, market)| json!({"reason": why, "count": n, "last_ms": at, "market": market})).collect::<Vec<_>>(),
     }))
+}
+
+struct MarketMissSummary {
+    market: String,
+    window: String,
+    filled_rounds: usize,
+    missed_total: usize,
+    order_unfilled: usize,
+    latest_ms: i64,
+    causes: Vec<(String, usize)>,
+}
+
+fn summarize_missed_by_market(
+    missed_buys: &[Missed],
+    day_rounds: &[&Round],
+) -> Vec<MarketMissSummary> {
+    let mut filled_by_market: HashMap<&str, usize> = HashMap::new();
+    for r in day_rounds {
+        *filled_by_market.entry(r.market.as_str()).or_default() += 1;
+    }
+    struct Acc {
+        window: String,
+        missed_total: usize,
+        order_unfilled: usize,
+        latest_ms: i64,
+        causes: BTreeMap<String, usize>,
+    }
+    let mut by_market: HashMap<String, Acc> = HashMap::new();
+    for x in missed_buys {
+        let e = by_market.entry(x.market.clone()).or_insert_with(|| Acc {
+            window: x.window.clone(),
+            missed_total: 0,
+            order_unfilled: 0,
+            latest_ms: x.time_ms,
+            causes: BTreeMap::new(),
+        });
+        e.missed_total += x.count;
+        if x.kind == "order" {
+            e.order_unfilled += x.count;
+        }
+        if x.time_ms > e.latest_ms {
+            e.latest_ms = x.time_ms;
+        }
+        *e.causes.entry(x.reason.clone()).or_default() += x.count;
+    }
+    let mut out: Vec<MarketMissSummary> = by_market
+        .into_iter()
+        .map(|(market, acc)| {
+            let mut causes: Vec<(String, usize)> = acc.causes.into_iter().collect();
+            causes.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let filled_rounds = filled_by_market.get(market.as_str()).copied().unwrap_or(0);
+            MarketMissSummary {
+                market,
+                window: acc.window,
+                filled_rounds,
+                missed_total: acc.missed_total,
+                order_unfilled: acc.order_unfilled,
+                latest_ms: acc.latest_ms,
+                causes,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.latest_ms
+            .cmp(&a.latest_ms)
+            .then_with(|| b.market.cmp(&a.market))
+    });
+    out
 }
 
 #[derive(Default)]

@@ -1477,6 +1477,8 @@ async fn shares_are_compared_with_the_fills_only_in_blocks_before_the_end() -> R
             opens: 1,
             sold: false,
             seq: 1,
+            leg_cost: ONE,
+            leg_proceeds: ZERO,
         },
     );
     p.save(&c)?;
@@ -3240,5 +3242,220 @@ async fn username_lookup_failure_does_not_block_candidate_review_or_other_names(
     // Second review tick immediately skips bad_acct due to failure backoff.
     net.review_once().await?;
     assert_eq!(bad_hits.load(SeqCst), 1);
+    Ok(())
+}
+
+/// P0 Live Outage Fix: when a BSC WebSocket node silently drops its `logs` subscription
+/// (keeping the TCP socket and `newHeads` alive without pushing `OrderFilled` logs),
+/// `sync_once` detects the missed confirmed fill and forces `chain_session` to reconnect
+/// immediately instead of sitting deaf for hours.
+#[tokio::test]
+async fn sync_once_detects_silent_ws_logs_drop_and_forces_reconnect() -> Result<()> {
+    let (mut cfg, w) = settings()?;
+    cfg.blocks = 0;
+    let m = market()?;
+    let t = now();
+    let up = m
+        .tokens
+        .iter()
+        .find(|(_, d)| **d == Direction::U)
+        .unwrap()
+        .0
+        .parse::<ethnum::U256>()?;
+    let owner = w.accounts[0].address.clone();
+    let confirmed_trade = json!({
+        "blockNumber": "0xb",
+        "logIndex": "0x1",
+        "address": EXCHANGES[0],
+        "blockHash": keccak("11"),
+        "transactionHash": keccak("zombie-miss-11"),
+        "topics": [*FILLED, keccak("zombie-order"), topic_address(&owner), topic_address(EXCHANGES[0])],
+        "data": format!("0x{:064x}{:064x}{:064x}{:064x}{:064x}", 0, up, amount("500").0, amount("1000").0, 0)
+    });
+    let height = Arc::new(AtomicU64::new(10));
+    let h_ref = height.clone();
+    let rows = vec![confirmed_trade];
+    let mock = Mock::start(move |_, v| {
+        let p = &v["params"];
+        match v["method"].as_str().unwrap() {
+            "eth_blockNumber" => rpc(json!(format!("0x{:x}", h_ref.load(SeqCst)))),
+            "eth_getBlockByNumber" => {
+                let n = hex_height(p[0].as_str().unwrap()).unwrap();
+                rpc(block(n, t))
+            }
+            "eth_getLogs" => rpc(filter_logs(&p[0], &rows)),
+            "eth_call" => rpc(json!(format!("0x{:064x}", 0))),
+            _ => panic!("unexpected rpc {}", v["method"]),
+        }
+    })
+    .await?;
+    let (listener, ws_url) = local_ws().await?;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("zombie.sqlite");
+    let net = Arc::new(Network::new(
+        &path,
+        cfg,
+        w,
+        ReadClients::local(mock.url.clone(), ws_url)?,
+        vec![m],
+    )?);
+    let c = db::open(&path)?;
+    db::put(
+        &c,
+        "head",
+        &Head {
+            height: 10,
+            hash: keccak("10"),
+            time: t - 120_000,
+        },
+    )?;
+    net.cache.write().await.checkpoint = 10;
+
+    // Mock WSS accepts subscriptions and stays open indefinitely without ever pushing the fill!
+    let ws_srv = tokio::spawn(async move { serve_subscriptions(&listener, None).await });
+    let net_ws = net.clone();
+    let session = tokio::spawn(async move { net_ws.chain_session(0).await });
+
+    // Wait until node 0 finishes subscribing and marks BSC WS healthy.
+    timeout(Duration::from_secs(5), async {
+        while db::get::<bool>(&c, "health:BSC WS").ok().flatten() != Some(true) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+
+    // Advance chain tip to block 11 and run sync_once: confirmed logs contain a fill that
+    // active WS node 0 never pushed -> watchdog must wake chain_session immediately!
+    height.store(11, SeqCst);
+    net.sync_once(2).await?;
+
+    let ended = timeout(Duration::from_secs(5), session).await??;
+    let err = ended.expect_err("zombie WS session must exit with forced reconnect error");
+    assert!(
+        err.to_string().contains("WS 订阅静默漏推成交，已强制重连"),
+        "{err:#}"
+    );
+    ws_srv.abort();
+    Ok(())
+}
+
+/// P0 Multi-Node WSS Racing: two concurrent WSS nodes push the exact same realtime buy fill;
+/// the fastest node processes it once and the slower node's duplicate is dropped in O(1).
+#[tokio::test]
+async fn multi_node_wss_racing_deduplicates_realtime_fills() -> Result<()> {
+    let (mut cfg, w) = settings()?;
+    cfg.expiry = 30_000;
+    cfg.book_age = 30_000;
+    let m = market()?;
+    let t = now();
+    let up = m
+        .tokens
+        .iter()
+        .find(|(_, d)| **d == Direction::U)
+        .unwrap()
+        .0
+        .parse::<ethnum::U256>()?;
+    let owner = w.accounts[0].address.clone();
+    let trade = json!({
+        "blockNumber": "0xb",
+        "logIndex": "0x1",
+        "address": EXCHANGES[0],
+        "blockHash": keccak("11"),
+        "transactionHash": keccak("race-buy-11"),
+        "topics": [*FILLED, keccak("race-order"), topic_address(&owner), topic_address(EXCHANGES[0])],
+        "data": format!("0x{:064x}{:064x}{:064x}{:064x}{:064x}", 0, up, amount("500").0, amount("1000").0, 0)
+    });
+    let mock = Mock::start(move |_, v| {
+        let p = &v["params"];
+        match v["method"].as_str().unwrap() {
+            "eth_blockNumber" => rpc(json!("0xa")),
+            "eth_getBlockByNumber" => {
+                let n = hex_height(p[0].as_str().unwrap()).unwrap();
+                rpc(block(n, t))
+            }
+            "eth_getLogs" => rpc(json!([])),
+            "eth_call" if p[0]["data"].as_str().unwrap().starts_with("0x4e1273f4") => rpc(json!(
+                format!("0x{:064x}{:064x}{}", 32, 26, "0".repeat(26 * 64))
+            )),
+            "eth_call" => rpc(json!(format!("0x{:064x}", 0))),
+            _ => panic!("unexpected rpc {}", v["method"]),
+        }
+    })
+    .await?;
+    let (l1, ws1) = local_ws().await?;
+    let (l2, ws2) = local_ws().await?;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("race.sqlite");
+    let net = Arc::new(Network::new(
+        &path,
+        cfg,
+        w,
+        ReadClients::local_nodes(vec![mock.url.clone()], vec![ws1, ws2])?,
+        vec![m],
+    )?);
+    let initial = Head {
+        height: 10,
+        hash: keccak("10"),
+        time: t - 120_000,
+    };
+    let c = db::open(&path)?;
+    db::put(&c, "head", &initial)?;
+    db::put(&c, "cursor:marketId:77", &t)?;
+    net.positions_once().await?;
+    net.mark_once().await?;
+    db::put(&c, "health:BSC RPC", &true)?;
+    {
+        let mut cache = net.cache.write().await;
+        cache.checkpoint = 10;
+        cache.first_snapshot = initial.time;
+        cache.book(
+            "77",
+            crate::protocol::Book {
+                time: t,
+                bids: vec![(amount("0.49"), amount("20"))],
+                asks: vec![(amount("0.51"), amount("20"))],
+            },
+        );
+    }
+    let push_msg = json!({"jsonrpc":"2.0","method":"eth_subscription","params":{"subscription":"sub2","result":trade}});
+    let s1 = tokio::spawn({
+        let msg = push_msg.clone();
+        async move { serve_subscriptions(&l1, Some(msg)).await }
+    });
+    let s2 = tokio::spawn(async move { serve_subscriptions(&l2, Some(push_msg)).await });
+    let race = tokio::spawn({
+        let net = net.clone();
+        async move { net.chain_race_loop().await }
+    });
+
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let n: i64 = c
+                .query_row("SELECT count(*) FROM intents", [], |r| r.get(0))
+                .unwrap_or(0);
+            if n >= 1 {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await?;
+    // Give the second WSS node time to deliver its duplicate message too.
+    sleep(Duration::from_millis(250)).await;
+    race.abort();
+    s1.abort();
+    s2.abort();
+
+    let intents: i64 = c.query_row("SELECT count(*) FROM intents", [], |r| r.get(0))?;
+    let decisions: i64 = c.query_row(
+        "SELECT count(*) FROM decisions WHERE reason='BUY'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(intents, 1, "dual WSS nodes must produce exactly 1 intent");
+    assert_eq!(
+        decisions, 1,
+        "dual WSS nodes must produce exactly 1 BUY decision"
+    );
     Ok(())
 }

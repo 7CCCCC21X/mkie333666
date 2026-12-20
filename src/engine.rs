@@ -781,25 +781,8 @@ impl Engine {
             if target.get(f.dir.opposite()) >= m.leftover() {
                 return Ok(Decision::skip("目标双边持仓"));
             }
-            let vote_key = format!("votes:{}:{}", f.market, f.dir);
-            let old_votes = db::get::<BTreeMap<String, i64>>(c, &vote_key)?.unwrap_or_default();
-            let mut votes = BTreeMap::new();
-            for (voter, ts) in old_votes {
-                if ts <= f.time && f.time - ts <= cfg.confirm_ms {
-                    let still_holds = voter == f.wallet
-                        || db::get::<Target>(c, &format!("target:{}:{voter}", f.market))?
-                            .is_some_and(|t| t.get(f.dir) >= m.leftover());
-                    if still_holds {
-                        votes.insert(voter, ts);
-                    }
-                }
-            }
-            votes.insert(f.wallet.clone(), f.time);
-            db::put(c, &vote_key, &votes)?;
-            if votes.len() < cfg.confirmations {
-                return Ok(Decision::skip("等待同向确认"));
-            }
             // Per-wallet streak cooldown and independent wallet risk limits.
+            // Checked BEFORE recording confirmation votes so a cooling wallet cannot vote.
             let rules = crate::risk::wallet_rules(c)?;
             let rule = rules.get(&f.wallet);
             let streaks = crate::risk::StreakState::load(c, time)?;
@@ -811,6 +794,28 @@ impl Engine {
                     "钱包连亏冷却中",
                     format!("连亏 {cnt} 期，冷却至 {}", clock(until)),
                 ));
+            }
+            let vote_key = format!("votes:{}:{}", f.market, f.dir);
+            let old_votes = db::get::<BTreeMap<String, i64>>(c, &vote_key)?.unwrap_or_default();
+            let mut votes = BTreeMap::new();
+            for (voter, ts) in old_votes {
+                if ts <= f.time && f.time - ts <= cfg.confirm_ms {
+                    let still_holds = voter == f.wallet
+                        || db::get::<Target>(c, &format!("target:{}:{voter}", f.market))?
+                            .is_some_and(|t| t.get(f.dir) >= m.leftover());
+                    let cooling = streaks
+                        .wallet_cooldown
+                        .get(&voter)
+                        .is_some_and(|&u| u > time);
+                    if still_holds && !cooling {
+                        votes.insert(voter, ts);
+                    }
+                }
+            }
+            votes.insert(f.wallet.clone(), f.time);
+            db::put(c, &vote_key, &votes)?;
+            if votes.len() < cfg.confirmations {
+                return Ok(Decision::skip("等待同向确认"));
             }
             portfolio = Portfolio::load(c, cfg, time)?;
             let existing = portfolio.positions.get(&m.id);
@@ -832,16 +837,29 @@ impl Engine {
                     .get(&f.wallet)
                     .copied()
                     .unwrap_or(ZERO);
-                if today_loss.plus(budget)? > cap {
-                    return Ok(Decision::skip_note(
-                        "单钱包日亏损已满",
+                let wallet_open_basis = portfolio
+                    .positions
+                    .values()
+                    .filter(|p| p.qty >= MIN_SHARES && p.leader == f.wallet)
+                    .try_fold(ZERO, |acc, p| acc.plus(p.basis))?;
+                if today_loss.plus(wallet_open_basis)?.plus(budget)? > cap {
+                    let detail = if wallet_open_basis > ZERO {
+                        format!(
+                            "该钱包今日已亏 {} U + 在途持仓 {} U + 本单 {} U 超过独立上限 {} U",
+                            short(today_loss),
+                            short(wallet_open_basis),
+                            short(budget),
+                            short(cap)
+                        )
+                    } else {
                         format!(
                             "该钱包今日已亏 {} U + {} U 超过独立上限 {} U",
                             short(today_loss),
                             short(budget),
                             short(cap)
-                        ),
-                    ));
+                        )
+                    };
+                    return Ok(Decision::skip_note("单钱包日亏损已满", detail));
                 }
             }
             if let Some((reason, detail)) = portfolio.check_open(&risk, &m.id, budget)? {

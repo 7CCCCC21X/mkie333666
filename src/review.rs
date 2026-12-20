@@ -1767,8 +1767,26 @@ fn is_reason_keyword(q: &str) -> bool {
     KEYS.iter().any(|k| q.contains(k))
 }
 
-/// Dedicated Telegram `/missed [昨天|YYYY-MM-DD] [用户名/地址|原因关键词] [页码]` diagnostic page
-/// answering "who placed orders and why didn't the bot follow?" with full pagination and filtering.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MissedSection {
+    All,
+    Sell,
+    Backfill,
+    Wallets,
+}
+
+fn parse_section_token(tok: &str) -> Option<(MissedSection, &'static str)> {
+    match tok.trim() {
+        "卖" | "卖出" | "漏卖" | "sell" => Some((MissedSection::Sell, "卖")),
+        "补录" | "补账" | "断线" | "backfill" => Some((MissedSection::Backfill, "补录")),
+        "钱包" | "0跟单" | "零跟单" | "wallets" => Some((MissedSection::Wallets, "钱包")),
+        _ => None,
+    }
+}
+
+/// Dedicated Telegram `/missed [昨天|YYYY-MM-DD] [卖|补录|钱包] [用户名/地址|原因关键词] [页码]`
+/// diagnostic page answering "who placed orders and why didn't the bot follow?" with independent
+/// pagination for buys, sells, backfills, and zero-copy wallets.
 pub fn missed_page(
     c: &Connection,
     cfg: &Config,
@@ -1814,6 +1832,18 @@ pub fn missed_page(
         tokens.pop();
     }
 
+    let mut section = MissedSection::All;
+    let mut section_cmd: Option<&'static str> = None;
+    if let Some(pos) = tokens
+        .iter()
+        .position(|tok| parse_section_token(tok).is_some())
+        && let Some((sec, label)) = parse_section_token(tokens[pos])
+    {
+        section = sec;
+        section_cmd = Some(label);
+        tokens.remove(pos);
+    }
+
     let rest = tokens.join(" ");
     let mut only_wallet: Option<String> = None;
     let mut reason_filter: Option<String> = None;
@@ -1841,7 +1871,7 @@ pub fn missed_page(
             reason_filter = Some(rest.clone());
         } else {
             return Ok(format!(
-                "没有找到匹配“{}”的日期、钱包或原因关键词。\n用法：/missed [昨天|YYYY-MM-DD] [用户名/地址|原因关键词] [页码]\n例如：/missed 2、/missed 昨天 2、/missed 余额、/missed 昨天 用户名",
+                "没有找到匹配“{}”的日期、钱包或原因关键词。\n用法：/missed [昨天|YYYY-MM-DD] [卖|补录|钱包] [用户名/地址|原因关键词] [页码]\n例如：/missed 2、/missed 补录 2、/missed 余额、/missed 昨天 用户名",
                 clip(&rest, 32)
             ));
         }
@@ -1894,23 +1924,35 @@ pub fn missed_page(
     };
     let e = events(c, from, to)?;
 
-    let total_pages = missed_buys.len().div_ceil(MISSED_PAGE_SHOWN).max(1);
+    let paged_len = match section {
+        MissedSection::All => missed_buys.len(),
+        MissedSection::Sell => missed_sell.len(),
+        MissedSection::Backfill => backfills.len(),
+        MissedSection::Wallets => wallets.len(),
+    };
+    let total_pages = paged_len.div_ceil(MISSED_PAGE_SHOWN).max(1);
     let cur_page = page_num.clamp(1, total_pages);
     let page_start = (cur_page - 1) * MISSED_PAGE_SHOWN;
-    let page_end = (page_start + MISSED_PAGE_SHOWN).min(missed_buys.len());
+    let page_end = (page_start + MISSED_PAGE_SHOWN).min(paged_len);
 
+    let sec_tag = match section {
+        MissedSection::All => "",
+        MissedSection::Sell => " · 漏卖",
+        MissedSection::Backfill => " · 历史补录",
+        MissedSection::Wallets => " · 0跟单钱包",
+    };
     let mut heading = match filter {
         Some(a) if is_today => format!(
-            "未跟排查 · {}（今天 {}）",
+            "未跟排查{sec_tag} · {}（今天 {}）",
             names.of(a),
             date(today).get(5..).unwrap_or_default()
         ),
-        Some(a) => format!("未跟排查 · {}（{}）", names.of(a), date(day)),
+        Some(a) => format!("未跟排查{sec_tag} · {}（{}）", names.of(a), date(day)),
         None if is_today => format!(
-            "未跟排查 · 今天 {}",
+            "未跟排查{sec_tag} · 今天 {}",
             date(today).get(5..).unwrap_or_default()
         ),
-        None => format!("未跟排查 · {}", date(day)),
+        None => format!("未跟排查{sec_tag} · {}", date(day)),
     };
     if let Some(k) = kw {
         write!(heading, " · 筛选“{k}”").ok();
@@ -1935,82 +1977,168 @@ pub fn missed_page(
     }
 
     let mut any = false;
-    if cur_page == 1 && !missed_sell.is_empty() {
-        any = true;
-        write!(
-            s,
-            "\n\n【⚠️ 未跟上卖出（共 {} 处，新的在上）】",
-            missed_sell.len()
-        )
-        .ok();
-        for x in missed_sell.iter().take(MISSED_PAGE_SHOWN) {
-            write!(s, "\n{}", missed_sell_line(x, &names.of(&x.leader))).ok();
-        }
-    }
-    if !missed_buys.is_empty() {
-        any = true;
-        let pager = if total_pages > 1 {
+    let pager_text = |len: usize, start: usize, end: usize| -> String {
+        if len > MISSED_PAGE_SHOWN {
             format!(
                 "，第 {cur_page}/{total_pages} 页（第 {}–{} 条）",
-                page_start + 1,
-                page_end
+                start + 1,
+                end
             )
         } else {
             String::new()
-        };
-        write!(
-            s,
-            "\n\n【已下单未成交 / 跨线被拦截（共 {} 处{pager}，新的在上）】",
-            missed_buys.len()
-        )
-        .ok();
-        for x in &missed_buys[page_start..page_end] {
-            write!(s, "\n{}", missed_line(x, &names.of(&x.leader))).ok();
         }
-    }
-    if cur_page == 1 && !backfills.is_empty() {
-        any = true;
-        let (_, active, passive, has_detail, cause_text) = backfill_overview(&backfills);
-        if has_detail {
-            write!(
-                s,
-                "\n\n【历史补录未实时跟单（共 {} 处，主动买 {active} 笔 / 被动 {passive} 笔；主因：{cause_text}）】",
-                backfills.len()
-            )
-            .ok();
-        } else {
-            write!(
-                s,
-                "\n\n【断线补漏错过的买入（共 {} 处，新的在上）】",
-                backfills.len()
-            )
-            .ok();
+    };
+    match section {
+        MissedSection::Sell => {
+            if !missed_sell.is_empty() {
+                any = true;
+                write!(
+                    s,
+                    "\n\n【⚠️ 未跟上卖出（共 {} 处{}，新的在上）】",
+                    missed_sell.len(),
+                    pager_text(missed_sell.len(), page_start, page_end)
+                )
+                .ok();
+                for x in &missed_sell[page_start..page_end] {
+                    write!(s, "\n{}", missed_sell_line(x, &names.of(&x.leader))).ok();
+                }
+            }
         }
-        for b in backfills.iter().take(10) {
-            write!(s, "\n{}", b.summary_line(&names.of(&b.leader))).ok();
+        MissedSection::Backfill => {
+            if !backfills.is_empty() {
+                any = true;
+                let (_, active, passive, has_detail, cause_text) = backfill_overview(&backfills);
+                let pg = pager_text(backfills.len(), page_start, page_end);
+                if has_detail {
+                    write!(
+                        s,
+                        "\n\n【历史补录未实时跟单（共 {} 处{pg}，主动买 {active} 笔 / 被动 {passive} 笔；主因：{cause_text}）】",
+                        backfills.len()
+                    )
+                    .ok();
+                } else {
+                    write!(
+                        s,
+                        "\n\n【断线补漏错过的买入（共 {} 处{pg}，新的在上）】",
+                        backfills.len()
+                    )
+                    .ok();
+                }
+                for b in &backfills[page_start..page_end] {
+                    write!(s, "\n{}", b.summary_line(&names.of(&b.leader))).ok();
+                }
+            }
         }
-    }
-    if cur_page == 1 && !wallets.is_empty() {
-        any = true;
-        let section = if filter.is_some() {
-            "【全部没跟原因汇总】".to_owned()
-        } else {
-            format!(
-                "【有下单但 0 跟单的钱包（共 {} 个，跟单优先）】",
-                wallets.len()
-            )
-        };
-        write!(s, "\n\n{section}").ok();
-        for wm in wallets.iter().take(20) {
-            write!(s, "\n{}", wallet_miss_line(wm, &names.of(&wm.wallet))).ok();
+        MissedSection::Wallets => {
+            if !wallets.is_empty() {
+                any = true;
+                write!(
+                    s,
+                    "\n\n【有下单但 0 跟单的钱包（共 {} 个{}，跟单优先）】",
+                    wallets.len(),
+                    pager_text(wallets.len(), page_start, page_end)
+                )
+                .ok();
+                for wm in &wallets[page_start..page_end] {
+                    write!(s, "\n{}", wallet_miss_line(wm, &names.of(&wm.wallet))).ok();
+                }
+            }
         }
-    }
-    if cur_page == 1 && filter.is_none() && kw.is_none() && !e.frozen.is_empty() {
-        any = true;
-        let n: usize = e.frozen.iter().map(|x| x.1).sum();
-        write!(s, "\n\n【冻结市场 {n} 次】").ok();
-        for (why, count, at, market) in &e.frozen {
-            write!(s, "\n{why}：{count} 次，最近 {} 市场 {market}", clock(*at)).ok();
+        MissedSection::All => {
+            if cur_page == 1 && !missed_sell.is_empty() {
+                any = true;
+                write!(
+                    s,
+                    "\n\n【⚠️ 未跟上卖出（共 {} 处，新的在上）】",
+                    missed_sell.len()
+                )
+                .ok();
+                for x in missed_sell.iter().take(MISSED_PAGE_SHOWN) {
+                    write!(s, "\n{}", missed_sell_line(x, &names.of(&x.leader))).ok();
+                }
+                if missed_sell.len() > MISSED_PAGE_SHOWN {
+                    write!(
+                        s,
+                        "\n… 还有 {} 处，发 /missed 卖 2 翻页查看",
+                        missed_sell.len() - MISSED_PAGE_SHOWN
+                    )
+                    .ok();
+                }
+            }
+            if !missed_buys.is_empty() {
+                any = true;
+                let pager = pager_text(missed_buys.len(), page_start, page_end);
+                write!(
+                    s,
+                    "\n\n【已下单未成交 / 跨线被拦截（共 {} 处{pager}，新的在上）】",
+                    missed_buys.len()
+                )
+                .ok();
+                for x in &missed_buys[page_start..page_end] {
+                    write!(s, "\n{}", missed_line(x, &names.of(&x.leader))).ok();
+                }
+            }
+            if cur_page == 1 && !backfills.is_empty() {
+                any = true;
+                let (_, active, passive, has_detail, cause_text) = backfill_overview(&backfills);
+                if has_detail {
+                    write!(
+                        s,
+                        "\n\n【历史补录未实时跟单（共 {} 处，主动买 {active} 笔 / 被动 {passive} 笔；主因：{cause_text}）】",
+                        backfills.len()
+                    )
+                    .ok();
+                } else {
+                    write!(
+                        s,
+                        "\n\n【断线补漏错过的买入（共 {} 处，新的在上）】",
+                        backfills.len()
+                    )
+                    .ok();
+                }
+                for b in backfills.iter().take(10) {
+                    write!(s, "\n{}", b.summary_line(&names.of(&b.leader))).ok();
+                }
+                if backfills.len() > 10 {
+                    write!(
+                        s,
+                        "\n… 还有 {} 处，发 /missed 补录 2 翻页查看",
+                        backfills.len() - 10
+                    )
+                    .ok();
+                }
+            }
+            if cur_page == 1 && !wallets.is_empty() {
+                any = true;
+                let section_title = if filter.is_some() {
+                    "【全部没跟原因汇总】".to_owned()
+                } else {
+                    format!(
+                        "【有下单但 0 跟单的钱包（共 {} 个，跟单优先）】",
+                        wallets.len()
+                    )
+                };
+                write!(s, "\n\n{section_title}").ok();
+                for wm in wallets.iter().take(20) {
+                    write!(s, "\n{}", wallet_miss_line(wm, &names.of(&wm.wallet))).ok();
+                }
+                if wallets.len() > 20 {
+                    write!(
+                        s,
+                        "\n… 还有 {} 个，发 /missed 钱包 2 翻页查看",
+                        wallets.len() - 20
+                    )
+                    .ok();
+                }
+            }
+            if cur_page == 1 && filter.is_none() && kw.is_none() && !e.frozen.is_empty() {
+                any = true;
+                let n: usize = e.frozen.iter().map(|x| x.1).sum();
+                write!(s, "\n\n【冻结市场 {n} 次】").ok();
+                for (why, count, at, market) in &e.frozen {
+                    write!(s, "\n{why}：{count} 次，最近 {} 市场 {market}", clock(*at)).ok();
+                }
+            }
         }
     }
     if !any {
@@ -2019,6 +2147,9 @@ pub fn missed_page(
     let mut cmd_prefix = vec![];
     if let Some(d) = explicit_day {
         cmd_prefix.push(d);
+    }
+    if let Some(sec) = section_cmd {
+        cmd_prefix.push(sec.to_owned());
     }
     if !rest.is_empty() {
         cmd_prefix.push(rest);
@@ -2042,7 +2173,7 @@ pub fn missed_page(
         )
         .ok();
     } else {
-        s.push_str("\n\n发 /missed 昨天、/missed 余额、/missed 用户名 或 /missed 2 可筛选与翻页。");
+        s.push_str("\n\n发 /missed 昨天、/missed 余额、/missed 补录、/missed 卖 或 /missed 2 可筛选与翻页。");
     }
     Ok(s)
 }
@@ -2085,7 +2216,8 @@ fn wei_f64(w: i128) -> f64 {
     ((w as f64 / 1e18) * 100.0).round() / 100.0
 }
 
-/// Cumulative PnL curve, max drawdown, and win/loss streaks across chronologically ordered rounds.
+/// Cumulative PnL curve, max drawdown, win/loss streaks, and avg win/loss payoff ratio across
+/// chronologically ordered rounds.
 fn curve_and_stats(list: &[&Round]) -> Value {
     let mut cum: i128 = 0;
     let mut peak: i128 = 0;
@@ -2094,6 +2226,10 @@ fn curve_and_stats(list: &[&Round]) -> Value {
     let mut cur_loss: usize = 0;
     let mut max_win: usize = 0;
     let mut max_loss: usize = 0;
+    let mut win_sum: i128 = 0;
+    let mut win_cnt: usize = 0;
+    let mut loss_sum: i128 = 0;
+    let mut loss_cnt: usize = 0;
     let mut raw_points: Vec<Value> = vec![];
     for x in list {
         let Some(p) = x.pnl().filter(|_| !x.open) else {
@@ -2109,11 +2245,15 @@ fn curve_and_stats(list: &[&Round]) -> Value {
         }
         match p.signum() {
             1 => {
+                win_sum += p;
+                win_cnt += 1;
                 cur_win += 1;
                 cur_loss = 0;
                 max_win = max_win.max(cur_win);
             }
             -1 => {
+                loss_sum += -p;
+                loss_cnt += 1;
                 cur_loss += 1;
                 cur_win = 0;
                 max_loss = max_loss.max(cur_loss);
@@ -2150,12 +2290,28 @@ fn curve_and_stats(list: &[&Round]) -> Value {
     } else {
         -(cur_loss as i64)
     };
+    let avg_win_wei = (win_cnt > 0).then(|| win_sum / win_cnt as i128);
+    let avg_loss_wei = (loss_cnt > 0).then(|| loss_sum / loss_cnt as i128);
+    let payoff_ratio = match (avg_win_wei, avg_loss_wei) {
+        (Some(w), Some(l)) if l > 0 => Some(((w as f64 / l as f64) * 100.0).round() / 100.0),
+        _ => None,
+    };
+    let breakeven_pct = match (avg_win_wei, avg_loss_wei) {
+        (Some(w), Some(l)) if w + l > 0 => {
+            Some(((l as f64 / (w + l) as f64) * 1000.0).round() / 10.0)
+        }
+        _ => None,
+    };
     json!({
         "settled_rounds": settled_rounds,
         "max_drawdown": short(Amount(max_dd.unsigned_abs())),
         "max_win_streak": max_win,
         "max_loss_streak": max_loss,
         "current_streak": current_streak,
+        "avg_win": avg_win_wei.map(|w| short(Amount(w.unsigned_abs()))),
+        "avg_loss": avg_loss_wei.map(|l| short(Amount(l.unsigned_abs()))),
+        "payoff_ratio": payoff_ratio,
+        "breakeven_pct": breakeven_pct,
         "points": points,
     })
 }
@@ -2254,8 +2410,8 @@ impl StatsStamp {
         let mut q = c.prepare_cached(
             "SELECT key,value FROM kv
              WHERE key IN ('pause','emergency','reorg','live','risk','follow_list','graph',
-                           'execution_cash','funds_ready','wallet_ready','streak_state',
-                           'wallet_rules','unredeemed_ref_cash')
+                           'execution_cash','cash_dirty','funds_ready','wallet_ready','streak_state',
+                           'wallet_rules','unredeemed_pending','unredeemed_ref_cash','live_cash_baseline')
                 OR (key>='last_bet_' AND key<'last_bet`')
                 OR (key>'unredeemed:' AND key<'unredeemed;')
                 OR (key>'health:' AND key<'health;')
@@ -2328,19 +2484,21 @@ pub fn overview_summary(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> 
     let live = db::flag(c, "live")?;
     let mut unredeemed = ZERO;
     let base_wei: Option<i128> = if live {
+        let cash_dirty = db::flag(c, "cash_dirty")?;
         crate::orders::live_cash(c)?.and_then(|wallet| {
             let pf = crate::orders::Portfolio::load(c, cfg, t).ok()?;
+            let cash = if cash_dirty { pf.cash } else { wallet };
             let open_basis = pf
                 .positions
                 .values()
                 .filter(|x| x.qty >= MIN_SHARES)
                 .try_fold(ZERO, |acc, x| acc.plus(x.basis))
                 .ok()?;
-            // Include settled winning payouts not yet redeemed into execution_cash so the
+            // Include settled winning payouts not yet redeemed into wallet cash so the
             // implied starting equity stays invariant before vs after on-chain redemption.
-            let pending_payout = crate::orders::live_unredeemed(c, wallet).ok()?;
+            let pending_payout = crate::orders::live_unredeemed(c, cash).ok()?;
             unredeemed = pending_payout;
-            let equity_amt = wallet.plus(open_basis).ok()?.plus(pending_payout).ok()?;
+            let equity_amt = cash.plus(open_basis).ok()?.plus(pending_payout).ok()?;
             let equity = i128::try_from(equity_amt.0).ok()?;
             let base = equity.saturating_sub(overall_tally.pnl);
             (base > 0).then_some(base)
@@ -2496,15 +2654,74 @@ pub fn wallet_page(
     let mut s = format!(
         "钱包详情：{display}\n{addr}\n状态：{role} · 最近确认现金 {cash} · 最近投注 {recent_bet}\n"
     );
+    let risk = crate::risk::Risk::load(c, cfg)?;
     let rules = crate::risk::wallet_rules(c)?;
-    if let Some(rule) = rules.get(addr) {
-        writeln!(s, "独立风控：{}", rule.describe()).ok();
-    }
+    let rule = rules.get(addr);
     let streaks = crate::risk::StreakState::load(c, t)?;
+    let eff_order = match rule.and_then(|r| r.fixed) {
+        Some(f) if f > risk.max_order => {
+            format!("每单 {} U（受全局单笔上限限制）", short(risk.max_order))
+        }
+        Some(f) => format!("每单 {} U（独立）", short(f)),
+        None if risk.ratio > ZERO => {
+            format!("按比例 ×{}（上限 {} U）", risk.ratio, short(risk.max_order))
+        }
+        None => format!("每单 {} U（全局）", short(risk.fixed.min(risk.max_order))),
+    };
+    let eff_price = rule
+        .and_then(|r| r.max_price)
+        .unwrap_or_else(|| risk.effective_max_price(cfg));
+    let eff_streak = rule
+        .and_then(|r| r.loss_streak)
+        .unwrap_or(risk.wallet_loss_streak);
+    let eff_cd = rule
+        .and_then(|r| r.cooldown_mins)
+        .unwrap_or(if risk.wallet_cooldown_mins > 0 {
+            risk.wallet_cooldown_mins
+        } else {
+            30
+        });
+    let today_loss = streaks.wallet_daily_loss.get(addr).copied().unwrap_or(ZERO);
+    let loss_line = match rule.and_then(|r| r.daily_loss) {
+        Some(cap) => format!(
+            "单钱包日亏 {} / {} U（剩 {} U）",
+            short(today_loss),
+            short(cap),
+            short(cap.saturating_sub(today_loss))
+        ),
+        None => format!(
+            "今日已亏 {} U（沿用全局上限 {} U）",
+            short(today_loss),
+            short(risk.loss)
+        ),
+    };
+    let streak_desc = if eff_streak > 0 {
+        format!("连亏 {eff_streak} 期冷却 {eff_cd} 分钟")
+    } else {
+        "连亏冷却关闭".to_owned()
+    };
+    writeln!(
+        s,
+        "生效风控：{eff_order} · 最高买价 {} · {streak_desc}\n当日额度：{loss_line}",
+        price(eff_price)
+    )
+    .ok();
+    if let Some(rule) = rule {
+        writeln!(s, "独立覆盖：{}", rule.describe()).ok();
+    }
+    let cur_losses = streaks.wallet_losses.get(addr).copied().unwrap_or(0);
     if let Some(&until) = streaks.wallet_cooldown.get(addr)
         && until > t
     {
-        writeln!(s, "风控状态：连亏冷却中（至 {} 恢复开仓）", clock(until)).ok();
+        let left_mins = ((until - t) + 59_999) / 60_000;
+        writeln!(
+            s,
+            "风控状态：连亏 {cur_losses} 期冷却中（剩 {left_mins} 分钟，至 {} 恢复开仓）",
+            clock(until)
+        )
+        .ok();
+    } else if cur_losses > 0 {
+        writeln!(s, "风控状态：当前连亏 {cur_losses} 期").ok();
     }
     writeln!(
         s,

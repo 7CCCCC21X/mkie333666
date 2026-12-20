@@ -121,6 +121,7 @@ impl Heads {
 /// A fill that waits for the header of its block `n`: the block hash it names, when it
 /// was read, and the subscription that pushes headers.
 struct Wait<'a> {
+    node: usize,
     n: u64,
     hash: Option<&'a str>,
     seen: i64,
@@ -409,12 +410,17 @@ impl Network {
         };
         let mut grouped: Vec<Vec<Transfer>> = vec![];
         let mut order_logs = vec![];
+        let mut confirmed_fills = vec![];
         let mut relay_senders = BTreeSet::new();
         let mut verified_ids = BTreeSet::new();
         for log in rows {
             if !log.address.eq_ignore_ascii_case(USDT) {
+                let id = log.id()?;
+                if let (Ok((blk, _)), Ok(owner)) = (log.order(), log.owner()) {
+                    confirmed_fills.push((id.clone(), blk, owner));
+                }
                 verified_ids.insert((
-                    log.id()?,
+                    id,
                     log.block_hash
                         .clone()
                         .unwrap_or_default()
@@ -558,6 +564,27 @@ impl Network {
             self.reorg().await?;
             bail!("实时成交在确认后消失")
         };
+        let kicked = self.ws_hub.check_missed_logs(&confirmed_fills);
+        if !kicked.is_empty() {
+            let hosts = kicked
+                .iter()
+                .filter_map(|&idx| self.http.bsc_ws.get(idx).map(host))
+                .collect::<Vec<_>>();
+            eprintln!(
+                "BSC WS 节点 {} 静默漏推已确认成交，已触发强制重连",
+                hosts.join("、")
+            );
+            let _ = self
+                .db
+                .atomic(move |c| {
+                    db::audit(
+                        c,
+                        "ws_zombie_reconnect",
+                        json!({"nodes": hosts, "block": n}),
+                    )
+                })
+                .await;
+        }
         let mut cache = self.cache.write().await;
         cache.checkpoint = n;
         if initial {
@@ -604,12 +631,36 @@ impl Network {
         if pending.is_empty() {
             return Ok(());
         }
-        if let Err(e) = self.realtime(std::mem::take(pending)).await {
+        let events = std::mem::take(pending);
+        let ids = events
+            .iter()
+            .filter_map(|(log, _)| log.id().ok())
+            .collect::<Vec<_>>();
+        if events.len() == 1
+            && let Some(id) = ids.first()
+        {
+            if !self.ws_hub.claim_dispatched(id) {
+                return Ok(());
+            }
+            if let Err(e) = self.realtime(events).await {
+                self.ws_hub.unclaim_dispatched(id);
+                self.db
+                    .atomic(|c| db::pause(c, "decode", "成交无法安全解析，等待核对"))
+                    .await?;
+                return Err(e);
+            }
+            return Ok(());
+        }
+        if self.ws_hub.all_dispatched(&ids) {
+            return Ok(());
+        }
+        if let Err(e) = self.realtime(events).await {
             self.db
                 .atomic(|c| db::pause(c, "decode", "成交无法安全解析，等待核对"))
                 .await?;
             return Err(e);
         }
+        self.ws_hub.mark_dispatched_all(&ids);
         Ok(())
     }
     async fn realtime(&self, events: Vec<(Log, Seen)>) -> Result<()> {
@@ -809,8 +860,23 @@ impl Network {
         .flatten()
         .map_err(ws_fault)?;
         let start = self.http.tip().await?;
+        let reconnect = self.ws_hub.set_connected(node, start, targets.clone());
+        struct SessionGuard<'a> {
+            hub: &'a super::WsHub,
+            node: usize,
+        }
+        impl Drop for SessionGuard<'_> {
+            fn drop(&mut self) {
+                self.hub.clear_connected(self.node);
+            }
+        }
+        let _guard = SessionGuard {
+            hub: &self.ws_hub,
+            node,
+        };
         self.wake.notify_one();
         self.health("BSC WS", true).await?;
+        self.sync_ws_degraded().await;
         let mut inbox = Inbox {
             messages: stream::unfold(ws, |mut ws| async move {
                 let next = socket::next(&mut ws).await;
@@ -837,6 +903,10 @@ impl Network {
                 }
                 None => loop {
                     tokio::select! {
+                        _=reconnect.notified()=>{
+                            let e = ws_fault(anyhow::anyhow!("WS 订阅静默漏推成交，已强制重连"));
+                            return Err(self.leave(&mut burst, e).await);
+                        },
                         _=sleep_until(deadline),if !burst.is_empty()=>{
                             self.flush_burst(&mut burst).await?;
                         },
@@ -862,7 +932,10 @@ impl Network {
             let subscription = message["params"]["subscription"].as_str().unwrap_or("");
             if subscription == heads_sub {
                 match pushed(&message, seen) {
-                    Ok(block) => heads.keep(block),
+                    Ok(block) => {
+                        self.ws_hub.note_head(node, block.head.height);
+                        heads.keep(block);
+                    }
                     Err(e) => return Err(self.leave(&mut burst, e).await),
                 }
                 continue;
@@ -883,6 +956,9 @@ impl Network {
             if log.address.eq_ignore_ascii_case(USDT) {
                 self.wake.notify_one();
                 continue;
+            }
+            if let Ok(id) = log.id() {
+                self.ws_hub.mark_node_seen(node, &id);
             }
             if self.cache.read().await.checkpoint < start {
                 continue;
@@ -935,6 +1011,7 @@ impl Network {
                         Some(block) => Ok(block),
                         None => {
                             let wait = Wait {
+                                node,
                                 n,
                                 hash: hash.as_deref(),
                                 seen,
@@ -1017,6 +1094,7 @@ impl Network {
                             && message["params"]["subscription"] == wait.heads_sub
                         {
                             let block = pushed(&message, at)?;
+                            self.ws_hub.note_head(wait.node, block.head.height);
                             let found = block.head.height == wait.n
                                 && wait.hash == Some(block.head.hash.as_str());
                             heads.keep(block.clone());
@@ -1029,6 +1107,87 @@ impl Network {
                     }
                 },
             }
+        }
+    }
+    async fn sync_ws_degraded(&self) {
+        if self.http.bsc_ws.len() <= 1 {
+            return;
+        }
+        let issues = self
+            .ws_hub
+            .degraded_nodes()
+            .into_iter()
+            .filter_map(|(idx, why)| self.http.bsc_ws.get(idx).map(|u| (host(u), why)))
+            .collect::<BTreeMap<_, _>>();
+        let _ = self
+            .db
+            .atomic(move |c| {
+                if issues.is_empty() {
+                    c.execute("DELETE FROM kv WHERE key='ws_degraded'", [])?;
+                    Ok(())
+                } else {
+                    db::put(c, "ws_degraded", &issues)
+                }
+            })
+            .await;
+    }
+    /// Runs every configured BSC WebSocket node in parallel when more than one is configured
+    /// so the fastest node wins every fill and one silently dropped subscription cannot stall
+    /// live trading. Falls back to `chain_loop` when a single node is configured.
+    pub async fn chain_race_loop(&self) -> Result<()> {
+        let nodes = self.http.bsc_ws.len();
+        if nodes <= 1 {
+            return self.chain_loop().await;
+        }
+        futures_util::future::try_join_all((0..nodes).map(|node| self.chain_node_loop(node)))
+            .await?;
+        Ok(())
+    }
+    async fn chain_node_loop(&self, node: usize) -> Result<()> {
+        let mut failures = 0;
+        let label = host(&self.http.bsc_ws[node]);
+        loop {
+            let started = tokio::time::Instant::now();
+            let Err(e) = self.chain_session(node).await else {
+                failures = 0;
+                continue;
+            };
+            let fault = e.downcast_ref::<WsFault>().is_some();
+            let why = if fault {
+                format!("{e:#}（{label}）")
+            } else {
+                format!("{e:#}")
+            };
+            let (any_up, errors) = self.ws_hub.set_disconnected(node, Some(why.clone()));
+            self.sync_ws_degraded().await;
+            if any_up {
+                eprintln!("BSC WS 节点 {label} 断开（其余节点仍在运行）：{why}");
+                let _ = self
+                    .db
+                    .atomic({
+                        let label = label.clone();
+                        let why = why.clone();
+                        move |c| {
+                            db::audit(
+                                c,
+                                "ws_node_drop",
+                                json!({"node": label, "why": why, "others_up": true}),
+                            )
+                        }
+                    })
+                    .await;
+            } else {
+                let summary = if errors.is_empty() {
+                    why
+                } else {
+                    errors.join("；")
+                };
+                self.health_of("BSC WS", Err(summary)).await?;
+            }
+            if started.elapsed() > SESSION_SETTLED {
+                failures = 0;
+            }
+            backoff(&mut failures).await;
         }
     }
     /// With several WebSocket nodes, a node that fails before its session has settled

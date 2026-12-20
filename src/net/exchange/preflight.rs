@@ -351,7 +351,11 @@ fn store_snapshot(
         db::put(c, "execution_cash_height", &height)?;
         db::put(c, "cash_dirty", &false)?;
         if db::flag(c, "live")? {
-            crate::orders::reconcile_unredeemed(c, cash)?;
+            let has_open = p
+                .positions
+                .values()
+                .any(|pos| pos.qty >= crate::protocol::MIN_SHARES);
+            crate::orders::reconcile_unredeemed(c, cash, has_open)?;
             p.cash = cash;
             p.save(c)?;
         }
@@ -461,6 +465,8 @@ mod tests {
                 opens: 1,
                 sold: false,
                 seq: 1,
+                leg_cost: amount("5"),
+                leg_proceeds: ZERO,
             },
         );
         p.save(&c)?;

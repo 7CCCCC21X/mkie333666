@@ -238,6 +238,17 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
         writeln!(s, "异常：{d}")?;
         p.push(format!("数据源异常：{d}"));
     }
+    if let Some(degraded) = db::get::<BTreeMap<String, String>>(c, "ws_degraded")?
+        && !degraded.is_empty()
+    {
+        let items = degraded
+            .iter()
+            .map(|(h, w)| format!("{h}（{}）", clip(w, 60)))
+            .collect::<Vec<_>>()
+            .join("；");
+        writeln!(s, "降级 WSS 节点（其余节点仍在运行）：{items}")?;
+        p.push(format!("部分 BSC WSS 节点异常：{items}"));
+    }
     let mut brief = vec![];
     let mut q = c.prepare_cached(
         "SELECT substr(key,7),value FROM kv WHERE key>'brief:' AND key<'brief;' ORDER BY key",
@@ -274,12 +285,20 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
     }
     if let Some(n) = db::get::<Value>(c, "nodes")? {
         let list = |k: &str| clip(n[k].as_str().unwrap_or("未知"), 120);
-        writeln!(
-            s,
-            "节点（先用第一个，出错换下一个）：HTTPS {}；WSS {}",
-            list("rpc"),
-            list("wss")
-        )?;
+        let wss = list("wss");
+        if wss.contains('、') {
+            writeln!(
+                s,
+                "节点：HTTPS {}（出错换下一个）；WSS {wss}（多节点并行竞速）",
+                list("rpc")
+            )?;
+        } else {
+            writeln!(
+                s,
+                "节点（先用第一个，出错换下一个）：HTTPS {}；WSS {wss}",
+                list("rpc")
+            )?;
+        }
     }
 
     // Markets: the round under way and the next one, and frozen markets.
@@ -361,14 +380,26 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
     let risk = Risk::load(c, cfg)?;
     let basis = open.iter().try_fold(ZERO, |n, (_, x)| n.plus(x.basis))?;
     let budget = (cfg.ratio == ZERO).then(|| cfg.fixed.min(cfg.max_order));
+    let mut live_unred = ZERO;
     if live {
         let cash = db::get::<Value>(c, "execution_cash")?
             .and_then(|v| v.as_str().and_then(|x| x.parse::<Amount>().ok()));
+        let cash_dirty = db::flag(c, "cash_dirty")?;
         let (funds, wallet) = (db::flag(c, "funds_ready")?, db::flag(c, "wallet_ready")?);
+        let wallet_desc = match cash {
+            Some(x) if cash_dirty => {
+                format!(
+                    "链上快照 {} U，可用 {} U（成交同步中）",
+                    short(x),
+                    short(pf.cash)
+                )
+            }
+            Some(x) => format!("{} U", short(x)),
+            None => "余额未知".to_owned(),
+        };
         writeln!(
             s,
-            "执行钱包：{}；资金就绪 {}；钱包连接 {}",
-            cash.map_or_else(|| "余额未知".to_owned(), |x| format!("{} U", short(x))),
+            "执行钱包：{wallet_desc}；资金就绪 {}；钱包连接 {}",
             yes(funds),
             yes(wallet)
         )?;
@@ -406,11 +437,8 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
             blocked.push("执行钱包未就绪".to_owned());
         }
         if let Some(cash) = cash {
-            let avail = if db::flag(c, "cash_dirty")? {
-                pf.cash
-            } else {
-                cash
-            };
+            let avail = if cash_dirty { pf.cash } else { cash };
+            live_unred = crate::orders::live_unredeemed(c, avail)?;
             if let Some(b) = budget
                 && avail < b
             {
@@ -430,10 +458,13 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
                     ));
                 }
                 if let Some(b) = budget
+                    && b > ZERO
                     && b.0.saturating_mul(5) > avail.0
                 {
+                    let pct = (b.0 as f64 / avail.0 as f64 * 100.0).round() as u64;
+                    let survive = (avail.0 / b.0) as u64;
                     p.push(format!(
-                        "单笔 {} U 超过执行钱包余额 {} U 的 20%，连亏时回撤较大",
+                        "单笔 {} U 占执行钱包余额 {} U 的 {pct}%（高风险，当前余额最多连续亏 {survive} 单）",
                         short(b),
                         short(avail)
                     ));
@@ -442,11 +473,20 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
         }
     }
     if live {
-        writeln!(
-            s,
-            "可用余额：执行钱包全部可用（持仓成本 {} U）",
-            short(basis)
-        )?;
+        if live_unred > ZERO {
+            writeln!(
+                s,
+                "可用余额：执行钱包全部可用（持仓成本 {} U，待兑付赢单约 {} U）",
+                short(basis),
+                short(live_unred)
+            )?;
+        } else {
+            writeln!(
+                s,
+                "可用余额：执行钱包全部可用（持仓成本 {} U）",
+                short(basis)
+            )?;
+        }
     } else {
         writeln!(
             s,
@@ -1551,6 +1591,8 @@ mod tests {
                 opens: 1,
                 sold: false,
                 seq: 1,
+                leg_cost: a("5"),
+                leg_proceeds: ZERO,
             },
         );
         // A leftover under the smallest order is not an open position.
@@ -1565,6 +1607,8 @@ mod tests {
                 opens: 1,
                 sold: true,
                 seq: 1,
+                leg_cost: ZERO,
+                leg_proceeds: ZERO,
             },
         );
         pf.save(&c)?;
@@ -2034,6 +2078,8 @@ mod tests {
             opens: 1,
             sold: false,
             seq: 1,
+            leg_cost: a(basis),
+            leg_proceeds: ZERO,
         };
         pf.positions.insert(
             "5263346".into(),

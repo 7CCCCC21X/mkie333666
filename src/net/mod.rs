@@ -18,13 +18,207 @@ use anyhow::{Result, ensure};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     path::Path,
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 use tokio::sync::{Notify, RwLock};
 use tokio::time::sleep;
+
+const WS_SEEN_CAP: usize = 4096;
+
+#[derive(Default)]
+struct BoundedSet {
+    order: VecDeque<String>,
+    set: HashSet<String>,
+}
+impl BoundedSet {
+    fn insert(&mut self, id: String) -> bool {
+        if !self.set.insert(id.clone()) {
+            return false;
+        }
+        self.order.push_back(id);
+        while self.order.len() > WS_SEEN_CAP {
+            if let Some(old) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+        true
+    }
+    fn contains(&self, id: &str) -> bool {
+        self.set.contains(id)
+    }
+    fn remove(&mut self, id: &str) {
+        self.set.remove(id);
+    }
+    fn clear(&mut self) {
+        self.order.clear();
+        self.set.clear();
+    }
+}
+
+struct WsNode {
+    connected: bool,
+    start_block: u64,
+    first_head: Option<u64>,
+    targets: BTreeSet<String>,
+    seen: BoundedSet,
+    last_error: Option<String>,
+    reconnect: Arc<Notify>,
+}
+impl WsNode {
+    fn new() -> Self {
+        Self {
+            connected: false,
+            start_block: 0,
+            first_head: None,
+            targets: BTreeSet::new(),
+            seen: BoundedSet::default(),
+            last_error: None,
+            reconnect: Arc::new(Notify::new()),
+        }
+    }
+    fn effective_start(&self) -> u64 {
+        self.first_head
+            .map_or(self.start_block, |h| self.start_block.max(h))
+    }
+}
+
+/// Coordinates concurrent BSC WebSocket nodes: deduplicates realtime buy fills so the
+/// fastest node wins, tracks per-node seen logs, and triggers forced reconnects whenever
+/// confirmed `eth_getLogs` catches a fill that an active session silently missed.
+pub(super) struct WsHub {
+    nodes: Mutex<Vec<WsNode>>,
+    dispatched: Mutex<BoundedSet>,
+}
+impl WsHub {
+    fn new(count: usize) -> Self {
+        let n = count.max(1);
+        let nodes = (0..n).map(|_| WsNode::new()).collect();
+        Self {
+            nodes: Mutex::new(nodes),
+            dispatched: Mutex::new(BoundedSet::default()),
+        }
+    }
+    pub(super) fn set_connected(
+        &self,
+        node: usize,
+        start_block: u64,
+        targets: BTreeSet<String>,
+    ) -> Arc<Notify> {
+        let mut nodes = self.nodes.lock().unwrap_or_else(PoisonError::into_inner);
+        let notify = Arc::new(Notify::new());
+        if let Some(n) = nodes.get_mut(node) {
+            n.connected = true;
+            n.start_block = start_block;
+            n.first_head = None;
+            n.targets = targets;
+            n.seen.clear();
+            n.last_error = None;
+            n.reconnect = notify.clone();
+        }
+        notify
+    }
+    pub(super) fn clear_connected(&self, node: usize) {
+        let mut nodes = self.nodes.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = nodes.get_mut(node) {
+            n.connected = false;
+        }
+    }
+    pub(super) fn set_disconnected(&self, node: usize, why: Option<String>) -> (bool, Vec<String>) {
+        let mut nodes = self.nodes.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = nodes.get_mut(node) {
+            n.connected = false;
+            n.last_error = why;
+        }
+        let any_up = nodes.iter().any(|n| n.connected);
+        let errors = nodes
+            .iter()
+            .filter_map(|n| (!n.connected).then(|| n.last_error.clone()).flatten())
+            .collect();
+        (any_up, errors)
+    }
+    pub(super) fn degraded_nodes(&self) -> Vec<(usize, String)> {
+        let nodes = self.nodes.lock().unwrap_or_else(PoisonError::into_inner);
+        nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, n)| {
+                (!n.connected)
+                    .then(|| n.last_error.clone())
+                    .flatten()
+                    .map(|e| (i, e))
+            })
+            .collect()
+    }
+    pub(super) fn note_head(&self, node: usize, height: u64) {
+        let mut nodes = self.nodes.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = nodes.get_mut(node)
+            && n.first_head.is_none()
+        {
+            n.first_head = Some(height);
+        }
+    }
+    pub(super) fn mark_node_seen(&self, node: usize, id: &str) {
+        let mut nodes = self.nodes.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = nodes.get_mut(node) {
+            n.seen.insert(id.to_owned());
+        }
+    }
+    pub(super) fn claim_dispatched(&self, id: &str) -> bool {
+        self.dispatched
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id.to_owned())
+    }
+    pub(super) fn unclaim_dispatched(&self, id: &str) {
+        self.dispatched
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id);
+    }
+    pub(super) fn all_dispatched(&self, ids: &[String]) -> bool {
+        let set = self
+            .dispatched
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        !ids.is_empty() && ids.iter().all(|id| set.contains(id))
+    }
+    pub(super) fn mark_dispatched_all(&self, ids: &[String]) {
+        let mut set = self
+            .dispatched
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for id in ids {
+            set.insert(id.clone());
+        }
+    }
+    /// Inspects confirmed `OrderFilled` logs (`id`, `block`, `owner`). Any connected node
+    /// whose subscription was active before `block`, watched `owner`, and never pushed `id`
+    /// has a silently dropped `logs` subscription and is signalled to reconnect immediately.
+    pub(super) fn check_missed_logs(&self, confirmed: &[(String, u64, String)]) -> Vec<usize> {
+        if confirmed.is_empty() {
+            return Vec::new();
+        }
+        let nodes = self.nodes.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut kicked = Vec::new();
+        for (idx, node) in nodes.iter().enumerate() {
+            if !node.connected {
+                continue;
+            }
+            let floor = node.effective_start();
+            let missed = confirmed.iter().any(|(id, block, owner)| {
+                *block > floor && node.targets.contains(owner) && !node.seen.contains(id)
+            });
+            if missed {
+                node.reconnect.notify_one();
+                kicked.push(idx);
+            }
+        }
+        kicked
+    }
+}
 
 #[derive(Default)]
 struct Cache {
@@ -111,6 +305,7 @@ pub struct Network {
     cache: Arc<RwLock<Cache>>,
     wake: Arc<Notify>,
     archive: Arc<Archive>,
+    ws_hub: Arc<WsHub>,
 }
 pub fn load_markets(path: &Path) -> Result<Vec<Market>> {
     let ms: Vec<Market> = read_json(path)?;
@@ -149,6 +344,7 @@ impl Network {
         }
         cache.wallets(&watch, &Graph::load(&conn, &watch)?);
         cache.first_snapshot = db::get(&conn, "first_snapshot")?.unwrap_or(i64::MAX);
+        let ws_count = http.bsc_ws.len();
         Ok(Self {
             http,
             db: Writer::start(path)?,
@@ -158,6 +354,7 @@ impl Network {
             cache: Arc::new(RwLock::new(cache)),
             wake: Arc::new(Notify::new()),
             archive: Arc::default(),
+            ws_hub: Arc::new(WsHub::new(ws_count)),
         })
     }
     async fn health(&self, source: &'static str, ok: bool) -> Result<()> {
@@ -475,7 +672,7 @@ impl Network {
     async fn read_loop(&self) -> Result<()> {
         tokio::try_join!(
             self.sync_loop(),
-            self.chain_loop(),
+            self.chain_race_loop(),
             self.mark_loop(),
             self.positions_loop(),
             self.predict_loop()

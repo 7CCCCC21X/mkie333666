@@ -272,6 +272,8 @@ struct WalletRuleChange {
     wallet: String,
     #[serde(default)]
     rule: Option<risk::WalletRule>,
+    #[serde(default)]
+    revision: Option<String>,
 }
 
 struct ReviewCache {
@@ -698,7 +700,13 @@ impl App {
         let saved = tokio::task::spawn_blocking(move || {
             let mut c = app.writer.lock().unwrap_or_else(PoisonError::into_inner);
             let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            risk::set_wallet_rule(&tx, &wallet, change.rule, now())?;
+            risk::set_wallet_rule_checked(
+                &tx,
+                &wallet,
+                change.rule,
+                change.revision.as_deref().unwrap_or(""),
+                now(),
+            )?;
             tx.commit()?;
             app.clear_caches();
             report::watch(&c, &app.cfg, &app.w)
@@ -749,10 +757,17 @@ impl App {
             return report::overview(&c, &self.cfg, &self.w);
         }
         let mut notes = vec![];
+        let cash_dirty = db::flag(&tx, "cash_dirty")?;
+        let pf = Portfolio::load(&tx, &self.cfg, now())?;
         let wallet = db::get::<Value>(&tx, "execution_cash")?
             .and_then(|v| v.as_str().and_then(|x| x.parse::<Amount>().ok()));
+        let available = if self.live {
+            if cash_dirty { Some(pf.cash) } else { wallet }
+        } else {
+            Some(pf.cash)
+        };
         if self.live
-            && let Some(cash) = wallet
+            && let Some(cash) = available
         {
             if cash < change.limits.largest() {
                 notes.push(format!(
@@ -767,10 +782,24 @@ impl App {
                 ));
             }
         }
+        let unit = change.limits.largest();
+        let cash_losses = available
+            .filter(|_| unit > crate::units::ZERO)
+            .map(|c_amt| (c_amt.0 / unit.0) as u64);
+        let cap_losses =
+            (unit > crate::units::ZERO).then(|| (change.limits.loss.0 / unit.0) as u64);
         Ok(json!({
             "changes": lines,
-            "raises": old.raises_for(&change.limits, self.live),
-            "notes": notes
+            "raises": old.raises_with(&change.limits, &self.cfg, self.live),
+            "notes": notes,
+            "preview": {
+                "effective_order": crate::units::short(unit),
+                "ratio_mode": change.limits.ratio > crate::units::ZERO,
+                "available_cash": available.map(crate::units::short),
+                "cash_losses": cash_losses,
+                "cap_losses": cap_losses,
+                "streak_pause": change.limits.max_loss_streak,
+            }
         }))
     }
     /// The same change and alert as the command line, marked as coming from the web.

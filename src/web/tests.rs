@@ -1471,20 +1471,54 @@ async fn extended_limits_and_wallet_rule_api_work_end_to_end() -> Result<()> {
     assert_eq!(saved.body["limits"]["wallet_loss_streak"], json!(2));
     assert_eq!(saved.body["limits"]["wallet_cooldown_mins"], json!(45));
 
-    // 2. Set and clear an independent per-wallet rule via POST /api/wallet-rule.
+    // 2. Set and clear an independent per-wallet rule via POST /api/wallet-rule with optimistic revision lock.
     let target = Watchlist::load("watchlist.json")?.accounts[0]
         .address
         .clone();
+    // Missing revision (legacy client) must be refused with 409 Conflict.
+    let no_rev = s
+        .post_json(
+            "/api/wallet-rule",
+            &json!({"wallet": target, "rule": {"fixed": "12"}}),
+        )
+        .await?;
+    assert_eq!(no_rev.status, 409, "{}", no_rev.body);
+
+    let watch0 = s.get("/api/watch", Some(TOKEN)).await?;
+    let rev0 = watch0.body["wallet_rules_revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let set_res = s
         .post_json(
             "/api/wallet-rule",
             &json!({
                 "wallet": target,
-                "rule": {"fixed": "12", "maxPrice": "0.8", "dailyLoss": "30", "lossStreak": 2, "cooldownMins": 60}
+                "rule": {"fixed": "12", "maxPrice": "0.8", "dailyLoss": "30", "lossStreak": 2, "cooldownMins": 60},
+                "revision": rev0
             }),
         )
         .await?;
     assert_eq!(set_res.status, 200, "{}", set_res.body);
+    let rev1 = set_res.body["wallet_rules_revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(rev0, rev1);
+
+    // High 4: second window submitting with stale rev0 must be rejected without wiping Window A's dailyLoss.
+    let stale_res = s
+        .post_json(
+            "/api/wallet-rule",
+            &json!({
+                "wallet": target,
+                "rule": {"fixed": "15"},
+                "revision": rev0
+            }),
+        )
+        .await?;
+    assert_eq!(stale_res.status, 409, "{}", stale_res.body);
+
     let acc = set_res.body["accounts"]
         .as_array()
         .unwrap()
@@ -1493,6 +1527,7 @@ async fn extended_limits_and_wallet_rule_api_work_end_to_end() -> Result<()> {
         .unwrap();
     assert_eq!(acc["rule"]["fixed"], json!("12"));
     assert_eq!(acc["rule"]["maxPrice"], json!("0.8"));
+    assert_eq!(acc["rule"]["dailyLoss"], json!("30"));
     assert!(
         acc["rule_text"]
             .as_str()
@@ -1500,9 +1535,12 @@ async fn extended_limits_and_wallet_rule_api_work_end_to_end() -> Result<()> {
             .contains("每单 12 U"),
         "{acc}"
     );
-    // Clear the rule back to global defaults.
+    // Clear the rule back to global defaults using latest revision rev1.
     let clr_res = s
-        .post_json("/api/wallet-rule", &json!({"wallet": target, "rule": null}))
+        .post_json(
+            "/api/wallet-rule",
+            &json!({"wallet": target, "rule": null, "revision": rev1}),
+        )
         .await?;
     assert_eq!(clr_res.status, 200, "{}", clr_res.body);
     let acc2 = clr_res.body["accounts"]
@@ -1512,5 +1550,34 @@ async fn extended_limits_and_wallet_rule_api_work_end_to_end() -> Result<()> {
         .find(|a| a["address"] == json!(target))
         .unwrap();
     assert!(acc2["rule"].is_null());
+
+    // 3. Med 5: live mode with cash_dirty=true exposes post-fill available_cash (12.34)
+    // separately from stale on-chain execution_cash (17.34), and limits check returns preview.
+    let c = db::open(&s.path)?;
+    db::put(&c, "live", &true)?;
+    db::put(&c, "execution_cash", &"17.34")?;
+    db::put(&c, "cash_dirty", &true)?;
+    let mut pf = crate::orders::Portfolio::load(&c, &cfg, now())?;
+    pf.cash = "12.34".parse()?;
+    pf.save(&c)?;
+    let ov_dirty = s.get("/api/overview", Some(TOKEN)).await?;
+    assert_eq!(ov_dirty.body["execution_cash"], json!("17.34"));
+    assert_eq!(ov_dirty.body["available_cash"], json!("12.34"));
+    assert_eq!(ov_dirty.body["cash_dirty"], json!(true));
+    assert_eq!(ov_dirty.body["limits"]["risk"]["maxLossStreak"], json!(3));
+    let base_dirty = ov_dirty.body["limits"]["risk"].clone();
+    let mut next_dirty = base_dirty.clone();
+    next_dirty["fixed"] = json!("4");
+    next_dirty["maxOrder"] = json!("4");
+    let chk = s
+        .post_json(
+            "/api/limits",
+            &json!({"base": base_dirty, "limits": next_dirty, "check": true}),
+        )
+        .await?;
+    assert_eq!(chk.status, 200, "{}", chk.body);
+    assert_eq!(chk.body["preview"]["effective_order"], json!("4"));
+    assert_eq!(chk.body["preview"]["available_cash"], json!("12.34"));
+    assert_eq!(chk.body["preview"]["cash_losses"], json!(3));
     Ok(())
 }

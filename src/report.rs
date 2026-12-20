@@ -33,18 +33,33 @@ pub fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
             health.insert(key, brief["count"].clone());
         }
     }
+    let t = now();
+    let p = Portfolio::load(c, cfg, t)?;
+    let cash_dirty = db::flag(c, "cash_dirty")?;
+    let exec_cash_val = db::get::<Value>(c, "execution_cash")?;
+    let available_cash = if live {
+        if cash_dirty {
+            p.cash
+        } else {
+            crate::orders::live_cash(c)?.unwrap_or(p.cash)
+        }
+    } else {
+        p.cash
+    };
     Ok(json!({
         "mode":if live{"live"}else{"paper"},"live":live,"version":crate::check::version(),
         "exchange_compiled":cfg!(feature="exchange"),
-        "execution_cash":db::get::<Value>(c,"execution_cash")?,"funds_ready":db::flag(c,"funds_ready")?,
+        "execution_cash":exec_cash_val,"available_cash":available_cash,"cash_dirty":cash_dirty,
+        "funds_ready":db::flag(c,"funds_ready")?,
         "wallet_ready":db::flag(c,"wallet_ready")?,"feed":db::get::<String>(c,"feed")?,
-        "running":db::running(c,now())?,
+        "running":db::running(c,t)?,
         "heartbeat":beat.filter(|t|*t>0).map(bjt),"head":db::get::<Value>(c,"head")?,
         "wallets":w.seeds().len(),"signals":follow::list(c,cfg,w)?.len(),"follow_auto":follow::auto(c)?,"accounts":g.accounts.len(),"candidates":g.candidates.len(),
         "paused":db::flag(c,"pause")?,"emergency":db::flag(c,"emergency")?,"reorg":db::flag(c,"reorg")?,
-        "pending":db::pending(c,None)?,"portfolio":Portfolio::load(c,cfg,now())?,
+        "pending":db::pending(c,None)?,"portfolio":p,
         "telegram":if db::get::<Vec<i64>>(c,"routes")?.is_some_and(|v|!v.is_empty()){"enabled"}else{"preview"},
         "delivery":db::notifications(c)?,"metrics":db::metrics(c,false)?,"sources":health,
+        "ws_degraded":db::get::<Value>(c,"ws_degraded")?,
     }))
 }
 
@@ -221,7 +236,9 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
     let g = Graph::load(c, w)?;
     let followed = follow::list(c, cfg, w)?;
     let bets = follow::last_bets(c)?;
+    let risk = Risk::load(c, cfg)?;
     let rules = risk::wallet_rules(c)?;
+    let rules_rev = risk::wallet_rules_revision(c)?;
     let streaks = risk::StreakState::load(c, t)?;
     let accounts = g
         .accounts
@@ -230,6 +247,24 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
             let last = bets.get(a).and_then(follow::LastBet::latest);
             let rule = rules.get(a);
             let cooldown_until = streaks.wallet_cooldown.get(a).copied().filter(|&u| u > t);
+            let daily_loss = streaks.wallet_daily_loss.get(a).copied().unwrap_or(ZERO);
+            let remaining_loss = rule
+                .and_then(|r| r.daily_loss)
+                .map(|cap| cap.saturating_sub(daily_loss));
+            let eff_fixed = rule.and_then(|r| r.fixed).map(|f| f.min(risk.max_order));
+            let eff_max_price = rule
+                .and_then(|r| r.max_price)
+                .unwrap_or_else(|| risk.effective_max_price(cfg));
+            let eff_streak = rule
+                .and_then(|r| r.loss_streak)
+                .unwrap_or(risk.wallet_loss_streak);
+            let eff_cooldown = rule.and_then(|r| r.cooldown_mins).unwrap_or(
+                if risk.wallet_cooldown_mins > 0 {
+                    risk.wallet_cooldown_mins
+                } else {
+                    30
+                },
+            );
             json!({
                 "address":a,"name":clean(&x.name),"group":clean(&x.group),"follow":followed.contains(a),
                 "cash":g.balances.get(a),"hops":g.paths.get(a).map(Vec::len),
@@ -240,6 +275,16 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
                 "cooldown_until":cooldown_until,
                 "wallet_losses":streaks.wallet_losses.get(a).copied().unwrap_or(0),
                 "wallet_daily_loss":streaks.wallet_daily_loss.get(a),
+                "wallet_remaining_loss":remaining_loss,
+                "effective_rule":{
+                    "fixed":eff_fixed,
+                    "ratio_mode":eff_fixed.is_none() && risk.ratio > ZERO,
+                    "global_fixed":risk.fixed.min(risk.max_order),
+                    "max_price":eff_max_price,
+                    "daily_loss":rule.and_then(|r| r.daily_loss),
+                    "loss_streak":eff_streak,
+                    "cooldown_mins":eff_cooldown,
+                },
             })
         })
         .collect::<Vec<_>>();
@@ -261,7 +306,7 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
         external.insert(a, json!(v));
     }
     Ok(json!({
-        "live":live,"follow_count":followed.len(),"follow_editable":follow::editable(c)?,"follow_auto":follow::auto(c)?,"follow_revision":follow::revision(c, cfg, w)?,"most_items":follow::MOST_ITEMS,"name_chars":follow::NAME,
+        "live":live,"follow_count":followed.len(),"follow_editable":follow::editable(c)?,"follow_auto":follow::auto(c)?,"follow_revision":follow::revision(c, cfg, w)?,"wallet_rules_revision":rules_rev,"most_items":follow::MOST_ITEMS,"name_chars":follow::NAME,
         "accounts":accounts,"candidates":candidates,"external_above":external,
         "public":g.public.len(),"contracts":g.contracts.len(),"paths":g.paths.len(),
         "threshold":cfg.threshold,"head":db::get::<Value>(c,"head")?,

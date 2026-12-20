@@ -1170,6 +1170,8 @@ fn live_return_pct_is_invariant_before_and_after_redemption_and_now_lines_check_
             opens: 1,
             sold: false,
             seq: 1,
+            leg_cost: a("50"),
+            leg_proceeds: ZERO,
         },
     );
     pf.save(&c)?;
@@ -1327,6 +1329,212 @@ fn missed_pagination_reason_filter_backfill_unfollow_preservation_and_price_band
             && rev2.contains("0.30–0.50：")
             && rev2.contains("0.85–0.95："),
         "{rev2}"
+    );
+    Ok(())
+}
+
+/// Med 6 + UX upgrades:
+/// - Redemption arriving BEFORE `settle()` keeps `return_pct == 10.0%` (not 6.3%).
+/// - Multi-market interleaved buy, sell, partial redeem, and settle preserve exact `return_pct`.
+/// - `curve_and_stats` exposes `avg_win`, `avg_loss`, `payoff_ratio`, and `breakeven_pct`.
+/// - `/missed 补录 2` paginates backfills independently, and `/wallet` shows effective rules.
+#[test]
+fn live_return_pct_handles_pre_settle_and_multi_market_redemptions_plus_missed_and_wallet_ux()
+-> Result<()> {
+    let (c, cfg, w) = ledger()?;
+    db::put(&c, "live", &true)?;
+    db::put(&c, "execution_cash", &"100")?;
+    db::put(&c, "funds_ready", &true)?;
+    db::put(&c, "wallet_ready", &true)?;
+    db::put(&c, "cash_dirty", &false)?;
+
+    let mk = |id: &str, end: i64| crate::protocol::Market {
+        id: id.into(),
+        asset: "BTC".into(),
+        seconds: 300,
+        start: end - 300_000,
+        end,
+        tokens: BTreeMap::new(),
+        exchange: "0x0".into(),
+        precision: 3,
+        fee_rate_bps: 0,
+        fee_exponent: 0,
+        min_qty: MIN_SHARES,
+        min_value: ONE,
+        is_neg_risk: false,
+        is_yield_bearing: false,
+        valid_until: end,
+    };
+    let book_buy = |id: &str, seq: u32, cost: &str, qty: &str, at: i64| -> Result<()> {
+        let f = crate::protocol::Fill {
+            id: format!("fill-{id}-{seq}"),
+            hash: format!("0x{:064x}", seq),
+            market: id.into(),
+            wallet: LEADER.into(),
+            side: Side::Buy,
+            dir: U,
+            cash: a(cost),
+            qty: a(qty),
+            fee: ZERO,
+            taker: true,
+            block: seq as u64,
+            index: 0,
+            tx: format!("0x{seq:064x}"),
+            time: at,
+        };
+        let q = crate::orders::Quote {
+            qty: a(qty),
+            cash: a(cost),
+            fee: ZERO,
+            fee_in_received_asset: ZERO,
+            avg: a("0.8"),
+            worst: a("0.8"),
+            impact: "0".into(),
+            full: true,
+        };
+        let intent = crate::orders::Intent::plan(&f, seq, a(cost), ONE, a("0.8"), q);
+        assert!(intent.reserve(&c)?);
+        crate::orders::reconcile(
+            &c,
+            &cfg,
+            &intent.hash,
+            crate::orders::Status::Filled,
+            crate::orders::Receipt {
+                cash: a(cost),
+                qty: a(qty),
+                fee_asset: ZERO,
+            },
+            at,
+        )?;
+        Ok(())
+    };
+
+    // 1. Buy M1 (50 U -> 60 shares) from 100 U wallet.
+    market(&c, "9201", 120_000)?;
+    book_buy("9201", 1, "50", "60", T - 180_000)?;
+    // On-chain wallet updates to 50 U, then user redeems M1 (+60 U -> 110 U) BEFORE settle()!
+    db::put(&c, "execution_cash", &"110")?;
+    db::put(&c, "cash_dirty", &false)?;
+    crate::orders::settle(&c, &cfg, &mk("9201", T - 120_000), U, T - 100_000)?;
+    let s1 = overview_summary(&c, &cfg, &w, T)?;
+    assert_eq!(s1["unredeemed"], json!("0"), "{s1}");
+    assert_eq!(s1["return_pct"], json!(10.0), "{s1}");
+
+    // 2. Buy M2 (50 U -> 60 shares, cash=60), M2 settles WIN (60 U unredeemed -> pnl=+20, return=20%).
+    market(&c, "9202", 90_000)?;
+    book_buy("9202", 2, "50", "60", T - 95_000)?;
+    db::put(&c, "execution_cash", &"60")?;
+    db::put(&c, "cash_dirty", &false)?;
+    crate::orders::settle(&c, &cfg, &mk("9202", T - 90_000), U, T - 85_000)?;
+    let s2 = overview_summary(&c, &cfg, &w, T)?;
+    assert_eq!(s2["unredeemed"], json!("60"), "{s2}");
+    assert_eq!(s2["return_pct"], json!(20.0), "{s2}");
+
+    // 3. Buy M3 (30 U -> 50 shares, cash=30), sell M3 for 35 U (cash=65, pnl=+25, return=25%)
+    //    while M2's 60 U is STILL unredeemed! Selling M3 must NOT eat M2's unredeemed payout.
+    market(&c, "9203", 60_000)?;
+    book_buy("9203", 3, "30", "50", T - 70_000)?;
+    db::put(&c, "execution_cash", &"30")?;
+    db::put(&c, "cash_dirty", &false)?;
+    let sell_f = crate::protocol::Fill {
+        id: "fill-9203-sell".into(),
+        hash: format!("0x{:064x}", 4),
+        market: "9203".into(),
+        wallet: LEADER.into(),
+        side: Side::Sell,
+        dir: U,
+        cash: a("35"),
+        qty: a("50"),
+        fee: ZERO,
+        taker: true,
+        block: 4,
+        index: 0,
+        tx: format!("0x{:064x}", 4),
+        time: T - 65_000,
+    };
+    let sell_q = crate::orders::Quote {
+        qty: a("50"),
+        cash: a("35"),
+        fee: ZERO,
+        fee_in_received_asset: ZERO,
+        avg: a("0.7"),
+        worst: a("0.7"),
+        impact: "0".into(),
+        full: true,
+    };
+    let sell_i = crate::orders::Intent::plan(&sell_f, 4, a("50"), a("0.65"), a("0.7"), sell_q);
+    assert!(sell_i.reserve(&c)?);
+    crate::orders::reconcile(
+        &c,
+        &cfg,
+        &sell_i.hash,
+        crate::orders::Status::Filled,
+        crate::orders::Receipt {
+            cash: a("35"),
+            qty: a("50"),
+            fee_asset: ZERO,
+        },
+        T - 65_000,
+    )?;
+    db::put(&c, "execution_cash", &"65")?;
+    db::put(&c, "cash_dirty", &false)?;
+    let s3 = overview_summary(&c, &cfg, &w, T)?;
+    assert_eq!(s3["unredeemed"], json!("60"), "{s3}");
+    assert_eq!(s3["return_pct"], json!(25.0), "{s3}");
+
+    // 4. M2 finally redeems on-chain (cash 65 -> 125): unredeemed drops to 0, return stays 25.0%.
+    db::put(&c, "execution_cash", &"125")?;
+    let s4 = overview_summary(&c, &cfg, &w, T)?;
+    assert_eq!(s4["unredeemed"], json!("0"), "{s4}");
+    assert_eq!(s4["return_pct"], json!(25.0), "{s4}");
+
+    // 5. Add one losing round so payoff_ratio & breakeven_pct are populated.
+    market(&c, "9204", 30_000)?;
+    book_buy("9204", 5, "25", "50", T - 40_000)?;
+    db::put(&c, "execution_cash", &"100")?;
+    db::put(&c, "cash_dirty", &false)?;
+    crate::orders::settle(&c, &cfg, &mk("9204", T - 30_000), D, T - 25_000)?;
+    let s5 = overview_summary(&c, &cfg, &w, T)?;
+    assert!(s5["stats"]["avg_win"].is_string(), "{s5}");
+    assert_eq!(s5["stats"]["avg_loss"], json!("25"), "{s5}");
+    assert!(s5["stats"]["payoff_ratio"].as_f64().is_some(), "{s5}");
+    assert!(s5["stats"]["breakeven_pct"].as_f64().is_some(), "{s5}");
+
+    // 6. `/wallet` shows final effective risk rules & remaining daily loss.
+    crate::risk::set_wallet_rule(
+        &c,
+        LEADER,
+        Some(crate::risk::WalletRule {
+            fixed: Some(a("8")),
+            daily_loss: Some(a("40")),
+            ..Default::default()
+        }),
+        T,
+    )?;
+    let wd = wallet_page(&c, &cfg, &w, LEADER, T)?;
+    assert!(
+        wd.contains("生效风控：每单 5 U（受全局单笔上限限制）")
+            && wd.contains("单钱包日亏 25 / 40 U（剩 15 U）"),
+        "{wd}"
+    );
+
+    // 7. `/missed 补录 2` paginates backfills across pages independently.
+    for idx in 1..=25_u32 {
+        let mid = format!("98{idx:02}");
+        market(&c, &mid, i64::from(30 - idx) * 60_000)?;
+        c.execute(
+            "INSERT INTO decisions VALUES(?1,?2,?3,'BUY','U',?4,?4,?4,1,'历史补账',20,NULL,NULL,NULL)",
+            params![format!("bfp-{idx}"), mid, LEADER, T - i64::from(idx) * 1000],
+        )?;
+        c.execute(
+            "INSERT INTO decision_notes VALUES(?1,'确认日志补录｜跟单中｜主动买 600 U')",
+            [format!("bfp-{idx}")],
+        )?;
+    }
+    let bf_p2 = missed_page(&c, &cfg, &w, "补录 2", T)?;
+    assert!(
+        bf_p2.contains("历史补录") && bf_p2.contains("第 2/2 页") && bf_p2.contains("第 21–25 条"),
+        "{bf_p2}"
     );
     Ok(())
 }

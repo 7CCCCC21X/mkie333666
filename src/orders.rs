@@ -101,6 +101,10 @@ pub struct Position {
     pub opens: u32,
     pub sold: bool,
     pub seq: u32,
+    #[serde(default)]
+    pub leg_cost: Amount,
+    #[serde(default)]
+    pub leg_proceeds: Amount,
 }
 /// Live execution wallet's last confirmed on-chain USDT balance, if known.
 pub fn live_cash(c: &Connection) -> Result<Option<Amount>> {
@@ -108,11 +112,9 @@ pub fn live_cash(c: &Connection) -> Result<Option<Amount>> {
         .and_then(|v| v.as_str().and_then(|x| x.parse::<Amount>().ok())))
 }
 
-/// Estimates live winning payouts that have settled on Predict.fun but have not yet arrived
-/// as redeemed USDT in `execution_cash`. Automatically nets off any wallet cash gain above
-/// `unredeemed_ref_cash` so return % stays stable both before and after redemption.
-pub fn live_unredeemed(c: &Connection, current_cash: Amount) -> Result<Amount> {
-    let mut total = ZERO;
+fn read_unredeemed_raw(c: &Connection) -> Result<Amount> {
+    let mut total = db::get::<Amount>(c, "unredeemed_pending")?.unwrap_or(ZERO);
+    // Backwards compatibility with ledgers written before `unredeemed_pending` replaced `unredeemed:*`.
     let mut q =
         c.prepare_cached("SELECT value FROM kv WHERE key>'unredeemed:' AND key<'unredeemed;'")?;
     for raw in q.query_map([], |r| r.get::<_, String>(0))? {
@@ -121,22 +123,74 @@ pub fn live_unredeemed(c: &Connection, current_cash: Amount) -> Result<Amount> {
             total = total.plus(a)?;
         }
     }
+    Ok(total)
+}
+
+fn read_baseline(c: &Connection) -> Result<Option<i128>> {
+    if let Some(s) = db::get::<String>(c, "live_cash_baseline")?
+        && let Ok(v) = s.parse::<i128>()
+    {
+        return Ok(Some(v));
+    }
+    Ok(db::get::<Amount>(c, "unredeemed_ref_cash")?.and_then(|a| i128::try_from(a.0).ok()))
+}
+
+fn write_baseline(c: &Connection, baseline: i128) -> Result<()> {
+    c.execute("DELETE FROM kv WHERE key='unredeemed_ref_cash'", [])?;
+    db::put(c, "live_cash_baseline", &baseline.to_string())
+}
+
+fn write_unredeemed_pending(c: &Connection, pending: Amount) -> Result<()> {
+    c.execute(
+        "DELETE FROM kv WHERE key>'unredeemed:' AND key<'unredeemed;'",
+        [],
+    )?;
+    if pending == ZERO {
+        c.execute("DELETE FROM kv WHERE key='unredeemed_pending'", [])?;
+    } else {
+        db::put(c, "unredeemed_pending", &pending)?;
+    }
+    Ok(())
+}
+
+/// Estimates live winning payouts that have settled on Predict.fun but have not yet arrived
+/// as redeemed USDT in `current_cash`. Automatically nets off any wallet cash gain above
+/// `live_cash_baseline` so return % stays stable across any order of trades and redemptions.
+pub fn live_unredeemed(c: &Connection, current_cash: Amount) -> Result<Amount> {
+    let total = read_unredeemed_raw(c)?;
     if total == ZERO {
         return Ok(ZERO);
     }
-    let ref_cash = db::get::<Amount>(c, "unredeemed_ref_cash")?.unwrap_or(current_cash);
-    let gained = current_cash.saturating_sub(ref_cash);
+    let now_i = i128::try_from(current_cash.0).unwrap_or(i128::MAX);
+    let baseline = read_baseline(c)?.unwrap_or(now_i);
+    let gained = Amount(now_i.saturating_sub(baseline).max(0) as u128);
     Ok(total.saturating_sub(gained))
 }
 
-/// Clears tracked `unredeemed:*` records once the live wallet cash has visibly increased
-/// enough to cover all pending redemptions.
-pub fn reconcile_unredeemed(c: &Connection, current_cash: Amount) -> Result<()> {
-    if live_unredeemed(c, current_cash)? == ZERO {
-        c.execute(
-            "DELETE FROM kv WHERE (key>'unredeemed:' AND key<'unredeemed;') OR key='unredeemed_ref_cash'",
-            [],
-        )?;
+/// Folds any already-received redemption gains up to `current_cash` into `unredeemed_pending`
+/// and advances `live_cash_baseline` by the exact portion consumed, so neither partial
+/// redemptions nor redemptions arriving before `settle()` ever distort live equity.
+pub fn reconcile_unredeemed(
+    c: &Connection,
+    current_cash: Amount,
+    has_open_positions: bool,
+) -> Result<()> {
+    let now_i = i128::try_from(current_cash.0).unwrap_or(i128::MAX);
+    let total = read_unredeemed_raw(c)?;
+    if total > ZERO {
+        let baseline = read_baseline(c)?.unwrap_or(now_i);
+        let gained = Amount(now_i.saturating_sub(baseline).max(0) as u128);
+        let consumed = gained.min(total);
+        let rem = total.saturating_sub(consumed);
+        let next_base = if rem == ZERO && !has_open_positions {
+            now_i
+        } else {
+            baseline.saturating_add(i128::try_from(consumed.0).unwrap_or(i128::MAX))
+        };
+        write_unredeemed_pending(c, rem)?;
+        write_baseline(c, next_base)?;
+    } else if !has_open_positions {
+        write_baseline(c, now_i)?;
     }
     Ok(())
 }
@@ -502,6 +556,19 @@ pub fn reconcile(
                         && delta > fee,
                     "买入超限"
                 );
+                let has_other_open = portfolio
+                    .positions
+                    .iter()
+                    .any(|(mid, pos)| mid != &intent.market && pos.qty >= MIN_SHARES);
+                let pre_cash = if live {
+                    if already_in_wallet {
+                        live_cash(c)?.unwrap_or(portfolio.cash).plus(cash)?
+                    } else {
+                        portfolio.cash
+                    }
+                } else {
+                    ZERO
+                };
                 let p = portfolio
                     .positions
                     .entry(intent.market.clone())
@@ -514,6 +581,8 @@ pub fn reconcile(
                         opens: 0,
                         sold: false,
                         seq: 0,
+                        leg_cost: ZERO,
+                        leg_proceeds: ZERO,
                     });
                 ensure!(p.leader == intent.leader, "跟随账号不匹配");
                 if prev.qty == ZERO {
@@ -521,11 +590,14 @@ pub fn reconcile(
                     p.opens += 1;
                     p.dir = intent.dir;
                     p.sold = false;
+                    p.leg_cost = ZERO;
+                    p.leg_proceeds = ZERO;
                 }
                 ensure!(p.dir == intent.dir, "不能混合不同方向的持仓");
                 p.qty = p.qty.plus(delta.minus(fee)?)?;
                 p.basis = p.basis.plus(cash)?;
                 p.spent = p.spent.plus(cash)?;
+                p.leg_cost = p.leg_cost.plus(cash)?;
                 p.seq = intent.seq;
                 if live {
                     if already_in_wallet {
@@ -536,9 +608,14 @@ pub fn reconcile(
                         portfolio.cash = portfolio.cash.saturating_sub(cash);
                         db::put(c, "cash_dirty", &true)?;
                     }
-                    if let Some(ref_cash) = db::get::<Amount>(c, "unredeemed_ref_cash")? {
-                        db::put(c, "unredeemed_ref_cash", &ref_cash.saturating_sub(cash))?;
-                    }
+                    let pre_i = i128::try_from(pre_cash.0).unwrap_or(i128::MAX);
+                    let cash_i = i128::try_from(cash.0).unwrap_or(i128::MAX);
+                    let base_before = if has_other_open || read_unredeemed_raw(c)? > ZERO {
+                        read_baseline(c)?.unwrap_or(pre_i)
+                    } else {
+                        pre_i
+                    };
+                    write_baseline(c, base_before.saturating_sub(cash_i))?;
                 } else {
                     portfolio.cash = portfolio.cash.minus(cash)?;
                 }
@@ -548,6 +625,16 @@ pub fn reconcile(
                     r.qty <= intent.requested && r.cash >= r.qty.cost(intent.limit)? && fee < cash,
                     "卖出超限"
                 );
+                let net = cash.minus(fee)?;
+                let pre_cash = if live {
+                    if already_in_wallet {
+                        live_cash(c)?.unwrap_or(portfolio.cash).saturating_sub(net)
+                    } else {
+                        portfolio.cash
+                    }
+                } else {
+                    ZERO
+                };
                 let p = portfolio
                     .positions
                     .get_mut(&intent.market)
@@ -557,12 +644,14 @@ pub fn reconcile(
                     "不能卖出非策略净份额"
                 );
                 let cost = p.basis.ratio(delta, p.qty)?;
-                let net = cash.minus(fee)?;
+                if p.leg_cost == ZERO {
+                    p.leg_cost = p.basis;
+                }
+                p.leg_proceeds = p.leg_proceeds.plus(net)?;
                 p.qty = p.qty.minus(delta)?;
                 p.basis = p.basis.minus(cost)?;
                 p.sold = true;
                 p.seq = intent.seq;
-                let leader = p.leader.clone();
                 if live && already_in_wallet {
                     portfolio.realize_loss_only(cost, net)?;
                     if let Some(wallet) = live_cash(c)? {
@@ -574,15 +663,27 @@ pub fn reconcile(
                         db::put(c, "cash_dirty", &true)?;
                     }
                 }
-                portfolio.write_off_leftover(&intent.market)?;
-                if portfolio
-                    .positions
-                    .get(&intent.market)
-                    .is_some_and(|pos| pos.qty == ZERO)
-                {
-                    closed_round = Some((leader, cost, net));
+                if live {
+                    let pre_i = i128::try_from(pre_cash.0).unwrap_or(i128::MAX);
+                    let net_i = i128::try_from(net.0).unwrap_or(i128::MAX);
+                    let base_before = read_baseline(c)?.unwrap_or(pre_i);
+                    write_baseline(c, base_before.saturating_add(net_i))?;
                 }
             }
+        }
+    }
+    // Only write off sub-minimum dust and close the round for streak accounting once a sell
+    // reaches a terminal status (FILLED / PARTIAL_CANCELLED). Writing off during PENDING
+    // partial fills would zero out the final fill's shares and reject its receipt.
+    if intent.side == Side::Sell && matches!(status, Status::Filled | Status::PartialCancelled) {
+        portfolio.write_off_leftover(&intent.market)?;
+        if let Some(pos) = portfolio.positions.get_mut(&intent.market)
+            && pos.qty == ZERO
+            && pos.leg_cost > ZERO
+        {
+            closed_round = Some((pos.leader.clone(), pos.leg_cost, pos.leg_proceeds));
+            pos.leg_cost = ZERO;
+            pos.leg_proceeds = ZERO;
         }
     }
     if intent.side == Side::Buy && delta > ZERO {
@@ -652,27 +753,47 @@ pub fn settle(
         let paid = if pos.dir == winner { pos.qty } else { ZERO };
         let basis = pos.basis;
         let leader = pos.leader.clone();
+        let round_cost = if pos.leg_cost > ZERO {
+            pos.leg_cost
+        } else {
+            basis
+        };
+        let round_credit = pos.leg_proceeds.plus(paid)?;
         pos.qty = ZERO;
         pos.basis = ZERO;
+        pos.leg_cost = ZERO;
+        pos.leg_proceeds = ZERO;
+        let has_other_open = p.positions.values().any(|x| x.qty >= MIN_SHARES);
         if live {
             p.realize_loss_only(basis, paid)?;
-            if paid > ZERO {
-                db::put(c, &format!("unredeemed:{}", m.id), &paid)?;
-                let now_cash = live_cash(c)?.unwrap_or(p.cash);
-                let ref_cash = db::get::<Amount>(c, "unredeemed_ref_cash")?
-                    .map_or(now_cash, |old| old.min(now_cash));
-                db::put(c, "unredeemed_ref_cash", &ref_cash)?;
-            }
+            let now_cash = if db::flag(c, "cash_dirty")? {
+                p.cash
+            } else {
+                live_cash(c)?.unwrap_or(p.cash)
+            };
+            let now_i = i128::try_from(now_cash.0).unwrap_or(i128::MAX);
+            let total = read_unredeemed_raw(c)?.plus(paid)?;
+            let baseline = read_baseline(c)?.unwrap_or(now_i);
+            let gained = Amount(now_i.saturating_sub(baseline).max(0) as u128);
+            let consumed = gained.min(total);
+            let rem = total.saturating_sub(consumed);
+            let next_base = if rem == ZERO && !has_other_open {
+                now_i
+            } else {
+                baseline.saturating_add(i128::try_from(consumed.0).unwrap_or(i128::MAX))
+            };
+            write_unredeemed_pending(c, rem)?;
+            write_baseline(c, next_base)?;
         } else {
             p.realize(basis, paid)?;
         }
         p.save(c)?;
-        if basis > ZERO {
-            settled_outcome = Some((leader, basis, paid));
+        if round_cost > ZERO {
+            settled_outcome = Some((leader, round_cost, round_credit));
         }
     }
-    if let Some((leader, basis, paid)) = settled_outcome {
-        crate::risk::record_round_result(c, cfg, &leader, basis, paid, time)?;
+    if let Some((leader, cost, credit)) = settled_outcome {
+        crate::risk::record_round_result(c, cfg, &leader, cost, credit, time)?;
     }
     db::put(c, &key, &winner)?;
     // Every market the bot traded gets its review, also one it left before the end.

@@ -22,12 +22,32 @@ use std::{collections::BTreeMap, fmt};
 const IN_FORCE: &str = "risk";
 /// The configured limits at the last start.
 const CONFIGURED: &str = "risk_file";
+/// The configured strategy fields (`trigger`, `window_ms`, `max_price`) at the last start,
+/// stored separately so `CONFIGURED` keeps its 7-field wire shape while restarts still detect
+/// edits to `config.json` / `risk.json` strategy parameters.
+const CONFIGURED_STRATEGY: &str = "risk_file_strategy";
 /// The capital the strategy's cash was last set to.
 const CAPITAL: &str = "capital";
 /// Per-wallet independent risk overrides.
 const WALLET_RULES: &str = "wallet_rules";
 /// Runtime consecutive-loss and per-wallet daily loss tracker.
 const STREAK_STATE: &str = "streak_state";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct FileStrategy {
+    trigger: Amount,
+    window_ms: i64,
+    max_price: Amount,
+}
+impl FileStrategy {
+    fn of(cfg: &Config) -> Self {
+        Self {
+            trigger: cfg.trigger,
+            window_ms: cfg.window_ms,
+            max_price: cfg.max_price,
+        }
+    }
+}
 /// Typing errors stop here. A real allotment is far smaller.
 const MOST: u128 = 1_000_000;
 const MOST_MARKETS: usize = 100;
@@ -399,11 +419,24 @@ impl Risk {
             || weaker_streak(self.max_loss_streak, new.max_loss_streak)
             || weaker_streak(self.wallet_loss_streak, new.wallet_loss_streak)
     }
+    /// Like `raises_for`, resolving `None` strategy fields against `cfg`.
+    pub fn raises_with(&self, new: &Self, cfg: &Config, live: bool) -> bool {
+        self.raises_for(new, live)
+            || new.effective_trigger(cfg) < self.effective_trigger(cfg)
+            || new.effective_window_ms(cfg) > self.effective_window_ms(cfg)
+            || new.effective_max_price(cfg) > self.effective_max_price(cfg)
+    }
     /// One line per change, old → new.
     pub fn changes(&self, new: &Self) -> Vec<String> {
         self.changes_for(new, false)
     }
     pub fn changes_for(&self, new: &Self, live: bool) -> Vec<String> {
+        self.changes_inner(new, None, live)
+    }
+    pub fn changes_with(&self, new: &Self, cfg: &Config, live: bool) -> Vec<String> {
+        self.changes_inner(new, Some(cfg), live)
+    }
+    fn changes_inner(&self, new: &Self, cfg: Option<&Config>, live: bool) -> Vec<String> {
         fn amount(lines: &mut Vec<String>, name: &str, old: Amount, new: Amount) {
             if old != new {
                 lines.push(format!("{name}：{old} → {new} U"));
@@ -440,28 +473,43 @@ impl Risk {
             ));
         }
         amount(&mut lines, "亏损上限", self.loss, new.loss);
-        if self.trigger != new.trigger
-            && let Some(n) = new.trigger
-        {
-            match self.trigger {
-                Some(o) => lines.push(format!("触发门槛：{o} → {n} U")),
-                None => lines.push(format!("触发门槛：调整为 {n} U")),
+        if let Some(cfg) = cfg {
+            let (ot, nt) = (self.effective_trigger(cfg), new.effective_trigger(cfg));
+            if ot != nt {
+                lines.push(format!("触发门槛：{ot} → {nt} U"));
             }
-        }
-        if self.window_ms != new.window_ms
-            && let Some(n) = new.window_ms
-        {
-            match self.window_ms {
-                Some(o) => lines.push(format!("触发窗口：{} → {} 秒", o / 1000, n / 1000)),
-                None => lines.push(format!("触发窗口：调整为 {} 秒", n / 1000)),
+            let (ow, nw) = (self.effective_window_ms(cfg), new.effective_window_ms(cfg));
+            if ow != nw {
+                lines.push(format!("触发窗口：{} → {} 秒", ow / 1000, nw / 1000));
             }
-        }
-        if self.max_price != new.max_price
-            && let Some(n) = new.max_price
-        {
-            match self.max_price {
-                Some(o) => lines.push(format!("最高买价：{o} → {n}")),
-                None => lines.push(format!("最高买价：调整为 {n}")),
+            let (op, np) = (self.effective_max_price(cfg), new.effective_max_price(cfg));
+            if op != np {
+                lines.push(format!("最高买价：{op} → {np}"));
+            }
+        } else {
+            if self.trigger != new.trigger
+                && let Some(n) = new.trigger
+            {
+                match self.trigger {
+                    Some(o) => lines.push(format!("触发门槛：{o} → {n} U")),
+                    None => lines.push(format!("触发门槛：调整为 {n} U")),
+                }
+            }
+            if self.window_ms != new.window_ms
+                && let Some(n) = new.window_ms
+            {
+                match self.window_ms {
+                    Some(o) => lines.push(format!("触发窗口：{} → {} 秒", o / 1000, n / 1000)),
+                    None => lines.push(format!("触发窗口：调整为 {} 秒", n / 1000)),
+                }
+            }
+            if self.max_price != new.max_price
+                && let Some(n) = new.max_price
+            {
+                match self.max_price {
+                    Some(o) => lines.push(format!("最高买价：{o} → {n}")),
+                    None => lines.push(format!("最高买价：调整为 {n}")),
+                }
             }
         }
         if self.max_loss_streak != new.max_loss_streak {
@@ -516,19 +564,55 @@ pub fn configured(c: &Connection, cfg: &Config) -> Result<Risk> {
 }
 /// The limits a start with `cfg` puts in force: the configured ones on a first start and
 /// whenever they differ from those of the last start, otherwise those in force.
-/// In live mode, changes to the deprecated `capital` field never reset console edits.
+/// - In live mode, changes to the deprecated `capital` field never reset console edits.
+/// - Changes to file strategy fields (`trigger`, `window_ms`, `max_price`) take effect on restart.
+/// - Console consecutive-loss protections (not present in config files) are preserved across file edits.
 pub fn next_start(c: &Connection, cfg: &Config) -> Result<Risk> {
     let live = db::flag(c, "live")?;
     let configured = Risk::of(cfg);
-    Ok(
-        match (
-            db::get::<Risk>(c, CONFIGURED)?,
-            db::get::<Risk>(c, IN_FORCE)?,
-        ) {
-            (Some(last), Some(current)) if last.same_for(&configured, cfg, live) => current,
-            _ => configured,
-        },
-    )
+    let cur_strategy = FileStrategy::of(cfg);
+    let (Some(last), Some(current)) = (
+        db::get::<Risk>(c, CONFIGURED)?,
+        db::get::<Risk>(c, IN_FORCE)?,
+    ) else {
+        return Ok(configured);
+    };
+    let money_same = last.same_for(&configured, cfg, live);
+    let last_strategy = db::get::<FileStrategy>(c, CONFIGURED_STRATEGY)?;
+    let strategy_same = match last_strategy {
+        Some(ref prev_s) => *prev_s == cur_strategy,
+        None => true,
+    };
+    if money_same && strategy_same {
+        return Ok(current);
+    }
+    let mut next = if !money_same {
+        Risk {
+            // Preserve console streak protections which have no config-file counterpart.
+            max_loss_streak: current.max_loss_streak,
+            wallet_loss_streak: current.wallet_loss_streak,
+            wallet_cooldown_mins: current.wallet_cooldown_mins,
+            // Preserve unchanged strategy overrides when only money limits changed.
+            trigger: current.trigger,
+            window_ms: current.window_ms,
+            max_price: current.max_price,
+            ..configured
+        }
+    } else {
+        current
+    };
+    if let Some(prev_s) = last_strategy {
+        if prev_s.trigger != cur_strategy.trigger {
+            next.trigger = None;
+        }
+        if prev_s.window_ms != cur_strategy.window_ms {
+            next.window_ms = None;
+        }
+        if prev_s.max_price != cur_strategy.max_price {
+            next.max_price = None;
+        }
+    }
+    Ok(next)
 }
 /// Only a resident process of this version adopts the limits at start and reads them from
 /// the ledger. An older one would ignore a change.
@@ -538,9 +622,39 @@ pub fn editable(c: &Connection) -> Result<bool> {
 
 /// At start, puts `next_start` in force. Returns what changed, for an alert.
 pub fn adopt(c: &Connection, cfg: &Config, time: i64) -> Result<Option<String>> {
+    let prev_strategy = db::get::<FileStrategy>(c, CONFIGURED_STRATEGY)?;
+    let old_in_force = db::get::<Risk>(c, IN_FORCE)?;
     let new = next_start(c, cfg)?;
-    let lines = put_in_force(c, cfg, &new, time)?;
+    let mut lines = put_in_force(c, cfg, &new, time)?;
+    if let Some(prev_s) = prev_strategy {
+        if old_in_force.as_ref().is_none_or(|o| o.trigger.is_none())
+            && new.trigger.is_none()
+            && prev_s.trigger != cfg.trigger
+        {
+            lines.push(format!("触发门槛：{} → {} U", prev_s.trigger, cfg.trigger));
+        }
+        if old_in_force.as_ref().is_none_or(|o| o.window_ms.is_none())
+            && new.window_ms.is_none()
+            && prev_s.window_ms != cfg.window_ms
+        {
+            lines.push(format!(
+                "触发窗口：{} → {} 秒",
+                prev_s.window_ms / 1000,
+                cfg.window_ms / 1000
+            ));
+        }
+        if old_in_force.as_ref().is_none_or(|o| o.max_price.is_none())
+            && new.max_price.is_none()
+            && prev_s.max_price != cfg.max_price
+        {
+            lines.push(format!(
+                "最高买价：{} → {}",
+                prev_s.max_price, cfg.max_price
+            ));
+        }
+    }
     db::put(c, CONFIGURED, &Risk::of(cfg))?;
+    db::put(c, CONFIGURED_STRATEGY, &FileStrategy::of(cfg))?;
     if lines.is_empty() {
         return Ok(None);
     }
@@ -584,14 +698,15 @@ pub fn change(
         // Live mode spends directly from the execution wallet; keep capital unchanged.
         new.capital = current.capital;
     }
-    // Normalize overrides equal to config defaults back to None when unchanged.
-    if new.trigger == Some(cfg.trigger) && current.trigger.is_none() {
+    // Normalize overrides equal to config defaults back to None so future config-file
+    // edits are inherited cleanly.
+    if new.trigger == Some(cfg.trigger) {
         new.trigger = None;
     }
-    if new.window_ms == Some(cfg.window_ms) && current.window_ms.is_none() {
+    if new.window_ms == Some(cfg.window_ms) {
         new.window_ms = None;
     }
-    if new.max_price == Some(cfg.max_price) && current.max_price.is_none() {
+    if new.max_price == Some(cfg.max_price) {
         new.max_price = None;
     }
     let problems = new.problems_for(live);
@@ -620,6 +735,35 @@ pub fn change(
 /// All configured per-wallet independent risk overrides.
 pub fn wallet_rules(c: &Connection) -> Result<BTreeMap<String, WalletRule>> {
     Ok(db::get(c, WALLET_RULES)?.unwrap_or_default())
+}
+
+/// Optimistic-concurrency revision token for `wallet_rules`.
+pub fn wallet_rules_revision(c: &Connection) -> Result<String> {
+    let all = wallet_rules(c)?;
+    Ok(crate::protocol::keccak(serde_json::to_string(&all)?))
+}
+
+/// Sets or clears one wallet's independent risk rule after checking `expected_revision`
+/// so concurrent edits in separate windows never silently wipe each other.
+pub fn set_wallet_rule_checked(
+    c: &Connection,
+    wallet: &str,
+    rule: Option<WalletRule>,
+    expected_revision: &str,
+    time: i64,
+) -> Result<String> {
+    if expected_revision.trim().is_empty() {
+        bail!(Refused(
+            "缺少单钱包风控版本号，页面可能来自旧版本，请刷新页面后再保存".into()
+        ));
+    }
+    let current = wallet_rules_revision(c)?;
+    if expected_revision != current {
+        bail!(Refused(
+            "单钱包风控刚才已在其他窗口或设备修改，已刷新最新配置，请重新核对后再保存".into()
+        ));
+    }
+    set_wallet_rule(c, wallet, rule, time)
 }
 
 /// Sets or clears one wallet's independent risk rule from the console.
@@ -749,7 +893,7 @@ fn put_in_force(c: &Connection, cfg: &Config, new: &Risk, time: i64) -> Result<V
             ..Risk::of(cfg)
         },
     };
-    let mut lines = old.changes_for(new, live);
+    let mut lines = old.changes_with(new, cfg, live);
     if !live
         && let Some(from) = capital
         && from != new.capital

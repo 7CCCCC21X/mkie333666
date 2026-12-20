@@ -296,17 +296,35 @@
     const tdy = perf.today || {};
     const all = perf.overall || {};
     const st = perf.stats || {};
-    $('k-cash-label').textContent = o.live ? '钱包余额' : '策略现金';
-    value('k-cash', num(o.live && o.execution_cash !== null && o.execution_cash !== undefined ? o.execution_cash : p.cash), 'U');
-    const unred = o.live && Number(perf.unredeemed) > 0 ? '（另有待兑付赢单约 ' + usd(perf.unredeemed) + '）' : '';
-    $('k-cash-sub').textContent = o.live ? '执行钱包 USDT 全部可用' + unred : '策略本金 ' + usd(L.cash);
+    $('k-cash-label').textContent = o.live ? '可用余额' : '策略现金';
+    const availCash = o.available_cash !== null && o.available_cash !== undefined
+      ? o.available_cash
+      : (o.live && o.execution_cash !== null && o.execution_cash !== undefined ? o.execution_cash : p.cash);
+    value('k-cash', num(availCash), 'U');
+    if (o.live) {
+      const cashParts = [];
+      if (o.cash_dirty) {
+        cashParts.push('链上快照 ' + (o.execution_cash != null ? usd(o.execution_cash) : '—') + '（成交同步中）');
+      } else {
+        cashParts.push('链上余额已同步');
+      }
+      if (Number(perf.unredeemed) > 0) cashParts.push('待兑付约 ' + usd(perf.unredeemed));
+      $('k-cash-sub').textContent = cashParts.join(' · ');
+    } else {
+      $('k-cash-sub').textContent = '策略本金 ' + usd(L.cash);
+    }
     value('k-pnl-today', tdy.settled ? signed(tdy.pnl) : '—');
     $('k-pnl-today-sub').textContent = tdy.rounds ? '赢 ' + num(tdy.wins, 0) + ' 输 ' + num(tdy.losses, 0) + '，胜率 ' + rate(tdy) : '今天暂无下单';
     value('k-pnl-all', all.settled ? signed(all.pnl) : '—');
     const ret = perf.return_pct !== null && perf.return_pct !== undefined ? '，收益率 ' + (perf.return_pct > 0 ? '+' : '') + num(perf.return_pct, 1) + '%' : '';
     $('k-pnl-all-sub').textContent = all.rounds ? all.rounds + ' 期，胜率 ' + rate(all) + ret : '暂无已结算场次';
     value('k-dd', all.settled ? usd(st.max_drawdown) : '—');
-    $('k-dd-sub').textContent = all.settled ? '最大连胜 ' + num(st.max_win_streak, 0) + ' · 最大连亏 ' + num(st.max_loss_streak, 0) : '';
+    const payoffText = st.payoff_ratio !== null && st.payoff_ratio !== undefined
+      ? ' · 盈亏比 ' + num(st.payoff_ratio, 2) + '（均赢 ' + usd(st.avg_win) + ' / 均亏 ' + usd(st.avg_loss) + '）'
+      : '';
+    $('k-dd-sub').textContent = all.settled
+      ? '最大连胜 ' + num(st.max_win_streak, 0) + ' · 最大连亏 ' + num(st.max_loss_streak, 0) + payoffText
+      : '';
     value('k-loss', num(p.loss), 'U');
     $('k-loss-sub').textContent = '北京时间当日，已实现部分';
     value('k-open', p.open + ' / ' + L.max_markets, '个');
@@ -410,6 +428,11 @@
         items.push(h('li', null, v === true ? chip('good', name + ' 正常' + back) : chip('critical', name + ' 不可用' + why)));
       } else if (k.startsWith('lock:') && v === true) {
         items.push(h('li', null, chip('serious', '市场 ' + k.slice(5) + ' 已冻结')));
+      }
+    }
+    if (o.ws_degraded && typeof o.ws_degraded === 'object') {
+      for (const [host, why] of Object.entries(o.ws_degraded)) {
+        items.push(h('li', null, chip('warning', 'WSS ' + host + ' 异常（其余节点仍在运行）：' + why)));
       }
     }
     if (!items.length) {
@@ -637,7 +660,16 @@
     try {
       // The server checks and lists the change without saving it.
       const check = await api('/api/limits', 'POST', { base, limits, check: true });
-      const lines = [...check.changes, ...check.notes.map((n) => '注意：' + n)];
+      const lines = [...check.changes];
+      if (check.preview) {
+        const pv = check.preview;
+        const parts = ['实际生效每单' + (pv.ratio_mode ? '上限 ' : ' ') + usd(pv.effective_order)];
+        if (pv.cash_losses !== null && pv.cash_losses !== undefined) parts.push('按当前可用余额最坏可连亏 ' + num(pv.cash_losses, 0) + ' 单');
+        if (pv.cap_losses !== null && pv.cap_losses !== undefined) parts.push('按日亏损上限最多 ' + num(pv.cap_losses, 0) + ' 单');
+        if (pv.streak_pause > 0) parts.push('全局连亏 ' + num(pv.streak_pause, 0) + ' 期自动暂停');
+        lines.push('生效预览：' + parts.join('，'));
+      }
+      lines.push(...check.notes.map((n) => '注意：' + n));
       const ok = await confirmed({
         title: '修改风控？',
         text: lines.join('\n') + '\n\n保存后从机器人的下一笔决策起生效，Telegram 会收到提醒。',
@@ -820,8 +852,11 @@
     $('v-delay-sub').textContent = v.live ? '从目标成交的出块到接口回复' : '从目标成交的出块到模拟下单记账';
     const pts = st.points || [];
     const settledTotal = st.settled_rounds ?? pts.length;
+    const ratioNote = st.payoff_ratio !== null && st.payoff_ratio !== undefined
+      ? ' · 均赢 ' + usd(st.avg_win) + ' / 均亏 ' + usd(st.avg_loss) + '（盈亏比 ' + num(st.payoff_ratio, 2) + '，保本胜率 ' + num(st.breakeven_pct, 1) + '%）'
+      : '';
     $('v-curve-sub').textContent = settledTotal
-      ? '全部已结算 ' + num(settledTotal, 0) + ' 期 · 最大回撤 ' + usd(st.max_drawdown) + ' · 最大连亏 ' + num(st.max_loss_streak, 0) + ' 期'
+      ? '全部已结算 ' + num(settledTotal, 0) + ' 期 · 最大回撤 ' + usd(st.max_drawdown) + ' · 最大连亏 ' + num(st.max_loss_streak, 0) + ' 期' + ratioNote
       : '';
     put('v-curve', equityChart(pts));
     drawReviewTables();
@@ -950,8 +985,20 @@
   }
   function walletRuleCell(a) {
     const parts = [];
-    if (a.cooldown_until) parts.push(chip('warning', '冷却至 ' + when(a.cooldown_until)));
-    if (a.rule_text) parts.push(h('span', { class: 'small', text: a.rule_text }));
+    if (a.cooldown_until) {
+      const mins = Math.max(1, Math.ceil((a.cooldown_until - Date.now()) / 60000));
+      parts.push(chip('warning', '冷却剩 ' + mins + ' 分（至 ' + when(a.cooldown_until) + '）'));
+    }
+    if (a.wallet_losses > 0) parts.push(chip('serious', '连亏 ' + num(a.wallet_losses, 0) + ' 期'));
+    const lossMeta = [];
+    const dl = Number(a.wallet_daily_loss || 0);
+    if (a.rule && a.rule.dailyLoss !== undefined && a.rule.dailyLoss !== null) {
+      lossMeta.push('今日已亏 ' + usd(dl) + ' / ' + usd(a.rule.dailyLoss) + '（剩 ' + usd(a.wallet_remaining_loss ?? Math.max(0, Number(a.rule.dailyLoss) - dl)) + '）');
+    } else if (dl > 0) {
+      lossMeta.push('今日已亏 ' + usd(dl));
+    }
+    if (a.rule_text) lossMeta.push(a.rule_text);
+    if (lossMeta.length) parts.push(h('span', { class: 'small', text: lossMeta.join(' · ') }));
     if (!parts.length) return h('span', { class: 'muted', text: '沿用全局' });
     return h('span', null, ...parts.flatMap((el, idx) => (idx ? [' ', el] : [el])));
   }
@@ -1121,6 +1168,7 @@
     }
   }
   let ruleWallet = null;
+  let ruleRevision = null;
   function ruleError(text) {
     $('rule-error').textContent = text || '';
     $('rule-error').hidden = !text;
@@ -1130,6 +1178,7 @@
     const acc = (watchView.accounts || []).find((a) => a.address === addr);
     if (!acc) return;
     ruleWallet = addr;
+    ruleRevision = watchView.wallet_rules_revision || null;
     const r = acc.rule || {};
     $('rule-title').textContent = '单钱包风控 · ' + (acc.name || short(addr));
     $('rule-sub').textContent = addr + '（留空项沿用全局风控；立即从下一笔决策生效）';
@@ -1145,13 +1194,15 @@
   async function submitWalletRule(rule) {
     if (!ruleWallet) return;
     const wallet = ruleWallet;
+    const revision = ruleRevision || (watchView && watchView.wallet_rules_revision) || '';
     $('rule-save').disabled = true;
     $('rule-clear').disabled = true;
     ruleError('');
     try {
-      const view = await api('/api/wallet-rule', 'POST', { wallet, rule });
+      const view = await api('/api/wallet-rule', 'POST', { wallet, rule, revision });
       $('rule-dialog').close();
       ruleWallet = null;
+      ruleRevision = null;
       drawn.delete('watch');
       if (tab === 'watch') renderWatch(view);
       flash(rule ? '单钱包独立风控已保存' : '已恢复该钱包为全局风控', 'ok');
@@ -1159,6 +1210,7 @@
     } catch (err) {
       if (err instanceof AuthError) return logout('令牌已失效，请重新输入');
       ruleError(err.message);
+      if (err.message && err.message.includes('其他窗口或设备修改')) refresh();
     } finally {
       $('rule-save').disabled = false;
       $('rule-clear').disabled = false;
@@ -1166,6 +1218,7 @@
   }
   $('rule-cancel').addEventListener('click', () => {
     ruleWallet = null;
+    ruleRevision = null;
     $('rule-dialog').close();
   });
   $('rule-clear').addEventListener('click', () => submitWalletRule(null));
@@ -1726,6 +1779,7 @@
     $('limits-error').hidden = true;
     if ($('confirm').open) $('confirm').close('cancel');
     ruleWallet = null;
+    ruleRevision = null;
     if ($('rule-dialog').open) $('rule-dialog').close();
     watchView = null;
     decisionRows = [];

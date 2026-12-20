@@ -1680,3 +1680,220 @@ fn consecutive_loss_protection_wallet_rules_and_granular_skip_notes() -> Result<
     assert_eq!(s.apply(f8)?, "单钱包日亏损已满");
     Ok(())
 }
+
+/// High 1 & High 2:
+/// - Multi-batch split sells aggregate full-round cost and proceeds so a final profitable leg
+///   never masks a net round loss or misses consecutive-loss auto-pause.
+/// - A PENDING partial sell leaving < 0.01 shares must NOT prematurely zero the leftover shares
+///   before the final fill receipt arrives.
+#[test]
+fn split_sells_count_full_round_loss_and_pending_partial_sell_preserves_leftover() -> Result<()> {
+    let s = Sim::new()?;
+    risk::adopt(&s.c, &s.e.cfg, s.t)?;
+    let base = risk::Risk::of(&s.e.cfg);
+    let mut cfg_risk = base.clone();
+    cfg_risk.max_loss_streak = 1;
+    risk::change(&s.c, &s.e.cfg, &base, &cfg_risk, s.t)?;
+
+    // Buy 10 shares for 5 U (fee 0).
+    let leader = s.w.accounts[0].address.clone();
+    let buy_fill = s.f(1, 0, U, Buy, "1000");
+    let buy_q = orders::Quote {
+        qty: a("10"),
+        cash: a("5"),
+        fee: ZERO,
+        fee_in_received_asset: ZERO,
+        avg: a("0.5"),
+        worst: a("0.5"),
+        impact: "0".into(),
+        full: true,
+    };
+    let buy_intent = orders::Intent::plan(&buy_fill, 1, a("5"), a("0.55"), a("0.5"), buy_q);
+    assert!(buy_intent.reserve(&s.c)?);
+    orders::reconcile(
+        &s.c,
+        &s.e.cfg,
+        &buy_intent.hash,
+        orders::Status::Filled,
+        orders::Receipt {
+            cash: a("5"),
+            qty: a("10"),
+            fee_asset: ZERO,
+        },
+        s.t,
+    )?;
+
+    // Sell #1 (6 shares sold for 0.5 U -> leg loss -2.5 U, 4 shares remain open).
+    let sell1_fill = s.f(2, 0, U, Sell, "600");
+    let sell1_q = orders::Quote {
+        qty: a("6"),
+        cash: a("0.5"),
+        fee: ZERO,
+        fee_in_received_asset: ZERO,
+        avg: a("0.083333"),
+        worst: a("0.08"),
+        impact: "0".into(),
+        full: true,
+    };
+    let sell1 = orders::Intent::plan(&sell1_fill, 2, a("6"), a("0.05"), a("0.08"), sell1_q);
+    assert!(sell1.reserve(&s.c)?);
+    orders::reconcile(
+        &s.c,
+        &s.e.cfg,
+        &sell1.hash,
+        orders::Status::Filled,
+        orders::Receipt {
+            cash: a("0.5"),
+            qty: a("6"),
+            fee_asset: ZERO,
+        },
+        s.t + 1_000,
+    )?;
+    assert!(!db::flag(&s.c, "pause")?, "round still open after Sell #1");
+
+    // Sell #2 (4 shares total): FIRST arrives as PENDING partial fill of 3.995 shares (leaving 0.005 < 0.01!),
+    // THEN arrives as FILLED 4.0 shares for 2.1 U total (leg profit +0.1 U, but full round is 2.6 - 5.0 = -2.4 U!).
+    let sell2_fill = s.f(3, 0, U, Sell, "400");
+    let sell2_q = orders::Quote {
+        qty: a("4"),
+        cash: a("2.1"),
+        fee: ZERO,
+        fee_in_received_asset: ZERO,
+        avg: a("0.525"),
+        worst: a("0.525"),
+        impact: "0".into(),
+        full: true,
+    };
+    let sell2 = orders::Intent::plan(&sell2_fill, 3, a("4"), a("0.5"), a("0.525"), sell2_q);
+    assert!(sell2.reserve(&s.c)?);
+
+    // High 2: PENDING partial fill leaving 0.005 shares must keep 0.005 intact for the final receipt.
+    orders::reconcile(
+        &s.c,
+        &s.e.cfg,
+        &sell2.hash,
+        orders::Status::Pending,
+        orders::Receipt {
+            cash: a("2.097"),
+            qty: a("3.995"),
+            fee_asset: ZERO,
+        },
+        s.t + 2_000,
+    )?;
+    let mid_pf = orders::Portfolio::load(&s.c, &s.e.cfg, s.t + 2_000)?;
+    assert_eq!(mid_pf.positions[&s.m.id].qty, a("0.005"));
+
+    // Final 0.005 fill arrives -> succeeds cleanly AND triggers High 1 full-round loss streak & auto-pause!
+    orders::reconcile(
+        &s.c,
+        &s.e.cfg,
+        &sell2.hash,
+        orders::Status::Filled,
+        orders::Receipt {
+            cash: a("2.1"),
+            qty: a("4"),
+            fee_asset: ZERO,
+        },
+        s.t + 3_000,
+    )?;
+    let streaks = risk::StreakState::load(&s.c, s.t + 3_000)?;
+    assert_eq!(streaks.global_losses, 1);
+    assert_eq!(streaks.wallet_losses.get(&leader).copied(), Some(1));
+    assert_eq!(
+        streaks.wallet_daily_loss.get(&leader).copied(),
+        Some(a("2.4"))
+    );
+    assert!(
+        db::flag(&s.c, "pause")?,
+        "full-round net loss (-2.4 U) must increment streak and trigger auto-pause"
+    );
+    Ok(())
+}
+
+/// High 3:
+/// - Editing `max_price` in the config file (0.99 -> 0.65) takes effect on restart even when
+///   the console previously overrode `max_price` to 0.85.
+/// - Editing config-file limits (`fixed` or `max_price`) on restart preserves console streak protections.
+#[test]
+fn restart_adopts_file_max_price_and_preserves_console_streak_protection() -> Result<()> {
+    let s = Sim::new()?;
+    let mut cfg = s.e.cfg.clone();
+    cfg.max_price = a("0.99");
+    risk::adopt(&s.c, &cfg, s.t)?;
+
+    // Console sets max_price=0.85 and max_loss_streak=2, wallet_loss_streak=1, wallet_cooldown_mins=45.
+    let base = risk::Risk::load(&s.c, &cfg)?;
+    let mut edited = base.clone();
+    edited.max_price = Some(a("0.85"));
+    edited.max_loss_streak = 2;
+    edited.wallet_loss_streak = 1;
+    edited.wallet_cooldown_mins = 45;
+    risk::change(&s.c, &cfg, &base, &edited, s.t + 1_000)?;
+
+    // Restart with file max_price changed from 0.99 -> 0.65: new file max_price MUST take effect
+    // and console streak protections MUST stay enabled.
+    cfg.max_price = a("0.65");
+    let msg = risk::adopt(&s.c, &cfg, s.t + 2_000)?;
+    assert!(msg.as_deref().unwrap_or("").contains("0.65"), "{msg:?}");
+    let after = risk::Risk::load(&s.c, &cfg)?;
+    assert_eq!(after.effective_max_price(&cfg), a("0.65"));
+    assert_eq!(after.max_loss_streak, 2);
+    assert_eq!(after.wallet_loss_streak, 1);
+    assert_eq!(after.wallet_cooldown_mins, 45);
+
+    // Restart with file fixed changed from 5 -> 8: new fixed takes effect AND streak protections STILL stay enabled.
+    cfg.fixed = a("8");
+    cfg.max_order = a("8");
+    cfg.max_market = a("16");
+    let _ = risk::adopt(&s.c, &cfg, s.t + 3_000)?;
+    let after2 = risk::Risk::load(&s.c, &cfg)?;
+    assert_eq!(after2.fixed, a("8"));
+    assert_eq!(after2.max_loss_streak, 2);
+    assert_eq!(after2.wallet_loss_streak, 1);
+    assert_eq!(after2.wallet_cooldown_mins, 45);
+    Ok(())
+}
+
+/// Med 7 & Low 8:
+/// - Per-wallet `daily_loss` cap includes currently open positions held for that wallet across
+///   concurrent markets (cap 5 U blocks a second 4 U market while the first 4 U market is open).
+/// - A wallet in streak cooldown cannot cast a confirmation vote in `confirmations=2` mode.
+#[test]
+fn wallet_daily_loss_counts_open_exposure_and_cooling_wallet_cannot_vote() -> Result<()> {
+    // Med 7: max_markets=2, wallet 0 daily_loss=5 U, fixed=4 U -> market 1 opens 4 U, market 2 (4 U) blocked.
+    let mut s = Sim::new()?;
+    let w0 = s.w.accounts[0].address.clone();
+    risk::adopt(&s.c, &s.e.cfg, s.t)?;
+    let base = risk::Risk::load(&s.c, &s.e.cfg)?;
+    let mut r = base.clone();
+    r.max_markets = 2;
+    risk::change(&s.c, &s.e.cfg, &base, &r, s.t)?;
+    risk::set_wallet_rule(
+        &s.c,
+        &w0,
+        Some(risk::WalletRule {
+            fixed: Some(a("4")),
+            daily_loss: Some(a("5")),
+            ..Default::default()
+        }),
+        s.t,
+    )?;
+    assert_eq!(s.apply(s.f(1, 0, U, Buy, "1000"))?, "BUY");
+    // Open second concurrent market while market 1 (4 U basis) is still open.
+    s.m.id = "m-concurrent".into();
+    assert_eq!(s.apply(s.f(2, 0, U, Buy, "1000"))?, "单钱包日亏损已满");
+
+    // Low 8: confirmations=2; wallet 0 in cooldown must NOT contribute a confirmation vote.
+    let mut s2 = Sim::new()?;
+    s2.e.cfg.confirmations = 2;
+    let cooled = s2.w.accounts[0].address.clone();
+    let mut st = risk::StreakState::load(&s2.c, s2.t)?;
+    st.wallet_losses.insert(cooled.clone(), 2);
+    st.wallet_cooldown.insert(cooled.clone(), s2.t + 600_000);
+    st.save(&s2.c)?;
+
+    assert_eq!(s2.apply(s2.f(10, 0, U, Buy, "1000"))?, "钱包连亏冷却中");
+    // Wallet 1 buys next: since cooled wallet 0 did NOT record a vote, wallet 1 only has 1/2 votes!
+    assert_eq!(s2.apply(s2.f(11, 1, U, Buy, "1000"))?, "等待同向确认");
+    Ok(())
+}

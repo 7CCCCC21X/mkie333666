@@ -18,10 +18,31 @@ pub fn open(path: impl AsRef<Path>) -> Result<Connection> {
     let con = Connection::open(path)?;
     con.busy_timeout(Duration::from_secs(5))?;
     // One fill touches more distinct statements than rusqlite's default of 16 keeps prepared.
-    con.set_prepared_statement_cache_capacity(64);
+    con.set_prepared_statement_cache_capacity(128);
+    // Keep durability at FULL while bounding WAL size and avoiding disk spills for temp sorts.
+    con.execute_batch(
+        "PRAGMA foreign_keys=ON;
+         PRAGMA synchronous=FULL;
+         PRAGMA temp_store=MEMORY;
+         PRAGMA cache_size=-16384;
+         PRAGMA wal_autocheckpoint=1000;
+         PRAGMA journal_size_limit=67108864;",
+    )?;
     let version: i64 = con.pragma_query_value(None, "user_version", |r| r.get(0))?;
     ensure!(version <= 1, "数据库来自更新版本，请先备份并检查迁移");
-    con.execute_batch(include_str!("../migration.sql"))?;
+    // Skip re-running `BEGIN IMMEDIATE` + DDL on every open once the current schema and
+    // newest index are already present; avoids unnecessary write-lock stalls on read opens.
+    let migrated = version == 1
+        && con
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='market_frames_observed')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false);
+    if !migrated {
+        con.execute_batch(include_str!("../migration.sql"))?;
+    }
     Ok(con)
 }
 /// A new ledger is readable by its owner only, and SQLite gives its `-wal` and `-shm`
@@ -342,6 +363,129 @@ impl Writer {
     }
 }
 
+/// Retention window for high-volume non-ledger tables (`books`, `market_frames`, and
+/// non-chain `raw` noise). Trade ledgers (`intents`, `decisions`, `alerts`, `audit`,
+/// `raw` chain/rest fills, `winner:*`, `market_meta:*`) are never pruned.
+pub const PRUNE_RETENTION_MS: i64 = 7 * 86_400_000;
+const PRUNE_BATCH: i64 = 5_000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PruneStats {
+    pub books: usize,
+    pub market_frames: usize,
+    pub raw_noise: usize,
+}
+
+/// Deletes expired rows from high-volume non-ledger tables in bounded batches while
+/// strictly preserving all open/unresolved markets and all trade/decision/review history,
+/// followed by a non-blocking passive WAL checkpoint.
+pub fn prune(c: &mut Connection, now_ms: i64) -> Result<PruneStats> {
+    let cutoff = now_ms.saturating_sub(PRUNE_RETENTION_MS);
+    if cutoff <= 0 {
+        return Ok(PruneStats::default());
+    }
+    let stats = write(c, |tx| {
+        let mut protected = std::collections::BTreeSet::<String>::new();
+        // Never prune snapshots for markets with unresolved orders.
+        {
+            let mut q = tx.prepare_cached(
+                "SELECT DISTINCT market FROM intents WHERE status IN ('UNKNOWN','PENDING')",
+            )?;
+            for row in q.query_map([], |r| r.get::<_, String>(0))? {
+                protected.insert(row?);
+            }
+        }
+        // Never prune snapshots for markets with an open strategy position.
+        if let Some(portfolio) = get::<Value>(tx, "portfolio")?
+            && let Some(positions) = portfolio.get("positions").and_then(Value::as_object)
+        {
+            for (market, pos) in positions {
+                let qty = pos.get("qty").and_then(Value::as_str).unwrap_or("0");
+                if qty != "0" && qty != "0.0" {
+                    protected.insert(market.clone());
+                }
+            }
+        }
+        let protected_list: Vec<String> = protected.into_iter().collect();
+        let not_in = if protected_list.is_empty() {
+            String::new()
+        } else {
+            let placeholders = (0..protected_list.len())
+                .map(|i| format!("?{}", i + 3))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(" AND market NOT IN ({placeholders})")
+        };
+        let mut bind_params: Vec<rusqlite::types::Value> =
+            Vec::with_capacity(2 + protected_list.len());
+        bind_params.push(rusqlite::types::Value::Integer(cutoff));
+        bind_params.push(rusqlite::types::Value::Integer(PRUNE_BATCH));
+        for m in &protected_list {
+            bind_params.push(rusqlite::types::Value::Text(m.clone()));
+        }
+        // 1. Old orderbook snapshots (uses `books_observed` index; skips protected markets in SQL).
+        let mut book_ids = Vec::<i64>::new();
+        {
+            let sql = format!(
+                "SELECT rowid FROM books WHERE observed_ms<?1{not_in} ORDER BY observed_ms ASC LIMIT ?2"
+            );
+            let mut q = tx.prepare(&sql)?;
+            for row in q.query_map(rusqlite::params_from_iter(bind_params.iter()), |r| {
+                r.get::<_, i64>(0)
+            })? {
+                book_ids.push(row?);
+            }
+        }
+        let mut del_book = tx.prepare_cached("DELETE FROM books WHERE rowid=?1")?;
+        for rowid in &book_ids {
+            del_book.execute([rowid])?;
+        }
+        // 2. Old market parameter frames (uses `market_frames_observed` index; skips protected markets in SQL).
+        let mut frame_keys = Vec::<(String, i64)>::new();
+        {
+            let sql = format!(
+                "SELECT market,observed_ms FROM market_frames WHERE observed_ms<?1{not_in} ORDER BY observed_ms ASC LIMIT ?2"
+            );
+            let mut q = tx.prepare(&sql)?;
+            for row in q.query_map(rusqlite::params_from_iter(bind_params.iter()), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })? {
+                frame_keys.push(row?);
+            }
+        }
+        let mut del_frame =
+            tx.prepare_cached("DELETE FROM market_frames WHERE market=?1 AND observed_ms=?2")?;
+        for (market, obs) in &frame_keys {
+            del_frame.execute(params![market, obs])?;
+        }
+        // 3. Non-ledger raw chatter (`unmapped` market fills & own `signer` transfers).
+        //    Never touches `source='chain'` or `source='rest'` trade evidence.
+        let mut raw_keys = Vec::<(String, String)>::new();
+        {
+            let mut q = tx.prepare_cached(
+                "SELECT source,id FROM raw WHERE source IN ('unmapped','signer') AND observed_ms<?1 ORDER BY observed_ms ASC LIMIT ?2",
+            )?;
+            for row in q.query_map(params![cutoff, PRUNE_BATCH], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })? {
+                raw_keys.push(row?);
+            }
+        }
+        let mut del_raw = tx.prepare_cached("DELETE FROM raw WHERE source=?1 AND id=?2")?;
+        for (source, id) in &raw_keys {
+            del_raw.execute(params![source, id])?;
+        }
+        Ok(PruneStats {
+            books: book_ids.len(),
+            market_frames: frame_keys.len(),
+            raw_noise: raw_keys.len(),
+        })
+    })?;
+    // Non-blocking passive checkpoint keeps the WAL file from growing unboundedly over 7x24 runs.
+    let _ = c.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+    Ok(stats)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -482,6 +626,55 @@ mod tests {
             *done.lock().unwrap(),
             ["running", "urgent", "queued 0", "queued 1", "queued 2"]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn prune_removes_expired_non_ledger_snapshots_and_preserves_open_and_chain_data() -> Result<()>
+    {
+        let mut c = memory()?;
+        let now_ms = 20 * 86_400_000;
+        let old = now_ms - PRUNE_RETENTION_MS - 1_000;
+        let fresh = now_ms - 1_000;
+        // Closed/settled market "10" vs open position market "20" vs pending intent market "30".
+        put(
+            &c,
+            "portfolio",
+            &json!({"positions": {"20": {"qty": "5"}, "10": {"qty": "0"}}}),
+        )?;
+        c.execute(
+            "INSERT INTO intents VALUES('i30','0x30','30','PENDING','s','{}')",
+            [],
+        )?;
+        for (m, obs) in [("10", old), ("10", fresh), ("20", old), ("30", old)] {
+            c.execute("INSERT INTO books VALUES(?1,?2,?2,'{}')", params![m, obs])?;
+            c.execute(
+                "INSERT INTO market_frames VALUES(?1,?2,?2,'{}')",
+                params![m, obs],
+            )?;
+        }
+        // Raw rows: old unmapped/signer should be pruned; old chain/rest and fresh unmapped stay.
+        raw(&c, "unmapped", "u-old", old, &json!({}))?;
+        raw(&c, "signer", "s-old", old, &json!({}))?;
+        raw(&c, "unmapped", "u-fresh", fresh, &json!({}))?;
+        raw(&c, "chain", "c-old", old, &json!({}))?;
+        raw(&c, "rest", "r-old", old, &json!({}))?;
+        let stats = prune(&mut c, now_ms)?;
+        assert_eq!(
+            stats,
+            PruneStats {
+                books: 1,
+                market_frames: 1,
+                raw_noise: 2,
+            }
+        );
+        let books_left: i64 = c.query_row("SELECT count(*) FROM books", [], |r| r.get(0))?;
+        let frames_left: i64 =
+            c.query_row("SELECT count(*) FROM market_frames", [], |r| r.get(0))?;
+        let raw_left: i64 = c.query_row("SELECT count(*) FROM raw", [], |r| r.get(0))?;
+        assert_eq!(books_left, 3);
+        assert_eq!(frames_left, 3);
+        assert_eq!(raw_left, 3);
         Ok(())
     }
 }

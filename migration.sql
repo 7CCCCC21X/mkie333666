@@ -67,5 +67,17 @@ CREATE INDEX IF NOT EXISTS intents_status ON intents(status);
 CREATE TABLE IF NOT EXISTS decision_notes(
   id TEXT PRIMARY KEY, detail TEXT NOT NULL
 ) WITHOUT ROWID;
+-- Secondary indexes for hot-path lookups, review/quality queries, and bounded snapshot pruning.
+-- Additive only: older binaries ignore extra indexes and keep user_version=1 compatibility.
+CREATE INDEX IF NOT EXISTS decisions_intent ON decisions(intent) WHERE intent IS NOT NULL;
+CREATE INDEX IF NOT EXISTS decisions_wallet_time ON decisions(wallet, source_ms);
+CREATE INDEX IF NOT EXISTS decisions_market ON decisions(market);
+CREATE INDEX IF NOT EXISTS intents_market ON intents(market);
+CREATE INDEX IF NOT EXISTS totals_market ON totals(market);
+CREATE INDEX IF NOT EXISTS provisional_block ON provisional(block);
+CREATE INDEX IF NOT EXISTS delivery_sent ON delivery(state, sent_ms);
+CREATE INDEX IF NOT EXISTS books_observed ON books(observed_ms);
+CREATE INDEX IF NOT EXISTS raw_source_observed ON raw(source, observed_ms);
+CREATE INDEX IF NOT EXISTS market_frames_observed ON market_frames(observed_ms);
 PRAGMA user_version=1;
 COMMIT;

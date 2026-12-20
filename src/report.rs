@@ -17,15 +17,18 @@ pub fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
     let live = db::flag(c, "live")?;
     let beat = db::get::<i64>(c, "heartbeat")?;
     let mut health = serde_json::Map::new();
-    let mut q =
-        c.prepare("SELECT key,value FROM kv WHERE key LIKE 'health:%' OR key LIKE 'why:%' OR key LIKE 'lock:%'")?;
-    for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-        let (key, v) = row?;
-        health.insert(key, serde_json::from_str(&v)?);
+    for (lo, hi) in [("health:", "health;"), ("why:", "why;"), ("lock:", "lock;")] {
+        let mut q = c.prepare_cached("SELECT key,value FROM kv WHERE key>?1 AND key<?2")?;
+        for row in q.query_map([lo, hi], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })? {
+            let (key, v) = row?;
+            health.insert(key, serde_json::from_str(&v)?);
+        }
     }
     // Outages that ended before they were alerted, counted for today only.
     let today = beijing_day(now());
-    let mut q = c.prepare("SELECT key,value FROM kv WHERE key LIKE 'brief:%'")?;
+    let mut q = c.prepare_cached("SELECT key,value FROM kv WHERE key>'brief:' AND key<'brief;'")?;
     for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
         let (key, v) = row?;
         let brief: Value = serde_json::from_str(&v)?;

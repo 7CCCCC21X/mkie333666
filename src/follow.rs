@@ -13,7 +13,7 @@
 //! With automatic following turned on from the console, a new associated account joins the
 //! list as soon as the bot confirms it. It is off until turned on.
 use crate::{
-    config::{Account, Config, EXCHANGES, EXCLUDED, Watchlist},
+    config::{Account, Config, EXCLUDED, Watchlist},
     db,
     monitor::Graph,
     risk::Refused,
@@ -138,10 +138,11 @@ pub fn discovered(c: &Connection, cfg: &Config, a: &str) -> Result<Option<String
     if list.contains(a) {
         return Ok(None);
     }
-    // A Predict smart wallet that executes is not among `own`, only its signer is.
+    // Refuse our own execution wallet, EOA signer owner, exchanges (v1+v2), and excluded addresses.
     if db::get::<String>(c, "executor")?.as_deref() == Some(a)
+        || db::get::<String>(c, "signer_owner")?.as_deref() == Some(a)
         || !permitted(cfg, a)
-        || EXCHANGES.contains(&a)
+        || crate::config::is_exchange(a)
         || EXCLUDED.contains(&a)
     {
         return Ok(Some(
@@ -354,6 +355,7 @@ fn plan(c: &Connection, cfg: &Config, w: &Watchlist, items: &[Item]) -> Result<P
     let revision = fingerprint(&before, &graph);
     let mut after = before.clone();
     let executor = db::get::<String>(c, "executor")?;
+    let signer_owner = db::get::<String>(c, "signer_owner")?;
     let not_accounts = w
         .upstream_only
         .iter()
@@ -385,11 +387,14 @@ fn plan(c: &Connection, cfg: &Config, w: &Watchlist, items: &[Item]) -> Result<P
         };
         let refused = if !seen.insert(a.clone()) {
             Some("这个地址在列表里重复了")
-        } else if executor.as_ref() == Some(&a) || cfg.own.contains(&a) {
+        } else if executor.as_ref() == Some(&a)
+            || signer_owner.as_ref() == Some(&a)
+            || cfg.own.contains(&a)
+        {
             Some("这是本机器人自己的钱包")
         } else if cfg.blocked.contains(&a) {
             Some("在 config.json 的排除名单里")
-        } else if EXCHANGES.contains(&a.as_str()) || EXCLUDED.contains(&a.as_str()) {
+        } else if crate::config::is_exchange(&a) || EXCLUDED.contains(&a.as_str()) {
             Some("这是交易所合约或系统地址，不是交易账号")
         } else if state == State::New && w.funding_and_relay.contains(&a) {
             Some("这是观察名单里的资金或中转地址，资金往来已在监控，不是交易账号")

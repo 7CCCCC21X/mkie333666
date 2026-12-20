@@ -31,16 +31,18 @@ pub enum Page {
     Review,
     Missed,
     Rank,
+    Quality,
     List,
 }
 impl Page {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Check,
         Self::Decisions,
         Self::Orders,
         Self::Review,
         Self::Missed,
         Self::Rank,
+        Self::Quality,
         Self::List,
     ];
     /// Its button, and how its replies are named.
@@ -52,6 +54,7 @@ impl Page {
             Self::Review => "复盘",
             Self::Missed => "未跟排查",
             Self::Rank => "钱包排行",
+            Self::Quality => "跟单质量",
             Self::List => "跟单名单",
         }
     }
@@ -63,6 +66,7 @@ impl Page {
             Self::Review => "/review",
             Self::Missed => "/missed",
             Self::Rank => "/rank",
+            Self::Quality => "/quality",
             Self::List => "/list",
         }
     }
@@ -196,7 +200,7 @@ const RISK_CONFIRM_TAG: &str = "confirm_risk";
 /// A confirmation counts only this soon after the tap that asked for it.
 const CONFIRM_MS: i64 = 60_000;
 /// The list behind Telegram's menu button. Picking one sends it at once, like typing it.
-const MENU: [(&str, &str); 19] = [
+const MENU: [(&str, &str); 20] = [
     ("status", "查看数据源、暂停状态和持仓"),
     (
         "check",
@@ -213,6 +217,10 @@ const MENU: [(&str, &str); 19] = [
         "未跟排查：支持日期、用户名、原因筛选与翻页（如 /missed 2、/missed 余额）",
     ),
     ("rank", "钱包排行：我跟各地址在 24h、7 天和全部的胜率与盈亏"),
+    (
+        "quality",
+        "跟单质量：目标原始 vs 我方盈亏、滑点、手续费及亏钱归因",
+    ),
     (
         "wallet",
         "单钱包详情：/wallet 用户名或地址，查看我的跟单盈亏胜率和最近投注",
@@ -246,6 +254,7 @@ const MENU_TEXT: &str = "按钮在输入框下方：
 订单持仓：现金、当前持仓和最近 8 笔订单的结果
 复盘：顶部问题速览 + 每一期盈亏胜率 + 未跟原因（支持 /review 昨天 或 /review 2026-12-18）
 钱包排行：按近 24 小时、7 天、全部统计我跟各钱包的胜率、ROI 与净盈亏（/wallet 用户名或地址 看单钱包详情）
+跟单质量（/quality）：对比目标原始盈亏与我方实盘盈亏、滑点、手续费及“目标赢但我方亏”归因
 跟单名单：现在跟单的账号、我的跟单盈亏胜率、最近投注时间和修改方法
 添加跟单：弹出回复框，直接回复要跟单的地址
 跟单设置：查看当前的下单方式（固定金额/按比例）、单笔上限和即时跟单开关
@@ -1013,7 +1022,7 @@ fn report(c: &Connection, head: &str) -> Result<String> {
     // Sources that are down, each with its reason when one was recorded.
     let mut down = vec![];
     let mut q = c.prepare_cached(
-        "SELECT substr(key,8) FROM kv WHERE key LIKE 'health:%' AND value='false' ORDER BY key",
+        "SELECT substr(key,8) FROM kv WHERE key>'health:' AND key<'health;' AND value='false' ORDER BY key",
     )?;
     for name in q.query_map([], |r| r.get::<_, String>(0))? {
         let name = name?;
@@ -1031,7 +1040,7 @@ fn report(c: &Connection, head: &str) -> Result<String> {
     let today = beijing_day(now());
     let mut brief = vec![];
     let mut q = c.prepare_cached(
-        "SELECT substr(key,7),value FROM kv WHERE key LIKE 'brief:%' ORDER BY key",
+        "SELECT substr(key,7),value FROM kv WHERE key>'brief:' AND key<'brief;' ORDER BY key",
     )?;
     for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
         let (name, value) = row?;
@@ -1610,11 +1619,45 @@ impl Bot {
         })?;
         Ok(true)
     }
+    async fn deliver_offloaded(&self, db: &Arc<std::sync::Mutex<Connection>>) -> Result<bool> {
+        let claimed = {
+            let (bot, db) = (self.clone(), db.clone());
+            tokio::task::spawn_blocking(move || {
+                let mut c = db
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Telegram 发送数据库连接锁异常"))?;
+                bot.claim(&mut c, now())
+            })
+            .await
+            .context("Telegram 发送取件任务异常退出")??
+        };
+        let Some(job) = claimed else {
+            return Ok(false);
+        };
+        let (result, sent_ids) = self.send_with_ids(&job).await;
+        let prompt = self.prompt_mode(&job.id);
+        let t = now();
+        let (bot, db) = (self.clone(), db.clone());
+        tokio::task::spawn_blocking(move || {
+            let mut c = db
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Telegram 发送数据库连接锁异常"))?;
+            db::write(&mut c, |c| {
+                if let Some(mode) = prompt {
+                    bot.remember_prompts(c, job.chat, mode, &sent_ids)?;
+                }
+                bot.finish(c, &job, result, t)
+            })
+        })
+        .await
+        .context("Telegram 发送落库任务异常退出")??;
+        Ok(true)
+    }
     pub async fn run_sender(&self, path: &Path) -> Result<()> {
-        let mut db = db::open(path)?;
+        let db = Arc::new(std::sync::Mutex::new(db::open(path)?));
         let mut retry = db::Retry::new("Telegram 发送队列");
         loop {
-            let pause = match retry.step(self.deliver(&mut db).await)? {
+            let pause = match retry.step(self.deliver_offloaded(&db).await)? {
                 Some(true) if self.enabled() => 1100,
                 Some(true) => 5,
                 Some(false) => 250,
@@ -1974,7 +2017,8 @@ impl Bot {
         ensure!(self.poll, "Telegram 指令没有启用");
         self.poll_commands(db::open(path)?).await
     }
-    async fn poll_commands(&self, mut c: Connection) -> Result<()> {
+    async fn poll_commands(&self, c: Connection) -> Result<()> {
+        let db = Arc::new(std::sync::Mutex::new(c));
         // Apart from the polling loop, which must not wait for it.
         let menu = self.clone();
         tokio::spawn(async move { menu.publish_menu().await });
@@ -2004,16 +2048,32 @@ impl Bot {
                 Ok(Value::Array(items)) => {
                     // The offset just sent has confirmed the batch before.
                     confirm = None;
-                    if conflict
-                        && retry
-                            .step(db::write(&mut c, |c| db::put(c, POLL_HEALTH, &true)))?
-                            .is_some()
-                    {
-                        conflict = false;
+                    if conflict {
+                        let db = db.clone();
+                        let res = tokio::task::spawn_blocking(move || {
+                            let mut c = db
+                                .lock()
+                                .map_err(|_| anyhow::anyhow!("Telegram 指令数据库连接锁异常"))?;
+                            db::write(&mut c, |c| db::put(c, POLL_HEALTH, &true))
+                        })
+                        .await
+                        .context("Telegram 指令健康状态写入异常")?;
+                        if retry.step(res)?.is_some() {
+                            conflict = false;
+                        }
                     }
                     let mut handled = true;
                     for update in &items {
-                        if retry.step(self.handle(&mut c, update))?.is_none() {
+                        let (bot, db, upd) = (self.clone(), db.clone(), update.clone());
+                        let res = tokio::task::spawn_blocking(move || {
+                            let mut c = db
+                                .lock()
+                                .map_err(|_| anyhow::anyhow!("Telegram 指令数据库连接锁异常"))?;
+                            bot.handle(&mut c, &upd)
+                        })
+                        .await
+                        .context("Telegram 指令处理任务异常")?;
+                        if retry.step(res)?.is_none() {
                             handled = false;
                             break;
                         }
@@ -2035,19 +2095,28 @@ impl Bot {
                     // Another program polls this token, or a webhook is set. A /pause or
                     // /emergency can then reach that program instead of this one.
                     conflict = true;
-                    retry.step(db::write(&mut c, |c| {
-                        db::put(c, POLL_HEALTH, &false)?;
-                        let t = now();
-                        // One alert an hour while it lasts.
-                        db::emit(
-                            c,
-                            &format!("tg_conflict:{}", t / 3_600_000),
-                            "机器人状态",
-                            t,
-                            "Telegram 指令冲突：另一个程序正在用同一个机器人接收指令，/pause 和 /emergency 可能被它收走。请只让一个服务接收指令，例如停止模拟服务。",
-                        )?;
-                        Ok(())
-                    }))?;
+                    let db = db.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        let mut c = db
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("Telegram 指令数据库连接锁异常"))?;
+                        db::write(&mut c, |c| {
+                            db::put(c, POLL_HEALTH, &false)?;
+                            let t = now();
+                            // One alert an hour while it lasts.
+                            db::emit(
+                                c,
+                                &format!("tg_conflict:{}", t / 3_600_000),
+                                "机器人状态",
+                                t,
+                                "Telegram 指令冲突：另一个程序正在用同一个机器人接收指令，/pause 和 /emergency 可能被它收走。请只让一个服务接收指令，例如停止模拟服务。",
+                            )?;
+                            Ok(())
+                        })
+                    })
+                    .await
+                    .context("Telegram 冲突落库任务异常")?;
+                    retry.step(res)?;
                     sleep(Duration::from_secs(3)).await
                 }
                 _ => {
@@ -2596,6 +2665,7 @@ mod tests {
                     "review",
                     "missed",
                     "rank",
+                    "quality",
                     "wallet",
                     "list",
                     "settings",
@@ -3196,6 +3266,7 @@ mod tests {
             Page::Review => crate::review::page(c, &cfg_p, &w_p, now()),
             Page::Missed => crate::review::missed_page(c, &cfg_p, &w_p, "", now()),
             Page::Rank => crate::review::rank_page(c, &w_p, now()),
+            Page::Quality => crate::review::quality_page(c, &cfg_p, &w_p, now()),
             Page::List => crate::follow::text(c, &cfg_p, &w_p),
         });
         let bot = test_bot()?.with_settings(cfg, w).with_pages(pages);
@@ -3240,6 +3311,9 @@ mod tests {
         assert!(reply.contains("\n未跟排查 · 20"), "{reply}");
         let (reply, _) = tap(&bot, &mut c, 10, 7, "/review 昨天")?.unwrap();
         assert!(reply.contains("\n复盘 · 20"), "{reply}");
+        let (reply, _) = tap(&bot, &mut c, 11, 7, "/quality")?.unwrap();
+        assert!(reply.contains("\n跟单质量与盈亏归因\n"), "{reply}");
+        assert!(fit(&reply) == reply);
         Ok(())
     }
 

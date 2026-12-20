@@ -204,6 +204,7 @@ impl TestRun {
             index: 3,
             time: t,
             fee: ZERO,
+            fee_in_cash: false,
             taker: true,
             tx: keccak("trade"),
             hash: keccak("source"),
@@ -891,5 +892,152 @@ async fn cancel_failure_keeps_cancel_requested_false_and_retries_on_next_poll() 
     // Subsequent poll while still OPEN does not send duplicate cancel requests.
     t.x.poll(&t.net, &t.take()?.unwrap()).await?;
     assert_eq!(t.calls.cancels.load(SeqCst), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn claim_all_prioritizes_unsent_protective_sell_ahead_of_stale_unknown_order() -> Result<()> {
+    let t = TestRun::init(true).await?;
+    let buy_hash = t.plan(amount("50"))?.unwrap();
+    // Dispatch Market 77 BUY -> times out -> becomes UNKNOWN (already attempted).
+    let j = t.take()?.unwrap();
+    assert!(t.x.dispatch(&t.net, &j).await.is_err());
+
+    let mut c = db::open(&t.path)?;
+    assert_eq!(
+        Intent::by_hash(&c, &buy_hash)?.unwrap().status,
+        Status::Unknown
+    );
+
+    // Prepare a second market (78) where the bot holds 10 shares and needs an urgent protective SELL,
+    // even while global `funds_ready = false` and Market 77's BUY is stuck UNKNOWN.
+    let mut m78 = market()?;
+    m78.id = "78".into();
+    m78.tokens.clear();
+    m78.tokens.insert("781".into(), Direction::U);
+    m78.tokens.insert("782".into(), Direction::D);
+    let now_ms = now();
+    let sell_plan = crate::net::exchange::signing::Plan {
+        wallet: t.x.api.signer.wallet.clone(),
+        exchange: m78.exchange.clone(),
+        token: "781".into(),
+        buy: false,
+        protocol: m78.protocol,
+        price: amount("0.5"),
+        amount: amount("10"),
+        maker: amount("10"),
+        taker: amount("4.8"),
+        salt: 42,
+        nonce: "0".into(),
+        fee_rate_bps: m78.fee_rate_bps,
+        expiration: now_ms / 1000 + 60,
+        slippage_bps: 400,
+    };
+    let sell_hash = sell_plan.hash()?;
+    let sell_intent = Intent {
+        id: "cluster:78:2".into(),
+        hash: sell_hash.clone(),
+        market: "78".into(),
+        source: "sell:78:1".into(),
+        leader: t.net.watch.accounts[0].address.clone(),
+        dir: Direction::U,
+        side: Side::Sell,
+        seq: 2,
+        target_qty: amount("100"),
+        requested: amount("10"),
+        limit: amount("0.48"),
+        vwap: amount("0.5"),
+        slippage: "0".into(),
+        expected: crate::orders::Quote {
+            qty: amount("10"),
+            cash: amount("5"),
+            fee: amount("0.01"),
+            fee_in_received_asset: amount("0.01"),
+            avg: amount("0.5"),
+            worst: amount("0.5"),
+            impact: "0".into(),
+            full: true,
+        },
+        status: Status::Pending,
+        filled: Receipt::default(),
+        shares: None,
+        fee_in_cash: true,
+        fee_hold: ZERO,
+    };
+    let sell_sub = Submission {
+        plan: sell_plan,
+        market: m78,
+        from: 50,
+        created: now_ms - 1000,
+        expires: now_ms + 15_000,
+        attempted: None,
+        cancel_requested: false,
+        locked_until: None,
+    };
+    c.execute(
+        "INSERT INTO intents VALUES(?,?,?,?,?,?)",
+        params![
+            sell_intent.id,
+            sell_intent.hash,
+            sell_intent.market,
+            "PENDING",
+            sell_intent.source,
+            serde_json::to_string(&sell_intent)?
+        ],
+    )?;
+    db::put(&c, &format!("job:{sell_hash}"), &sell_sub)?;
+    db::put(&c, "funds_ready", &false)?;
+
+    // Fresh snapshot with sufficient UP shares approves the protective SELL even when funds_ready=false.
+    let fresh_state = State {
+        time: now_ms,
+        height: 51,
+        cash: amount("50"),
+        allowance: amount("50"),
+        can_sell: true,
+        up: amount("10"),
+        down: ZERO,
+        nonce: "0".into(),
+        orders_clear: false,
+    };
+    db::put(&c, "funds:78", &fresh_state)?;
+    assert!(funds_ok_for(
+        &c,
+        &t.net.cfg,
+        &sell_intent,
+        &sell_sub,
+        now_ms
+    )?);
+
+    // Stale snapshot (> 10s old) or insufficient share balance must be rejected by funds_ok_for.
+    let mut stale_state = fresh_state.clone();
+    stale_state.time = now_ms - 20_000;
+    db::put(&c, "funds:78", &stale_state)?;
+    assert!(!funds_ok_for(
+        &c,
+        &t.net.cfg,
+        &sell_intent,
+        &sell_sub,
+        now_ms
+    )?);
+    let mut low_shares = fresh_state.clone();
+    low_shares.up = amount("5");
+    db::put(&c, "funds:78", &low_shares)?;
+    assert!(!funds_ok_for(
+        &c,
+        &t.net.cfg,
+        &sell_intent,
+        &sell_sub,
+        now_ms
+    )?);
+
+    // Restore fresh snapshot and verify `claim_all` returns BOTH jobs with protective SELL first!
+    db::put(&c, "funds:78", &fresh_state)?;
+    let jobs = db::write(&mut c, |tx| claim_all(tx, &t.net.cfg, now_ms))?;
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0].hash, sell_hash);
+    assert!(jobs[0].send && !jobs[0].submission.plan.buy);
+    assert_eq!(jobs[1].hash, buy_hash);
+    assert!(!jobs[1].send);
     Ok(())
 }

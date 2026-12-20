@@ -69,19 +69,47 @@ watch_tunnel() {
   done
 }
 
-printf '正在连接 %s（%s）。第一次使用会生成 SSH 密钥，可能要等半分钟……\n' "$instance" "$zone"
-watch_tunnel &
-watcher=$!
-trap 'kill "$watcher" 2>/dev/null || true' EXIT
-# Ctrl+C stops gcloud. The trap only lets this script go on to say so.
-trap ':' INT
-code=0
-# The key gcloud installs for this expires after 10 minutes. An open tunnel stays open.
-gcloud compute ssh "$instance" --zone="$zone" --tunnel-through-iap --quiet \
-  --ssh-key-expire-after=10m -- \
-  -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \
-  -L "$PORT:127.0.0.1:$REMOTE" || code=$?
-case $code in
-0 | 130) printf '隧道已关闭。\n' ;;
-*) die "隧道没有建立或已断开。请确认虚拟机名和所选项目，再重新运行" ;;
-esac
+# Ctrl+C / SIGTERM stops the tunnel loop cleanly without reconnecting.
+stop=0
+watcher=""
+trap 'stop=1' INT TERM
+trap '[ -z "${watcher:-}" ] || kill "$watcher" 2>/dev/null || true' EXIT
+
+attempt=0
+delay=3
+while [ "$stop" = 0 ]; do
+  attempt=$((attempt + 1))
+  if [ "$attempt" = 1 ]; then
+    printf '正在连接 %s（%s）。第一次使用会生成 SSH 密钥，可能要等半分钟……\n' "$instance" "$zone"
+  else
+    printf '隧道已断开，%s 秒后自动重连 %s（第 %s 次）……（按 Ctrl+C 退出）\n' "$delay" "$instance" "$attempt"
+    sleep "$delay" || break
+    [ "$stop" = 0 ] || break
+    if [ "$delay" -lt 15 ]; then
+      delay=$((delay * 2))
+      [ "$delay" -le 15 ] || delay=15
+    fi
+  fi
+  watch_tunnel &
+  watcher=$!
+  started=$(date +%s)
+  code=0
+  # Each reconnect installs a fresh 10-minute OS Login key. Keepalive detects dead IAP paths within ~45s.
+  gcloud compute ssh "$instance" --zone="$zone" --tunnel-through-iap --quiet \
+    --ssh-key-expire-after=10m -- \
+    -N -o ConnectTimeout=15 -o ExitOnForwardFailure=yes \
+    -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o TCPKeepAlive=yes \
+    -L "$PORT:127.0.0.1:$REMOTE" || code=$?
+  kill "$watcher" 2>/dev/null || true
+  wait "$watcher" 2>/dev/null || true
+  watcher=""
+  if [ "$stop" = 1 ] || [ "$code" = 130 ] || [ "$code" = 143 ]; then
+    printf '隧道已关闭。\n'
+    exit 0
+  fi
+  # Reset backoff when the previous tunnel stayed healthy for at least 60 seconds.
+  if [ $(($(date +%s) - started)) -ge 60 ]; then
+    delay=3
+  fi
+done
+printf '隧道已关闭。\n'

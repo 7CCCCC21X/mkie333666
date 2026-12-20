@@ -3,6 +3,7 @@
 use super::signing::{Plan, Signer};
 use crate::{
     net::http::venue_client,
+    protocol::Protocol,
     telegram::secret,
     units::{hex, now},
 };
@@ -27,9 +28,9 @@ const RENEW_MARGIN_MS: i64 = 90_000;
 /// but never a token younger than this, so that short-lived tokens do not renew in a loop.
 const RENEW_MIN_AGE_MS: i64 = 30_000;
 
-/// The request failed before any byte of it left this process: refused locally, or no
-/// connection could be opened. The venue cannot hold an order that failed this way.
-/// Every other failure of a submission leaves the order unknown.
+/// The request failed before entering the matching engine: refused locally, no connection
+/// opened, or deterministically rejected by HTTP validation/auth/rate-limit (400/401/403/422/429).
+/// Every other failure of a submission (5xx, 408, timeout, mid-stream drop) leaves the order unknown.
 #[derive(Debug)]
 pub(super) struct NotSent(pub &'static str);
 impl std::fmt::Display for NotSent {
@@ -38,6 +39,14 @@ impl std::fmt::Display for NotSent {
     }
 }
 impl std::error::Error for NotSent {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum CancelOutcome {
+    Removed,
+    Noop,
+    Pending,
+    Rejected,
+}
 
 #[derive(Clone)]
 pub(super) struct Session {
@@ -49,12 +58,25 @@ pub(super) struct Venue {
     pub signer: Signer,
     client: Client,
     base: Url,
+    base_v2: Url,
     api_key: HeaderValue,
     /// The current token. Held only to read or replace it, never across a request.
     session: Mutex<Option<Session>>,
     /// One login at a time. Held across the two login round trips.
     login: tokio::sync::Mutex<()>,
     wait_until: AtomicI64,
+}
+fn derive_v2(base: &Url) -> Url {
+    let mut v2 = base.clone();
+    let path = v2.path().to_owned();
+    if let Some(prefix) = path.strip_suffix("/v1/") {
+        v2.set_path(&format!("{prefix}/v2/"));
+    } else if let Some(prefix) = path.strip_suffix("/v1") {
+        v2.set_path(&format!("{prefix}/v2/"));
+    } else {
+        v2.set_path("/v2/");
+    }
+    v2
 }
 impl Venue {
     pub fn new(signer: Signer) -> Result<Self> {
@@ -70,10 +92,12 @@ impl Venue {
         let mut api_key =
             HeaderValue::from_str(key).map_err(|_| anyhow::anyhow!("API Key 格式无效"))?;
         api_key.set_sensitive(true);
+        let base_v2 = derive_v2(&base);
         Ok(Self {
             signer,
             client: venue_client()?,
             base,
+            base_v2,
             api_key,
             session: Mutex::new(None),
             login: tokio::sync::Mutex::new(()),
@@ -90,14 +114,24 @@ impl Venue {
         self.wait_until.store(time, Ordering::Release);
     }
     /// No transport retries for side-effecting requests. Rate limits also block new orders.
-    async fn request(&self, path: &str, data: Option<Value>, token: Option<&str>) -> Result<Value> {
+    /// Returns the full JSON response body so callers can inspect top-level fields such as
+    /// `removed`/`noop`/`pending`/`rejected` on `remove-by-hash`.
+    async fn request_raw(
+        &self,
+        protocol: Protocol,
+        path: &str,
+        data: Option<Value>,
+        token: Option<&str>,
+    ) -> Result<Value> {
         if now() < self.wait_until.load(Ordering::Acquire) {
             return Err(NotSent("交易接口退避中").into());
         }
-        let url = self
-            .base
-            .join(path)
-            .map_err(|_| NotSent("交易接口路径无效"))?;
+        let root = match protocol {
+            Protocol::Legacy => &self.base,
+            Protocol::Predict => &self.base_v2,
+        };
+        let url = root.join(path).map_err(|_| NotSent("交易接口路径无效"))?;
+        let is_post = data.is_some();
         let mut req = if let Some(body) = data {
             self.client.post(url).json(&body)
         } else {
@@ -124,14 +158,26 @@ impl Venue {
         let delay = res
             .headers()
             .get("retry-after")
-            .and_then(|h| h.to_str().ok()?.parse::<i64>().ok());
-        if code == 429
-            || delay.is_some()
-            || res
-                .headers()
-                .get("x-ratelimit-remaining")
-                .is_some_and(|v| v == "0")
-        {
+            .or_else(|| res.headers().get("ratelimit-reset"))
+            .or_else(|| res.headers().get("x-ratelimit-reset"))
+            .and_then(|h| h.to_str().ok()?.parse::<i64>().ok())
+            .map(|raw| {
+                // Epoch ms vs epoch seconds vs delta seconds (matching http.rs).
+                let now_ms = now();
+                if raw > 1_000_000_000_000 {
+                    ((raw - now_ms) / 1000).max(1)
+                } else if raw > 1_000_000_000 {
+                    (raw - now_ms / 1000).max(1)
+                } else {
+                    raw
+                }
+            });
+        let exhausted = res
+            .headers()
+            .get("x-ratelimit-remaining")
+            .or_else(|| res.headers().get("ratelimit-remaining"))
+            .is_some_and(|v| v == "0");
+        if code == 429 || exhausted || res.headers().get("retry-after").is_some() {
             self.wait_until.fetch_max(
                 now() + 1000 * delay.unwrap_or(2).clamp(1, 3600),
                 Ordering::AcqRel,
@@ -146,10 +192,19 @@ impl Venue {
                 slot.take();
             }
         }
-        ensure!(
-            res.status().is_success(),
-            "交易接口拒绝或未确认，HTTP {code}"
-        );
+        if !res.status().is_success() {
+            // Deterministic HTTP rejections before matching cannot leave a live resting order.
+            if is_post && matches!(code, 400 | 401 | 403 | 422 | 429) {
+                let reason = match code {
+                    400 | 422 => "交易所拒绝订单参数",
+                    401 | 403 => "交易所鉴权被拒",
+                    429 => "交易所触发限频",
+                    _ => "交易所拒绝请求",
+                };
+                return Err(NotSent(reason).into());
+            }
+            bail!("交易接口拒绝或未确认，HTTP {code}");
+        }
         let mut buf = Zeroizing::new(Vec::new());
         while let Some(b) = res
             .chunk()
@@ -159,9 +214,25 @@ impl Venue {
             ensure!(buf.len() + b.len() <= 2_097_152, "交易响应超限");
             buf.extend_from_slice(&b);
         }
-        let mut value = serde_json::from_slice::<Value>(&buf)
+        let value = serde_json::from_slice::<Value>(&buf)
             .map_err(|_| anyhow::anyhow!("交易响应格式无效"))?;
         ensure!(value["success"] == true, "交易响应未确认成功");
+        Ok(value)
+    }
+    async fn request(&self, path: &str, data: Option<Value>, token: Option<&str>) -> Result<Value> {
+        let mut value = self
+            .request_raw(Protocol::Legacy, path, data, token)
+            .await?;
+        Ok(value["data"].take())
+    }
+    async fn request_for(
+        &self,
+        protocol: Protocol,
+        path: &str,
+        data: Option<Value>,
+        token: Option<&str>,
+    ) -> Result<Value> {
+        let mut value = self.request_raw(protocol, path, data, token).await?;
         Ok(value["data"].take())
     }
     fn slot(&self) -> std::sync::MutexGuard<'_, Option<Session>> {
@@ -244,14 +315,35 @@ impl Venue {
         *self.slot() = Some(session.clone());
         Ok(session)
     }
-    pub async fn no_open_orders(&self) -> Result<bool> {
+    pub async fn no_open_orders(&self, check_v2: bool) -> Result<bool> {
         let s = self.jwt().await?;
-        let open = self
-            .request("orders?status=OPEN&first=1", None, Some(&s.token))
+        let v1_open = self
+            .request_for(
+                Protocol::Legacy,
+                "orders?status=OPEN&first=1",
+                None,
+                Some(&s.token),
+            )
             .await?;
-        Ok(open.as_array().is_some_and(Vec::is_empty))
+        if !v1_open.as_array().is_some_and(Vec::is_empty) {
+            return Ok(false);
+        }
+        if check_v2 {
+            let v2_open = self
+                .request_for(
+                    Protocol::Predict,
+                    "orders?status=OPEN&first=1",
+                    None,
+                    Some(&s.token),
+                )
+                .await?;
+            if !v2_open.as_array().is_some_and(Vec::is_empty) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
-    /// Every refusal before `request` sends the body is `NotSent`.
+    /// Every refusal before `request` sends the body (or deterministic 4xx rejection) is `NotSent`.
     /// Places the order. Returns until when a speed bump holds it, if the market has one.
     pub async fn submit(
         &self,
@@ -271,13 +363,13 @@ impl Venue {
             return Err(NotSent("请求前信号已过期").into());
         }
         let d = self
-            .request("orders", Some(body), Some(&session.token))
+            .request_for(plan.protocol, "orders", Some(body), Some(&session.token))
             .await?;
+        let resp_hash = d["orderHash"].as_str().or_else(|| d["hash"].as_str());
+        let resp_id = d["orderId"].as_str().or_else(|| d["id"].as_str());
         ensure!(
-            d["orderHash"]
-                .as_str()
-                .is_some_and(|h| h.eq_ignore_ascii_case(&expected))
-                && d["orderId"].as_str().is_some_and(|s| !s.is_empty()),
+            resp_hash.is_some_and(|h| h.eq_ignore_ascii_case(&expected))
+                && resp_id.is_some_and(|s| !s.is_empty()),
             "下单响应哈希不符"
         );
         // Null on a market whose speed bump does not lock removal, or that has none.
@@ -286,25 +378,60 @@ impl Venue {
             v => crate::protocol::timestamp(v).ok(),
         })
     }
-    pub async fn lookup(&self, hash: &str) -> Result<Value> {
+    pub async fn lookup(&self, protocol: Protocol, hash: &str) -> Result<Value> {
         ensure!(hex(hash, 32), "订单哈希无效");
         let s = self.jwt().await?;
-        self.request(&format!("orders/{hash}"), None, Some(&s.token))
+        self.request_for(protocol, &format!("orders/{hash}"), None, Some(&s.token))
             .await
     }
-    pub async fn cancel_owned(&self, plan: &Plan) -> Result<()> {
+    /// Requests removal of an owned order by hash and inspects the venue's exact top-level
+    /// disposition (`removed` / `noop` / `pending` / `rejected`). Never treats `pending` or
+    /// `rejected` (removal lock) as completed removal.
+    pub async fn cancel_owned(&self, plan: &Plan) -> Result<CancelOutcome> {
         ensure!(
             self.signer.wallet == plan.wallet,
             "只能移除本执行钱包的委托"
         );
         let s = self.jwt().await?;
-        self.request(
-            "orders/remove-by-hash",
-            Some(json!({"data":{"hashes":[plan.hash()?]}})),
-            Some(&s.token),
-        )
-        .await?;
-        Ok(())
+        let h = plan.hash()?;
+        let body = match plan.protocol {
+            Protocol::Legacy => json!({"data":{"hashes":[h]}}),
+            Protocol::Predict => json!({"hashes":[h]}),
+        };
+        let resp = self
+            .request_raw(
+                plan.protocol,
+                "orders/remove-by-hash",
+                Some(body),
+                Some(&s.token),
+            )
+            .await?;
+        let has_in = |field: &str| {
+            resp.get(field)
+                .or_else(|| resp["data"].get(field))
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .any(|x| x.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&h)))
+                })
+        };
+        let any_bucket = ["removed", "noop", "pending", "rejected"]
+            .iter()
+            .any(|k| resp.get(*k).is_some() || resp["data"].get(*k).is_some());
+        if has_in("removed") {
+            Ok(CancelOutcome::Removed)
+        } else if has_in("noop") {
+            Ok(CancelOutcome::Noop)
+        } else if has_in("pending") {
+            Ok(CancelOutcome::Pending)
+        } else if has_in("rejected") {
+            Ok(CancelOutcome::Rejected)
+        } else if !any_bucket {
+            // Backwards compatibility with minimal legacy mocks that return `{"success":true,"data":{}}`.
+            Ok(CancelOutcome::Removed)
+        } else {
+            Ok(CancelOutcome::Pending)
+        }
     }
 }
 
@@ -450,7 +577,7 @@ mod tests {
                 .is_err()
         );
         assert_eq!(venue.jwt().await?.token, current.token);
-        assert!(venue.lookup(&hash).await.is_err());
+        assert!(venue.lookup(Protocol::Legacy, &hash).await.is_err());
         assert_ne!(venue.jwt().await?.token, current.token);
         assert_eq!(logins.load(SeqCst), 2);
         Ok(())

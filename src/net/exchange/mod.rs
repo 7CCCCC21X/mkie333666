@@ -190,16 +190,20 @@ impl Exchange {
         i: &mut Intent,
     ) -> Result<bool> {
         let market = ob.market;
+        let buy = i.side == crate::protocol::Side::Buy;
         let Some(state) = db::get::<State>(c, &format!("funds:{}", i.market))? else {
             return Ok(false);
         };
         let can_act = db::flag(c, "live")?
             && db::flag(c, "wallet_ready")?
-            && db::flag(c, "funds_ready")?
             && !db::flag(c, "reorg")?
-            && !db::pending(c, None)?
-            && state.orders_clear
-            && (-CLOCK_SKEW_MS..=cfg.reconcile_ms.min(10000)).contains(&(ob.now - state.time));
+            && (-CLOCK_SKEW_MS..=cfg.reconcile_ms.min(10000)).contains(&(ob.now - state.time))
+            && if buy {
+                db::flag(c, "funds_ready")? && !db::pending(c, None)? && state.orders_clear
+            } else {
+                // Protective exits must not be blocked by an unrelated manual order or another market's order.
+                !db::pending(c, Some(&i.market))?
+            };
         if !can_act {
             return Ok(false);
         }
@@ -216,13 +220,23 @@ impl Exchange {
         };
         let portfolio = Portfolio::load(c, cfg, ob.now)?;
         if plan.buy {
-            if state.cash < plan.maker
-                || state.allowance < plan.maker
+            // Predict v2 holds `makerAmount + getPredictMaxFee(...)` on BUY creation.
+            let max_fee = if market.protocol == crate::protocol::Protocol::Predict {
+                crate::protocol::predict_max_fee(market, plan.maker, plan.taker)?
+            } else {
+                ZERO
+            };
+            let required_cash = plan.maker.plus(max_fee)?;
+            if state.cash < required_cash
+                || state.allowance < required_cash
                 || !state.can_sell
-                || !portfolio.can_open(&Risk::load(c, cfg)?, &i.market, i.requested)?
+                || portfolio
+                    .check_open_with_fee(c, &Risk::load(c, cfg)?, &i.market, i.requested, max_fee)?
+                    .is_some()
             {
                 return Ok(false);
             }
+            i.fee_hold = max_fee;
         } else {
             let available = if i.dir == crate::protocol::Direction::U {
                 state.up
@@ -251,7 +265,10 @@ impl Exchange {
         i.hash = plan.hash()?;
         i.expected.qty = plan.amount;
         i.expected.avg = plan.price;
-        i.shares = plan.buy.then(|| (plan.taker, plan.most()));
+        i.fee_in_cash = market.protocol == crate::protocol::Protocol::Predict || !plan.buy;
+        i.shares = plan
+            .buy
+            .then(|| (plan.taker, plan.max_shares(market.tick())));
         i.slippage = plan.price.diff(i.vwap);
         if !i.reserve(c)? {
             return Ok(false);
@@ -308,21 +325,26 @@ impl Exchange {
     async fn events(&self, net: &Network) -> Result<()> {
         let mut n = 0;
         loop {
-            let result = self.event_session(net).await;
-            net.db
-                .atomic(|c| db::put(c, "wallet_ready", &false))
-                .await?;
-            if let Err(e) = result {
-                net.health_of("执行钱包 WS", Err(format!("{e:#}"))).await?;
-                backoff(&mut n).await;
-            } else {
-                n = 0
+            match self.event_session(net).await {
+                Ok(()) => {
+                    // Planned token rotation (44 s before expiry): reconnect seamlessly without
+                    // dropping `wallet_ready` unless the reconnect itself fails.
+                    n = 0;
+                }
+                Err(e) => {
+                    net.db
+                        .atomic(|c| db::put(c, "wallet_ready", &false))
+                        .await?;
+                    net.health_of("执行钱包 WS", Err(format!("{e:#}"))).await?;
+                    backoff(&mut n).await;
+                }
             }
         }
     }
     async fn run(&self, net: &Network) -> Result<()> {
         self.verify_owner(&net.http).await?;
         let wallet = self.api.signer.wallet.clone();
+        let owner = self.api.signer.owner.clone();
         net.db
             .atomic(move |c| {
                 ensure!(
@@ -330,6 +352,7 @@ impl Exchange {
                     "实盘数据库绑定了其他执行地址"
                 );
                 db::put(c, "executor", &wallet)?;
+                db::put(c, "signer_owner", &owner)?;
                 db::put(c, "funds_ready", &false)?;
                 db::put(c, "wallet_ready", &false)?;
                 db::put(c, "live", &true)?;

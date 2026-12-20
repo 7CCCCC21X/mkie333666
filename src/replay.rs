@@ -68,15 +68,26 @@ impl Simulation {
             exchange: sample.exchange,
             precision: self.precision,
             fee_rate_bps: self.fee_rate_bps,
+            maker_fee_bps: 0,
             fee_exponent: self.fee_exponent,
             min_qty: self.min_qty,
             min_value: self.min_value,
             is_neg_risk: false,
             is_yield_bearing: false,
+            protocol: crate::protocol::Protocol::Legacy,
             valid_until: sample.end_time_unix_sec * 1000,
         };
         m.validate()?;
         Ok(m)
+    }
+    pub fn yes_bid(&self) -> Amount {
+        self.yes_bid
+    }
+    pub fn yes_ask(&self) -> Amount {
+        self.yes_ask
+    }
+    pub fn depth(&self) -> Amount {
+        self.depth
     }
     fn book(&self, time: i64) -> Book {
         Book {

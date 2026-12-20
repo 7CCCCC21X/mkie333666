@@ -1,15 +1,20 @@
 //! Durable dispatch and hash-based reconciliation. A successful POST is never a fill.
-use super::{Exchange, Submission, signing::size_step, venue::NotSent};
+use super::{
+    Exchange, State, Submission,
+    signing::size_step,
+    venue::{CancelOutcome, NotSent},
+};
 use crate::{
-    config::Config,
+    config::{Config, PREDICT_EXCHANGE},
     db, follow,
     net::{Network, chain::Head},
     orders::{self, Intent, Portfolio, Receipt, Status},
-    protocol::{FILLED, Log, Side, scalar, topic_address},
+    protocol::{FILLED, Log, ORDERS_MATCHED, Protocol, Side, scalar, topic_address},
     units::*,
 };
 use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
+use ethnum::U256;
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -75,80 +80,119 @@ fn allowed(c: &Connection, i: &Intent, sub: &Submission, t: i64) -> Result<bool>
         && (!sub.plan.buy || !db::flag(c, "pause")?))
 }
 
-fn claim(c: &Connection, cfg: &Config, time: i64) -> Result<Option<Job>> {
+fn funds_ok_for(
+    c: &Connection,
+    cfg: &Config,
+    i: &Intent,
+    sub: &Submission,
+    t: i64,
+) -> Result<bool> {
+    if db::flag(c, "funds_ready")? {
+        return Ok(true);
+    }
+    // A protective SELL exit must not be blocked merely because an unrelated manual order
+    // set `orders_clear = false`. Require a fresh, sell-approved snapshot with enough shares.
+    if !sub.plan.buy
+        && let Some(state) = db::get::<State>(c, &format!("funds:{}", i.market))?
+    {
+        let fresh = (-CLOCK_SKEW_MS..=cfg.reconcile_ms.min(10_000)).contains(&(t - state.time));
+        let available = match i.dir {
+            crate::protocol::Direction::U => state.up,
+            crate::protocol::Direction::D => state.down,
+        };
+        return Ok(fresh && state.can_sell && available >= sub.plan.amount);
+    }
+    Ok(false)
+}
+
+fn claim_all(c: &Connection, cfg: &Config, time: i64) -> Result<Vec<Job>> {
     // Polled every few seconds. A plain `ORDER BY rowid` makes SQLite walk the whole
     // table in that order. The plus sign lets it read the partial index, which holds
-    // only the few unresolved orders, and sort those. The oldest one still wins.
-    let Some(hash) = c
-        .prepare_cached(
-            "SELECT hash FROM intents WHERE status IN ('UNKNOWN','PENDING') ORDER BY +rowid LIMIT 1",
-        )?
-        .query_row([], |r| r.get::<_, String>(0))
-        .optional()?
-    else {
-        return Ok(None);
-    };
-    let intent = Intent::by_hash(c, &hash)?.context("订单不存在")?;
-    let sub = db::get::<Submission>(c, &format!("job:{hash}"))?.context("缺少订单意图")?;
-    sub.market.validate()?;
-    let p = &sub.plan;
-    let protected = if p.buy {
-        p.taker <= p.amount
-            && p.maker <= p.taker.cost(intent.limit)?
-            && p.maker >= sub.market.min_value
-    } else {
-        // A sell has no value minimum, only the size minimum checked below.
-        p.maker == p.amount && p.taker >= p.maker.ceil_ratio(intent.limit, ONE)?
-    };
-    ensure!(
-        protected
-            && p.price == intent.expected.avg
-            && p.price > ZERO
-            && p.price <= ONE
-            && p.amount >= sub.market.min_qty
-            && p.maker > ZERO
-            && p.taker > ZERO
-            && sub.plan.hash()? == hash
-            && sub.market.id == intent.market
-            && sub.market.exchange == sub.plan.exchange
-            && sub.market.tokens.get(&sub.plan.token) == Some(&intent.dir)
-            && sub.plan.buy == (intent.side == Side::Buy)
-            && sub.plan.amount == intent.expected.qty
-            && sub.plan.maker <= intent.requested
-            && sub.plan.fee_rate_bps == sub.market.fee_rate_bps
-            && db::get::<String>(c, "executor")?.as_deref() == Some(&sub.plan.wallet),
-        "持久化订单与授权不匹配"
-    );
-    // The send marker is committed right before the request leaves, in the transaction
-    // that makes the last checks. An order without it was never sent, even if an error
-    // marked it unknown, so it can be voided. Claiming it writes nothing.
-    let send = sub.attempted.is_none();
-    if send
-        && (intent.status != Status::Pending
-            || !allowed(c, &intent, &sub, time)?
-            || !db::flag(c, "funds_ready")?)
-    {
-        orders::reconcile(c, cfg, &hash, Status::Cancelled, Receipt::default(), time)?;
-        let leader = crate::monitor::display_name(c, &intent.leader)?;
-        let action = if p.buy { "未买上，" } else { "" };
-        db::pause(
-            c,
-            &hash,
-            &format!(
-                "市场 {} · 跟随 {leader} · {}{} · {action}保护状态变化或信号已过期，提交前已作废",
-                intent.market,
-                intent.side.cn(),
-                intent.dir.cn()
-            ),
-        )?;
-        return Ok(None);
+    // only the few unresolved orders, and sort those.
+    let mut stmt = c.prepare_cached(
+        "SELECT hash FROM intents WHERE status IN ('UNKNOWN','PENDING') ORDER BY +rowid",
+    )?;
+    let hashes: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut jobs = Vec::with_capacity(hashes.len());
+    for hash in hashes {
+        let intent = Intent::by_hash(c, &hash)?.context("订单不存在")?;
+        let sub = db::get::<Submission>(c, &format!("job:{hash}"))?.context("缺少订单意图")?;
+        sub.market.validate()?;
+        let p = &sub.plan;
+        let protected = if p.buy {
+            p.taker <= p.amount
+                && p.maker <= p.taker.cost(intent.limit)?
+                && p.maker >= sub.market.min_value
+        } else {
+            // A sell has no value minimum, only the size minimum checked below.
+            p.maker == p.amount && p.taker >= p.maker.ceil_ratio(intent.limit, ONE)?
+        };
+        ensure!(
+            protected
+                && p.price == intent.expected.avg
+                && p.price > ZERO
+                && p.price <= ONE
+                && p.amount >= sub.market.min_qty
+                && p.maker > ZERO
+                && p.taker > ZERO
+                && p.protocol == sub.market.protocol
+                && sub.plan.hash()? == hash
+                && sub.market.id == intent.market
+                && sub.market.exchange == sub.plan.exchange
+                && sub.market.tokens.get(&sub.plan.token) == Some(&intent.dir)
+                && sub.plan.buy == (intent.side == Side::Buy)
+                && sub.plan.amount == intent.expected.qty
+                && sub.plan.maker <= intent.requested
+                && sub.plan.fee_rate_bps == sub.market.fee_rate_bps
+                && db::get::<String>(c, "executor")?.as_deref() == Some(&sub.plan.wallet),
+            "持久化订单与授权不匹配"
+        );
+        // The send marker is committed right before the request leaves, in the transaction
+        // that makes the last checks. An order without it was never sent, even if an error
+        // marked it unknown, so it can be voided. Claiming it writes nothing.
+        let send = sub.attempted.is_none();
+        if send
+            && (intent.status != Status::Pending
+                || !allowed(c, &intent, &sub, time)?
+                || !funds_ok_for(c, cfg, &intent, &sub, time)?)
+        {
+            orders::reconcile(c, cfg, &hash, Status::Cancelled, Receipt::default(), time)?;
+            let leader = crate::monitor::display_name(c, &intent.leader)?;
+            let action = if p.buy { "未买上，" } else { "" };
+            db::pause(
+                c,
+                &hash,
+                &format!(
+                    "市场 {} · 跟随 {leader} · {}{} · {action}保护状态变化或信号已过期，提交前已作废",
+                    intent.market,
+                    intent.side.cn(),
+                    intent.dir.cn()
+                ),
+            )?;
+            continue;
+        }
+        jobs.push(Job {
+            hash,
+            submission: sub,
+            intent,
+            send,
+        });
     }
-    Ok(Some(Job {
-        hash,
-        submission: sub,
-        intent,
-        send,
-    }))
+    // Always dispatch protective SELL exits before BUYs or already-sent polls so a stuck
+    // `UNKNOWN` order on another market can never starve an urgent exit.
+    jobs.sort_by_key(|j| match (j.send, j.submission.plan.buy) {
+        (true, false) => 0u8,
+        (true, true) => 1u8,
+        (false, _) => 2u8,
+    });
+    Ok(jobs)
+}
+
+#[cfg(test)]
+fn claim(c: &Connection, cfg: &Config, time: i64) -> Result<Option<Job>> {
+    Ok(claim_all(c, cfg, time)?.into_iter().next())
 }
 
 /// Whether a failed step makes the order unknown, which stops opening until a person
@@ -163,38 +207,70 @@ fn gives_up(job: &Job, time: i64, reconcile_ms: i64) -> bool {
 }
 
 fn verify_lookup(status: &Value, job: &Job) -> Result<(String, Amount)> {
-    let d = &status["order"];
     let p = &job.submission.plan;
-    ensure!(
-        scalar(&d["hash"])?.eq_ignore_ascii_case(&job.hash)
-            && address(&scalar(&d["maker"])?)? == p.wallet
-            && address(&scalar(&d["signer"])?)? == p.wallet
-            && scalar(&d["tokenId"])? == p.token
-            && scalar(&status["marketId"])? == job.intent.market
-            && scalar(&d["makerAmount"])? == p.maker.0.to_string()
-            && scalar(&d["takerAmount"])? == p.taker.0.to_string()
-            && d["side"] == u8::from(!p.buy)
-            && status["strategy"] == "MARKET",
-        "订单查询与签名意图不符"
-    );
+    let max_qty = p.max_shares(job.submission.market.tick());
+    match p.protocol {
+        Protocol::Legacy => {
+            let d = &status["order"];
+            ensure!(
+                scalar(&d["hash"])?.eq_ignore_ascii_case(&job.hash)
+                    && address(&scalar(&d["maker"])?)? == p.wallet
+                    && address(&scalar(&d["signer"])?)? == p.wallet
+                    && scalar(&d["tokenId"])? == p.token
+                    && scalar(&status["marketId"])? == job.intent.market
+                    && scalar(&d["makerAmount"])? == p.maker.0.to_string()
+                    && scalar(&d["takerAmount"])? == p.taker.0.to_string()
+                    && d["side"] == u8::from(!p.buy)
+                    && status["strategy"] == "MARKET",
+                "订单查询与签名意图不符"
+            );
+        }
+        Protocol::Predict => {
+            let side_ok = match status["side"].as_str() {
+                Some("BID") => p.buy,
+                Some("ASK") => !p.buy,
+                _ => false,
+            };
+            let tif_ok = matches!(status["timeInForce"].as_str(), Some("FOK" | "IOC"));
+            ensure!(
+                scalar(&status["hash"])?.eq_ignore_ascii_case(&job.hash)
+                    && scalar(&status["positionId"])? == p.token
+                    && scalar(&status["marketId"])? == job.intent.market
+                    && side_ok
+                    && tif_ok,
+                "v2 订单查询与签名意图不符"
+            );
+        }
+    }
     let qty = Amount::from_wei(&scalar(&status["amountFilled"])?)?;
-    ensure!(qty <= p.most(), "查询份额大于签名目标");
+    ensure!(qty <= max_qty, "查询份额大于签名目标");
     Ok((scalar(&status["status"])?, qty))
 }
 fn fold(log: &Log, job: &Job, r: &mut Receipt) -> Result<()> {
-    let fill = log.decode(&job.submission.market)?;
-    ensure!(
-        fill.hash == job.hash
-            && fill.wallet == job.submission.plan.wallet
-            && fill.side == job.intent.side
-            && fill.dir == job.intent.dir
-            && fill.taker,
-        "本人成交证据不一致"
-    );
-    r.qty = r.qty.plus(fill.qty)?;
-    r.cash = r.cash.plus(fill.cash)?;
-    r.fee_asset = r.fee_asset.plus(fill.fee)?;
     let plan = &job.submission.plan;
+    let fills = if log.is_orders_matched() {
+        log.decode_all(&job.submission.market)?
+            .into_iter()
+            .filter(|f| f.hash == job.hash && f.wallet == plan.wallet)
+            .collect::<Vec<_>>()
+    } else {
+        vec![log.decode(&job.submission.market)?]
+    };
+    ensure!(!fills.is_empty(), "本人成交证据缺失");
+    for fill in fills {
+        // Accept both taker and maker fills of our cryptographically matched order hash:
+        // a resting or speed-bumped order filled mid-cancel may settle as maker on-chain.
+        ensure!(
+            fill.hash == job.hash
+                && fill.wallet == plan.wallet
+                && fill.side == job.intent.side
+                && fill.dir == job.intent.dir,
+            "本人成交证据不一致"
+        );
+        r.qty = r.qty.plus(fill.qty)?;
+        r.cash = r.cash.plus(fill.cash)?;
+        r.fee_asset = r.fee_asset.plus(fill.fee)?;
+    }
     // Bound both cumulative spending and exchange rate by the signed integers.
     if plan.buy {
         ensure!(
@@ -216,9 +292,9 @@ fn missed_exit(status: Status, requested: Amount, sent: Amount) -> bool {
     status != Status::Filled || requested.saturating_sub(sent).0 >= size_step(requested)
 }
 /// `expected` is the most the order may fill and `least` the signed minimum. A sell gives
-/// exactly its size. A buy spends its signed cost: the venue sizes it from that cost, a few
-/// wei over the built size, and when the book moved within the slippage it gets fewer
-/// shares, never fewer than the signed minimum. Either way it ends FILLED.
+/// exactly its size. A buy spends its signed cost: with price improvement it can receive
+/// more shares than planned (bounded by `max_shares`), and when the book moves within
+/// slippage it gets fewer shares, never fewer than the signed minimum.
 fn final_state(
     status: &str,
     remote: Amount,
@@ -265,19 +341,41 @@ impl Exchange {
         }
         let end = head.height.min(from + net.cfg.max_block_range);
         let last = net.http.header(end).await?;
-        let rows = net
-            .http
-            .logs(
-                from + 1,
-                end,
-                serde_json::json!(job.submission.plan.exchange),
-                serde_json::json!([
-                    *FILLED,
-                    job.hash,
-                    topic_address(&job.submission.plan.wallet)
-                ]),
-            )
-            .await?;
+        let rows = match job.submission.plan.protocol {
+            Protocol::Legacy => {
+                net.http
+                    .logs(
+                        from + 1,
+                        end,
+                        serde_json::json!(job.submission.plan.exchange),
+                        serde_json::json!([
+                            *FILLED,
+                            job.hash,
+                            topic_address(&job.submission.plan.wallet)
+                        ]),
+                    )
+                    .await?
+            }
+            Protocol::Predict => {
+                let all = net
+                    .http
+                    .logs(
+                        from + 1,
+                        end,
+                        serde_json::json!(PREDICT_EXCHANGE),
+                        serde_json::json!([*ORDERS_MATCHED]),
+                    )
+                    .await?;
+                all.into_iter()
+                    .filter(|l| {
+                        l.raw_orders_matched().is_ok_and(|raw| {
+                            raw.iter()
+                                .any(|r| r.0 == job.hash && r.1 == job.submission.plan.wallet)
+                        })
+                    })
+                    .collect()
+            }
+        };
         let mut logs = vec![];
         for mut l in rows {
             let (n, _) = l.order()?;
@@ -312,7 +410,7 @@ impl Exchange {
                     send: false,
                 };
                 for row in logs {
-                    if db::raw(c, "own", &row.id()?, now(), &row)? {
+                    if db::raw(c, "own", &format!("{}:{}", j.hash, row.id()?), now(), &row)? {
                         fold(&row, &j, &mut e.receipt)?;
                     }
                 }
@@ -364,26 +462,60 @@ impl Exchange {
         let Ok(levels) = book.levels(j.intent.dir, j.intent.side) else {
             return false;
         };
-        let mut left = p.amount;
-        for (price, size) in levels {
-            if !price.0.is_multiple_of(m.tick()) {
-                return false;
+        if p.buy {
+            // Exact integer sweep: spending up to `p.maker` across valid ask levels `<= limit`
+            // must yield at least the signed minimum `p.taker` shares.
+            let mut cash_left = U256::from(p.maker.0);
+            let mut shares = U256::ZERO;
+            let one = U256::from(SCALE);
+            let target = U256::from(p.taker.0);
+            for (price, size) in levels {
+                if !price.0.is_multiple_of(m.tick()) {
+                    return false;
+                }
+                if price > j.intent.limit {
+                    break;
+                }
+                let p_u = U256::from(price.0);
+                let max_at_level = (cash_left * one) / p_u;
+                let take = max_at_level.min(U256::from(size.0));
+                if take == U256::ZERO {
+                    break;
+                }
+                let cost = (take * p_u + one - U256::ONE) / one;
+                if cost > cash_left {
+                    break;
+                }
+                cash_left -= cost;
+                shares += take;
+                if shares >= target {
+                    return true;
+                }
             }
-            let within = if p.buy {
-                p.taker.cost(price).is_ok_and(|n| n <= p.maker) && price <= j.intent.limit
-            } else {
-                p.maker.ceil_ratio(price, ONE).is_ok_and(|n| n >= p.taker)
-                    && price >= j.intent.limit
-            };
-            if !within {
-                return false;
+            shares >= target
+        } else {
+            // Exact integer sweep: selling `p.maker` shares across valid bid levels `>= limit`
+            // must yield at least `p.taker` USDT.
+            let mut left = U256::from(p.maker.0);
+            let mut proceeds = U256::ZERO;
+            let one = U256::from(SCALE);
+            let min_usdt = U256::from(p.taker.0);
+            for (price, size) in levels {
+                if !price.0.is_multiple_of(m.tick()) {
+                    return false;
+                }
+                if price < j.intent.limit {
+                    break;
+                }
+                let take = left.min(U256::from(size.0));
+                proceeds += (take * U256::from(price.0)) / one;
+                left -= take;
+                if left == U256::ZERO {
+                    return proceeds >= min_usdt;
+                }
             }
-            left = left.saturating_sub(size);
-            if left == ZERO {
-                return true;
-            }
+            false
         }
-        false
     }
     async fn dispatch(&self, net: &Network, j: &Job) -> Result<()> {
         ensure!(j.send, "无发送资格");
@@ -403,7 +535,10 @@ impl Exchange {
                 if intent.status != Status::Pending || db::get::<i64>(c, &key)?.is_some() {
                     return Ok(false);
                 }
-                if !fresh || !allowed(c, &intent, &sub, t)? || !db::flag(c, "funds_ready")? {
+                if !fresh
+                    || !allowed(c, &intent, &sub, t)?
+                    || !funds_ok_for(c, &cfg, &intent, &sub, t)?
+                {
                     orders::reconcile(c, &cfg, &hash, Status::Cancelled, Receipt::default(), t)?;
                     db::pause(c, &hash, "签名前保护检查未通过，未提交订单")?;
                     return Ok(false);
@@ -422,7 +557,6 @@ impl Exchange {
         if !transmit {
             return Ok(());
         }
-        let hash = j.hash.clone();
         let started = Instant::now();
         let result = self
             .api
@@ -430,13 +564,17 @@ impl Exchange {
             .await;
         let elapsed = started.elapsed().as_micros() as i64;
         let locked = result.as_ref().ok().copied().flatten();
-        net.db
+        // Post-submit telemetry & removalLockedUntil update must never turn an accepted
+        // submission into Status::Unknown if SQLite briefly contends.
+        let hash_meta = j.hash.clone();
+        if let Err(e) = net
+            .db
             .atomic(move |c| {
                 c.execute(
                     "UPDATE decisions SET submit_us=? WHERE intent=?",
-                    params![elapsed, hash],
+                    params![elapsed, hash_meta],
                 )?;
-                let k = format!("job:{hash}");
+                let k = format!("job:{hash_meta}");
                 if let Some(until) = locked
                     && let Some(mut sub) = db::get::<Submission>(c, &k)?
                 {
@@ -445,7 +583,10 @@ impl Exchange {
                 }
                 Ok(())
             })
-            .await?;
+            .await
+        {
+            eprintln!("记录下单耗时或锁定期失败（订单已送达，继续核对）：{e:#}");
+        }
         if let Err(e) = &result {
             match e.downcast_ref::<NotSent>() {
                 Some(why) => self.not_sent(net, &j.hash, why.0).await?,
@@ -454,7 +595,7 @@ impl Exchange {
         }
         result.map(|_| ())
     }
-    /// Nothing of the order left this process, so the venue cannot hold or fill it.
+    /// Nothing of the order entered the matching engine, so the venue cannot hold or fill it.
     async fn not_sent(&self, net: &Network, h: &str, why: &'static str) -> Result<()> {
         let key = h.to_owned();
         let cfg = net.cfg.clone();
@@ -489,12 +630,18 @@ impl Exchange {
     }
     /// The venue gives no answer for this order: it never received it, dropped it without
     /// a record, or is down. The signed expiration bounds every fill on chain, so once the
-    /// canonical checkpoint lies past it, the chain logs are the complete receipt. Only an
-    /// order without any fill is settled this way. Anything else stays unknown.
+    /// canonical checkpoint lies past it, the confirmed chain logs are the complete receipt
+    /// for both zero-fill and partially/fully filled orders.
     async fn unanswered(&self, net: &Network, job: &Job, error: anyhow::Error) -> Result<()> {
         let r = self.evidence(net, job).await?;
         let hash = job.hash.clone();
         let expiration = job.submission.plan.expiration;
+        let expected = job.submission.plan.clone();
+        let least = if expected.buy {
+            expected.taker
+        } else {
+            expected.amount
+        };
         let cfg = net.cfg.clone();
         let settled = net
             .db
@@ -504,42 +651,62 @@ impl Exchange {
                     .and_then(|e| e.checkpoint)
                     .is_some_and(|h| h.time / 1000 > expiration + EXPIRY_MARGIN_S);
                 let current = Intent::by_hash(c, &hash)?.context("订单丢失")?;
-                if !past
-                    || r != Receipt::default()
-                    || !matches!(current.status, Status::Pending | Status::Unknown)
-                {
+                if !past || !matches!(current.status, Status::Pending | Status::Unknown) {
                     return Ok(false);
                 }
+                let final_status = if r.qty == ZERO {
+                    Status::Cancelled
+                } else if r.qty >= least {
+                    Status::Filled
+                } else {
+                    Status::PartialCancelled
+                };
                 let t = now();
-                orders::reconcile(c, &cfg, &hash, Status::Cancelled, r, t)?;
+                orders::reconcile(c, &cfg, &hash, final_status, r.clone(), t)?;
                 db::put(c, "funds_ready", &false)?;
-                if current.side == Side::Sell {
+                if current.side == Side::Sell
+                    && missed_exit(final_status, current.requested, expected.amount)
+                {
                     db::pause(
                         c,
                         &format!("dust:{hash}"),
-                        "退出订单未成交，已暂停开仓，请核对剩余持仓",
+                        "退出订单未全部成交，已暂停开仓，请核对剩余持仓",
                     )?;
                 }
                 let portfolio = Portfolio::load(c, &cfg, t)?;
                 let leader = crate::monitor::display_name(c, &current.leader)?;
-                let action = if current.side == Side::Buy {
-                    "未买上，"
-                } else {
-                    ""
-                };
-                db::emit(
-                    c,
-                    &format!("receipt:{hash}:expired"),
-                    "本人订单核对",
-                    t,
-                    &format!(
+                let body = if r.qty == ZERO {
+                    let action = if current.side == Side::Buy {
+                        "未买上，"
+                    } else {
+                        ""
+                    };
+                    format!(
                         "市场 {} · 跟随 {leader} · {}{} · {action}交易所查不到此订单，签名已过期且链上没有成交，已作废\n订单 {hash}\n{}",
                         current.market,
                         current.side.cn(),
                         current.dir.cn(),
                         portfolio.summary()
-                    ),
-                )?;
+                    )
+                } else {
+                    let label = status_cn(final_status, expected.buy);
+                    let fee_unit = if expected.buy && !current.fee_in_cash {
+                        "份"
+                    } else {
+                        "U"
+                    };
+                    format!(
+                        "市场 {} · 跟随 {leader} · {}{} · {label}（接口未响应，已按过期后链上确认日志入账）\n订单 {hash}\n累计 {} 份，{} U，费用 {} {fee_unit}\n{}",
+                        current.market,
+                        current.side.cn(),
+                        current.dir.cn(),
+                        r.qty,
+                        r.cash,
+                        r.fee_asset,
+                        portfolio.summary()
+                    )
+                };
+                db::emit(c, &format!("receipt:{hash}:expired"), "本人订单核对", t, &body)?;
                 Ok(true)
             })
             .await?;
@@ -550,7 +717,11 @@ impl Exchange {
         Ok(())
     }
     async fn poll(&self, net: &Network, job: &Job) -> Result<()> {
-        let lookup = match self.api.lookup(&job.hash).await {
+        let lookup = match self
+            .api
+            .lookup(job.submission.plan.protocol, &job.hash)
+            .await
+        {
             Ok(v) => v,
             Err(e) => return self.unanswered(net, job, e).await,
         };
@@ -565,7 +736,7 @@ impl Exchange {
         {
             // A resting MARKET is unexpected even while running. Never cancel unrelated orders.
             // Pause opening before attempting cancel, and only record cancel_requested once the
-            // venue accepts the cancel so a network error is retried on the next poll.
+            // venue confirms `Removed` or `Noop` (`Pending`/`Rejected` must be retried).
             let key = format!("job:{hash}");
             let need_cancel = net
                 .db
@@ -580,7 +751,7 @@ impl Exchange {
                 .await?;
             if need_cancel {
                 match self.api.cancel_owned(&job.submission.plan).await {
-                    Ok(()) => {
+                    Ok(CancelOutcome::Removed | CancelOutcome::Noop) => {
                         let key = format!("job:{hash}");
                         net.db
                             .atomic(move |c| {
@@ -594,9 +765,12 @@ impl Exchange {
                             })
                             .await?;
                     }
+                    Ok(CancelOutcome::Pending | CancelOutcome::Rejected) => {
+                        // Removal is still pending in the matching engine or rejected by removalLock:
+                        // keep cancel_requested=false so the next poll retries removal while still
+                        // reconciling any on-chain fills right now.
+                    }
                     Err(e) => {
-                        // Keep cancel_requested false so the next poll retries cancellation,
-                        // while still reconciling on-chain fills into the ledger right now.
                         cancel_err = Some(e);
                     }
                 }
@@ -605,7 +779,8 @@ impl Exchange {
         let r = self.evidence(net, job).await?;
         let p = &job.submission.plan;
         let least = if p.buy { p.taker } else { p.amount };
-        let mut result = final_state(&state, remote, r.qty, p.most(), least)?;
+        let max_qty = p.max_shares(job.submission.market.tick());
+        let mut result = final_state(&state, remote, r.qty, max_qty, least)?;
         let t = now();
         // A terminal response may arrive while the last fills are still awaiting
         // confirmations. Require the same status and quantity on a subsequent
@@ -661,9 +836,10 @@ impl Exchange {
             let portfolio=Portfolio::load(c,&cfg,t)?;
             let leader = crate::monitor::display_name(c, &current.leader)?;
             let label = status_cn(status, expected.buy);
+            let fee_unit = if expected.buy && !current.fee_in_cash { "份" } else { "U" };
             db::emit(c,&format!("receipt:{hash}:{status:?}:{}",r.qty.0),"本人订单核对",t,
-                &format!("市场 {} · 跟随 {leader} · {}{} · {label}\n订单 {hash}\n本次 {delta} 份，累计 {} 份，{} U，费用 {} {}\n{}",
-                    current.market,current.side.cn(),current.dir.cn(),r.qty,r.cash,r.fee_asset,if expected.buy{"份"}else{"U"},portfolio.summary()))?;
+                &format!("市场 {} · 跟随 {leader} · {}{} · {label}\n订单 {hash}\n本次 {delta} 份，累计 {} 份，{} U，费用 {} {fee_unit}\n{}",
+                    current.market,current.side.cn(),current.dir.cn(),r.qty,r.cash,r.fee_asset,portfolio.summary()))?;
             Ok(!matches!(status,Status::Pending|Status::Unknown))
         }).await?;
         if terminal {
@@ -679,7 +855,7 @@ impl Exchange {
             let cfg = Arc::clone(&net.cfg);
             // Most 2s ticks find nothing open. Check the partial index read-only before taking
             // an IMMEDIATE write lock on the priority lane.
-            let job = net
+            let jobs = net
                 .db
                 .urgent_run(move |c| {
                     let has_open: bool = c
@@ -688,21 +864,27 @@ impl Exchange {
                         )?
                         .query_row([], |r| r.get(0))?;
                     if !has_open {
-                        return Ok(None);
+                        return Ok(Vec::new());
                     }
-                    db::write(c, |tx| claim(tx, &cfg, now()))
+                    db::write(c, |tx| claim_all(tx, &cfg, now()))
                 })
                 .await?;
-            if let Some(j) = job {
-                let result = if j.send {
-                    self.dispatch(net, &j).await
-                } else {
-                    self.poll(net, &j).await
-                };
-                if result.is_err() && gives_up(&j, now(), net.cfg.reconcile_ms) {
-                    self.unknown(net, &j.hash).await?;
+            if !jobs.is_empty() {
+                let mut all_ok = true;
+                for j in jobs {
+                    let result = if j.send {
+                        self.dispatch(net, &j).await
+                    } else {
+                        self.poll(net, &j).await
+                    };
+                    if result.is_err() {
+                        all_ok = false;
+                        if gives_up(&j, now(), net.cfg.reconcile_ms) {
+                            self.unknown(net, &j.hash).await?;
+                        }
+                    }
                 }
-                net.health("本人订单检查", result.is_ok()).await?;
+                net.health("本人订单检查", all_ok).await?;
                 tokio::select! {_=self.wake.notified()=>{},_=sleep(Duration::from_millis(net.cfg.poll_ms))=>{}}
             } else {
                 tokio::select! {_=self.wake.notified()=>{},_=sleep(Duration::from_secs(2))=>{}}

@@ -81,6 +81,17 @@ if [[ -n $old ]]; then systemctl stop predict-paper.service; fi
 switch_to "$next"
 if systemctl start predict-paper.service && healthy; then
   if [[ -n $old && $next != "$old" ]]; then ln -sfn "$old" "$root/previous"; fi
+  # Keep current, previous, and the newest 5 release directories so disk use stays bounded.
+  cur_real=$(readlink -f "$root/current" || true)
+  prev_real=$(readlink -f "$root/previous" || true)
+  kept=0
+  while IFS= read -r rel; do
+    [[ -n $rel ]] || continue
+    rel_real=$(readlink -f "$rel" || true)
+    if [[ $rel_real == "$cur_real" || $rel_real == "$prev_real" ]]; then continue; fi
+    kept=$((kept + 1))
+    if [[ $kept -gt 5 ]]; then rm -rf -- "$rel"; fi
+  done < <(find "$root/releases" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' | sort -rn | cut -d' ' -f2-)
   echo "已验证模拟服务，版本 ${next##*/}"
   exit 0
 fi

@@ -58,6 +58,8 @@ fn order(
         slippage: String::new(),
         expected: Quote::default(),
         shares: None,
+        fee_in_cash: side == Side::Sell,
+        fee_hold: ZERO,
         status: serde_json::from_value(json!(status))?,
         filled: Receipt {
             cash: a(cash),
@@ -639,6 +641,8 @@ fn missed_buys_appear_in_review_page_and_console_view() -> Result<()> {
         slippage: String::new(),
         expected: Quote::default(),
         shares: None,
+        fee_in_cash: false,
+        fee_hold: ZERO,
         status: crate::orders::Status::Cancelled,
         filled: Receipt::default(),
     };
@@ -1187,11 +1191,13 @@ fn live_return_pct_is_invariant_before_and_after_redemption_and_now_lines_check_
         exchange: "0x0".into(),
         precision: 3,
         fee_rate_bps: 0,
+        maker_fee_bps: 0,
         fee_exponent: 0,
         min_qty: MIN_SHARES,
         min_value: ONE,
         is_neg_risk: false,
         is_yield_bearing: false,
+        protocol: crate::protocol::Protocol::Legacy,
         valid_until: T,
     };
     crate::orders::settle(&c, &cfg, &m9100, U, T)?;
@@ -1358,11 +1364,13 @@ fn live_return_pct_handles_pre_settle_and_multi_market_redemptions_plus_missed_a
         exchange: "0x0".into(),
         precision: 3,
         fee_rate_bps: 0,
+        maker_fee_bps: 0,
         fee_exponent: 0,
         min_qty: MIN_SHARES,
         min_value: ONE,
         is_neg_risk: false,
         is_yield_bearing: false,
+        protocol: crate::protocol::Protocol::Legacy,
         valid_until: end,
     };
     let book_buy = |id: &str, seq: u32, cost: &str, qty: &str, at: i64| -> Result<()> {
@@ -1376,6 +1384,7 @@ fn live_return_pct_handles_pre_settle_and_multi_market_redemptions_plus_missed_a
             cash: a(cost),
             qty: a(qty),
             fee: ZERO,
+            fee_in_cash: false,
             taker: true,
             block: seq as u64,
             index: 0,
@@ -1446,6 +1455,7 @@ fn live_return_pct_handles_pre_settle_and_multi_market_redemptions_plus_missed_a
         cash: a("35"),
         qty: a("50"),
         fee: ZERO,
+        fee_in_cash: true,
         taker: true,
         block: 4,
         index: 0,

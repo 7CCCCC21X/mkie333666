@@ -11,7 +11,7 @@ bash google-cloud.sh ACTION --project PROJECT_ID [--zone asia-southeast1-b] [--n
   check       只读检查项目、账号、计费及已启用 API
   create      新建专用网络、IAP 规则、收费虚拟机和持久磁盘，随后安装
   deploy      在指定的现有虚拟机上安装或升级，不创建虚拟机
-  status | health | logs | watch | balances | alerts | replay | compare | tg-test | tg-chats
+  status | health | logs | report | decisions | orders | review | quality | backup | watch | balances | alerts | replay | compare | tg-test | tg-chats
   latency     在虚拟机上测速约 1 分钟：出块到下单各阶段耗时，结果存入账本供网页“测速”页复盘
   start | stop | restart | pause | resume | emergency | rollback | shell
   web         经 IAP 隧道把虚拟机上的网页控制台转到本机 http://127.0.0.1:8787
@@ -38,7 +38,7 @@ while (($#)); do
 done
 case "$action" in
   help|--help|-h) usage; exit 0 ;;
-  plan|check|create|deploy|status|health|logs|watch|balances|alerts|replay|compare|tg-test|tg-chats|latency|start|stop|restart|pause|resume|emergency|rollback|shell|web|web-token) ;;
+  plan|check|create|deploy|status|health|logs|report|decisions|orders|review|quality|backup|watch|balances|alerts|replay|compare|tg-test|tg-chats|latency|start|stop|restart|pause|resume|emergency|rollback|shell|web|web-token) ;;
   *) usage >&2; exit 2 ;;
 esac
 [[ $project =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]] || die '请用 --project 指定 Google Cloud 项目 ID'
@@ -100,7 +100,9 @@ if [[ $action == web ]]; then
   # The forward listens on this computer's loopback only. The console stops with the session.
   echo '浏览器打开 http://127.0.0.1:8787 ，令牌用 web-token 操作查看。按 Ctrl+C 结束。'
   gc compute ssh "$instance" "${tunnel[@]}" --ssh-flag=-oConnectTimeout=15 \
-    --ssh-flag=-oExitOnForwardFailure=yes --ssh-flag=-L127.0.0.1:8787:127.0.0.1:8787 \
+    --ssh-flag=-oExitOnForwardFailure=yes --ssh-flag=-oServerAliveInterval=15 \
+    --ssh-flag=-oServerAliveCountMax=3 --ssh-flag=-oTCPKeepAlive=yes \
+    --ssh-flag=-L127.0.0.1:8787:127.0.0.1:8787 \
     --ssh-flag=-t --command='sudo -n /usr/local/sbin/predictctl web'
   exit 0
 fi
@@ -146,6 +148,6 @@ done
 stage=$(remote 'umask 077 && mktemp -d /tmp/predict-paper.XXXXXXXXXXXX')
 [[ $stage =~ ^/tmp/predict-paper\.[a-zA-Z0-9]{12}$ ]] || die '无法确认远端临时目录'
 gc compute scp "${tunnel[@]}" release.tar.gz "$instance:$stage/release.tar.gz"
-remote "set -eu; cd '$stage'; echo '$checksum  release.tar.gz' | sha256sum -c -; tar --no-same-owner -xzf release.tar.gz; sudo -n /bin/bash ./install.sh install; cd /tmp; rm -rf -- '$stage'"
+remote "set -eu; trap 'cd /tmp; rm -rf -- \"$stage\"' EXIT; cd '$stage'; echo '$checksum  release.tar.gz' | sha256sum -c -; tar --no-same-owner -xzf release.tar.gz; sudo -n /bin/bash ./install.sh install"
 remote "sudo -n /usr/local/sbin/predictctl health && sudo -n /usr/local/sbin/predictctl status"
 echo '部署及心跳校验完成。'

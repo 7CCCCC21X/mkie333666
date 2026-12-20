@@ -18,7 +18,17 @@ pub const EXCHANGES: [&str; 4] = [
     "0x6beb5a40c032afc305961162d8204cda16decfa5",
     "0x8a289d458f5a134ba40015085a8f50ffb681b41d",
 ];
-pub const EXCLUDED: [&str; 10] = [
+/// Predict protocol (v2) contracts on BNB Mainnet (chainId 56). Source: @predictdotfun/sdk src/predict/Constants.ts.
+pub const PREDICT_EXCHANGE: &str = "0x00000000009b45227835cf7dffe6385d4ee937cc";
+pub const PREDICT_POSITION: &str = "0x00000000000b18e1d8f3f0e671490cd0c727b19c";
+pub const PREDICT_GATEWAY: &str = "0x00000000002617c0f2effe3a27b1c482f9c41090";
+
+pub fn is_exchange(addr: &str) -> bool {
+    let lower = addr.to_ascii_lowercase();
+    EXCHANGES.contains(&lower.as_str()) || lower == PREDICT_EXCHANGE
+}
+
+pub const EXCLUDED: [&str; 13] = [
     "0x0000000000000000000000000000000000000000",
     "0x000000000000000000000000000000000000dead",
     USDT,
@@ -29,6 +39,9 @@ pub const EXCLUDED: [&str; 10] = [
     "0x22da1810b194ca018378464a58f6ac2b10c9d244",
     "0xbac849bb641841b44e965fb01a4bf5f074f84b4d",
     "0x845adb2c711129d4f3966735ed98a9f09fc4ce57",
+    PREDICT_EXCHANGE,
+    PREDICT_POSITION,
+    PREDICT_GATEWAY,
 ];
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

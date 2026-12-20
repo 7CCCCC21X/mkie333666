@@ -1881,6 +1881,8 @@ mod tests {
             slippage: "0".into(),
             expected: Quote::default(),
             shares: None,
+            fee_in_cash: side == Side::Sell,
+            fee_hold: ZERO,
             status,
             filled: Receipt {
                 cash: a(cash),

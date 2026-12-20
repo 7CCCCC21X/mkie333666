@@ -64,13 +64,13 @@ const TOKEN_FILE_LIMIT: u64 = 4096;
 /// Further connections are closed at once rather than queued.
 const CONNECTIONS: usize = 32;
 /// Also how long an idle kept-alive connection stays open.
-const HEADER_TIMEOUT: Duration = Duration::from_secs(15);
+const HEADER_TIMEOUT: Duration = Duration::from_secs(20);
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 const BODY_LIMIT: usize = 1024;
 /// A follow change lists up to `follow::MOST_ITEMS` addresses, each with a name.
 const FOLLOW_LIMIT: usize = 16 * 1024;
-/// A connection is asked to close after this long. The browser simply opens a new one.
-const LIFETIME: Duration = Duration::from_secs(120);
+/// A connection is asked to close after this long. Longer than 2m avoids churn under Cloud Shell's proxy.
+const LIFETIME: Duration = Duration::from_secs(300);
 const DRAIN: Duration = Duration::from_secs(5);
 /// A wrong token waits this long for its answer, which slows down guessing.
 const DENIED: Duration = Duration::from_secs(1);
@@ -97,19 +97,44 @@ fn token_from(given: Option<String>, dir: &Path) -> Result<(String, Option<PathB
         return Ok((token, None));
     }
     let path = dir.join(TOKEN_FILE);
+    if path.exists() {
+        let token = read_token(&path)?;
+        check_token(&token, &path.display().to_string())
+            .map_err(|e| e.context("删除该文件后重新启动会生成新令牌"))?;
+        return Ok((token, Some(path)));
+    }
     let mut seed = [0u8; 32];
     getrandom::getrandom(&mut seed).map_err(|_| anyhow::anyhow!("安全随机源不可用"))?;
     let token = URL_SAFE_NO_PAD.encode(seed);
+    let mut nonce = [0u8; 8];
+    getrandom::getrandom(&mut nonce).map_err(|_| anyhow::anyhow!("安全随机源不可用"))?;
+    // Write to a 0600 temp file with an independent random suffix, fsync, and publish atomically
+    // with `hard_link` so a crash never leaves a partial `web-token` and concurrent starts never overwrite.
+    let tmp = dir.join(format!(
+        ".{TOKEN_FILE}.tmp.{}.{}",
+        std::process::id(),
+        URL_SAFE_NO_PAD.encode(nonce)
+    ));
     let mut options = fs::File::options();
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    match options.open(&path) {
-        Ok(mut file) => {
-            file.write_all(format!("{token}\n").as_bytes())?;
-            file.sync_all()?;
-            Ok((token, Some(path)))
-        }
+    let write_res = (|| -> Result<()> {
+        let mut file = options
+            .open(&tmp)
+            .with_context(|| format!("无法创建 {}", path.display()))?;
+        file.write_all(format!("{token}\n").as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let link_res = fs::hard_link(&tmp, &path);
+    let _ = fs::remove_file(&tmp);
+    match link_res {
+        Ok(()) => Ok((token, Some(path))),
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {
             let token = read_token(&path)?;
             check_token(&token, &path.display().to_string())
@@ -218,6 +243,7 @@ enum View {
     Alerts,
     Watch,
     Latency,
+    Quality,
     /// A Beijing day, today when none is given.
     Review(Option<i64>),
 }
@@ -306,6 +332,7 @@ pub struct App {
     writer: Mutex<Connection>,
     review_cache: Mutex<Option<ReviewCache>>,
     perf_cache: Mutex<Option<PerfCache>>,
+    quality_cache: Mutex<Option<PerfCache>>,
 }
 impl App {
     pub fn new(
@@ -341,6 +368,7 @@ impl App {
             writer: Mutex::new(writer),
             review_cache: Mutex::new(None),
             perf_cache: Mutex::new(None),
+            quality_cache: Mutex::new(None),
         }))
     }
     fn clear_caches(&self) {
@@ -350,6 +378,10 @@ impl App {
             .unwrap_or_else(PoisonError::into_inner) = None;
         *self
             .perf_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        *self
+            .quality_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
     }
@@ -465,6 +497,7 @@ impl App {
             "/api/alerts" => View::Alerts,
             "/api/watch" => View::Watch,
             "/api/latency" => View::Latency,
+            "/api/quality" => View::Quality,
             "/api/review" => match review_day(req.uri().query()) {
                 Ok(day) => View::Review(day),
                 Err(reply) => return Ok(reply),
@@ -554,6 +587,35 @@ impl App {
                 View::Alerts => report::alerts(&c, ALERTS),
                 View::Watch => report::watch(&c, &app.cfg, &app.w),
                 View::Latency => report::latency(&c, &app.w, LATENCY_RUNS, DECISIONS),
+                View::Quality => {
+                    let t = now();
+                    let today = crate::units::beijing_day(t);
+                    let bucket = t.div_euclid(WINDOW_BUCKET_MS);
+                    let stamp = review::StatsStamp::load(&c)?;
+                    {
+                        let guard = app
+                            .quality_cache
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        if let Some(hit) = guard.as_ref()
+                            && hit.today == today
+                            && hit.minute_bucket == bucket
+                            && hit.stamp == stamp
+                        {
+                            return Ok(hit.value.clone());
+                        }
+                    }
+                    let computed = review::quality_report(&c, &app.cfg, &app.w, t)?;
+                    *app.quality_cache
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(PerfCache {
+                        today,
+                        minute_bucket: bucket,
+                        stamp,
+                        value: computed.clone(),
+                    });
+                    Ok(computed)
+                }
                 View::Review(day) => {
                     let t = now();
                     let today = crate::units::beijing_day(t);
@@ -933,8 +995,8 @@ pub async fn serve(
     let mut http = http1::Builder::new();
     http.timer(TokioTimer::new())
         .header_read_timeout(HEADER_TIMEOUT)
-        .max_buf_size(16 * 1024)
-        .max_headers(48);
+        .max_buf_size(64 * 1024)
+        .max_headers(96);
     tokio::pin!(stop);
     loop {
         let stream = tokio::select! {

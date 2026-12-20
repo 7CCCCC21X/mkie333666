@@ -47,6 +47,7 @@ pub struct ReadClients {
     rpc: Arc<[Node]>,
     rpc_in_use: Arc<AtomicUsize>,
     api: Url,
+    api_v2: Url,
     /// Tried in turn: a WebSocket session that fails moves on to the next node.
     pub(crate) bsc_ws: Arc<[Url]>,
     pub(crate) predict_ws: Url,
@@ -68,6 +69,16 @@ fn builder() -> reqwest::ClientBuilder {
 }
 pub fn client() -> Result<Client> {
     Ok(builder().http1_only().build()?)
+}
+/// Shared HTTP/1.1 client for WebSocket upgrades so reconnects reuse the TLS root store
+/// and DNS/session cache instead of rebuilding a fresh reqwest::Client every time.
+pub fn ws_client() -> Result<Client> {
+    static WS_CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
+    if let Some(c) = WS_CLIENT.get() {
+        return Ok(c.clone());
+    }
+    let built = client()?;
+    Ok(WS_CLIENT.get_or_init(|| built).clone())
 }
 /// The client for the trading API: HTTP/2 when the server offers it over TLS. Then one
 /// connection carries an order next to the wallet checks that keep it open, and an
@@ -127,13 +138,13 @@ async fn throttle(next: &AtomicI64) {
 }
 fn backoff(res: &Response, next: &AtomicI64) {
     let num = |name: &str| res.headers().get(name)?.to_str().ok()?.parse::<i64>().ok();
-    if res.status().as_u16() == 429
-        || num("x-ratelimit-remaining") == Some(0)
-        || res.headers().contains_key(RETRY_AFTER)
-    {
+    let remaining_zero =
+        num("x-ratelimit-remaining") == Some(0) || num("ratelimit-remaining") == Some(0);
+    if res.status().as_u16() == 429 || remaining_zero || res.headers().contains_key(RETRY_AFTER) {
         let delay = num("retry-after").unwrap_or(2).clamp(1, 3600) * 1000;
         let time = now();
-        let reset = match num("x-ratelimit-reset") {
+        let reset_val = num("x-ratelimit-reset").or_else(|| num("ratelimit-reset"));
+        let reset = match reset_val {
             Some(n) if n > 1_000_000_000_000 => n,
             Some(n) if n > 1_000_000_000 => n.saturating_mul(1000),
             Some(n) => time.saturating_add(n.saturating_mul(1000)),
@@ -199,6 +210,7 @@ impl ReadClients {
                 .collect(),
             rpc_in_use: Arc::default(),
             api: "https://api.predict.fun/v1/".parse()?,
+            api_v2: "https://api.predict.fun/v2/".parse()?,
             bsc_ws: bsc_ws.into(),
             predict_ws: "wss://ws.predict.fun/ws".parse()?,
             key,
@@ -222,9 +234,11 @@ impl ReadClients {
             "仅限回环测试"
         );
         let api = rpc[0].join("v1/")?;
+        let api_v2 = rpc[0].join("v2/")?;
         let predict_ws = ws[0].clone();
         let mut c = Self::new(rpc, ws, Some(HeaderValue::from_static("local-only")))?;
         c.api = api;
+        c.api_v2 = api_v2;
         c.predict_ws = predict_ws;
         Ok(c)
     }
@@ -515,6 +529,17 @@ impl ReadClients {
         Ok((!result.is_null()).then_some(result))
     }
     pub async fn get(&self, path: &str, params: &[(&str, String)]) -> Result<Option<Value>> {
+        self.get_from(&self.api, path, params).await
+    }
+    pub async fn get_v2(&self, path: &str, params: &[(&str, String)]) -> Result<Option<Value>> {
+        self.get_from(&self.api_v2, path, params).await
+    }
+    async fn get_from(
+        &self,
+        base: &Url,
+        path: &str,
+        params: &[(&str, String)],
+    ) -> Result<Option<Value>> {
         // Series slugs have hyphens. No dots, so a path cannot climb out of the API root.
         ensure!(
             path.bytes()
@@ -526,7 +551,7 @@ impl ReadClients {
         throttle(&self.next_rest).await;
         let res = self
             .client
-            .get(self.api.join(path)?)
+            .get(base.join(path)?)
             .query(params)
             .header("x-api-key", key.clone())
             .send()

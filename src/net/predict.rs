@@ -95,6 +95,16 @@ const MAX_SERIES: usize = 4;
 fn present<'a>(v: &'a Value, name: &str) -> Option<&'a Value> {
     v.get(name).filter(|x| !x.is_null())
 }
+fn parse_protocol(v: &Value) -> Result<Option<crate::protocol::Protocol>> {
+    let Some(raw) = present(v, "protocol") else {
+        return Ok(None);
+    };
+    match raw.as_str().map(str::to_ascii_uppercase).as_deref() {
+        Some("LEGACY") => Ok(Some(crate::protocol::Protocol::Legacy)),
+        Some("PREDICT") => Ok(Some(crate::protocol::Protocol::Predict)),
+        _ => bail!("未知交易协议类型"),
+    }
+}
 fn parameters(info: &Value, mut market: Market, ttl: i64) -> Result<Market> {
     if let Some(variant) = present(info, "marketVariant") {
         ensure!(variant == "CRYPTO_UP_DOWN", "市场类型冲突");
@@ -105,15 +115,20 @@ fn parameters(info: &Value, mut market: Market, ttl: i64) -> Result<Market> {
             "行情标的不符"
         );
     }
+    if let Some(proto) = parse_protocol(info)? {
+        ensure!(proto == market.protocol, "市场交易协议发生切换，需先核对");
+    }
     ensure!(
         scalar(&info["id"])? == market.id && outcome_map(info)? == market.tokens,
         "市场或结果映射冲突"
     );
-    ensure!(
-        info["isNegRisk"] == market.is_neg_risk
-            && info["isYieldBearing"] == market.is_yield_bearing,
-        "市场合约标志冲突"
-    );
+    if market.protocol == crate::protocol::Protocol::Legacy {
+        ensure!(
+            info["isNegRisk"] == market.is_neg_risk
+                && info["isYieldBearing"] == market.is_yield_bearing,
+            "市场合约标志冲突"
+        );
+    }
     if let Some(asset) = present(info, "asset") {
         ensure!(asset.as_str() == Some(market.asset.as_str()), "标的不符")
     }
@@ -125,6 +140,9 @@ fn parameters(info: &Value, mut market: Market, ttl: i64) -> Result<Market> {
     }
     market.precision = scalar(&info["decimalPrecision"])?.parse()?;
     market.fee_rate_bps = scalar(&info["feeRateBps"])?.parse()?;
+    if let Some(mfb) = present(info, "makerFeeBps") {
+        market.maker_fee_bps = scalar(mfb)?.parse()?;
+    }
     market.fee_exponent = scalar(&info["feeExponent"])?.parse()?;
     if let Ok(n) = field(info, &["minOrderSize", "minQuantity"]) {
         market.min_qty = scalar(n)?.parse::<Amount>()?.max(MIN_SHARES);
@@ -152,9 +170,23 @@ pub fn discover(info: &Value, cfg: &Config, t: i64) -> Result<Market> {
             && start <= t + cfg.seconds * 1000,
         "不是当前或下一期"
     );
-    let is_neg_risk = info["isNegRisk"].as_bool().context("缺少风险类型")?;
-    let is_yield_bearing = info["isYieldBearing"].as_bool().context("缺少收益类型")?;
-    let exchange = crate::config::EXCHANGES[is_yield_bearing as usize * 2 + is_neg_risk as usize];
+    let protocol = parse_protocol(info)?.unwrap_or(crate::protocol::Protocol::Legacy);
+    let (is_neg_risk, is_yield_bearing, exchange) = match protocol {
+        crate::protocol::Protocol::Legacy => {
+            let neg = info["isNegRisk"].as_bool().context("缺少风险类型")?;
+            let yb = info["isYieldBearing"].as_bool().context("缺少收益类型")?;
+            (
+                neg,
+                yb,
+                crate::config::EXCHANGES[yb as usize * 2 + neg as usize],
+            )
+        }
+        crate::protocol::Protocol::Predict => (
+            info["isNegRisk"].as_bool().unwrap_or(false),
+            info["isYieldBearing"].as_bool().unwrap_or(false),
+            crate::config::PREDICT_EXCHANGE,
+        ),
+    };
     let tokens = outcome_map(info)?;
     let market = Market {
         id: scalar(&info["id"])?,
@@ -166,11 +198,13 @@ pub fn discover(info: &Value, cfg: &Config, t: i64) -> Result<Market> {
         exchange: exchange.into(),
         precision: 0,
         fee_rate_bps: 0,
+        maker_fee_bps: 0,
         fee_exponent: 0,
         min_qty: MIN_SHARES,
         min_value: MIN_BUY,
         is_neg_risk,
         is_yield_bearing,
+        protocol,
         valid_until: 0,
     };
     parameters(info, market, 0)
@@ -244,10 +278,19 @@ pub(crate) fn round_markets(
     for row in round["markets"].as_array().context("场次缺少市场")? {
         ensure!(row.is_object(), "市场结构错误");
         let mut info = row.clone();
-        for name in ["startsAt", "endsAt", "marketVariant", "variantData"] {
+        for name in [
+            "startsAt",
+            "endsAt",
+            "marketVariant",
+            "variantData",
+            "protocol",
+        ] {
             if info[name].is_null() {
                 info[name] = round[name].clone();
             }
+        }
+        if let (Some(rp), Some(mp)) = (parse_protocol(round)?, parse_protocol(&info)?) {
+            ensure!(rp == mp, "场次与市场协议冲突");
         }
         for (k, names) in [
             ("startsAt", ["startTime", "startDate", "startsAt"]),
@@ -545,16 +588,28 @@ impl Network {
                     period(&self.cfg)
                 ))
             };
-            // Keep querying expired paper exposure until the venue gives an unambiguous result.
+            // Keep querying expired exposure (held positions OR unresolved in-flight orders)
+            // until the venue gives an unambiguous settlement result.
             let cfg = self.cfg.clone();
-            let open = self
+            let (open, pending_markets) = self
                 .db
-                .run(move |c| Ok(orders::Portfolio::load(c, &cfg, t)?.positions))
+                .run(move |c| {
+                    let pos = orders::Portfolio::load(c, &cfg, t)?.positions;
+                    let mut q = c.prepare_cached(
+                        "SELECT DISTINCT market FROM intents WHERE status IN ('UNKNOWN','PENDING')",
+                    )?;
+                    let pending = q
+                        .query_map([], |r| r.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+                    Ok((pos, pending))
+                })
                 .await?;
             {
                 let mut cache = self.cache.write().await;
                 cache.markets.retain(|id, m| {
-                    m.end > t - self.cfg.overlap_ms || open.get(id).is_some_and(|p| p.qty > ZERO)
+                    m.end > t - self.cfg.overlap_ms
+                        || open.get(id).is_some_and(|p| p.qty > ZERO)
+                        || pending_markets.contains(id)
                 });
                 let keys = cache.markets.keys().cloned().collect::<BTreeSet<_>>();
                 cache.tokens.retain(|_, id| keys.contains(id));
@@ -644,7 +699,18 @@ impl Network {
             if let Some(mid) = data.get("marketId") {
                 ensure!(scalar(mid)? == id, "订阅市场不符");
             }
-            self.snapshot_book(id, Book::parse(data)?).await?;
+            match Book::parse(data) {
+                Ok(parsed) => {
+                    self.snapshot_book(id, parsed).await?;
+                }
+                Err(e) => {
+                    // Drop a transiently crossed/malformed book frame for this market alone
+                    // instead of tearing down the whole WS session and clearing other markets.
+                    self.cache.write().await.books.remove(id);
+                    eprintln!("市场 {id} 跳过异常盘口帧：{e:#}");
+                    continue;
+                }
+            }
             if !ready {
                 ready = true;
                 self.health("Predict WS", true).await?;
@@ -868,15 +934,45 @@ impl Network {
         Ok(())
     }
     pub async fn review_loop(&self) -> Result<()> {
+        let mut failures = 0u32;
         loop {
-            let ok = self.review_once().await.is_ok();
-            self.health("账号复核", ok).await?;
-            sleep(Duration::from_millis(self.cfg.review_ms)).await
+            match self.review_once().await {
+                Ok(()) => {
+                    failures = 0;
+                    self.health("账号复核", true).await?;
+                    sleep(Duration::from_millis(self.cfg.review_ms)).await;
+                }
+                Err(e) => {
+                    self.health_of("账号复核", Err(format!("{e:#}"))).await?;
+                    backoff(&mut failures).await;
+                }
+            }
         }
     }
     /// Cursor first, timestamps only bound the overlap. The checkpoint advances
     /// only after a full successful scan. Exact-boundary records are replayed.
     pub async fn scan(&self, market: Option<&Market>, signer: Option<&str>) -> Result<()> {
+        match (market, signer) {
+            (Some(m), None) => {
+                let use_v2 = m.protocol == crate::protocol::Protocol::Predict;
+                self.scan_protocol(Some(m), None, use_v2).await
+            }
+            (None, Some(a)) => {
+                self.scan_protocol(None, Some(a), false).await?;
+                if self.cache.read().await.has_predict() {
+                    self.scan_protocol(None, Some(a), true).await?;
+                }
+                Ok(())
+            }
+            _ => bail!("成交查询需要唯一筛选条件"),
+        }
+    }
+    async fn scan_protocol(
+        &self,
+        market: Option<&Market>,
+        signer: Option<&str>,
+        use_v2: bool,
+    ) -> Result<()> {
         let (field_name, id) = match (market, signer) {
             (Some(m), None) => ("marketId", m.id.clone()),
             (None, Some(a)) => ("signerAddress", address(a)?),
@@ -884,7 +980,11 @@ impl Network {
         };
         let started = now();
         let target_set = self.cache.read().await.targets.clone();
-        let key = format!("cursor:{field_name}:{id}");
+        let key = if market.is_none() && use_v2 {
+            format!("cursor:v2:{field_name}:{id}")
+        } else {
+            format!("cursor:{field_name}:{id}")
+        };
         let lookup = key.clone();
         let from = self
             .db
@@ -895,11 +995,12 @@ impl Network {
         let mut seen = BTreeSet::new();
         let mut query = vec![(field_name, id.clone()), ("first", "100".to_string())];
         loop {
-            let page = self
-                .http
-                .get("orders/matches", &query)
-                .await?
-                .context("成交接口不可用")?;
+            let page = if use_v2 {
+                self.http.get_v2("orders/matches", &query).await?
+            } else {
+                self.http.get("orders/matches", &query).await?
+            }
+            .context("成交接口不可用")?;
             let rows = page["data"].as_array().context("成交分页格式错误")?;
             let mut all_old = !rows.is_empty();
             // One commit per page. Rows of the page before one that fails are kept, as
@@ -975,8 +1076,9 @@ impl Network {
                                 let matched = std::iter::once(&payload["taker"])
                                     .chain(payload["makers"].as_array().into_iter().flatten())
                                     .any(|x| {
-                                        x["signer"]
-                                            .as_str()
+                                        x.get("signer")
+                                            .or_else(|| x.get("maker"))
+                                            .and_then(Value::as_str)
                                             .is_some_and(|s| s.eq_ignore_ascii_case(&a))
                                     });
                                 if matched {
@@ -1022,7 +1124,14 @@ impl Network {
         loop {
             let t = now();
             let mut state = Ok(());
-            for m in self.relevant(t).await.iter().filter(|m| m.start <= t) {
+            // Pre-warm REST cursor up to 30 s before round start so the opening seconds of a
+            // new 5-minute market never fall back to history backfill.
+            for m in self
+                .relevant(t)
+                .await
+                .iter()
+                .filter(|m| m.start <= t + 30_000)
+            {
                 if let Err(e) = self.scan(Some(m), None).await {
                     state = Err(format!("市场 {}：{e:#}", m.id));
                     self.invalidate(&m.id).await?;

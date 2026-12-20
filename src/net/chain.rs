@@ -5,11 +5,13 @@ use super::{
     socket,
 };
 use crate::{
-    config::{EXCHANGES, USDT},
+    config::{EXCHANGES, PREDICT_EXCHANGE, USDT},
     db,
     engine::Observation,
     monitor::{Balances, Graph, Tracker},
-    protocol::{FILLED, Log, Side, TRANSFER, Transfer, scalar, topic_address},
+    protocol::{
+        FILLED, Log, ORDERS_MATCHED, Protocol, Side, TRANSFER, Transfer, scalar, topic_address,
+    },
     units::*,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -21,6 +23,8 @@ use std::{
     time::Duration,
 };
 use tokio::time::{MissedTickBehavior, interval, sleep, sleep_until};
+
+const MAX_INBOX_BACKLOG: usize = 8192;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Head {
@@ -99,18 +103,18 @@ pub(super) fn parse_header(r: &Value) -> Result<(Head, i64)> {
     };
     Ok((head, block_ms(r, time)))
 }
-/// The headers of a session's recent blocks, by height and hash: pushed by the
-/// WebSocket node, or fetched over HTTPS when a fill came before its push. Every fill of
-/// a block uses the one with its own block hash.
+/// The headers of recent blocks, by height and hash: pushed by any WebSocket node,
+/// or fetched over HTTPS when a fill came before its push. Every fill of a block uses
+/// the one with its own block hash.
 #[derive(Default)]
-struct Heads(BTreeMap<(u64, String), Announced>);
+pub(super) struct Heads(BTreeMap<(u64, String), Announced>);
 impl Heads {
     /// About two minutes of blocks. Only the newest few are ever looked up.
     const KEEP: usize = 256;
-    fn get(&self, n: u64, hash: &str) -> Option<Announced> {
+    pub(super) fn get(&self, n: u64, hash: &str) -> Option<Announced> {
         self.0.get(&(n, hash.to_owned())).cloned()
     }
-    fn keep(&mut self, block: Announced) {
+    pub(super) fn keep(&mut self, block: Announced) {
         self.0
             .insert((block.head.height, block.head.hash.clone()), block);
         while self.0.len() > Self::KEEP {
@@ -291,7 +295,7 @@ impl Network {
     }
     /// Re-query outgoing legs from newly seen addresses in the same range. A relay
     /// can forward in the very next log, before a new subscription would exist.
-    async fn range(&self, start: u64, end: u64, g: &Graph) -> Result<Vec<Log>> {
+    async fn range(&self, start: u64, end: u64, g: &Graph, has_predict: bool) -> Result<Vec<Log>> {
         let w = &self.watch;
         let tracker = Tracker::new(w, &self.cfg);
         let mut found = BTreeMap::new();
@@ -312,6 +316,30 @@ impl Network {
                     "节点返回无关成交"
                 );
                 found.insert(log.order()?, log);
+            }
+        }
+        if has_predict {
+            for log in self
+                .http
+                .logs(
+                    start,
+                    end,
+                    json!(PREDICT_EXCHANGE),
+                    json!([*ORDERS_MATCHED]),
+                )
+                .await?
+            {
+                ensure!(
+                    log.address.eq_ignore_ascii_case(PREDICT_EXCHANGE),
+                    "节点返回无关成交"
+                );
+                if log.removed {
+                    self.reorg().await?;
+                    bail!("日志与规范区块不符");
+                }
+                if log.all_owners()?.iter().any(|o| g.accounts.contains_key(o)) {
+                    found.insert(log.order()?, log);
+                }
             }
         }
         let mut frontier = g.addresses(w);
@@ -375,11 +403,17 @@ impl Network {
     }
     pub async fn sync_once(&self, range: u64) -> Result<bool> {
         let watch = self.watch.clone();
-        let (previous, g) = self
+        let (previous, g, has_provisional) = self
             .db
             .run(move |c| {
                 ensure!(!db::flag(c, "reorg")?, "链重组待复核");
-                Ok((db::get::<Head>(c, "head")?, Graph::load(c, &watch)?))
+                let has_prov: bool =
+                    c.query_row("SELECT EXISTS(SELECT 1 FROM provisional)", [], |r| r.get(0))?;
+                Ok((
+                    db::get::<Head>(c, "head")?,
+                    Graph::load(c, &watch)?,
+                    has_prov,
+                ))
             })
             .await?;
         let confirmed = self
@@ -403,8 +437,9 @@ impl Network {
             .as_ref()
             .map_or(confirmed, |p| (p.height + range).min(confirmed));
         let end = self.http.header(n).await?;
+        let has_predict = self.cache.read().await.has_predict() || has_provisional;
         let rows = if let Some(p) = &previous {
-            self.range(p.height + 1, n, &g).await?
+            self.range(p.height + 1, n, &g, has_predict).await?
         } else {
             Vec::new()
         };
@@ -416,8 +451,12 @@ impl Network {
         for log in rows {
             if !log.address.eq_ignore_ascii_case(USDT) {
                 let id = log.id()?;
-                if let (Ok((blk, _)), Ok(owner)) = (log.order(), log.owner()) {
-                    confirmed_fills.push((id.clone(), blk, owner));
+                if let (Ok((blk, _)), Ok(owners)) = (log.order(), log.all_owners()) {
+                    for owner in owners {
+                        if g.accounts.contains_key(&owner) {
+                            confirmed_fills.push((id.clone(), blk, owner));
+                        }
+                    }
                 }
                 verified_ids.insert((
                     id,
@@ -527,6 +566,41 @@ impl Network {
                     graph.snapshot(c, &settings, &v, n, end.time)?;
                 }
                 for log in order_logs {
+                    if log.is_orders_matched() {
+                        if log.raw_orders_matched().is_err() {
+                            db::pause(c, "event-version", "未知成交事件，暂停新开仓")?;
+                            db::raw(c, "unmapped", &log.id()?, now(), &log)?;
+                            continue;
+                        }
+                        let mut matched_any = false;
+                        for m in markets.values().filter(|m| m.protocol == Protocol::Predict) {
+                            let fills = log.decode_all(m)?;
+                            for fill in fills {
+                                if !graph.accounts.contains_key(&fill.wallet) {
+                                    continue;
+                                }
+                                matched_any = true;
+                                let t = now();
+                                engine.ingest_with_note(
+                                    c,
+                                    Observation {
+                                        fill: &fill,
+                                        market: m,
+                                        book: None,
+                                        observed: t,
+                                        now: t,
+                                        history: true,
+                                    },
+                                    &log,
+                                    Some("确认日志补录"),
+                                )?;
+                            }
+                        }
+                        if !matched_any {
+                            engine.unmapped(c, &log, now())?;
+                        }
+                        continue;
+                    }
                     let (asset, _) = match log.asset() {
                         Ok(a) => a,
                         Err(_) => {
@@ -632,49 +706,156 @@ impl Network {
             return Ok(());
         }
         let events = std::mem::take(pending);
-        let ids = events
+        let opt_ids = events
             .iter()
-            .filter_map(|(log, _)| log.id().ok())
+            .map(|(log, _)| log.id().ok())
             .collect::<Vec<_>>();
-        if events.len() == 1
-            && let Some(id) = ids.first()
-        {
-            if !self.ws_hub.claim_dispatched(id) {
-                return Ok(());
-            }
-            if let Err(e) = self.realtime(events).await {
-                self.ws_hub.unclaim_dispatched(id);
-                self.db
-                    .atomic(|c| db::pause(c, "decode", "成交无法安全解析，等待核对"))
-                    .await?;
-                return Err(e);
-            }
+        let claimed_idx = self.ws_hub.claim_batch(&opt_ids);
+        if claimed_idx.is_empty() {
             return Ok(());
         }
-        if self.ws_hub.all_dispatched(&ids) {
-            return Ok(());
-        }
-        if let Err(e) = self.realtime(events).await {
+        let claimed_ids = claimed_idx
+            .iter()
+            .filter_map(|&i| opt_ids[i].clone())
+            .collect::<Vec<_>>();
+        let mut owned = events.into_iter().map(Some).collect::<Vec<_>>();
+        let batch = claimed_idx
+            .into_iter()
+            .filter_map(|i| owned[i].take())
+            .collect::<Vec<_>>();
+        if let Err(e) = self.realtime(batch).await {
+            self.ws_hub.unclaim_batch(&claimed_ids);
             self.db
                 .atomic(|c| db::pause(c, "decode", "成交无法安全解析，等待核对"))
                 .await?;
             return Err(e);
         }
-        self.ws_hub.mark_dispatched_all(&ids);
         Ok(())
     }
     async fn realtime(&self, events: Vec<(Log, Seen)>) -> Result<()> {
-        let Some((log, _)) = events.first() else {
+        let Some((first_log, _)) = events.first() else {
             return Ok(());
         };
         // Handed to the writer. After a sell's collection window, or at once for a buy.
         let flushed = now();
-        let owner = log.owner()?;
+        if first_log.is_orders_matched() {
+            let cache = self.cache.read().await;
+            let targets = cache.targets.clone();
+            let predict_markets = cache
+                .markets
+                .values()
+                .filter(|m| m.protocol == Protocol::Predict)
+                .cloned()
+                .collect::<Vec<_>>();
+            let books = cache.books.clone();
+            let first_snapshot = cache.first_snapshot;
+            drop(cache);
+            let engine = self.engine.clone();
+            let can_trade = self.http.has_api();
+            return self
+                .db
+                .urgent(move |c| {
+                    let checkpoint = db::get::<Head>(c, "head")?.context("尚无基线")?;
+                    let mut items: Vec<(usize, crate::protocol::Fill, Log, Seen)> = Vec::new();
+                    let mut unmapped = Vec::new();
+                    for (log, seen) in events {
+                        let log_id = log.id()?;
+                        let mut matched = false;
+                        for (mi, m) in predict_markets.iter().enumerate() {
+                            for f in log.decode_all(m)? {
+                                if !targets.contains(&f.wallet) {
+                                    continue;
+                                }
+                                matched = true;
+                                if f.block <= checkpoint.height {
+                                    continue;
+                                }
+                                let block_hash = log
+                                    .block_hash
+                                    .as_deref()
+                                    .context("缺少区块哈希")?
+                                    .to_ascii_lowercase();
+                                ensure!(hex(&block_hash, 32), "非法区块哈希");
+                                c.prepare_cached(
+                                    "INSERT OR IGNORE INTO provisional VALUES(?,?,?)",
+                                )?
+                                .execute(rusqlite::params![&log_id, f.block as i64, block_hash])?;
+                                items.push((mi, f, log.clone(), seen));
+                            }
+                        }
+                        if !matched && log.all_owners()?.iter().any(|o| targets.contains(o)) {
+                            unmapped.push((log, seen.at));
+                        }
+                    }
+                    for (log, at) in unmapped {
+                        engine.unmapped(c, &log, at)?;
+                    }
+                    items.sort_by_key(|(_, f, _, _)| (f.block, f.index, f.sub_index()));
+                    let t = now();
+                    let recent =
+                        |ms: i64| (-CLOCK_SKEW_MS..=engine.cfg.reconcile_ms).contains(&(t - ms));
+                    let rpc_ok = db::get::<bool>(c, "health:BSC RPC")? == Some(true);
+                    let reorged = db::flag(c, "reorg")?;
+                    let mut timing =
+                        c.prepare_cached("INSERT OR IGNORE INTO timings VALUES(?,?,?,?)")?;
+                    for (mi, f, log, seen) in items {
+                        let m = &predict_markets[mi];
+                        if m.start <= first_snapshot {
+                            db::lock(c, &m.id, "首次启动时市场已开，目标初始仓位不完整")?;
+                        }
+                        timing.execute(rusqlite::params![
+                            &f.id,
+                            seen.block_ms,
+                            seen.header_ms,
+                            flushed
+                        ])?;
+                        let rest_ready = db::get::<i64>(c, &format!("cursor:marketId:{}", m.id))?
+                            .is_some_and(recent);
+                        let verified =
+                            db::get::<i64>(c, &format!("verified:{}:{}", m.id, f.wallet))?
+                                .is_some_and(recent);
+                        let mut why = vec![];
+                        if !verified {
+                            why.push("目标持仓待核验");
+                        }
+                        if !rest_ready {
+                            why.push("REST对账过期");
+                        }
+                        if !can_trade {
+                            why.push("断线重连追块中");
+                        }
+                        if !rpc_ok {
+                            why.push("RPC节点异常");
+                        }
+                        if reorged {
+                            why.push("链重组冻结");
+                        }
+                        let unsafe_source = !why.is_empty();
+                        let history_why = unsafe_source.then(|| why.join("、"));
+                        engine.ingest_with_note(
+                            c,
+                            Observation {
+                                fill: &f,
+                                market: m,
+                                book: books.get(&m.id),
+                                observed: seen.at,
+                                now: t,
+                                history: unsafe_source,
+                            },
+                            &log,
+                            history_why.as_deref(),
+                        )?;
+                    }
+                    Ok(())
+                })
+                .await;
+        }
+        let owner = first_log.owner()?;
         let cache = self.cache.read().await;
         if !cache.targets.contains(&owner) {
             return Ok(());
         }
-        let (token, _) = log.asset()?;
+        let (token, _) = first_log.asset()?;
         let Some(m) = cache
             .tokens
             .get(&token)
@@ -797,6 +978,7 @@ impl Network {
         let cache = self.cache.read().await;
         let targets = cache.targets.clone();
         let addresses = cache.addresses.clone();
+        let has_predict = cache.has_predict();
         drop(cache);
         let mut filters = vec![];
         for owners in targets
@@ -806,6 +988,9 @@ impl Network {
             .chunks(64)
         {
             filters.push(json!({"address":EXCHANGES,"topics":[*FILLED,null,owners]}));
+        }
+        if has_predict {
+            filters.push(json!({"address":PREDICT_EXCHANGE,"topics":[*ORDERS_MATCHED]}));
         }
         for seeds in addresses
             .iter()
@@ -912,7 +1097,10 @@ impl Network {
                         },
                         _=refresh.tick()=>{
                             let cache=self.cache.read().await;
-                            if cache.targets!=targets||cache.addresses!=addresses{
+                            if cache.targets!=targets
+                                || cache.addresses!=addresses
+                                || cache.has_predict()!=has_predict
+                            {
                                 drop(cache);
                                 self.flush_burst(&mut burst).await?;
                                 return Ok(())
@@ -934,6 +1122,7 @@ impl Network {
                 match pushed(&message, seen) {
                     Ok(block) => {
                         self.ws_hub.note_head(node, block.head.height);
+                        self.ws_hub.keep_head(block.clone());
                         heads.keep(block);
                     }
                     Err(e) => return Err(self.leave(&mut burst, e).await),
@@ -950,8 +1139,61 @@ impl Network {
                 return Err(self.leave(&mut burst, e).await);
             };
             if log.removed {
-                self.reorg().await?;
-                bail!("订阅发现已撤销日志")
+                // USDT transfers are never acted on at 0-conf; wake confirmed scanner instead of locking down.
+                if log.address.eq_ignore_ascii_case(USDT) {
+                    self.wake.notify_one();
+                    continue;
+                }
+                let removed_id = log.id().ok();
+                let mut dropped_from_burst = false;
+                if let Some(ref id) = removed_id {
+                    let before = burst.len();
+                    burst.retain(|(b, _)| b.id().ok().as_deref() != Some(id.as_str()));
+                    dropped_from_burst = burst.len() != before;
+                }
+                // Always check `provisional` even if this socket still held the log in `burst`:
+                // a peer WS node may have already flushed it into SQLite.
+                let in_provisional = if let Some(id) = removed_id {
+                    self.db
+                        .run(move |c| {
+                            Ok(
+                                c.query_row("SELECT 1 FROM provisional WHERE id=?", [&id], |r| {
+                                    r.get::<_, i64>(0)
+                                })
+                                .is_ok(),
+                            )
+                        })
+                        .await
+                        .unwrap_or(true)
+                } else {
+                    true
+                };
+                if dropped_from_burst && !in_provisional {
+                    self.wake.notify_one();
+                    continue;
+                }
+                // Only escalate to full reorg lockdown if this log affected a tracked target on a tracked market
+                // or was already committed into `provisional`. Use `*_any` helpers because `log.removed` is true.
+                let relevant = {
+                    let cache = self.cache.read().await;
+                    if log.is_orders_matched_any() {
+                        log.raw_orders_matched_any().map_or(true, |raw| {
+                            raw.iter().any(|r| {
+                                cache.targets.contains(&r.1) && cache.tokens.contains_key(&r.2)
+                            })
+                        })
+                    } else {
+                        log.owner().map_or(true, |o| cache.targets.contains(&o))
+                            && log
+                                .asset_any()
+                                .map_or(true, |(tok, _)| cache.tokens.contains_key(&tok))
+                    }
+                };
+                if relevant || in_provisional {
+                    self.reorg().await?;
+                    bail!("订阅发现已撤销日志")
+                }
+                continue;
             }
             if log.address.eq_ignore_ascii_case(USDT) {
                 self.wake.notify_one();
@@ -974,17 +1216,27 @@ impl Network {
             // archived from confirmed blocks and must not hold up the next fill.
             let untraded = {
                 let cache = self.cache.read().await;
-                log.owner().is_ok_and(|o| !cache.targets.contains(&o))
-                    || log
-                        .asset()
-                        .is_ok_and(|(token, _)| !cache.tokens.contains_key(&token))
+                if log.is_orders_matched() {
+                    log.raw_orders_matched().is_ok_and(|raw| {
+                        !raw.iter().any(|r| {
+                            cache.targets.contains(&r.1) && cache.tokens.contains_key(&r.2)
+                        })
+                    })
+                } else {
+                    log.owner().is_ok_and(|o| !cache.targets.contains(&o))
+                        || log
+                            .asset()
+                            .is_ok_and(|(token, _)| !cache.tokens.contains_key(&token))
+                }
             };
             if untraded {
                 continue;
             }
-            // Only contiguous fragments of one sell may share a decision.
-            // A buy, another order or expiration of the first window flushes it.
-            let sale = matches!(log.asset(), Ok((_, Side::Sell))) && self.cfg.sell_batch_ms > 0;
+            // Only contiguous fragments of one legacy sell may share a decision.
+            // A buy, Predict v2 batch, another order or expiration of the first window flushes it.
+            let sale = !log.is_orders_matched()
+                && matches!(log.asset(), Ok((_, Side::Sell)))
+                && self.cfg.sell_batch_ms > 0;
             let flush = burst.first().is_some_and(|(first, arrival)| {
                 !sale
                     || !log.same_sale(first)
@@ -992,12 +1244,14 @@ impl Network {
                     || seen - arrival.at > self.cfg.sell_batch_ms as i64
                     || burst.len() >= 4096
             });
-            // The header this node pushed for the log's own block, if it came first.
-            // Otherwise wait for the push or an HTTPS node, whichever answers first.
+            // The header this or any peer WS node pushed for the log's own block, if it came first.
+            // Otherwise wait for a WS push or an HTTPS node, whichever answers first.
             // What is buffered needs no header of this log's block: hand it over
             // meanwhile, rather than after.
             let hash = log.block_hash.as_deref().map(str::to_ascii_lowercase);
-            let known = hash.as_deref().and_then(|h| heads.get(n, h));
+            let known = hash
+                .as_deref()
+                .and_then(|h| heads.get(n, h).or_else(|| self.ws_hub.get_head(n, h)));
             let (flushed, header) = tokio::join!(
                 async {
                     if flush {
@@ -1033,6 +1287,7 @@ impl Network {
                 bail!("WS 与 RPC 区块不一致")
             }
             log.block_timestamp = Some(height((block.head.time / 1000) as u64));
+            self.ws_hub.keep_head(block.clone());
             heads.keep(block.clone());
             if burst.is_empty() {
                 let remaining =
@@ -1052,11 +1307,11 @@ impl Network {
             }
         }
     }
-    /// The header of a block whose fill came before the node pushed it. The push and
-    /// the HTTPS nodes race, and the first header wins. When the HTTPS ask fails, the
-    /// push keeps the rest of the time that ask could have taken. Other messages read
-    /// meanwhile wait in the backlog, in order. A socket that fails meanwhile leaves the
-    /// HTTPS answer to finish: the fills already read are still decided.
+    /// The header of a block whose fill came before the node pushed it. The push (from
+    /// this node or any peer WS node) and the HTTPS nodes race, and the first header wins.
+    /// When the HTTPS ask fails, the push keeps the rest of the time that ask could have
+    /// taken. Other messages read meanwhile wait in the backlog, in order. A socket that
+    /// fails meanwhile leaves the HTTPS answer to finish: the fills already read are still decided.
     async fn header_for(
         &self,
         wait: Wait<'_>,
@@ -1070,6 +1325,17 @@ impl Network {
         let give_up = tokio::time::Instant::now() + Duration::from_millis(left);
         let mut failed = None;
         loop {
+            // Register notification interest BEFORE checking `get_head` so a concurrent peer WS
+            // push between the check and `select!` can never be missed.
+            let peer_head = self.ws_hub.head_notified();
+            tokio::pin!(peer_head);
+            peer_head.as_mut().enable();
+            if let Some(h) = wait.hash
+                && let Some(block) = self.ws_hub.get_head(wait.n, h)
+            {
+                heads.keep(block.clone());
+                return Ok(block);
+            }
             // Neither source can give the header any more.
             if inbox.lost.is_some()
                 && let Some(e) = failed.take()
@@ -1077,8 +1343,19 @@ impl Network {
                 return Err(e);
             }
             tokio::select! {
+                _ = &mut peer_head => {
+                    if let Some(h) = wait.hash
+                        && let Some(block) = self.ws_hub.get_head(wait.n, h)
+                    {
+                        heads.keep(block.clone());
+                        return Ok(block);
+                    }
+                },
                 result = &mut https, if failed.is_none() => match result {
-                    Ok(block) => return Ok(block),
+                    Ok(block) => {
+                        self.ws_hub.keep_head(block.clone());
+                        return Ok(block);
+                    }
                     Err(e) => failed = Some(e),
                 },
                 _ = sleep_until(give_up), if failed.is_some() => {
@@ -1095,6 +1372,7 @@ impl Network {
                         {
                             let block = pushed(&message, at)?;
                             self.ws_hub.note_head(wait.node, block.head.height);
+                            self.ws_hub.keep_head(block.clone());
                             let found = block.head.height == wait.n
                                 && wait.hash == Some(block.head.hash.as_str());
                             heads.keep(block.clone());
@@ -1102,6 +1380,9 @@ impl Network {
                                 return Ok(block);
                             }
                         } else {
+                            if inbox.backlog.len() >= MAX_INBOX_BACKLOG {
+                                return Err(ws_fault(anyhow::anyhow!("WS 积压消息过多，主动重连")));
+                            }
                             inbox.backlog.push_back((message, at));
                         }
                     }

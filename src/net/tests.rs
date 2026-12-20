@@ -1851,7 +1851,7 @@ pub(super) fn round(start: i64, id: u64) -> Value {
             "positionId":format!("{id}{index}"),"status":null,"bestBid":null,"bestAsk":null})
     };
     json!({"id":9000 + id,"slug":format!("btc-updown-5m-{start}"),"title":"BTC Up or Down",
-        "seriesSlug":"btc-updown-5m","protocol":"PREDICT","isNegRisk":false,"isYieldBearing":false,
+        "seriesSlug":"btc-updown-5m","protocol":"LEGACY","isNegRisk":false,"isYieldBearing":false,
         "marketVariant":"CRYPTO_UP_DOWN","variantData":{"type":"CRYPTO_UP_DOWN",
             "priceFeedProvider":"BINANCE","priceFeedSymbol":"BTCUSDT","startPrice":null,"endPrice":null},
         "startsAt":iso(start),"endsAt":iso(start + 300_000),"status":"OPEN","isVisible":true,

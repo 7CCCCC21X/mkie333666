@@ -15,9 +15,12 @@ use std::{collections::BTreeMap, time::Duration};
 use tokio::time::sleep;
 
 pub(super) fn conditional_tokens(m: &Market) -> &'static str {
+    if m.protocol == crate::protocol::Protocol::Predict {
+        return crate::config::PREDICT_POSITION;
+    }
     tokens_for(m.is_yield_bearing, m.is_neg_risk)
 }
-/// The conditional token contract of a market type.
+/// The conditional token contract of a legacy CTF market type.
 pub(super) fn tokens_for(yield_bearing: bool, neg_risk: bool) -> &'static str {
     match (yield_bearing, neg_risk) {
         (false, _) => "0x22da1810b194ca018378464a58f6ac2b10c9d244",
@@ -117,14 +120,13 @@ impl Network {
         let t = now();
         let cache = self.cache.read().await;
         let accounts = cache.targets.iter().cloned().collect::<Vec<_>>();
-        // Only blocks before a market's end. Within seconds of the end the market is settled
-        // and the venue pays out the winning shares of every holder: they leave the wallets
-        // without a trade, so a later balance no longer matches the fills, and nothing can be
-        // traded there any more. The last balances before the end stay saved for the value.
+        // Pre-warm upcoming rounds up to 30 s before their start so the first seconds of a
+        // new round already have confirmed target share balances and never fall back to history.
+        // Only blocks before a market's end: after end, winning shares settle out without fills.
         let markets = cache
             .markets
             .values()
-            .filter(|m| m.start <= t && m.end > head.time)
+            .filter(|m| m.start <= t + 30_000 && m.end > head.time)
             .cloned()
             .collect::<Vec<_>>();
         drop(cache);
@@ -165,10 +167,19 @@ impl Network {
             .await
     }
     pub(super) async fn positions_loop(&self) -> Result<()> {
+        let mut failures = 0u32;
         loop {
-            let ok = self.positions_once().await.is_ok();
-            self.health("持仓核对", ok).await?;
-            sleep(Duration::from_millis(self.cfg.review_ms)).await
+            match self.positions_once().await {
+                Ok(()) => {
+                    failures = 0;
+                    self.health("持仓核对", true).await?;
+                    sleep(Duration::from_millis(self.cfg.review_ms)).await;
+                }
+                Err(e) => {
+                    self.health_of("持仓核对", Err(format!("{e:#}"))).await?;
+                    super::backoff(&mut failures).await;
+                }
+            }
         }
     }
 }

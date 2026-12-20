@@ -27,6 +27,8 @@ struct Target {
     up: Amount,
     down: Amount,
     last: Option<(u64, u64)>,
+    #[serde(default)]
+    last_sub: u64,
 }
 impl Target {
     fn get(&self, d: Direction) -> Amount {
@@ -41,8 +43,12 @@ impl Target {
     /// pays shares that no fill reports (see `verify_target`), so a trader can sell more
     /// than its fills add up to.
     fn update(&mut self, f: &Fill) -> Result<bool> {
-        let order = (f.block, f.index);
-        if self.last.is_some_and(|l| l >= order) {
+        let sub = f.sub_index();
+        let order = (f.block, f.index, sub);
+        if self
+            .last
+            .is_some_and(|(lb, li)| (lb, li, self.last_sub) >= order)
+        {
             return Ok(false);
         }
         let current = if f.dir == Direction::U {
@@ -51,11 +57,12 @@ impl Target {
             &mut self.down
         };
         *current = if f.side == Side::Buy {
-            current.plus(f.qty.minus(f.fee)?)?
+            current.plus(f.net_buy_shares()?)?
         } else {
             current.saturating_sub(f.qty)
         };
-        self.last = Some(order);
+        self.last = Some((f.block, f.index));
+        self.last_sub = sub;
         Ok(true)
     }
 }
@@ -205,6 +212,7 @@ impl Engine {
                     up: pair[0],
                     down: pair[1],
                     last: None,
+                    last_sub: 0,
                 },
             )?;
         }
@@ -395,7 +403,7 @@ impl Engine {
         let mut first_seen = None;
         let mut ordered = true;
         let existing = db::get::<Target>(c, &format!("target:{}:{}", market.id, first.wallet))?;
-        let mut last = existing.and_then(|v| v.last);
+        let mut last = existing.and_then(|v| v.last.map(|(b, i)| (b, i, v.last_sub)));
         for (f, raw, seen) in rows {
             ensure!(
                 f.side == Side::Sell
@@ -414,7 +422,7 @@ impl Engine {
                 continue;
             }
             matches::chain(c, f, time + self.cfg.reconcile_ms)?;
-            let index = (f.block, f.index);
+            let index = (f.block, f.index, f.sub_index());
             ordered &= last.is_none_or(|l| l < index);
             last = Some(index);
             ids.push(&f.id);
@@ -600,7 +608,9 @@ impl Engine {
         let cfg = &self.cfg;
         let (f, m, time) = (o.fill, o.market, o.now);
         let key = format!("target:{}:{}", m.id, f.wallet);
-        let mut target = db::get::<Target>(c, &key)?.unwrap_or_default();
+        let stored_target = db::get::<Target>(c, &key)?;
+        let target_missing = stored_target.is_none();
+        let mut target = stored_target.unwrap_or_default();
         let before = target.get(f.dir);
         if !target.update(f)? {
             db::lock(c, &m.id, "目标仓位或顺序未知，等待核对")?;
@@ -616,7 +626,7 @@ impl Engine {
         db::put(c, &key, &target)?;
         let buy = f.side == Side::Buy;
         // A target that has left a side no longer confirms entries on it.
-        if !buy && target.get(f.dir) < m.leftover() {
+        if !buy && cfg.confirmations > 1 && target.get(f.dir) < m.leftover() {
             let vote_key = format!("votes:{}:{}", f.market, f.dir);
             if let Some(mut votes) = db::get::<BTreeMap<String, i64>>(c, &vote_key)?
                 && votes.remove(&f.wallet).is_some()
@@ -640,13 +650,18 @@ impl Engine {
         // A sell can race our own first fill. It must stop an unsent entry and
         // request a position review even before the first receipt credits shares.
         let pending_entry = if unresolved == Some(true) {
-            let data: String = c
-                .prepare_cached(
-                    "SELECT data FROM intents WHERE market=? AND status IN ('UNKNOWN','PENDING')",
-                )?
-                .query_row([&m.id], |r| r.get(0))?;
-            let i: Intent = serde_json::from_str(&data)?;
-            i.side == Side::Buy && i.leader == f.wallet && i.dir == f.dir
+            let mut q = c.prepare_cached(
+                "SELECT data FROM intents WHERE market=? AND status IN ('UNKNOWN','PENDING')",
+            )?;
+            let mut found = false;
+            for row in q.query_map([&m.id], |r| r.get::<_, String>(0))? {
+                let i: Intent = serde_json::from_str(&row?)?;
+                if i.side == Side::Buy && i.leader == f.wallet && i.dir == f.dir {
+                    found = true;
+                    break;
+                }
+            }
+            found
         } else {
             false
         };
@@ -711,8 +726,7 @@ impl Engine {
             }
             return Ok(Decision::skip("冻结"));
         }
-        let portfolio;
-        let (existing, budget, limit, vwap) = if buy {
+        let (seq, budget, limit, vwap, buy_fee_ctx) = if buy {
             if !f.taker {
                 return Ok(Decision::skip("被动买入"));
             }
@@ -803,43 +817,51 @@ impl Engine {
                     format!("连亏 {cnt} 期，冷却至 {}", clock(until)),
                 ));
             }
-            let vote_key = format!("votes:{}:{}", f.market, f.dir);
-            let old_votes = db::get::<BTreeMap<String, i64>>(c, &vote_key)?.unwrap_or_default();
-            let mut votes = BTreeMap::new();
-            for (voter, ts) in old_votes {
-                if ts <= f.time && f.time - ts <= cfg.confirm_ms {
-                    let still_holds = voter == f.wallet
-                        || db::get::<Target>(c, &format!("target:{}:{voter}", f.market))?
-                            .is_some_and(|t| t.get(f.dir) >= m.leftover());
-                    let cooling = streaks
-                        .wallet_cooldown
-                        .get(&voter)
-                        .is_some_and(|&u| u > time);
-                    if still_holds && !cooling {
-                        votes.insert(voter, ts);
+            // Skip `votes` DB read/write completely when `confirmations == 1` (fast path).
+            if cfg.confirmations > 1 {
+                let vote_key = format!("votes:{}:{}", f.market, f.dir);
+                let old_votes = db::get::<BTreeMap<String, i64>>(c, &vote_key)?.unwrap_or_default();
+                let mut votes = BTreeMap::new();
+                for (voter, ts) in old_votes {
+                    if ts <= f.time && f.time - ts <= cfg.confirm_ms {
+                        let still_holds = voter == f.wallet
+                            || db::get::<Target>(c, &format!("target:{}:{voter}", f.market))?
+                                .is_some_and(|t| t.get(f.dir) >= m.leftover());
+                        let cooling = streaks
+                            .wallet_cooldown
+                            .get(&voter)
+                            .is_some_and(|&u| u > time);
+                        if still_holds && !cooling {
+                            votes.insert(voter, ts);
+                        }
                     }
                 }
+                votes.insert(f.wallet.clone(), f.time);
+                if votes.len() < cfg.confirmations {
+                    db::put(c, &vote_key, &votes)?;
+                    return Ok(Decision::skip("等待同向确认"));
+                }
+                // Quorum reached: clear consumed votes so stale votes cannot re-trigger later.
+                c.prepare_cached("DELETE FROM kv WHERE key=?")?
+                    .execute([&vote_key])?;
             }
-            votes.insert(f.wallet.clone(), f.time);
-            db::put(c, &vote_key, &votes)?;
-            if votes.len() < cfg.confirmations {
-                return Ok(Decision::skip("等待同向确认"));
-            }
-            portfolio = Portfolio::load(c, cfg, time)?;
-            let existing = portfolio.positions.get(&m.id);
-            if let Some(p) = existing {
+            let portfolio = Portfolio::load(c, cfg, time)?;
+            let seq = if let Some(p) = portfolio.positions.get(&m.id) {
                 if p.leader != f.wallet || p.dir == f.dir || p.opens > cfg.reversals {
                     return Ok(Decision::skip("集群去重或反手次数已满"));
                 }
                 if !p.sold || p.qty >= MIN_SHARES {
                     return Ok(Decision::skip("旧仓未确认平仓"));
                 }
-            }
+                p.seq + 1
+            } else {
+                1
+            };
             let budget = match rule.and_then(|r| r.fixed) {
                 Some(fixed) => fixed.min(risk.max_order),
                 None => risk.budget(total)?,
             };
-            if let Some(cap) = rule.and_then(|r| r.daily_loss) {
+            let wallet_daily_cap = if let Some(cap) = rule.and_then(|r| r.daily_loss) {
                 let today_loss = streaks
                     .wallet_daily_loss
                     .get(&f.wallet)
@@ -869,17 +891,40 @@ impl Engine {
                     };
                     return Ok(Decision::skip_note("单钱包日亏损已满", detail));
                 }
-            }
-            if let Some((reason, detail)) = portfolio.check_open(&risk, &m.id, budget)? {
+                Some((cap, today_loss, wallet_open_basis))
+            } else {
+                None
+            };
+            if let Some((reason, detail)) = portfolio.check_open_in(c, &risk, &m.id, budget)? {
                 return Ok(Decision::skip_note(reason, detail));
             }
             let wallet_max_price = rule.and_then(|r| r.max_price).unwrap_or(eff_max_price);
             let limit = wallet_max_price.min(vwap.plus(cfg.chase)?);
-            (existing, budget, limit, vwap)
+            (
+                seq,
+                budget,
+                limit,
+                vwap,
+                Some((risk, portfolio, wallet_daily_cap)),
+            )
         } else {
             let Some(p) = held.filter(|_| follows) else {
                 return Ok(Decision::skip("无对应策略仓位"));
             };
+            // Never assume a target cleared its position when we have zero prior target ledger
+            // data for this side: freeze & pause for on-chain reconciliation instead.
+            if target_missing || before == ZERO {
+                db::lock(c, &m.id, "目标持仓数据缺失，暂停自动退出，请先对账")?;
+                db::pause(
+                    c,
+                    &f.id,
+                    &format!(
+                        "市场 {} 目标卖出但缺少目标持仓记录，无法计算减仓比例，请先核对",
+                        m.id
+                    ),
+                )?;
+                return Ok(Decision::skip("仓位未知"));
+            }
             if f.time > time + CLOCK_SKEW_MS || time - f.time > cfg.expiry {
                 db::pause(c, &f.id, "卖出信号过期，先核对实际仓位")?;
                 return Ok(Decision::skip("卖出信号过期"));
@@ -900,7 +945,7 @@ impl Engine {
             // A rest under the size minimum could never be sold later. Sell it now.
             let desired = if desired < m.min_qty { ZERO } else { desired };
             db::put(c, &goal_key, &desired)?;
-            (Some(p), p.qty.minus(desired)?, floor, reference)
+            (p.seq + 1, p.qty.minus(desired)?, floor, reference, None)
         };
         let Some(book) = o
             .book
@@ -912,13 +957,14 @@ impl Engine {
             return Ok(Decision::skip("盘口过期"));
         };
         let q = orders::quote(m, book, f.dir, f.side, budget, limit)?;
+        let fee_exceeds = if m.protocol == crate::protocol::Protocol::Predict {
+            !buy && q.fee_in_received_asset >= q.cash
+        } else {
+            q.fee_in_received_asset >= if buy { q.qty } else { q.cash }
+        };
         // The venue's value minimum is for buys. A sell only has to reach the size minimum,
         // so a position that has lost most of its value can still be closed.
-        if (buy && !q.full)
-            || q.qty < m.min_qty
-            || (buy && q.cash < m.min_value)
-            || q.fee_in_received_asset >= if buy { q.qty } else { q.cash }
-        {
+        if (buy && !q.full) || q.qty < m.min_qty || (buy && q.cash < m.min_value) || fee_exceeds {
             if !buy && target.get(f.dir) < m.leftover() {
                 db::pause(c, &f.id, "目标已经平仓，本策略未能退出")?;
             }
@@ -938,8 +984,43 @@ impl Engine {
             };
             return Ok(Decision::skip_note("深度、限价或起订量", note));
         }
-        let seq = existing.map_or(1, |p| p.seq + 1);
-        let intent = Intent::plan(f, seq, budget, limit, vwap, q);
+        // Predict v2 buys charge the taker fee in USDT on top of `budget`. Re-verify cash,
+        // market cap, global daily loss, and per-wallet daily loss with `budget + q.fee`.
+        if buy
+            && m.protocol == crate::protocol::Protocol::Predict
+            && q.fee > ZERO
+            && let Some((risk, portfolio, wallet_daily_cap)) = &buy_fee_ctx
+        {
+            if let Some((cap, today_loss, wallet_open_basis)) = wallet_daily_cap {
+                let total_out = budget.plus(q.fee)?;
+                if today_loss.plus(*wallet_open_basis)?.plus(total_out)? > *cap {
+                    let detail = if *wallet_open_basis > ZERO {
+                        format!(
+                            "该钱包今日已亏 {} U + 在途持仓 {} U + 本单含费 {} U 超过独立上限 {} U",
+                            short(*today_loss),
+                            short(*wallet_open_basis),
+                            short(total_out),
+                            short(*cap)
+                        )
+                    } else {
+                        format!(
+                            "该钱包今日已亏 {} U + 本单含费 {} U 超过独立上限 {} U",
+                            short(*today_loss),
+                            short(total_out),
+                            short(*cap)
+                        )
+                    };
+                    return Ok(Decision::skip_note("单钱包日亏损已满", detail));
+                }
+            }
+            if let Some((reason, detail)) =
+                portfolio.check_open_with_fee(c, risk, &m.id, budget, q.fee)?
+            {
+                return Ok(Decision::skip_note(reason, detail));
+            }
+        }
+        let mut intent = Intent::plan(f, seq, budget, limit, vwap, q);
+        intent.fee_in_cash = m.protocol == crate::protocol::Protocol::Predict || !buy;
         #[cfg(feature = "exchange")]
         if let Some(exchange) = &self.exchange {
             let mut i = intent;

@@ -1,6 +1,6 @@
 //! Wire types and exact ABI decoding. Never infer a trader from an order book update.
 use crate::{
-    config::{EXCHANGES, USDT},
+    config::{EXCHANGES, PREDICT_EXCHANGE, USDT},
     units::*,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -15,6 +15,13 @@ pub fn keccak(data: impl AsRef<[u8]>) -> String {
 }
 pub static FILLED: LazyLock<String> = LazyLock::new(|| {
     keccak("OrderFilled(bytes32,address,address,uint256,uint256,uint256,uint256,uint256)")
+});
+/// Predict protocol (v2) exchange match event:
+/// `Exchange__OrdersMatched(FillLog takerFill, FillLog[] makerFills)`.
+pub static ORDERS_MATCHED: LazyLock<String> = LazyLock::new(|| {
+    keccak(
+        "Exchange__OrdersMatched((bytes32,bytes32,address,uint256,uint8,uint256,uint256,uint256),(bytes32,bytes32,address,uint256,uint8,uint256,uint256,uint256)[])",
+    )
 });
 pub static TRANSFER: LazyLock<String> =
     LazyLock::new(|| keccak("Transfer(address,address,uint256)"));
@@ -52,11 +59,57 @@ pub fn outcome_id(row: &Value) -> Result<Option<String>> {
     }
     Ok(id)
 }
+/// Parses a decimal string (including optional scientific notation like `1e-6` or `2.5E-4`)
+/// into exact 18-decimal integer `Amount` without floating-point rounding.
+fn parse_decimal_exact(raw: &str) -> Result<Amount> {
+    let s = raw.trim();
+    if let Some(pos) = s.find(['e', 'E']) {
+        let mantissa = &s[..pos];
+        let exp: i32 = s[pos + 1..].parse().context("科学计数法指数无效")?;
+        ensure!(
+            !mantissa.is_empty() && !mantissa.starts_with('-') && (-36..=36).contains(&exp),
+            "科学计数法数值超限"
+        );
+        let mantissa = mantissa.strip_prefix('+').unwrap_or(mantissa);
+        let (whole, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        ensure!(
+            (!whole.is_empty() || !frac.is_empty())
+                && whole.bytes().all(|b| b.is_ascii_digit())
+                && frac.bytes().all(|b| b.is_ascii_digit()),
+            "科学计数法尾数无效"
+        );
+        let digits = format!("{whole}{frac}");
+        let scale_exp = exp - frac.len() as i32 + 18;
+        if scale_exp < 0 {
+            let cut = (-scale_exp) as usize;
+            if cut >= digits.len() {
+                return Ok(ZERO);
+            }
+            let kept = &digits[..digits.len() - cut];
+            let trimmed = kept.trim_start_matches('0');
+            if trimmed.is_empty() {
+                return Ok(ZERO);
+            }
+            return Ok(Amount(trimmed.parse::<u128>().context("数值溢出")?));
+        }
+        let mut out = digits.trim_start_matches('0').to_owned();
+        if out.is_empty() {
+            return Ok(ZERO);
+        }
+        ensure!(out.len() + scale_exp as usize <= 38, "数值溢出");
+        for _ in 0..scale_exp {
+            out.push('0');
+        }
+        return Ok(Amount(out.parse::<u128>().context("数值溢出")?));
+    }
+    s.parse()
+}
+
 /// Same result as `scalar(v)?.parse()`, read in place. A book has hundreds of these.
 fn decimal(v: &Value) -> Result<Amount> {
     match v {
-        Value::String(s) => s.parse(),
-        Value::Number(n) => n.as_str().parse(),
+        Value::String(s) => parse_decimal_exact(s),
+        Value::Number(n) => parse_decimal_exact(n.as_str()),
         _ => bail!("字段应为字符串或整数"),
     }
 }
@@ -70,6 +123,21 @@ pub fn timestamp(v: &Value) -> Result<i64> {
         }
     }
     Ok(chrono::DateTime::parse_from_rfc3339(&s)?.timestamp_millis())
+}
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum Protocol {
+    #[default]
+    Legacy,
+    Predict,
+}
+impl Protocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Legacy => "LEGACY",
+            Self::Predict => "PREDICT",
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Direction {
@@ -133,6 +201,8 @@ pub struct Market {
     pub exchange: String,
     pub precision: u32,
     pub fee_rate_bps: u32,
+    #[serde(default)]
+    pub maker_fee_bps: u32,
     pub fee_exponent: u32,
     /// The smallest order in shares, on either side.
     pub min_qty: Amount,
@@ -140,6 +210,9 @@ pub struct Market {
     pub min_value: Amount,
     pub is_neg_risk: bool,
     pub is_yield_bearing: bool,
+    /// Category trading protocol: LEGACY (CTF exchanges, /v1/orders) or PREDICT (v2 exchange, /v2/orders).
+    #[serde(default)]
+    pub protocol: Protocol,
     #[serde(skip)]
     pub valid_until: i64,
 }
@@ -160,9 +233,14 @@ impl Market {
                 && self.end.checked_sub(self.start) == Some(self.seconds * 1000),
             "市场时间无效"
         );
+        let expected_exchange = match self.protocol {
+            Protocol::Legacy => {
+                EXCHANGES[self.is_yield_bearing as usize * 2 + self.is_neg_risk as usize]
+            }
+            Protocol::Predict => PREDICT_EXCHANGE,
+        };
         ensure!(
-            self.exchange
-                == EXCHANGES[self.is_yield_bearing as usize * 2 + self.is_neg_risk as usize],
+            self.exchange.eq_ignore_ascii_case(expected_exchange),
             "交易合约不匹配"
         );
         ensure!(
@@ -210,6 +288,10 @@ pub struct Fill {
     pub qty: Amount,
     pub cash: Amount,
     pub fee: Amount,
+    /// True when `fee` is charged in USDT collateral (PREDICT buys and all sells),
+    /// false when `fee` is deducted from received shares (LEGACY buys).
+    #[serde(default)]
+    pub fee_in_cash: bool,
 }
 impl Fill {
     pub fn match_key(&self) -> String {
@@ -217,6 +299,23 @@ impl Fill {
             "{}:{}:{}:{}:{}:{}",
             self.tx, self.wallet, self.hash, self.market, self.dir, self.side
         )
+    }
+    /// Monotonic sub-fill index within one chain log (`0` for legacy fills and the taker leg of
+    /// Predict v2 `OrdersMatched`; `1, 2, ...` for maker legs `:m0`, `:m1`, ...).
+    pub fn sub_index(&self) -> u64 {
+        self.id
+            .rsplit_once(":m")
+            .and_then(|(_, n)| n.parse::<u64>().ok())
+            .map_or(0, |n| n.saturating_add(1))
+    }
+    /// Net share delta credited on a buy fill (on PREDICT, buy fees are paid in USDT on top,
+    /// so received shares equal full `qty`; on LEGACY, buy fees are deducted from shares).
+    pub fn net_buy_shares(&self) -> Result<Amount> {
+        if self.fee_in_cash {
+            Ok(self.qty)
+        } else {
+            self.qty.minus(self.fee)
+        }
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -235,6 +334,10 @@ impl Transfer {
         format!("56:{}:{}", self.tx, self.index)
     }
 }
+
+/// Decoded tuple from Predict v2 `Exchange__OrdersMatched`:
+/// `(orderHash, maker, positionId, side, spentAmount, grossReceivedAmount, feeAmount, is_taker)`.
+pub type RawMatchedFill = (String, String, String, Side, Amount, Amount, Amount, bool);
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -322,10 +425,106 @@ impl Log {
     fn word(&self, n: usize) -> &str {
         &self.data[2 + n * 64..2 + (n + 1) * 64]
     }
-    pub fn asset(&self) -> Result<(String, Side)> {
+    fn word_count(&self) -> Result<usize> {
+        let raw = self.data.strip_prefix("0x").context("日志 data 缺少 0x")?;
         ensure!(
-            !self.removed
-                && EXCHANGES.contains(&self.address.to_ascii_lowercase().as_str())
+            raw.len().is_multiple_of(64) && raw.bytes().all(|b| b.is_ascii_hexdigit()),
+            "日志 ABI 长度或十六进制无效"
+        );
+        Ok(raw.len() / 64)
+    }
+    /// Same as `is_orders_matched` without rejecting `removed` logs (only for reorg relevance checks).
+    pub fn is_orders_matched_any(&self) -> bool {
+        self.address.eq_ignore_ascii_case(PREDICT_EXCHANGE)
+            && self.topics.len() == 1
+            && self.topics[0].eq_ignore_ascii_case(&ORDERS_MATCHED)
+    }
+    pub fn is_orders_matched(&self) -> bool {
+        !self.removed && self.is_orders_matched_any()
+    }
+    /// Same as `raw_orders_matched` without rejecting `removed` logs (only for reorg relevance checks).
+    pub fn raw_orders_matched_any(&self) -> Result<Vec<RawMatchedFill>> {
+        ensure!(
+            self.is_orders_matched_any(),
+            "非 Predict v2 OrdersMatched 事件"
+        );
+        let words = self.word_count()?;
+        // 8 words for takerFill + 1 word for makerFills offset + 1 word for makerFills.length = min 10 words
+        ensure!(words >= 10, "OrdersMatched 数据长度不足");
+        let decode_fill_log = |base: usize, taker: bool| -> Result<RawMatchedFill> {
+            ensure!(base + 8 <= words, "OrdersMatched FillLog 越界");
+            let order_hash = format!("0x{}", self.word(base).to_ascii_lowercase());
+            ensure!(hex(&order_hash, 32), "OrdersMatched orderHash 无效");
+            let maker_word = format!("0x{}", self.word(base + 2));
+            let maker = indexed(&maker_word)?;
+            let position_id = U256::from_str_radix(self.word(base + 3), 16)?.to_string();
+            let side_val = U256::from_str_radix(self.word(base + 4), 16)?;
+            let side = if side_val == U256::ZERO {
+                Side::Buy
+            } else if side_val == U256::ONE {
+                Side::Sell
+            } else {
+                bail!("OrdersMatched side 枚举无效");
+            };
+            let spent = Amount::from_hex(self.word(base + 5))?;
+            let gross_received = Amount::from_hex(self.word(base + 6))?;
+            let fee = Amount::from_hex(self.word(base + 7))?;
+            Ok((
+                order_hash,
+                maker,
+                position_id,
+                side,
+                spent,
+                gross_received,
+                fee,
+                taker,
+            ))
+        };
+        let mut out = vec![decode_fill_log(0, true)?];
+        let offset_bytes = usize::try_from(U256::from_str_radix(self.word(8), 16)?)
+            .context("OrdersMatched offset 溢出")?;
+        ensure!(
+            offset_bytes.is_multiple_of(32),
+            "OrdersMatched offset 未对齐"
+        );
+        let arr_word = offset_bytes / 32;
+        ensure!(arr_word < words, "OrdersMatched 数组越界");
+        let count = usize::try_from(U256::from_str_radix(self.word(arr_word), 16)?)
+            .context("OrdersMatched makerFills 长度溢出")?;
+        ensure!(count <= 256, "OrdersMatched makerFills 数量超限");
+        let first_maker = arr_word + 1;
+        ensure!(
+            first_maker + count * 8 <= words,
+            "OrdersMatched makerFills 截断"
+        );
+        for i in 0..count {
+            out.push(decode_fill_log(first_maker + i * 8, false)?);
+        }
+        Ok(out)
+    }
+    /// Decodes raw `(orderHash, maker, positionId, side, spentAmount, grossReceivedAmount, feeAmount, is_taker)`
+    /// tuples from a Predict protocol v2 `Exchange__OrdersMatched` event.
+    pub fn raw_orders_matched(&self) -> Result<Vec<RawMatchedFill>> {
+        ensure!(!self.removed, "非 Predict v2 OrdersMatched 事件");
+        self.raw_orders_matched_any()
+    }
+    /// All distinct trader addresses participating in this fill log (1 for LEGACY, 1+ for PREDICT).
+    pub fn all_owners(&self) -> Result<Vec<String>> {
+        if self.is_orders_matched() {
+            let mut seen = Vec::new();
+            for (_, maker, ..) in self.raw_orders_matched()? {
+                if !seen.contains(&maker) {
+                    seen.push(maker);
+                }
+            }
+            return Ok(seen);
+        }
+        Ok(vec![self.owner()?])
+    }
+    /// Same as `asset` without rejecting `removed` logs (only for reorg relevance checks).
+    pub fn asset_any(&self) -> Result<(String, Side)> {
+        ensure!(
+            EXCHANGES.contains(&self.address.to_ascii_lowercase().as_str())
                 && self.topics.len() == 4
                 && self.topics[0].eq_ignore_ascii_case(&FILLED)
                 && hex(&self.topics[1], 32)
@@ -344,6 +543,11 @@ impl Log {
             (a.to_string(), Side::Sell)
         })
     }
+    pub fn asset(&self) -> Result<(String, Side)> {
+        ensure!(!self.removed, "合约或 OrderFilled 版本未知");
+        self.asset_any()
+    }
+    /// Decodes a LEGACY `OrderFilled` log into a single `Fill`.
     pub fn decode(&self, m: &Market) -> Result<Fill> {
         let (asset, side) = self.asset()?;
         ensure!(
@@ -375,7 +579,65 @@ impl Log {
             qty,
             cash,
             fee,
+            fee_in_cash: side == Side::Sell,
         })
+    }
+    /// Decodes either a LEGACY `OrderFilled` log (1 fill) or a PREDICT v2 `Exchange__OrdersMatched`
+    /// log (all fills matching `m.tokens`, each with a deterministic unique ID).
+    pub fn decode_all(&self, m: &Market) -> Result<Vec<Fill>> {
+        if !self.is_orders_matched() {
+            return Ok(vec![self.decode(m)?]);
+        }
+        ensure!(
+            m.protocol == Protocol::Predict && self.address.eq_ignore_ascii_case(&m.exchange),
+            "市场协议或交易合约错误"
+        );
+        let base_id = self.id()?;
+        let tx = self.transaction_hash.to_ascii_lowercase();
+        let (block, index) = self.order()?;
+        let time = self.time()?;
+        let raw_fills = self.raw_orders_matched()?;
+        let mut out = Vec::new();
+        for (idx, (hash, wallet, pos_id, side, spent, gross_received, fee, taker)) in
+            raw_fills.into_iter().enumerate()
+        {
+            let Some(&dir) = m.tokens.get(&pos_id) else {
+                continue;
+            };
+            let (qty, cash) = if side == Side::Buy {
+                (gross_received, spent)
+            } else {
+                (spent, gross_received)
+            };
+            ensure!(cash > ZERO && qty >= cash, "Predict v2 成交数量或金额无效");
+            if side == Side::Sell {
+                ensure!(fee <= cash, "Predict v2 卖出手续费超过毛收入");
+            }
+            let id = if idx == 0 {
+                base_id.clone()
+            } else {
+                format!("{base_id}:m{}", idx - 1)
+            };
+            out.push(Fill {
+                id,
+                tx: tx.clone(),
+                hash,
+                wallet,
+                block,
+                index,
+                time,
+                market: m.id.clone(),
+                side,
+                dir,
+                taker,
+                qty,
+                cash,
+                fee,
+                // On PREDICT protocol, both buyer and seller fees are denominated in USDT.
+                fee_in_cash: true,
+            });
+        }
+        Ok(out)
     }
 }
 
@@ -388,16 +650,17 @@ pub struct Book {
 impl Book {
     pub fn parse(v: &Value) -> Result<Self> {
         fn parse_rows(rows: &Value) -> Result<Vec<(Amount, Amount)>> {
-            rows.as_array()
-                .context("缺少盘口")?
-                .iter()
-                .map(|r| {
-                    let price = decimal(&r[0])?;
-                    let qty = decimal(&r[1])?;
-                    ensure!(price > ZERO && price < ONE && qty > ZERO, "盘口档位无效");
-                    Ok((price, qty))
-                })
-                .collect()
+            let mut out = Vec::new();
+            for r in rows.as_array().context("缺少盘口")? {
+                let price = decimal(&r[0])?;
+                let qty = decimal(&r[1])?;
+                if qty == ZERO {
+                    continue;
+                }
+                ensure!(price > ZERO && price < ONE, "盘口档位无效");
+                out.push((price, qty));
+            }
+            Ok(out)
         }
         let mut book = Self {
             time: timestamp(&v["updateTimestampMs"])?,
@@ -411,21 +674,47 @@ impl Book {
         }
         Ok(book)
     }
+    /// Returns validated price levels ordered best-first (ascending for Buy, descending for Sell).
+    /// Takes advantage of `Book::parse`'s sorted invariant (`asks` ascending, `bids` descending)
+    /// to avoid O(N log N) sorting on the hot path while falling back to sorting if unsorted.
     pub fn levels(&self, d: Direction, side: Side) -> Result<Vec<(Amount, Amount)>> {
-        let mut levels = if (d == Direction::U) == (side == Side::Buy) {
-            self.asks.clone()
+        let src = if (d == Direction::U) == (side == Side::Buy) {
+            &self.asks
         } else {
-            self.bids.clone()
+            &self.bids
         };
-        for (price, size) in &mut levels {
-            ensure!(*price > ZERO && *price < ONE && *size > ZERO, "盘口无效");
-            if d == Direction::D {
-                *price = ONE.minus(*price)?;
+        let mut levels = Vec::with_capacity(src.len());
+        let mut sorted = true;
+        let mut prev_price: Option<Amount> = None;
+        for &(raw_price, size) in src {
+            ensure!(
+                raw_price > ZERO && raw_price < ONE && size > ZERO,
+                "盘口无效"
+            );
+            let price = if d == Direction::D {
+                ONE.minus(raw_price)?
+            } else {
+                raw_price
+            };
+            if let Some(prev) = prev_price {
+                let ok = if side == Side::Buy {
+                    prev <= price
+                } else {
+                    prev >= price
+                };
+                if !ok {
+                    sorted = false;
+                }
             }
+            prev_price = Some(price);
+            levels.push((price, size));
         }
-        levels.sort_unstable_by_key(|x| x.0);
-        if side == Side::Sell {
-            levels.reverse();
+        if !sorted {
+            if side == Side::Buy {
+                levels.sort_unstable_by_key(|x| x.0);
+            } else {
+                levels.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            }
         }
         Ok(levels)
     }
@@ -454,4 +743,78 @@ pub fn mark(
         }
     }
     Ok(None)
+}
+
+const PREDICT_PRICE_SLACK: u128 = 990_000_000_000_000_000;
+const PREDICT_BPS: u128 = 10_000;
+
+fn mul_div_u256(a: U256, b: U256, denom: U256, ceil: bool) -> U256 {
+    let prod = a * b;
+    if ceil {
+        (prod + denom - U256::ONE) / denom
+    } else {
+        prod / denom
+    }
+}
+
+fn predict_fee_multiplier(price_wei: U256, exponent: u32, ceil: bool) -> U256 {
+    let one = U256::from(SCALE);
+    let base = mul_div_u256(price_wei, one - price_wei, one, ceil);
+    let mut mult = one;
+    for _ in 0..exponent {
+        mult = mul_div_u256(mult, base, one, ceil);
+    }
+    mult
+}
+
+/// Official Predict v2 per-fill fee in USDT wei (`Fees.ts::getPredictFillFee`):
+/// `floor(fee_rate_bps * (p * (1 - p))^fee_exponent * shares / (10_000 * 1e18))`.
+/// A buyer pays it on top of `makerAmount`; a seller has it deducted from USDT proceeds.
+pub fn predict_fill_fee(
+    fee_rate_bps: u32,
+    fee_exponent: u32,
+    price: Amount,
+    shares: Amount,
+) -> Result<Amount> {
+    if fee_rate_bps == 0 || price == ZERO || price > ONE || shares == ZERO {
+        return Ok(ZERO);
+    }
+    let mult = predict_fee_multiplier(U256::from(price.0), fee_exponent, false);
+    let num = U256::from(fee_rate_bps) * mult * U256::from(shares.0);
+    let denom = U256::from(PREDICT_BPS) * U256::from(SCALE);
+    Ok(Amount(u128::try_from(num / denom)?))
+}
+
+/// Official Predict v2 maximum taker fee held on top of `makerAmount` when creating a market
+/// (IOC/FOK) buy order (`Fees.ts::getPredictMaxFee` with `canTake=true, canRest=false`).
+pub fn predict_max_fee(m: &Market, maker_amount: Amount, taker_amount: Amount) -> Result<Amount> {
+    if m.fee_rate_bps == 0 || maker_amount == ZERO || taker_amount == ZERO {
+        return Ok(ZERO);
+    }
+    let one = U256::from(SCALE);
+    let maker = U256::from(maker_amount.0);
+    let taker = U256::from(taker_amount.0);
+    let signed_price = (maker * one) / taker;
+    let places = m.precision.min(18);
+    let tick = U256::from(SCALE / 10u128.pow(places));
+    let floor_price = (tick * U256::from(PREDICT_PRICE_SLACK)) / one;
+    let exp = u64::from(m.fee_exponent);
+    let peak = if exp <= 1 {
+        U256::ZERO
+    } else {
+        (U256::from(exp - 1) * one) / U256::from(2 * exp - 1)
+    };
+    let price_wei = peak.max(floor_price).min(signed_price);
+    if price_wei == U256::ZERO || price_wei > one {
+        return Ok(ZERO);
+    }
+    let shares_wei = mul_div_u256(maker, one, price_wei, true);
+    let mult = predict_fee_multiplier(price_wei, m.fee_exponent, true);
+    let fee = mul_div_u256(
+        U256::from(m.fee_rate_bps) * mult,
+        shares_wei,
+        U256::from(PREDICT_BPS) * one,
+        true,
+    );
+    Ok(Amount(u128::try_from(fee)?))
 }

@@ -161,3 +161,38 @@ fn delayed_research_uses_no_future_prices_terms_or_outcomes_and_preserves_origin
     assert_eq!(compare(&file, &cfg, &w, None)?["status"], "insufficient");
     Ok(())
 }
+
+#[test]
+fn save_terms_deduplicates_contiguous_frames_without_losing_interruptions() -> Result<()> {
+    let c = db::memory()?;
+    let mut m = read_json::<Simulation>("simulation.json")?.market(Path::new("fixtures"))?;
+    m.id = "88".into();
+    m.valid_until = 20_000;
+    save_terms(&c, &m, 10_000)?;
+    // Identical contiguous refresh extends valid_until in place instead of appending a new row.
+    m.valid_until = 30_000;
+    save_terms(&c, &m, 15_000)?;
+    let count: i64 = c.query_row(
+        "SELECT count(*) FROM market_frames WHERE market='88'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(count, 1);
+    assert_eq!(terms_at(&c, &m, 25_000)?.unwrap().valid_until, 30_000);
+    // An interruption frame (`valid_until == 0`) always inserts a new row.
+    m.valid_until = 0;
+    save_terms(&c, &m, 26_000)?;
+    // Recovery after interruption also inserts a new row.
+    m.valid_until = 50_000;
+    save_terms(&c, &m, 28_000)?;
+    let count: i64 = c.query_row(
+        "SELECT count(*) FROM market_frames WHERE market='88'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(count, 3);
+    assert_eq!(terms_at(&c, &m, 25_000)?.unwrap().valid_until, 30_000);
+    assert_eq!(terms_at(&c, &m, 27_000)?.unwrap().valid_until, 0);
+    assert_eq!(terms_at(&c, &m, 29_000)?.unwrap().valid_until, 50_000);
+    Ok(())
+}

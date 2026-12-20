@@ -70,22 +70,39 @@ pub fn legs(
     let mut result = vec![];
     let makers = row["makers"].as_array().context("成交缺少 makers")?;
     for (index, x) in std::iter::once(&row["taker"]).chain(makers).enumerate() {
-        let wallet = address(x["signer"].as_str().context("未知成交腿 signer")?)?;
+        if x.is_null() {
+            continue;
+        }
+        let raw_signer = x
+            .get("signer")
+            .or_else(|| x.get("maker"))
+            .and_then(Value::as_str)
+            .context("未知成交腿 signer/maker")?;
+        let wallet = address(raw_signer)?;
         if !targets.contains(&wallet) {
             continue;
         }
         let order = scalar(&x["hash"])?.to_ascii_lowercase();
         ensure!(hex(&order, 32), "订单哈希无效");
-        let side = match x["quoteType"]
-            .as_str()
-            .map(str::to_ascii_uppercase)
-            .as_deref()
-        {
-            Some("BID") => Side::Buy,
-            Some("ASK") => Side::Sell,
-            _ => bail!("未知 quoteType"),
+        // v1 sends `quoteType: "BID"|"ASK"`, v2 sends `side: "BID"|"ASK"` (or "BUY"|"SELL").
+        let raw_side = x
+            .get("quoteType")
+            .or_else(|| x.get("side"))
+            .and_then(Value::as_str)
+            .map(str::to_ascii_uppercase);
+        let side = match raw_side.as_deref() {
+            Some("BID" | "BUY") => Side::Buy,
+            Some("ASK" | "SELL") => Side::Sell,
+            _ => bail!("未知 quoteType/side"),
         };
-        let dir = direction(m, &x["outcome"])?;
+        // v1 sends `outcome` object/string; v2 sends `positionId` directly on the leg.
+        let dir = if let Some(outcome) = x.get("outcome").filter(|v| !v.is_null()) {
+            direction(m, outcome)?
+        } else if let Some(pid) = outcome_id(x)? {
+            *m.tokens.get(&pid).context("成交 positionId 不属于该市场")?
+        } else {
+            bail!("缺少成交方向或 positionId");
+        };
         let amount = scalar(&x["amount"])?;
         let qty = match unit {
             QuantityUnit::Wei => Amount::from_wei(&amount)?,
@@ -111,10 +128,22 @@ pub fn legs(
             let raw = scalar(&x["fee"]["amount"])?;
             Amount::from_wei(&raw)?;
             (raw, Some(t))
+        } else if let Some(v) = x.get("fee").filter(|v| !v.is_null()) {
+            let raw = scalar(v)?;
+            if raw.contains('.') || raw == "0" || raw == "1" {
+                raw.parse::<Amount>()?;
+            } else {
+                Amount::from_wei(&raw)?;
+            }
+            (
+                raw,
+                (m.protocol == crate::protocol::Protocol::Predict).then(|| "COLLATERAL".to_owned()),
+            )
         } else {
-            let raw = scalar(&x["fee"])?;
-            raw.parse::<Amount>()?;
-            (raw, None)
+            (
+                "0".to_owned(),
+                (m.protocol == crate::protocol::Protocol::Predict).then(|| "COLLATERAL".to_owned()),
+            )
         };
         result.push(Leg {
             wallet,

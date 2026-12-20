@@ -5,7 +5,7 @@ use super::{
     venue::Venue,
 };
 use crate::{
-    config::{Config, EXCHANGES, USDT},
+    config::{Config, EXCHANGES, PREDICT_EXCHANGE, USDT},
     db,
     net::{
         Network,
@@ -13,11 +13,12 @@ use crate::{
         positions::{conditional_tokens, tokens_for},
         predict::{find_rounds, find_series, period},
     },
-    protocol::{Market, keccak, scalar, topic_address},
+    protocol::{Market, Protocol, keccak, scalar, topic_address},
     units::*,
 };
 use anyhow::{Context, Result, ensure};
 use ethnum::U256;
+use futures_util::future::try_join_all;
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, time::Duration};
 use tokio::time::sleep;
@@ -83,6 +84,7 @@ async fn inspect(cfg: &Config, http: &ReadClients, venue: Venue) -> Result<Value
     let t = now();
     let mut notes: Vec<String> = vec![];
     let mut listed = BTreeSet::new();
+    let mut has_predict = false;
     let mut markets = vec![];
     let found = match find_series(http, cfg).await {
         Ok(slugs) => find_rounds(http, cfg, &slugs, t).await,
@@ -92,13 +94,24 @@ async fn inspect(cfg: &Config, http: &ReadClients, venue: Venue) -> Result<Value
         Ok(rounds) => {
             for (m, delay) in &rounds.markets {
                 listed.insert(m.exchange.clone());
-                let slot = EXCHANGES.iter().position(|e| *e == m.exchange);
+                if m.protocol == Protocol::Predict {
+                    has_predict = true;
+                }
+                let kind_label = if m.protocol == Protocol::Predict {
+                    Some("Predict v2 市场")
+                } else {
+                    EXCHANGES
+                        .iter()
+                        .position(|e| *e == m.exchange)
+                        .map(|i| KINDS[i])
+                };
                 markets.push(json!({
                     "id": m.id,
+                    "protocol": m.protocol,
                     "live": m.start <= t && m.end > t,
                     "start": bjt(m.start),
                     "end": bjt(m.end),
-                    "markets": slot.map(|i| KINDS[i]),
+                    "markets": kind_label,
                     "order_delay_ms": delay,
                 }));
             }
@@ -143,9 +156,27 @@ async fn inspect(cfg: &Config, http: &ReadClients, venue: Venue) -> Result<Value
             "listed_now": used,
         }));
     }
+    if has_predict {
+        let spenders = [wallet, PREDICT_EXCHANGE];
+        let allowance = view(http, USDT, "allowance(address,address)", &spenders, h).await?;
+        let usdt = allowance >= U256::from(cfg.max_order.0);
+        if !usdt {
+            problems.push(
+                "Predict v2 市场缺少 USDT 额度：请用这个钱包在 Predict 网页完成一次交易授权"
+                    .to_owned(),
+            );
+        }
+        approvals.push(json!({
+            "markets": "Predict v2 市场",
+            "exchange": PREDICT_EXCHANGE,
+            "usdt_allowance": usdt,
+            "shares_approved": true,
+            "listed_now": true,
+        }));
+    }
     let login = venue.jwt().await;
     let open_orders = match &login {
-        Ok(_) => match venue.no_open_orders().await {
+        Ok(_) => match venue.no_open_orders(has_predict).await {
             Ok(clear) => Some(!clear),
             Err(e) => {
                 problems.push(format!("无法查询交易所挂单：{e:#}"));
@@ -238,41 +269,57 @@ impl Exchange {
             (-CLOCK_SKEW_MS..=net.cfg.reconcile_ms.min(10000)).contains(&(t - head.time)),
             "执行钱包所在节点落后"
         );
-        let (cash, orders_clear) =
-            tokio::try_join!(net.http.balance(account, h), self.api.no_open_orders())?;
-        let mut states = vec![];
-        for m in &ms {
-            let accounts = std::slice::from_ref(account);
-            let spenders = [account.as_str(), m.exchange.as_str()];
-            let owner = [account.as_str()];
-            let (allowance, can_sell, nonce, shares) = tokio::try_join!(
-                view(&net.http, USDT, "allowance(address,address)", &spenders, h),
-                view(
-                    &net.http,
-                    conditional_tokens(m),
-                    "isApprovedForAll(address,address)",
-                    &spenders,
-                    h
-                ),
-                view(&net.http, &m.exchange, "nonces(address)", &owner, h),
-                net.http.holdings(m, accounts, &head)
-            )?;
-            let [up, down] = *shares.entries.get(account).context("本人持仓不全")?;
-            states.push((
-                m.id.clone(),
-                State {
-                    time: t,
-                    height: h,
-                    cash,
-                    allowance: Amount(u128::try_from(allowance).unwrap_or(u128::MAX)),
-                    can_sell: can_sell == U256::ONE,
-                    up,
-                    down,
-                    nonce: nonce.to_string(),
-                    orders_clear,
-                },
-            ));
-        }
+        let has_predict = ms.iter().any(|m| m.protocol == Protocol::Predict);
+        let (cash, orders_clear) = tokio::try_join!(
+            net.http.balance(account, h),
+            self.api.no_open_orders(has_predict)
+        )?;
+        let states = try_join_all(ms.iter().map(|m| {
+            let head = &head;
+            async move {
+                let accounts = std::slice::from_ref(account);
+                let spenders = [account.as_str(), m.exchange.as_str()];
+                let (allowance, can_sell, nonce, shares) = if m.protocol == Protocol::Predict {
+                    // Predict v2 sells need no ERC-1155 approval and orders carry no nonce.
+                    let (allowance, shares) = tokio::try_join!(
+                        view(&net.http, USDT, "allowance(address,address)", &spenders, h),
+                        net.http.holdings(m, accounts, head)
+                    )?;
+                    (allowance, true, "0".to_owned(), shares)
+                } else {
+                    let owner = [account.as_str()];
+                    let (allowance, approved, nonce, shares) = tokio::try_join!(
+                        view(&net.http, USDT, "allowance(address,address)", &spenders, h),
+                        view(
+                            &net.http,
+                            conditional_tokens(m),
+                            "isApprovedForAll(address,address)",
+                            &spenders,
+                            h
+                        ),
+                        view(&net.http, &m.exchange, "nonces(address)", &owner, h),
+                        net.http.holdings(m, accounts, head)
+                    )?;
+                    (allowance, approved == U256::ONE, nonce.to_string(), shares)
+                };
+                let [up, down] = *shares.entries.get(account).context("本人持仓不全")?;
+                Ok::<_, anyhow::Error>((
+                    m.id.clone(),
+                    State {
+                        time: t,
+                        height: h,
+                        cash,
+                        allowance: Amount(u128::try_from(allowance).unwrap_or(u128::MAX)),
+                        can_sell,
+                        up,
+                        down,
+                        nonce,
+                        orders_clear,
+                    },
+                ))
+            }
+        }))
+        .await?;
         if net.http.header(h).await?.hash != head.hash {
             net.reorg().await?;
             anyhow::bail!("钱包核对时出现重组")
@@ -577,6 +624,7 @@ mod tests {
             qty: amount("10"),
             cash: amount("5"),
             fee: ZERO,
+            fee_in_cash: false,
         };
         let q = crate::orders::Quote {
             qty: amount("10"),

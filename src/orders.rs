@@ -2,7 +2,7 @@
 use crate::{
     config::Config,
     db,
-    protocol::{Book, Direction, Fill, MIN_SHARES, Market, Side, keccak},
+    protocol::{Book, Direction, Fill, MIN_SHARES, Market, Protocol, Side, keccak},
     review,
     risk::Risk,
     units::{Amount, ONE, ZERO, beijing_day, now},
@@ -11,6 +11,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::BTreeMap;
 
 /// The alert sent when a market the bot traded settles: what the round made.
 pub const REVIEW: &str = "本期复盘";
@@ -68,11 +69,27 @@ pub fn quote(
                 .ceil_ratio(price, ONE)?
                 .ceil_ratio(ONE.minus(price)?, ONE)?;
         }
-        let fee = take.ceil_ratio(rate, ONE)?;
-        let received_fee = if buy {
-            fee.ceil_ratio(ONE, price)?
+        let (fee, received_fee) = if m.protocol == Protocol::Predict {
+            // Predict v2: both buyer and seller pay `rate * (p*(1-p))^exp * shares` in USDT.
+            let f = take.ceil_ratio(rate, ONE)?;
+            (f, f)
+        } else if m.fee_exponent == 0 {
+            // Legacy flat fee when fee_exponent == 0: `rate` of value (USDT) / `rate` of shares.
+            let f_usdt = gross.ceil_ratio(rate, ONE)?;
+            let f_recv = if buy {
+                take.ceil_ratio(rate, ONE)?
+            } else {
+                f_usdt
+            };
+            (f_usdt, f_recv)
         } else {
-            fee
+            let fee = take.ceil_ratio(rate, ONE)?;
+            let received_fee = if buy {
+                fee.ceil_ratio(ONE, price)?
+            } else {
+                fee
+            };
+            (fee, received_fee)
         };
         q.qty = q.qty.plus(take)?;
         q.cash = q.cash.plus(gross)?;
@@ -91,6 +108,36 @@ pub fn quote(
     }
     Ok(q)
 }
+
+/// Normalizes cumulative fill updates for one order hash into exact non-overlapping deltas
+/// and tracks proportional copy shares using floor-of-cumulative arithmetic so repeated or
+/// multi-chunk fills (`30, 30, 80, 100` @ `10%` -> exact `10`) never double-count or drift.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OrderFillTracker {
+    pub cumulative_source: Amount,
+    pub cumulative_copied: Amount,
+}
+impl OrderFillTracker {
+    /// Applies a cumulative source quantity report and returns `(delta_source, delta_copy)`.
+    /// Stale or duplicate reports (`cumulative <= self.cumulative_source`) return `(ZERO, ZERO)`.
+    pub fn apply_cumulative(
+        &mut self,
+        cumulative: Amount,
+        ratio: Amount,
+    ) -> Result<(Amount, Amount)> {
+        if cumulative <= self.cumulative_source {
+            return Ok((ZERO, ZERO));
+        }
+        let delta_source = cumulative.minus(self.cumulative_source)?;
+        let target_copy = cumulative.cost(ratio)?;
+        let delta_copy = target_copy.saturating_sub(self.cumulative_copied);
+        let next_copied = self.cumulative_copied.plus(delta_copy)?;
+        self.cumulative_source = cumulative;
+        self.cumulative_copied = next_copied;
+        Ok((delta_source, delta_copy))
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Position {
     pub leader: String,
@@ -195,6 +242,38 @@ pub fn reconcile_unredeemed(
     Ok(())
 }
 
+/// Sums USDT capital reserved by unresolved (`PENDING` / `UNKNOWN`) BUY intents so concurrent
+/// triggers across targets or markets can never over-commit cash, market caps, or loss limits.
+pub fn pending_buy_exposure(c: &Connection) -> Result<(Amount, BTreeMap<String, Amount>)> {
+    let mut total = ZERO;
+    let mut by_market: BTreeMap<String, Amount> = BTreeMap::new();
+    let mut q =
+        c.prepare_cached("SELECT data FROM intents WHERE status IN ('UNKNOWN','PENDING')")?;
+    for row in q.query_map([], |r| r.get::<_, String>(0))? {
+        let i: Intent = serde_json::from_str(&row?)?;
+        if i.side == Side::Buy {
+            // Remaining unbooked exposure of this open buy intent (including USDT buyer fee on Predict v2).
+            let cap = if i.fee_in_cash {
+                i.requested.plus(i.fee_hold.max(i.expected.fee))?
+            } else {
+                i.requested
+            };
+            let spent = if i.fee_in_cash {
+                i.filled.cash.plus(i.filled.fee_asset)?
+            } else {
+                i.filled.cash
+            };
+            let rem = cap.saturating_sub(spent);
+            if rem > ZERO {
+                total = total.plus(rem)?;
+                let entry = by_market.entry(i.market).or_insert(ZERO);
+                *entry = entry.plus(rem)?;
+            }
+        }
+    }
+    Ok((total, by_market))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Portfolio {
     pub cash: Amount,
@@ -260,6 +339,37 @@ impl Portfolio {
         db::put(c, "portfolio", self)?;
         db::put(c, "portfolio_summary", &self.summary_for(live))
     }
+    /// Like `check_open`, also accounting for USDT and market slots already reserved by
+    /// `PENDING`/`UNKNOWN` BUY intents in `c` so concurrent entries never exceed limits.
+    pub fn check_open_in(
+        &self,
+        c: &Connection,
+        risk: &Risk,
+        id: &str,
+        budget: Amount,
+    ) -> Result<Option<(&'static str, String)>> {
+        self.check_open_with_fee(c, risk, id, budget, ZERO)
+    }
+    /// Like `check_open_in`, also including an extra USDT fee charged on top of `budget`
+    /// (Predict v2 BUY taker fee) against free cash, market cap, and daily loss limits.
+    pub fn check_open_with_fee(
+        &self,
+        c: &Connection,
+        risk: &Risk,
+        id: &str,
+        budget: Amount,
+        extra_fee: Amount,
+    ) -> Result<Option<(&'static str, String)>> {
+        let (pending_total, pending_by_market) = pending_buy_exposure(c)?;
+        self.check_open_reserved(
+            risk,
+            id,
+            budget,
+            extra_fee,
+            pending_total,
+            &pending_by_market,
+        )
+    }
     /// Returns `Ok(None)` when `budget` fits every cash and risk limit, or
     /// `Ok(Some((reason, detail)))` naming the exact limit that rejected the entry.
     pub fn check_open(
@@ -268,11 +378,24 @@ impl Portfolio {
         id: &str,
         budget: Amount,
     ) -> Result<Option<(&'static str, String)>> {
+        self.check_open_reserved(risk, id, budget, ZERO, ZERO, &BTreeMap::new())
+    }
+    fn check_open_reserved(
+        &self,
+        risk: &Risk,
+        id: &str,
+        budget: Amount,
+        extra_fee: Amount,
+        pending_total: Amount,
+        pending_by_market: &BTreeMap<String, Amount>,
+    ) -> Result<Option<(&'static str, String)>> {
         use crate::units::short;
         if budget == ZERO {
             return Ok(Some(("下单金额为 0", "计算出的下单金额为 0 U".into())));
         }
-        if budget > self.cash {
+        let total_cost = budget.plus(extra_fee)?;
+        let free_cash = self.cash.saturating_sub(pending_total);
+        if total_cost > free_cash {
             let reason = if self.live {
                 "钱包余额不足"
             } else {
@@ -281,14 +404,15 @@ impl Portfolio {
             return Ok(Some((
                 reason,
                 format!(
-                    "{} {} U，需要 {} U",
+                    "{} {} U（在途预占 {} U），需要 {} U",
                     if self.live {
                         "钱包余额"
                     } else {
                         "策略现金"
                     },
                     short(self.cash),
-                    short(budget)
+                    short(pending_total),
+                    short(total_cost)
                 ),
             )));
         }
@@ -302,36 +426,49 @@ impl Portfolio {
                 ),
             )));
         }
-        let spent = self.positions.get(id).map_or(ZERO, |p| p.spent);
-        if spent.plus(budget)? > risk.max_market {
+        let spent = self
+            .positions
+            .get(id)
+            .map_or(ZERO, |p| p.spent)
+            .plus(pending_by_market.get(id).copied().unwrap_or(ZERO))?;
+        if spent.plus(total_cost)? > risk.max_market {
             return Ok(Some((
                 "单场累计已满",
                 format!(
-                    "本场已买 {} U + {} U 超过上限 {} U",
+                    "本场已买/预占 {} U + {} U 超过上限 {} U",
                     short(spent),
-                    short(budget),
+                    short(total_cost),
                     short(risk.max_market)
                 ),
             )));
         }
-        let mut open = self.positions.values().filter(|p| p.qty >= MIN_SHARES);
-        let active = open.clone().count();
+        let mut open = self.positions.iter().filter(|(_, p)| p.qty >= MIN_SHARES);
+        let active_held = open.clone().count();
+        let pending_extra_markets = pending_by_market
+            .keys()
+            .filter(|mid| self.positions.get(*mid).is_none_or(|p| p.qty < MIN_SHARES))
+            .count();
+        let active = active_held + pending_extra_markets;
         if active >= risk.max_markets {
             return Ok(Some((
                 "同时持仓已满",
-                format!("当前已持仓 {active} / {} 个市场", risk.max_markets),
+                format!("当前已持仓/预占 {active} / {} 个市场", risk.max_markets),
             )));
         }
-        let open_basis = open.try_fold(ZERO, |acc, p| acc.plus(p.basis))?;
-        let worst = self.loss.plus(open_basis)?.plus(budget)?;
+        let open_basis = open.try_fold(ZERO, |acc, (_, p)| acc.plus(p.basis))?;
+        let worst = self
+            .loss
+            .plus(open_basis)?
+            .plus(pending_total)?
+            .plus(total_cost)?;
         if worst > risk.loss {
             return Ok(Some((
                 "当日亏损额度不足",
                 format!(
-                    "今日已亏 {} U + 持仓 {} U + 本单 {} U 超过上限 {} U",
+                    "今日已亏 {} U + 持仓/预占 {} U + 本单 {} U 超过上限 {} U",
                     short(self.loss),
-                    short(open_basis),
-                    short(budget),
+                    short(open_basis.plus(pending_total)?),
+                    short(total_cost),
                     short(risk.loss)
                 ),
             )));
@@ -418,10 +555,16 @@ pub struct Intent {
     pub status: Status,
     pub filled: Receipt,
     /// The fewest and most shares a complete live buy may give, when not exactly the
-    /// plan's: the signed minimum, and what its cost buys at the planned average. The
-    /// venue fills within the slippage, so the shares depend on how the book moved.
+    /// plan's: the signed minimum, and the upper share bound including price improvement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shares: Option<(Amount, Amount)>,
+    /// True when `filled.fee_asset` is denominated in USDT collateral rather than outcome shares
+    /// (always true for sells and for Predict v2 buys; false for legacy CTF buys).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fee_in_cash: bool,
+    /// Conservative USDT fee hold reserved on Predict v2 BUY intents (`predict_max_fee`).
+    #[serde(default)]
+    pub fee_hold: Amount,
 }
 impl Intent {
     pub fn plan(
@@ -452,6 +595,8 @@ impl Intent {
             status: Status::Pending,
             filled: Receipt::default(),
             shares: None,
+            fee_in_cash: f.fee_in_cash || f.side == Side::Sell,
+            fee_hold: ZERO,
         }
     }
     pub fn receipt(&self) -> Receipt {
@@ -503,6 +648,18 @@ pub fn reconcile(
         return Ok(ZERO);
     }
     let prev = &intent.filled;
+    // Out-of-order stale or duplicate cumulative callback while still open: ignore idempotently.
+    if status.open()
+        && (r.qty < prev.qty
+            || r.cash < prev.cash
+            || r.fee_asset < prev.fee_asset
+            || (status == intent.status
+                && r.qty == prev.qty
+                && r.cash == prev.cash
+                && r.fee_asset == prev.fee_asset))
+    {
+        return Ok(ZERO);
+    }
     let delta = r.qty.minus(prev.qty)?;
     let cash = r.cash.minus(prev.cash)?;
     let fee = r.fee_asset.minus(prev.fee_asset)?;
@@ -550,19 +707,31 @@ pub fn reconcile(
                     // A ledger from before leftovers were written off can still hold one.
                     portfolio.write_off_leftover(&intent.market)?;
                 }
-                ensure!(
-                    r.cash <= intent.requested
-                        && r.cash <= r.qty.ceil_ratio(intent.limit, ONE)?
-                        && delta > fee,
-                    "买入超限"
-                );
+                let (net_shares, total_cash) = if intent.fee_in_cash {
+                    // Predict v2 buy: buyer receives full shares and pays fee in USDT on top.
+                    ensure!(
+                        r.cash <= intent.requested
+                            && r.cash <= r.qty.ceil_ratio(intent.limit, ONE)?,
+                        "买入超限"
+                    );
+                    (delta, cash.plus(fee)?)
+                } else {
+                    // Legacy CTF buy: fee is deducted from received outcome shares.
+                    ensure!(
+                        r.cash <= intent.requested
+                            && r.cash <= r.qty.ceil_ratio(intent.limit, ONE)?
+                            && delta > fee,
+                        "买入超限"
+                    );
+                    (delta.minus(fee)?, cash)
+                };
                 let has_other_open = portfolio
                     .positions
                     .iter()
                     .any(|(mid, pos)| mid != &intent.market && pos.qty >= MIN_SHARES);
                 let pre_cash = if live {
                     if already_in_wallet {
-                        live_cash(c)?.unwrap_or(portfolio.cash).plus(cash)?
+                        live_cash(c)?.unwrap_or(portfolio.cash).plus(total_cash)?
                     } else {
                         portfolio.cash
                     }
@@ -594,10 +763,10 @@ pub fn reconcile(
                     p.leg_proceeds = ZERO;
                 }
                 ensure!(p.dir == intent.dir, "不能混合不同方向的持仓");
-                p.qty = p.qty.plus(delta.minus(fee)?)?;
-                p.basis = p.basis.plus(cash)?;
-                p.spent = p.spent.plus(cash)?;
-                p.leg_cost = p.leg_cost.plus(cash)?;
+                p.qty = p.qty.plus(net_shares)?;
+                p.basis = p.basis.plus(total_cash)?;
+                p.spent = p.spent.plus(total_cash)?;
+                p.leg_cost = p.leg_cost.plus(total_cash)?;
                 p.seq = intent.seq;
                 if live {
                     if already_in_wallet {
@@ -605,11 +774,11 @@ pub fn reconcile(
                             portfolio.cash = wallet;
                         }
                     } else {
-                        portfolio.cash = portfolio.cash.saturating_sub(cash);
+                        portfolio.cash = portfolio.cash.saturating_sub(total_cash);
                         db::put(c, "cash_dirty", &true)?;
                     }
                     let pre_i = i128::try_from(pre_cash.0).unwrap_or(i128::MAX);
-                    let cash_i = i128::try_from(cash.0).unwrap_or(i128::MAX);
+                    let cash_i = i128::try_from(total_cash.0).unwrap_or(i128::MAX);
                     let base_before = if has_other_open || read_unredeemed_raw(c)? > ZERO {
                         read_baseline(c)?.unwrap_or(pre_i)
                     } else {
@@ -617,7 +786,7 @@ pub fn reconcile(
                     };
                     write_baseline(c, base_before.saturating_sub(cash_i))?;
                 } else {
-                    portfolio.cash = portfolio.cash.minus(cash)?;
+                    portfolio.cash = portfolio.cash.minus(total_cash)?;
                 }
             }
             Side::Sell => {

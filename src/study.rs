@@ -20,8 +20,39 @@ use std::{
 const DELAYS: [i64; 5] = [500, 1000, 2000, 3000, 5000];
 
 pub(crate) fn save_terms(c: &Connection, m: &Market, t: i64) -> Result<()> {
+    let meta = serde_json::to_string(m)?;
+    // When the newest frame for this market has identical metadata, is still valid at `t`
+    // (no validity gap), and `valid_until` does not shrink, extend `valid_until` in place
+    // instead of appending duplicate rows every refresh cycle. Interruption frames
+    // (`valid_until == 0`), recovery frames, and metadata changes always insert a new row.
+    if m.valid_until > 0
+        && let Some((last_obs, last_valid, last_meta)) = c
+            .prepare_cached(
+                "SELECT observed_ms,valid_until,metadata FROM market_frames WHERE market=?1 ORDER BY observed_ms DESC LIMIT 1",
+            )?
+            .query_row([&m.id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .optional()?
+        && last_obs <= t
+        && last_valid >= t
+        && m.valid_until >= last_valid
+        && last_meta == meta
+    {
+        if m.valid_until > last_valid {
+            c.prepare_cached(
+                "UPDATE market_frames SET valid_until=?1 WHERE market=?2 AND observed_ms=?3",
+            )?
+            .execute(params![m.valid_until, m.id, last_obs])?;
+        }
+        return Ok(());
+    }
     c.prepare_cached("INSERT INTO market_frames VALUES(?,?,?,?) ON CONFLICT(market,observed_ms) DO UPDATE SET valid_until=excluded.valid_until,metadata=excluded.metadata")?
-        .execute(params![m.id,t,m.valid_until,serde_json::to_string(m)?])?;
+        .execute(params![m.id, t, m.valid_until, meta])?;
     Ok(())
 }
 
@@ -64,7 +95,11 @@ fn inputs(c: &Connection, m: &Market, w: &Watchlist) -> Result<Option<Vec<Input>
             let (payload, observed): (String, i64) =
                 statement.query_row([&component], |r| Ok((r.get(0)?, r.get(1)?)))?;
             let log: Log = serde_json::from_str(&payload)?;
-            let fill = log.decode(m)?;
+            let fill = log
+                .decode_all(m)?
+                .into_iter()
+                .find(|f| f.id == component)
+                .context("归档成交与市场或组件 ID 不匹配")?;
             ensure!(
                 fill.id == component
                     && fill.wallet == wallet
@@ -264,6 +299,563 @@ pub fn compare(path: &Path, cfg: &Config, w: &Watchlist, requested: Option<&str>
         "scope":"单场次离线估算，额外延迟从原决策时间开始。无跨场资金占用或排队撮合建模。",
         "decision_count":study.trades.len(),"scenarios":rows}),
     )
+}
+
+/// Delay grid (ms) required for causal copy-trading sensitivity analysis.
+pub const SWEEP_DELAYS_MS: [i64; 9] = [0, 50, 100, 200, 300, 500, 1000, 2000, 3000];
+/// Chase-allowance grid in USDT price delta (0, 0.5, 1, 1.5, 2, 3 cents).
+pub const SWEEP_CHASE_CENTS: [(&str, u128); 6] = [
+    ("0¢", 0),
+    ("0.5¢", 5_000_000_000_000_000),
+    ("1¢", 10_000_000_000_000_000),
+    ("1.5¢", 15_000_000_000_000_000),
+    ("2¢", 20_000_000_000_000_000),
+    ("3¢", 30_000_000_000_000_000),
+];
+
+#[derive(Clone)]
+struct SweepSpec {
+    label: String,
+    delay_ms: i64,
+    chase: crate::units::Amount,
+    ratio: crate::units::Amount,
+    fixed: crate::units::Amount,
+    confirmations: usize,
+    instant_follow: bool,
+    expiry_ms: i64,
+    sell_batch_ms: u64,
+}
+
+#[derive(Default)]
+struct SweepAgg {
+    markets: usize,
+    simulated: usize,
+    insufficient: usize,
+    no_order: usize,
+    wins: usize,
+    losses: usize,
+    orders: usize,
+    buys: usize,
+    sells: usize,
+    net_wei: i128,
+    fees: crate::units::Amount,
+    skipped_reasons: BTreeMap<String, u64>,
+}
+
+impl SweepAgg {
+    fn json(&self, label: &str) -> Value {
+        let settled = self.wins + self.losses;
+        let win_rate =
+            (settled > 0).then(|| (self.wins as f64 * 1000.0 / settled as f64).round() / 10.0);
+        json!({
+            "label": label,
+            "markets": self.markets,
+            "simulated": self.simulated,
+            "no_order": self.no_order,
+            "insufficient": self.insufficient,
+            "wins": self.wins,
+            "losses": self.losses,
+            "win_rate_pct": win_rate,
+            "orders": self.orders,
+            "buys": self.buys,
+            "sells": self.sells,
+            "net_pnl_u": crate::review::money(self.net_wei),
+            "fees_u": crate::units::short(self.fees),
+            "top_skips": self.skipped_reasons,
+        })
+    }
+}
+
+enum EvalSource<'a> {
+    Archive(&'a Connection),
+    Flat(&'a Book),
+}
+
+struct EvalOutcome {
+    status: &'static str,
+    pnl_wei: Option<i128>,
+    fees: crate::units::Amount,
+    buys: usize,
+    sells: usize,
+    reasons: BTreeMap<String, u64>,
+}
+
+fn eval_market_spec(
+    source: EvalSource<'_>,
+    market: &Market,
+    winner: Direction,
+    trades: &[Input],
+    base_cfg: &Config,
+    w: &Watchlist,
+    spec: &SweepSpec,
+) -> Result<EvalOutcome> {
+    let mut cfg = base_cfg.clone();
+    cfg.chase = spec.chase;
+    cfg.ratio = spec.ratio;
+    cfg.fixed = spec.fixed;
+    cfg.confirmations = spec.confirmations;
+    cfg.expiry = spec.expiry_ms;
+    // Archive inputs keep their original sell-burst grouping (up to 250 ms span);
+    // do not shrink `sell_batch_ms` below that span when replaying pre-grouped archive inputs.
+    cfg.sell_batch_ms = if matches!(source, EvalSource::Archive(_)) {
+        250
+    } else {
+        spec.sell_batch_ms
+    };
+    let engine = Engine::new(&cfg, w);
+    let mut db = db::memory()?;
+    if spec.instant_follow {
+        let mut r = crate::risk::Risk::of(&cfg);
+        r.instant_follow = true;
+        db::put(&db, "risk", &r)?;
+    }
+    let mut fees = ZERO;
+    let mut gaps = 0usize;
+    let mut buys = 0usize;
+    let mut sells = 0usize;
+    let mut reasons: BTreeMap<String, u64> = BTreeMap::new();
+    let mut last = market.end;
+    for signal in trades {
+        let t = signal
+            .time
+            .checked_add(spec.delay_ms)
+            .context("延迟时间越界")?;
+        last = last.max(t);
+        if t >= market.end {
+            *reasons.entry("已到期".into()).or_default() += 1;
+            continue;
+        }
+        let (m, book) = match source {
+            EvalSource::Archive(src) => {
+                let Some(m) = terms_at(src, market, t)? else {
+                    *reasons.entry("缺少当时的市场参数".into()).or_default() += 1;
+                    gaps += 1;
+                    break;
+                };
+                if m.valid_until < t {
+                    *reasons.entry("当时市场暂停或参数过期".into()).or_default() += 1;
+                    gaps += 1;
+                    break;
+                }
+                let book = book_at(src, &m.id, t)?;
+                (m, book)
+            }
+            EvalSource::Flat(b) => (
+                market.clone(),
+                Some(Book {
+                    time: t,
+                    bids: b.bids.clone(),
+                    asks: b.asks.clone(),
+                }),
+            ),
+        };
+        let d = db::write(&mut db, |c| {
+            engine.ingest_burst(c, &m, book.as_ref(), &signal.rows, t, false)
+        })?;
+        *reasons.entry(d.reason.to_owned()).or_default() += 1;
+        if d.reason == "盘口过期" || db::flag(&db, &format!("lock:{}", m.id))? {
+            gaps += 1;
+            break;
+        }
+        if let Some(hash) = d.intent {
+            let i = Intent::by_hash(&db, &hash)?.context("模拟订单缺失")?;
+            fees = fees.plus(i.expected.fee)?;
+            match i.side {
+                crate::protocol::Side::Buy => buys += 1,
+                crate::protocol::Side::Sell => sells += 1,
+            }
+        }
+    }
+    let status = if gaps > 0 {
+        "insufficient"
+    } else if buys + sells == 0 {
+        "no_order"
+    } else {
+        "simulated"
+    };
+    let pnl_wei = if status == "simulated" {
+        db::write(&mut db, |c| orders::settle(c, &cfg, market, winner, last))?;
+        let end_cash = Portfolio::load(&db, &cfg, last)?.cash;
+        let diff = if end_cash >= cfg.cash {
+            i128::try_from(end_cash.0 - cfg.cash.0).unwrap_or(i128::MAX)
+        } else {
+            -i128::try_from(cfg.cash.0 - end_cash.0).unwrap_or(i128::MAX)
+        };
+        Some(diff)
+    } else {
+        None
+    };
+    Ok(EvalOutcome {
+        status,
+        pnl_wei,
+        fees,
+        buys,
+        sells,
+        reasons,
+    })
+}
+
+fn default_sweep_specs(
+    cfg: &Config,
+    include_sell_batch: bool,
+) -> Vec<(&'static str, Vec<SweepSpec>)> {
+    let base = |label: String| SweepSpec {
+        label,
+        delay_ms: 0,
+        chase: cfg.chase,
+        ratio: cfg.ratio,
+        fixed: cfg.fixed,
+        confirmations: cfg.confirmations,
+        instant_follow: false,
+        expiry_ms: cfg.expiry,
+        sell_batch_ms: cfg.sell_batch_ms,
+    };
+    let delays = SWEEP_DELAYS_MS
+        .into_iter()
+        .map(|d| {
+            let mut s = base(format!("{d}ms"));
+            s.delay_ms = d;
+            s
+        })
+        .collect();
+    let chases = SWEEP_CHASE_CENTS
+        .into_iter()
+        .map(|(lbl, wei)| {
+            let mut s = base(lbl.into());
+            s.chase = crate::units::Amount(wei);
+            s
+        })
+        .collect();
+    let modes = vec![
+        {
+            let mut s = base("固定金额·单账号".into());
+            s.ratio = ZERO;
+            s.confirmations = 1;
+            s
+        },
+        {
+            let mut s = base("固定金额·双账号确认".into());
+            s.ratio = ZERO;
+            s.confirmations = 2;
+            s
+        },
+        {
+            let mut s = base("比例 10%·单账号".into());
+            s.ratio = crate::units::Amount(100_000_000_000_000_000);
+            s.confirmations = 1;
+            s
+        },
+        {
+            let mut s = base("比例 5%·单账号".into());
+            s.ratio = crate::units::Amount(50_000_000_000_000_000);
+            s.confirmations = 1;
+            s
+        },
+        {
+            let mut s = base("即时跟单(0U门槛)".into());
+            s.instant_follow = true;
+            s
+        },
+        {
+            let mut s = base("原门槛(3s/500U)".into());
+            s.instant_follow = false;
+            s
+        },
+    ];
+    let mut timing = vec![
+        {
+            let mut s = base("有效期 5s".into());
+            s.expiry_ms = 5_000;
+            s
+        },
+        {
+            let mut s = base("有效期 15s".into());
+            s.expiry_ms = 15_000;
+            s
+        },
+        {
+            let mut s = base("有效期 30s".into());
+            s.expiry_ms = 30_000;
+            s
+        },
+    ];
+    if include_sell_batch {
+        timing.extend([
+            {
+                let mut s = base("卖单合并 0ms".into());
+                s.sell_batch_ms = 0;
+                s
+            },
+            {
+                let mut s = base("卖单合并 100ms".into());
+                s.sell_batch_ms = 100;
+                s
+            },
+            {
+                let mut s = base("卖单合并 250ms".into());
+                s.sell_batch_ms = 250;
+                s
+            },
+        ]);
+    }
+    vec![
+        ("delay_ms", delays),
+        ("chase_cents", chases),
+        ("mode", modes),
+        ("timing", timing),
+    ]
+}
+
+/// Strictly causal sensitivity sweep over every complete settled market in a read-only
+/// paper archive, with automatic chronological in-sample / out-of-sample split when N >= 4.
+pub fn sweep_archive(path: &Path, cfg: &Config, w: &Watchlist) -> Result<Value> {
+    if !path.is_file() {
+        return Ok(json!({
+            "status": "insufficient",
+            "reason": "没有本地模拟账本，无法执行多场次因果回放敏感性分析。",
+            "markets_count": 0,
+            "out_of_sample": {"available": false, "reason": "无历史场次数据"},
+            "groups": {}
+        }));
+    }
+    let mut archive = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let c = archive.transaction()?;
+    ensure!(!db::flag(&c, "live")?, "只分析模拟数据");
+    let mut ids = Vec::<String>::new();
+    {
+        let mut q = c.prepare(
+            "SELECT substr(key,8) FROM kv WHERE key>'winner:' AND key<'winner;' ORDER BY key",
+        )?;
+        for row in q.query_map([], |r| r.get::<_, String>(0))? {
+            ids.push(row?);
+        }
+    }
+    let mut eligible = Vec::<(Market, Direction, Vec<Input>)>::new();
+    for id in ids {
+        let Some(m) = db::get::<Market>(&c, &format!("market_meta:{id}"))? else {
+            continue;
+        };
+        let Some(winner) = db::get::<Direction>(&c, &format!("winner:{id}"))? else {
+            continue;
+        };
+        if m.validate().is_err()
+            || m.id != id
+            || m.asset != cfg.asset
+            || m.seconds != cfg.seconds
+            || now() < m.end
+            || db::flag(&c, &format!("lock:{id}"))?
+            || db::pending(&c, Some(&id))?
+        {
+            continue;
+        }
+        let complete: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM totals WHERE market=?1) AND NOT EXISTS(SELECT 1 FROM totals WHERE market=?1 AND (chain_qty!=rest_qty OR checked=0)) AND EXISTS(SELECT 1 FROM books WHERE market=?1) AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='market_frames')",
+            [&id],
+            |r| r.get(0),
+        )?;
+        if !complete {
+            continue;
+        }
+        let Some(trades) = inputs(&c, &m, w)? else {
+            continue;
+        };
+        if !trades.is_empty() {
+            eligible.push((m, winner, trades));
+        }
+    }
+    eligible.sort_by_key(|(m, _, _)| m.start);
+    if eligible.is_empty() {
+        return Ok(json!({
+            "status": "insufficient",
+            "reason": "账本中没有满足完整盘口、参数与双源核对条件的已结算场次。",
+            "markets_count": 0,
+            "out_of_sample": {"available": false, "reason": "样本场次为 0"},
+            "groups": {}
+        }));
+    }
+    let run_set = |slice: &[(Market, Direction, Vec<Input>)]| -> Result<Value> {
+        let mut groups = serde_json::Map::new();
+        for (name, specs) in default_sweep_specs(cfg, false) {
+            let mut rows = Vec::with_capacity(specs.len());
+            for spec in specs {
+                let mut agg = SweepAgg::default();
+                for (m, winner, trades) in slice {
+                    agg.markets += 1;
+                    let out = eval_market_spec(
+                        EvalSource::Archive(&c),
+                        m,
+                        *winner,
+                        trades,
+                        cfg,
+                        w,
+                        &spec,
+                    )?;
+                    match out.status {
+                        "simulated" => agg.simulated += 1,
+                        "no_order" => agg.no_order += 1,
+                        _ => agg.insufficient += 1,
+                    }
+                    if let Some(p) = out.pnl_wei {
+                        agg.net_wei += p;
+                        if p > 0 {
+                            agg.wins += 1;
+                        } else if p < 0 {
+                            agg.losses += 1;
+                        }
+                    }
+                    agg.fees = agg.fees.plus(out.fees)?;
+                    agg.buys += out.buys;
+                    agg.sells += out.sells;
+                    agg.orders += out.buys + out.sells;
+                    for (k, v) in out.reasons {
+                        *agg.skipped_reasons.entry(k).or_default() += v;
+                    }
+                }
+                rows.push(agg.json(&spec.label));
+            }
+            groups.insert(name.to_owned(), Value::Array(rows));
+        }
+        Ok(Value::Object(groups))
+    };
+    let all_groups = run_set(&eligible)?;
+    let oos = if eligible.len() >= 4 {
+        let mid = eligible.len() / 2;
+        json!({
+            "available": true,
+            "train_markets": mid,
+            "test_markets": eligible.len() - mid,
+            "train": run_set(&eligible[..mid])?,
+            "test": run_set(&eligible[mid..])?,
+        })
+    } else {
+        json!({
+            "available": false,
+            "reason": format!("完整已结算场次仅 {} 期（需至少 4 期才能切分样本内外），以下结果仅供参考，不得据此自动调参。", eligible.len()),
+        })
+    };
+    Ok(json!({
+        "status": "ok",
+        "markets_count": eligible.len(),
+        "causal_guarantee": "严格因果：所有盘口、市场费率参数和信号仅取决策时刻 <= t 的历史快照，严禁未来数据。",
+        "out_of_sample": oos,
+        "groups": all_groups,
+    }))
+}
+
+/// Runs the full causal sensitivity sweep on the repository's real historical on-chain fill
+/// fixture paired with the explicitly synthetic `simulation.json` book. Explicitly annotates
+/// the N=1 synthetic-book limitation so no result is ever misrepresented as live backtest proof.
+pub fn sweep_fixture(
+    root: &Path,
+    sim: &crate::replay::Simulation,
+    cfg: &Config,
+    w: &Watchlist,
+    winner: Direction,
+) -> Result<Value> {
+    let market = sim.market(root)?;
+    let file = std::fs::File::open(root.join("orderfilled.jsonl"))?;
+    let reader = std::io::BufReader::new(file);
+    let mut entries = std::io::BufRead::lines(reader)
+        .map(|line| {
+            let raw: Log = serde_json::from_str(&line?)?;
+            let fill = raw.decode(&market)?;
+            let observed = fill.time;
+            Ok((fill, raw, observed))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    entries.sort_by_key(|(f, _, _)| (f.block, f.index));
+    let flat = Book {
+        time: market.start,
+        bids: vec![(sim.yes_bid(), sim.depth())],
+        asks: vec![(sim.yes_ask(), sim.depth())],
+    };
+    let build_inputs = |sell_batch_ms: u64| -> Vec<Input> {
+        let mut out = Vec::new();
+        let mut start = 0;
+        while start < entries.len() {
+            let (f, _, seen) = &entries[start];
+            let mut end = start + 1;
+            let delay = if f.side == crate::protocol::Side::Sell {
+                sell_batch_ms as i64
+            } else {
+                0
+            };
+            if delay > 0 {
+                while let Some((next, _, stamp)) = entries.get(end) {
+                    if next.side != crate::protocol::Side::Sell
+                        || next.hash != f.hash
+                        || next.wallet != f.wallet
+                        || next.taker != f.taker
+                        || next.dir != f.dir
+                        || stamp - seen > delay
+                    {
+                        break;
+                    }
+                    end += 1;
+                }
+            }
+            let time = entries
+                .get(end)
+                .map_or(seen + delay, |r| (seen + delay).min(r.2));
+            out.push(Input {
+                time,
+                rows: entries[start..end].to_vec(),
+            });
+            start = end;
+        }
+        out
+    };
+    let mut groups = serde_json::Map::new();
+    for (name, specs) in default_sweep_specs(cfg, true) {
+        let mut rows = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let trades = build_inputs(spec.sell_batch_ms);
+            let mut agg = SweepAgg {
+                markets: 1,
+                ..Default::default()
+            };
+            let out = eval_market_spec(
+                EvalSource::Flat(&flat),
+                &market,
+                winner,
+                &trades,
+                cfg,
+                w,
+                &spec,
+            )?;
+            match out.status {
+                "simulated" => agg.simulated += 1,
+                "no_order" => agg.no_order += 1,
+                _ => agg.insufficient += 1,
+            }
+            if let Some(p) = out.pnl_wei {
+                agg.net_wei += p;
+                if p > 0 {
+                    agg.wins += 1;
+                } else if p < 0 {
+                    agg.losses += 1;
+                }
+            }
+            agg.fees = agg.fees.plus(out.fees)?;
+            agg.buys += out.buys;
+            agg.sells += out.sells;
+            agg.orders += out.buys + out.sells;
+            for (k, v) in out.reasons {
+                *agg.skipped_reasons.entry(k).or_default() += v;
+            }
+            rows.push(agg.json(&spec.label));
+        }
+        groups.insert(name.to_owned(), Value::Array(rows));
+    }
+    Ok(json!({
+        "status": "synthetic_fixture_only",
+        "market": market.id,
+        "assumed_winner": winner,
+        "markets_count": 1,
+        "limitation": "仓库样本仅包含 1 个真实链上成交场次（977 笔成交）配合成静态盘口（bid=0.50/ask=0.51/depth=500），无法反映真实延迟下盘口价差衰减，且无法做样本外验证；实盘调参需先在本地采集至少 4 个以上完整已结算场次后运行 compare --sweep。",
+        "out_of_sample": {"available": false, "reason": "样本场次仅 1 期（合成静态盘口）"},
+        "groups": groups,
+    }))
 }
 
 #[cfg(test)]

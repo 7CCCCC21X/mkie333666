@@ -62,8 +62,10 @@ pub struct Round {
     pub first_ms: Option<i64>,
     /// The round also bought the other direction.
     pub reversed: bool,
-    /// Shares the venue kept as the fee on our buys. `bought` includes them.
+    /// Shares the venue kept as the fee on LEGACY buys. `bought` includes them.
     pub fee: Amount,
+    /// USDT paid as the fee on PREDICT v2 buys. `cost` already includes it.
+    pub fee_cash: Amount,
 }
 impl Round {
     /// What the round made, in wei of USDT, negative for a loss. Once its payout is known.
@@ -218,6 +220,7 @@ pub fn rounds(c: &Connection, market: Option<&str>) -> Result<Vec<Round>> {
                         first_ms: decided,
                         reversed: false,
                         fee: ZERO,
+                        fee_cash: ZERO,
                     },
                     held: [ZERO; 2],
                     entry: (ZERO, ZERO),
@@ -236,10 +239,17 @@ pub fn rounds(c: &Connection, market: Option<&str>) -> Result<Vec<Round>> {
         match i.side {
             Side::Buy => {
                 s.x.buys += 1;
-                s.x.cost = s.x.cost.plus(f.cash)?;
+                if i.fee_in_cash {
+                    // PREDICT v2 charges buyer fees in USDT on top of quote cash; full shares are credited.
+                    s.x.cost = s.x.cost.plus(f.cash)?.plus(f.fee_asset)?;
+                    s.x.fee_cash = s.x.fee_cash.plus(f.fee_asset)?;
+                    *held = held.plus(f.qty)?;
+                } else {
+                    s.x.cost = s.x.cost.plus(f.cash)?;
+                    s.x.fee = s.x.fee.plus(f.fee_asset)?;
+                    *held = held.plus(f.qty.saturating_sub(f.fee_asset))?;
+                }
                 s.x.bought = s.x.bought.plus(f.qty)?;
-                s.x.fee = s.x.fee.plus(f.fee_asset)?;
-                *held = held.plus(f.qty.saturating_sub(f.fee_asset))?;
                 if i.dir == s.x.dir {
                     s.entry = (s.entry.0.plus(f.cash)?, s.entry.1.plus(f.qty)?);
                 } else {
@@ -353,9 +363,12 @@ pub fn text(x: &Round, name: &str) -> String {
         write!(s, "，出块到下单 {ms} 毫秒").ok();
     }
     write!(s, "\n买入 {} 份，花 {} U", short(x.bought), short(x.cost)).ok();
-    // The venue keeps its fee on a buy in shares, so fewer than were bought are held.
+    // LEGACY keeps buy fees in shares; PREDICT v2 charges buy fees in USDT.
     if let Some(fee) = Some(short(x.fee)).filter(|f| f != "0") {
         write!(s, "，手续费 {fee} 份").ok();
+    }
+    if let Some(fee_u) = Some(short(x.fee_cash)).filter(|f| f != "0") {
+        write!(s, "，手续费 {fee_u} U").ok();
     }
     if x.sells > 0 {
         write!(s, "；卖出 {} 份，得 {} U", short(x.sold), short(x.proceeds)).ok();
@@ -3118,6 +3131,725 @@ pub fn view(
         "controls_total": e.controls.len(),
         "frozen": e.frozen.iter().map(|(why, n, at, market)| json!({"reason": why, "count": n, "last_ms": at, "market": market})).collect::<Vec<_>>(),
     }))
+}
+
+#[derive(Default)]
+struct TargetMarketAcc {
+    cost: Amount,
+    proceeds: Amount,
+    held: [Amount; 2],
+    fills: usize,
+}
+
+#[derive(Default)]
+struct TargetWalletAcc {
+    rounds: usize,
+    wins: usize,
+    losses: usize,
+    pnl_wei: i128,
+    cost: Amount,
+    per_market: HashMap<String, i128>,
+}
+
+#[derive(Default)]
+struct SideExecAcc {
+    submitted: usize,
+    filled: usize,
+    partial: usize,
+    unfilled: usize,
+    slip_sum_cents: f64,
+    slip_n: usize,
+    fee_wei: u128,
+}
+impl SideExecAcc {
+    fn json(&self) -> Value {
+        let rate = (self.submitted > 0).then(|| {
+            ((self.filled + self.partial) as f64 * 1000.0 / self.submitted as f64).round() / 10.0
+        });
+        let avg_slip = (self.slip_n > 0)
+            .then(|| (self.slip_sum_cents * 100.0 / self.slip_n as f64).round() / 100.0);
+        json!({
+            "submitted": self.submitted,
+            "filled": self.filled,
+            "partial": self.partial,
+            "unfilled": self.unfilled,
+            "fill_rate_pct": rate,
+            "avg_slippage_cents": avg_slip,
+            "fee_u": short(Amount(self.fee_wei)),
+        })
+    }
+}
+
+#[derive(Default)]
+struct BucketAcc {
+    rounds: usize,
+    settled: usize,
+    wins: usize,
+    losses: usize,
+    pnl_wei: i128,
+    cost: Amount,
+}
+impl BucketAcc {
+    fn add(&mut self, r: &Round) {
+        self.rounds += 1;
+        if let Ok(c) = self.cost.plus(r.cost) {
+            self.cost = c;
+        }
+        if !r.open
+            && let Some(p) = r.pnl()
+        {
+            self.settled += 1;
+            self.pnl_wei += p;
+            if p > 0 {
+                self.wins += 1;
+            } else if p < 0 {
+                self.losses += 1;
+            }
+        }
+    }
+    fn json(&self, label: &str) -> Value {
+        let win_rate = (self.settled > 0)
+            .then(|| (self.wins as f64 * 1000.0 / self.settled as f64).round() / 10.0);
+        json!({
+            "label": label,
+            "rounds": self.rounds,
+            "settled": self.settled,
+            "wins": self.wins,
+            "losses": self.losses,
+            "win_rate_pct": win_rate,
+            "pnl_u": money(self.pnl_wei),
+            "cost_u": short(self.cost),
+        })
+    }
+}
+
+fn amount_to_cents(a: Amount) -> f64 {
+    // 1 USDT = 10^18 wei = 100 cents => 1 cent = 10^16 wei.
+    (a.0 as f64 / 1e16 * 100.0).round() / 100.0
+}
+
+fn intent_fee_usdt_wei(i: &Intent) -> u128 {
+    let f = &i.filled;
+    if f.qty == ZERO {
+        return 0;
+    }
+    match i.side {
+        Side::Sell => f.fee_asset.0,
+        Side::Buy if i.fee_in_cash => f.fee_asset.0,
+        Side::Buy => {
+            // LEGACY buy fee is deducted in shares; value it at the actual execution price.
+            if let Ok(avg) = f.cash.ratio(ONE, f.qty)
+                && let Ok(u) = f.fee_asset.cost(avg)
+            {
+                u.0
+            } else {
+                i.expected.fee.0
+            }
+        }
+    }
+}
+
+fn signed_slippage_cents(side: Side, leader: Amount, ours: Amount) -> f64 {
+    // Positive = worse execution for us (paid higher on BUY, received lower on SELL).
+    let diff = match side {
+        Side::Buy => ours.0 as f64 - leader.0 as f64,
+        Side::Sell => leader.0 as f64 - ours.0 as f64,
+    };
+    diff / 1e16
+}
+
+fn delay_bucket(ms: Option<i64>) -> &'static str {
+    match ms {
+        None => "未知",
+        Some(v) if v < 100 => "<100ms",
+        Some(v) if v < 300 => "100–300ms",
+        Some(v) if v < 1000 => "300–1000ms",
+        Some(_) => ">1000ms",
+    }
+}
+
+fn chase_bucket(slip_cents: Option<f64>) -> &'static str {
+    match slip_cents {
+        None => "未知",
+        Some(c) if c <= 0.0 => "≤0¢（更优/持平）",
+        Some(c) if c <= 0.5 => "0–0.5¢",
+        Some(c) if c <= 1.0 => "0.5–1¢",
+        Some(c) if c <= 2.0 => "1–2¢",
+        Some(_) => ">2¢",
+    }
+}
+
+fn time_bucket_bjt(ms: Option<i64>) -> &'static str {
+    let Some(ms) = ms else {
+        return "未知";
+    };
+    let hour = ((ms + 28_800_000).rem_euclid(86_400_000)) / 3_600_000;
+    match hour {
+        0..=5 => "00:00–06:00",
+        6..=11 => "06:00–12:00",
+        12..=17 => "12:00–18:00",
+        _ => "18:00–24:00",
+    }
+}
+
+fn load_full_markets(c: &Connection) -> Result<HashMap<String, crate::protocol::Market>> {
+    let mut out = HashMap::new();
+    let mut q = c.prepare_cached(
+        "SELECT substr(key,13),value FROM kv WHERE key>'market_meta:' AND key<'market_meta;'",
+    )?;
+    for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (id, raw) = row?;
+        if let Ok(m) = serde_json::from_str::<crate::protocol::Market>(&raw) {
+            out.insert(id, m);
+        }
+    }
+    Ok(out)
+}
+
+/// Comprehensive copy-trading quality and profitability attribution report:
+/// compares target raw performance against our copied execution across wallets, markets,
+/// directions, Beijing time windows, latency buckets, and slippage/chase buckets, and
+/// explicitly diagnoses cases where the target profited while our copy lost.
+pub fn quality_report(c: &Connection, cfg: &Config, w: &Watchlist, _t: i64) -> Result<Value> {
+    let cfg = &crate::risk::Risk::config(c, cfg)?;
+    let names = Names::new(&Graph::load(c, w)?);
+    let followed = crate::follow::list(c, cfg, w)?;
+    let all_rounds = rounds(c, None)?;
+    let winners = load_winners(c)?;
+    let markets = load_full_markets(c)?;
+
+    // 1. Reconstruct each target wallet's raw settled PnL from recorded `raw` chain fills.
+    // Index settled markets by `(lowercase_exchange, token_id)` for O(1) lookup and match
+    // strictly on `f.id == raw_id` so K-fill Predict v2 logs are counted once per stored leg
+    // without quadratic re-counting or unrelated counterparty leakage.
+    let mut raw_by_wm: HashMap<(String, String), TargetMarketAcc> = HashMap::new();
+    if !markets.is_empty() && !winners.is_empty() {
+        let mut by_exchange_token: HashMap<(String, String), &crate::protocol::Market> =
+            HashMap::new();
+        for (id, m) in &markets {
+            if winners.contains_key(id) {
+                let ex = m.exchange.to_ascii_lowercase();
+                for tok in m.tokens.keys() {
+                    by_exchange_token.insert((ex.clone(), tok.clone()), m);
+                }
+            }
+        }
+        let mut q = c.prepare_cached("SELECT id, payload FROM raw WHERE source='chain'")?;
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            let raw_id = r.get_ref(0)?.as_str()?;
+            let Ok(log) = serde_json::from_str::<crate::protocol::Log>(r.get_ref(1)?.as_str()?)
+            else {
+                continue;
+            };
+            let ex = log.address.to_ascii_lowercase();
+            let matched_fill = if log.is_orders_matched() {
+                let Ok(base_id) = log.id() else { continue };
+                let Ok(raw_fills) = log.raw_orders_matched() else {
+                    continue;
+                };
+                // Find the exact sub-fill index corresponding to `raw_id`.
+                let sub_idx = if raw_id == base_id {
+                    Some(0usize)
+                } else {
+                    raw_id
+                        .strip_prefix(&base_id)
+                        .and_then(|s| s.strip_prefix(":m"))
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .map(|k| k + 1)
+                };
+                let Some(idx) = sub_idx else { continue };
+                let Some(rf) = raw_fills.get(idx) else {
+                    continue;
+                };
+                let Some(&m) = by_exchange_token.get(&(ex, rf.2.clone())) else {
+                    continue;
+                };
+                log.decode_all(m)
+                    .ok()
+                    .and_then(|list| list.into_iter().find(|f| f.id == raw_id))
+                    .map(|f| (m, f))
+            } else {
+                let Ok((tok, _)) = log.asset() else { continue };
+                let Some(&m) = by_exchange_token.get(&(ex, tok)) else {
+                    continue;
+                };
+                log.decode(m)
+                    .ok()
+                    .filter(|f| f.id == raw_id)
+                    .map(|f| (m, f))
+            };
+            let Some((m, f)) = matched_fill else {
+                continue;
+            };
+            let acc = raw_by_wm
+                .entry((f.wallet.clone(), m.id.clone()))
+                .or_default();
+            acc.fills += 1;
+            match f.side {
+                Side::Buy => {
+                    let cash_cost = if f.fee_in_cash {
+                        f.cash.plus(f.fee).unwrap_or(f.cash)
+                    } else {
+                        f.cash
+                    };
+                    acc.cost = acc.cost.plus(cash_cost).unwrap_or(acc.cost);
+                    let idx = side(f.dir);
+                    let net_shares = f.net_buy_shares().unwrap_or(f.qty);
+                    acc.held[idx] = acc.held[idx].plus(net_shares).unwrap_or(acc.held[idx]);
+                }
+                Side::Sell => {
+                    let net = f.cash.saturating_sub(f.fee);
+                    acc.proceeds = acc.proceeds.plus(net).unwrap_or(acc.proceeds);
+                    let idx = side(f.dir);
+                    acc.held[idx] = acc.held[idx].saturating_sub(f.qty);
+                }
+            }
+        }
+    }
+    let mut target_wallets: HashMap<String, TargetWalletAcc> = HashMap::new();
+    for ((wallet, market), acc) in raw_by_wm {
+        let Some(&winner) = winners.get(&market) else {
+            continue;
+        };
+        if acc.cost == ZERO && acc.proceeds == ZERO {
+            continue;
+        }
+        let payout = acc.held[side(winner)];
+        let pnl = wei(acc.proceeds) + wei(payout) - wei(acc.cost);
+        let tw = target_wallets.entry(wallet).or_default();
+        tw.rounds += 1;
+        tw.pnl_wei += pnl;
+        tw.cost = tw.cost.plus(acc.cost).unwrap_or(tw.cost);
+        if pnl > 0 {
+            tw.wins += 1;
+        } else if pnl < 0 {
+            tw.losses += 1;
+        }
+        tw.per_market.insert(market, pnl);
+    }
+
+    // 2. Scan all intents for BUY/SELL execution quality, slippage, and fee drag.
+    let mut buy_exec = SideExecAcc::default();
+    let mut sell_exec = SideExecAcc::default();
+    let mut wallet_slip: HashMap<String, (f64, usize)> = HashMap::new();
+    let mut wallet_fee: HashMap<String, u128> = HashMap::new();
+    let mut wallet_intents: HashMap<String, (usize, usize)> = HashMap::new(); // (submitted, filled_any)
+    let mut market_entry_limit: HashMap<String, Amount> = HashMap::new();
+    let mut market_fee_wei: HashMap<String, u128> = HashMap::new();
+    {
+        let mut q = c.prepare_cached("SELECT status,data FROM intents ORDER BY rowid")?;
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            let status: String = r.get(0)?;
+            let Ok(i) = serde_json::from_str::<Intent>(r.get_ref(1)?.as_str()?) else {
+                continue;
+            };
+            let exec = match i.side {
+                Side::Buy => &mut buy_exec,
+                Side::Sell => &mut sell_exec,
+            };
+            exec.submitted += 1;
+            let wi = wallet_intents.entry(i.leader.clone()).or_default();
+            wi.0 += 1;
+            if i.side == Side::Buy {
+                market_entry_limit
+                    .entry(i.market.clone())
+                    .or_insert(i.limit);
+            }
+            let filled_any = i.filled.qty > ZERO;
+            if filled_any {
+                wi.1 += 1;
+                if status == "PARTIAL_CANCELLED" {
+                    exec.partial += 1;
+                } else {
+                    exec.filled += 1;
+                }
+                let fee_u = intent_fee_usdt_wei(&i);
+                exec.fee_wei = exec.fee_wei.saturating_add(fee_u);
+                *wallet_fee.entry(i.leader.clone()).or_default() += fee_u;
+                *market_fee_wei.entry(i.market.clone()).or_default() += fee_u;
+                if let Ok(avg) = i.filled.cash.ratio(ONE, i.filled.qty) {
+                    let slip = signed_slippage_cents(i.side, i.vwap, avg);
+                    exec.slip_sum_cents += slip;
+                    exec.slip_n += 1;
+                    let ws = wallet_slip.entry(i.leader.clone()).or_default();
+                    ws.0 += slip;
+                    ws.1 += 1;
+                }
+            } else if matches!(status.as_str(), "CANCELLED" | "FAILED") {
+                exec.unfilled += 1;
+            }
+        }
+    }
+
+    // 3. Scan realtime decisions for signal funnel (copied, actionable missed, active skipped, reasons).
+    #[derive(Default)]
+    struct FunnelAcc {
+        realtime: usize,
+        copied: usize,
+        missed: usize,
+        skipped: usize,
+        reasons: BTreeMap<String, u64>,
+    }
+    let mut global_funnel = FunnelAcc::default();
+    let mut wallet_funnel: HashMap<String, FunnelAcc> = HashMap::new();
+    let is_benign_skip = |r: &str| {
+        matches!(
+            r,
+            "未首次跨线"
+                | "本波已触发过"
+                | "被动买入"
+                | "仅观察"
+                | "等待同向确认"
+                | "历史补账"
+                | "重复"
+                | "空批次"
+                | "无对应持仓"
+        )
+    };
+    {
+        let mut q =
+            c.prepare_cached("SELECT wallet,side,reason,intent FROM decisions WHERE history=0")?;
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            let wallet: String = r.get(0)?;
+            let side_s: String = r.get(1)?;
+            let reason: String = r.get(2)?;
+            let intent: Option<String> = r.get(3)?;
+            for f in [&mut global_funnel, wallet_funnel.entry(wallet).or_default()] {
+                f.realtime += 1;
+                if intent.is_some() {
+                    f.copied += 1;
+                } else {
+                    f.skipped += 1;
+                    if side_s == "BUY" && !is_benign_skip(&reason) {
+                        f.missed += 1;
+                    }
+                    *f.reasons.entry(explain(&reason, cfg)).or_default() += 1;
+                }
+            }
+        }
+    }
+
+    // 4. Dimensional breakdowns & divergence diagnosis across all our copied rounds.
+    let mut overall_my = BucketAcc::default();
+    let mut my_by_wallet: HashMap<String, BucketAcc> = HashMap::new();
+    let mut wallet_delays: HashMap<String, Vec<f64>> = HashMap::new();
+    let mut all_delays: Vec<f64> = Vec::new();
+    let mut by_dir: BTreeMap<&'static str, BucketAcc> = BTreeMap::new();
+    let mut by_time: BTreeMap<&'static str, BucketAcc> = BTreeMap::new();
+    let mut by_delay: BTreeMap<&'static str, BucketAcc> = BTreeMap::new();
+    let mut by_chase: BTreeMap<&'static str, BucketAcc> = BTreeMap::new();
+    let mut divergences: Vec<Value> = Vec::new();
+    let mut trade_rows: Vec<Value> = Vec::new();
+
+    for r in &all_rounds {
+        overall_my.add(r);
+        my_by_wallet.entry(r.leader.clone()).or_default().add(r);
+        let slip_c = r
+            .price
+            .map(|p| signed_slippage_cents(Side::Buy, r.leader_price, p));
+        if let Some(d) = r.delay_ms {
+            all_delays.push(d as f64);
+            wallet_delays
+                .entry(r.leader.clone())
+                .or_default()
+                .push(d as f64);
+        }
+        by_dir.entry(r.dir.cn()).or_default().add(r);
+        by_time
+            .entry(time_bucket_bjt(r.first_ms.or(r.start)))
+            .or_default()
+            .add(r);
+        by_delay.entry(delay_bucket(r.delay_ms)).or_default().add(r);
+        by_chase.entry(chase_bucket(slip_c)).or_default().add(r);
+
+        let fee_u_wei = market_fee_wei.get(&r.market).copied().unwrap_or(0);
+        let my_pnl = r.pnl().filter(|_| !r.open);
+        let target_pnl = target_wallets
+            .get(&r.leader)
+            .and_then(|tw| tw.per_market.get(&r.market).copied());
+        if let (Some(tp), Some(mp)) = (target_pnl, my_pnl)
+            && tp > 0
+            && mp < 0
+        {
+            let mut causes = Vec::<&'static str>::new();
+            if slip_c.is_some_and(|c| c >= 1.0) {
+                causes.push("追价/成交滑点偏高(≥1¢)");
+            } else if slip_c.is_some_and(|c| c > 0.0) {
+                causes.push("我方买入均价劣于目标");
+            }
+            if fee_u_wei > 0 && mp.abs() <= fee_u_wei as i128 * 2 {
+                causes.push("手续费损耗吞噬微薄利润");
+            }
+            if r.sells == 0 && r.winner.is_some_and(|w| w != r.dir) {
+                causes.push("目标中途减仓或对冲盈利，我方持有至结算亏损");
+            } else if r.reversed {
+                causes.push("盘中反手叠加双向磨损");
+            }
+            if causes.is_empty() {
+                causes.push("目标多笔建仓均价更优或仓位节奏不同");
+            }
+            divergences.push(json!({
+                "market": r.market,
+                "window": r.window(),
+                "leader": r.leader,
+                "name": names.of(&r.leader),
+                "target_pnl_u": money(tp),
+                "my_pnl_u": money(mp),
+                "leader_price_cents": amount_to_cents(r.leader_price),
+                "my_price_cents": r.price.map(amount_to_cents),
+                "slippage_cents": slip_c.map(|c| (c * 100.0).round() / 100.0),
+                "fee_u": short(Amount(fee_u_wei)),
+                "delay_ms": r.delay_ms,
+                "diagnosis": causes.join("；"),
+            }));
+        }
+        trade_rows.push(json!({
+            "market": r.market,
+            "window": r.window(),
+            "leader": r.leader,
+            "name": names.of(&r.leader),
+            "dir": r.dir.cn(),
+            "target_time_bjt": r.first_ms.or(r.start).map(bjt),
+            "target_price_cents": amount_to_cents(r.leader_price),
+            "order_limit_cents": market_entry_limit.get(&r.market).copied().map(amount_to_cents),
+            "fill_price_cents": r.price.map(amount_to_cents),
+            "amount_u": short(r.cost),
+            "shares": short(r.bought),
+            "delay_ms": r.delay_ms,
+            "slippage_cents": slip_c.map(|c| (c * 100.0).round() / 100.0),
+            "fee_u": short(Amount(fee_u_wei)),
+            "state": r.state(),
+            "pnl_u": my_pnl.map(money),
+        }));
+    }
+    trade_rows.reverse();
+    trade_rows.truncate(100);
+    divergences.reverse();
+    divergences.truncate(50);
+
+    // 5. Combine per-wallet target raw vs my copied quality summary.
+    let mut wallet_ids: std::collections::BTreeSet<String> = followed.iter().cloned().collect();
+    wallet_ids.extend(my_by_wallet.keys().cloned());
+    wallet_ids.extend(target_wallets.keys().cloned());
+    let mut by_wallet: Vec<Value> = Vec::new();
+    for addr in wallet_ids {
+        let tw = target_wallets.get(&addr);
+        let my = my_by_wallet.get(&addr);
+        let fnl = wallet_funnel.get(&addr);
+        let (sub, fl) = wallet_intents.get(&addr).copied().unwrap_or((0, 0));
+        if tw.is_none() && my.is_none() && fnl.is_none() {
+            continue;
+        }
+        let target_wr = tw
+            .filter(|x| x.rounds > 0)
+            .map(|x| (x.wins as f64 * 1000.0 / x.rounds as f64).round() / 10.0);
+        let my_wr = my
+            .filter(|x| x.settled > 0)
+            .map(|x| (x.wins as f64 * 1000.0 / x.settled as f64).round() / 10.0);
+        let copy_ok = (sub > 0).then(|| (fl as f64 * 1000.0 / sub as f64).round() / 10.0);
+        let miss_rate = fnl
+            .filter(|f| f.copied + f.missed > 0)
+            .map(|f| (f.missed as f64 * 1000.0 / (f.copied + f.missed) as f64).round() / 10.0);
+        let skip_rate = fnl
+            .filter(|f| f.realtime > 0)
+            .map(|f| (f.skipped as f64 * 1000.0 / f.realtime as f64).round() / 10.0);
+        let avg_delay = wallet_delays
+            .get(&addr)
+            .filter(|v| !v.is_empty())
+            .map(|v| (v.iter().sum::<f64>() * 10.0 / v.len() as f64).round() / 10.0);
+        let avg_slip = wallet_slip
+            .get(&addr)
+            .filter(|(_, n)| *n > 0)
+            .map(|(s, n)| (s * 100.0 / *n as f64).round() / 100.0);
+        let top_skip = fnl.and_then(|f| {
+            f.reasons
+                .iter()
+                .max_by_key(|(_, n)| **n)
+                .map(|(r, n)| format!("{r}（{n} 笔）"))
+        });
+        let fee_u = wallet_fee.get(&addr).copied().unwrap_or(0);
+        by_wallet.push(json!({
+            "wallet": addr,
+            "name": names.of(&addr),
+            "follow": followed.contains(&addr),
+            "target_rounds": tw.map_or(0, |x| x.rounds),
+            "target_wins": tw.map_or(0, |x| x.wins),
+            "target_win_rate_pct": target_wr,
+            "target_pnl_u": tw.map_or_else(|| "0".to_owned(), |x| money(x.pnl_wei)),
+            "my_rounds": my.map_or(0, |x| x.rounds),
+            "my_settled": my.map_or(0, |x| x.settled),
+            "my_wins": my.map_or(0, |x| x.wins),
+            "my_win_rate_pct": my_wr,
+            "my_pnl_u": my.map_or_else(|| "0".to_owned(), |x| money(x.pnl_wei)),
+            "my_pnl_wei": my.map_or(0, |x| x.pnl_wei),
+            "copy_success_rate_pct": copy_ok,
+            "miss_rate_pct": miss_rate,
+            "active_skip_rate_pct": skip_rate,
+            "avg_delay_ms": avg_delay,
+            "avg_slippage_cents": avg_slip,
+            "fee_drag_u": short(Amount(fee_u)),
+            "top_skip": top_skip,
+        }));
+    }
+    by_wallet.sort_by(|a, b| {
+        b["my_rounds"]
+            .as_u64()
+            .cmp(&a["my_rounds"].as_u64())
+            .then_with(|| {
+                b["target_rounds"]
+                    .as_u64()
+                    .cmp(&a["target_rounds"].as_u64())
+            })
+    });
+    for row in &mut by_wallet {
+        row.as_object_mut().map(|m| m.remove("my_pnl_wei"));
+    }
+
+    let total_sub = buy_exec.submitted + sell_exec.submitted;
+    let total_filled = buy_exec.filled + buy_exec.partial + sell_exec.filled + sell_exec.partial;
+    let total_slip_n = buy_exec.slip_n + sell_exec.slip_n;
+    let total_slip_sum = buy_exec.slip_sum_cents + sell_exec.slip_sum_cents;
+    let total_fee_wei = buy_exec.fee_wei.saturating_add(sell_exec.fee_wei);
+    let mut top_skips = global_funnel.reasons.into_iter().collect::<Vec<_>>();
+    top_skips.sort_by(|a, b| b.1.cmp(&a.1));
+    top_skips.truncate(8);
+
+    let ordered_buckets = |map: &BTreeMap<&'static str, BucketAcc>, order: &[&'static str]| {
+        order
+            .iter()
+            .filter_map(|k| map.get(k).map(|acc| acc.json(k)))
+            .collect::<Vec<_>>()
+    };
+    Ok(json!({
+        "summary": {
+            "my_rounds": overall_my.rounds,
+            "my_settled": overall_my.settled,
+            "my_wins": overall_my.wins,
+            "my_losses": overall_my.losses,
+            "my_win_rate_pct": (overall_my.settled > 0).then(|| (overall_my.wins as f64 * 1000.0 / overall_my.settled as f64).round() / 10.0),
+            "my_pnl_u": money(overall_my.pnl_wei),
+            "copy_success_rate_pct": (total_sub > 0).then(|| (total_filled as f64 * 1000.0 / total_sub as f64).round() / 10.0),
+            "miss_rate_pct": (global_funnel.copied + global_funnel.missed > 0).then(|| (global_funnel.missed as f64 * 1000.0 / (global_funnel.copied + global_funnel.missed) as f64).round() / 10.0),
+            "active_skip_rate_pct": (global_funnel.realtime > 0).then(|| (global_funnel.skipped as f64 * 1000.0 / global_funnel.realtime as f64).round() / 10.0),
+            "avg_delay_ms": (!all_delays.is_empty()).then(|| (all_delays.iter().sum::<f64>() * 10.0 / all_delays.len() as f64).round() / 10.0),
+            "delay_spread_ms": crate::report::spread(all_delays),
+            "avg_slippage_cents": (total_slip_n > 0).then(|| (total_slip_sum * 100.0 / total_slip_n as f64).round() / 100.0),
+            "fee_drag_u": short(Amount(total_fee_wei)),
+            "buy_exec": buy_exec.json(),
+            "sell_exec": sell_exec.json(),
+            "top_skips": top_skips.into_iter().map(|(r, n)| json!({"reason": r, "count": n})).collect::<Vec<_>>(),
+        },
+        "by_wallet": by_wallet,
+        "by_market": trade_rows,
+        "by_direction": ordered_buckets(&by_dir, &["涨", "跌"]),
+        "by_time_bucket": ordered_buckets(&by_time, &["00:00–06:00", "06:00–12:00", "12:00–18:00", "18:00–24:00", "未知"]),
+        "by_delay_bucket": ordered_buckets(&by_delay, &["<100ms", "100–300ms", "300–1000ms", ">1000ms", "未知"]),
+        "by_chase_bucket": ordered_buckets(&by_chase, &["≤0¢（更优/持平）", "0–0.5¢", "0.5–1¢", "1–2¢", ">2¢", "未知"]),
+        "divergences": divergences,
+    }))
+}
+
+/// Concise Chinese copy-quality & profitability attribution summary for CLI and Telegram `/quality`.
+pub fn quality_page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<String> {
+    let q = quality_report(c, cfg, w, t)?;
+    let s = &q["summary"];
+    let mut out = String::from("跟单质量与盈亏归因\n");
+    let settled = s["my_settled"].as_u64().unwrap_or(0);
+    let rounds = s["my_rounds"].as_u64().unwrap_or(0);
+    if rounds == 0 {
+        out.push_str("还没有已跟单的场次记录。\n");
+    } else {
+        let wr = s["my_win_rate_pct"]
+            .as_f64()
+            .map_or_else(|| "—".to_owned(), |v| format!("{v:.1}%"));
+        let ok = s["copy_success_rate_pct"]
+            .as_f64()
+            .map_or_else(|| "—".to_owned(), |v| format!("{v:.1}%"));
+        let miss = s["miss_rate_pct"]
+            .as_f64()
+            .map_or_else(|| "—".to_owned(), |v| format!("{v:.1}%"));
+        let delay = s["avg_delay_ms"]
+            .as_f64()
+            .map_or_else(|| "—".to_owned(), |v| format!("{v:.0} ms"));
+        let slip = s["avg_slippage_cents"]
+            .as_f64()
+            .map_or_else(|| "—".to_owned(), |v| format!("{v:+.2}¢"));
+        writeln!(
+            out,
+            "【整体表现】{} 期（已结算 {} 期），胜率 {wr}，我方净盈亏 {} U\n跟单成功率 {ok} · 漏单率 {miss} · 平均延迟 {delay} · 平均滑点 {slip} · 手续费损耗 {} U",
+            rounds,
+            settled,
+            s["my_pnl_u"].as_str().unwrap_or("0"),
+            s["fee_drag_u"].as_str().unwrap_or("0"),
+        )
+        .ok();
+        let b = &s["buy_exec"];
+        let sl = &s["sell_exec"];
+        writeln!(
+            out,
+            "跟买：提交 {} / 成交 {}（部分 {}，未成 {}），手续费 {} U\n跟卖：提交 {} / 成交 {}（部分 {}，未成 {}），手续费 {} U",
+            b["submitted"].as_u64().unwrap_or(0),
+            b["filled"].as_u64().unwrap_or(0) + b["partial"].as_u64().unwrap_or(0),
+            b["partial"].as_u64().unwrap_or(0),
+            b["unfilled"].as_u64().unwrap_or(0),
+            b["fee_u"].as_str().unwrap_or("0"),
+            sl["submitted"].as_u64().unwrap_or(0),
+            sl["filled"].as_u64().unwrap_or(0) + sl["partial"].as_u64().unwrap_or(0),
+            sl["partial"].as_u64().unwrap_or(0),
+            sl["unfilled"].as_u64().unwrap_or(0),
+            sl["fee_u"].as_str().unwrap_or("0"),
+        )
+        .ok();
+    }
+    if let Some(ws) = q["by_wallet"].as_array()
+        && !ws.is_empty()
+    {
+        out.push_str("\n【按钱包对比（目标原始 vs 我方跟单）】");
+        for row in ws.iter().take(8) {
+            let name = row["name"].as_str().unwrap_or("—");
+            let t_wr = row["target_win_rate_pct"]
+                .as_f64()
+                .map_or_else(|| "—".to_owned(), |v| format!("{v:.0}%"));
+            let m_wr = row["my_win_rate_pct"]
+                .as_f64()
+                .map_or_else(|| "—".to_owned(), |v| format!("{v:.0}%"));
+            let slip = row["avg_slippage_cents"]
+                .as_f64()
+                .map_or_else(|| "—".to_owned(), |v| format!("{v:+.2}¢"));
+            writeln!(
+                out,
+                "\n{name}：目标 {} 期(胜率 {t_wr}, {} U) | 我方 {} 期(胜率 {m_wr}, {} U) | 滑点 {slip} · 费用 {} U",
+                row["target_rounds"].as_u64().unwrap_or(0),
+                row["target_pnl_u"].as_str().unwrap_or("0"),
+                row["my_rounds"].as_u64().unwrap_or(0),
+                row["my_pnl_u"].as_str().unwrap_or("0"),
+                row["fee_drag_u"].as_str().unwrap_or("0"),
+            )
+            .ok();
+        }
+    }
+    if let Some(divs) = q["divergences"].as_array()
+        && !divs.is_empty()
+    {
+        out.push_str("\n\n【目标盈利但我方亏损诊断（最近 5 笔）】");
+        for d in divs.iter().take(5) {
+            writeln!(
+                out,
+                "\n市场 {}（{}）· {}：目标 {} U / 我方 {} U → {}",
+                d["market"].as_str().unwrap_or("—"),
+                d["window"].as_str().unwrap_or("—"),
+                d["name"].as_str().unwrap_or("—"),
+                d["target_pnl_u"].as_str().unwrap_or("0"),
+                d["my_pnl_u"].as_str().unwrap_or("0"),
+                d["diagnosis"].as_str().unwrap_or("—"),
+            )
+            .ok();
+        }
+    }
+    Ok(out.trim_end().to_owned())
 }
 
 #[cfg(test)]

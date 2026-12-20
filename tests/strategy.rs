@@ -71,6 +71,7 @@ impl Sim {
             qty,
             cash: qty.cost(a("0.5")).unwrap(),
             fee: ZERO,
+            fee_in_cash: side == Sell,
         }
     }
     fn play(&mut self, f: &Fill, hist: bool) -> Result<&'static str> {

@@ -1,5 +1,5 @@
 //! HTTP/1.1 upgrade with explicit RFC 6455 and RFC 7692 checks. yawc owns frame decoding.
-use super::http::client;
+use super::http::ws_client;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::SinkExt;
@@ -17,6 +17,22 @@ pub(super) fn accept(key: &str) -> String {
         "{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
     )))
 }
+fn valid_deflate_param(param: &str) -> bool {
+    let p = param.trim();
+    if matches!(
+        p,
+        "server_no_context_takeover" | "client_no_context_takeover" | "client_max_window_bits"
+    ) {
+        return true;
+    }
+    if let Some((k, v)) = p.split_once('=') {
+        let k = k.trim();
+        let v = v.trim().trim_matches('"');
+        return matches!(k, "server_max_window_bits" | "client_max_window_bits")
+            && v.parse::<u8>().is_ok_and(|bits| (8..=15).contains(&bits));
+    }
+    false
+}
 /// `api_key` goes in the `x-api-key` handshake header. Predict checks it there, once.
 pub async fn connect(
     mut url: Url,
@@ -33,7 +49,7 @@ pub async fn connect(
     let mut nonce = [0u8; 16];
     getrandom::getrandom(&mut nonce).map_err(|_| anyhow::anyhow!("握手随机数不可用"))?;
     let key = STANDARD.encode(nonce);
-    let mut req = client()?.get(url);
+    let mut req = ws_client()?.get(url);
     if let Some(api_key) = api_key {
         req = req.header("x-api-key", api_key.clone());
     }
@@ -74,12 +90,7 @@ pub async fn connect(
         "Predict WS 未协商 permessage-deflate"
     );
     ensure!(
-        ext.is_empty()
-            || compressed
-                && ext.split(';').skip(1).all(|s| matches!(
-                    s.trim(),
-                    "server_no_context_takeover" | "client_no_context_takeover"
-                )),
+        ext.is_empty() || compressed && ext.split(';').skip(1).all(valid_deflate_param),
         "拒绝未知 WebSocket 扩展"
     );
     let io = res
@@ -147,6 +158,9 @@ pub async fn next_or<T>(ws: &mut Socket, wake: impl Future<Output = T>) -> Resul
                 if msg["topic"] == "heartbeat" {
                     send(ws, json!({"method":"heartbeat","data":msg["data"]})).await?;
                     continue;
+                }
+                if msg["topic"] == "reconnect" || msg["type"] == "reconnect" {
+                    anyhow::bail!("服务端通知即将断开重连");
                 }
                 ensure!(
                     msg.get("error").is_none_or(Value::is_null) && msg["success"] != false,

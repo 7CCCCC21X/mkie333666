@@ -1,9 +1,9 @@
-//! @predictdotfun/sdk 1.3.8 MARKET by quantity, zero additional slippage.
-//! Retain the cap in the signed integer ratio even after SDK-compatible truncation.
+//! Dual-protocol Predict order signing: LEGACY CTF Exchange (SDK 1.8.x) and PREDICT Exchange v2.
+//! Retains the strategy price cap in the signed integer ratio even after SDK-compatible truncation.
 use crate::{
-    config::EXCHANGES,
+    config::{EXCHANGES, PREDICT_EXCHANGE},
     orders::Intent,
-    protocol::{Book, Market, Side},
+    protocol::{Book, Market, Protocol, Side},
     units::{Amount, ONE, SCALE, ZERO, address},
 };
 use anyhow::{Context, Result, ensure};
@@ -12,15 +12,29 @@ use k256::ecdsa::SigningKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha3::{Digest, Keccak256};
-use std::{fs, io::Read, path::Path};
+use std::{fs, io::Read, path::Path, sync::LazyLock};
 use zeroize::Zeroizing;
 
 pub(super) const VALIDATOR: &str = "0x845adb2c711129d4f3966735ed98a9f09fc4ce57";
 const NO_TAKER: &str = "0x0000000000000000000000000000000000000000";
+const ZERO_BYTES32: &str = "0x0000000000000000000000000000000000000000000000000000000000000000";
 const DOMAIN: &str =
     "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)";
 const ORDER: &str = "Order(uint256 salt,address maker,address signer,address taker,uint256 tokenId,uint256 makerAmount,uint256 takerAmount,uint256 expiration,uint256 nonce,uint256 feeRateBps,uint8 side,uint8 signatureType)";
+const PREDICT_ORDER: &str = "Order(uint256 salt,address maker,uint256 positionId,uint256 makerAmount,uint256 takerAmount,uint8 side,uint256 expiration,bytes32 builder)";
+
 type Hash = [u8; 32];
+
+static DOMAIN_TYPE_HASH: LazyLock<Hash> = LazyLock::new(|| digest(DOMAIN));
+static LEGACY_ORDER_TYPE_HASH: LazyLock<Hash> = LazyLock::new(|| digest(ORDER));
+static PREDICT_ORDER_TYPE_HASH: LazyLock<Hash> = LazyLock::new(|| digest(PREDICT_ORDER));
+static KERNEL_TYPE_HASH: LazyLock<Hash> = LazyLock::new(|| digest("Kernel(bytes32 hash)"));
+static LEGACY_NAME_HASH: LazyLock<Hash> = LazyLock::new(|| digest("predict.fun CTF Exchange"));
+static PREDICT_NAME_HASH: LazyLock<Hash> = LazyLock::new(|| digest("predict.fun Exchange"));
+static KERNEL_NAME_HASH: LazyLock<Hash> = LazyLock::new(|| digest("Kernel"));
+static VERSION_1_HASH: LazyLock<Hash> = LazyLock::new(|| digest("1"));
+static KERNEL_VERSION_HASH: LazyLock<Hash> = LazyLock::new(|| digest("0.3.1"));
+
 fn digest(input: impl AsRef<[u8]>) -> Hash {
     Keccak256::digest(input).into()
 }
@@ -41,31 +55,58 @@ fn checksum(a: &str) -> Result<String> {
     }
     Ok(text)
 }
-fn typed(name: &str, version: &str, contract: &str, payload: Hash) -> Result<Hash> {
-    let domain = digest(
-        [
-            digest(DOMAIN),
-            digest(name),
-            digest(version),
-            word(56u64),
-            account(contract)?,
-        ]
-        .concat(),
-    );
-    Ok(digest([&[0x19, 0x01][..], &domain, &payload].concat()))
+fn typed_hashed(
+    name_hash: Hash,
+    version_hash: Hash,
+    contract: &str,
+    payload: Hash,
+) -> Result<Hash> {
+    let mut h = Keccak256::new();
+    h.update(*DOMAIN_TYPE_HASH);
+    h.update(name_hash);
+    h.update(version_hash);
+    h.update(word(56u64));
+    h.update(account(contract)?);
+    let domain: Hash = h.finalize().into();
+    let mut outer = Keccak256::new();
+    outer.update([0x19, 0x01]);
+    outer.update(domain);
+    outer.update(payload);
+    Ok(outer.finalize().into())
 }
 fn personal(text: &[u8]) -> Hash {
-    digest(
-        [
-            format!("\x19Ethereum Signed Message:\n{}", text.len()).as_bytes(),
-            text,
-        ]
-        .concat(),
-    )
+    let mut h = Keccak256::new();
+    h.update(b"\x19Ethereum Signed Message:\n");
+    let mut len_buf = [0u8; 20];
+    let len_str = format_usize(text.len(), &mut len_buf);
+    h.update(len_str);
+    h.update(text);
+    h.finalize().into()
+}
+fn format_usize(mut n: usize, buf: &mut [u8; 20]) -> &[u8] {
+    if n == 0 {
+        buf[19] = b'0';
+        return &buf[19..];
+    }
+    let mut i = 20;
+    while n > 0 {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    &buf[i..]
 }
 fn kernel(wallet: &str, hash: Hash) -> Result<Hash> {
-    let data = digest([digest("Kernel(bytes32 hash)"), hash].concat());
-    Ok(personal(&typed("Kernel", "0.3.1", wallet, data)?))
+    let mut h = Keccak256::new();
+    h.update(*KERNEL_TYPE_HASH);
+    h.update(hash);
+    let data: Hash = h.finalize().into();
+    Ok(personal(&typed_hashed(
+        *KERNEL_NAME_HASH,
+        *KERNEL_VERSION_HASH,
+        wallet,
+        data,
+    )?))
 }
 
 /// Never serialize or implement Debug for credentials or signed requests.
@@ -181,17 +222,41 @@ impl Signer {
     pub fn order(&self, p: &Plan) -> Result<Value> {
         ensure!(p.wallet == self.wallet, "执行钱包与订单不符");
         let h = p.digest()?;
+        let hash_hex = format!("0x{}", hex::encode(h));
         let wallet = checksum(&self.wallet)?;
-        Ok(json!({"data":{
-            "strategy":"MARKET","pricePerShare":p.price.0.to_string(),
-            "slippageBps":p.slippage_bps.to_string(),"isMinAmountOut":p.buy,"isFillOrKill":true,
-            "selfTradePrevention":"CANCEL_TAKER","reservedBalancePolicy":"REJECT_MARKET_ORDER",
-            "order":{"salt":p.salt.to_string(),"maker":wallet,"signer":wallet,"taker":NO_TAKER,
-                "tokenId":p.token,"makerAmount":p.maker.0.to_string(),"takerAmount":p.taker.0.to_string(),
-                "expiration":p.expiration,"nonce":p.nonce,"feeRateBps":p.fee_rate_bps.to_string(),
-                "side":u8::from(!p.buy),"signatureType":0,"hash":format!("0x{}",hex::encode(h)),
-                "signature":self.sign(h)?}
-        }}))
+        let signature = self.sign(h)?;
+        match p.protocol {
+            Protocol::Legacy => Ok(json!({"data":{
+                "strategy":"MARKET","pricePerShare":p.price.0.to_string(),
+                "slippageBps":p.slippage_bps.to_string(),"isMinAmountOut":p.buy,"isFillOrKill":true,
+                "selfTradePrevention":"CANCEL_TAKER","reservedBalancePolicy":"REJECT_MARKET_ORDER",
+                "order":{"salt":p.salt.to_string(),"maker":wallet,"signer":wallet,"taker":NO_TAKER,
+                    "tokenId":p.token,"makerAmount":p.maker.0.to_string(),"takerAmount":p.taker.0.to_string(),
+                    "expiration":p.expiration,"nonce":p.nonce,"feeRateBps":p.fee_rate_bps.to_string(),
+                    "side":u8::from(!p.buy),"signatureType":0,"hash":hash_hex,
+                    "signature":signature}
+            }})),
+            Protocol::Predict => Ok(json!({
+                "order": {
+                    "salt": p.salt.to_string(),
+                    "maker": wallet,
+                    "positionId": p.token,
+                    "makerAmount": p.maker.0.to_string(),
+                    "takerAmount": p.taker.0.to_string(),
+                    "side": u8::from(!p.buy),
+                    "expiration": p.expiration,
+                    "signature": signature,
+                    "builder": ZERO_BYTES32,
+                    "hash": hash_hex,
+                },
+                "price": p.price.0.to_string(),
+                "timeInForce": "FOK",
+                "slippageBps": p.slippage_bps,
+                "isMinAmountOut": p.buy,
+                "reservedBalancePolicy": "REJECT_MARKET_ORDER",
+                "selfTradePrevention": "CANCEL_TAKER"
+            })),
+        }
     }
     #[cfg(test)]
     pub fn ephemeral(smart: bool) -> Result<Self> {
@@ -236,6 +301,8 @@ pub(super) struct Plan {
     /// points. The venue cancels the order only when the book moves further than this.
     #[serde(default)]
     pub slippage_bps: u32,
+    #[serde(default)]
+    pub protocol: Protocol,
 }
 /// The widest whole basis points the venue may move a market order by while the signed
 /// ratio stays within the strategy's limit: a buy's highest price, a sell's lowest.
@@ -256,9 +323,7 @@ fn deflate(n: Amount, bps: u32) -> Result<Amount> {
     Ok(Amount(kept / 10_000))
 }
 impl Plan {
-    /// The most shares the venue may report for this order. A buy is sized by its cost:
-    /// the venue derives its shares as `makerAmount * 1e18 / pricePerShare`, which rounding
-    /// can put a few wei above the size the order was built for.
+    /// Planned share bound at the quoted average price.
     pub fn most(&self) -> Amount {
         if !self.buy || self.price == ZERO {
             return self.amount;
@@ -268,6 +333,20 @@ impl Plan {
             .map(Amount)
             .unwrap_or(self.amount)
             .max(self.amount)
+    }
+    /// True upper bound on filled shares including favorable BUY price improvement down to
+    /// the market's minimum tick. A sell can never exceed `self.amount`; a buy spends at most
+    /// `self.maker` USDT (enforced on-chain in `fold`), so favorable price improvement can
+    /// legitimately yield more shares than `self.most()`.
+    pub fn max_shares(&self, tick: u128) -> Amount {
+        if !self.buy || tick == 0 {
+            return self.most();
+        }
+        let derived = U256::from(self.maker.0) * U256::from(SCALE) / U256::from(tick);
+        u128::try_from(derived)
+            .map(Amount)
+            .unwrap_or_else(|_| self.most())
+            .max(self.most())
     }
     pub fn create(
         i: &Intent,
@@ -368,34 +447,61 @@ impl Plan {
             amount,
             price,
             expiration: time / 1000 + 300,
-            nonce: nonce.parse::<U256>()?.to_string(),
+            nonce: if m.protocol == Protocol::Predict {
+                "0".into()
+            } else {
+                nonce.parse::<U256>()?.to_string()
+            },
             fee_rate_bps: m.fee_rate_bps,
             buy,
             slippage_bps,
+            protocol: m.protocol,
         })
     }
+    fn digest_predict_for(&self, contract: &str) -> Result<Hash> {
+        let mut h = Keccak256::new();
+        h.update(*PREDICT_ORDER_TYPE_HASH);
+        h.update(word(self.salt));
+        h.update(account(&self.wallet)?);
+        h.update(word(self.token.parse::<U256>()?));
+        h.update(word(self.maker.0));
+        h.update(word(self.taker.0));
+        h.update(word(u8::from(!self.buy)));
+        h.update(word(u64::try_from(self.expiration)?));
+        h.update([0u8; 32]); // builder = bytes32(0)
+        let payload: Hash = h.finalize().into();
+        typed_hashed(*PREDICT_NAME_HASH, *VERSION_1_HASH, contract, payload)
+    }
     fn digest(&self) -> Result<Hash> {
-        ensure!(EXCHANGES.contains(&self.exchange.as_str()), "未知交易合约");
-        let a = account(&self.wallet)?;
-        let payload = digest(
-            [
-                digest(ORDER),
-                word(self.salt),
-                a,
-                a,
-                word(0u64),
-                word(self.token.parse::<U256>()?),
-                word(self.maker.0),
-                word(self.taker.0),
-                word(u64::try_from(self.expiration)?),
-                word(self.nonce.parse::<U256>()?),
-                word(self.fee_rate_bps),
-                word(u8::from(!self.buy)),
-                word(0u64),
-            ]
-            .concat(),
-        );
-        typed("predict.fun CTF Exchange", "1", &self.exchange, payload)
+        match self.protocol {
+            Protocol::Legacy => {
+                ensure!(EXCHANGES.contains(&self.exchange.as_str()), "未知交易合约");
+                let a = account(&self.wallet)?;
+                let mut h = Keccak256::new();
+                h.update(*LEGACY_ORDER_TYPE_HASH);
+                h.update(word(self.salt));
+                h.update(a);
+                h.update(a);
+                h.update([0u8; 32]);
+                h.update(word(self.token.parse::<U256>()?));
+                h.update(word(self.maker.0));
+                h.update(word(self.taker.0));
+                h.update(word(u64::try_from(self.expiration)?));
+                h.update(word(self.nonce.parse::<U256>()?));
+                h.update(word(self.fee_rate_bps));
+                h.update(word(u8::from(!self.buy)));
+                h.update([0u8; 32]);
+                let payload: Hash = h.finalize().into();
+                typed_hashed(*LEGACY_NAME_HASH, *VERSION_1_HASH, &self.exchange, payload)
+            }
+            Protocol::Predict => {
+                ensure!(
+                    self.exchange.eq_ignore_ascii_case(PREDICT_EXCHANGE),
+                    "未知 Predict 交易合约"
+                );
+                self.digest_predict_for(&self.exchange)
+            }
+        }
     }
     pub fn hash(&self) -> Result<String> {
         Ok(format!("0x{}", hex::encode(self.digest()?)))
@@ -430,11 +536,13 @@ mod tests {
             exchange: EXCHANGES[0].to_owned(),
             precision: 2,
             fee_rate_bps: 130,
+            maker_fee_bps: 0,
             fee_exponent: 1,
             min_qty: amt("0.01"),
             min_value: amt("1"),
             is_neg_risk: false,
             is_yield_bearing: false,
+            protocol: crate::protocol::Protocol::Legacy,
             valid_until: start + 5000,
         };
         let b = Book {
@@ -455,6 +563,7 @@ mod tests {
             qty,
             cash: ONE,
             fee: ZERO,
+            fee_in_cash: !buy,
             taker: true,
             dir: Direction::U,
             side: if buy { Side::Buy } else { Side::Sell },
@@ -674,6 +783,56 @@ mod tests {
         let swapped = read_opened(&checked, fs::File::open(&other)?).unwrap_err();
         assert_eq!(swapped.to_string(), "请使用受保护的本地密钥文件");
         assert_eq!(read_opened(&checked, fs::File::open(&good)?)?.as_str(), key);
+        Ok(())
+    }
+
+    #[test]
+    fn predict_v2_typed_hash_matches_official_sdk_vectors() -> Result<()> {
+        // Vectors from PredictDotFun/sdk src/predict/PredictOrderBuilder.test.ts (Dec 2026).
+        let contract = "0x1000000000000000000000000000000000000001";
+        let maker = "0x00000000000000000000000000000000000000aa";
+        for (buy, expected_hash) in [
+            (
+                true,
+                "0x74b35f36f42ec3a56888d82b3508ba41ef58a5e4d6b2714dbda6ca100873cc7c",
+            ),
+            (
+                false,
+                "0x2b5fc06456fd5cf1082b891191dc128ef00e0275802f612349ac5e4e3ce9bab2",
+            ),
+        ] {
+            let p = Plan {
+                wallet: maker.into(),
+                token: "12345".into(),
+                exchange: PREDICT_EXCHANGE.into(),
+                salt: 7,
+                maker: Amount(1000),
+                taker: Amount(2000),
+                amount: Amount(2000),
+                price: Amount(500_000_000_000_000_000),
+                expiration: 0,
+                nonce: "0".into(),
+                fee_rate_bps: 0,
+                buy,
+                slippage_bps: 0,
+                protocol: Protocol::Predict,
+            };
+            let h = format!("0x{}", hex::encode(p.digest_predict_for(contract)?));
+            assert_eq!(h, expected_hash, "buy={buy}");
+        }
+        // Verify Predict v2 order body format (unwrapped, timeInForce=FOK, builder=0x0..0).
+        let signer = Signer::ephemeral(false)?;
+        let (i, mut m, b) = vector(true)?;
+        m.protocol = Protocol::Predict;
+        m.exchange = PREDICT_EXCHANGE.into();
+        let p = Plan::create(&i, &m, &b, &signer.wallet, "0", m.start)?;
+        assert_eq!(p.protocol, Protocol::Predict);
+        let body = signer.order(&p)?;
+        assert!(body.get("data").is_none(), "v2 body must be unwrapped");
+        assert_eq!(body["timeInForce"], "FOK");
+        assert_eq!(body["order"]["positionId"], "42");
+        assert_eq!(body["order"]["builder"], ZERO_BYTES32);
+        assert_eq!(body["order"]["hash"], p.hash()?);
         Ok(())
     }
 }

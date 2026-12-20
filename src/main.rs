@@ -59,6 +59,12 @@ enum Command {
         /// 数字市场 ID，省略时选择最新有成交且已结算的市场
         #[arg(long)]
         market: Option<String>,
+        /// 对账本内所有完整已结算场次做延迟/追价/模式全参数敏感性扫描（含样本外切分）
+        #[arg(long, default_value_t = false)]
+        sweep: bool,
+        /// 对仓库历史成交样本（配合成静态盘口）执行敏感性扫描，仅用于离线验证
+        #[arg(long, default_value_t = false)]
+        fixture_sweep: bool,
     },
     /// 查看策略仓位、数据源、状态及延迟分位数
     Status,
@@ -70,6 +76,8 @@ enum Command {
     Orders,
     /// 复盘：今天每一期的盈亏、胜率、跟单对象的成绩和没跟的原因，与 Telegram /review 相同
     Review,
+    /// 跟单质量与盈亏归因：目标原始 vs 我方跟单表现、滑点、手续费与亏钱原因诊断，与 Telegram /quality 相同
+    Quality,
     /// 检查常驻进程心跳
     Health,
     /// 查看观察名单和待复核路径
@@ -132,15 +140,36 @@ async fn shutdown() -> Result<()> {
 /// What the daily report needs: the settings it reports against and its minute.
 type Daily = (Config, Watchlist, i64);
 async fn heartbeat(path: &Path, daily: Option<Daily>) -> Result<()> {
-    let mut c = db::open(path)?;
+    let con = Arc::new(std::sync::Mutex::new(db::open(path)?));
     let mut retry = db::Retry::new("运行心跳");
     let mut failing = false;
+    let mut last_prune = std::time::Instant::now();
     loop {
-        retry.step(db::put(&c, "heartbeat", &now()))?;
+        let beat_res = {
+            let con = con.clone();
+            tokio::task::spawn_blocking(move || {
+                let c = con
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("心跳数据库连接锁异常"))?;
+                db::put(&c, "heartbeat", &now())
+            })
+            .await
+            .context("心跳任务异常退出")?
+        };
+        retry.step(beat_res)?;
         // A report that could not be queued waits for the next beat. It never stops
         // the bot, and says so once per run of failures.
         if let Some((cfg, w, at)) = &daily {
-            match check::daily(&mut c, cfg, w, now(), *at) {
+            let (con, cfg, w, at) = (con.clone(), cfg.clone(), w.clone(), *at);
+            let res = tokio::task::spawn_blocking(move || {
+                let mut c = con
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("心跳数据库连接锁异常"))?;
+                check::daily(&mut c, &cfg, &w, now(), at)
+            })
+            .await
+            .context("每日巡检任务异常退出")?;
+            match res {
                 Ok(_) => failing = false,
                 Err(e) if !failing => {
                     failing = true;
@@ -148,6 +177,20 @@ async fn heartbeat(path: &Path, daily: Option<Daily>) -> Result<()> {
                 }
                 Err(_) => {}
             }
+        }
+        // Hourly bounded pruning of high-volume non-ledger tables (old books, market_frames,
+        // unmapped/signer raw noise) plus passive WAL checkpoint to keep 7x24 disk use bounded.
+        if last_prune.elapsed() >= Duration::from_secs(3600) {
+            last_prune = std::time::Instant::now();
+            let con = con.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(mut c) = con.lock()
+                    && let Err(e) = db::prune(&mut c, now())
+                {
+                    eprintln!("历史快照定期清理失败（不影响交易）：{e:#}");
+                }
+            })
+            .await;
         }
         tokio::time::sleep(Duration::from_secs(4)).await
     }
@@ -178,6 +221,7 @@ async fn serve(
                 Page::Review => review::page(c, &cfg, &w, now()),
                 Page::Missed => review::missed_page(c, &cfg, &w, "", now()),
                 Page::Rank => review::rank_page(c, &w, now()),
+                Page::Quality => review::quality_page(c, &cfg, &w, now()),
                 Page::List => follow::text(c, &cfg, &w),
             }))
     };
@@ -238,10 +282,13 @@ async fn serve(
                 c.execute("DELETE FROM kv WHERE key='nodes'", [])?;
             }
         }
-        c.execute(
-            "DELETE FROM kv WHERE key LIKE 'health:%' OR key LIKE 'why:%' OR key LIKE 'outage:%'",
-            [],
-        )?;
+        for (lo, hi) in [
+            ("health:", "health;"),
+            ("why:", "why;"),
+            ("outage:", "outage;"),
+        ] {
+            c.execute("DELETE FROM kv WHERE key>?1 AND key<?2", [lo, hi])?;
+        }
         if cfg.telegram_notify_startup {
             let t = now();
             db::emit(
@@ -469,7 +516,28 @@ async fn main() -> Result<()> {
         }
         anyhow::bail!("实盘预检需要 exchange 构建和 MODE=live");
     }
-    if let Command::Compare { market } = command {
+    if let Command::Compare {
+        market,
+        sweep,
+        fixture_sweep,
+    } = command
+    {
+        if fixture_sweep {
+            return print(predict_cluster::study::sweep_fixture(
+                Path::new("fixtures"),
+                &read_json("simulation.json")?,
+                &cfg,
+                &w,
+                predict_cluster::protocol::Direction::U,
+            )?);
+        }
+        if sweep {
+            return print(predict_cluster::study::sweep_archive(
+                &dir.join(db::DATABASE),
+                &cfg,
+                &w,
+            )?);
+        }
         return print(predict_cluster::study::compare(
             &dir.join(db::DATABASE),
             &cfg,
@@ -539,13 +607,18 @@ async fn main() -> Result<()> {
             print(status(&c, &cfg, &w)?)
         }
         Command::Status => print(status(&c, &cfg, &w)?),
-        Command::Report | Command::Decisions | Command::Orders | Command::Review => {
+        Command::Report
+        | Command::Decisions
+        | Command::Orders
+        | Command::Review
+        | Command::Quality => {
             // One snapshot, while the service keeps writing.
             let tx = c.transaction()?;
             let page = match command {
                 Command::Decisions => check::decisions(&tx, &cfg, &w, now())?,
                 Command::Orders => check::orders(&tx, &cfg, &w, now())?,
                 Command::Review => review::page(&tx, &cfg, &w, now())?,
+                Command::Quality => review::quality_page(&tx, &cfg, &w, now())?,
                 _ => check::text(&tx, &cfg, &w, now())?,
             };
             println!("{page}");

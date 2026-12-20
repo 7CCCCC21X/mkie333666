@@ -50,7 +50,9 @@ impl BoundedSet {
         self.set.contains(id)
     }
     fn remove(&mut self, id: &str) {
-        self.set.remove(id);
+        if self.set.remove(id) {
+            self.order.retain(|x| x != id);
+        }
     }
     fn clear(&mut self) {
         self.order.clear();
@@ -85,12 +87,15 @@ impl WsNode {
     }
 }
 
-/// Coordinates concurrent BSC WebSocket nodes: deduplicates realtime buy fills so the
-/// fastest node wins, tracks per-node seen logs, and triggers forced reconnects whenever
-/// confirmed `eth_getLogs` catches a fill that an active session silently missed.
-pub(super) struct WsHub {
+/// Coordinates concurrent BSC WebSocket nodes: deduplicates realtime fills atomically so the
+/// fastest node wins without splitting bursts, shares pushed block headers across all nodes,
+/// tracks per-node seen logs, and triggers forced reconnects whenever confirmed `eth_getLogs`
+/// catches a fill that an active session silently missed.
+struct WsHub {
     nodes: Mutex<Vec<WsNode>>,
     dispatched: Mutex<BoundedSet>,
+    heads: Mutex<chain::Heads>,
+    head_notify: Notify,
 }
 impl WsHub {
     fn new(count: usize) -> Self {
@@ -99,7 +104,27 @@ impl WsHub {
         Self {
             nodes: Mutex::new(nodes),
             dispatched: Mutex::new(BoundedSet::default()),
+            heads: Mutex::new(chain::Heads::default()),
+            head_notify: Notify::new(),
         }
+    }
+    fn get_head(&self, n: u64, hash: &str) -> Option<chain::Announced> {
+        self.heads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(n, hash)
+    }
+    fn keep_head(&self, block: chain::Announced) {
+        let mut heads = self.heads.lock().unwrap_or_else(PoisonError::into_inner);
+        let is_new = heads.get(block.head.height, &block.head.hash).is_none();
+        heads.keep(block);
+        drop(heads);
+        if is_new {
+            self.head_notify.notify_waiters();
+        }
+    }
+    fn head_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.head_notify.notified()
     }
     pub(super) fn set_connected(
         &self,
@@ -166,35 +191,36 @@ impl WsHub {
             n.seen.insert(id.to_owned());
         }
     }
-    pub(super) fn claim_dispatched(&self, id: &str) -> bool {
-        self.dispatched
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(id.to_owned())
-    }
-    pub(super) fn unclaim_dispatched(&self, id: &str) {
-        self.dispatched
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(id);
-    }
-    pub(super) fn all_dispatched(&self, ids: &[String]) -> bool {
-        let set = self
+    /// Atomically claims every unclaimed log id in `ids` under one lock, returning the
+    /// indices that were claimed by this caller so concurrent WS nodes never race on bursts.
+    pub(super) fn claim_batch(&self, ids: &[Option<String>]) -> Vec<usize> {
+        let mut set = self
             .dispatched
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        !ids.is_empty() && ids.iter().all(|id| set.contains(id))
+        let mut claimed = Vec::with_capacity(ids.len());
+        for (i, id) in ids.iter().enumerate() {
+            match id {
+                Some(id) => {
+                    if set.insert(id.clone()) {
+                        claimed.push(i);
+                    }
+                }
+                None => claimed.push(i),
+            }
+        }
+        claimed
     }
-    pub(super) fn mark_dispatched_all(&self, ids: &[String]) {
+    pub(super) fn unclaim_batch(&self, ids: &[String]) {
         let mut set = self
             .dispatched
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         for id in ids {
-            set.insert(id.clone());
+            set.remove(id);
         }
     }
-    /// Inspects confirmed `OrderFilled` logs (`id`, `block`, `owner`). Any connected node
+    /// Inspects confirmed exchange logs (`id`, `block`, `owner`). Any connected node
     /// whose subscription was active before `block`, watched `owner`, and never pushed `id`
     /// has a silently dropped `logs` subscription and is signalled to reconnect immediately.
     pub(super) fn check_missed_logs(&self, confirmed: &[(String, u64, String)]) -> Vec<usize> {
@@ -234,6 +260,11 @@ struct Cache {
     series_at: i64,
 }
 impl Cache {
+    fn has_predict(&self) -> bool {
+        self.markets
+            .values()
+            .any(|m| m.protocol == crate::protocol::Protocol::Predict)
+    }
     fn install(&mut self, m: Market) -> Result<()> {
         m.validate()?;
         ensure!(
@@ -245,6 +276,7 @@ impl Cache {
             ensure!(
                 prev.tokens == m.tokens
                     && prev.exchange == m.exchange
+                    && prev.protocol == m.protocol
                     && prev.start == m.start
                     && prev.end == m.end
                     && prev.asset == m.asset,
@@ -331,7 +363,8 @@ impl Network {
         }
         // Recover open or recently expired markets before scanning gaps after a restart.
         let positions = crate::orders::Portfolio::load(&conn, &cfg, now())?.positions;
-        let mut q = conn.prepare("SELECT value FROM kv WHERE key LIKE 'market_meta:%'")?;
+        let mut q = conn
+            .prepare("SELECT value FROM kv WHERE key >= 'market_meta:' AND key < 'market_meta;'")?;
         for row in q.query_map([], |r| r.get::<_, String>(0))? {
             let m: Market = serde_json::from_str(&row?)?;
             if m.end >= now() - cfg.overlap_ms
@@ -551,7 +584,7 @@ fn brief_outage(c: &Connection, source: &str, t: i64, drops: u32) -> Result<u32>
 /// `grace`, with a recovery message after an alert. Returns how many messages it sent.
 fn overdue_outages(c: &Connection, grace: i64, t: i64) -> Result<usize> {
     let rows = c
-        .prepare_cached("SELECT key,value FROM kv WHERE key LIKE 'outage:%'")?
+        .prepare_cached("SELECT key,value FROM kv WHERE key >= 'outage:' AND key < 'outage;'")?
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut sent = 0;
@@ -623,9 +656,14 @@ fn lasted(ms: i64) -> String {
     }
 }
 async fn backoff(failures: &mut u32) {
-    let delay = 500u64 << (*failures).min(7);
+    let base = (500u64 << (*failures).min(7)).min(60_000);
     *failures = failures.saturating_add(1);
-    sleep(Duration::from_millis(delay.min(60_000))).await;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos() as u64);
+    let jitter = (base / 4).max(1);
+    let delay = (base - jitter) + (nanos % (jitter + 1));
+    sleep(Duration::from_millis(delay.max(100))).await;
 }
 pub mod chain;
 mod positions;

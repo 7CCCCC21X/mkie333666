@@ -26,6 +26,8 @@
   }
 
   class AuthError extends Error {}
+  class SessionError extends Error {}
+  class TunnelError extends Error {}
   class ApiError extends Error {}
 
   // ---------- formatting ----------
@@ -147,12 +149,18 @@
   }
 
   // ---------- server ----------
+  const FETCH_TIMEOUT_MS = 10000;
   async function api(path, method = 'GET', body = {}) {
     // Same-origin cookies are only ever a proxy's own login, such as Cloud Shell's web
-    // preview, which refuses requests without it. The console itself reads only the token.
+    // preview, which redirects to Google sign-in when its session cookie expires.
+    // `redirect: 'manual'` lets us distinguish proxy session expiry (`opaqueredirect`)
+    // from SSH tunnel drops (`502/503/504`) and console token rejections (`401`).
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS) : 0;
     const init = {
-      method, cache: 'no-store', credentials: 'same-origin', redirect: 'error',
+      method, cache: 'no-store', credentials: 'same-origin', redirect: 'manual',
       headers: { 'X-Console-Token': token },
+      signal: controller ? controller.signal : undefined,
     };
     if (method === 'POST') {
       init.headers['Content-Type'] = 'application/json';
@@ -160,19 +168,38 @@
     }
     let res;
     try {
-      res = await fetch(path, init);
-    } catch {
-      throw new ApiError('无法连接控制台服务');
+      try {
+        res = await fetch(path, init);
+      } catch (err) {
+        if (err && err.name === 'AbortError') {
+          throw new TunnelError('请求超时（10 秒），网络或 SSH/IAP 隧道响应缓慢');
+        }
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          throw new TunnelError('本机网络已断开，恢复后将自动重连');
+        }
+        throw new TunnelError('无法连接控制台服务，请确认隧道（console.sh）与控制台进程运行中');
+      }
+      if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+        throw new SessionError('Google Cloud Shell 预览会话已过期，请刷新页面重新完成身份认证');
+      }
+      if (res.status === 401) throw new AuthError('令牌无效');
+      if (res.status === 502 || res.status === 503 || res.status === 504) {
+        throw new TunnelError('隧道或后端控制台暂未响应（HTTP ' + res.status + '），请确认 console.sh 与控制台进程正常运行');
+      }
+      let data = null;
+      try {
+        data = await res.json();
+      } catch (err) {
+        if (err && err.name === 'AbortError') {
+          throw new TunnelError('读取控制台响应超时（10 秒），隧道可能已中断');
+        }
+        data = null;
+      }
+      if (!res.ok) throw new ApiError((data && data.error) || '请求失败（' + res.status + '）');
+      return data;
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
     }
-    if (res.status === 401) throw new AuthError('令牌无效');
-    let data = null;
-    try {
-      data = await res.json();
-    } catch {
-      data = null;
-    }
-    if (!res.ok) throw new ApiError((data && data.error) || '请求失败（' + res.status + '）');
-    return data;
   }
 
   // ---------- overview ----------
@@ -1711,6 +1738,54 @@
     ], rows, { empty: '没有下单的信号' }) : null);
   }
 
+  function renderQuality(q) {
+    if (!q || !q.summary) return;
+    const s = q.summary;
+    const parts = [];
+    if (s.copy_success_rate_pct !== null && s.copy_success_rate_pct !== undefined) {
+      parts.push('跟单成功率 ' + num(s.copy_success_rate_pct, 1) + '%');
+    }
+    if (s.miss_rate_pct !== null && s.miss_rate_pct !== undefined) {
+      parts.push('漏单率 ' + num(s.miss_rate_pct, 1) + '%');
+    }
+    if (s.avg_slippage_cents !== null && s.avg_slippage_cents !== undefined) {
+      parts.push('平均滑点 ' + (s.avg_slippage_cents > 0 ? '+' : '') + num(s.avg_slippage_cents, 2) + '¢');
+    }
+    if (s.fee_drag_u) parts.push('手续费损耗 ' + usd(s.fee_drag_u));
+    if (s.avg_delay_ms !== null && s.avg_delay_ms !== undefined) {
+      parts.push('平均延迟 ' + num(s.avg_delay_ms, 0) + ' ms');
+    }
+    $('v-quality-sub').textContent = parts.length ? parts.join(' · ') : '金额单位 U，价格与滑点单位美分（¢），延迟单位 ms';
+    const wallets = q.by_wallet || [];
+    put('v-quality-wallets', table([
+      { label: '钱包', cell: (r) => who(r.wallet, r.name) },
+      { label: '目标场次', num: true, cell: (r) => num(r.target_rounds, 0) },
+      { label: '目标胜率', num: true, cell: (r) => (r.target_win_rate_pct === null || r.target_win_rate_pct === undefined ? '—' : num(r.target_win_rate_pct, 1) + '%') },
+      { label: '目标净盈亏', num: true, cell: (r) => (r.target_rounds ? signed(r.target_pnl_u) : '—') },
+      { label: '我方场次', num: true, cell: (r) => num(r.my_rounds, 0) },
+      { label: '我方胜率', num: true, cell: (r) => (r.my_win_rate_pct === null || r.my_win_rate_pct === undefined ? '—' : num(r.my_win_rate_pct, 1) + '%') },
+      { label: '我方净盈亏', num: true, cell: (r) => (r.my_settled ? h('strong', { text: signed(r.my_pnl_u) }) : '—') },
+      { label: '成功率', num: true, cell: (r) => (r.copy_success_rate_pct === null || r.copy_success_rate_pct === undefined ? '—' : num(r.copy_success_rate_pct, 1) + '%') },
+      { label: '平均延迟', num: true, cell: (r) => (r.avg_delay_ms === null || r.avg_delay_ms === undefined ? '—' : num(r.avg_delay_ms, 0) + ' ms') },
+      { label: '平均滑点', num: true, cell: (r) => (r.avg_slippage_cents === null || r.avg_slippage_cents === undefined ? '—' : (r.avg_slippage_cents > 0 ? '+' : '') + num(r.avg_slippage_cents, 2) + '¢') },
+      { label: '手续费', num: true, cell: (r) => usd(r.fee_drag_u) },
+      { label: '主要跳过原因', wrap: true, cell: (r) => r.top_skip || '—' },
+    ], wallets, { empty: '暂无可归因的钱包交易记录' }));
+    const divs = q.divergences || [];
+    $('v-div-sub').textContent = divs.length ? '共发现 ' + divs.length + ' 笔“目标盈利但我方亏损”' : '暂无“目标盈利但我方亏损”的场次';
+    put('v-quality-divs', table([
+      { label: '市场', cell: (d) => d.market },
+      { label: '时段', cell: (d) => d.window },
+      { label: '钱包', cell: (d) => who(d.leader, d.name) },
+      { label: '目标盈亏', num: true, cell: (d) => signed(d.target_pnl_u) },
+      { label: '我方盈亏', num: true, cell: (d) => h('strong', { text: signed(d.my_pnl_u) }) },
+      { label: '目标/我方均价', num: true, cell: (d) => num(d.leader_price_cents, 1) + '¢ / ' + (d.my_price_cents === null || d.my_price_cents === undefined ? '—' : num(d.my_price_cents, 1) + '¢') },
+      { label: '滑点', num: true, cell: (d) => (d.slippage_cents === null || d.slippage_cents === undefined ? '—' : (d.slippage_cents > 0 ? '+' : '') + num(d.slippage_cents, 2) + '¢') },
+      { label: '延迟', num: true, cell: (d) => (d.delay_ms === null || d.delay_ms === undefined ? '—' : num(d.delay_ms, 0) + ' ms') },
+      { label: '归因诊断', wrap: true, cell: (d) => d.diagnosis || '—' },
+    ], divs, { empty: '无背离场次' }));
+  }
+
   // ---------- polling ----------
   const VIEWS = {
     overview: null,
@@ -1721,26 +1796,54 @@
     watch: ['/api/watch', renderWatch],
     latency: ['/api/latency', renderLatencyTab],
   };
-  function banner(text, kind) {
+  let failStreak = 0;
+  function banner(text, kind, action, isStale = false) {
     const b = $('banner');
     b.className = 'banner' + (kind ? ' ' + kind : '');
-    b.textContent = text;
-    b.hidden = !text;
+    if (isStale && text) b.dataset.stale = '1';
+    else delete b.dataset.stale;
+    if (!text) {
+      b.replaceChildren();
+      b.hidden = true;
+      return;
+    }
+    if (action) {
+      const btn = h('button', { type: 'button', class: 'mini', text: action.label });
+      btn.style.marginLeft = '10px';
+      btn.addEventListener('click', action.onClick);
+      b.replaceChildren(h('span', { text }), btn);
+    } else {
+      b.textContent = text;
+    }
+    b.hidden = false;
   }
   let notice = 0;
   function flash(text, kind) {
-    banner(text, kind);
+    banner(text, kind, null, false);
     clearTimeout(notice);
-    notice = setTimeout(() => banner(''), 6000);
+    notice = setTimeout(() => {
+      if (!$('banner').dataset.stale) banner('');
+    }, 6000);
   }
-  function setStale(error) {
-    $('main').classList.toggle('stale', !!error);
-    if (error) {
+  function setStale(err) {
+    $('main').classList.toggle('stale', !!err);
+    if (err instanceof SessionError) {
       clearTimeout(notice);
-      banner('连接中断，正在重试：' + error, 'bad');
-    } else if ($('banner').classList.contains('bad') && $('banner').textContent.startsWith('连接中断')) {
+      banner(err.message, 'bad', { label: '刷新重新认证', onClick: () => window.location.reload() }, true);
+    } else if (err) {
+      clearTimeout(notice);
+      const nextSec = Math.round(nextPollDelay() / 1000);
+      banner('连接中断（' + nextSec + ' 秒后重试）：' + err.message, 'bad', {
+        label: '立即重连',
+        onClick: () => { failStreak = 0; refresh(); },
+      }, true);
+    } else if ($('banner').dataset.stale === '1') {
       banner('');
     }
+  }
+  function nextPollDelay() {
+    if (failStreak <= 0) return POLL_MS;
+    return Math.min(30000, POLL_MS * Math.pow(2, Math.min(failStreak, 4)));
   }
   async function refresh() {
     clearTimeout(timer);
@@ -1754,9 +1857,13 @@
     try {
       const view = VIEWS[current];
       const path = view && (typeof view[0] === 'function' ? view[0]() : view[0]);
-      const [o, data] = await Promise.all([api('/api/overview'), view ? api(path) : null]);
+      const reqs = [api('/api/overview'), view ? api(path) : null];
+      if (current === 'review') reqs.push(api('/api/quality'));
+      const [o, data, quality] = await Promise.all(reqs);
+      failStreak = 0;
       renderOverview(o);
       if (view && current === tab && changed(current, data)) view[1](data);
+      if (current === 'review' && quality && changed('quality', quality)) renderQuality(quality);
       setStale(null);
       $('updated').textContent = '更新于 ' + clockFmt.format(new Date());
     } catch (e) {
@@ -1765,18 +1872,26 @@
         logout('令牌已失效，请重新输入');
         return;
       }
-      setStale(e.message);
+      failStreak += 1;
+      setStale(e);
     }
     busy = false;
     if (again) {
       again = false;
       refresh();
     } else {
-      timer = setTimeout(refresh, POLL_MS);
+      timer = setTimeout(refresh, nextPollDelay());
     }
   }
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) refresh();
+    if (!document.hidden) {
+      failStreak = 0;
+      refresh();
+    }
+  });
+  window.addEventListener('online', () => {
+    failStreak = 0;
+    refresh();
   });
 
   // ---------- tabs ----------
@@ -1899,6 +2014,7 @@
     clearTimeout(notice);
     busy = false;
     again = false;
+    failStreak = 0;
     drawn.clear();
     closeImport(true);
     editBase = null;

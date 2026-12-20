@@ -53,8 +53,16 @@ code { font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; 
 .muted { color: var(--ink-2); }
 .small { font-size: 12px; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
-a { color: inherit; text-decoration-color: var(--axis); text-underline-offset: 2px; }
-a:hover { text-decoration-color: currentColor; }
+a { color: inherit; text-decoration: underline; text-decoration-color: var(--axis); text-underline-offset: 3px; }
+a:hover { color: var(--series-1); text-decoration-color: var(--series-1); }
+table td a { text-decoration-color: color-mix(in srgb, var(--series-1) 48%, transparent); }
+table td a:hover { color: var(--series-1); text-decoration-color: var(--series-1); }
+.hedge-card { border-color: var(--warning); background: color-mix(in srgb, var(--warning) 6%, var(--surface)); }
+.hedge-card.loss { border-color: var(--critical); background: color-mix(in srgb, var(--critical) 6%, var(--surface)); }
+.hedge-list { display: grid; gap: 10px; }
+.hedge-item { display: grid; gap: 4px; padding-top: 8px; border-top: 1px solid var(--grid); font-size: 13px; }
+.hedge-item:first-child { padding-top: 0; border-top: 0; }
+.hedge-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 
 button {
   font: inherit;

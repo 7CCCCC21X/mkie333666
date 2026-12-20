@@ -729,7 +729,7 @@ impl App {
     }
     /// Raises or lowers the money limits. A refusal says why, for the page to show.
     async fn limits(self: Arc<Self>, req: Request<Incoming>) -> Result<Reply> {
-        let body = match body(req, BODY_LIMIT).await {
+        let body = match body(req, limit("/api/limits")).await {
             Ok(body) => body,
             Err(reply) => return Ok(reply),
         };
@@ -1128,7 +1128,7 @@ impl App {
 fn limit(path: &str) -> usize {
     if path == "/api/follow" || path == "/api/mute" {
         FOLLOW_LIMIT
-    } else if path == "/api/limits" {
+    } else if path == "/api/limits" || path == "/api/wallet-rule" {
         LIMITS_BODY_LIMIT
     } else {
         BODY_LIMIT

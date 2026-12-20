@@ -68,6 +68,8 @@
         <p class="meter-text" id="risk-text"></p>
       </div>
 
+      <div id="o-hedges" class="card hedge-card" hidden></div>
+
       <div class="grid2">
         <div class="card">
           <div class="card-head">
@@ -126,6 +128,20 @@
           <p id="limits-note" class="muted small"></p>
           <form id="limits-form" class="limits-form" autocomplete="off" novalidate hidden>
             <p class="muted small" id="limits-form-sub"></p>
+            <div class="field-row">
+              <label for="f-copy-mode">跟单模式</label>
+              <span class="field"><select id="f-copy-mode">
+                <option value="single_leader">单地址先到先跟（默认）</option>
+                <option value="independent">多地址独立跟单（独立仓位/卖出/反手/盈亏）</option>
+                <option value="quorum">多钱包同向确认</option>
+              </select></span>
+              <span class="hint">多地址独立跟单下，各钱包各自建仓与退出，同时共享钱包余额与全局总上限；反向持仓仅发成本提醒不自动干预</span>
+            </div>
+            <div class="field-row" id="row-confirmations" hidden>
+              <label for="f-confirmations">同向确认人数</label>
+              <span class="field"><input id="f-confirmations" inputmode="numeric" spellcheck="false" aria-describedby="h-confirmations"><span class="unit">个</span></span>
+              <span class="hint" id="h-confirmations">2 到 10 个不同钱包同向买入才开仓</span>
+            </div>
             <div class="field-row" id="row-capital">
               <label for="f-capital">策略本金</label>
               <span class="field"><input id="f-capital" inputmode="decimal" spellcheck="false" aria-describedby="h-capital"><span class="unit">U</span></span>
@@ -161,7 +177,7 @@
             <div class="field-row">
               <label for="f-max-market">每期累计买入</label>
               <span class="field"><input id="f-max-market" inputmode="decimal" spellcheck="false" aria-describedby="h-max-market"><span class="unit">U</span></span>
-              <span class="hint" id="h-max-market">同一个市场累计买入不超过这个数</span>
+              <span class="hint" id="h-max-market">同一个市场（所有钱包合计）累计买入不超过这个数</span>
             </div>
             <div class="field-row">
               <label for="f-max-markets">同时持仓市场</label>
@@ -249,6 +265,7 @@
     </section>
 
     <section id="tab-positions" class="tab" role="tabpanel" aria-labelledby="t-positions" hidden>
+      <div id="p-hedges" class="card hedge-card" hidden></div>
       <div class="card flush">
         <div class="card-head pad"><h2>策略持仓</h2><span id="p-sub" class="muted small"></span></div>
         <div id="p-table" class="scroll"></div>
@@ -467,8 +484,24 @@
     <h2 id="rule-title">单钱包独立风控</h2>
     <p id="rule-sub" class="muted small"></p>
     <div class="field-row">
+      <label for="wr-ratio">跟单比例</label>
+      <span class="field"><input id="wr-ratio" inputmode="decimal" spellcheck="false" placeholder="如 0.1 表示 10%（与固定金额二选一）"></span>
+    </div>
+    <div class="field-row">
       <label for="wr-fixed">每单固定金额</label>
-      <span class="field"><input id="wr-fixed" inputmode="decimal" spellcheck="false" placeholder="留空沿用全局"><span class="unit">U</span></span>
+      <span class="field"><input id="wr-fixed" inputmode="decimal" spellcheck="false" placeholder="留空沿用全局（与比例二选一）"><span class="unit">U</span></span>
+    </div>
+    <div class="field-row">
+      <label for="wr-max-order">单笔上限</label>
+      <span class="field"><input id="wr-max-order" inputmode="decimal" spellcheck="false" placeholder="留空沿用全局，不超过全局上限"><span class="unit">U</span></span>
+    </div>
+    <div class="field-row">
+      <label for="wr-max-market">单场累计上限</label>
+      <span class="field"><input id="wr-max-market" inputmode="decimal" spellcheck="false" placeholder="留空沿用全局，不超过全局上限"><span class="unit">U</span></span>
+    </div>
+    <div class="field-row">
+      <label for="wr-chase">允许追价</label>
+      <span class="field"><input id="wr-chase" inputmode="decimal" spellcheck="false" placeholder="留空沿用全局，如 0.01"></span>
     </div>
     <div class="field-row">
       <label for="wr-max-price">最高买价</label>
@@ -485,6 +518,22 @@
     <div class="field-row">
       <label for="wr-cooldown-mins">冷却时长</label>
       <span class="field"><input id="wr-cooldown-mins" inputmode="numeric" spellcheck="false" placeholder="留空沿用全局"><span class="unit">分钟</span></span>
+    </div>
+    <div class="field-row">
+      <label for="wr-follow-sell">跟随卖出</label>
+      <span class="field"><select id="wr-follow-sell">
+        <option value="">沿用全局（默认跟卖）</option>
+        <option value="true">开启跟卖</option>
+        <option value="false">关闭跟卖（持有至结算）</option>
+      </select></span>
+    </div>
+    <div class="field-row">
+      <label for="wr-allow-reversal">允许反手</label>
+      <span class="field"><select id="wr-allow-reversal">
+        <option value="">沿用全局</option>
+        <option value="true">允许反手</option>
+        <option value="false">禁止反手</option>
+      </select></span>
     </div>
     <p id="rule-error" class="error" role="alert" hidden></p>
     <div class="dialog-actions">

@@ -421,6 +421,75 @@ pub fn pending_buy_exposure(c: &Connection) -> Result<(Amount, BTreeMap<String, 
     Ok((total, by_market))
 }
 
+/// Sums USDT capital reserved by unresolved (`PENDING` / `UNKNOWN`) BUY intents for one `(market, wallet)`.
+pub fn pending_buy_exposure_for_market_wallet(
+    c: &Connection,
+    market: &str,
+    wallet: &str,
+) -> Result<Amount> {
+    let mut total = ZERO;
+    let mut q = c.prepare_cached(
+        "SELECT data FROM intents WHERE market=? AND status IN ('UNKNOWN','PENDING')",
+    )?;
+    for row in q.query_map([market], |r| r.get::<_, String>(0))? {
+        let i: Intent = serde_json::from_str(&row?)?;
+        if i.side == Side::Buy && i.leader == wallet {
+            let cap = if i.fee_in_cash {
+                i.requested.plus(i.fee_hold.max(i.expected.fee))?
+            } else {
+                i.requested
+            };
+            let spent = if i.fee_in_cash {
+                i.filled.cash.plus(i.filled.fee_asset)?
+            } else {
+                i.filled.cash
+            };
+            let rem = cap.saturating_sub(spent);
+            if rem > ZERO {
+                total = total.plus(rem)?;
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// Composite position key for a `(market, leader)` slot:
+/// - Legacy / single-leader entries stay keyed as `"{market}"` (100% backward compatible).
+/// - Multi-address independent entries are keyed as `"{market}#{leader}"`.
+pub fn pos_key(market: &str, leader: &str, independent: bool) -> String {
+    if independent {
+        format!("{market}#{leader}")
+    } else {
+        market.to_owned()
+    }
+}
+
+/// Extracts the bare market ID from either a legacy `"{market}"` or composite `"{market}#{leader}"` key.
+pub fn pos_market(key: &str) -> &str {
+    key.split('#').next().unwrap_or(key)
+}
+
+/// Real-time opposite-direction hedged cost analysis for a market holding BOTH UP and DOWN
+/// strategy positions simultaneously across independent followed wallets.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HedgeSummary {
+    pub market: String,
+    pub up_qty: Amount,
+    pub up_cost: Amount,
+    pub up_leaders: Vec<String>,
+    pub down_qty: Amount,
+    pub down_cost: Amount,
+    pub down_leaders: Vec<String>,
+    pub paired_qty: Amount,
+    pub total_cost: Amount,
+    /// Estimated settlement PnL in wei (1e-18 U) if UP wins: `up_qty - total_cost`.
+    pub if_up_wins_wei: i128,
+    /// Estimated settlement PnL in wei (1e-18 U) if DOWN wins: `down_qty - total_cost`.
+    pub if_down_wins_wei: i128,
+    /// True when BOTH settlement outcomes lose money (`if_up_wins < 0 && if_down_wins < 0`).
+    pub guaranteed_loss: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Portfolio {
     pub cash: Amount,
@@ -470,7 +539,55 @@ impl Portfolio {
     /// so `Portfolio::load` and `Portfolio::save` stay O(1) even after tens of thousands of rounds (R21).
     pub const RECENT_CLOSED_INLINE: usize = 8;
 
-    /// Looks up a market's position in O(1), checking the hot inline map first and falling back
+    /// Looks up an inline position key for `(market, leader)`, checking both composite
+    /// `"{market}#{leader}"` and legacy `"{market}"` (when its leader matches).
+    pub fn find_key(&self, market: &str, leader: &str) -> Option<String> {
+        let indep = format!("{market}#{leader}");
+        if self.positions.contains_key(&indep) {
+            return Some(indep);
+        }
+        if self
+            .positions
+            .get(market)
+            .is_some_and(|p| p.leader == leader)
+        {
+            return Some(market.to_owned());
+        }
+        None
+    }
+
+    /// Returns `(pos_key, &Position)` for an open (`qty >= MIN_SHARES`) position belonging to `(market, leader)`.
+    pub fn find_open_for(&self, market: &str, leader: &str) -> Option<(String, &Position)> {
+        let k = self.find_key(market, leader)?;
+        let pos = self.positions.get(&k)?;
+        (pos.qty >= MIN_SHARES).then_some((k, pos))
+    }
+
+    /// Looks up a position for `(market, leader)` in inline `positions` or archived `closed_pos:*`.
+    pub fn position_for(
+        &self,
+        c: &Connection,
+        market: &str,
+        leader: &str,
+    ) -> Result<Option<(String, Position)>> {
+        if let Some(k) = self.find_key(market, leader)
+            && let Some(p) = self.positions.get(&k)
+        {
+            return Ok(Some((k, p.clone())));
+        }
+        let indep = format!("{market}#{leader}");
+        if let Some(p) = db::get::<Position>(c, &format!("closed_pos:{indep}"))? {
+            return Ok(Some((indep, p)));
+        }
+        if let Some(p) = db::get::<Position>(c, &format!("closed_pos:{market}"))?
+            && p.leader == leader
+        {
+            return Ok(Some((market.to_owned(), p)));
+        }
+        Ok(None)
+    }
+
+    /// Looks up a market's legacy position in O(1), checking the hot inline map first and falling back
     /// to archived `closed_pos:{id}` if that closed market was spilled out of `portfolio`.
     pub fn position_in(&self, c: &Connection, id: &str) -> Result<Option<Position>> {
         if let Some(p) = self.positions.get(id) {
@@ -479,16 +596,147 @@ impl Portfolio {
         db::get::<Position>(c, &format!("closed_pos:{id}"))
     }
 
+    /// Returns every position (inline + archived) belonging to `market` across all followed wallets.
+    pub fn positions_in_market_with_archived(
+        &self,
+        c: &Connection,
+        market: &str,
+    ) -> Result<Vec<(String, Position)>> {
+        let mut out: BTreeMap<String, Position> = BTreeMap::new();
+        for (k, p) in &self.positions {
+            if pos_market(k) == market {
+                out.insert(k.clone(), p.clone());
+            }
+        }
+        if !out.contains_key(market)
+            && let Some(p) = db::get::<Position>(c, &format!("closed_pos:{market}"))?
+        {
+            out.insert(market.to_owned(), p);
+        }
+        let lo = format!("closed_pos:{market}#");
+        let hi = format!("closed_pos:{market}$");
+        let mut q =
+            c.prepare_cached("SELECT substr(key,12),value FROM kv WHERE key>=? AND key<?")?;
+        for row in q.query_map(params![lo, hi], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })? {
+            let (k, raw) = row?;
+            if !out.contains_key(&k)
+                && let Ok(p) = serde_json::from_str::<Position>(&raw)
+            {
+                out.insert(k, p);
+            }
+        }
+        Ok(out.into_iter().collect())
+    }
+
+    /// Total USDT spent across ALL wallets in `market` (inline + archived), enforcing the global shared `max_market`.
+    pub fn market_spent(&self, c: &Connection, market: &str) -> Result<Amount> {
+        self.positions_in_market_with_archived(c, market)?
+            .into_iter()
+            .try_fold(ZERO, |acc, (_, p)| acc.plus(p.spent))
+    }
+
+    /// Aggregates `(total_up_shares, total_down_shares)` across all open positions in `market`.
+    pub fn market_dir_totals(&self, market: &str) -> (Amount, Amount) {
+        let mut up = ZERO;
+        let mut down = ZERO;
+        for (k, p) in &self.positions {
+            if pos_market(k) == market && p.qty >= MIN_SHARES {
+                match p.dir {
+                    Direction::U => up = Amount(up.0.saturating_add(p.qty.0)),
+                    Direction::D => down = Amount(down.0.saturating_add(p.qty.0)),
+                }
+            }
+        }
+        (up, down)
+    }
+
+    /// Computes opposite-direction hedged cost summaries for every market currently holding
+    /// BOTH UP (`U`) and DOWN (`D`) open strategy positions across independent wallets.
+    pub fn hedges(&self) -> Vec<HedgeSummary> {
+        #[derive(Default)]
+        struct Acc {
+            up_qty: Amount,
+            up_cost: Amount,
+            up_leaders: Vec<String>,
+            down_qty: Amount,
+            down_cost: Amount,
+            down_leaders: Vec<String>,
+        }
+        let mut by_market: BTreeMap<String, Acc> = BTreeMap::new();
+        for (k, p) in &self.positions {
+            if p.qty < MIN_SHARES {
+                continue;
+            }
+            let e = by_market.entry(pos_market(k).to_owned()).or_default();
+            match p.dir {
+                Direction::U => {
+                    e.up_qty = Amount(e.up_qty.0.saturating_add(p.qty.0));
+                    e.up_cost = Amount(e.up_cost.0.saturating_add(p.basis.0));
+                    if !e.up_leaders.contains(&p.leader) {
+                        e.up_leaders.push(p.leader.clone());
+                    }
+                }
+                Direction::D => {
+                    e.down_qty = Amount(e.down_qty.0.saturating_add(p.qty.0));
+                    e.down_cost = Amount(e.down_cost.0.saturating_add(p.basis.0));
+                    if !e.down_leaders.contains(&p.leader) {
+                        e.down_leaders.push(p.leader.clone());
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for (market, acc) in by_market {
+            if acc.up_qty >= MIN_SHARES && acc.down_qty >= MIN_SHARES {
+                let paired_qty = acc.up_qty.min(acc.down_qty);
+                let total_cost = Amount(acc.up_cost.0.saturating_add(acc.down_cost.0));
+                let up_i = i128::try_from(acc.up_qty.0).unwrap_or(i128::MAX);
+                let dn_i = i128::try_from(acc.down_qty.0).unwrap_or(i128::MAX);
+                let cost_i = i128::try_from(total_cost.0).unwrap_or(i128::MAX);
+                let if_up_wins_wei = up_i.saturating_sub(cost_i);
+                let if_down_wins_wei = dn_i.saturating_sub(cost_i);
+                out.push(HedgeSummary {
+                    market,
+                    up_qty: acc.up_qty,
+                    up_cost: acc.up_cost,
+                    up_leaders: acc.up_leaders,
+                    down_qty: acc.down_qty,
+                    down_cost: acc.down_cost,
+                    down_leaders: acc.down_leaders,
+                    paired_qty,
+                    total_cost,
+                    if_up_wins_wei,
+                    if_down_wins_wei,
+                    guaranteed_loss: if_up_wins_wei < 0 && if_down_wins_wei < 0,
+                });
+            }
+        }
+        out
+    }
+
     pub fn summary_for(&self, live: bool) -> String {
         let label = if live { "钱包余额" } else { "策略现金" };
         let mut text = format!("{label} {} U，今日已实现亏损 {} U", self.cash, self.loss);
-        for (id, pos) in self.positions.iter().filter(|(_, p)| p.qty > ZERO) {
-            text.push_str(&format!(
-                "\n市场 {id}  {} {} 份，成本 {} U",
-                pos.dir.cn(),
-                pos.qty,
-                pos.basis
-            ));
+        for (key, pos) in self.positions.iter().filter(|(_, p)| p.qty > ZERO) {
+            let market = pos_market(key);
+            if key.contains('#') {
+                text.push_str(&format!(
+                    "\n市场 {market}（{}） {} {} 份，成本 {} U",
+                    &pos.leader[..pos.leader.len().min(10)],
+                    pos.dir.cn(),
+                    pos.qty,
+                    pos.basis
+                ));
+            } else {
+                text.push_str(&format!(
+                    "\n市场 {market}  {} {} 份，成本 {} U",
+                    pos.dir.cn(),
+                    pos.qty,
+                    pos.basis
+                ));
+            }
         }
         text
     }
@@ -509,7 +757,10 @@ impl Portfolio {
         }
         // Keep newest closed market IDs inline (numeric market IDs grow with time);
         // spill all older closed entries into individual `closed_pos:{id}` keys.
-        closed_ids.sort_by(|a, b| (b.len(), *b).cmp(&(a.len(), *a)));
+        closed_ids.sort_by(|a, b| {
+            let (ma, mb) = (pos_market(a), pos_market(b));
+            (mb.len(), mb, *b).cmp(&(ma.len(), ma, *a))
+        });
         let keep_closed: std::collections::HashSet<&str> = closed_ids
             .iter()
             .take(Self::RECENT_CLOSED_INLINE)
@@ -544,7 +795,7 @@ impl Portfolio {
         self.check_open_with_fee(c, risk, id, budget, ZERO)
     }
     /// Like `check_open_in`, also including an extra USDT fee charged on top of `budget`
-    /// (Predict v2 BUY taker fee) against free cash, market cap, and daily loss limits.
+    /// (Predict v2 BUY taker fee) against free cash, global per-market cap, and daily loss limits.
     pub fn check_open_with_fee(
         &self,
         c: &Connection,
@@ -554,7 +805,7 @@ impl Portfolio {
         extra_fee: Amount,
     ) -> Result<Option<(&'static str, String)>> {
         let (pending_total, pending_by_market) = pending_buy_exposure(c)?;
-        let prior_spent = self.position_in(c, id)?.map_or(ZERO, |p| p.spent);
+        let prior_spent = self.market_spent(c, id)?;
         self.check_open_reserved(
             risk,
             id,
@@ -573,7 +824,11 @@ impl Portfolio {
         id: &str,
         budget: Amount,
     ) -> Result<Option<(&'static str, String)>> {
-        let prior_spent = self.positions.get(id).map_or(ZERO, |p| p.spent);
+        let prior_spent = self
+            .positions
+            .iter()
+            .filter(|(k, _)| pos_market(k) == id)
+            .try_fold(ZERO, |acc, (_, p)| acc.plus(p.spent))?;
         self.check_open_reserved(risk, id, budget, ZERO, prior_spent, ZERO, &BTreeMap::new())
     }
     #[allow(clippy::too_many_arguments)]
@@ -636,20 +891,30 @@ impl Portfolio {
                 ),
             )));
         }
-        let mut open = self.positions.iter().filter(|(_, p)| p.qty >= MIN_SHARES);
-        let active_held = open.clone().count();
-        let pending_extra_markets = pending_by_market
-            .keys()
-            .filter(|mid| self.positions.get(*mid).is_none_or(|p| p.qty < MIN_SHARES))
-            .count();
-        let active = active_held + pending_extra_markets;
-        if active >= risk.max_markets {
+        // Count DISTINCT active markets (in independent mode, multiple wallets in the same
+        // market share that 1 market slot while sharing the global `max_market` USDT cap above).
+        let mut active_markets: std::collections::BTreeSet<&str> = self
+            .positions
+            .iter()
+            .filter(|(_, p)| p.qty >= MIN_SHARES)
+            .map(|(k, _)| pos_market(k))
+            .collect();
+        for mid in pending_by_market.keys() {
+            active_markets.insert(mid.as_str());
+        }
+        let market_already_active = active_markets.contains(id);
+        let active = active_markets.len();
+        if !market_already_active && active >= risk.max_markets {
             return Ok(Some((
                 "同时持仓已满",
                 format!("当前已持仓/预占 {active} / {} 个市场", risk.max_markets),
             )));
         }
-        let open_basis = open.try_fold(ZERO, |acc, (_, p)| acc.plus(p.basis))?;
+        let open_basis = self
+            .positions
+            .values()
+            .filter(|p| p.qty >= MIN_SHARES)
+            .try_fold(ZERO, |acc, p| acc.plus(p.basis))?;
         let worst = self
             .loss
             .plus(open_basis)?
@@ -932,9 +1197,11 @@ pub fn reconcile(
         }
         match intent.side {
             Side::Buy => {
-                if prev.qty == ZERO {
+                if prev.qty == ZERO
+                    && let Some(existing_pk) = portfolio.find_key(&intent.market, &intent.leader)
+                {
                     // A ledger from before leftovers were written off can still hold one.
-                    portfolio.write_off_leftover(&intent.market)?;
+                    portfolio.write_off_leftover(&existing_pk)?;
                 }
                 let (net_shares, total_cash) = if intent.fee_in_cash {
                     // Predict v2 buy: buyer receives full shares and pays fee in USDT on top.
@@ -954,10 +1221,6 @@ pub fn reconcile(
                     );
                     (delta.minus(fee)?, cash)
                 };
-                let has_other_open = portfolio
-                    .positions
-                    .iter()
-                    .any(|(mid, pos)| mid != &intent.market && pos.qty >= MIN_SHARES);
                 let pre_cash = if live {
                     if already_in_wallet {
                         live_cash(c)?.unwrap_or(portfolio.cash).plus(total_cash)?
@@ -967,19 +1230,55 @@ pub fn reconcile(
                 } else {
                     ZERO
                 };
-                if !portfolio.positions.contains_key(&intent.market)
-                    && let Some(archived) =
-                        db::get::<Position>(c, &format!("closed_pos:{}", intent.market))?
+                // Resolve this `(market, leader)` slot first so `has_other_open` and same-direction
+                // rebate-window isolation account for other wallets' open positions in the same market.
+                let pk = if let Some(existing) = portfolio.find_key(&intent.market, &intent.leader)
                 {
-                    portfolio.positions.insert(intent.market.clone(), archived);
+                    existing
+                } else if let Some((archived_key, archived_pos)) =
+                    portfolio.position_for(c, &intent.market, &intent.leader)?
+                {
+                    portfolio
+                        .positions
+                        .insert(archived_key.clone(), archived_pos);
                     c.execute(
                         "DELETE FROM kv WHERE key=?",
-                        [format!("closed_pos:{}", intent.market)],
+                        [format!("closed_pos:{archived_key}")],
                     )?;
+                    archived_key
+                } else {
+                    let risk = Risk::load(c, cfg)?;
+                    let legacy_taken = portfolio.positions.contains_key(&intent.market)
+                        || db::get::<Position>(c, &format!("closed_pos:{}", intent.market))?
+                            .is_some();
+                    pos_key(
+                        &intent.market,
+                        &intent.leader,
+                        risk.copy_mode == crate::risk::CopyMode::Independent || legacy_taken,
+                    )
+                };
+                let has_other_open = portfolio
+                    .positions
+                    .iter()
+                    .any(|(k, pos)| k != &pk && pos.qty >= MIN_SHARES);
+                // P0 safety: if another wallet already holds an open position on the same
+                // `(market, dir)`, permanently close the snapshot-rebate window on BOTH existing
+                // positions and this new position so later exits can never cross-attribute rebates,
+                // dust, or manual shares across wallets.
+                let mut other_same_dir_open = false;
+                for (k, other) in &mut portfolio.positions {
+                    if k != &pk
+                        && pos_market(k) == intent.market
+                        && other.dir == intent.dir
+                        && other.qty >= MIN_SHARES
+                    {
+                        other_same_dir_open = true;
+                        other.rebate_checked_height = u64::MAX;
+                    }
                 }
                 let p = portfolio
                     .positions
-                    .entry(intent.market.clone())
+                    .entry(pk.clone())
                     .or_insert_with(|| Position {
                         leader: intent.leader.clone(),
                         dir: intent.dir,
@@ -1011,6 +1310,9 @@ pub fn reconcile(
                     p.rebate_checked_height = 0;
                     p.pre_buy_shares = intent.pre_buy_shares;
                 }
+                if other_same_dir_open {
+                    p.rebate_checked_height = u64::MAX;
+                }
                 ensure!(p.dir == intent.dir, "不能混合不同方向的持仓");
                 p.qty = p.qty.plus(net_shares)?;
                 p.basis = p.basis.plus(total_cash)?;
@@ -1018,8 +1320,17 @@ pub fn reconcile(
                 p.leg_cost = p.leg_cost.plus(total_cash)?;
                 if !intent.fee_in_cash && fee > ZERO {
                     p.buy_fee_shares = p.buy_fee_shares.plus(fee)?;
-                    if let Some(bh) =
-                        db::get::<u64>(c, &format!("buy_proof_height:{}", intent.market))?
+                    let bh =
+                        db::get::<u64>(c, &format!("buy_proof_height:{hash}"))?.or_else(|| {
+                            if other_same_dir_open {
+                                None
+                            } else {
+                                db::get::<u64>(c, &format!("buy_proof_height:{}", intent.market))
+                                    .ok()
+                                    .flatten()
+                            }
+                        });
+                    if let Some(bh) = bh
                         && bh > 0
                     {
                         p.buy_proof_height = p.buy_proof_height.max(bh);
@@ -1062,10 +1373,10 @@ pub fn reconcile(
                 } else {
                     ZERO
                 };
-                let p = portfolio
-                    .positions
-                    .get_mut(&intent.market)
+                let pk = portfolio
+                    .find_key(&intent.market, &intent.leader)
                     .context("无策略持仓")?;
+                let p = portfolio.positions.get_mut(&pk).context("无策略持仓")?;
                 ensure!(
                     p.leader == intent.leader && p.dir == intent.dir && p.qty >= delta,
                     "不能卖出非策略净份额"
@@ -1106,12 +1417,16 @@ pub fn reconcile(
             }
         }
     }
+    let active_pk = portfolio.find_key(&intent.market, &intent.leader);
     // Only write off sub-minimum dust and close the round for streak accounting once a sell
     // reaches a terminal status (FILLED / PARTIAL_CANCELLED). Writing off during PENDING
     // partial fills would zero out the final fill's shares and reject its receipt.
-    if intent.side == Side::Sell && matches!(status, Status::Filled | Status::PartialCancelled) {
-        portfolio.write_off_leftover(&intent.market)?;
-        if let Some(pos) = portfolio.positions.get_mut(&intent.market)
+    if intent.side == Side::Sell
+        && matches!(status, Status::Filled | Status::PartialCancelled)
+        && let Some(ref pk) = active_pk
+    {
+        portfolio.write_off_leftover(pk)?;
+        if let Some(pos) = portfolio.positions.get_mut(pk)
             && pos.qty == ZERO
         {
             if pos.leg_cost > ZERO {
@@ -1127,24 +1442,20 @@ pub fn reconcile(
             c.execute(
                 "DELETE FROM kv WHERE key IN (?1,?2)",
                 params![
-                    format!("exit_gap:{}", intent.market),
-                    format!("ideal_goal:{}:{}", intent.market, intent.dir)
+                    format!("exit_gap:{pk}"),
+                    format!("ideal_goal:{pk}:{}", intent.dir)
                 ],
             )?;
         }
     }
-    if intent.side == Side::Buy && delta > ZERO {
-        let qty = portfolio.positions[&intent.market].qty;
-        db::put(c, &format!("goal:{}:{}", intent.market, intent.dir), &qty)?;
-        db::put(
-            c,
-            &format!("ideal_goal:{}:{}", intent.market, intent.dir),
-            &qty,
-        )?;
-        c.execute(
-            "DELETE FROM kv WHERE key=?",
-            [format!("exit_gap:{}", intent.market)],
-        )?;
+    if intent.side == Side::Buy
+        && delta > ZERO
+        && let Some(ref pk) = active_pk
+    {
+        let qty = portfolio.positions[pk].qty;
+        db::put(c, &format!("goal:{pk}:{}", intent.dir), &qty)?;
+        db::put(c, &format!("ideal_goal:{pk}:{}", intent.dir), &qty)?;
+        c.execute("DELETE FROM kv WHERE key=?", [format!("exit_gap:{pk}")])?;
     }
     portfolio.save(c)?;
     if r.qty > ZERO {
@@ -1164,9 +1475,9 @@ pub fn reconcile(
     // A sell cut short by no more than a rest that was written off has nothing left to check.
     let exited = intent.side == Side::Sell
         && status == Status::PartialCancelled
-        && portfolio
-            .positions
-            .get(&intent.market)
+        && active_pk
+            .as_deref()
+            .and_then(|pk| portfolio.positions.get(pk))
             .is_some_and(|p| p.qty == ZERO);
     if matches!(
         status,
@@ -1189,11 +1500,12 @@ pub fn reconcile(
 
 /// Verifies and attributes a same-block legacy taker fee rebate (shares transferred back by the
 /// venue alongside a legacy CTF BUY match, e.g. 10% of the recorded share fee) to the strategy
-/// position, strictly refusing unverified, pre-existing, post-sell, or later-block manual shares.
+/// position, strictly refusing unverified, pre-existing, post-sell, multi-wallet ambiguous, or
+/// later-block manual shares.
 ///
 /// Safety invariants:
-/// 1. Only runs when the market has no pending/unknown orders, `!pos.sold`, `pos.buy_proof_height > 0`,
-///    and `snapshot_height >= pos.buy_proof_height`.
+/// 1. Only runs when the market has no pending/unknown orders, exactly ONE open strategy position
+///    holds `(market, dir)`, `!pos.sold`, `pos.buy_proof_height > 0`, and `snapshot_height >= pos.buy_proof_height`.
 /// 2. Runs at most once per `pos.buy_proof_height` (`pos.rebate_checked_height < pos.buy_proof_height`):
 ///    subsequent SELLs, failed polls, or later-block manual buys never re-open this window.
 /// 3. Subtracts `pos.pre_buy_shares` (captured before BUY submission) so pre-existing manual shares
@@ -1213,7 +1525,36 @@ pub fn reconcile_fee_rebate_in(
     if db::pending(c, Some(market))? {
         return Ok(ZERO);
     }
-    let Some(pos) = p.positions.get_mut(market) else {
+    let matching_keys: Vec<String> = p
+        .positions
+        .iter()
+        .filter(|(k, pos)| pos_market(k) == market && pos.dir == dir && pos.qty >= MIN_SHARES)
+        .map(|(k, _)| k.clone())
+        .collect();
+    // P0 safety: when multiple independent wallets simultaneously hold the same `(market, dir)`,
+    // on-chain balance is aggregated across wallets. Permanently close the rebate window on all
+    // overlapping positions so an earlier exit by one wallet can never expose the remaining
+    // wallet to cross-attributing the exited wallet's rebate or manual shares.
+    if matching_keys.len() > 1 {
+        let mut changed = false;
+        for k in &matching_keys {
+            if let Some(pos) = p.positions.get_mut(k)
+                && pos.rebate_checked_height != u64::MAX
+            {
+                pos.rebate_checked_height = u64::MAX;
+                changed = true;
+            }
+        }
+        if changed {
+            p.save(c)?;
+        }
+        return Ok(ZERO);
+    }
+    if matching_keys.is_empty() {
+        return Ok(ZERO);
+    }
+    let pk = matching_keys[0].clone();
+    let Some(pos) = p.positions.get_mut(&pk) else {
         return Ok(ZERO);
     };
     let buy_height = pos.buy_proof_height;
@@ -1244,6 +1585,7 @@ pub fn reconcile_fee_rebate_in(
             "extra_shares_unattributed",
             json!({
                 "market": market,
+                "position_key": pk,
                 "dir": dir,
                 "ledger": ledger_qty,
                 "pre_buy_shares": pre_buy,
@@ -1266,13 +1608,13 @@ pub fn reconcile_fee_rebate_in(
     p.save(c)?;
     if !sold {
         for prefix in ["goal", "ideal_goal"] {
-            let k = format!("{prefix}:{market}:{dir}");
+            let k = format!("{prefix}:{pk}:{dir}");
             if let Some(prev_goal) = db::get::<Amount>(c, &k)? {
                 db::put(c, &k, &prev_goal.plus(extra)?)?;
             }
         }
     }
-    let rkey = format!("rebate:{market}");
+    let rkey = format!("rebate:{pk}");
     let mut summary = db::get::<FeeRebateSummary>(c, &rkey)?.unwrap_or_default();
     match dir {
         Direction::U => summary.up = summary.up.plus(extra)?,
@@ -1287,6 +1629,7 @@ pub fn reconcile_fee_rebate_in(
         "fee_rebate",
         json!({
             "market": market,
+            "position_key": pk,
             "dir": dir,
             "extra": extra,
             "buy_fee": buy_fee,
@@ -1331,40 +1674,58 @@ pub fn settle(
     }
     let live = db::flag(c, "live")?;
     let mut p = Portfolio::load(c, cfg, time)?;
-    let mut settled_outcome: Option<(String, Amount, Amount)> = None;
-    if let Some(pos) = p.positions.get_mut(&m.id) {
-        let paid = if pos.dir == winner { pos.qty } else { ZERO };
-        let basis = pos.basis;
-        let leader = pos.leader.clone();
-        let (round_cost, round_proceeds) = if pos.leg_cost > ZERO {
-            (pos.leg_cost, pos.leg_proceeds)
-        } else if pos.sold
-            && let Some((rcost, rproc)) = reconstruct_leg_totals(c, &m.id, &leader, pos.dir)?
-        {
-            (rcost, rproc)
-        } else {
-            (basis, pos.leg_proceeds)
-        };
-        let round_credit = round_proceeds.plus(paid)?;
-        pos.qty = ZERO;
-        pos.basis = ZERO;
-        pos.leg_cost = ZERO;
-        pos.leg_proceeds = ZERO;
-        pos.buy_fee_shares = ZERO;
-        pos.rebate_shares = ZERO;
-        pos.buy_proof_height = 0;
-        pos.rebate_checked_height = 0;
-        pos.pre_buy_shares = ZERO;
+    let market_keys: Vec<String> = p
+        .positions
+        .keys()
+        .filter(|k| pos_market(k) == m.id)
+        .cloned()
+        .collect();
+    let mut settled_outcomes: Vec<(String, Amount, Amount)> = Vec::new();
+    let mut total_basis = ZERO;
+    let mut total_paid = ZERO;
+    if !market_keys.is_empty() {
+        for pk in &market_keys {
+            if let Some(pos) = p.positions.get_mut(pk) {
+                let paid = if pos.dir == winner { pos.qty } else { ZERO };
+                let basis = pos.basis;
+                let leader = pos.leader.clone();
+                let (round_cost, round_proceeds) = if pos.leg_cost > ZERO {
+                    (pos.leg_cost, pos.leg_proceeds)
+                } else if pos.sold
+                    && let Some((rcost, rproc)) =
+                        reconstruct_leg_totals(c, &m.id, &leader, pos.dir)?
+                {
+                    (rcost, rproc)
+                } else {
+                    (basis, pos.leg_proceeds)
+                };
+                let round_credit = round_proceeds.plus(paid)?;
+                pos.qty = ZERO;
+                pos.basis = ZERO;
+                pos.leg_cost = ZERO;
+                pos.leg_proceeds = ZERO;
+                pos.buy_fee_shares = ZERO;
+                pos.rebate_shares = ZERO;
+                pos.buy_proof_height = 0;
+                pos.rebate_checked_height = 0;
+                pos.pre_buy_shares = ZERO;
+                total_basis = total_basis.plus(basis)?;
+                total_paid = total_paid.plus(paid)?;
+                if round_cost > ZERO {
+                    settled_outcomes.push((leader, round_cost, round_credit));
+                }
+            }
+        }
         let has_other_open = p.positions.values().any(|x| x.qty >= MIN_SHARES);
         if live {
-            p.realize_loss_only(basis, paid)?;
+            p.realize_loss_only(total_basis, total_paid)?;
             let now_cash = if db::flag(c, "cash_dirty")? {
                 p.cash
             } else {
                 live_cash(c)?.unwrap_or(p.cash)
             };
             let now_i = i128::try_from(now_cash.0).unwrap_or(i128::MAX);
-            let total = read_unredeemed_raw(c)?.plus(paid)?;
+            let total = read_unredeemed_raw(c)?.plus(total_paid)?;
             let baseline = read_baseline(c)?.unwrap_or(now_i);
             let gained = Amount(now_i.saturating_sub(baseline).max(0) as u128);
             let consumed = gained.min(total);
@@ -1377,23 +1738,33 @@ pub fn settle(
             write_unredeemed_pending(c, rem)?;
             write_baseline(c, next_base)?;
         } else {
-            p.realize(basis, paid)?;
+            p.realize(total_basis, total_paid)?;
         }
         p.save(c)?;
-        if round_cost > ZERO {
-            settled_outcome = Some((leader, round_cost, round_credit));
-        }
     }
-    c.execute(
-        "DELETE FROM kv WHERE key IN (?1,?2,?3)",
-        params![
-            format!("exit_gap:{}", m.id),
-            format!("ideal_goal:{}:U", m.id),
-            format!("ideal_goal:{}:D", m.id)
-        ],
-    )?;
-    if let Some((leader, cost, credit)) = settled_outcome {
-        crate::risk::record_round_result(c, cfg, &leader, cost, credit, time)?;
+    for pk in market_keys
+        .iter()
+        .map(String::as_str)
+        .chain(std::iter::once(m.id.as_str()))
+    {
+        c.execute(
+            "DELETE FROM kv WHERE key IN (?1,?2,?3)",
+            params![
+                format!("exit_gap:{pk}"),
+                format!("ideal_goal:{pk}:U"),
+                format!("ideal_goal:{pk}:D")
+            ],
+        )?;
+    }
+    let mut combined_cost = ZERO;
+    let mut combined_credit = ZERO;
+    for (leader, cost, credit) in settled_outcomes {
+        combined_cost = combined_cost.plus(cost)?;
+        combined_credit = combined_credit.plus(credit)?;
+        crate::risk::record_wallet_round_result(c, cfg, &leader, cost, credit, time)?;
+    }
+    if combined_cost > ZERO {
+        crate::risk::record_global_round_result(c, cfg, combined_cost, combined_credit, time)?;
     }
     db::put(c, &key, &winner)?;
     // Every market the bot traded gets its review, also one it left before the end.
@@ -1417,7 +1788,7 @@ pub fn closed_positions_count(c: &Connection, inline_closed: usize) -> Result<us
 }
 
 /// Fetches up to `limit` newest archived closed positions (`closed_pos:{market}`), skipping any
-/// market IDs already present in `skip`. Scans keys only first, then deserializes at most `limit` rows.
+/// position keys already present in `skip`. Scans keys only first, then deserializes at most `limit` rows.
 pub fn recent_archived_closed(
     c: &Connection,
     skip: &std::collections::HashSet<String>,
@@ -1435,7 +1806,10 @@ pub fn recent_archived_closed(
         .into_iter()
         .filter(|id| !skip.contains(id))
         .collect();
-    ids.sort_by(|a, b| (b.len(), b.as_str()).cmp(&(a.len(), a.as_str())));
+    ids.sort_by(|a, b| {
+        let (ma, mb) = (pos_market(a), pos_market(b));
+        (mb.len(), mb, b.as_str()).cmp(&(ma.len(), ma, a.as_str()))
+    });
     let mut out = Vec::with_capacity(limit.min(ids.len()));
     for id in ids.into_iter().take(limit) {
         if let Some(pos) = db::get::<Position>(c, &format!("closed_pos:{id}"))? {

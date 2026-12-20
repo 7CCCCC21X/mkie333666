@@ -26,6 +26,40 @@ fn load_exit_gaps(c: &Connection) -> Result<BTreeMap<String, crate::engine::Exit
     Ok(out)
 }
 
+fn hedges_json(p: &Portfolio, names: &BTreeMap<&str, String>) -> Vec<Value> {
+    let map_leaders = |list: &[String]| -> Vec<Value> {
+        list.iter()
+            .map(|a| {
+                json!({
+                    "address": a,
+                    "name": names.get(a.as_str()),
+                })
+            })
+            .collect()
+    };
+    p.hedges()
+        .into_iter()
+        .map(|h| {
+            json!({
+                "market": h.market,
+                "up_qty": h.up_qty,
+                "up_cost": h.up_cost,
+                "up_leaders": map_leaders(&h.up_leaders),
+                "down_qty": h.down_qty,
+                "down_cost": h.down_cost,
+                "down_leaders": map_leaders(&h.down_leaders),
+                "paired_qty": h.paired_qty,
+                "total_cost": h.total_cost,
+                "if_up_wins": crate::review::money(h.if_up_wins_wei),
+                "if_down_wins": crate::review::money(h.if_down_wins_wei),
+                "if_up_wins_wei": h.if_up_wins_wei.to_string(),
+                "if_down_wins_wei": h.if_down_wins_wei.to_string(),
+                "guaranteed_loss": h.guaranteed_loss,
+            })
+        })
+        .collect()
+}
+
 pub fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
     let t = now();
     let g = Graph::load(c, w)?;
@@ -82,7 +116,10 @@ pub fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
                 continue;
             }
             let id = key.strip_prefix("lock:").unwrap_or_default();
-            let has_open = p.positions.get(id).is_some_and(|x| x.qty > ZERO);
+            let has_open = p
+                .positions
+                .iter()
+                .any(|(k, x)| crate::orders::pos_market(k) == id && x.qty > ZERO);
             let has_pending = pending_markets.contains(id);
             let has_winner = db::get::<Value>(c, &format!("winner:{id}"))?.is_some();
             let still_matters = has_open
@@ -162,6 +199,7 @@ fn limits(c: &Connection, cfg: &Config) -> Result<Value> {
     Ok(json!({
         "cash":risk.capital,"fixed":risk.fixed,"ratio":risk.ratio,"max_order":risk.max_order,
         "max_market":risk.max_market,"max_markets":risk.max_markets,"loss":risk.loss,
+        "copy_mode":risk.copy_mode.as_str(),
         "sizing_mode":risk.sizing_mode.as_str(),
         "max_balance_pct":risk.max_balance_pct,
         "max_chase_pct":risk.max_chase_pct,
@@ -170,7 +208,7 @@ fn limits(c: &Connection, cfg: &Config) -> Result<Value> {
         "limit_wait_ms":risk.limit_wait_ms,
         "instant_follow":risk.instant_follow,
         "trigger":risk.effective_trigger(cfg),"window_ms":risk.effective_window_ms(cfg),
-        "confirmations":cfg.confirmations,
+        "confirmations":risk.effective_confirmations(cfg),
         "chase":cfg.chase,"max_price":risk.effective_max_price(cfg),"cutoff_ms":cfg.cutoff,
         "max_loss_streak":risk.max_loss_streak,
         "wallet_loss_streak":risk.wallet_loss_streak,
@@ -194,10 +232,18 @@ pub fn overview_with(
     performance: Option<Value>,
 ) -> Result<Value> {
     let t = now();
+    let g = Graph::load(c, w)?;
+    let name_map = names(&g);
     let mut v = status(c, cfg, w)?;
     let p = Portfolio::load(c, cfg, t)?;
-    let open = p.positions.values().filter(|x| x.qty > ZERO);
-    let basis = open.clone().try_fold(ZERO, |n, x| n.plus(x.basis))?;
+    let open = p.positions.iter().filter(|(_, x)| x.qty > ZERO);
+    let basis = open.clone().try_fold(ZERO, |n, (_, x)| n.plus(x.basis))?;
+    let open_markets = open
+        .clone()
+        .map(|(k, _)| crate::orders::pos_market(k))
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    let hedges = hedges_json(&p, &name_map);
     let performance = match performance {
         Some(perf) => perf,
         None => crate::review::overview_summary(c, cfg, w, t)?,
@@ -208,7 +254,8 @@ pub fn overview_with(
         "now":t,
         "heartbeat_ms":db::get::<i64>(c,"heartbeat")?.filter(|t|*t>0),
         "executor":db::get::<String>(c,"executor")?,
-        "portfolio":{"cash":p.cash,"loss":p.loss,"day":p.day,"open":open.count(),"open_basis":basis,"closed":total_closed},
+        "portfolio":{"cash":p.cash,"loss":p.loss,"day":p.day,"open":open.count(),"open_markets":open_markets,"open_basis":basis,"closed":total_closed},
+        "hedges":hedges,
         "limits":limits(c, cfg)?,
         "performance":performance,
     });
@@ -225,6 +272,7 @@ pub fn positions(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
     let names = names(&g);
     let p = Portfolio::load(c, cfg, now())?;
     let exit_gaps = load_exit_gaps(c)?;
+    let hedges = hedges_json(&p, &names);
     let inline_closed = p.positions.values().filter(|x| x.qty == ZERO).count();
     let total_closed = crate::orders::closed_positions_count(c, inline_closed)?;
     let skip: std::collections::HashSet<String> = p.positions.keys().cloned().collect();
@@ -240,22 +288,25 @@ pub fn positions(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
             CLOSED - inline_closed,
         )?);
     }
-    // Market IDs are numbers that grow with time. Open positions first, then newest first.
+    // Market IDs are numbers that grow with time. Open positions first, then newest market first.
     held.sort_by(|(a, x), (b, y)| {
+        let (ma, mb) = (crate::orders::pos_market(a), crate::orders::pos_market(b));
         (x.qty == ZERO)
             .cmp(&(y.qty == ZERO))
-            .then_with(|| (b.len(), b.as_str()).cmp(&(a.len(), a.as_str())))
+            .then_with(|| (mb.len(), mb).cmp(&(ma.len(), ma)))
+            .then_with(|| a.cmp(b))
     });
     let open_count = held.iter().filter(|(_, x)| x.qty > ZERO).count();
     let closed_shown = CLOSED.min(total_closed);
     let mut rows = vec![];
-    for (id, x) in held.into_iter().take(open_count + closed_shown) {
+    for (key, x) in held.into_iter().take(open_count + closed_shown) {
+        let market = crate::orders::pos_market(&key);
         rows.push(json!({
-            "market":id,"leader":x.leader,"name":names.get(x.leader.as_str()),"dir":x.dir,
+            "market":market,"position_key":key,"leader":x.leader,"name":names.get(x.leader.as_str()),"dir":x.dir,
             "qty":x.qty,"basis":x.basis,"spent":x.spent,"opens":x.opens,"sold":x.sold,"open":x.qty>ZERO,
-            "winner":db::get::<Value>(c,&format!("winner:{id}"))?,
-            "locked":db::flag(c,&format!("lock:{id}"))?,
-            "exit_gap":exit_gaps.get(id.as_str()),
+            "winner":db::get::<Value>(c,&format!("winner:{market}"))?,
+            "locked":db::flag(c,&format!("lock:{market}"))?,
+            "exit_gap":exit_gaps.get(key.as_str()).or_else(|| (key == market).then(|| exit_gaps.get(market)).flatten()),
         }));
     }
     let mut q = c.prepare("SELECT data FROM intents ORDER BY rowid DESC LIMIT 100")?;
@@ -268,7 +319,7 @@ pub fn positions(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
         orders.push(order);
     }
     Ok(json!({
-        "cash":p.cash,"loss":p.loss,"day":p.day,"positions":rows,"exit_gaps":exit_gaps,
+        "cash":p.cash,"loss":p.loss,"day":p.day,"positions":rows,"exit_gaps":exit_gaps,"hedges":hedges,
         "closed_total":total_closed,"closed_shown":closed_shown,"orders":orders,
     }))
 }
@@ -391,7 +442,15 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
             let remaining_loss = rule
                 .and_then(|r| r.daily_loss)
                 .map(|cap| cap.saturating_sub(daily_loss.plus(open_risk).unwrap_or(cap)));
-            let eff_fixed = rule.and_then(|r| r.fixed).map(|f| f.min(risk.max_order));
+            let eff_max_order = rule
+                .and_then(|r| r.max_order)
+                .map_or(risk.max_order, |v| v.min(risk.max_order));
+            let eff_max_market = rule
+                .and_then(|r| r.max_market)
+                .map_or(risk.max_market, |v| v.min(risk.max_market));
+            let eff_ratio = rule.and_then(|r| r.ratio).filter(|&v| v > ZERO);
+            let eff_fixed = rule.and_then(|r| r.fixed).map(|f| f.min(eff_max_order));
+            let eff_chase = rule.and_then(|r| r.chase).unwrap_or(cfg.chase);
             let eff_max_price = rule
                 .and_then(|r| r.max_price)
                 .unwrap_or_else(|| risk.effective_max_price(cfg));
@@ -405,6 +464,10 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
                     30
                 },
             );
+            let eff_follow_sell = rule.and_then(|r| r.follow_sell).unwrap_or(true);
+            let eff_allow_reversal = rule
+                .and_then(|r| r.allow_reversal)
+                .unwrap_or(cfg.reversals > 0);
             let mut row = json!({
                 "address":a,"name":clean(&x.name),"group":clean(&x.group),"follow":followed.contains(a),
                 "muted":is_muted,"predict_exists":predict_exists,
@@ -424,12 +487,18 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
                 "wallet_remaining_loss":remaining_loss,
                 "effective_rule":{
                     "fixed":eff_fixed,
-                    "ratio_mode":eff_fixed.is_none() && risk.ratio > ZERO,
-                    "global_fixed":risk.fixed.min(risk.max_order),
+                    "ratio":eff_ratio,
+                    "ratio_mode":eff_ratio.is_some() || (eff_fixed.is_none() && risk.ratio > ZERO),
+                    "global_fixed":risk.fixed.min(eff_max_order),
+                    "max_order":eff_max_order,
+                    "max_market":eff_max_market,
+                    "chase":eff_chase,
                     "max_price":eff_max_price,
                     "daily_loss":rule.and_then(|r| r.daily_loss),
                     "loss_streak":eff_streak,
                     "cooldown_mins":eff_cooldown,
+                    "follow_sell":eff_follow_sell,
+                    "allow_reversal":eff_allow_reversal,
                 },
             });
             row["tier"] = json!(tier_val.code());

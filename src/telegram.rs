@@ -216,7 +216,7 @@ const RISK_CONFIRM_TAG: &str = "confirm_risk";
 /// A confirmation counts only this soon after the tap that asked for it.
 const CONFIRM_MS: i64 = 60_000;
 /// The list behind Telegram's menu button. Picking one sends it at once, like typing it.
-const MENU: [(&str, &str); 25] = [
+const MENU: [(&str, &str); 26] = [
     ("status", "查看数据源、暂停状态和持仓"),
     (
         "check",
@@ -269,6 +269,10 @@ const MENU: [(&str, &str); 25] = [
         "instant",
         "即时跟单开关：/instant on|off（开启后一有主动买入就自动跟）",
     ),
+    (
+        "mode",
+        "跟单模式：/mode single|independent|quorum [N]（单地址/多地址独立/同向确认）",
+    ),
     ("follow", "加入跟单：发送后直接回复地址，核对后确认才保存"),
     ("unfollow", "取消跟单：发送后直接回复地址，核对后确认才保存"),
     ("watch", "只观察：发送后直接回复地址，核对后确认才保存"),
@@ -288,7 +292,7 @@ const MENU_TEXT: &str = "按钮在输入框下方：
 跟单名单：现在跟单的账号、我的跟单盈亏胜率、最近投注时间和修改方法
 监控分层（/monitor、/active、/sleeping）：查看四级监控统计、活跃/低频/休眠钱包与今日唤醒
 添加跟单：弹出回复框，直接回复要跟单的地址
-跟单设置：查看当前的下单方式（固定金额/按比例）、单笔上限和即时跟单开关
+跟单设置：查看当前的跟单模式、下单方式（固定金额/按比例）、单笔上限和即时跟单开关
 即时跟单：一键核对并切换“一有主动买入就自动跟”（开启后不再要求 3 秒内买满 500 U）
 暂停开仓：不再开新仓，仍会跟随减仓
 紧急停止：冻结全部自动交易，包括减仓
@@ -297,6 +301,7 @@ const MENU_TEXT: &str = "按钮在输入框下方：
 私信机器人：
 • 改跟单名单：点“添加跟单”或发 /follow、/watch、/unfollow，核对后 60 秒内点确认保存。
 • 唤醒与刷新：发 /wake 地址或名称 手动唤醒，/refresh 地址或名称 立即核验（不改跟单授权）。
+• 切跟单模式：发 /mode independent（多地址独立跟单）、/mode single（单地址先到先跟）或 /mode quorum 2（多钱包同向确认）。
 • 设跟单比例/固定金额：发 /ratio 10% 50（按目标 10%，上限 50 U）或 /fixed 20（每单固定 20 U）。
 • 切换即时跟单：点“即时跟单”或发 /instant on / /instant off。";
 
@@ -438,6 +443,8 @@ enum Ask {
     Wait(String),
     /// `/chasepct <pct_or_off>`: configure relative slippage cap above target avg price.
     ChasePct(String),
+    /// `/mode <single|independent|quorum [N]>`: configure market copy mode.
+    Mode(String),
     /// Confirmation button for a checked risk/sizing/trigger change.
     ApplyRisk(Option<i64>),
     Menu,
@@ -556,6 +563,9 @@ fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
         if name == "/chasepct" {
             return Some(Ask::ChasePct(addresses(text).trim().to_owned()));
         }
+        if name == "/mode" {
+            return Some(Ask::Mode(addresses(text).trim().to_owned()));
+        }
         if let Some(mode) = Mode::ALL.into_iter().find(|m| m.command() == name) {
             return Some(if addresses(text).trim().is_empty() {
                 Ask::Prompt(mode)
@@ -670,6 +680,7 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
     let eff_trigger = risk.effective_trigger(cfg);
     let eff_window_s = risk.effective_window_ms(cfg) / 1000;
     let eff_max_price = risk.effective_max_price(cfg);
+    let eff_confirmations = risk.effective_confirmations(cfg);
     let bal_cap = if risk.max_balance_pct > ZERO {
         format!("，余额占比 ≤ {}", risk::format_pct(risk.max_balance_pct))
     } else {
@@ -693,8 +704,15 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
             short(risk.max_order)
         )
     };
-    let confirm_note = if cfg.confirmations > 1 {
-        format!("，仍需 {} 个账号同向确认", cfg.confirmations)
+    let copy_mode_line = match risk.copy_mode {
+        risk::CopyMode::Quorum => format!(
+            "{}（需 {eff_confirmations} 个账号同向）",
+            risk.copy_mode.cn()
+        ),
+        _ => risk.copy_mode.cn().to_owned(),
+    };
+    let confirm_note = if eff_confirmations > 1 {
+        format!("，仍需 {eff_confirmations} 个账号同向确认")
     } else {
         String::new()
     };
@@ -759,12 +777,14 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
     let mode = if live { "实盘" } else { "模拟" };
     Ok(format!(
         "跟单设置（{mode}）\n\
+跟单模式：{copy_mode_line}\n\
 下单方式：{sizing}\n\
 触发模式：{trigger}\n\
 执行保护：{exec_opts}\n\
 资金风控：每期累计最多 {} U · 同时最多 {} 个市场 · 当日亏损上限 {} U\n\
 买价与连亏：最高买价 {} · 连亏保护：{streak}\n\n\
 快捷修改（私信机器人发送，核对后点确认保存）：\n\
+• /mode independent — 切为多地址独立跟单（single 单地址 / quorum 2 多钱包同向确认）\n\
 • /ratio 10% 50 — 按目标买入额 10% 跟单，单笔上限 50 U（可加 shares 或 balance 切换按份额/按余额）\n\
 • /fixed 20 — 切回每单固定 20 U（也可 /fixed 20 50 同时设单笔上限）\n\
 • /cap 10% — 单笔不超过可用余额 10%（/cap off 关闭）\n\
@@ -1052,8 +1072,9 @@ fn preview_instant(
     }
     let mut next = current.clone();
     next.instant_follow = target;
-    let conf_clause = if cfg.confirmations > 1 {
-        format!("{} 个账号同向确认、", cfg.confirmations)
+    let eff_confirmations = current.effective_confirmations(cfg);
+    let conf_clause = if eff_confirmations > 1 {
+        format!("{eff_confirmations} 个账号同向确认、")
     } else {
         String::new()
     };
@@ -1074,6 +1095,95 @@ fn preview_instant(
         "关闭即时跟单"
     };
     preview_risk_change(c, cfg, title, next, Some(extra), code)
+}
+
+fn preview_mode(
+    c: &Connection,
+    cfg: &Config,
+    arg: &str,
+    code: i64,
+) -> Result<(String, Option<(Risk, Risk)>)> {
+    let current = Risk::load(c, cfg)?;
+    let parts: Vec<&str> = arg.split_whitespace().collect();
+    if parts.is_empty() {
+        let eff_conf = current.effective_confirmations(cfg);
+        let cur = match current.copy_mode {
+            risk::CopyMode::Quorum => {
+                format!("{}（需 {eff_conf} 个钱包同向）", current.copy_mode.cn())
+            }
+            _ => current.copy_mode.cn().to_owned(),
+        };
+        return Ok((
+            format!(
+                "当前跟单模式：{cur}\n\
+可选模式：\n\
+• /mode single — 单地址先到先跟（默认：同一市场只跟第一个满足条件的钱包）\n\
+• /mode independent — 多地址独立跟单（每个钱包独立建仓、跟卖、反手与计盈亏，共用总余额与全局总上限，反向持仓仅提醒不干预）\n\
+• /mode quorum 2 — 多钱包同向确认（至少 2–{} 个不同钱包买同一方向才开仓）",
+                risk::MOST_CONFIRMATIONS
+            ),
+            None,
+        ));
+    }
+    if parts.len() > 2 {
+        return Ok((
+            "参数太多。用法：/mode single | /mode independent | /mode quorum [2-10]".into(),
+            None,
+        ));
+    }
+    let Some(mode) = risk::CopyMode::parse(parts[0]) else {
+        return Ok((
+            format!(
+                "未识别的模式：{}。可选：single（单地址）、independent（多地址独立）、quorum（多钱包同向确认）。",
+                parts[0]
+            ),
+            None,
+        ));
+    };
+    let mut next = current.clone();
+    next.copy_mode = mode;
+    let extra = match mode {
+        risk::CopyMode::SingleLeader => {
+            if parts.len() > 1 {
+                return Ok(("single 模式不接受额外参数，请发 /mode single".into(), None));
+            }
+            next.confirmations = Some(1);
+            "切换后：同一市场只跟随第一个满足条件的钱包，其他钱包的同场信号将被跳过（已有未平独立仓位仍可正常跟卖与结算）。".to_owned()
+        }
+        risk::CopyMode::Independent => {
+            if parts.len() > 1 {
+                return Ok((
+                    "independent 模式不接受额外参数，请发 /mode independent".into(),
+                    None,
+                ));
+            }
+            next.confirmations = None;
+            "切换后：每个跟单钱包拥有独立策略仓位、独立跟卖/反手、独立盈亏统计与单钱包风控；同时仍共用钱包可用余额、全局单场累计上限、全局同时持仓市场数和全局日亏损上限。\n同场出现相反方向持仓时将发送“反向持仓提醒”（仅提醒，不干预各钱包执行）。".to_owned()
+        }
+        risk::CopyMode::Quorum => {
+            let n = if let Some(raw) = parts.get(1) {
+                match raw.parse::<usize>() {
+                    Ok(v) if (2..=risk::MOST_CONFIRMATIONS).contains(&v) => v,
+                    _ => {
+                        return Ok((
+                            format!(
+                                "同向确认数量必须是 2 到 {} 之间的整数（例如 /mode quorum 2）",
+                                risk::MOST_CONFIRMATIONS
+                            ),
+                            None,
+                        ));
+                    }
+                }
+            } else {
+                cfg.confirmations.max(2)
+            };
+            next.confirmations = Some(n);
+            format!(
+                "切换后：同一市场需要至少 {n} 个不同跟单钱包在同一方向买入才开仓；两钱包方向相反时不自动开仓。"
+            )
+        }
+    };
+    preview_risk_change(c, cfg, "切换跟单模式", next, Some(extra), code)
 }
 
 fn preview_cap(
@@ -1682,7 +1792,7 @@ impl Bot {
                 WHERE d.state='queued' AND d.due_ms<=? AND d.lease_until<=?
                 AND d.chat IN (SELECT value FROM json_each(?)) ORDER BY CASE
                     WHEN a.kind IN ('紧急停止','暂停新开仓','市场已冻结','机器人状态','风控已修改','跟单名单已修改') THEN 0
-                    WHEN a.kind IN ('余额超线','新关联账号','观察账号已添加','数据源状态') THEN 1
+                    WHEN a.kind IN ('余额超线','新关联账号','观察账号已添加','数据源状态','反向持仓提醒') THEN 1
                     ELSE 2 END,d.rowid LIMIT 1")?;
             let job = statement
                 .query_row(params![time, time, routes], |r| {
@@ -2173,6 +2283,7 @@ impl Bot {
                 | Ask::Shrink(_)
                 | Ask::Wait(_)
                 | Ask::ChasePct(_)
+                | Ask::Mode(_)
                 | Ask::ApplyRisk(_)
                     if !private =>
                 {
@@ -2185,6 +2296,7 @@ impl Bot {
                 | Ask::Shrink(_)
                 | Ask::Wait(_)
                 | Ask::ChasePct(_)
+                | Ask::Mode(_)
                 | Ask::ApplyRisk(_)
                     if self.settings.is_none() =>
                 {
@@ -2196,7 +2308,8 @@ impl Bot {
                 | Ask::Cap(_)
                 | Ask::Shrink(_)
                 | Ask::Wait(_)
-                | Ask::ChasePct(_) => {
+                | Ask::ChasePct(_)
+                | Ask::Mode(_) => {
                     let (cfg, _) = self.settings.as_deref().context("缺少设置")?;
                     let (reply, plan) = match &asked {
                         Ask::Ratio(arg) => preview_ratio(c, cfg, arg, message)?,
@@ -2206,6 +2319,7 @@ impl Bot {
                         Ask::Shrink(arg) => preview_shrink(c, cfg, arg, message)?,
                         Ask::Wait(arg) => preview_wait(c, cfg, arg, message)?,
                         Ask::ChasePct(arg) => preview_chase_pct(c, cfg, arg, message)?,
+                        Ask::Mode(arg) => preview_mode(c, cfg, arg, message)?,
                         _ => unreachable!(),
                     };
                     if let Some((base, next)) = plan {
@@ -2244,7 +2358,7 @@ impl Bot {
                             }
                         }
                         None => format!(
-                            "没有保存：请先发送 /ratio、/fixed 或 /instant，再在 60 秒内点最新核对消息里的“{RISK_CONFIRM_BUTTON}”按钮。"
+                            "没有保存：请先发送 /mode、/ratio、/fixed 或 /instant，再在 60 秒内点最新核对消息里的“{RISK_CONFIRM_BUTTON}”按钮。"
                         ),
                     }
                 }
@@ -3160,6 +3274,7 @@ mod tests {
                     "ratio",
                     "fixed",
                     "instant",
+                    "mode",
                     "follow",
                     "unfollow",
                     "watch",
@@ -4664,6 +4779,62 @@ mod tests {
         dm(&bot, &mut c, 23, 7, "确认修改风控 #22")?.unwrap();
         let r_off = Risk::load(&c, &cfg)?;
         assert!(!r_off.dynamic_shrink && r_off.min_fill_ratio == ZERO);
+        Ok(())
+    }
+
+    #[test]
+    fn telegram_copy_mode_command_switches_all_three_modes_safely() -> Result<()> {
+        let mut c = db::memory()?;
+        let (mut bot, cfg, _) = follow_bot(&c)?;
+        risk::adopt(&c, &cfg, now())?;
+        bot.chats.push(42);
+        bot.install(&c)?;
+
+        // Group chat must refuse /mode changes.
+        let (grp, _) = tap(&bot, &mut c, 1, 7, "/mode independent")?.unwrap();
+        assert!(grp.contains("私信"), "{grp}");
+
+        // Bare `/mode` displays current mode and options without modifying state.
+        let (help, _) = dm(&bot, &mut c, 2, 7, "/mode")?.unwrap();
+        assert!(
+            help.contains("当前跟单模式：单地址优先（先到先跟）")
+                && help.contains("/mode independent")
+                && help.contains("/mode quorum 2"),
+            "{help}"
+        );
+
+        // Switch to independent mode with bound confirmation.
+        let (p1, k1) = dm(&bot, &mut c, 10, 7, "/mode independent")?.unwrap();
+        assert!(p1.contains("多地址独立"), "{p1}");
+        assert_eq!(k1, ["确认修改风控 #10", "取消"]);
+        let (s1, _) = dm(&bot, &mut c, 11, 7, "确认修改风控 #10")?.unwrap();
+        assert!(s1.contains("已保存"), "{s1}");
+        assert_eq!(Risk::load(&c, &cfg)?.copy_mode, risk::CopyMode::Independent);
+        let (st1, _) = dm(&bot, &mut c, 12, 7, "/settings")?.unwrap();
+        assert!(st1.contains("跟单模式：多地址独立（各买各卖）"), "{st1}");
+
+        // Invalid quorum count (< 2) rejected.
+        let (bad_q, _) = dm(&bot, &mut c, 13, 7, "/mode quorum 1")?.unwrap();
+        assert!(bad_q.contains("2 到 10"), "{bad_q}");
+
+        // Switch to quorum 3.
+        let (p2, k2) = dm(&bot, &mut c, 14, 7, "/mode quorum 3")?.unwrap();
+        assert!(p2.contains("多地址同向确认") && p2.contains("3 个"), "{p2}");
+        assert_eq!(k2, ["确认修改风控 #14", "取消"]);
+        dm(&bot, &mut c, 15, 7, "确认修改风控 #14")?.unwrap();
+        let r2 = Risk::load(&c, &cfg)?;
+        assert_eq!(r2.copy_mode, risk::CopyMode::Quorum);
+        assert_eq!(r2.effective_confirmations(&cfg), 3);
+        let (st2, _) = dm(&bot, &mut c, 16, 7, "/settings")?.unwrap();
+        assert!(st2.contains("多地址同向确认（需 3 个账号同向）"), "{st2}");
+
+        // Switch back to single_leader.
+        let (p3, _) = dm(&bot, &mut c, 17, 7, "/mode single")?.unwrap();
+        assert!(p3.contains("单地址优先"), "{p3}");
+        dm(&bot, &mut c, 18, 7, "确认修改风控 #17")?.unwrap();
+        let r3 = Risk::load(&c, &cfg)?;
+        assert_eq!(r3.copy_mode, risk::CopyMode::SingleLeader);
+        assert_eq!(r3.effective_confirmations(&cfg), 1);
         Ok(())
     }
 }

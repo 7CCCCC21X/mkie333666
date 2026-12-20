@@ -531,6 +531,9 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
         short(cfg.max_market),
         cfg.max_markets
     )?;
+    if !risk.copy_mode.is_default() {
+        writeln!(s, "跟单模式：{}", risk.copy_mode.cn())?;
+    }
     if risk.instant_follow {
         write!(
             s,
@@ -633,8 +636,15 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
             ));
         }
     }
-    if open.len() >= cfg.max_markets {
-        blocked.push(format!("已在 {} 个市场持仓，名额已满", open.len()));
+    let distinct_open_markets: std::collections::BTreeSet<&str> = open
+        .iter()
+        .map(|(k, _)| crate::orders::pos_market(k))
+        .collect();
+    if distinct_open_markets.len() >= cfg.max_markets {
+        blocked.push(format!(
+            "已在 {} 个市场持仓，名额已满",
+            distinct_open_markets.len()
+        ));
     }
     if blocked.is_empty() {
         writeln!(
@@ -652,9 +662,10 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
         s.push_str("持仓：无\n");
     }
     for (id, x) in open.iter().take(5) {
+        let market = crate::orders::pos_market(id);
         writeln!(
             s,
-            "持仓：市场 {id} {} {} 份，成本 {} U，跟随 {}",
+            "持仓：市场 {market} {} {} 份，成本 {} U，跟随 {}",
             x.dir.cn(),
             short(x.qty),
             short(x.basis),
@@ -663,6 +674,32 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
     }
     if open.len() > 5 {
         writeln!(s, "另有 {} 个持仓", open.len() - 5)?;
+    }
+    for h in pf.hedges() {
+        let up_pnl = review::money(h.if_up_wins_wei);
+        let down_pnl = review::money(h.if_down_wins_wei);
+        let tag = if h.guaranteed_loss {
+            " ⚠️ 双边结算均预计亏损"
+        } else {
+            "（仅提醒）"
+        };
+        writeln!(
+            s,
+            "反向持仓：市场 {} 买涨 {} 份({} U) + 买跌 {} 份({} U)，配对 {} 份，合计 {} U｜若涨胜 {up_pnl} U，若跌胜 {down_pnl} U{tag}",
+            h.market,
+            short(h.up_qty),
+            short(h.up_cost),
+            short(h.down_qty),
+            short(h.down_cost),
+            short(h.paired_qty),
+            short(h.total_cost),
+        )?;
+        if h.guaranteed_loss {
+            p.push(format!(
+                "市场 {} 存在反向持仓且双边结算均预计亏损（若涨胜 {up_pnl} U｜若跌胜 {down_pnl} U，仅供参考，不自动干预）",
+                h.market
+            ));
+        }
     }
     let (total, filled, failed, pending, unknown): (i64, i64, i64, i64, i64) = c.query_row(
         "SELECT count(*),count(*) FILTER(WHERE status='FILLED'),count(*) FILTER(WHERE status='FAILED'),
@@ -961,6 +998,8 @@ pub(crate) fn explain(reason: &str, cfg: &Config) -> String {
         "下单金额为 0" => "没跟：计算出的下单金额为 0",
         "钱包连亏冷却中" => "没跟：该钱包连续亏损，正在冷却期暂停跟单",
         "单钱包日亏损已满" => "没跟：该钱包今日亏损已达单钱包独立上限",
+        "单钱包单场累计已满" => "没跟：该钱包在这一场的累计买入已达单钱包独立上限",
+        "该钱包已关闭跟卖" => "没跟卖：单钱包独立风控已关闭跟随卖出，持有至结算",
         "无对应策略仓位" => "没跟：我们没有跟这个钱包这一方向的仓位",
         "卖出信号过期" => "没跟卖：信号太旧，已暂停开仓，请核对持仓",
         "盘口过期" => "没跟：盘口数据太旧",
@@ -1116,26 +1155,51 @@ pub fn orders(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Str
     }
     writeln!(s, "\n【持仓】{} 个", open.len())?;
     for (id, x) in &open {
+        let market = crate::orders::pos_market(id);
         write!(
             s,
             "市场 {} {} {} 份，成本 {} U，跟随 {}",
-            clip(id, 20),
+            clip(market, 20),
             x.dir.cn(),
             short(x.qty),
             short(x.basis),
             names.of(&x.leader)
         )?;
         let end =
-            db::get::<Value>(c, &format!("market_meta:{id}"))?.and_then(|v| v["end"].as_i64());
+            db::get::<Value>(c, &format!("market_meta:{market}"))?.and_then(|v| v["end"].as_i64());
         match end {
             Some(end) if end > t => write!(s, "，{} 收盘", clock(end))?,
             Some(_) => s.push_str("，已收盘，等待结算"),
             None => {}
         }
-        if db::flag(c, &format!("lock:{id}"))? {
+        if db::flag(c, &format!("lock:{market}"))? {
             s.push_str("，已冻结");
         }
         s.push('\n');
+    }
+    let hedges = pf.hedges();
+    if !hedges.is_empty() {
+        s.push_str("\n【反向持仓成本提醒】（仅提醒，不干预各钱包独立跟单）\n");
+        for h in hedges {
+            let up_pnl = review::money(h.if_up_wins_wei);
+            let down_pnl = review::money(h.if_down_wins_wei);
+            let warn = if h.guaranteed_loss {
+                " ⚠️ 双边结算均预计亏损"
+            } else {
+                ""
+            };
+            writeln!(
+                s,
+                "市场 {}：涨 {} 份({} U) + 跌 {} 份({} U)，配对 {} 份，总成本 {} U｜若涨胜 {up_pnl} U，若跌胜 {down_pnl} U{warn}",
+                h.market,
+                short(h.up_qty),
+                short(h.up_cost),
+                short(h.down_qty),
+                short(h.down_cost),
+                short(h.paired_qty),
+                short(h.total_cost),
+            )?;
+        }
     }
     s.push_str("\n【最近订单】");
     // An order's source is the fill it followed, whose decision holds the time.

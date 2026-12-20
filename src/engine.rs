@@ -379,9 +379,9 @@ impl Engine {
     /// The side on which our trading in a market follows this wallet: a position of ours
     /// opened after it, or an order after it whose result is not known yet.
     fn followed_side(c: &Connection, market: &str, wallet: &str) -> Result<Option<Direction>> {
-        if let Some(p) = db::get::<Portfolio>(c, "portfolio")?
-            .and_then(|mut p| p.positions.remove(market))
-            .filter(|p| p.leader == wallet && p.qty >= MIN_SHARES)
+        if let Some((_, p)) = db::get::<Portfolio>(c, "portfolio")?
+            .as_ref()
+            .and_then(|p| p.find_open_for(market, wallet))
         {
             return Ok(Some(p.dir));
         }
@@ -1159,6 +1159,10 @@ impl Engine {
                         || t_now.get(w.fill.dir) < market.leftover()
                     {
                         Some(("等待期间目标已减仓", "等待回落期间目标已卖出减仓，取消跟买"))
+                    } else if risk_now.effective_confirmations(&self.cfg) > 1
+                        && w.confirmers.len() < risk_now.effective_confirmations(&self.cfg)
+                    {
+                        Some(("等待同向确认", "等待回落期间已切换为多钱包同向确认模式"))
                     } else if !w.confirmers.is_empty() {
                         // P2 #8: Re-verify multi-wallet confirming voters still hold the side.
                         let mut lost_quorum = false;
@@ -1227,10 +1231,16 @@ impl Engine {
                     map.remove(&id);
                     dirty_map = true;
                     if decision.intent.is_some() {
-                        // Opened position on this market: cancel any other pending waits on the same market.
+                        // Opened position on this market: in Independent mode only cancel this
+                        // wallet's own remaining waits; in SingleLeader/Quorum cancel all waits on market.
+                        let cancel_other_wallets =
+                            risk_now.copy_mode != crate::risk::CopyMode::Independent;
                         let other_keys: Vec<String> = map
                             .iter()
-                            .filter(|(_, x)| x.market_id == market.id)
+                            .filter(|(_, x)| {
+                                x.market_id == market.id
+                                    && (cancel_other_wallets || x.fill.wallet == w.fill.wallet)
+                            })
                             .map(|(k, _)| k.clone())
                             .collect();
                         let mut others = Vec::with_capacity(other_keys.len());
@@ -1347,33 +1357,52 @@ impl Engine {
                 format!("连亏 {cnt} 期，冷却至 {}", clock(until)),
             )));
         }
+        let max_reversals = match rule.and_then(|r| r.allow_reversal) {
+            Some(false) => 0,
+            Some(true) => cfg.reversals.max(1),
+            None => cfg.reversals,
+        };
         let portfolio = Portfolio::load(c, cfg, time)?;
-        let pos_seq = if let Some(p) = portfolio.position_in(c, &m.id)? {
-            if p.leader != f.wallet || p.dir == f.dir || p.opens > cfg.reversals {
+        let own_pos = portfolio.position_for(c, &m.id, &f.wallet)?;
+        let pos_seq = if risk.copy_mode == crate::risk::CopyMode::Independent {
+            if let Some((_, p)) = &own_pos {
+                if p.dir == f.dir || p.opens > max_reversals {
+                    return Ok(BuyAttempt::Done(Decision::skip("集群去重或反手次数已满")));
+                }
+                if !p.sold || p.qty >= MIN_SHARES {
+                    return Ok(BuyAttempt::Done(Decision::skip("旧仓未确认平仓")));
+                }
+                p.seq
+            } else {
+                0
+            }
+        } else {
+            let market_positions = portfolio.positions_in_market_with_archived(c, &m.id)?;
+            if market_positions.iter().any(|(_, p)| p.leader != f.wallet) {
                 return Ok(BuyAttempt::Done(Decision::skip("集群去重或反手次数已满")));
             }
-            if !p.sold || p.qty >= MIN_SHARES {
-                return Ok(BuyAttempt::Done(Decision::skip("旧仓未确认平仓")));
+            if let Some((_, p)) = &own_pos {
+                if p.dir == f.dir || p.opens > max_reversals {
+                    return Ok(BuyAttempt::Done(Decision::skip("集群去重或反手次数已满")));
+                }
+                if !p.sold || p.qty >= MIN_SHARES {
+                    return Ok(BuyAttempt::Done(Decision::skip("旧仓未确认平仓")));
+                }
+                p.seq
+            } else {
+                0
             }
-            p.seq
-        } else {
-            0
         };
         let eff_max_price = risk.effective_max_price(cfg);
         let wallet_max_price = rule.and_then(|r| r.max_price).unwrap_or(eff_max_price);
-        let eff_chase = risk.effective_chase(cfg, vwap)?;
+        let eff_chase = risk.effective_chase_for(cfg, vwap, rule.and_then(|r| r.chase))?;
         let chase_limit = vwap.plus(eff_chase)?;
         let limit = wallet_max_price.min(chase_limit);
 
         let (pending_total, _, pending_by_wallet) = orders::pending_buy_exposure_all(c)?;
         let free_cash = portfolio.cash.saturating_sub(pending_total);
-        let (planned_budget, share_cap, sizing_label) = risk.budget_for(
-            total_cash,
-            total_qty,
-            limit,
-            free_cash,
-            rule.and_then(|r| r.fixed),
-        )?;
+        let (planned_budget, share_cap, sizing_label) =
+            risk.budget_for_wallet(total_cash, total_qty, limit, free_cash, rule)?;
 
         let wallet_daily_cap = rule
             .and_then(|r| r.daily_loss)
@@ -1393,6 +1422,14 @@ impl Engine {
                 Ok((cap, today_loss, wallet_open_risk))
             })
             .transpose()?;
+        let wallet_market_cap = rule.and_then(|r| r.max_market);
+        let wallet_market_used = if wallet_market_cap.is_some() {
+            let spent = own_pos.as_ref().map_or(ZERO, |(_, p)| p.spent);
+            let pending_mw = orders::pending_buy_exposure_for_market_wallet(c, &m.id, &f.wallet)?;
+            spent.plus(pending_mw)?
+        } else {
+            ZERO
+        };
 
         // Pre-book risk checks (P1-2): ensure risk/balance rejections never enter limit-wait or
         // get mislabeled as orderbook misses. In TargetShares mode, check against the minimum
@@ -1405,6 +1442,19 @@ impl Engine {
         } else {
             planned_budget
         };
+        if let Some(cap) = wallet_market_cap
+            && wallet_market_used.plus(pre_budget)? > cap
+        {
+            return Ok(BuyAttempt::Done(Decision::skip_note(
+                "单钱包单场累计已满",
+                format!(
+                    "该钱包本市场已投入 {} U + 本单 {} U 超过独立上限 {} U",
+                    short(wallet_market_used),
+                    short(pre_budget),
+                    short(cap)
+                ),
+            )));
+        }
         if let Some((cap, today_loss, wallet_open_risk)) = wallet_daily_cap
             && today_loss.plus(wallet_open_risk)?.plus(pre_budget)? > cap
         {
@@ -1558,6 +1608,21 @@ impl Engine {
         } else {
             ZERO
         };
+        if let Some(cap) = wallet_market_cap {
+            let total_out = effective_budget.plus(extra_fee)?;
+            if wallet_market_used.plus(total_out)? > cap {
+                return Ok(BuyAttempt::Done(Decision::skip_note(
+                    "单钱包单场累计已满",
+                    format!(
+                        "该钱包本市场已投入 {} U + 本单{} {} U 超过独立上限 {} U",
+                        short(wallet_market_used),
+                        if extra_fee > ZERO { "含费" } else { "" },
+                        short(total_out),
+                        short(cap)
+                    ),
+                )));
+            }
+        }
         if let Some((cap, today_loss, wallet_open_risk)) = wallet_daily_cap {
             let total_out = effective_budget.plus(extra_fee)?;
             if today_loss.plus(wallet_open_risk)?.plus(total_out)? > cap {
@@ -1624,6 +1689,7 @@ impl Engine {
             Status::PartialCancelled
         };
         orders::reconcile(c, cfg, &intent.hash, status, intent.receipt(), time)?;
+        maybe_emit_hedge_alert(c, cfg, &m.id, time)?;
         Ok(BuyAttempt::Done(Decision {
             reason: "BUY",
             intent: Some(intent.hash),
@@ -1712,12 +1778,15 @@ impl Engine {
             }
         }
         // A target that has left a side no longer confirms entries on it.
-        if !buy && cfg.confirmations > 1 && target.get(f.dir) < m.leftover() {
-            let vote_key = format!("votes:{}:{}", f.market, f.dir);
-            if let Some(mut votes) = db::get::<BTreeMap<String, i64>>(c, &vote_key)?
-                && votes.remove(&f.wallet).is_some()
-            {
-                db::put(c, &vote_key, &votes)?;
+        if !buy && target.get(f.dir) < m.leftover() {
+            let eff_confirmations = Risk::load(c, cfg)?.effective_confirmations(cfg);
+            if eff_confirmations > 1 {
+                let vote_key = format!("votes:{}:{}", f.market, f.dir);
+                if let Some(mut votes) = db::get::<BTreeMap<String, i64>>(c, &vote_key)?
+                    && votes.remove(&f.wallet).is_some()
+                {
+                    db::put(c, &vote_key, &votes)?;
+                }
             }
         }
         // Only a sell has to know up front whether it exits our own position. A buy
@@ -1727,7 +1796,11 @@ impl Engine {
         } else {
             Some(Portfolio::load(c, cfg, time)?)
         };
-        let held = ours.as_ref().and_then(|p| p.positions.get(&m.id));
+        let held_entry = ours
+            .as_ref()
+            .and_then(|p| p.find_open_for(&m.id, &f.wallet));
+        let held_pk = held_entry.as_ref().map(|(k, _)| k.clone());
+        let held = held_entry.map(|(_, p)| p);
         let unresolved = if buy {
             None
         } else {
@@ -1753,6 +1826,14 @@ impl Engine {
         };
         let follows = pending_entry
             || held.is_some_and(|p| p.leader == f.wallet && p.dir == f.dir && p.qty >= MIN_SHARES);
+        let sell_disabled = if f.side == Side::Sell && follows {
+            crate::risk::wallet_rules(c)?
+                .get(&f.wallet)
+                .and_then(|r| r.follow_sell)
+                == Some(false)
+        } else {
+            false
+        };
         // The list in force decides whom to follow into a position. Also captured for
         // historical backfill records so later `/unfollow` never erases past backfill stats.
         let listed = match follow::has(c, &f.wallet)? {
@@ -1764,28 +1845,31 @@ impl Engine {
         // Track ideal continuous-ratio target shares for any followed position whenever the
         // target sells (whether realtime or backfilled) so any missed/blocked exit records a
         // concrete, auditable `ExitGap` without auto-submitting unauthorized catch-up sells.
+        let pk_ref = held_pk.as_deref().unwrap_or(m.id.as_str());
         let held_qty = held.map_or(ZERO, |p| p.qty);
-        let sell_ideal = if f.side == Side::Sell && follows && held_qty >= MIN_SHARES {
-            let ideal_key = format!("ideal_goal:{}:{}", m.id, f.dir);
-            let prev_ideal = db::get::<Amount>(c, &ideal_key)?
-                .unwrap_or(held_qty)
-                .min(held_qty);
-            let left = target.get(f.dir);
-            let next_ideal = if before == ZERO {
-                prev_ideal
-            } else if left < m.leftover() {
-                ZERO
+        let sell_ideal =
+            if f.side == Side::Sell && follows && !sell_disabled && held_qty >= MIN_SHARES {
+                let ideal_key = format!("ideal_goal:{pk_ref}:{}", f.dir);
+                let prev_ideal = db::get::<Amount>(c, &ideal_key)?
+                    .unwrap_or(held_qty)
+                    .min(held_qty);
+                let left = target.get(f.dir);
+                let next_ideal = if before == ZERO {
+                    prev_ideal
+                } else if left < m.leftover() {
+                    ZERO
+                } else {
+                    let raw = prev_ideal.ratio(left, before)?;
+                    if raw < m.min_qty { ZERO } else { raw }
+                };
+                db::put(c, &ideal_key, &next_ideal)?;
+                Some(next_ideal)
             } else {
-                let raw = prev_ideal.ratio(left, before)?;
-                if raw < m.min_qty { ZERO } else { raw }
+                None
             };
-            db::put(c, &ideal_key, &next_ideal)?;
-            Some(next_ideal)
-        } else {
-            None
-        };
         let save_exit_gap = |c: &Connection, actual: Amount, reason: &str| -> Result<()> {
             if let Some(ideal) = sell_ideal {
+                let gap_key = format!("exit_gap:{pk_ref}");
                 if actual > ideal {
                     let gap = ExitGap {
                         market: m.id.clone(),
@@ -1800,9 +1884,9 @@ impl Engine {
                         fill_id: f.id.clone(),
                         time,
                     };
-                    db::put(c, &format!("exit_gap:{}", m.id), &gap)?;
+                    db::put(c, &gap_key, &gap)?;
                 } else {
-                    c.execute("DELETE FROM kv WHERE key=?", [format!("exit_gap:{}", m.id)])?;
+                    c.execute("DELETE FROM kv WHERE key=?", [gap_key])?;
                 }
             }
             Ok(())
@@ -1815,6 +1899,12 @@ impl Engine {
                 (Side::Sell, true) => "主动卖",
                 (_, false) => "被动挂单",
             };
+            if f.side == Side::Sell && follows && sell_disabled {
+                return Ok(Decision::skip_note(
+                    "历史补账",
+                    format!("{cause}｜{role}｜{flow} {} U｜已关闭跟卖", short(f.cash)),
+                ));
+            }
             if f.side == Side::Sell && follows {
                 save_exit_gap(c, held_qty, cause)?;
                 let gap_note = if let Some(ideal) = sell_ideal
@@ -1856,6 +1946,12 @@ impl Engine {
         if f.side == Side::Sell && !follows {
             return Ok(Decision::skip("无对应策略仓位"));
         }
+        if f.side == Side::Sell && sell_disabled {
+            return Ok(Decision::skip_note(
+                "该钱包已关闭跟卖",
+                "单钱包独立风控已关闭跟随卖出，持有至结算".to_owned(),
+            ));
+        }
         let open_from = m.trade_open();
         if m.asset != cfg.asset
             || m.seconds != cfg.seconds
@@ -1895,6 +1991,7 @@ impl Engine {
             let risk = Risk::load(c, cfg)?;
             let eff_trigger = risk.effective_trigger(cfg);
             let eff_window_ms = risk.effective_window_ms(cfg);
+            let eff_confirmations = risk.effective_confirmations(cfg);
 
             let (total, total_qty, vwap) = if risk.instant_follow {
                 // Instant-follow switch enabled: copy immediately on any active buy fill
@@ -1974,9 +2071,9 @@ impl Engine {
                     format!("连亏 {cnt} 期，冷却至 {}", clock(until)),
                 ));
             }
-            // Skip `votes` DB read/write completely when `confirmations == 1` (fast path).
+            // Skip `votes` DB read/write completely when `eff_confirmations == 1` (fast path).
             let mut confirmers = Vec::new();
-            if cfg.confirmations > 1 {
+            if eff_confirmations > 1 {
                 let vote_key = format!("votes:{}:{}", f.market, f.dir);
                 let old_votes = db::get::<BTreeMap<String, i64>>(c, &vote_key)?.unwrap_or_default();
                 let mut votes = BTreeMap::new();
@@ -2006,7 +2103,7 @@ impl Engine {
                     }
                 }
                 votes.insert(f.wallet.clone(), f.time);
-                if votes.len() < cfg.confirmations {
+                if votes.len() < eff_confirmations {
                     db::put(c, &vote_key, &votes)?;
                     return Ok(Decision::skip("等待同向确认"));
                 }
@@ -2043,9 +2140,14 @@ impl Engine {
                             Some(existing) => existing,
                             None => load_pending_waits(c)?,
                         };
+                        let cancel_other_wallets =
+                            risk.copy_mode != crate::risk::CopyMode::Independent;
                         let other_keys: Vec<String> = map
                             .iter()
-                            .filter(|(_, w)| w.market_id == m.id)
+                            .filter(|(_, w)| {
+                                w.market_id == m.id
+                                    && (cancel_other_wallets || w.fill.wallet == f.wallet)
+                            })
                             .map(|(k, _)| k.clone())
                             .collect();
                         if !other_keys.is_empty() {
@@ -2075,7 +2177,7 @@ impl Engine {
             };
         }
 
-        // SELL path (100% preserved).
+        // SELL path (per-wallet independent sub-position or legacy market slot).
         let Some(p) = held.filter(|_| follows) else {
             return Ok(Decision::skip("无对应策略仓位"));
         };
@@ -2104,7 +2206,7 @@ impl Engine {
             .saturating_sub(cfg.sell_slip)
             .max(Amount(m.tick()));
         // Track the desired remaining size even when one individual reduction is below the venue minimum.
-        let goal_key = format!("goal:{}:{}", m.id, f.dir);
+        let goal_key = format!("goal:{pk_ref}:{}", f.dir);
         let old_goal = db::get::<Amount>(c, &goal_key)?.unwrap_or(p.qty).min(p.qty);
         let left = target.get(f.dir);
         let desired = if left < m.leftover() {
@@ -2179,9 +2281,8 @@ impl Engine {
         orders::reconcile(c, cfg, &intent.hash, status, intent.receipt(), time)?;
         if let Some(des) = sell_desired {
             let rem_after = Portfolio::load(c, cfg, time)?
-                .positions
-                .get(&m.id)
-                .map_or(ZERO, |p| p.qty)
+                .find_open_for(&m.id, &f.wallet)
+                .map_or(ZERO, |(_, p)| p.qty)
                 .max(des);
             save_exit_gap(c, rem_after, "历史漏卖后仍有余仓差额，请人工核对")?;
         }
@@ -2419,6 +2520,49 @@ fn format_intent_alert_extra(
     }
 }
 
+/// Emits a deduplicated informational `反向持仓提醒` alert when `market` currently holds
+/// BOTH UP (`U`) and DOWN (`D`) open strategy positions across independent followed wallets.
+/// Never cancels, blocks, or modifies any wallet's independent execution.
+pub fn maybe_emit_hedge_alert(c: &Connection, cfg: &Config, market: &str, time: i64) -> Result<()> {
+    let portfolio = Portfolio::load(c, cfg, time)?;
+    let Some(h) = portfolio.hedges().into_iter().find(|x| x.market == market) else {
+        return Ok(());
+    };
+    let fmt_leaders = |list: &[String]| -> Result<String> {
+        let mut names = Vec::with_capacity(list.len());
+        for w in list {
+            names.push(crate::monitor::display_name(c, w)?);
+        }
+        Ok(names.join("、"))
+    };
+    let up_names = fmt_leaders(&h.up_leaders)?;
+    let down_names = fmt_leaders(&h.down_leaders)?;
+    let up_pnl = crate::review::money(h.if_up_wins_wei);
+    let down_pnl = crate::review::money(h.if_down_wins_wei);
+    let title = if h.guaranteed_loss {
+        format!("市场 {market} 存在反向持仓 ⚠️ 双边结算均亏损")
+    } else {
+        format!("市场 {market} 存在反向持仓（仅提醒，不干预独立跟单）")
+    };
+    let mut body = format!(
+        "{title}\n买涨：{up_names} · {} 份，成本 {} U\n买跌：{down_names} · {} 份，成本 {} U\n对冲配对：{} 份 · 合并总成本 {} U\n估算盈亏：若涨胜 {up_pnl} U｜若跌胜 {down_pnl} U",
+        short(h.up_qty),
+        short(h.up_cost),
+        short(h.down_qty),
+        short(h.down_cost),
+        short(h.paired_qty),
+        short(h.total_cost),
+    );
+    if h.guaranteed_loss {
+        body.push_str(
+            "\n提示：合并成本高于任一方向兑付，无论涨跌均预计亏损（仅供参考，不自动撤单或减仓）。",
+        );
+    }
+    let alert_id = format!("hedge:{market}:{}:{}", h.up_qty.0, h.down_qty.0);
+    db::emit(c, &alert_id, "反向持仓提醒", time, &body)?;
+    Ok(())
+}
+
 /// Realtime BUY skip reasons after crossing the entry trigger: real followable signals that
 /// failed to open a position, unlike routine noise (passive fills, below trigger, watch-only)
 /// or pre-trigger market-wide blocks (frozen/untradable) that can repeat on every fill.
@@ -2431,6 +2575,7 @@ fn is_missed_buy_trigger(reason: &str) -> bool {
             | "策略现金不足"
             | "单笔金额超限"
             | "单场累计已满"
+            | "单钱包单场累计已满"
             | "同时持仓已满"
             | "当日亏损额度不足"
             | "下单金额为 0"

@@ -1043,10 +1043,8 @@ fn s13_web_console_and_telegram_concurrent_config_and_follow_edits() -> Result<(
             &a1,
             Some(WalletRule {
                 fixed: Some(a("5")),
-                max_price: None,
                 daily_loss: Some(a("10")),
-                loss_streak: None,
-                cooldown_mins: None,
+                ..Default::default()
             }),
             &wrev,
             t + 20,
@@ -1609,11 +1607,8 @@ fn s19_p0_partial_sell_loss_enforces_wallet_daily_cap() -> Result<()> {
             tx,
             addr,
             Some(WalletRule {
-                fixed: None,
-                max_price: None,
                 daily_loss: Some(a("5")),
-                loss_streak: None,
-                cooldown_mins: None,
+                ..Default::default()
             }),
             t,
         )

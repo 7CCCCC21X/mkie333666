@@ -1621,10 +1621,8 @@ async fn watch_snapshot_revision_matches_rules_and_overview_exposes_order_split_
             &target,
             Some(risk::WalletRule {
                 fixed: Some("8".parse()?),
-                max_price: None,
                 daily_loss: Some("25".parse()?),
-                loss_streak: None,
-                cooldown_mins: None,
+                ..Default::default()
             }),
             now(),
         )?;
@@ -2077,5 +2075,248 @@ async fn execution_enhancement_limits_round_trip_via_api() -> Result<()> {
     assert_eq!(o2["limits"]["sizing_mode"], json!("balance"));
     assert_eq!(o2["limits"]["dynamic_shrink"], json!(false));
     assert_eq!(o2["limits"]["limit_wait_ms"], json!(0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn independent_mode_wallet_rules_and_hedges_api_work_end_to_end() -> Result<()> {
+    let s = Console::start(false).await?;
+    let cfg = Config::load("config.json")?;
+    let w = Watchlist::load("watchlist.json")?;
+    let wa = w.accounts[0].address.clone();
+    let wb = w.accounts[1].address.clone();
+    let mut c = db::open(&s.path)?;
+    db::write(&mut c, |tx| {
+        risk::adopt(tx, &cfg, now())?;
+        follow::adopt(tx, &cfg, &w, &follow::configured(&cfg, &w, false), now())?;
+        Ok(())
+    })?;
+
+    // 1. Default copy_mode is single_leader.
+    let o0 = s.get("/api/overview", Some(TOKEN)).await?.body;
+    assert_eq!(o0["limits"]["copy_mode"], json!("single_leader"));
+    let base = o0["limits"]["risk"].clone();
+
+    // 2. Switch to independent mode via /api/limits.
+    let mut indep = base.clone();
+    indep["copyMode"] = json!("independent");
+    let chk = s
+        .post_json(
+            "/api/limits",
+            &json!({"base": base, "limits": indep, "check": true}),
+        )
+        .await?;
+    assert_eq!(chk.status, 200, "{}", chk.body);
+    assert!(chk.body["changes"].to_string().contains("多地址独立"));
+    let saved = s
+        .post_json("/api/limits", &json!({"base": base, "limits": indep}))
+        .await?;
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    assert_eq!(saved.body["limits"]["copy_mode"], json!("independent"));
+
+    // 3. Switch to quorum mode with 3 confirmations, and reject quorum with 1.
+    let base2 = saved.body["limits"]["risk"].clone();
+    let mut bad_q = base2.clone();
+    bad_q["copyMode"] = json!("quorum");
+    bad_q["confirmations"] = json!(1);
+    let bad_resp = s
+        .post_json("/api/limits", &json!({"base": base2, "limits": bad_q}))
+        .await?;
+    assert_eq!(bad_resp.status, 409, "{}", bad_resp.body);
+
+    let mut quorum = base2.clone();
+    quorum["copyMode"] = json!("quorum");
+    quorum["confirmations"] = json!(3);
+    let q_resp = s
+        .post_json("/api/limits", &json!({"base": base2, "limits": quorum}))
+        .await?;
+    assert_eq!(q_resp.status, 200, "{}", q_resp.body);
+    assert_eq!(q_resp.body["limits"]["copy_mode"], json!("quorum"));
+    assert_eq!(q_resp.body["limits"]["confirmations"], json!(3));
+
+    // 4. Save full extended WalletRule via /api/wallet-rule (verifies raised body limit & serialization).
+    let w0 = s.get("/api/watch", Some(TOKEN)).await?.body;
+    let rev0 = w0["wallet_rules_revision"]
+        .as_str()
+        .context("wallet_rules_revision")?
+        .to_owned();
+    let full_rule = json!({
+        "ratio": "0.08",
+        "maxOrder": "15",
+        "maxMarket": "25",
+        "chase": "0.015",
+        "maxPrice": "0.82",
+        "dailyLoss": "40",
+        "lossStreak": 2,
+        "cooldownMins": 45,
+        "followSell": false,
+        "allowReversal": false
+    });
+    let wr_ok = s
+        .post_json(
+            "/api/wallet-rule",
+            &json!({"wallet": wa, "rule": full_rule, "revision": rev0}),
+        )
+        .await?;
+    assert_eq!(wr_ok.status, 200, "{}", wr_ok.body);
+    let acc_a = wr_ok.body["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["address"] == wa)
+        .expect("wallet A row");
+    assert_eq!(acc_a["effective_rule"]["ratio"], json!("0.08"));
+    assert_eq!(acc_a["effective_rule"]["follow_sell"], json!(false));
+    assert_eq!(acc_a["effective_rule"]["allow_reversal"], json!(false));
+    assert!(
+        acc_a["rule_text"]
+            .as_str()
+            .is_some_and(|t| t.contains("关闭跟卖") && t.contains("禁止反手"))
+    );
+
+    // Reject simultaneous fixed + ratio on one wallet.
+    let rev1 = wr_ok.body["wallet_rules_revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let bad_wr = s
+        .post_json(
+            "/api/wallet-rule",
+            &json!({"wallet": wa, "rule": {"fixed": "10", "ratio": "0.1"}, "revision": rev1}),
+        )
+        .await?;
+    assert_eq!(bad_wr.status, 409, "{}", bad_wr.body);
+
+    // 5. Opposite-direction independent positions surface `hedges` in /api/overview & /api/positions.
+    db::write(&mut c, |tx| {
+        let mut pf = Portfolio::load(tx, &cfg, now())?;
+        pf.positions.insert(
+            format!("5499999#{wa}"),
+            crate::orders::Position {
+                leader: wa.clone(),
+                dir: crate::protocol::Direction::U,
+                qty: "80".parse()?,
+                basis: "48".parse()?,
+                spent: "48".parse()?,
+                opens: 1,
+                sold: false,
+                seq: 1,
+                leg_cost: "48".parse()?,
+                leg_proceeds: crate::units::ZERO,
+                buy_fee_shares: crate::units::ZERO,
+                rebate_shares: crate::units::ZERO,
+                buy_proof_height: 0,
+                rebate_checked_height: 0,
+                pre_buy_shares: crate::units::ZERO,
+            },
+        );
+        pf.positions.insert(
+            format!("5499999#{wb}"),
+            crate::orders::Position {
+                leader: wb.clone(),
+                dir: crate::protocol::Direction::D,
+                qty: "80".parse()?,
+                basis: "36".parse()?,
+                spent: "36".parse()?,
+                opens: 1,
+                sold: false,
+                seq: 2,
+                leg_cost: "36".parse()?,
+                leg_proceeds: crate::units::ZERO,
+                buy_fee_shares: crate::units::ZERO,
+                rebate_shares: crate::units::ZERO,
+                buy_proof_height: 0,
+                rebate_checked_height: 0,
+                pre_buy_shares: crate::units::ZERO,
+            },
+        );
+        pf.save(tx)?;
+        Ok(())
+    })?;
+    let ov = s.get("/api/overview", Some(TOKEN)).await?.body;
+    assert_eq!(ov["portfolio"]["open"], json!(2));
+    assert_eq!(ov["portfolio"]["open_markets"], json!(1));
+    assert_eq!(ov["hedges"][0]["market"], json!("5499999"));
+    assert_eq!(ov["hedges"][0]["guaranteed_loss"], json!(true));
+    assert_eq!(ov["hedges"][0]["if_up_wins"], json!("-4"));
+    assert_eq!(ov["hedges"][0]["if_down_wins"], json!("-4"));
+
+    let pos = s.get("/api/positions", Some(TOKEN)).await?.body;
+    assert_eq!(pos["positions"].as_array().unwrap().len(), 2);
+    assert_eq!(pos["positions"][0]["market"], json!("5499999"));
+    assert_eq!(pos["hedges"][0]["total_cost"], json!("84"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn limits_endpoint_accepts_full_payload_over_1kb_and_detects_confirmation_weakening()
+-> Result<()> {
+    let s = Console::start(false).await?;
+    let cfg = Config::load("config.json")?;
+    let mut c = db::open(&s.path)?;
+    db::write(&mut c, |tx| {
+        crate::risk::adopt(tx, &cfg, now())?;
+        Ok(())
+    })?;
+
+    // First save a fully populated non-default Risk so subsequent edits carry all fields in BOTH `base` and `limits`.
+    let base = s.get("/api/overview", Some(TOKEN)).await?.body["limits"]["risk"].clone();
+    let mut populated = base.clone();
+    populated["copyMode"] = json!("quorum");
+    populated["confirmations"] = json!(3);
+    populated["capital"] = json!("12345.123456789012345678");
+    populated["fixed"] = json!("123.456789012345678901");
+    populated["maxOrder"] = json!("234.567890123456789012");
+    populated["maxMarket"] = json!("345.678901234567890123");
+    populated["loss"] = json!("456.789012345678901234");
+    populated["trigger"] = json!("567.890123456789012345");
+    populated["windowMs"] = json!(15000);
+    populated["maxPrice"] = json!("0.881234567890123456");
+    populated["maxLossStreak"] = json!(5);
+    populated["walletLossStreak"] = json!(3);
+    populated["walletCooldownMins"] = json!(45);
+    populated["maxBalancePct"] = json!("0.151234567890123456");
+    populated["maxChasePct"] = json!("0.251234567890123456");
+    populated["sizingMode"] = json!("target_shares");
+    populated["dynamicShrink"] = json!(true);
+    populated["minFillRatio"] = json!("0.921234567890123456");
+    populated["limitWaitMs"] = json!(1500);
+    let r1 = s
+        .post_json("/api/limits", &json!({"base": base, "limits": populated}))
+        .await?;
+    assert_eq!(r1.status, 200, "{}", r1.body);
+
+    // Second edit carries all 22 non-default fields in BOTH `base` and `limits`, exceeding 1024 bytes.
+    let base2 = r1.body["limits"]["risk"].clone();
+    let mut updated = base2.clone();
+    updated["confirmations"] = json!(4);
+    let payload = json!({"base": base2, "limits": updated});
+    assert!(
+        serde_json::to_string(&payload)?.len() > 1024,
+        "test payload must exceed legacy 1024-byte limit (got {} bytes)",
+        serde_json::to_string(&payload)?.len()
+    );
+    let resp = s.post_json("/api/limits", &payload).await?;
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    assert_eq!(resp.body["limits"]["copy_mode"], json!("quorum"));
+    assert_eq!(resp.body["limits"]["confirmations"], json!(4));
+
+    // Verify Risk::raises_with & Risk::changes_with catch confirmation weakening cleanly.
+    let mut cfg_two = cfg.clone();
+    cfg_two.confirmations = 2;
+    let r_old = crate::risk::Risk::of(&cfg_two);
+    let mut r_new = r_old.clone();
+    r_new.confirmations = Some(1);
+    assert!(
+        r_old.raises_with(&r_new, &cfg_two, false),
+        "lowering confirmations from 2 to 1 must count as raising risk"
+    );
+    assert!(
+        r_old
+            .changes_with(&r_new, &cfg_two, false)
+            .iter()
+            .any(|line| line.contains("同场多钱包模式：") && line.contains("需 2 个钱包同向")),
+        "changes_with must report confirmation diff"
+    );
     Ok(())
 }

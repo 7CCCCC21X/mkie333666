@@ -499,9 +499,9 @@ impl Network {
         for row in q.query_map([], |r| r.get::<_, String>(0))? {
             let m: Market = serde_json::from_str(&row?)?;
             if m.end >= now() - cfg.overlap_ms
-                || positions
-                    .get(&m.id)
-                    .is_some_and(|p| p.qty > crate::units::ZERO)
+                || positions.iter().any(|(k, p)| {
+                    crate::orders::pos_market(k) == m.id && p.qty > crate::units::ZERO
+                })
                 || pending_markets.contains(&m.id)
             {
                 cache.install(m)?;

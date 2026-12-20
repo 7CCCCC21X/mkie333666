@@ -383,34 +383,39 @@ fn store_snapshot(
     let mut ok = orders_clear;
     for (id, s) in states {
         let mut need_lock = false;
-        let mut check_rebate: Option<(crate::protocol::Direction, Amount)> = None;
-        if let Some(pos) = p.positions.get(&id) {
-            let actual = if pos.dir == crate::protocol::Direction::U {
-                s.up
+        let mut check_rebates: Vec<(crate::protocol::Direction, Amount)> = Vec::new();
+        let (need_u, need_d) = p.market_dir_totals(&id);
+        if (need_u > ZERO || need_d > ZERO) && !db::pending(c, Some(&id))? {
+            if s.up < need_u || s.down < need_d {
+                let newer =
+                    db::get::<u64>(c, &format!("proof_height:{id}"))?.is_some_and(|n| n > s.height);
+                if !newer {
+                    need_lock = true;
+                }
+                ok = false;
             } else {
-                s.down
-            };
-            if !db::pending(c, Some(&id))? {
-                if actual < pos.qty {
-                    let newer = db::get::<u64>(c, &format!("proof_height:{id}"))?
-                        .is_some_and(|n| n > s.height);
-                    if !newer {
-                        need_lock = true;
+                for (dir, actual) in [
+                    (crate::protocol::Direction::U, s.up),
+                    (crate::protocol::Direction::D, s.down),
+                ] {
+                    let has_unchecked = p.positions.iter().any(|(k, pos)| {
+                        crate::orders::pos_market(k) == id
+                            && pos.dir == dir
+                            && !pos.sold
+                            && pos.qty >= crate::protocol::MIN_SHARES
+                            && pos.buy_proof_height > 0
+                            && pos.rebate_checked_height < pos.buy_proof_height
+                    });
+                    if has_unchecked {
+                        check_rebates.push((dir, actual));
                     }
-                    ok = false;
-                } else if !pos.sold
-                    && pos.qty >= crate::protocol::MIN_SHARES
-                    && pos.buy_proof_height > 0
-                    && pos.rebate_checked_height < pos.buy_proof_height
-                {
-                    check_rebate = Some((pos.dir, actual));
                 }
             }
         }
         if need_lock {
             db::lock(c, &id, "本人可卖份额低于策略净持仓")?;
         }
-        if let Some((dir, actual)) = check_rebate {
+        for (dir, actual) in check_rebates {
             crate::orders::reconcile_fee_rebate_in(c, &mut p, &id, dir, actual, s.height, t)?;
         }
         db::put(c, &format!("funds:{id}"), &s)?;

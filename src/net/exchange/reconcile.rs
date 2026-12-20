@@ -443,10 +443,10 @@ impl Exchange {
                 if db::get::<u64>(c, &mark)?.is_none_or(|n| n < height) {
                     db::put(c, &mark, &height)?;
                 }
-                // Dedicated BUY-only proof height so SELLs or zero-fill polls never re-open
-                // the legacy fee-rebate verification window.
+                // Dedicated BUY-only proof height keyed by order hash so SELLs, zero-fill polls,
+                // or another wallet's buy in the same market never re-open or bump a fee-rebate window.
                 if buy_fill_height > 0 {
-                    let bmark = format!("buy_proof_height:{}", j.intent.market);
+                    let bmark = format!("buy_proof_height:{}", j.hash);
                     if db::get::<u64>(c, &bmark)?.is_none_or(|n| n < buy_fill_height) {
                         db::put(c, &bmark, &buy_fill_height)?;
                     }
@@ -739,6 +739,9 @@ impl Exchange {
                         portfolio.summary()
                     )
                 };
+                if current.side == Side::Buy && r.qty > ZERO {
+                    crate::engine::maybe_emit_hedge_alert(c, &cfg, &current.market, t)?;
+                }
                 db::emit(c, &format!("receipt:{hash}:expired"), "本人订单核对", t, &body)?;
                 Ok(true)
             })
@@ -915,6 +918,9 @@ impl Exchange {
             } else {
                 String::new()
             };
+            if current.side == Side::Buy && delta > ZERO {
+                crate::engine::maybe_emit_hedge_alert(c, &cfg, &current.market, t)?;
+            }
             db::emit(c,&format!("receipt:{hash}:{status:?}:{}",r.qty.0),"本人订单核对",t,
                 &format!("市场 {} · 跟随 {leader} · {}{} · {label}\n订单 {hash}\n本次 {delta} 份，累计 {} 份，{} U，费用 {} {fee_unit}{detail_line}\n{}",
                     current.market,current.side.cn(),current.dir.cn(),r.qty,r.cash,r.fee_asset,portfolio.summary()))?;

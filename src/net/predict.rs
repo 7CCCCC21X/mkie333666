@@ -781,7 +781,9 @@ impl Network {
                 let mut cache = self.cache.write().await;
                 cache.markets.retain(|id, m| {
                     m.end > t - self.cfg.overlap_ms
-                        || open.get(id).is_some_and(|p| p.qty > ZERO)
+                        || open
+                            .iter()
+                            .any(|(k, p)| orders::pos_market(k) == id && p.qty > ZERO)
                         || pending_markets.contains(id)
                 });
                 let keys = cache.markets.keys().cloned().collect::<BTreeSet<_>>();

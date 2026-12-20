@@ -436,7 +436,7 @@ pub fn prune(c: &mut Connection, now_ms: i64) -> Result<PruneStats> {
             for (market, pos) in positions {
                 let qty = pos.get("qty").and_then(Value::as_str).unwrap_or("0");
                 if qty != "0" && qty != "0.0" {
-                    protected.insert(market.clone());
+                    protected.insert(crate::orders::pos_market(market).to_owned());
                 }
             }
         }

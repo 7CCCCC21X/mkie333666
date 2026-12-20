@@ -204,7 +204,7 @@ pub fn rounds(c: &Connection, market: Option<&str>) -> Result<Vec<Round>> {
     )?;
     let mut rows = q.query([market])?;
     let mut found: Vec<Scan> = vec![];
-    let mut at: HashMap<String, usize> = HashMap::new();
+    let mut at: HashMap<(String, String), usize> = HashMap::new();
     while let Some(r) = rows.next()? {
         let status: String = r.get(0)?;
         let Ok(i) = serde_json::from_str::<Intent>(r.get_ref(1)?.as_str()?) else {
@@ -212,7 +212,8 @@ pub fn rounds(c: &Connection, market: Option<&str>) -> Result<Vec<Round>> {
         };
         let open = matches!(status.as_str(), "PENDING" | "UNKNOWN");
         let f = &i.filled;
-        let n = match at.get(&i.market) {
+        let round_key = (i.market.clone(), i.leader.clone());
+        let n = match at.get(&round_key) {
             Some(n) => *n,
             // A round begins with an entry that filled or still waits for its result.
             None if i.side == Side::Buy && (open || f.qty > ZERO) => {
@@ -247,7 +248,7 @@ pub fn rounds(c: &Connection, market: Option<&str>) -> Result<Vec<Round>> {
                     sold_dir: [ZERO; 2],
                     entry: (ZERO, ZERO),
                 });
-                at.insert(i.market.clone(), found.len() - 1);
+                at.insert(round_key, found.len() - 1);
                 found.len() - 1
             }
             None => continue,
@@ -287,6 +288,10 @@ pub fn rounds(c: &Connection, market: Option<&str>) -> Result<Vec<Round>> {
             }
         }
     }
+    let mut market_round_counts: HashMap<String, usize> = HashMap::new();
+    for s in &found {
+        *market_round_counts.entry(s.x.market.clone()).or_insert(0) += 1;
+    }
     let (winners, metas, rebates) = if market.is_none() && found.len() > 1 {
         (
             Some(load_winners(c)?),
@@ -304,9 +309,51 @@ pub fn rounds(c: &Connection, market: Option<&str>) -> Result<Vec<Round>> {
         entry,
     } in found
     {
+        let indep_rebate_key = format!("{}#{}", x.market, x.leader);
+        let single_in_market = market_round_counts.get(&x.market).copied().unwrap_or(0) == 1;
         let rebate = match &rebates {
-            Some(map) => map.get(&x.market).cloned(),
-            None => db::get::<crate::orders::FeeRebateSummary>(c, &format!("rebate:{}", x.market))?,
+            Some(map) => {
+                if let Some(rb) = map.get(&indep_rebate_key) {
+                    Some(rb.clone())
+                } else if let Some(rb) = map.get(&x.market) {
+                    let owner_matches = single_in_market
+                        || db::get::<crate::orders::Position>(
+                            c,
+                            &format!("closed_pos:{}", x.market),
+                        )?
+                        .is_some_and(|p| p.leader == x.leader)
+                        || db::get::<crate::orders::Portfolio>(c, "portfolio")?
+                            .and_then(|pf| pf.positions.get(&x.market).cloned())
+                            .is_some_and(|p| p.leader == x.leader);
+                    owner_matches.then(|| rb.clone())
+                } else {
+                    None
+                }
+            }
+            None => match db::get::<crate::orders::FeeRebateSummary>(
+                c,
+                &format!("rebate:{indep_rebate_key}"),
+            )? {
+                Some(rb) => Some(rb),
+                None => match db::get::<crate::orders::FeeRebateSummary>(
+                    c,
+                    &format!("rebate:{}", x.market),
+                )? {
+                    Some(rb) => {
+                        let owner_matches = single_in_market
+                            || db::get::<crate::orders::Position>(
+                                c,
+                                &format!("closed_pos:{}", x.market),
+                            )?
+                            .is_some_and(|p| p.leader == x.leader)
+                            || db::get::<crate::orders::Portfolio>(c, "portfolio")?
+                                .and_then(|pf| pf.positions.get(&x.market).cloned())
+                                .is_some_and(|p| p.leader == x.leader);
+                        owner_matches.then_some(rb)
+                    }
+                    None => None,
+                },
+            },
         };
         let mut held = bought_net;
         if let Some(rb) = rebate {
@@ -761,7 +808,14 @@ fn is_routine_buy_skip(reason: &str) -> bool {
 fn is_routine_sell_skip(reason: &str) -> bool {
     matches!(
         reason,
-        "无对应策略仓位" | "仅观察" | "重复" | "空批次" | "历史补账" | "微额卖出累计" | "等待合并"
+        "无对应策略仓位"
+            | "该钱包已关闭跟卖"
+            | "仅观察"
+            | "重复"
+            | "空批次"
+            | "历史补账"
+            | "微额卖出累计"
+            | "等待合并"
     )
 }
 /// Maps market id -> latest freeze reason recorded in `alerts` during `[from, to)`.
@@ -819,6 +873,8 @@ fn short_skip_reason(raw: &str, cfg: &Config) -> String {
         "下单金额为 0" => "下单金额为 0".into(),
         "钱包连亏冷却中" => "连亏冷却中".into(),
         "单钱包日亏损已满" => "单钱包日亏损已满".into(),
+        "单钱包单场累计已满" => "单钱包单场累计已满".into(),
+        "该钱包已关闭跟卖" => "该钱包已关闭跟卖".into(),
         "目标双边持仓" => "目标同时持有涨和跌".into(),
         "等待期间目标已减仓" => "等待回落期间目标已卖出".into(),
         "集群去重或反手次数已满" => "本场已有仓或反手已满".into(),
@@ -1518,8 +1574,12 @@ fn now_lines(c: &Connection, cfg: &Config, t: i64) -> Result<Vec<String>> {
             short(b)
         ));
     }
-    if open.len() >= cfg.max_markets {
-        lines.push(format!("已在 {} 个市场持仓，名额已满", open.len()));
+    let open_markets: std::collections::HashSet<&str> = open
+        .iter()
+        .map(|(k, _)| crate::orders::pos_market(k))
+        .collect();
+    if open_markets.len() >= cfg.max_markets {
+        lines.push(format!("已在 {} 个市场持仓，名额已满", open_markets.len()));
     }
     // Unhealthy data sources currently flagged down.
     let mut down = vec![];
@@ -2204,11 +2264,11 @@ pub fn missed_page(
             "SELECT substr(key,10),value FROM kv WHERE key>'exit_gap:' AND key<'exit_gap;'",
         )?;
         for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-            let (market, raw) = row?;
+            let (pos_key, raw) = row?;
             let Ok(gap) = serde_json::from_str::<crate::engine::ExitGap>(&raw) else {
                 continue;
             };
-            let Some(pos) = pf_now.positions.get(&market).filter(|p| p.qty > ZERO) else {
+            let Some(pos) = pf_now.positions.get(&pos_key).filter(|p| p.qty > ZERO) else {
                 continue;
             };
             if filter.is_some_and(|a| pos.leader != a) {
@@ -2219,6 +2279,11 @@ pub fn missed_page(
             }) {
                 continue;
             }
+            let market = if gap.market.is_empty() {
+                crate::orders::pos_market(&pos_key).to_owned()
+            } else {
+                gap.market.clone()
+            };
             exit_gaps.push((market, pos.leader.clone(), gap));
         }
         exit_gaps.sort_by(|a, b| b.2.time.cmp(&a.2.time));
@@ -2545,16 +2610,49 @@ pub fn today(c: &Connection, t: i64) -> Result<String> {
 /// The review of a market that just settled, or None when the bot did not trade it.
 /// The name comes from the account's saved context: settling has no watchlist at hand.
 pub fn settled(c: &Connection, cfg: &Config, market: &str) -> Result<Option<String>> {
-    let Some(x) = rounds(c, Some(market))?.into_iter().next() else {
+    let list = rounds(c, Some(market))?;
+    if list.is_empty() {
         return Ok(None);
-    };
-    let name = crate::monitor::display_name(c, &x.leader)?;
-    let mut s = text(&x, &name);
-    if let Some(line) = exits(c, cfg, &x)? {
-        s.push('\n');
-        s.push_str(&line);
     }
-    Ok(Some(s))
+    if list.len() == 1 {
+        let x = &list[0];
+        let name = crate::monitor::display_name(c, &x.leader)?;
+        let mut s = text(x, &name);
+        if let Some(line) = exits(c, cfg, x)? {
+            s.push('\n');
+            s.push_str(&line);
+        }
+        return Ok(Some(s));
+    }
+    let mut parts = Vec::with_capacity(list.len());
+    let mut total_pnl: i128 = 0;
+    let mut total_cost = ZERO;
+    let mut all_settled = true;
+    for x in &list {
+        let name = crate::monitor::display_name(c, &x.leader)?;
+        let mut block = text(x, &name);
+        if let Some(line) = exits(c, cfg, x)? {
+            block.push('\n');
+            block.push_str(&line);
+        }
+        total_cost = total_cost.plus(x.cost)?;
+        match x.pnl() {
+            Some(p) => total_pnl += p,
+            None => all_settled = false,
+        }
+        parts.push(block);
+    }
+    let mut out = parts.join("\n\n");
+    if all_settled {
+        let _ = write!(
+            out,
+            "\n\n本场 {} 个钱包合并：共花 {} U，合计盈亏 {} U",
+            list.len(),
+            short(total_cost),
+            money(total_pnl)
+        );
+    }
+    Ok(Some(out))
 }
 
 /// Days the console lists.
@@ -3121,15 +3219,30 @@ pub fn wallet_page(
     let rules = crate::risk::wallet_rules(c)?;
     let rule = rules.get(addr);
     let streaks = crate::risk::StreakState::load(c, t)?;
-    let eff_order = match rule.and_then(|r| r.fixed) {
-        Some(f) if f > risk.max_order => {
-            format!("每单 {} U（受全局单笔上限限制）", short(risk.max_order))
+    let eff_max_order = rule
+        .and_then(|r| r.max_order)
+        .map(|v| v.min(risk.max_order))
+        .unwrap_or(risk.max_order);
+    let eff_order = match (rule.and_then(|r| r.ratio), rule.and_then(|r| r.fixed)) {
+        (Some(r), _) if r > ZERO => {
+            format!("按比例 ×{r}（上限 {} U，独立）", short(eff_max_order))
         }
-        Some(f) => format!("每单 {} U（独立）", short(f)),
-        None if risk.ratio > ZERO => {
-            format!("按比例 ×{}（上限 {} U）", risk.ratio, short(risk.max_order))
+        (_, Some(f)) if f > eff_max_order => {
+            let cap_who = if rule
+                .and_then(|r| r.max_order)
+                .is_some_and(|m| m < risk.max_order)
+            {
+                "单钱包单笔上限"
+            } else {
+                "全局单笔上限"
+            };
+            format!("每单 {} U（受{cap_who}限制）", short(eff_max_order))
         }
-        None => format!("每单 {} U（全局）", short(risk.fixed.min(risk.max_order))),
+        (_, Some(f)) => format!("每单 {} U（独立）", short(f)),
+        _ if risk.ratio > ZERO => {
+            format!("按比例 ×{}（上限 {} U）", risk.ratio, short(eff_max_order))
+        }
+        _ => format!("每单 {} U（全局）", short(risk.fixed.min(eff_max_order))),
     };
     let eff_price = rule
         .and_then(|r| r.max_price)
@@ -3186,9 +3299,27 @@ pub fn wallet_page(
     } else {
         "连亏冷却关闭".to_owned()
     };
+    let mut extra_rules: Vec<String> = vec![];
+    if let Some(mm) = rule.and_then(|r| r.max_market) {
+        extra_rules.push(format!("单场上限 {} U", short(mm.min(risk.max_market))));
+    }
+    if let Some(ch) = rule.and_then(|r| r.chase) {
+        extra_rules.push(format!("追价 {}", price(ch)));
+    }
+    if rule.and_then(|r| r.follow_sell) == Some(false) {
+        extra_rules.push("不跟卖".into());
+    }
+    if rule.and_then(|r| r.allow_reversal) == Some(false) {
+        extra_rules.push("不反手".into());
+    }
+    let extra_suffix = if extra_rules.is_empty() {
+        String::new()
+    } else {
+        format!(" · {}", extra_rules.join(" · "))
+    };
     writeln!(
         s,
-        "生效风控：{eff_order} · 最高买价 {} · {streak_desc}\n当日额度：{loss_line}",
+        "生效风控：{eff_order} · 最高买价 {} · {streak_desc}{extra_suffix}\n当日额度：{loss_line}",
         price(eff_price)
     )
     .ok();
@@ -3759,8 +3890,8 @@ pub fn quality_report(c: &Connection, cfg: &Config, w: &Watchlist, _t: i64) -> R
     let mut wallet_slip: HashMap<String, (f64, usize)> = HashMap::new();
     let mut wallet_fee: HashMap<String, u128> = HashMap::new();
     let mut wallet_intents: HashMap<String, (usize, usize)> = HashMap::new(); // (submitted, filled_any)
-    let mut market_entry_limit: HashMap<String, Amount> = HashMap::new();
-    let mut market_fee_wei: HashMap<String, u128> = HashMap::new();
+    let mut market_entry_limit: HashMap<(String, String), Amount> = HashMap::new();
+    let mut market_fee_wei: HashMap<(String, String), u128> = HashMap::new();
     {
         let mut q = c.prepare_cached("SELECT status,data FROM intents ORDER BY rowid")?;
         let mut rows = q.query([])?;
@@ -3778,7 +3909,7 @@ pub fn quality_report(c: &Connection, cfg: &Config, w: &Watchlist, _t: i64) -> R
             wi.0 += 1;
             if i.side == Side::Buy {
                 market_entry_limit
-                    .entry(i.market.clone())
+                    .entry((i.market.clone(), i.leader.clone()))
                     .or_insert(i.limit);
             }
             let filled_any = i.filled.qty > ZERO;
@@ -3792,7 +3923,9 @@ pub fn quality_report(c: &Connection, cfg: &Config, w: &Watchlist, _t: i64) -> R
                 let fee_u = intent_fee_usdt_wei(&i);
                 exec.fee_wei = exec.fee_wei.saturating_add(fee_u);
                 *wallet_fee.entry(i.leader.clone()).or_default() += fee_u;
-                *market_fee_wei.entry(i.market.clone()).or_default() += fee_u;
+                *market_fee_wei
+                    .entry((i.market.clone(), i.leader.clone()))
+                    .or_default() += fee_u;
                 if let Ok(avg) = i.filled.cash.ratio(ONE, i.filled.qty) {
                     let slip = signed_slippage_cents(i.side, i.vwap, avg);
                     exec.slip_sum_cents += slip;
@@ -3834,6 +3967,7 @@ pub fn quality_report(c: &Connection, cfg: &Config, w: &Watchlist, _t: i64) -> R
                 | "空批次"
                 | "无对应持仓"
                 | "无对应策略仓位"
+                | "该钱包已关闭跟卖"
         )
     };
     {
@@ -3901,7 +4035,10 @@ pub fn quality_report(c: &Connection, cfg: &Config, w: &Watchlist, _t: i64) -> R
         by_delay.entry(delay_bucket(r.delay_ms)).or_default().add(r);
         by_chase.entry(chase_bucket(slip_c)).or_default().add(r);
 
-        let fee_u_wei = market_fee_wei.get(&r.market).copied().unwrap_or(0);
+        let fee_u_wei = market_fee_wei
+            .get(&(r.market.clone(), r.leader.clone()))
+            .copied()
+            .unwrap_or(0);
         let my_pnl = r.pnl().filter(|_| !r.open);
         let target_pnl = target_wallets
             .get(&r.leader)
@@ -3950,7 +4087,10 @@ pub fn quality_report(c: &Connection, cfg: &Config, w: &Watchlist, _t: i64) -> R
             "dir": r.dir.cn(),
             "target_time_bjt": r.first_ms.or(r.start).map(bjt),
             "target_price_cents": amount_to_cents(r.leader_price),
-            "order_limit_cents": market_entry_limit.get(&r.market).copied().map(amount_to_cents),
+            "order_limit_cents": market_entry_limit
+                .get(&(r.market.clone(), r.leader.clone()))
+                .copied()
+                .map(amount_to_cents),
             "fill_price_cents": r.price.map(amount_to_cents),
             "amount_u": short(r.cost),
             "shares": short(r.bought),

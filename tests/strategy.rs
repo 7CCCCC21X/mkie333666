@@ -1581,8 +1581,7 @@ fn consecutive_loss_protection_wallet_rules_and_granular_skip_notes() -> Result<
             fixed: Some(a("3")),
             max_price: Some(a("0.7")),
             daily_loss: Some(a("6")),
-            loss_streak: None,
-            cooldown_mins: None,
+            ..Default::default()
         }),
         s.t,
     )?;

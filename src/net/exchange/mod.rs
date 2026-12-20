@@ -238,27 +238,38 @@ impl Exchange {
             {
                 return Ok(false);
             }
-            // Enforce per-wallet daily loss cap with the exact same `max_fee` hold (R07/Q06).
-            if let Some(cap) = crate::risk::wallet_rules(c)?
-                .get(&i.leader)
-                .and_then(|r| r.daily_loss)
-            {
-                let streaks = crate::risk::StreakState::load(c, ob.now)?;
-                let today_loss = streaks
-                    .wallet_daily_loss
-                    .get(&i.leader)
-                    .copied()
-                    .unwrap_or(ZERO);
-                let (_, _, pending_by_wallet) = crate::orders::pending_buy_exposure_all(c)?;
-                let pending_w = pending_by_wallet.get(&i.leader).copied().unwrap_or(ZERO);
-                let wallet_open_risk = portfolio
-                    .positions
-                    .values()
-                    .filter(|p| p.qty >= crate::protocol::MIN_SHARES && p.leader == i.leader)
-                    .try_fold(ZERO, |acc, p| acc.plus(p.worst_round_loss()))?
-                    .plus(pending_w)?;
-                if today_loss.plus(wallet_open_risk)?.plus(required_cash)? > cap {
-                    return Ok(false);
+            // Enforce per-wallet max_market and daily_loss caps with the exact same `max_fee` hold (R07/Q06).
+            let rules = crate::risk::wallet_rules(c)?;
+            if let Some(rule) = rules.get(&i.leader) {
+                if let Some(cap) = rule.max_market {
+                    let spent = portfolio
+                        .position_for(c, &i.market, &i.leader)?
+                        .map_or(ZERO, |(_, p)| p.spent);
+                    let pending_mw = crate::orders::pending_buy_exposure_for_market_wallet(
+                        c, &i.market, &i.leader,
+                    )?;
+                    if spent.plus(pending_mw)?.plus(required_cash)? > cap {
+                        return Ok(false);
+                    }
+                }
+                if let Some(cap) = rule.daily_loss {
+                    let streaks = crate::risk::StreakState::load(c, ob.now)?;
+                    let today_loss = streaks
+                        .wallet_daily_loss
+                        .get(&i.leader)
+                        .copied()
+                        .unwrap_or(ZERO);
+                    let (_, _, pending_by_wallet) = crate::orders::pending_buy_exposure_all(c)?;
+                    let pending_w = pending_by_wallet.get(&i.leader).copied().unwrap_or(ZERO);
+                    let wallet_open_risk = portfolio
+                        .positions
+                        .values()
+                        .filter(|p| p.qty >= crate::protocol::MIN_SHARES && p.leader == i.leader)
+                        .try_fold(ZERO, |acc, p| acc.plus(p.worst_round_loss()))?
+                        .plus(pending_w)?;
+                    if today_loss.plus(wallet_open_risk)?.plus(required_cash)? > cap {
+                        return Ok(false);
+                    }
                 }
             }
             i.fee_hold = max_fee;
@@ -273,11 +284,17 @@ impl Exchange {
             } else {
                 state.down
             };
-            let Some(pos) = portfolio.positions.get(&i.market) else {
+            let Some((_, pos)) = portfolio.find_open_for(&i.market, &i.leader) else {
                 return Ok(false);
             };
+            let (tot_u, tot_d) = portfolio.market_dir_totals(&i.market);
+            let need_all = if i.dir == crate::protocol::Direction::U {
+                tot_u
+            } else {
+                tot_d
+            };
             if !state.can_sell
-                || available < pos.qty
+                || available < need_all
                 || pos.qty < plan.amount
                 || pos.dir != i.dir
                 || pos.leader != i.leader

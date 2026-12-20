@@ -112,6 +112,55 @@ impl SizingMode {
     }
 }
 
+/// Maximum distinct confirming wallets in Quorum mode.
+pub const MOST_CONFIRMATIONS: usize = 10;
+
+/// How multiple followed target wallets interact within the same market.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CopyMode {
+    /// Default: first followed wallet to fill locks the market; other wallets are ignored until settlement.
+    #[default]
+    SingleLeader,
+    /// Multi-address independent mode: each followed wallet holds its own sub-position, exit, reversal, PnL, and rules.
+    Independent,
+    /// Multi-address same-direction quorum mode: requires `effective_confirmations()` (>= 2) wallets on the same side.
+    Quorum,
+}
+impl CopyMode {
+    pub fn is_default(&self) -> bool {
+        *self == Self::SingleLeader
+    }
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::SingleLeader => "single_leader",
+            Self::Independent => "independent",
+            Self::Quorum => "quorum",
+        }
+    }
+    pub fn cn(&self) -> &'static str {
+        match self {
+            Self::SingleLeader => "单地址优先（先到先跟）",
+            Self::Independent => "多地址独立（各买各卖）",
+            Self::Quorum => "多地址同向确认",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "single" | "single_leader" | "first" | "单地址" | "单地址优先" | "先到先跟" => {
+                Some(Self::SingleLeader)
+            }
+            "independent" | "multi" | "indep" | "独立" | "多地址" | "多地址独立" => {
+                Some(Self::Independent)
+            }
+            "quorum" | "confirm" | "同向" | "同向确认" | "多地址同向确认" => {
+                Some(Self::Quorum)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Formats a decimal ratio (e.g. `0.1` -> `"10%"`, `0.025` -> `"2.5%"`, `0.149999999999999999` -> `"15%"`).
 pub fn format_pct(ratio: Amount) -> String {
     let step = ONE.0 / 10_000;
@@ -181,14 +230,29 @@ pub struct Risk {
     /// Orderbook-triggered limit-wait window in ms when a real-time BUY misses solely on ask > limit / depth (0 = off, max 2000).
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub limit_wait_ms: u32,
+    /// Multi-wallet conflict/position mode within the same market (default: `single_leader`).
+    #[serde(default, skip_serializing_if = "CopyMode::is_default")]
+    pub copy_mode: CopyMode,
+    /// Optional override for distinct same-direction confirming wallets (used in `quorum` mode, 2..=10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmations: Option<usize>,
 }
 
 /// Optional per-wallet independent risk overrides. Unset fields inherit global limits.
+/// Per-wallet monetary caps can only tighten global limits; global wallet/market/daily caps always apply.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WalletRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fixed: Option<Amount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ratio: Option<Amount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_order: Option<Amount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_market: Option<Amount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chase: Option<Amount>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_price: Option<Amount>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -197,22 +261,65 @@ pub struct WalletRule {
     pub loss_streak: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cooldown_mins: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_sell: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_reversal: Option<bool>,
 }
 impl WalletRule {
     pub fn is_empty(&self) -> bool {
         self.fixed.is_none()
+            && self.ratio.is_none()
+            && self.max_order.is_none()
+            && self.max_market.is_none()
+            && self.chase.is_none()
             && self.max_price.is_none()
             && self.daily_loss.is_none()
             && self.loss_streak.is_none()
             && self.cooldown_mins.is_none()
+            && self.follow_sell.is_none()
+            && self.allow_reversal.is_none()
     }
     pub fn problems(&self) -> Vec<String> {
         let most = Amount(MOST * ONE.0);
         let mut p = vec![];
+        if self.fixed.is_some() && self.ratio.is_some() {
+            p.push("单钱包不能同时设置固定金额和跟单比例，请二选一".into());
+        }
         if let Some(v) = self.fixed
             && (v == ZERO || v > most)
         {
             p.push(format!("单钱包每单金额必须在 0 到 {MOST} U 之间"));
+        }
+        if let Some(v) = self.ratio
+            && (v == ZERO || v > ONE)
+        {
+            p.push("单钱包跟单比例必须在 0 到 1 之间（例如 0.1 表示 10%）".into());
+        }
+        if let Some(v) = self.max_order
+            && (v == ZERO || v > most)
+        {
+            p.push(format!("单钱包单笔上限必须在 0 到 {MOST} U 之间"));
+        }
+        if let Some(v) = self.max_market
+            && (v == ZERO || v > most)
+        {
+            p.push(format!("单钱包单场累计上限必须在 0 到 {MOST} U 之间"));
+        }
+        if let (Some(mo), Some(mm)) = (self.max_order, self.max_market)
+            && mo > mm
+        {
+            p.push("单钱包单笔上限不能超过单钱包单场累计上限".into());
+        }
+        if let (Some(f), Some(mo)) = (self.fixed, self.max_order)
+            && f > mo
+        {
+            p.push("单钱包固定金额不能超过单钱包单笔上限".into());
+        }
+        if let Some(v) = self.chase
+            && v > ONE
+        {
+            p.push("单钱包允许追价必须在 0 到 1 之间（例如 0.01）".into());
         }
         if let Some(v) = self.max_price
             && (v == ZERO || v > ONE)
@@ -240,8 +347,20 @@ impl WalletRule {
     }
     pub fn describe(&self) -> String {
         let mut parts = vec![];
+        if let Some(v) = self.ratio {
+            parts.push(format!("比例 {}", format_pct(v)));
+        }
         if let Some(v) = self.fixed {
             parts.push(format!("每单 {} U", short(v)));
+        }
+        if let Some(v) = self.max_order {
+            parts.push(format!("单笔上限 {} U", short(v)));
+        }
+        if let Some(v) = self.max_market {
+            parts.push(format!("单场上限 {} U", short(v)));
+        }
+        if let Some(v) = self.chase {
+            parts.push(format!("追价 +{v}"));
         }
         if let Some(v) = self.max_price {
             parts.push(format!("最高买价 {v}"));
@@ -258,6 +377,12 @@ impl WalletRule {
         }
         if let Some(v) = self.cooldown_mins {
             parts.push(format!("冷却 {v} 分钟"));
+        }
+        if let Some(v) = self.follow_sell {
+            parts.push(if v { "跟卖开" } else { "关闭跟卖" }.into());
+        }
+        if let Some(v) = self.allow_reversal {
+            parts.push(if v { "允许反手" } else { "禁止反手" }.into());
         }
         if parts.is_empty() {
             "沿用全局风控".into()
@@ -324,6 +449,8 @@ impl Risk {
             dynamic_shrink: false,
             min_fill_ratio: ZERO,
             limit_wait_ms: 0,
+            copy_mode: CopyMode::SingleLeader,
+            confirmations: None,
         }
     }
     pub fn apply(&self, cfg: &mut Config) {
@@ -343,6 +470,7 @@ impl Risk {
         if let Some(v) = self.max_price {
             cfg.max_price = v;
         }
+        cfg.confirmations = self.effective_confirmations(cfg);
     }
     pub fn effective_trigger(&self, cfg: &Config) -> Amount {
         self.trigger.unwrap_or(cfg.trigger)
@@ -353,6 +481,16 @@ impl Risk {
     pub fn effective_max_price(&self, cfg: &Config) -> Amount {
         self.max_price.unwrap_or(cfg.max_price)
     }
+    pub fn effective_confirmations(&self, cfg: &Config) -> usize {
+        match self.copy_mode {
+            CopyMode::Independent => 1,
+            CopyMode::Quorum => self
+                .confirmations
+                .unwrap_or(cfg.confirmations.max(2))
+                .max(2),
+            CopyMode::SingleLeader => self.confirmations.unwrap_or(cfg.confirmations).max(1),
+        }
+    }
     pub fn effective_min_fill_ratio(&self) -> Amount {
         if self.min_fill_ratio > ZERO {
             self.min_fill_ratio
@@ -362,10 +500,20 @@ impl Risk {
     }
     /// Effective absolute chase cap above `vwap`, bounded by optional `max_chase_pct * vwap`.
     pub fn effective_chase(&self, cfg: &Config, vwap: Amount) -> Result<Amount> {
+        self.effective_chase_for(cfg, vwap, None)
+    }
+    /// Like `effective_chase`, honoring an optional per-wallet absolute chase override.
+    pub fn effective_chase_for(
+        &self,
+        cfg: &Config,
+        vwap: Amount,
+        wallet_chase: Option<Amount>,
+    ) -> Result<Amount> {
+        let base = wallet_chase.unwrap_or(cfg.chase);
         if self.max_chase_pct > ZERO {
-            Ok(cfg.chase.min(vwap.cost(self.max_chase_pct)?))
+            Ok(base.min(vwap.cost(self.max_chase_pct)?))
         } else {
-            Ok(cfg.chase)
+            Ok(base)
         }
     }
     /// Compares two configured snapshots, ignoring deprecated `capital` in live mode
@@ -376,6 +524,7 @@ impl Risk {
             trigger: Some(r.effective_trigger(cfg)),
             window_ms: Some(r.effective_window_ms(cfg)),
             max_price: Some(r.effective_max_price(cfg)),
+            confirmations: Some(r.effective_confirmations(cfg)),
             min_fill_ratio: if !r.dynamic_shrink || r.min_fill_ratio == DEFAULT_MIN_FILL_RATIO {
                 ZERO
             } else {
@@ -415,7 +564,57 @@ impl Risk {
         available_cash: Amount,
         wallet_fixed: Option<Amount>,
     ) -> Result<(Amount, Option<Amount>, String)> {
-        let (raw_budget, share_cap, label) = if let Some(fixed) = wallet_fixed {
+        let rule = wallet_fixed.map(|f| WalletRule {
+            fixed: Some(f),
+            ..Default::default()
+        });
+        self.budget_for_wallet(
+            target_cash,
+            target_qty,
+            limit,
+            available_cash,
+            rule.as_ref(),
+        )
+    }
+    /// Like `budget_for`, honoring full per-wallet `ratio`, `fixed`, and `max_order` overrides
+    /// while always respecting the global `max_order` and `max_balance_pct` caps.
+    pub fn budget_for_wallet(
+        &self,
+        target_cash: Amount,
+        target_qty: Amount,
+        limit: Amount,
+        available_cash: Amount,
+        rule: Option<&WalletRule>,
+    ) -> Result<(Amount, Option<Amount>, String)> {
+        let wallet_ratio = rule.and_then(|r| r.ratio).filter(|&v| v > ZERO);
+        let wallet_fixed = rule.and_then(|r| r.fixed);
+        let eff_max_order = rule
+            .and_then(|r| r.max_order)
+            .map_or(self.max_order, |cap| cap.min(self.max_order));
+        let (raw_budget, share_cap, label) = if let Some(ratio) = wallet_ratio {
+            let pct = format_pct(ratio);
+            match self.sizing_mode {
+                SizingMode::TargetCash => (
+                    target_cash.cost(ratio)?,
+                    None,
+                    format!("单钱包按目标金额 {pct}"),
+                ),
+                SizingMode::TargetShares => {
+                    let cap_shares = target_qty.cost(ratio)?;
+                    let max_cash = cap_shares.ceil_ratio(limit, ONE)?;
+                    (
+                        max_cash,
+                        Some(cap_shares),
+                        format!("单钱包按目标份额 {pct}"),
+                    )
+                }
+                SizingMode::Balance => (
+                    available_cash.cost(ratio)?,
+                    None,
+                    format!("单钱包按可用余额 {pct}"),
+                ),
+            }
+        } else if let Some(fixed) = wallet_fixed {
             (fixed, None, format!("单钱包固定 {} U", short(fixed)))
         } else if self.ratio == ZERO {
             (self.fixed, None, format!("固定 {} U", short(self.fixed)))
@@ -439,7 +638,7 @@ impl Risk {
                 ),
             }
         };
-        let mut capped = raw_budget.min(self.max_order);
+        let mut capped = raw_budget.min(eff_max_order);
         if self.max_balance_pct > ZERO {
             let bal_cap = available_cash.cost(self.max_balance_pct)?;
             capped = capped.min(bal_cap);
@@ -568,6 +767,17 @@ impl Risk {
         if self.limit_wait_ms > MOST_LIMIT_WAIT_MS {
             p.push(format!("限价回落等待时长最多 {MOST_LIMIT_WAIT_MS} 毫秒"));
         }
+        if let Some(c) = self.confirmations {
+            if self.copy_mode == CopyMode::Quorum {
+                if !(2..=MOST_CONFIRMATIONS).contains(&c) {
+                    p.push(format!(
+                        "同向确认钱包数必须在 2 到 {MOST_CONFIRMATIONS} 个之间"
+                    ));
+                }
+            } else if c == 0 || c > MOST_CONFIRMATIONS {
+                p.push(format!("确认钱包数必须在 1 到 {MOST_CONFIRMATIONS} 个之间"));
+            }
+        }
         p
     }
     /// Whether `new` allows more money at risk anywhere.
@@ -578,7 +788,14 @@ impl Risk {
         let weaker_streak = |old: u32, cur: u32| old > 0 && (cur == 0 || cur > old);
         let weaker_cap = |old: Amount, cur: Amount| old > ZERO && (cur == ZERO || cur > old);
         let eff_cd = |m: u32| if m == 0 { 30 } else { m };
+        let looser_mode = (self.copy_mode != CopyMode::Independent
+            && new.copy_mode == CopyMode::Independent)
+            || (self.copy_mode == CopyMode::Quorum && new.copy_mode != CopyMode::Quorum)
+            || (self.copy_mode == CopyMode::Quorum
+                && new.copy_mode == CopyMode::Quorum
+                && new.confirmations.unwrap_or(2) < self.confirmations.unwrap_or(2));
         (!live && new.capital > self.capital)
+            || looser_mode
             || new.largest() > self.largest()
             || new.max_order > self.max_order
             || new.max_market > self.max_market
@@ -607,6 +824,7 @@ impl Risk {
             || new.effective_trigger(cfg) < self.effective_trigger(cfg)
             || new.effective_window_ms(cfg) > self.effective_window_ms(cfg)
             || new.effective_max_price(cfg) > self.effective_max_price(cfg)
+            || new.effective_confirmations(cfg) < self.effective_confirmations(cfg)
     }
     /// One line per change, old → new.
     pub fn changes(&self, new: &Self) -> Vec<String> {
@@ -780,6 +998,34 @@ impl Risk {
                 fmt_w(new.limit_wait_ms)
             ));
         }
+        let fmt_mode = |r: &Self| match r.copy_mode {
+            CopyMode::SingleLeader => {
+                let n = cfg.map_or_else(
+                    || r.confirmations.unwrap_or(1).max(1),
+                    |c| r.effective_confirmations(c),
+                );
+                if n > 1 {
+                    format!("{}（需 {n} 个钱包同向）", CopyMode::SingleLeader.cn())
+                } else {
+                    CopyMode::SingleLeader.cn().to_owned()
+                }
+            }
+            CopyMode::Independent => CopyMode::Independent.cn().to_owned(),
+            CopyMode::Quorum => {
+                let n = cfg.map_or_else(
+                    || r.confirmations.unwrap_or(2).max(2),
+                    |c| r.effective_confirmations(c),
+                );
+                format!("{}（需 {n} 个钱包）", CopyMode::Quorum.cn())
+            }
+        };
+        if fmt_mode(self) != fmt_mode(new) {
+            lines.push(format!(
+                "同场多钱包模式：{} → {}",
+                fmt_mode(self),
+                fmt_mode(new)
+            ));
+        }
         if self.max_loss_streak != new.max_loss_streak {
             let fmt_s = |n: u32| {
                 if n == 0 {
@@ -867,6 +1113,8 @@ pub fn next_start(c: &Connection, cfg: &Config) -> Result<Risk> {
             dynamic_shrink: current.dynamic_shrink,
             min_fill_ratio: current.min_fill_ratio,
             limit_wait_ms: current.limit_wait_ms,
+            copy_mode: current.copy_mode,
+            confirmations: current.confirmations,
             // Preserve unchanged strategy overrides when only money limits changed.
             trigger: current.trigger,
             window_ms: current.window_ms,
@@ -1020,6 +1268,19 @@ fn change_by(
     if !new.dynamic_shrink || new.min_fill_ratio == DEFAULT_MIN_FILL_RATIO {
         new.min_fill_ratio = ZERO;
     }
+    match new.copy_mode {
+        CopyMode::Independent => new.confirmations = None,
+        CopyMode::SingleLeader => {
+            if new.confirmations == Some(cfg.confirmations) {
+                new.confirmations = None;
+            }
+        }
+        CopyMode::Quorum => {
+            if new.confirmations.is_none() {
+                new.confirmations = Some(cfg.confirmations.max(2));
+            }
+        }
+    }
     let problems = new.problems_for(live);
     if !problems.is_empty() {
         bail!(Refused(problems.join("；")));
@@ -1120,9 +1381,8 @@ pub fn set_wallet_rule(
     Ok(msg)
 }
 
-/// Records one finished round's outcome (on settlement or full exit), updating global and
-/// per-wallet consecutive loss streaks, per-wallet daily loss, cooldowns, and auto-pause.
-pub fn record_round_result(
+/// Updates per-wallet consecutive loss streak, daily loss, and cooldown for one wallet's round.
+pub fn record_wallet_round_result(
     c: &Connection,
     cfg: &Config,
     leader: &str,
@@ -1138,7 +1398,6 @@ pub fn record_round_result(
     let rule = rules.get(leader);
     let mut state = StreakState::load(c, time)?;
     if credit >= cost {
-        state.global_losses = 0;
         state.wallet_losses.insert(leader.to_owned(), 0);
         // Keep an active cooldown deadline intact so a concurrent market settling flat/up
         // cannot prematurely lift a cooldown just triggered by a losing streak (ORD-08).
@@ -1151,7 +1410,6 @@ pub fn record_round_result(
         }
     } else {
         let loss_amt = cost.saturating_sub(credit);
-        state.global_losses = state.global_losses.saturating_add(1);
         let ws = state.wallet_losses.entry(leader.to_owned()).or_insert(0);
         *ws = ws.saturating_add(1);
         let w_streak = *ws;
@@ -1186,8 +1444,28 @@ pub fn record_round_result(
                 ),
             )?;
         }
+    }
+    state.save(c)
+}
 
-        // Global consecutive-loss auto-pause.
+/// Updates the global consecutive-loss streak and triggers auto-pause once per finished market/exit,
+/// independent of wallet address iteration order in multi-wallet independent mode.
+pub fn record_global_round_result(
+    c: &Connection,
+    cfg: &Config,
+    cost: Amount,
+    credit: Amount,
+    time: i64,
+) -> Result<()> {
+    if cost == ZERO {
+        return Ok(());
+    }
+    let risk = Risk::load(c, cfg)?;
+    let mut state = StreakState::load(c, time)?;
+    if credit >= cost {
+        state.global_losses = 0;
+    } else {
+        state.global_losses = state.global_losses.saturating_add(1);
         if risk.max_loss_streak > 0 && state.global_losses >= risk.max_loss_streak {
             db::pause(
                 c,
@@ -1200,6 +1478,23 @@ pub fn record_round_result(
         }
     }
     state.save(c)
+}
+
+/// Records one finished round's outcome (on settlement or full exit), updating global and
+/// per-wallet consecutive loss streaks, per-wallet daily loss, cooldowns, and auto-pause.
+pub fn record_round_result(
+    c: &Connection,
+    cfg: &Config,
+    leader: &str,
+    cost: Amount,
+    credit: Amount,
+    time: i64,
+) -> Result<()> {
+    if cost == ZERO {
+        return Ok(());
+    }
+    record_wallet_round_result(c, cfg, leader, cost, credit, time)?;
+    record_global_round_result(c, cfg, cost, credit, time)
 }
 
 /// Named after the audit row just written, which no other change shares, even within

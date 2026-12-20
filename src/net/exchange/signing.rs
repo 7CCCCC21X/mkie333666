@@ -358,7 +358,7 @@ impl Plan {
     ) -> Result<Self> {
         m.validate()?;
         ensure!(
-            m.id == i.market && m.valid_until >= time && (m.start..m.end).contains(&time),
+            m.id == i.market && m.valid_until >= time && (m.trade_open()..m.end).contains(&time),
             "场次无效"
         );
         let token = m

@@ -165,7 +165,17 @@ impl Engine {
     ) -> Result<()> {
         let key = format!("target:{id}:{wallet}");
         if let Some(mut p) = db::get::<Target>(c, &key)? {
-            if p.last.is_some_and(|(block, _)| block > height) {
+            if let Some((block, _)) = p.last
+                && block > height
+            {
+                // Target has unconfirmed WS fills slightly ahead of confirmed `head.height`.
+                // Never compare or overwrite `p` against an older block, yet keep an already-
+                // established verification fresh while chain sync lag is healthy (<= 16 blocks)
+                // so continuous rapid trading cannot expire `verified:{id}:{wallet}`.
+                let vkey = format!("verified:{id}:{wallet}");
+                if block.saturating_sub(height) <= 16 && db::get::<i64>(c, &vkey)?.is_some() {
+                    db::put(c, &vkey, &observed)?;
+                }
                 return Ok(());
             }
             if [p.up, p.down] != pair {
@@ -829,12 +839,13 @@ impl Engine {
         if f.side == Side::Sell && !follows {
             return Ok(Decision::skip("无对应策略仓位"));
         }
+        let open_from = m.trade_open();
         if m.asset != cfg.asset
             || m.seconds != cfg.seconds
             || m.end.checked_sub(m.start) != Some(cfg.seconds * 1000)
-            || f.time < m.start
+            || f.time < open_from
             || f.time >= m.end
-            || time < m.start
+            || time < open_from
             || time >= m.end
             || m.valid_until < time
             || db::get::<Direction>(c, &format!("winner:{}", m.id))?.is_some()

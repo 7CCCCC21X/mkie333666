@@ -454,6 +454,7 @@ impl Network {
                 return Err(e);
             }
         };
+        let mut added = false;
         for (m, _) in &rounds.markets {
             let mut cache = self.cache.write().await;
             if let Some(prev) = cache.markets.get(&m.id) {
@@ -466,7 +467,11 @@ impl Network {
                 );
             } else {
                 cache.install(m.clone())?;
+                added = true;
             }
+        }
+        if added {
+            self.market_wake.notify_waiters();
         }
         match rounds.missing(&self.cfg, t) {
             None => Ok(()),
@@ -1138,7 +1143,7 @@ impl Network {
             .db
             .run(move |c| db::get::<i64>(c, &lookup))
             .await?
-            .unwrap_or_else(|| market.map_or(started, |m| m.start))
+            .unwrap_or_else(|| market.map_or(started, |m| m.start.min(started)))
             - self.cfg.overlap_ms;
         let mut seen = BTreeSet::new();
         let mut query = vec![(field_name, id.clone()), ("first", "100".to_string())];
@@ -1293,15 +1298,10 @@ impl Network {
         loop {
             let t = now();
             let mut state = Ok(());
-            // Pre-warm REST cursor up to 30 s before round start so the opening seconds of a
-            // new 5-minute market never fall back to history backfill.
-            for m in self
-                .relevant(t)
-                .await
-                .iter()
-                .filter(|m| m.start <= t + 30_000)
-            {
-                if let Err(e) = self.scan(Some(m), None).await {
+            // Reconcile every relevant round (current and open upcoming round) as soon as
+            // Predict opens its orderbook so pre-round trades never hit `REST对账过期`.
+            for m in self.relevant(t).await {
+                if let Err(e) = self.scan(Some(&m), None).await {
                     state = Err(format!("市场 {}：{e:#}", m.id));
                     self.invalidate(&m.id).await?;
                 }
@@ -1310,7 +1310,10 @@ impl Network {
             self.db
                 .atomic(move |c| matches::check_due(c, now()))
                 .await?;
-            sleep(Duration::from_millis(self.cfg.rest_ms)).await
+            tokio::select! {
+                _ = self.market_wake.notified() => {}
+                _ = sleep(Duration::from_millis(self.cfg.rest_ms)) => {}
+            }
         }
     }
     pub async fn signer_loop(&self) -> Result<()> {

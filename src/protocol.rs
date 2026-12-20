@@ -271,6 +271,11 @@ impl Market {
     pub fn leftover(&self) -> Amount {
         self.min_value
     }
+    /// Earliest timestamp at which Predict.fun opens the next round's orderbook for pre-round
+    /// trading (one round period before `start`, matching `discover` and `Network::relevant`).
+    pub fn trade_open(&self) -> i64 {
+        self.start.saturating_sub(self.seconds * 1000)
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Fill {

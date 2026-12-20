@@ -1950,3 +1950,70 @@ fn instant_follow_copies_immediately_without_window_threshold_and_respects_ratio
     assert_eq!(s.apply(small2)?, "未首次跨线");
     Ok(())
 }
+
+#[test]
+fn pre_round_trading_and_continuous_burst_verification() -> Result<()> {
+    let mut s = Sim::new()?;
+    let w0 = s.w.accounts[0].address.clone();
+    // 1. Before `trade_open()` (`start - 300s`): strictly refused as out-of-window.
+    s.t = s.m.trade_open() - 1;
+    s.b.time = s.t;
+    s.m.valid_until = s.t + 10_000;
+    assert_eq!(s.apply(s.f(1, 0, D, Buy, "1000"))?, "市场不符或不可交易");
+    assert_eq!(s.count()?, 0);
+
+    // 2. Three minutes before `start` (`start - 180s`, venue already open): copies in real time!
+    s.t = s.m.start - 180_000;
+    s.b.time = s.t;
+    s.m.valid_until = s.t + 10_000;
+    assert_eq!(s.apply(s.f(2, 0, D, Buy, "1000"))?, "BUY");
+    assert_eq!(s.count()?, 1);
+
+    // 3. `verify_target` during continuous provisional WS fills:
+    //    - Never forges initial verification if `verified` was never established.
+    let mut s = Sim::new()?;
+    let m2 = "burst-m".to_owned();
+    s.m.id = m2.clone();
+    s.t = s.m.start + 10_000;
+    s.b.time = s.t;
+    s.m.valid_until = s.t + 60_000;
+    let mut f_init = s.f(3, 0, U, Buy, "1000");
+    f_init.block = 20;
+    assert_eq!(s.apply(f_init)?, "BUY");
+    Engine::verify_target(&s.c, &m2, &w0, 18, [ZERO, ZERO], s.t + 5_000)?;
+    assert_eq!(
+        db::get::<i64>(&s.c, &format!("verified:{m2}:{w0}"))?,
+        None,
+        "must not forge first verification while provisional fill is ahead of head"
+    );
+    //    - Once verified at height >= 20, subsequent rapid fills at block 24 keep `verified`
+    //      fresh while `lag <= 16` without overwriting `p.up` or locking the market.
+    Engine::verify_target(&s.c, &m2, &w0, 20, [a("1000"), ZERO], s.t + 6_000)?;
+    assert_eq!(
+        db::get::<i64>(&s.c, &format!("verified:{m2}:{w0}"))?,
+        Some(s.t + 6_000)
+    );
+    let mut f_burst = s.f(4, 0, U, Buy, "1000");
+    f_burst.block = 24;
+    let _ = s.apply(f_burst)?;
+    Engine::verify_target(&s.c, &m2, &w0, 21, [a("1000"), ZERO], s.t + 40_000)?;
+    assert_eq!(
+        db::get::<i64>(&s.c, &format!("verified:{m2}:{w0}"))?,
+        Some(s.t + 40_000),
+        "healthy confirmation lag (3 blocks) must keep verified fresh during continuous bursts"
+    );
+    assert_eq!(Engine::target_qty(&s.c, &m2, &w0, U)?, Some(a("2000")));
+    assert!(!db::flag(&s.c, &format!("lock:{m2}"))?);
+
+    //    - If sync stalls severely (`lag > 16`), `verified` must NOT be refreshed.
+    let mut f_far = s.f(5, 0, U, Buy, "1000");
+    f_far.block = 50;
+    let _ = s.apply(f_far)?;
+    Engine::verify_target(&s.c, &m2, &w0, 22, [a("1000"), ZERO], s.t + 90_000)?;
+    assert_eq!(
+        db::get::<i64>(&s.c, &format!("verified:{m2}:{w0}"))?,
+        Some(s.t + 40_000),
+        "severe chain sync lag (> 16 blocks) must let verified expire"
+    );
+    Ok(())
+}

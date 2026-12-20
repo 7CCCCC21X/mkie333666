@@ -3598,3 +3598,99 @@ async fn historical_last_bet_backfill_and_predict_absence_probe() -> Result<()> 
     assert_eq!(muted_hits.load(SeqCst), 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn upcoming_open_round_is_verified_and_reconciled_three_minutes_before_start() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let mut m = market()?;
+    let t = now();
+    // Exact reproduction of an upcoming 5-minute round whose orderbook Predict already opened
+    // 3 minutes before its official `start` (e.g., 20:52 trading the 20:55-21:00 round).
+    m.start = t + 180_000;
+    m.end = m.start + 300_000;
+    m.valid_until = t + 30_000;
+    let trader = w.accounts[0].address.clone();
+    let trader_clone = trader.clone();
+    let eth_calls = Arc::new(AtomicU64::new(0));
+    let calls = eth_calls.clone();
+    let mock = Mock::start(move |line, v| {
+        if line.starts_with("GET ") && line.contains("/v1/orders/matches") {
+            return (
+                200,
+                json!({
+                    "data": [{
+                        "id": 7701,
+                        "marketId": 77,
+                        "executedAt": t - 2_000,
+                        "transactionHash": keccak("pre-round-tx"),
+                        "taker": {
+                            "signer": trader_clone,
+                            "quoteType": "Bid",
+                            "outcome": "Down",
+                            "amount": "100",
+                            "hash": keccak("pre-round-ord"),
+                            "price": "0.50",
+                            "fee": "0"
+                        },
+                        "makers": []
+                    }]
+                }),
+            );
+        }
+        match v["method"].as_str().unwrap_or_default() {
+            "eth_call" => {
+                calls.fetch_add(1, SeqCst);
+                let n = 13 * 2;
+                rpc(json!(format!(
+                    "0x{:064x}{:064x}{}",
+                    32,
+                    n,
+                    "0".repeat(n * 64)
+                )))
+            }
+            "eth_getBlockByNumber" => rpc(block(10, t)),
+            _ => rpc(json!("0x38")),
+        }
+    })
+    .await?;
+
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("preround.sqlite");
+    let net = Network::new(
+        &path,
+        cfg,
+        w,
+        ReadClients::local(mock.url.clone(), local_ws().await?.1)?,
+        vec![m.clone()],
+    )?;
+    let c = db::open(&path)?;
+    db::put(
+        &c,
+        "head",
+        &Head {
+            height: 10,
+            hash: keccak("10"),
+            time: t,
+        },
+    )?;
+
+    // 1. `positions_once` verifies target share balances 3 minutes before `m.start`.
+    net.positions_once().await?;
+    assert_eq!(eth_calls.load(SeqCst), 1);
+    assert!(
+        db::get::<i64>(&c, &format!("verified:77:{trader}"))?.is_some(),
+        "upcoming open round must be verified 3 minutes before start"
+    );
+
+    // 2. `scan(Some(&m), None)` reconciles pre-start REST matches (executed before `m.start`)
+    //    and populates `cursor:marketId:77`.
+    net.scan(Some(&m), None).await?;
+    assert!(db::get::<i64>(&c, "cursor:marketId:77")?.is_some());
+    assert_eq!(
+        c.query_row("SELECT rest_qty FROM totals WHERE market='77'", [], |r| {
+            r.get::<_, String>(0)
+        })?,
+        "100"
+    );
+    Ok(())
+}

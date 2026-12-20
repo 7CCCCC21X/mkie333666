@@ -120,13 +120,13 @@ impl Network {
         let t = now();
         let cache = self.cache.read().await;
         let accounts = cache.targets.iter().cloned().collect::<Vec<_>>();
-        // Pre-warm upcoming rounds up to 30 s before their start so the first seconds of a
-        // new round already have confirmed target share balances and never fall back to history.
+        // Verify target share balances as soon as Predict opens the upcoming round's orderbook
+        // (matching `Network::relevant`) so pre-round trades never fall back to `目标持仓待核验`.
         // Only blocks before a market's end: after end, winning shares settle out without fills.
         let markets = cache
             .markets
             .values()
-            .filter(|m| m.start <= t + 30_000 && m.end > head.time)
+            .filter(|m| m.trade_open() <= t && m.end > head.time)
             .cloned()
             .collect::<Vec<_>>();
         drop(cache);
@@ -173,7 +173,10 @@ impl Network {
                 Ok(()) => {
                     failures = 0;
                     self.health("持仓核对", true).await?;
-                    sleep(Duration::from_millis(self.cfg.review_ms)).await;
+                    tokio::select! {
+                        _ = self.market_wake.notified() => {}
+                        _ = sleep(Duration::from_millis(self.cfg.review_ms)) => {}
+                    }
                 }
                 Err(e) => {
                     self.health_of("持仓核对", Err(format!("{e:#}"))).await?;

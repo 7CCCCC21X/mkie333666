@@ -464,7 +464,7 @@ impl Exchange {
         let mut terms = j.submission.market.clone();
         // valid_until is not serialized. Only fresh venue state may extend it.
         terms.valid_until = m.valid_until;
-        if m != &terms || t > m.valid_until || !(m.start..m.end).contains(&t) {
+        if m != &terms || t > m.valid_until || !(m.trade_open()..m.end).contains(&t) {
             return false;
         }
         let Some(book) = cache.books.get(&m.id) else {

@@ -2,7 +2,7 @@
 use super::{
     Exchange, State, Submission,
     signing::size_step,
-    venue::{CancelOutcome, NotSent},
+    venue::{CancelOutcome, NotSent, VenueHttpError},
 };
 use crate::{
     config::{Config, PREDICT_EXCHANGE},
@@ -166,6 +166,14 @@ fn claim_all(c: &Connection, cfg: &Config, time: i64) -> Result<Vec<Job>> {
         {
             orders::reconcile(c, cfg, &hash, Status::Cancelled, Receipt::default(), time)?;
             Intent::update_meta(c, &hash, Some("VOID_BEFORE_SEND".into()), None, None, None)?;
+            Intent::update_lifecycle(
+                c,
+                &hash,
+                None,
+                Some("VOID_BEFORE_SEND".into()),
+                Some("保护状态变化或信号已过期，提交前已作废".into()),
+                Some("PREFLIGHT".into()),
+            )?;
             let leader = crate::monitor::display_name(c, &intent.leader)?;
             let action = if p.buy { "未买上，" } else { "" };
             db::pause(
@@ -457,6 +465,15 @@ impl Exchange {
             .await
     }
     async fn unknown(&self, net: &Network, h: &str) -> Result<()> {
+        self.unknown_with_error(net, h, None, None).await
+    }
+    async fn unknown_with_error(
+        &self,
+        net: &Network,
+        h: &str,
+        error_code: Option<String>,
+        error_message: Option<String>,
+    ) -> Result<()> {
         let key = h.to_owned();
         let cfg = net.cfg.clone();
         net.db
@@ -464,6 +481,9 @@ impl Exchange {
                 let i = Intent::by_hash(c, &key)?.context("缺少未决订单")?;
                 if i.status == Status::Pending {
                     orders::reconcile(c, &cfg, &key, Status::Unknown, i.filled, now())?;
+                }
+                if error_code.is_some() || error_message.is_some() {
+                    Intent::update_lifecycle(c, &key, None, error_code, error_message, None)?;
                 }
                 Ok(())
             })
@@ -577,6 +597,14 @@ impl Exchange {
                         None,
                         None,
                     )?;
+                    Intent::update_lifecycle(
+                        c,
+                        &hash,
+                        None,
+                        Some("VOID_BEFORE_SEND".into()),
+                        Some("签名前保护检查未通过，未提交订单".into()),
+                        Some("PREFLIGHT".into()),
+                    )?;
                     db::pause(c, &hash, "签名前保护检查未通过，未提交订单")?;
                     return Ok(false);
                 }
@@ -626,17 +654,41 @@ impl Exchange {
             eprintln!("记录下单耗时或锁定期失败（订单已送达，继续核对）：{e:#}");
         }
         if let Err(e) = &result {
-            match e.downcast_ref::<NotSent>() {
-                Some(why) => self.not_sent(net, &j.hash, why.0).await?,
-                None => self.unknown(net, &j.hash).await?,
+            if let Some(why) = e.downcast_ref::<NotSent>() {
+                self.not_sent(net, &j.hash, why).await?;
+            } else if let Some(he) = e.downcast_ref::<VenueHttpError>() {
+                self.unknown_with_error(
+                    net,
+                    &j.hash,
+                    he.error_code.clone(),
+                    he.error_message.clone(),
+                )
+                .await?;
+            } else {
+                self.unknown_with_error(
+                    net,
+                    &j.hash,
+                    Some("UNCONFIRMED_SUBMIT".into()),
+                    Some("交易请求未确认，进入链上核对".into()),
+                )
+                .await?;
             }
         }
         result.map(|_| ())
     }
     /// Nothing of the order entered the matching engine, so the venue cannot hold or fill it.
-    async fn not_sent(&self, net: &Network, h: &str, why: &'static str) -> Result<()> {
+    async fn not_sent(&self, net: &Network, h: &str, why: &NotSent) -> Result<()> {
         let key = h.to_owned();
         let cfg = net.cfg.clone();
+        let reason = why.reason;
+        let err_code = why.error_code.clone();
+        let err_msg = why.error_message.clone();
+        let cancel_src = if err_code.is_some() {
+            "EXCHANGE_REJECT"
+        } else {
+            "PREFLIGHT"
+        }
+        .to_owned();
         net.db
             .atomic(move |c| {
                 let i = Intent::by_hash(c, &key)?.context("缺少未决订单")?;
@@ -646,10 +698,18 @@ impl Exchange {
                     Intent::update_meta(
                         c,
                         &key,
-                        Some(format!("NOT_SENT:{why}")),
+                        Some(format!("NOT_SENT:{reason}")),
                         None,
                         None,
                         None,
+                    )?;
+                    Intent::update_lifecycle(
+                        c,
+                        &key,
+                        None,
+                        err_code.clone(),
+                        err_msg.clone().or_else(|| Some(reason.to_owned())),
+                        Some(cancel_src),
                     )?;
                     let leader = crate::monitor::display_name(c, &i.leader)?;
                     let action = if i.side == Side::Buy {
@@ -657,11 +717,17 @@ impl Exchange {
                     } else {
                         ""
                     };
+                    let detail_suffix = match (&err_code, &err_msg) {
+                        (Some(code), Some(msg)) => format!(" [{code}: {msg}]"),
+                        (Some(code), None) => format!(" [{code}]"),
+                        (None, Some(msg)) => format!(" [{msg}]"),
+                        (None, None) => String::new(),
+                    };
                     db::pause(
                         c,
                         &key,
                         &format!(
-                            "市场 {} · 跟随 {leader} · {}{} · {action}订单未发出（{why}），已作废",
+                            "市场 {} · 跟随 {leader} · {}{} · {action}订单未发出（{reason}{detail_suffix}），已作废",
                             i.market,
                             i.side.cn(),
                             i.dir.cn()
@@ -723,6 +789,16 @@ impl Exchange {
                     None,
                     Some((t - attempted_at).max(0)),
                 )?;
+                if r.qty == ZERO {
+                    Intent::update_lifecycle(
+                        c,
+                        &hash,
+                        None,
+                        Some("UNANSWERED_EXPIRED".into()),
+                        Some("交易所查不到此订单，签名过期且链上零成交".into()),
+                        Some("TIMEOUT".into()),
+                    )?;
+                }
                 db::put(c, "funds_ready", &false)?;
                 if current.side == Side::Sell
                     && missed_exit(final_status, current.requested, expected.amount)
@@ -905,6 +981,19 @@ impl Exchange {
         } else {
             None
         };
+        let raw_state_for_meta = state.clone();
+        let cancel_source_for_meta = if matches!(
+            result,
+            Status::Cancelled | Status::Failed | Status::PartialCancelled
+        ) {
+            Some(if cancel_requested_now && state == "CANCELLED" {
+                "BOT".to_owned()
+            } else {
+                "EXCHANGE".to_owned()
+            })
+        } else {
+            None
+        };
         let expected = job.submission.plan.clone();
         // `Market.valid_until` is intentionally skipped on serialization; use the live cached
         // market terms (and verify unchanged terms) so a paused/mutated market can never re-quote.
@@ -923,7 +1012,7 @@ impl Exchange {
             })
         };
         let requote_ctx = job.submission.requote.clone();
-        let (terminal, requote_queued) = net.db.atomic(move |c|{
+        let (terminal, shadow_rq_recorded) = net.db.atomic(move |c|{
             let current=Intent::by_hash(c,&hash)?.context("订单丢失")?;
             let status=if current.status==Status::Unknown && result==Status::Pending{Status::Unknown}else{result};
             if status==current.status && r==current.filled{return Ok((false,false))}
@@ -934,12 +1023,22 @@ impl Exchange {
                 let venue_ms = first_terminal_ms.map(|ft| (ft - sent).max(0));
                 c.execute("UPDATE decisions SET fill_us=max(0,?-coalesce(submit_us,0)) WHERE intent=?",params![total_ms*1000,hash])?;
                 Intent::update_meta(c, &hash, terminal_code.clone(), None, venue_ms, Some(total_ms))?;
+                Intent::update_lifecycle(
+                    c,
+                    &hash,
+                    Some(raw_state_for_meta.clone()),
+                    None,
+                    None,
+                    cancel_source_for_meta.clone(),
+                )?;
                 db::put(c,"funds_ready",&false)?;
                 if current.side==Side::Sell && missed_exit(status,current.requested,expected.amount){
                     db::pause(c,&format!("dust:{hash}"),"退出没有全部成交，已暂停开仓，请核对剩余持仓")?;
                 }
             }
-            let mut queued_rq = false;
+            // P0 Item 11: live mode NEVER auto-resubmits zero-fill orders; opt-in `requote_on_zero_fill`
+            // runs strictly as an isolated read-only shadow experiment (`kv["shadow_requotes"]`).
+            let mut shadow_rq = false;
             if status == Status::Cancelled
                 && r.qty == ZERO
                 && expected.buy
@@ -949,15 +1048,16 @@ impl Exchange {
                 && let Some(code) = terminal_code.as_deref()
                 && matches!(code, "EXPIRED" | "CANCELLED")
             {
-                queued_rq = crate::engine::enqueue_zero_fill_requote(
+                shadow_rq = crate::engine::record_shadow_zero_fill_requote(
                     c,
                     &cfg,
                     live_market,
                     &rq.fill,
+                    &hash,
                     rq.total_cash,
                     rq.total_qty,
                     rq.vwap,
-                    rq.observed_ms,
+                    current.limit,
                     t,
                     code,
                 )?;
@@ -1050,8 +1150,8 @@ impl Exchange {
                         )
                     })
                     .unwrap_or_default();
-                let rq_part = if queued_rq {
-                    "\n已入队安全重报评估（原信号仍有效，最多重报 1 次）"
+                let rq_part = if shadow_rq {
+                    "\n已记入零成交影子重报实验（仅只读评估盘口，实盘不会自动重发订单）"
                 } else {
                     ""
                 };
@@ -1065,10 +1165,10 @@ impl Exchange {
             db::emit(c,&format!("receipt:{hash}:{status:?}:{}",r.qty.0),"本人订单核对",t,
                 &format!("市场 {} · 跟随 {leader} · {}{} · {label}\n订单 {hash}\n本次 {delta} 份，累计 {} 份，{} U，费用 {} {fee_unit}{detail_line}\n{}",
                     current.market,current.side.cn(),current.dir.cn(),r.qty,r.cash,r.fee_asset,portfolio.summary()))?;
-            Ok((!matches!(status,Status::Pending|Status::Unknown), queued_rq))
+            Ok((!matches!(status,Status::Pending|Status::Unknown), shadow_rq))
         }).await?;
-        if requote_queued {
-            net.engine.mark_waits_dirty();
+        if shadow_rq_recorded {
+            net.engine.mark_shadow_requotes_dirty();
         }
         if terminal {
             // Opening waits for a wallet check after every order. Check now, not in 3 s.

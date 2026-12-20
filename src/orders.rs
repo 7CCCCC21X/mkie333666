@@ -190,11 +190,21 @@ pub struct Position {
     /// Number of same-direction add-ons executed on the current open leg (reset on reversal/close/settlement).
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub adds: u32,
+    /// Timestamp (ms) of the latest filled BUY on the active leg (used by `add_min_interval_ms`).
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub last_buy_ms: i64,
+    /// Target BUY order hashes already copied on the active leg (prevents one split target order
+    /// matching multiple makers from triggering duplicate add-ons).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub buy_order_hashes: Vec<String>,
 }
 fn is_zero_amount(a: &Amount) -> bool {
     *a == ZERO
 }
 fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+fn is_zero_i64(v: &i64) -> bool {
     *v == 0
 }
 fn is_zero_u32(v: &u32) -> bool {
@@ -314,8 +324,8 @@ pub fn terminal_reason_cn(reason: Option<&str>, status: Status, buy: bool) -> St
         _ => match status {
             Status::Filled => "已成交".into(),
             Status::PartialCancelled => "部分成交，其余已撤".into(),
-            Status::Cancelled if buy => "未买上（已作废）".into(),
-            Status::Cancelled => "未成交（已作废）".into(),
+            Status::Cancelled if buy => "未买上（零成交，具体原因待核实）".into(),
+            Status::Cancelled => "未成交（零成交，具体原因待核实）".into(),
             Status::Failed if buy => "未买上（失败）".into(),
             Status::Failed => "失败".into(),
             Status::Pending => "待成交".into(),
@@ -549,6 +559,30 @@ pub fn pending_buy_exposure_all(c: &Connection) -> Result<PendingBuyExposure> {
 pub fn pending_buy_exposure(c: &Connection) -> Result<(Amount, BTreeMap<String, Amount>)> {
     let (total, by_market, _) = pending_buy_exposure_all(c)?;
     Ok((total, by_market))
+}
+
+/// Splits unresolved (`PENDING` / `UNKNOWN`) BUY reservations into `(principal_hold, max_fee_hold)`
+/// so Overview / Telegram / Check can show principal and Predict v2 fee holds separately.
+pub fn pending_buy_breakdown(c: &Connection) -> Result<(Amount, Amount)> {
+    let mut principal = ZERO;
+    let mut fee_hold = ZERO;
+    let mut q =
+        c.prepare_cached("SELECT data FROM intents WHERE status IN ('UNKNOWN','PENDING')")?;
+    for row in q.query_map([], |r| r.get::<_, String>(0))? {
+        let Ok(i) = serde_json::from_str::<Intent>(&row?) else {
+            continue;
+        };
+        if i.side == Side::Buy {
+            let rem_p = i.requested.saturating_sub(i.filled.cash);
+            principal = principal.plus(rem_p)?;
+            if i.fee_in_cash {
+                let cap_fee = i.fee_hold.max(i.expected.fee);
+                let rem_f = cap_fee.saturating_sub(i.filled.fee_asset);
+                fee_hold = fee_hold.plus(rem_f)?;
+            }
+        }
+    }
+    Ok((principal, fee_hold))
 }
 
 /// Sums USDT capital reserved by unresolved (`PENDING` / `UNKNOWN`) BUY intents for one `(market, wallet)`.
@@ -1184,6 +1218,21 @@ pub struct Intent {
     /// Stage timing breakdown (ms) separating HTTP submit from venue matching & chain confirmation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exec_timing: Option<ExecTiming>,
+    /// Source target order hash (`Fill.hash`) used to deduplicate split-order add-ons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_order_hash: Option<String>,
+    /// Raw venue status string returned on lookup (`OPEN`, `FILLED`, `EXPIRED`, `CANCELLED`, `INVALIDATED`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_venue_status: Option<String>,
+    /// Sanitized exchange HTTP/application error code (secrets stripped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    /// Sanitized human-readable exchange/local error message (bounded, secrets stripped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    /// Cancellation/void originator (`EXCHANGE`, `BOT`, `PREFLIGHT`, `TIMEOUT`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_source: Option<String>,
 }
 impl Intent {
     pub fn plan(
@@ -1226,6 +1275,11 @@ impl Intent {
             terminal_reason: None,
             submit_book: None,
             exec_timing: None,
+            source_order_hash: (!f.hash.is_empty()).then(|| f.hash.clone()),
+            raw_venue_status: None,
+            error_code: None,
+            error_message: None,
+            cancel_source: None,
         }
     }
     /// Atomically updates non-accounting telemetry/terminal metadata on an existing intent row.
@@ -1254,6 +1308,35 @@ impl Intent {
             if let Some(v) = confirm_ms {
                 timing.confirm_ms = Some(v);
             }
+        }
+        c.prepare_cached("UPDATE intents SET data=? WHERE hash=?")?
+            .execute(params![serde_json::to_string(&intent)?, hash])?;
+        Ok(())
+    }
+    /// Atomically persists sanitized venue lifecycle diagnostics (`raw_venue_status`,
+    /// `error_code`, `error_message`, `cancel_source`) on an existing intent row.
+    pub fn update_lifecycle(
+        c: &Connection,
+        hash: &str,
+        raw_venue_status: Option<String>,
+        error_code: Option<String>,
+        error_message: Option<String>,
+        cancel_source: Option<String>,
+    ) -> Result<()> {
+        let Some(mut intent) = Self::by_hash(c, hash)? else {
+            return Ok(());
+        };
+        if raw_venue_status.is_some() {
+            intent.raw_venue_status = raw_venue_status;
+        }
+        if error_code.is_some() {
+            intent.error_code = error_code;
+        }
+        if error_message.is_some() {
+            intent.error_message = error_message;
+        }
+        if cancel_source.is_some() {
+            intent.cancel_source = cancel_source;
         }
         c.prepare_cached("UPDATE intents SET data=? WHERE hash=?")?
             .execute(params![serde_json::to_string(&intent)?, hash])?;
@@ -1479,6 +1562,8 @@ pub fn reconcile(
                         rebate_checked_height: 0,
                         pre_buy_shares: ZERO,
                         adds: 0,
+                        last_buy_ms: 0,
+                        buy_order_hashes: Vec::new(),
                     });
                 ensure!(p.leader == intent.leader, "跟随账号不匹配");
                 if prev.qty == ZERO {
@@ -1501,6 +1586,8 @@ pub fn reconcile(
                         p.buy_proof_height = 0;
                         p.rebate_checked_height = 0;
                         p.pre_buy_shares = intent.pre_buy_shares;
+                        p.last_buy_ms = 0;
+                        p.buy_order_hashes.clear();
                     }
                 }
                 if other_same_dir_open {
@@ -1511,6 +1598,17 @@ pub fn reconcile(
                 p.basis = p.basis.plus(total_cash)?;
                 p.spent = p.spent.plus(total_cash)?;
                 p.leg_cost = p.leg_cost.plus(total_cash)?;
+                p.last_buy_ms = p.last_buy_ms.max(time);
+                if let Some(ref sh) = intent.source_order_hash
+                    && !sh.is_empty()
+                    && !p
+                        .buy_order_hashes
+                        .iter()
+                        .any(|h| h.eq_ignore_ascii_case(sh))
+                    && p.buy_order_hashes.len() < 64
+                {
+                    p.buy_order_hashes.push(sh.clone());
+                }
                 if !intent.fee_in_cash && fee > ZERO {
                     p.buy_fee_shares = p.buy_fee_shares.plus(fee)?;
                     let bh =
@@ -1633,6 +1731,8 @@ pub fn reconcile(
             pos.rebate_checked_height = 0;
             pos.pre_buy_shares = ZERO;
             pos.adds = 0;
+            pos.last_buy_ms = 0;
+            pos.buy_order_hashes.clear();
             c.execute(
                 "DELETE FROM kv WHERE key IN (?1,?2)",
                 params![
@@ -1915,6 +2015,8 @@ pub fn settle(
                 pos.rebate_checked_height = 0;
                 pos.pre_buy_shares = ZERO;
                 pos.adds = 0;
+                pos.last_buy_ms = 0;
+                pos.buy_order_hashes.clear();
                 total_basis = total_basis.plus(basis)?;
                 total_paid = total_paid.plus(paid)?;
                 if round_cost > ZERO {

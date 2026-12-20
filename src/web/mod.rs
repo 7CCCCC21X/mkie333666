@@ -363,6 +363,7 @@ pub struct App {
     review_cache: Mutex<Option<ReviewCache>>,
     perf_cache: Mutex<Option<PerfCache>>,
     quality_cache: Mutex<Option<PerfCache>>,
+    db_health_cache: Mutex<Option<(i64, Value)>>,
 }
 impl App {
     pub fn new(
@@ -399,6 +400,7 @@ impl App {
             review_cache: Mutex::new(None),
             perf_cache: Mutex::new(None),
             quality_cache: Mutex::new(None),
+            db_health_cache: Mutex::new(None),
         }))
     }
     fn clear_caches(&self) {
@@ -412,6 +414,10 @@ impl App {
             .unwrap_or_else(PoisonError::into_inner) = None;
         *self
             .quality_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        *self
+            .db_health_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
     }
@@ -629,7 +635,28 @@ impl App {
                             computed
                         }
                     };
-                    report::overview_with(&c, &app.cfg, &app.w, Some(perf))
+                    let db_health = {
+                        let guard = app
+                            .db_health_cache
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        guard
+                            .as_ref()
+                            .filter(|(b, _)| *b == bucket)
+                            .map(|(_, v)| v.clone())
+                    };
+                    let db_health = match db_health {
+                        Some(v) => v,
+                        None => {
+                            let computed = db::health_stats(&c, t)?;
+                            *app.db_health_cache
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner) =
+                                Some((bucket, computed.clone()));
+                            computed
+                        }
+                    };
+                    report::overview_with_cached(&c, &app.cfg, &app.w, Some(perf), Some(db_health))
                 }
                 View::Positions => report::positions(&c, &app.cfg, &app.w),
                 View::Decisions => report::decisions(&c, &app.w, DECISIONS),
@@ -1033,11 +1060,18 @@ impl App {
                         ));
                     }
                 }
-                if change.limits.requote_on_zero_fill && change.limits.limit_wait_ms == 0 {
-                    notes.push(
-                        "零成交安全重报需要同时开启“限价回落短等”（例如 250–1000 毫秒）才会实际触发重报"
-                            .into(),
-                    );
+                if change.limits.requote_on_zero_fill {
+                    if self.live {
+                        notes.push(
+                            "实盘模式下零成交重报仅作为只读影子实验记录（不会自动提交实盘订单或占用资金）"
+                                .into(),
+                        );
+                    } else if change.limits.limit_wait_ms == 0 {
+                        notes.push(
+                            "模拟模式下零成交重报需要同时开启“限价回落短等”（例如 250–1000 毫秒）才会实际触发"
+                                .into(),
+                        );
+                    }
                 }
                 let unit = change.limits.largest();
                 let cash_losses = available

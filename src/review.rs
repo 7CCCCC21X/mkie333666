@@ -990,6 +990,23 @@ fn missed_side(
                 meta_parts.push(tp.join(" · "));
             }
         }
+        if let Some(ref src) = i.cancel_source
+            && !src.is_empty()
+        {
+            meta_parts.push(format!("来源 {src}"));
+        }
+        if let Some(ref code) = i.error_code
+            && !code.is_empty()
+        {
+            match i.error_message.as_deref().filter(|m| !m.is_empty()) {
+                Some(msg) => meta_parts.push(format!("错误 {code}：{msg}")),
+                None => meta_parts.push(format!("错误 {code}")),
+            }
+        } else if let Some(ref msg) = i.error_message
+            && !msg.is_empty()
+        {
+            meta_parts.push(format!("详情：{msg}"));
+        }
         let detail = (!meta_parts.is_empty()).then(|| meta_parts.join("｜"));
         let dir = i.dir.to_string();
         let key: Key = (
@@ -2525,11 +2542,28 @@ pub fn missed_page(
                     let day_refs: Vec<&Round> =
                         day_rounds.iter().filter(|r| r.day() == Some(day)).collect();
                     let by_m = summarize_missed_by_market(&missed_buys, &day_refs);
+                    let (buckets, _) =
+                        compute_missed_buckets_and_diags(c, from, to, &missed_buys, &by_m)?;
                     if !by_m.is_empty() {
                         write!(
                             s,
                             "\n\n【按市场漏单汇总（共 {} 场，新的在上）】",
                             by_m.len()
+                        )
+                        .ok();
+                        write!(
+                            s,
+                            "\n四桶汇总：整场未跟 {} 场 · 首错后成 {} 场 · 下单零成交 {} 笔 · 同向加仓拦截 {} 笔（风控拦截 {} 笔{}）",
+                            buckets.fully_missed_markets,
+                            buckets.first_missed_then_filled,
+                            buckets.ordered_zero_fill,
+                            buckets.same_dir_addon_blocked,
+                            buckets.risk_blocked,
+                            if buckets.precision_boundary_hits > 0 {
+                                format!("，1-wei 精度边界 {} 次", buckets.precision_boundary_hits)
+                            } else {
+                                String::new()
+                            },
                         )
                         .ok();
                         for row in by_m.iter().take(6) {
@@ -3589,15 +3623,14 @@ pub fn view(
         list.push(v);
     }
     list.reverse();
-    let missed_buys = missed(
-        c,
-        cfg,
-        day,
-        day_start(day),
-        day_start(day + 1).min(t.saturating_add(1)),
-    )?;
+    let day_from = day_start(day);
+    let day_to = day_start(day + 1).min(t.saturating_add(1));
+    let missed_buys = missed(c, cfg, day, day_from, day_to)?;
     let day_refs = of(day).collect::<Vec<_>>();
-    let missed_by_market: Vec<Value> = summarize_missed_by_market(&missed_buys, &day_refs)
+    let by_market_rows = summarize_missed_by_market(&missed_buys, &day_refs);
+    let (missed_buckets, granular_reasons) =
+        compute_missed_buckets_and_diags(c, day_from, day_to, &missed_buys, &by_market_rows)?;
+    let missed_by_market: Vec<Value> = by_market_rows
         .into_iter()
         .take(30)
         .map(|row| {
@@ -3634,11 +3667,7 @@ pub fn view(
             })
         })
         .collect::<Vec<_>>();
-    let e = events(
-        c,
-        day_start(day),
-        day_start(day + 1).min(t.saturating_add(1)),
-    )?;
+    let e = events(c, day_from, day_to)?;
     let skip = e.controls.len().saturating_sub(CONTROLS_SHOWN);
     let all_refs = all.iter().collect::<Vec<_>>();
     Ok(json!({
@@ -3651,6 +3680,8 @@ pub fn view(
         "missed": missed_rows,
         "missed_total": missed_total,
         "missed_by_market": missed_by_market,
+        "missed_summary_buckets": missed_buckets.json(),
+        "granular_reasons": granular_reasons.into_iter().map(|(code, cn, count)| json!({"code": code, "reason": cn, "count": count})).collect::<Vec<_>>(),
         "leaders": people(by_leader(of(day))),
         "overall": total.json(),
         "overall_leaders": people(by_leader(all.iter())),
@@ -3667,6 +3698,246 @@ pub fn view(
         "controls_total": e.controls.len(),
         "frozen": e.frozen.iter().map(|(why, n, at, market)| json!({"reason": why, "count": n, "last_ms": at, "market": market})).collect::<Vec<_>>(),
     }))
+}
+
+#[derive(Default)]
+struct MissedSummaryBuckets {
+    fully_missed_markets: usize,
+    first_missed_then_filled: usize,
+    ordered_zero_fill: usize,
+    same_dir_addon_blocked: usize,
+    risk_blocked: usize,
+    precision_boundary_hits: usize,
+}
+
+impl MissedSummaryBuckets {
+    fn json(&self) -> Value {
+        json!({
+            "fully_missed_markets": self.fully_missed_markets,
+            "first_missed_then_filled": self.first_missed_then_filled,
+            "ordered_zero_fill": self.ordered_zero_fill,
+            "same_dir_addon_blocked": self.same_dir_addon_blocked,
+            "risk_blocked": self.risk_blocked,
+            "precision_boundary_hits": self.precision_boundary_hits,
+        })
+    }
+}
+
+fn is_addon_cause(code: &str) -> bool {
+    matches!(
+        code,
+        "SAME_DIR_ADDON_DISABLED"
+            | "SAME_DIR_ADDON_CAP"
+            | "SPLIT_ORDER_HASH_DEDUP"
+            | "ADDON_MIN_INTERVAL"
+            | "ADDON_CUTOFF"
+            | "ADDON_COST_GUARD"
+    )
+}
+
+fn is_risk_cause(code: &str, raw_reason: &str) -> bool {
+    if !code.is_empty() {
+        return code.starts_with("RISK_")
+            || matches!(
+                code,
+                "WALLET_COOLDOWN"
+                    | "CASH_INSUFFICIENT"
+                    | "MAX_ORDER_CAP"
+                    | "MAX_MARKET_CAP"
+                    | "MAX_MARKETS_CAP"
+                    | "DAILY_LOSS_CAP"
+                    | "ZERO_BUDGET"
+                    | "WALLET_MARKET_CAP"
+                    | "WALLET_DAILY_CAP"
+                    | "DAILY_LOSS_LIMIT"
+                    | "WALLET_DAILY_LOSS"
+                    | "INSUFFICIENT_CASH"
+                    | "MAX_MARKETS"
+                    | "MARKET_CAP"
+                    | "ORDER_CAP"
+            );
+    }
+    matches!(
+        raw_reason,
+        "资金或风控限额"
+            | "钱包连亏冷却中"
+            | "余额不足"
+            | "钱包余额不足"
+            | "策略现金不足"
+            | "单笔金额超限"
+            | "单场累计已满"
+            | "同时持仓已满"
+            | "当日亏损额度不足"
+            | "单钱包日亏损已满"
+            | "单钱包单场累计已满"
+            | "跟单金额为 0"
+            | "超过余额比例上限"
+    )
+}
+
+type GranularReasonRow = (String, String, usize);
+
+/// Computes the 4-bucket missed summary + granular cause-code breakdown from `kv["diag:{id}"]`
+/// and `decisions` for a Beijing day window.
+fn compute_missed_buckets_and_diags(
+    c: &Connection,
+    from: i64,
+    to: i64,
+    missed_buys: &[Missed],
+    by_market: &[MarketMissSummary],
+) -> Result<(MissedSummaryBuckets, Vec<GranularReasonRow>)> {
+    let mut b = MissedSummaryBuckets::default();
+    for m in by_market {
+        if m.missed_total > 0 {
+            if m.filled_rounds == 0 {
+                b.fully_missed_markets += 1;
+            } else {
+                b.first_missed_then_filled += 1;
+            }
+        }
+    }
+    for x in missed_buys {
+        if x.kind == "order" {
+            b.ordered_zero_fill += x.count;
+        }
+    }
+    let mut counts: HashMap<(String, String), usize> = HashMap::new();
+    let mut q = c.prepare_cached(
+        "SELECT d.reason, n.detail, k.value
+         FROM decisions d
+         LEFT JOIN decision_notes n ON n.id = d.id
+         LEFT JOIN kv k ON k.key = 'diag:' || d.id
+         WHERE d.history = 0 AND d.side = 'BUY' AND d.intent IS NULL
+           AND d.observed_ms >= ? AND d.observed_ms < ?",
+    )?;
+    let mut rows = q.query([from, to])?;
+    while let Some(r) = rows.next()? {
+        let raw_reason: String = r.get(0)?;
+        let detail: Option<String> = r.get(1)?;
+        let diag_json: Option<String> = r.get(2)?;
+        let diag = diag_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<crate::engine::DecisionDiag>(s).ok());
+        if let Some(d) = diag {
+            if d.precision_boundary_hit {
+                b.precision_boundary_hits += 1;
+            }
+            if is_addon_cause(&d.cause_code) {
+                b.same_dir_addon_blocked += 1;
+            } else if is_risk_cause(&d.cause_code, &raw_reason) {
+                b.risk_blocked += 1;
+            }
+            *counts.entry((d.cause_code, d.cause_cn)).or_default() += 1;
+        } else if !is_routine_buy_skip(&raw_reason) {
+            if raw_reason == "集群去重或反手次数已满"
+                && detail.as_deref().is_some_and(|s| {
+                    s.contains("同方向") || s.contains("加仓") || s.contains("拆分")
+                })
+            {
+                b.same_dir_addon_blocked += 1;
+            } else if is_risk_cause("", &raw_reason) {
+                b.risk_blocked += 1;
+            }
+        }
+    }
+    let mut granular: Vec<(String, String, usize)> = counts
+        .into_iter()
+        .map(|((code, cn), n)| (code, cn, n))
+        .collect();
+    granular.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    Ok((b, granular))
+}
+
+/// Telegram `/pnl` focused PnL summary: today, 7d, all-time win rate, ROI, payoff ratio,
+/// max drawdown, current streak, and top wallets.
+pub fn pnl_page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<String> {
+    let ov = overview_summary(c, cfg, w, t)?;
+    let today = &ov["today"];
+    let overall = &ov["overall"];
+    let stats = &ov["stats"];
+    let mut s = String::from("收益与胜率概览\n");
+    let fmt_tally = |label: &str, v: &Value| -> String {
+        let rounds = v["rounds"].as_u64().unwrap_or(0);
+        if rounds == 0 {
+            return format!("【{label}】暂无下单场次");
+        }
+        let wins = v["wins"].as_u64().unwrap_or(0);
+        let losses = v["losses"].as_u64().unwrap_or(0);
+        let open = v["open"].as_u64().unwrap_or(0);
+        let pnl = v["pnl"].as_str().unwrap_or("0");
+        let cost = v["cost"].as_str().unwrap_or("0");
+        let wr = v["win_rate"]
+            .as_u64()
+            .map_or_else(|| "待结算".to_owned(), |r| format!("{r}%"));
+        let mut line = format!(
+            "【{label}】{rounds} 期，赢 {wins} 输 {losses}{}，胜率 {wr}，盈亏 {pnl} U（共花 {cost} U",
+            if open > 0 {
+                format!("（未结算 {open}）")
+            } else {
+                String::new()
+            }
+        );
+        if let Some(roi) = v["roi_pct"].as_f64() {
+            write!(line, "，ROI {}{roi:.1}%", if roi > 0.0 { "+" } else { "" }).ok();
+        }
+        line.push(')');
+        line
+    };
+    writeln!(s, "\n{}", fmt_tally("今天", today)).ok();
+    writeln!(s, "{}", fmt_tally("累计", overall)).ok();
+    let mut quality = vec![];
+    if let Some(w_avg) = overall["avg_win"].as_str() {
+        quality.push(format!("均赢 {w_avg} U"));
+    }
+    if let Some(l_avg) = overall["avg_loss"].as_str() {
+        quality.push(format!("均亏 {l_avg} U"));
+    }
+    if let Some(pr) = overall["payoff_ratio"].as_f64() {
+        quality.push(format!("盈亏比 {pr:.2}"));
+    }
+    if let Some(dd) = stats["max_drawdown"].as_str()
+        && dd != "0"
+    {
+        quality.push(format!("最大回撤 {dd} U"));
+    }
+    if let Some(st) = stats["current_streak"].as_i64()
+        && st != 0
+    {
+        quality.push(if st > 0 {
+            format!("当前连赢 {st} 期")
+        } else {
+            format!("当前连亏 {} 期", -st)
+        });
+    }
+    if !quality.is_empty() {
+        writeln!(s, "质量：{}", quality.join(" · ")).ok();
+    }
+    if let Some(unred) = ov["unredeemed"].as_str()
+        && unred != "0"
+    {
+        writeln!(s, "待兑付赢单：约 {unred} U").ok();
+    }
+    if let Some(rows) = ov["rankings"]["all"].as_array()
+        && !rows.is_empty()
+    {
+        s.push_str("\n【按跟单对象（前 5）】");
+        for row in rows.iter().take(5) {
+            let name = row["name"].as_str().unwrap_or("-");
+            let pnl = row["pnl"].as_str().unwrap_or("0");
+            let wins = row["wins"].as_u64().unwrap_or(0);
+            let losses = row["losses"].as_u64().unwrap_or(0);
+            let wr = row["win_rate"]
+                .as_u64()
+                .map_or_else(|| "待结算".to_owned(), |r| format!("{r}%"));
+            writeln!(
+                s,
+                "\n{name}：赢 {wins} 输 {losses}（胜率 {wr}），盈亏 {pnl} U"
+            )
+            .ok();
+        }
+    }
+    s.push_str("\n\n发 /review 看逐期复盘，/rank 看 24h/7d/全周期排行，/quality 看交易质量分析。");
+    Ok(s.trim_end().to_owned())
 }
 
 struct MarketMissSummary {

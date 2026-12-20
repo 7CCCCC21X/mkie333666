@@ -974,6 +974,11 @@ async fn claim_all_prioritizes_unsent_protective_sell_ahead_of_stale_unknown_ord
         terminal_reason: None,
         submit_book: None,
         exec_timing: None,
+        source_order_hash: None,
+        raw_venue_status: None,
+        error_code: None,
+        error_message: None,
+        cancel_source: None,
     };
     let sell_sub = Submission {
         plan: sell_plan,
@@ -1206,6 +1211,11 @@ async fn predict_v2_malformed_evidence_log_errors_without_advancing_checkpoint()
             terminal_reason: None,
             submit_book: None,
             exec_timing: None,
+            source_order_hash: None,
+            raw_venue_status: None,
+            error_code: None,
+            error_message: None,
+            cancel_source: None,
         },
         submission: Submission {
             plan,
@@ -1347,6 +1357,8 @@ async fn zero_fill_expired_records_terminal_reason_timing_and_enqueues_bounded_r
     assert_eq!(intent.status, Status::Cancelled);
     assert_eq!(intent.filled.qty, ZERO);
     assert_eq!(intent.terminal_reason.as_deref(), Some("EXPIRED"));
+    assert_eq!(intent.raw_venue_status.as_deref(), Some("EXPIRED"));
+    assert_eq!(intent.cancel_source.as_deref(), Some("EXCHANGE"));
     let sb = intent.submit_book.expect("pre-submit book snapshot stored");
     assert!(sb.best_price > ZERO && sb.depth_cash > ZERO);
     let et = intent.exec_timing.expect("stage timing stored");
@@ -1354,7 +1366,7 @@ async fn zero_fill_expired_records_terminal_reason_timing_and_enqueues_bounded_r
     assert!(et.venue_terminal_ms.is_some());
     assert!(et.confirm_ms.is_some());
 
-    // Alert distinguishes FOK expiry and notes requote queueing.
+    // Alert distinguishes FOK expiry and notes shadow-only experiment.
     let body: String = c.query_row(
         "SELECT body FROM alerts WHERE kind='本人订单核对' ORDER BY rowid DESC LIMIT 1",
         [],
@@ -1363,15 +1375,26 @@ async fn zero_fill_expired_records_terminal_reason_timing_and_enqueues_bounded_r
     assert!(body.contains("FOK/IOC 未匹配过期 EXPIRED"), "{body}");
     assert!(body.contains("提交前盘口"), "{body}");
     assert!(body.contains("耗时分解"), "{body}");
-    assert!(body.contains("已入队安全重报评估"), "{body}");
+    assert!(body.contains("零成交影子重报实验"), "{body}");
 
-    // Pending waits now holds the single bounded requote `#rq1`.
-    let rq_decision: String = c.query_row(
-        "SELECT reason FROM decisions WHERE id=?",
-        [format!("{}#rq1", intent.source)],
+    // Strict P0 Item 11 check: live mode NEVER creates real pending waits or `#rq1` orders!
+    assert!(
+        !t.net.engine.has_waits(),
+        "live mode must NOT queue real live requote wait"
+    );
+    assert!(t.net.engine.has_shadow_requotes());
+    let rq_intents: i64 = c.query_row(
+        "SELECT count(*) FROM intents WHERE source LIKE '%#rq1'",
+        [],
         |r| r.get(0),
     )?;
-    assert_eq!(rq_decision, "等待零成交重报");
-    assert!(t.net.engine.has_waits());
+    assert_eq!(
+        rq_intents, 0,
+        "live mode must NEVER create real #rq1 intents"
+    );
+    let shadows = crate::engine::load_shadow_requotes(&c)?;
+    assert_eq!(shadows.len(), 1);
+    assert_eq!(shadows[0].orig_hash, hash);
+    assert_eq!(shadows[0].final_status, "WATCHING");
     Ok(())
 }

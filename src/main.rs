@@ -184,10 +184,23 @@ async fn heartbeat(path: &Path, daily: Option<Daily>) -> Result<()> {
             last_prune = std::time::Instant::now();
             let con = con.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                if let Ok(mut c) = con.lock()
-                    && let Err(e) = db::prune(&mut c, now())
-                {
-                    eprintln!("历史快照定期清理失败（不影响交易）：{e:#}");
+                if let Ok(mut c) = con.lock() {
+                    let at = now();
+                    match db::prune(&mut c, at) {
+                        Ok(s) => {
+                            let _ = db::put(
+                                &c,
+                                "last_prune",
+                                &serde_json::json!({
+                                    "time_ms": at,
+                                    "books": s.books,
+                                    "market_frames": s.market_frames,
+                                    "raw_noise": s.raw_noise,
+                                }),
+                            );
+                        }
+                        Err(e) => eprintln!("历史快照定期清理失败（不影响交易）：{e:#}"),
+                    }
                 }
             })
             .await;

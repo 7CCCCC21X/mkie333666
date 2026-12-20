@@ -607,6 +607,8 @@
       : '未完成 ' + m.incomplete + '，失败 ' + m.failed;
 
     renderHedges('o-hedges', o.hedges || []);
+    renderCapitalBreakdown(o);
+    renderShadowRequotes(o);
 
     if (changed('overview-perf', perf)) {
       lastPerf = perf;
@@ -635,11 +637,87 @@
     put('risk-state', level === 'critical' ? chip('critical', '已到上限，新开仓会被拒绝')
       : level === 'warning' ? chip('warning', '接近上限') : chip('good', '额度充足'));
 
+    const capWarn = (o.capital_breakdown && Array.isArray(o.capital_breakdown.risk_warnings)) ? o.capital_breakdown.risk_warnings : [];
+    const warnBox = $('o-risk-warnings');
+    if (warnBox) {
+      if (capWarn.length) {
+        warnBox.hidden = false;
+        warnBox.replaceChildren(...capWarn.map((msg) => h('div', { class: 'warn-item', text: '⚠️ ' + msg })));
+      } else {
+        warnBox.hidden = true;
+        warnBox.replaceChildren();
+      }
+    }
+
     renderReasons(m);
     renderLatency(o);
     renderSources(o);
     renderRuntime(o);
     renderLimits(o);
+  }
+
+  function renderCapitalBreakdown(o) {
+    const card = $('o-capital-card');
+    if (!card) return;
+    const cb = o.capital_breakdown;
+    if (!cb || typeof cb !== 'object') {
+      card.hidden = true;
+      return;
+    }
+    card.hidden = false;
+    const subParts = [];
+    if (cb.daily_loss_to_cash_ratio !== null && cb.daily_loss_to_cash_ratio !== undefined) {
+      subParts.push('日亏上限/可用余额 = ' + num(cb.daily_loss_to_cash_ratio, 2) + ' 倍');
+    }
+    if (cb.cash_dirty) subParts.push('成交同步中');
+    $('o-capital-sub').textContent = subParts.join(' · ') || '与 Telegram /balance 同源口径';
+    const unreal = cb.unrealized_pnl !== null && cb.unrealized_pnl !== undefined
+      ? signed(cb.unrealized_pnl) + (cb.unrealized_stale ? '（盘口超 60 秒）' : '')
+      : '—（' + (cb.unrealized_note || '缺少最新买盘报价') + '）';
+    const holdText = Number(cb.pending_buy_hold || 0) > 0
+      ? usd(cb.pending_buy_hold) + '（本金 ' + usd(cb.pending_buy_principal) + ' + 费率预占 ' + usd(cb.max_fee_hold) + '）'
+      : '0 U';
+    kv('o-capital-detail', [
+      ['确认余额', usd(cb.confirmed_cash)],
+      ['在途买入预占', holdText],
+      ['真实可用余额', h('strong', { text: usd(cb.available_cash) })],
+      ['当前持仓成本', usd(cb.open_position_cost)],
+      ['待兑付赢单', Number(cb.unredeemed_payout || 0) > 0 ? usd(cb.unredeemed_payout) : '0 U'],
+      ['未实现盈亏', unreal],
+      ['今日 / 累计已实现', (cb.realized_pnl_today != null ? signed(cb.realized_pnl_today) : '—') + ' / ' + (cb.realized_pnl_total != null ? signed(cb.realized_pnl_total) : '—')],
+      ['下一单最高可执行', h('strong', { text: usd(cb.next_executable_buy) })],
+    ]);
+  }
+
+  function renderShadowRequotes(o) {
+    const card = $('o-shadow-card');
+    if (!card) return;
+    const list = Array.isArray(o.shadow_requotes) ? o.shadow_requotes : [];
+    if (!list.length) {
+      card.hidden = true;
+      return;
+    }
+    card.hidden = false;
+    const wouldFill = list.filter((x) => x.final_status === 'WOULD_FILL').length;
+    const expired = list.filter((x) => x.final_status === 'EXPIRED' || x.final_status === 'CANCELLED').length;
+    const watching = list.filter((x) => x.final_status === 'WATCHING').length;
+    $('o-shadow-sub').textContent = '共 ' + list.length + ' 条：假设可成 ' + wouldFill + ' · 观察中 ' + watching + ' · 超窗未成 ' + expired;
+    put('o-shadow-table', table([
+      { label: '记录时间', cell: (r) => when(r.started_ms) },
+      { label: '市场', cell: (r) => r.market },
+      { label: '方向', cell: (r) => '买' + (DIR[r.dir] || r.dir) },
+      {
+        label: '影子结论',
+        cell: (r) => {
+          if (r.final_status === 'WOULD_FILL') return chip('good', '假设可成交');
+          if (r.final_status === 'EXPIRED' || r.final_status === 'CANCELLED') return chip('neutral', '超窗未满足');
+          return chip('warning', '观察中');
+        },
+      },
+      { label: '限价', num: true, cell: (r) => num(r.limit, 4) },
+      { label: '最优卖一', num: true, cell: (r) => (r.best_seen_ask ? num(r.best_seen_ask, 4) : '—') },
+      { label: '说明', wrap: true, cell: (r) => r.note || r.venue_reason || '—' },
+    ], [...list].reverse().slice(0, 20)));
   }
 
   function hedgeLeadersList(list) {
@@ -759,6 +837,37 @@
       items.push(h('li', { class: 'muted', text: o.feed === 'network' ? '数据源尚未报告状态' : '离线模式，没有连接外部数据源' }));
     }
     put('sources', ...items);
+
+    const panel = $('locks-panel');
+    const lm = o.locked_markets;
+    if (panel && lm && lm.counts && lm.counts.total > 0) {
+      panel.hidden = false;
+      const c = lm.counts;
+      $('locks-summary').textContent = '冻结市场四分类（共 ' + num(c.total, 0) + ' 个：在途单 ' + num(c.pending_orders, 0)
+        + ' · 持仓 ' + num(c.held_positions, 0) + ' · 当前拦截 ' + num(c.active_blocking, 0)
+        + ' · 已结束历史 ' + num(c.ended_historical, 0) + '）';
+      const buckets = [
+        ['有在途订单（最高优先级）', lm.pending_orders || [], 'critical'],
+        ['有未结清持仓', lm.held_positions || [], 'serious'],
+        ['当前交易中拦截新单', lm.active_blocking || [], 'warning'],
+        ['已结束历史市场（不影响新市场）', lm.ended_historical || [], 'neutral'],
+      ];
+      const nodes = [];
+      for (const [title, list, tone] of buckets) {
+        if (!list.length) continue;
+        nodes.push(h('div', { class: 'locks-bucket' },
+          h('h3', null, chip(tone, title + ' · ' + list.length)),
+          table([
+            { label: '市场', cell: (r) => r.market },
+            { label: '冻结原因', wrap: true, cell: (r) => r.reason || '原因未记录' },
+            { label: '时间', cell: (r) => (r.locked_ms ? when(r.locked_ms) : '—') },
+            { label: '处理建议', wrap: true, cell: (r) => r.advice || '—' },
+          ], list)));
+      }
+      put('locks-body', ...nodes);
+    } else if (panel) {
+      panel.hidden = true;
+    }
   }
 
   function delivery(d) {
@@ -784,6 +893,18 @@
     if (o.live) {
       pairs.push(['执行钱包', address(o.executor)]);
       pairs.push(['钱包与资金', (o.wallet_ready ? '钱包已就绪' : '钱包未就绪') + '，' + (o.funds_ready ? '资金已就绪' : '资金未就绪')]);
+    }
+    if (o.db_health && typeof o.db_health === 'object') {
+      const dh = o.db_health;
+      const mb = ((dh.size_bytes || 0) / (1024 * 1024)).toFixed(2);
+      const freeMb = ((dh.free_bytes || 0) / (1024 * 1024)).toFixed(2);
+      const tb = dh.tables || {};
+      const gr = dh.growth || {};
+      pairs.push(['SQLite 体积', mb + ' MB（空闲页 ' + freeMb + ' MB，模式 ' + (dh.journal_mode || '—') + '，快照保留 ' + (dh.retention_days || 7) + ' 天）']);
+      pairs.push(['核心表行数', '决策 ' + num(tb.decisions, 0) + ' · 订单 ' + num(tb.intents, 0) + ' · 盘口 ' + num(tb.books, 0) + ' · 原始 ' + num(tb.raw, 0) + ' · 诊断 ' + num(tb.diag_kv, 0)]);
+      pairs.push(['24h 写入增量', '盘口 +' + num(gr.books_24h, 0) + '（1h +' + num(gr.books_1h, 0) + '）· 决策 +' + num(gr.decisions_24h, 0)]);
+      const lp = dh.last_prune;
+      pairs.push(['最近定期清理', lp && lp.time_ms ? when(lp.time_ms) + '（盘口 ' + num(lp.books, 0) + ' / 帧 ' + num(lp.market_frames, 0) + ' / 噪声 ' + num(lp.raw_noise, 0) + '）' : '尚未触发（每小时自动执行）']);
     }
     kv('runtime', pairs);
   }
@@ -852,6 +973,7 @@
     const maxOrderExtra = balPct > 0 ? '（且 ≤ 余额 ' + norm((balPct * 100).toFixed(2)) + '%）' : '';
     const chaseExtra = chasePct > 0 ? '，相对上限 +' + norm((chasePct * 100).toFixed(2)) + '%' : '';
     const execParts = [];
+    execParts.push(L.exact_tick_recovery ? '单笔精确跳档还原开' : '精确跳档还原关');
     if (L.dynamic_shrink) {
       execParts.push('动态缩单（≥ ' + norm((Number(L.min_fill_ratio || 0.95) * 100).toFixed(2)) + '%）');
     } else {
@@ -863,10 +985,15 @@
       execParts.push('限价短等关闭');
     }
     if (L.requote_on_zero_fill) {
-      execParts.push('零成交安全重报开');
+      execParts.push(o.live ? '零成交影子重报实验开（只读）' : '零成交模拟重报开');
     }
     if (Number(L.max_adds || 0) > 0) {
-      execParts.push('同向加仓 ≤ ' + L.max_adds + ' 次');
+      const g = [];
+      if (Number(L.add_min_interval_ms || 0) > 0) g.push('间隔≥' + L.add_min_interval_ms + 'ms');
+      if (Number(L.add_max_order || 0) > 0) g.push('单次≤' + usd(L.add_max_order));
+      if (L.add_no_raise_avg_cost) g.push('不抬高均价');
+      if (Number(L.add_cutoff_ms || 0) > 0) g.push('收盘前' + Math.round(L.add_cutoff_ms / 1000) + 's禁加');
+      execParts.push('同向加仓 ≤ ' + L.max_adds + ' 次' + (g.length ? '（' + g.join('，') + '）' : ''));
     } else {
       execParts.push('同向加仓关闭');
     }
@@ -890,7 +1017,7 @@
     kv('limits', pairs);
     const restart = o.live ? '改风控文件后执行 sudo bash live.sh start' : '改 config.json 后重启模拟盘';
     $('limits-note').textContent = L.editable
-      ? '跟单模式、金额风控、比例模式、余额占比上限、相对追价上限、动态缩单（10%–100%）、限价短等、零成交重报、同向加仓、即时跟单和连亏保护均可在线调整（也支持 Telegram 私信发 /mode、/ratio、/fixed、/instant、/cap、/shrink、/wait、/requote、/add），保存后从下一笔决策起生效。其余几项' + restart + '。在服务器上改了' + file + '里这些项中的任何一项再重启，全部以文件为准。'
+      ? '跟单模式、金额风控、比例模式、余额占比上限、相对追价上限、单笔精确跳档还原、动态缩单（10%–100%）、限价短等、零成交影子重报实验、同向加仓护栏、即时跟单和连亏保护均可在线调整（也支持 Telegram 私信发 /mode、/ratio、/fixed、/instant、/tickfix、/cap、/shrink、/wait、/requote、/add），保存后从下一笔决策起生效。其余几项' + restart + '。在服务器上改了' + file + '里这些项中的任何一项再重启，全部以文件为准。'
       : '机器人换上新版本后，才能在这里在线调整风控参数（' + (o.live ? '实盘：sudo bash live.sh start' : '重启模拟盘') + '）。';
     const editing = !$('limits-form').hidden;
     $('limits-edit').hidden = !L.editable || editing;
@@ -935,6 +1062,13 @@
   function showShrink() {
     $('row-min-fill-ratio').hidden = $('f-dynamic-shrink').value !== 'on';
   }
+  function showAddGuards() {
+    const on = Number($('f-max-adds').value) > 0;
+    $('row-add-min-interval').hidden = !on;
+    $('row-add-max-order').hidden = !on;
+    $('row-add-no-raise').hidden = !on;
+    $('row-add-cutoff').hidden = !on;
+  }
   function showTriggerMode() {
     const instant = $('f-trigger-mode').value === 'instant';
     $('row-trigger').hidden = instant;
@@ -956,11 +1090,16 @@
     }
     $('f-max-balance-pct').value = String(v.R.maxBalancePct !== undefined ? v.R.maxBalancePct : '0');
     $('f-max-chase-pct').value = String(v.R.maxChasePct !== undefined ? v.R.maxChasePct : '0');
+    $('f-exact-tick').value = v.R.exactTickRecovery ? 'on' : 'off';
     $('f-dynamic-shrink').value = v.R.dynamicShrink ? 'on' : 'off';
     $('f-min-fill-ratio').value = String(v.R.minFillRatio !== undefined ? v.R.minFillRatio : (v.L.min_fill_ratio || '0.95'));
     $('f-limit-wait-ms').value = String(v.R.limitWaitMs || 0);
     $('f-requote-zero').value = v.R.requoteOnZeroFill ? 'on' : 'off';
     $('f-max-adds').value = String(v.R.maxAdds || 0);
+    $('f-add-min-interval').value = String(v.R.addMinIntervalMs || 0);
+    $('f-add-max-order').value = String(v.R.addMaxOrder !== undefined ? v.R.addMaxOrder : '0');
+    $('f-add-no-raise').value = v.R.addNoRaiseAvgCost ? 'on' : 'off';
+    $('f-add-cutoff').value = String(Math.round(Number(v.R.addCutoffMs || 0) / 1000));
     $('f-max-price').value = String(v.R.maxPrice !== undefined ? v.R.maxPrice : v.L.max_price);
     $('f-trigger-mode').value = v.R.instantFollow ? 'instant' : 'threshold';
     $('f-trigger').value = String(v.R.trigger !== undefined ? v.R.trigger : v.L.trigger);
@@ -971,7 +1110,8 @@
     $('f-wallet-cooldown-mins').value = String(v.R.walletCooldownMins || 0);
     for (const id of [
       'f-confirmations', 'f-max-balance-pct', 'f-max-chase-pct', 'f-min-fill-ratio', 'f-limit-wait-ms',
-      'f-max-adds', 'f-max-price', 'f-trigger', 'f-window-sec', 'f-max-loss-streak',
+      'f-max-adds', 'f-add-min-interval', 'f-add-max-order', 'f-add-cutoff',
+      'f-max-price', 'f-trigger', 'f-window-sec', 'f-max-loss-streak',
       'f-wallet-loss-streak', 'f-wallet-cooldown-mins',
     ]) {
       $(id).removeAttribute('aria-invalid');
@@ -981,6 +1121,7 @@
     showCopyMode();
     showMode();
     showShrink();
+    showAddGuards();
     showTriggerMode();
     limitsError('');
     $('limits-form-sub').textContent = v.live
@@ -1007,6 +1148,7 @@
     const mode = $('f-mode').value;
     const ratio = mode !== 'fixed';
     const instant = $('f-trigger-mode').value === 'instant';
+    const exactTickOn = $('f-exact-tick').value === 'on';
     const shrinkOn = $('f-dynamic-shrink').value === 'on';
     const requoteOn = $('f-requote-zero').value === 'on';
     const isLive = !!(limitsView && limitsView.live);
@@ -1069,6 +1211,7 @@
     };
     readDecZeroOpt('f-max-balance-pct', '单笔余额占比上限', 'maxBalancePct');
     readDecZeroOpt('f-max-chase-pct', '相对追价上限', 'maxChasePct');
+    if (exactTickOn) out.exactTickRecovery = true;
     if (shrinkOn) {
       out.dynamicShrink = true;
       const mfr = $('f-min-fill-ratio');
@@ -1104,7 +1247,38 @@
       } else {
         ma.removeAttribute('aria-invalid');
         const n = Number(at);
-        if (n > 0) out.maxAdds = n;
+        if (n > 0) {
+          out.maxAdds = n;
+          const mi = $('f-add-min-interval');
+          const mit = mi.value.trim() || '0';
+          if (!/^\d{1,6}$/.test(mit) || Number(mit) > 300000) {
+            mi.setAttribute('aria-invalid', 'true');
+            bad.push('加仓最小间隔');
+          } else {
+            mi.removeAttribute('aria-invalid');
+            if (Number(mit) > 0) out.addMinIntervalMs = Number(mit);
+          }
+          const amo = $('f-add-max-order');
+          const amot = amo.value.trim() || '0';
+          if (!AMOUNT.test(amot)) {
+            amo.setAttribute('aria-invalid', 'true');
+            bad.push('单次加仓上限');
+          } else {
+            amo.removeAttribute('aria-invalid');
+            const v = norm(amot);
+            if (Number(v) > 0) out.addMaxOrder = v;
+          }
+          if ($('f-add-no-raise').value === 'on') out.addNoRaiseAvgCost = true;
+          const ac = $('f-add-cutoff');
+          const act = ac.value.trim() || '0';
+          if (!COUNT.test(act) || Number(act) > 300) {
+            ac.setAttribute('aria-invalid', 'true');
+            bad.push('收盘前禁止加仓');
+          } else {
+            ac.removeAttribute('aria-invalid');
+            if (Number(act) > 0) out.addCutoffMs = Number(act) * 1000;
+          }
+        }
       }
     }
     const readDecOpt = (id, label, key, defVal) => {
@@ -1154,7 +1328,7 @@
       }
     }
     if (bad.length) {
-      limitsError(bad.join('、') + '：请填写有效数字（比例/上限 0–1，同向确认 2–10，缩单最低 0.1–1，短等 0–2000 毫秒，加仓 0–10 次，窗口 1–299 秒）');
+      limitsError(bad.join('、') + '：请填写有效数字（比例/上限 0–1，同向确认 2–10，缩单最低 0.1–1，短等 0–2000 毫秒，加仓 0–10 次，加仓间隔 0–300000 毫秒，窗口 1–299 秒）');
       return null;
     }
     return out;
@@ -1255,7 +1429,98 @@
   $('f-copy-mode').addEventListener('change', showCopyMode);
   $('f-mode').addEventListener('change', showMode);
   $('f-dynamic-shrink').addEventListener('change', showShrink);
+  $('f-max-adds').addEventListener('input', showAddGuards);
   $('f-trigger-mode').addEventListener('change', showTriggerMode);
+  if ($('d-cause')) $('d-cause').addEventListener('change', drawDecisions);
+  if ($('dd-close')) $('dd-close').addEventListener('click', () => $('decision-dialog').close());
+
+  function openDecisionDialog(d) {
+    const dlg = $('decision-dialog');
+    const body = $('dd-body');
+    if (!dlg || !body) return;
+    $('dd-title').textContent = '决策诊断 · 市场 ' + d.market + ' · ' + (SIDE[d.side] || d.side) + (DIR[d.dir] || d.dir);
+    const sections = [];
+    const basePairs = [
+      ['目标钱包', who(d.wallet, d.name)],
+      ['原始结论', reasonLabel(d.reason)],
+      ['细分原因', d.cause_cn ? d.cause_cn + (d.cause_code ? ' (' + d.cause_code + ')' : '') : '—'],
+      ['时间线', '出块 ' + when(d.source_ms) + ' → 观察 ' + when(d.observed_ms) + ' → 决策 ' + when(d.decided_ms) + '（本地 ' + num(d.decision_us, 0) + ' μs）'],
+      ['是否提交订单', d.intent ? '是（' + d.intent + '）' : '否'],
+    ];
+    if (d.detail) basePairs.push(['详细说明', d.detail]);
+    if (d.intent_status) {
+      basePairs.push(['订单终态', orderChip(d.intent_status, d.terminal_reason_cn)]);
+      if (d.raw_venue_status || d.cancel_source) {
+        basePairs.push(['交易所原始状态 / 来源', (d.raw_venue_status || '—') + ' / ' + (d.cancel_source || '—')]);
+      }
+      if (d.error_code || d.error_message) {
+        basePairs.push(['交易所返回错误', (d.error_code ? '[' + d.error_code + '] ' : '') + (d.error_message || '—')]);
+      }
+      basePairs.push(['请求 / 成交', (d.requested != null ? (d.side === 'BUY' ? usd(d.requested) : num(d.requested, 4) + ' 份') : '—')
+        + ' / 成交 ' + num(d.filled_qty || 0, 4) + ' 份（' + usd(d.filled_cash || 0) + '）']);
+    }
+    const baseDl = h('dl', { class: 'kv' });
+    for (const [k, v] of basePairs) {
+      baseDl.append(h('dt', { text: k }), h('dd', null, v instanceof Node ? v : String(v)));
+    }
+    sections.push(h('div', { class: 'diag-section' }, h('h3', { text: '基础与终态' }), baseDl));
+
+    if (d.diag && typeof d.diag === 'object') {
+      const g = d.diag;
+      const diagPairs = [];
+      if (g.target_cash != null) diagPairs.push(['目标金额 / 份额', usd(g.target_cash) + ' / ' + num(g.target_qty, 4) + ' 份']);
+      if (g.raw_vwap != null) {
+        let vwapText = num(g.raw_vwap, 6);
+        if (g.recovered_vwap != null) {
+          vwapText += '（单笔精确还原 ' + num(g.recovered_vwap, 4) + (g.tick_recovery_applied ? '，已启用' : '，未启用') + '）';
+        }
+        diagPairs.push(['目标原始均价', vwapText]);
+      }
+      if (g.precision_boundary_hit) diagPairs.push(['1-wei 精度边界', chip('warning', '命中相邻档位精度边界（开启精确跳档还原可还原）')]);
+      if (g.planned_budget != null) diagPairs.push(['计划预算 / 比例', usd(g.planned_budget) + (g.ratio != null ? '（× ' + g.ratio + '）' : '')]);
+      if (g.strict_limit != null) {
+        diagPairs.push(['严格限价 / 最高买价', num(g.strict_limit, 6) + '（追价 +' + num(g.chase || 0, 4) + '，最高 ' + num(g.max_price || 0, 4) + '）']);
+      }
+      if (g.max_exec_tick != null || g.tick != null) {
+        diagPairs.push(['最高可成交档位 / Tick', num(g.max_exec_tick, 4) + ' / ' + num(g.tick, 4)]);
+      }
+      if (g.best_ask != null || g.next_ask != null) {
+        diagPairs.push(['当时卖一 / 卖二', (g.best_ask != null ? num(g.best_ask, 4) : '无') + ' / ' + (g.next_ask != null ? num(g.next_ask, 4) : '—')]);
+      }
+      if (g.fillable_cash != null) {
+        diagPairs.push(['限价内可买 / 覆盖率', usd(g.fillable_cash) + '（' + num(g.fillable_qty || 0, 4) + ' 份，覆盖 ' + (g.coverage_pct || '—') + '）']);
+      }
+      if (g.book_age_ms != null || g.signal_lag_ms != null) {
+        diagPairs.push(['盘口新鲜度 / 信号滞后', num(g.book_age_ms, 0) + ' ms / ' + num(g.signal_lag_ms, 0) + ' ms']);
+      }
+      if (diagPairs.length) {
+        const dl = h('dl', { class: 'kv' });
+        for (const [k, v] of diagPairs) dl.append(h('dt', { text: k }), h('dd', null, v instanceof Node ? v : String(v)));
+        sections.push(h('div', { class: 'diag-section' }, h('h3', { text: '盘口与价格精度诊断' }), dl));
+      }
+    }
+
+    if (d.submit_book || d.exec_timing) {
+      const pairs = [];
+      if (d.submit_book) {
+        const sb = d.submit_book;
+        pairs.push(['提交前盘口', '最优价 ' + num(sb.best_price, 4) + ' · 限价深度 ' + usd(sb.depth_cash) + ' · 盘口年龄 ' + num(sb.book_age_ms, 0) + ' ms']);
+      }
+      if (d.exec_timing) {
+        const et = d.exec_timing;
+        pairs.push(['执行阶段耗时', '下单 ' + (et.submit_ms != null ? num(et.submit_ms, 0) + 'ms' : '—')
+          + ' · 终态 ' + (et.venue_terminal_ms != null ? num(et.venue_terminal_ms, 0) + 'ms' : '—')
+          + ' · 确认 ' + (et.confirm_ms != null ? num(et.confirm_ms, 0) + 'ms' : '—')]);
+      }
+      const dl = h('dl', { class: 'kv' });
+      for (const [k, v] of pairs) dl.append(h('dt', { text: k }), h('dd', { text: v }));
+      sections.push(h('div', { class: 'diag-section' }, h('h3', { text: '提交前盘口与执行计时' }), dl));
+    }
+
+    body.replaceChildren(...sections);
+    if (typeof dlg.showModal === 'function') dlg.showModal();
+    else dlg.setAttribute('open', '');
+  }
 
   // ---------- decisions ----------
   function renderDecisions(list) {
@@ -1265,6 +1530,23 @@
     const reasons = [...new Set(list.map((d) => d.reason))].sort();
     select.replaceChildren(h('option', { value: '', text: '全部' }), ...reasons.map((r) => h('option', { value: r, text: reasonLabel(r) })));
     select.value = reasons.includes(current) ? current : '';
+
+    const causeSel = $('d-cause');
+    if (causeSel) {
+      const curCause = causeSel.value;
+      const causes = new Map();
+      for (const d of list) {
+        if (d.cause_code && !causes.has(d.cause_code)) {
+          causes.set(d.cause_code, d.cause_cn || d.cause_code);
+        }
+      }
+      const opts = [...causes.entries()].sort((a, b) => a[1].localeCompare(b[1]));
+      causeSel.replaceChildren(
+        h('option', { value: '', text: '全部' }),
+        ...opts.map(([code, cn]) => h('option', { value: code, text: cn })),
+      );
+      causeSel.value = causes.has(curCause) ? curCause : '';
+    }
     drawDecisions();
   }
   const ROUTINE_BUY_SKIP = new Set(['未首次跨线', '本波已触发过', '被动买入', '仅观察', '等待同向确认', '历史补账', '重复', '空批次']);
@@ -1290,12 +1572,14 @@
   }
   function drawDecisions() {
     const reason = $('d-reason').value;
+    const cause = $('d-cause') ? $('d-cause').value : '';
     const hide = $('d-history').checked;
     const missedOnly = $('d-missed').checked;
     const rawQ = $('d-search').value.trim();
     const q = (extractWalletAddress(rawQ) || rawQ).toLowerCase();
     const rows = decisionRows.filter((d) => {
       if (reason && d.reason !== reason) return false;
+      if (cause && d.cause_code !== cause) return false;
       if (hide && d.history) return false;
       if (missedOnly) {
         const orderZeroMiss = d.intent && (d.intent_status === 'CANCELLED' || d.intent_status === 'FAILED')
@@ -1308,6 +1592,10 @@
           || String(d.name || '').toLowerCase().includes(q)
           || String(d.market || '').toLowerCase().includes(q)
           || String(d.detail || '').toLowerCase().includes(q)
+          || String(d.cause_cn || '').toLowerCase().includes(q)
+          || String(d.cause_code || '').toLowerCase().includes(q)
+          || String(d.error_code || '').toLowerCase().includes(q)
+          || String(d.error_message || '').toLowerCase().includes(q)
           || String(d.terminal_reason_cn || '').toLowerCase().includes(q);
         if (!hit) return false;
       }
@@ -1326,6 +1614,10 @@
         cell: (d) => {
           const nodes = [];
           nodes.push(d.intent ? h('strong', { text: reasonLabel(d.reason) }) : reasonLabel(d.reason));
+          if (d.cause_cn && !d.intent) {
+            const tone = d.diag && d.diag.precision_boundary_hit ? 'warning' : 'neutral';
+            nodes.push(' ', chip(tone, d.cause_cn));
+          }
           if (d.is_add) nodes.push(' ', chip('neutral', '加仓'));
           if (Number(d.requote_attempt || 0) > 0) nodes.push(' ', chip('warning', '重报#' + d.requote_attempt));
           if (d.intent_status) {
@@ -1335,6 +1627,9 @@
             nodes.push(' ', st);
           }
           const sub = [];
+          if (d.error_code || d.error_message) {
+            sub.push('返回 ' + (d.error_code ? '[' + d.error_code + '] ' : '') + (d.error_message || ''));
+          }
           if (d.detail) sub.push(d.detail);
           if (d.intent && Number(d.filled_cash || 0) > 0) sub.push('成交 ' + usd(d.filled_cash));
           if (d.exec_timing && d.exec_timing.submit_ms !== null && d.exec_timing.submit_ms !== undefined) {
@@ -1349,7 +1644,20 @@
       },
       { label: '出块到观察', num: true, cell: (d) => (d.history ? '历史补账' : num((d.observed_ms - d.source_ms) / 1000, 1) + ' 秒') },
       { label: '决策耗时（微秒）', num: true, cell: (d) => num(d.decision_us, 0) },
-      { label: '订单', cell: (d) => (d.intent ? h('span', { class: 'mono', title: d.intent, text: short(d.intent) }) : '') },
+      {
+        label: '订单 / 诊断',
+        cell: (d) => {
+          const items = [];
+          if (d.intent) items.push(h('span', { class: 'mono', title: d.intent, text: short(d.intent) }));
+          if (d.diag || d.intent || d.detail) {
+            const btn = h('button', { type: 'button', class: 'mini', text: '详情' });
+            btn.addEventListener('click', () => openDecisionDialog(d));
+            if (items.length) items.push(' ');
+            items.push(btn);
+          }
+          return items.length ? h('span', null, ...items) : '';
+        },
+      },
     ], rows, { empty: '没有符合条件的决策', rowClass: (d) => (d.history ? 'dim' : null) }));
   }
 
@@ -1411,9 +1719,13 @@
         wrap: true,
         cell: (o) => {
           const el = orderState(o.status, o.terminal_reason_cn);
+          const extra = [];
+          if (o.cancel_source) extra.push('来源 ' + o.cancel_source);
+          if (o.error_code || o.error_message) extra.push((o.error_code ? '[' + o.error_code + '] ' : '') + (o.error_message || ''));
           const hint = formatExecHint(o.submit_book, o.exec_timing, o.side);
-          if (!hint) return el;
-          return h('span', { title: hint }, el, h('span', { class: 'muted small', text: ' ' + hint }));
+          if (hint) extra.push(hint);
+          if (!extra.length) return el;
+          return h('span', { title: extra.join(' · ') }, el, h('span', { class: 'muted small', text: ' ' + extra.join(' · ') }));
         },
       },
       { label: '请求', num: true, cell: (o) => (o.side === 'BUY' ? usd(o.requested) : num(o.requested, 4) + ' 份') },
@@ -1500,6 +1812,31 @@
       ? '全部已结算 ' + num(settledTotal, 0) + ' 期 · 最大回撤 ' + usd(st.max_drawdown) + ' · 最大连亏 ' + num(st.max_loss_streak, 0) + ' 期' + ratioNote
       : '';
     put('v-curve', equityChart(pts));
+    const bk = v.missed_summary_buckets || {};
+    if ($('v-missed-buckets')) {
+      const tile = (label, val, unit, sub) => h('div', { class: 'tile' },
+        h('div', { class: 'label', text: label }),
+        h('div', { class: 'value', text: num(val || 0, 0) + (unit ? ' ' + unit : '') }),
+        h('div', { class: 'sub', text: sub || '' }));
+      put('v-missed-buckets',
+        tile('整场完全未跟', bk.fully_missed_markets, '场', '当天有未买上且 0 成交'),
+        tile('首错后成交', bk.first_missed_then_filled, '场', '先错过信号后买上'),
+        tile('下单零成交', bk.ordered_zero_fill, '笔', '已提交后作废或失败'),
+        tile('同向加仓拦截', bk.same_dir_addon_blocked, '笔', '含拆分订单去重与加仓护栏'),
+        tile('风控主动拦截', bk.risk_blocked, '笔', '余额、限额或冷却保护'),
+      );
+      $('v-buckets-sub').textContent = Number(bk.precision_boundary_hits || 0) > 0
+        ? '其中 ' + num(bk.precision_boundary_hits, 0) + ' 次命中 1-wei 精度边界（开启“单笔精确跳档还原”可处理）'
+        : '按市场成交结果与细分原因码归类';
+    }
+    if ($('v-granular-reasons')) {
+      const gr = v.granular_reasons || [];
+      put('v-granular-reasons', gr.length ? table([
+        { label: '细分原因码', cell: (r) => h('span', { class: 'mono', text: r.code }) },
+        { label: '中文诊断', wrap: true, cell: (r) => r.reason },
+        { label: '笔数', num: true, cell: (r) => num(r.count, 0) },
+      ], gr) : null);
+    }
     drawReviewTables();
     put('v-leaders', tallyTable(v.leaders, '这一天没有下单'));
     put('v-overall', tallyTable(v.overall_leaders, '还没有下单的场次'));
@@ -3072,6 +3409,7 @@
     ruleWallet = null;
     ruleRevision = null;
     if ($('rule-dialog').open) $('rule-dialog').close();
+    if ($('decision-dialog') && $('decision-dialog').open) $('decision-dialog').close();
     watchView = null;
     decisionRows = [];
     signalRows = [];
@@ -3081,6 +3419,7 @@
     rankWindow = 'all';
     reviewDay = '';
     $('d-reason').value = '';
+    if ($('d-cause')) $('d-cause').value = '';
     $('d-search').value = '';
     $('d-missed').checked = false;
     $('d-history').checked = false;

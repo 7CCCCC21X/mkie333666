@@ -115,6 +115,7 @@ fn live_wei_truncation_matches_adjacent_tick_and_never_rounds_genuine_subtick() 
         r.max_market = a("150");
         r.loss = a("500");
         r.instant_follow = true;
+        r.exact_tick_recovery = true;
         save_risk(&c, &cfg, &r)?;
         db::put(&c, "capital", &a("500"))?;
 
@@ -167,6 +168,7 @@ fn live_wei_truncation_matches_adjacent_tick_and_never_rounds_genuine_subtick() 
         r.max_market = a("150");
         r.loss = a("500");
         r.instant_follow = true;
+        r.exact_tick_recovery = true;
         save_risk(&c, &cfg, &r)?;
         db::put(&c, "capital", &a("500"))?;
 
@@ -831,6 +833,11 @@ fn zero_fill_requote_enforces_strict_safety_guards_and_at_most_once() -> Result<
             terminal_reason: Some("EXPIRED".into()),
             submit_book: None,
             exec_timing: None,
+            source_order_hash: None,
+            raw_venue_status: None,
+            error_code: None,
+            error_message: None,
+            cancel_source: None,
         };
         c.execute(
             "INSERT INTO intents VALUES(?,?,?,?,?,?)",
@@ -1107,6 +1114,11 @@ fn decisions_linkage_and_per_market_missed_summary_distinguish_terminal_reasons(
                 venue_terminal_ms: Some(210),
                 confirm_ms: Some(3800),
             }),
+            source_order_hash: None,
+            raw_venue_status: None,
+            error_code: None,
+            error_message: None,
+            cancel_source: None,
         };
         c.execute(
             "INSERT INTO intents VALUES(?,?,?,?,?,?)",

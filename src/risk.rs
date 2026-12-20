@@ -241,10 +241,25 @@ pub struct Risk {
     /// Maximum same-direction add-ons allowed per wallet per open leg (0 = disabled; max 10).
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub max_adds: u32,
-    /// When true (and `limit_wait_ms > 0`), allows at most 1 safe re-quote after a strictly confirmed
-    /// zero-fill terminal BUY (`EXPIRED`/`CANCELLED`, never `UNKNOWN`/`PENDING`) while signal is still valid.
+    /// When true (and `limit_wait_ms > 0`), runs an isolated shadow-only zero-fill re-quote experiment
+    /// in live mode (read-only book evaluation; NEVER auto-resubmits live orders or reserves funds).
     #[serde(default, skip_serializing_if = "is_false")]
     pub requote_on_zero_fill: bool,
+    /// Opt-in strict single-fill exact tick VWAP recovery for on-chain 1-wei integer truncation (default: false).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub exact_tick_recovery: bool,
+    /// Minimum milliseconds between consecutive same-direction add-ons on one open leg (0 = off; max 300000).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub add_min_interval_ms: u32,
+    /// Optional tighter single-order cap (USDT) specifically for same-direction add-ons (0 = inherit `max_order`).
+    #[serde(default, skip_serializing_if = "is_zero_amount")]
+    pub add_max_order: Amount,
+    /// When true, block same-direction add-ons whose fill avg price exceeds current position avg cost (default: false).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub add_no_raise_avg_cost: bool,
+    /// Optional earlier cutoff before market close (ms) specifically for same-direction add-ons (0 = inherit `cutoff`).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub add_cutoff_ms: u32,
 }
 
 /// Optional per-wallet independent risk overrides. Unset fields inherit global limits.
@@ -477,6 +492,11 @@ impl Risk {
             confirmations: None,
             max_adds: 0,
             requote_on_zero_fill: false,
+            exact_tick_recovery: false,
+            add_min_interval_ms: 0,
+            add_max_order: ZERO,
+            add_no_raise_avg_cost: false,
+            add_cutoff_ms: 0,
         }
     }
     pub fn apply(&self, cfg: &mut Config) {
@@ -796,6 +816,15 @@ impl Risk {
         if self.max_adds > MOST_ADDS {
             p.push(format!("同地址同向加仓次数上限最多 {MOST_ADDS} 次"));
         }
+        if self.add_min_interval_ms > 300_000 {
+            p.push("同向加仓最小间隔最多 300000 毫秒（5 分钟）".into());
+        }
+        if self.add_max_order > most {
+            p.push(format!("同向加仓单笔上限最多 {MOST} U"));
+        }
+        if self.add_cutoff_ms > 300_000 {
+            p.push("同向加仓收盘前禁开时长最多 300000 毫秒（5 分钟）".into());
+        }
         if let Some(c) = self.confirmations {
             if self.copy_mode == CopyMode::Quorum {
                 if !(2..=MOST_CONFIRMATIONS).contains(&c) {
@@ -827,6 +856,13 @@ impl Risk {
             || looser_mode
             || new.max_adds > self.max_adds
             || (!self.requote_on_zero_fill && new.requote_on_zero_fill)
+            || (!self.exact_tick_recovery && new.exact_tick_recovery)
+            || (self.add_min_interval_ms > 0
+                && (new.add_min_interval_ms == 0
+                    || new.add_min_interval_ms < self.add_min_interval_ms))
+            || weaker_cap(self.add_max_order, new.add_max_order)
+            || (self.add_no_raise_avg_cost && !new.add_no_raise_avg_cost)
+            || (self.add_cutoff_ms > 0 && new.add_cutoff_ms < self.add_cutoff_ms)
             || new.largest() > self.largest()
             || new.max_order > self.max_order
             || new.max_market > self.max_market
@@ -1074,15 +1110,87 @@ impl Risk {
         if self.requote_on_zero_fill != new.requote_on_zero_fill {
             let fmt_r = |on: bool| {
                 if on {
-                    "开启（确认零成交后最多重报 1 次）"
+                    "开启（实盘仅只读影子实验，不自动重发）"
                 } else {
                     "关闭"
                 }
             };
             lines.push(format!(
-                "零成交作废安全重报：{} → {}",
+                "零成交影子重报实验：{} → {}",
                 fmt_r(self.requote_on_zero_fill),
                 fmt_r(new.requote_on_zero_fill)
+            ));
+        }
+        if self.exact_tick_recovery != new.exact_tick_recovery {
+            lines.push(format!(
+                "单笔精确档位还原：{} → {}",
+                if self.exact_tick_recovery {
+                    "开启（仅还原单笔 1-wei 截断）"
+                } else {
+                    "关闭（严格按原始截断均价）"
+                },
+                if new.exact_tick_recovery {
+                    "开启（仅还原单笔 1-wei 截断）"
+                } else {
+                    "关闭（严格按原始截断均价）"
+                }
+            ));
+        }
+        if self.add_min_interval_ms != new.add_min_interval_ms {
+            let fmt_i = |ms: u32| {
+                if ms == 0 {
+                    "关闭".to_owned()
+                } else {
+                    format!("{ms} 毫秒")
+                }
+            };
+            lines.push(format!(
+                "同向加仓最小间隔：{} → {}",
+                fmt_i(self.add_min_interval_ms),
+                fmt_i(new.add_min_interval_ms)
+            ));
+        }
+        if self.add_max_order != new.add_max_order {
+            let fmt_a = |v: Amount| {
+                if v == ZERO {
+                    "沿用单笔上限".to_owned()
+                } else {
+                    format!("{v} U")
+                }
+            };
+            lines.push(format!(
+                "同向加仓单笔上限：{} → {}",
+                fmt_a(self.add_max_order),
+                fmt_a(new.add_max_order)
+            ));
+        }
+        if self.add_no_raise_avg_cost != new.add_no_raise_avg_cost {
+            lines.push(format!(
+                "加仓不拉高持仓均价：{} → {}",
+                if self.add_no_raise_avg_cost {
+                    "开启"
+                } else {
+                    "关闭"
+                },
+                if new.add_no_raise_avg_cost {
+                    "开启"
+                } else {
+                    "关闭"
+                }
+            ));
+        }
+        if self.add_cutoff_ms != new.add_cutoff_ms {
+            let fmt_c = |ms: u32| {
+                if ms == 0 {
+                    "沿用收盘禁开".to_owned()
+                } else {
+                    format!("收盘前 {} 秒禁加仓", ms / 1000)
+                }
+            };
+            lines.push(format!(
+                "同向加仓收盘禁开：{} → {}",
+                fmt_c(self.add_cutoff_ms),
+                fmt_c(new.add_cutoff_ms)
             ));
         }
         if self.max_loss_streak != new.max_loss_streak {
@@ -1176,6 +1284,11 @@ pub fn next_start(c: &Connection, cfg: &Config) -> Result<Risk> {
             confirmations: current.confirmations,
             max_adds: current.max_adds,
             requote_on_zero_fill: current.requote_on_zero_fill,
+            exact_tick_recovery: current.exact_tick_recovery,
+            add_min_interval_ms: current.add_min_interval_ms,
+            add_max_order: current.add_max_order,
+            add_no_raise_avg_cost: current.add_no_raise_avg_cost,
+            add_cutoff_ms: current.add_cutoff_ms,
             // Preserve unchanged strategy overrides when only money limits changed.
             trigger: current.trigger,
             window_ms: current.window_ms,

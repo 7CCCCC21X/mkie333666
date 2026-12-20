@@ -371,3 +371,24 @@ button.mini { padding: 2px 10px; font-size: 12px; border-radius: 6px; }
 .import-result { display: grid; gap: 8px; border-top: 1px solid var(--grid); padding-top: 12px; }
 .import-result p { margin: 0; }
 .import-result select { padding: 2px 8px; }
+
+/* Risk warnings, capital detail, 4-bucket frozen markets, and decision diagnostic dialog */
+.warn-list { display: grid; gap: 6px; margin-top: 10px; }
+.warn-item {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--warning);
+  background: color-mix(in srgb, var(--warning) 10%, transparent);
+  font-size: 13px;
+}
+.cap-grid { grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); }
+.locks-panel { margin-top: 10px; border-top: 1px solid var(--grid); padding-top: 8px; }
+.locks-panel summary { cursor: pointer; font-size: 13px; color: var(--ink-2); user-select: none; }
+.locks-body { display: grid; gap: 10px; margin-top: 8px; }
+.locks-bucket h3 { margin: 0 0 6px; font-size: 13px; }
+#decision-dialog { width: min(680px, 94vw); max-height: 86vh; overflow: auto; }
+#decision-dialog .diag-section { margin: 10px 0; }
+#decision-dialog h3 { margin: 10px 0 6px; font-size: 13px; color: var(--ink-2); }
+@media (max-width: 768px) {
+  .cap-grid { grid-template-columns: 1fr; }
+}

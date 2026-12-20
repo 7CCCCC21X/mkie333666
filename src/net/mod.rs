@@ -845,6 +845,7 @@ impl Network {
         let wake = self.engine.wait_notify();
         // Reload & expire any orphaned `kv["pending_waits"]` persisted before a restart/crash.
         self.engine.mark_waits_dirty();
+        self.engine.mark_shadow_requotes_dirty();
         loop {
             let Some(deadline) = self.engine.next_wait_deadline() else {
                 wake.notified().await;

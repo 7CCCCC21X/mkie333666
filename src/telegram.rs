@@ -216,7 +216,7 @@ const RISK_CONFIRM_TAG: &str = "confirm_risk";
 /// A confirmation counts only this soon after the tap that asked for it.
 const CONFIRM_MS: i64 = 60_000;
 /// The list behind Telegram's menu button. Picking one sends it at once, like typing it.
-const MENU: [(&str, &str); 26] = [
+const MENU: [(&str, &str); 33] = [
     ("status", "查看数据源、暂停状态和持仓"),
     (
         "check",
@@ -242,6 +242,27 @@ const MENU: [(&str, &str); 26] = [
         "单钱包详情：/wallet 用户名或地址，查看我的跟单盈亏胜率和最近投注",
     ),
     ("list", "跟单名单：当前跟单地址、我的盈亏胜率和最近投注时间"),
+    (
+        "balance",
+        "资金余额：确认余额、在途预占、真实可用、持仓成本与风险提醒",
+    ),
+    (
+        "positions",
+        "当前持仓：按买一估算浮盈、双边反向持仓与未决订单",
+    ),
+    (
+        "pnl",
+        "收益胜率：今日/累计盈亏、胜率、盈亏比、最大回撤与钱包排行",
+    ),
+    ("risk", "风控开关：查看全部资金限额、执行实验开关与连亏冷却"),
+    (
+        "latency",
+        "延迟诊断：出块、推送、决策与下单 P50/P95/P99/最大耗时",
+    ),
+    (
+        "daily",
+        "每日复盘：等同 /review，支持 /daily 昨天 或 YYYY-MM-DD",
+    ),
     (
         "monitor",
         "监控资源与四级分层统计（重点/正常/低频/休眠与唤醒）",
@@ -273,6 +294,10 @@ const MENU: [(&str, &str); 26] = [
         "mode",
         "跟单模式：/mode single|independent|quorum [N]（单地址/多地址独立/同向确认）",
     ),
+    (
+        "tickfix",
+        "精确跳档还原开关：/tickfix on|off（仅还原可证明的单笔 1-wei 截断，默认关闭）",
+    ),
     ("follow", "加入跟单：发送后直接回复地址，核对后确认才保存"),
     ("unfollow", "取消跟单：发送后直接回复地址，核对后确认才保存"),
     ("watch", "只观察：发送后直接回复地址，核对后确认才保存"),
@@ -286,7 +311,8 @@ const MENU_TEXT: &str = "按钮在输入框下方：
 未跟排查：快速看今天谁下单没跟上、未跟上卖出、历史补录原因和 0 跟单钱包（支持 /missed 2 翻页、/missed 昨天、/missed 余额 或 /missed 用户名）
 最近决策：目标钱包最近 10 笔实时成交，跟了没有，没跟的原因
 订单持仓：现金、当前持仓和最近 8 笔订单的结果
-复盘：顶部问题速览 + 每一期盈亏胜率 + 未跟原因（支持 /review 昨天 或 /review 2026-12-18）
+复盘（/review、/daily）：顶部问题速览 + 每一期盈亏胜率 + 未跟原因（支持 /review 昨天 或 /review 2026-12-18）
+资金与快捷查询：/balance（资金余额明细）、/positions（当前持仓与浮盈）、/pnl（收益与盈亏比）、/risk（风控开关与冷却）、/latency（延迟分布）
 钱包排行：按近 24 小时、7 天、全部统计我跟各钱包的胜率、ROI 与净盈亏（/wallet 用户名或地址 看单钱包详情）
 跟单质量（/quality）：对比目标原始盈亏与我方实盘盈亏、滑点、手续费及“目标赢但我方亏”归因
 跟单名单：现在跟单的账号、我的跟单盈亏胜率、最近投注时间和修改方法
@@ -303,7 +329,7 @@ const MENU_TEXT: &str = "按钮在输入框下方：
 • 唤醒与刷新：发 /wake 地址或名称 手动唤醒，/refresh 地址或名称 立即核验（不改跟单授权）。
 • 切跟单模式：发 /mode independent（多地址独立跟单）、/mode single（单地址先到先跟）或 /mode quorum 2（多钱包同向确认）。
 • 设跟单比例/固定金额：发 /ratio 10% 50（按目标 10%，上限 50 U）或 /fixed 20（每单固定 20 U）。
-• 切换即时跟单：点“即时跟单”或发 /instant on / /instant off。";
+• 切换实验开关：发 /instant on|off、/tickfix on|off、/shrink on 40%、/wait 250、/add 2 或 /requote on|off（实盘零成交重报仅影子记录）。";
 
 /// The two risk-reducing actions a chat can take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -447,8 +473,10 @@ enum Ask {
     Mode(String),
     /// `/add <0..10|off>`: configure same-wallet same-direction add-on cap.
     Add(String),
-    /// `/requote <on|off>`: toggle bounded safe re-quote after confirmed zero-fill cancellation.
+    /// `/requote <on|off>`: toggle zero-fill re-quote (strictly shadow-only in live mode).
     Requote(String),
+    /// `/tickfix <on|off>`: toggle provable single-fill 1-wei tick recovery (default OFF).
+    TickFix(String),
     /// Confirmation button for a checked risk/sizing/trigger change.
     ApplyRisk(Option<i64>),
     Menu,
@@ -475,6 +503,16 @@ enum Ask {
     Active,
     /// Low-frequency and Dormant watched wallets (`/sleeping`).
     Sleeping,
+    /// Unified capital & balance breakdown (`/balance`).
+    Balance,
+    /// Open positions, hedges, and mark-to-market (`/positions`).
+    Positions,
+    /// Today & overall PnL, win rate, payoff ratio, and top wallets (`/pnl`).
+    Pnl,
+    /// Active risk limits, guardrails, and cooldowns (`/risk`).
+    RiskView,
+    /// Realtime latency distribution & latest probe (`/latency`).
+    Latency,
     /// Manually wakes a watched wallet (`/wake <addr|name>`, private chat only).
     Wake(String),
     /// Requests immediate verification for a watched wallet (`/refresh <addr|name>`, private chat only).
@@ -534,10 +572,13 @@ fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
         if name == "/refresh" {
             return Some(Ask::Refresh(addresses(text).trim().to_owned()));
         }
-        if name == "/review" {
+        if name == "/review" || name == "/daily" {
             let arg = addresses(text).trim();
             if !arg.is_empty() {
                 return Some(Ask::ReviewDay(arg.to_owned()));
+            }
+            if name == "/daily" {
+                return Some(Ask::ReviewDay(String::new()));
             }
         }
         if name == "/missed" {
@@ -576,6 +617,9 @@ fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
         if name == "/requote" {
             return Some(Ask::Requote(addresses(text).trim().to_owned()));
         }
+        if name == "/tickfix" {
+            return Some(Ask::TickFix(addresses(text).trim().to_owned()));
+        }
         if let Some(mode) = Mode::ALL.into_iter().find(|m| m.command() == name) {
             return Some(if addresses(text).trim().is_empty() {
                 Ask::Prompt(mode)
@@ -590,6 +634,11 @@ fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
         Some("/monitor") => Ask::Monitor,
         Some("/active") => Ask::Active,
         Some("/sleeping") => Ask::Sleeping,
+        Some("/balance") => Ask::Balance,
+        Some("/positions") => Ask::Positions,
+        Some("/pnl") => Ask::Pnl,
+        Some("/risk") => Ask::RiskView,
+        Some("/latency") => Ask::Latency,
         Some("/start" | "/menu") => Ask::Menu,
         Some("/pause" | "/stop_open") => Ask::Now(Act::Pause),
         Some("/emergency") => Ask::Now(Act::Emergency),
@@ -739,6 +788,11 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
     };
     let exec_opts = {
         let mut parts = vec![];
+        if risk.exact_tick_recovery {
+            parts.push("单笔精确跳档还原开".into());
+        } else {
+            parts.push("精确跳档还原关（严格模式）".into());
+        }
         if risk.max_chase_pct > ZERO {
             parts.push(format!(
                 "相对追价上限 +{}",
@@ -766,7 +820,11 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
             parts.push("同向加仓关闭".into());
         }
         if risk.requote_on_zero_fill {
-            parts.push("零成交安全重报开".into());
+            if live {
+                parts.push("零成交安全重报开（实盘仅只读影子）".into());
+            } else {
+                parts.push("零成交安全重报开（模拟重报）".into());
+            }
         }
         parts.join(" · ")
     };
@@ -806,9 +864,10 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
 • /ratio 10% 50 — 按目标买入额 10% 跟单，单笔上限 50 U（可加 shares 或 balance 切换按份额/按余额）\n\
 • /fixed 20 — 切回每单固定 20 U（也可 /fixed 20 50 同时设单笔上限）\n\
 • /cap 10% — 单笔不超过可用余额 10%（/cap off 关闭）\n\
+• /tickfix on — 开启单笔精确 1-wei 跳档还原（默认关闭，仅还原可证明的取整截断）\n\
 • /shrink on 40% — 盘口不足时自动缩单（最低 10%–100%，/shrink off 关闭）\n\
 • /wait 250 — 盘口超限价时短等 250ms 按推送触发（/wait off 关闭）\n\
-• /requote on — 确认零成交作废后按盘口安全重报最多 1 次（需开启 /wait，/requote off 关闭）\n\
+• /requote on — 零成交作废重报（实盘仅只读影子实验，不自动重发订单；/requote off 关闭）\n\
 • /add 2 — 允许同地址同方向连续加仓最多 2 次（/add off 恢复禁止加仓）\n\
 • /chasepct 20% — 低价档相对追价上限 +20%（/chasepct off 关闭）\n\
 • /instant on — 开启即时跟单（/instant off 恢复 {eff_window_s} 秒满 {} U 门槛）\n\
@@ -1417,19 +1476,24 @@ fn preview_requote(
     arg: &str,
     code: i64,
 ) -> Result<(String, Option<(Risk, Risk)>)> {
+    let live = db::flag(c, "live")?;
     let current = Risk::load(c, cfg)?;
     let trimmed = arg.trim();
     if trimmed.is_empty() {
         let cur = if current.requote_on_zero_fill {
-            format!(
-                "当前：开启（确认 FOK 零成交作废后按盘口安全重报最多 1 次；当前短等 {} ms）",
-                current.limit_wait_ms
-            )
+            if live {
+                "当前：开启（实盘模式仅执行只读影子重报实验，记录若重报是否可成交，绝不自动提交实盘订单或占用资金）".into()
+            } else {
+                format!(
+                    "当前：开启（模拟模式确认 FOK 零成交作废后按盘口安全重报最多 1 次；当前短等 {} ms）",
+                    current.limit_wait_ms
+                )
+            }
         } else {
             "当前：关闭（订单零成交作废后不再自动补单）".into()
         };
         return Ok((
-            format!("{cur}\n用法：/requote on（开启，需同时开启 /wait）或 /requote off（关闭）"),
+            format!("{cur}\n用法：/requote on（开启）或 /requote off（关闭）"),
             None,
         ));
     }
@@ -1445,10 +1509,57 @@ fn preview_requote(
             ));
         }
     }
-    let note = (next.requote_on_zero_fill && next.limit_wait_ms == 0).then(|| {
-        "提示：当前限价短等已关闭，请同时发送 /wait 500 开启短等窗口，零成交重报才会生效".to_owned()
-    });
+    let note = if next.requote_on_zero_fill && live {
+        Some(
+            "说明：实盘模式下仅作为只读影子实验运行，绝不会自动发送真实重报订单或预占资金"
+                .to_owned(),
+        )
+    } else if next.requote_on_zero_fill && next.limit_wait_ms == 0 {
+        Some(
+            "提示：当前限价短等已关闭，请同时发送 /wait 500 开启短等窗口，模拟重报才会生效"
+                .to_owned(),
+        )
+    } else {
+        None
+    };
     preview_risk_change(c, cfg, "修改零成交作废安全重报", next, note, code)
+}
+
+fn preview_tickfix(
+    c: &Connection,
+    cfg: &Config,
+    arg: &str,
+    code: i64,
+) -> Result<(String, Option<(Risk, Risk)>)> {
+    let current = Risk::load(c, cfg)?;
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        let cur = if current.exact_tick_recovery {
+            "当前：开启（仅对单笔成交且可证明由 1-wei 整数截断导致的均价还原到精确档位；多笔混合成交与真实档间均价绝不上调）"
+        } else {
+            "当前：关闭（严格使用原始截断均价；若因 1-wei 精度卡在相邻档位，会在决策诊断中标出 PRICE_PRECISION_BOUNDARY）"
+        };
+        return Ok((
+            format!("{cur}\n用法：/tickfix on（开启）或 /tickfix off（关闭）"),
+            None,
+        ));
+    }
+    let mut next = current.clone();
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "on" | "1" | "true" | "开" | "开启" => next.exact_tick_recovery = true,
+        "off" | "0" | "false" | "关" | "关闭" => next.exact_tick_recovery = false,
+        other => {
+            return Ok((
+                format!("无法识别：{other}\n用法：/tickfix on 或 /tickfix off"),
+                None,
+            ));
+        }
+    }
+    let note = next.exact_tick_recovery.then(|| {
+        "说明：仅当目标单笔成交满足 cash == floor(qty * tick_price)（误差 ≤ 1 wei）时才还原，绝不放宽真实限价或对多笔混合成交向上取整".to_owned()
+    });
+    preview_risk_change(c, cfg, "修改单笔精确跳档还原", next, note, code)
 }
 /// The reply to addresses sent after /follow, /watch or /unfollow, and what its button saves:
 /// nothing when there is nothing to save or when the confirmation text would be truncated.
@@ -2269,6 +2380,11 @@ impl Bot {
             Ask::Monitor => Some(self.monitor_view(db)),
             Ask::Active => Some(self.active_view(db)),
             Ask::Sleeping => Some(self.sleeping_view(db)),
+            Ask::Balance => Some(self.balance_view(db)),
+            Ask::Positions => Some(self.positions_view(db)),
+            Ask::Pnl => Some(self.pnl_view(db)),
+            Ask::RiskView => Some(self.risk_view(db)),
+            Ask::Latency => Some(self.latency_view(db)),
             _ => None,
         };
         db::write(db, |c| {
@@ -2309,7 +2425,12 @@ impl Bot {
                 | Ask::Settings
                 | Ask::Monitor
                 | Ask::Active
-                | Ask::Sleeping => page.take().unwrap_or_default(),
+                | Ask::Sleeping
+                | Ask::Balance
+                | Ask::Positions
+                | Ask::Pnl
+                | Ask::RiskView
+                | Ask::Latency => page.take().unwrap_or_default(),
                 Ask::Wake(_) | Ask::Refresh(_) if !private => {
                     "唤醒或立即核验只能在和机器人的私信里执行，请私信机器人。".to_owned()
                 }
@@ -2391,6 +2512,7 @@ impl Bot {
                 | Ask::Mode(_)
                 | Ask::Add(_)
                 | Ask::Requote(_)
+                | Ask::TickFix(_)
                 | Ask::ApplyRisk(_)
                     if !private =>
                 {
@@ -2406,6 +2528,7 @@ impl Bot {
                 | Ask::Mode(_)
                 | Ask::Add(_)
                 | Ask::Requote(_)
+                | Ask::TickFix(_)
                 | Ask::ApplyRisk(_)
                     if self.settings.is_none() =>
                 {
@@ -2420,7 +2543,8 @@ impl Bot {
                 | Ask::ChasePct(_)
                 | Ask::Mode(_)
                 | Ask::Add(_)
-                | Ask::Requote(_) => {
+                | Ask::Requote(_)
+                | Ask::TickFix(_) => {
                     let (cfg, _) = self.settings.as_deref().context("缺少设置")?;
                     let (reply, plan) = match &asked {
                         Ask::Ratio(arg) => preview_ratio(c, cfg, arg, message)?,
@@ -2433,6 +2557,7 @@ impl Bot {
                         Ask::Mode(arg) => preview_mode(c, cfg, arg, message)?,
                         Ask::Add(arg) => preview_add(c, cfg, arg, message)?,
                         Ask::Requote(arg) => preview_requote(c, cfg, arg, message)?,
+                        Ask::TickFix(arg) => preview_tickfix(c, cfg, arg, message)?,
                         _ => unreachable!(),
                     };
                     if let Some((base, next)) = plan {
@@ -2646,6 +2771,46 @@ impl Bot {
         let (cfg, w) = settings.as_ref();
         crate::check::snapshot(db, |c| crate::tier::sleeping_page(c, cfg, w, now()))
             .unwrap_or_else(|e| format!("休眠钱包列表没有完成：{e:#}"))
+    }
+    fn balance_view(&self, db: &mut Connection) -> String {
+        let Some(settings) = &self.settings else {
+            return "资金余额只能在常驻进程里使用".to_owned();
+        };
+        let (cfg, w) = settings.as_ref();
+        crate::check::snapshot(db, |c| crate::check::balance_page(c, cfg, w, now()))
+            .unwrap_or_else(|e| format!("资金余额没有完成：{e:#}"))
+    }
+    fn positions_view(&self, db: &mut Connection) -> String {
+        let Some(settings) = &self.settings else {
+            return "当前持仓只能在常驻进程里使用".to_owned();
+        };
+        let (cfg, w) = settings.as_ref();
+        crate::check::snapshot(db, |c| crate::check::positions_page(c, cfg, w, now()))
+            .unwrap_or_else(|e| format!("当前持仓没有完成：{e:#}"))
+    }
+    fn pnl_view(&self, db: &mut Connection) -> String {
+        let Some(settings) = &self.settings else {
+            return "收益概览只能在常驻进程里使用".to_owned();
+        };
+        let (cfg, w) = settings.as_ref();
+        crate::check::snapshot(db, |c| crate::review::pnl_page(c, cfg, w, now()))
+            .unwrap_or_else(|e| format!("收益概览没有完成：{e:#}"))
+    }
+    fn risk_view(&self, db: &mut Connection) -> String {
+        let Some(settings) = &self.settings else {
+            return "风控详情只能在常驻进程里使用".to_owned();
+        };
+        let (cfg, w) = settings.as_ref();
+        crate::check::snapshot(db, |c| crate::check::risk_page(c, cfg, w, now()))
+            .unwrap_or_else(|e| format!("风控详情没有完成：{e:#}"))
+    }
+    fn latency_view(&self, db: &mut Connection) -> String {
+        let Some(settings) = &self.settings else {
+            return "延迟诊断只能在常驻进程里使用".to_owned();
+        };
+        let (_, w) = settings.as_ref();
+        crate::check::snapshot(db, |c| crate::check::latency_page(c, w, now()))
+            .unwrap_or_else(|e| format!("延迟诊断没有完成：{e:#}"))
     }
     /// Fill the menu button's list, for the allowed chats only. Telegram keeps the list,
     /// so a failure here only waits for the next start; typed commands work regardless.
@@ -3378,6 +3543,12 @@ mod tests {
                     "quality",
                     "wallet",
                     "list",
+                    "balance",
+                    "positions",
+                    "pnl",
+                    "risk",
+                    "latency",
+                    "daily",
                     "monitor",
                     "active",
                     "sleeping",
@@ -3388,6 +3559,7 @@ mod tests {
                     "fixed",
                     "instant",
                     "mode",
+                    "tickfix",
                     "follow",
                     "unfollow",
                     "watch",
@@ -5003,6 +5175,46 @@ mod tests {
                 && st.contains("零成交安全重报开"),
             "{st}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn new_readonly_aliases_and_tickfix_confirmed_flow() -> Result<()> {
+        let mut c = db::memory()?;
+        let (mut bot, cfg, _) = follow_bot(&c)?;
+        risk::adopt(&c, &cfg, now())?;
+        bot.chats.push(42);
+        bot.install(&c)?;
+        db::put(&c, "live", &true)?;
+        db::put(&c, "execution_cash", &"120")?;
+
+        // Read-only aliases work in both group and private chat and match canonical helpers.
+        let (bal, _) = tap(&bot, &mut c, 1, 7, "/balance")?.unwrap();
+        assert!(bal.contains("确认余额：120 U"), "{bal}");
+        let (pos, _) = tap(&bot, &mut c, 2, 7, "/positions")?.unwrap();
+        assert!(pos.contains("当前持仓"), "{pos}");
+        let (pnl, _) = tap(&bot, &mut c, 3, 7, "/pnl")?.unwrap();
+        assert!(pnl.contains("收益与胜率概览"), "{pnl}");
+        let (rk, _) = tap(&bot, &mut c, 4, 7, "/risk")?.unwrap();
+        assert!(rk.contains("单笔精确跳档还原：关（严格模式）"), "{rk}");
+        let (lat, _) = tap(&bot, &mut c, 5, 7, "/latency")?.unwrap();
+        assert!(lat.contains("延迟诊断"), "{lat}");
+        let (daily, _) = tap(&bot, &mut c, 6, 7, "/daily")?.unwrap();
+        assert!(daily.contains("复盘"), "{daily}");
+
+        // `/tickfix` refused in group chat, requires explicit confirmation in private chat.
+        let (grp_tf, _) = tap(&bot, &mut c, 7, 7, "/tickfix on")?.unwrap();
+        assert!(grp_tf.contains("私信"), "{grp_tf}");
+        let (p_tf, k_tf) = dm(&bot, &mut c, 8, 7, "/tickfix on")?.unwrap();
+        assert!(p_tf.contains("单笔精确跳档还原"), "{p_tf}");
+        assert_eq!(k_tf, ["确认修改风控 #8", "取消"]);
+        assert!(!Risk::load(&c, &cfg)?.exact_tick_recovery);
+        dm(&bot, &mut c, 9, 7, "确认修改风控 #8")?.unwrap();
+        assert!(Risk::load(&c, &cfg)?.exact_tick_recovery);
+
+        // In live mode, `/requote on` clearly warns it runs in read-only shadow mode only.
+        let (p_rq, _) = dm(&bot, &mut c, 10, 7, "/requote on")?.unwrap();
+        assert!(p_rq.contains("影子"), "{p_rq}");
         Ok(())
     }
 }

@@ -418,6 +418,28 @@ pub fn prune(c: &mut Connection, now_ms: i64) -> Result<PruneStats> {
     if cutoff <= 0 {
         return Ok(PruneStats::default());
     }
+    // Pre-scan stale `diag:*` keys outside the IMMEDIATE write lock so JSON parsing never blocks live writers.
+    let mut stale_diags = Vec::<String>::new();
+    {
+        let mut q = c.prepare_cached(
+            "SELECT key,value FROM kv WHERE key>'diag:' AND key<'diag;' LIMIT ?1",
+        )?;
+        let mut rows = q.query([PRUNE_BATCH.saturating_mul(4)])?;
+        while let Some(r) = rows.next()? {
+            let k: String = r.get(0)?;
+            let raw: String = r.get(1)?;
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+                && v["recorded_ms"]
+                    .as_i64()
+                    .is_some_and(|ms| ms > 0 && ms < cutoff)
+            {
+                stale_diags.push(k);
+                if stale_diags.len() >= PRUNE_BATCH as usize {
+                    break;
+                }
+            }
+        }
+    }
     let stats = write(c, |tx| {
         let mut protected = std::collections::BTreeSet::<String>::new();
         // Never prune snapshots for markets with unresolved orders.
@@ -509,6 +531,11 @@ pub fn prune(c: &mut Connection, now_ms: i64) -> Result<PruneStats> {
         for (source, id) in &raw_keys {
             del_raw.execute(params![source, id])?;
         }
+        // 4. Delete pre-identified stale per-decision diagnostic snapshots (`kv["diag:{id}"]`).
+        let mut del_diag = tx.prepare_cached("DELETE FROM kv WHERE key=?1")?;
+        for k in &stale_diags {
+            del_diag.execute([k])?;
+        }
         Ok(PruneStats {
             books: book_ids.len(),
             market_frames: frame_keys.len(),
@@ -518,6 +545,65 @@ pub fn prune(c: &mut Connection, now_ms: i64) -> Result<PruneStats> {
     // Non-blocking passive checkpoint keeps the WAL file from growing unboundedly over 7x24 runs.
     let _ = c.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
     Ok(stats)
+}
+
+/// Read-only SQLite health & capacity telemetry: page/free bytes, table row counts,
+/// recent 1h/24h/7d growth on high-volume snapshot tables, and the last prune record.
+pub fn health_stats(c: &Connection, now_ms: i64) -> Result<Value> {
+    let page_count: i64 = c.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+    let page_size: i64 = c.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+    let freelist_count: i64 = c.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+    let journal_mode: String = c
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .unwrap_or_else(|_| "unknown".into());
+    let size_bytes = page_count.saturating_mul(page_size);
+    let free_bytes = freelist_count.saturating_mul(page_size);
+
+    let count_of =
+        |sql: &str| -> Result<i64> { Ok(c.prepare_cached(sql)?.query_row([], |r| r.get(0))?) };
+    let count_since = |sql: &str, since: i64| -> Result<i64> {
+        Ok(c.prepare_cached(sql)?.query_row([since], |r| r.get(0))?)
+    };
+    let h1 = now_ms.saturating_sub(3_600_000);
+    let h24 = now_ms.saturating_sub(86_400_000);
+    let d7 = now_ms.saturating_sub(7 * 86_400_000);
+
+    let diag_count: i64 = c
+        .prepare_cached("SELECT count(*) FROM kv WHERE key>'diag:' AND key<'diag;'")?
+        .query_row([], |r| r.get(0))?;
+    let last_prune = get::<Value>(c, "last_prune")?;
+
+    Ok(json!({
+        "size_bytes": size_bytes,
+        "free_bytes": free_bytes,
+        "page_count": page_count,
+        "page_size": page_size,
+        "freelist_count": freelist_count,
+        "journal_mode": journal_mode,
+        "retention_days": PRUNE_RETENTION_MS / 86_400_000,
+        "tables": {
+            "decisions": count_of("SELECT count(*) FROM decisions")?,
+            "intents": count_of("SELECT count(*) FROM intents")?,
+            "books": count_of("SELECT count(*) FROM books")?,
+            "market_frames": count_of("SELECT count(*) FROM market_frames")?,
+            "raw": count_of("SELECT count(*) FROM raw")?,
+            "alerts": count_of("SELECT count(*) FROM alerts")?,
+            "delivery": count_of("SELECT count(*) FROM delivery")?,
+            "audit": count_of("SELECT count(*) FROM audit")?,
+            "kv": count_of("SELECT count(*) FROM kv")?,
+            "diag_kv": diag_count,
+        },
+        "growth": {
+            "books_1h": count_since("SELECT count(*) FROM books WHERE observed_ms>=?1", h1)?,
+            "books_24h": count_since("SELECT count(*) FROM books WHERE observed_ms>=?1", h24)?,
+            "books_7d": count_since("SELECT count(*) FROM books WHERE observed_ms>=?1", d7)?,
+            "decisions_1h": count_since("SELECT count(*) FROM decisions WHERE observed_ms>=?1", h1)?,
+            "decisions_24h": count_since("SELECT count(*) FROM decisions WHERE observed_ms>=?1", h24)?,
+            "decisions_7d": count_since("SELECT count(*) FROM decisions WHERE observed_ms>=?1", d7)?,
+            "frames_24h": count_since("SELECT count(*) FROM market_frames WHERE observed_ms>=?1", h24)?,
+        },
+        "last_prune": last_prune,
+    }))
 }
 
 #[cfg(test)]

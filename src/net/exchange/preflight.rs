@@ -547,6 +547,8 @@ mod tests {
                 spent: amount("5"),
                 opens: 1,
                 adds: 0,
+                last_buy_ms: 0,
+                buy_order_hashes: Vec::new(),
                 sold: false,
                 seq: 1,
                 leg_cost: amount("5"),

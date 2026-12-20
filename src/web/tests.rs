@@ -2200,6 +2200,8 @@ async fn independent_mode_wallet_rules_and_hedges_api_work_end_to_end() -> Resul
                 spent: "48".parse()?,
                 opens: 1,
                 adds: 0,
+                last_buy_ms: 0,
+                buy_order_hashes: Vec::new(),
                 sold: false,
                 seq: 1,
                 leg_cost: "48".parse()?,
@@ -2221,6 +2223,8 @@ async fn independent_mode_wallet_rules_and_hedges_api_work_end_to_end() -> Resul
                 spent: "36".parse()?,
                 opens: 1,
                 adds: 0,
+                last_buy_ms: 0,
+                buy_order_hashes: Vec::new(),
                 sold: false,
                 seq: 2,
                 leg_cost: "36".parse()?,
@@ -2444,6 +2448,11 @@ async fn web_api_roundtrips_addons_requote_shrink_40pct_and_missed_by_market() -
             venue_terminal_ms: Some(190),
             confirm_ms: Some(3600),
         }),
+        source_order_hash: None,
+        raw_venue_status: Some("EXPIRED".into()),
+        error_code: None,
+        error_message: None,
+        cancel_source: Some("EXCHANGE".into()),
     };
     db::write(&mut c, |tx| {
         tx.execute(
@@ -2481,5 +2490,102 @@ async fn web_api_roundtrips_addons_requote_shrink_40pct_and_missed_by_market() -
     assert_eq!(by_m.len(), 1, "{by_m:?}");
     assert_eq!(by_m[0]["market"], json!("5365692"));
     assert_eq!(by_m[0]["order_unfilled"], json!(1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn master_web_api_exposes_capital_locks_db_health_diags_and_new_risk_guardrails() -> Result<()>
+{
+    let s = Console::start(false).await?;
+    let cfg = Config::load("config.json")?;
+    let w = Watchlist::load("watchlist.json")?;
+    let wa = w.accounts[0].address.clone();
+    let t = now();
+    let mut c = db::open(&s.path)?;
+    db::write(&mut c, |tx| {
+        risk::adopt(tx, &cfg, t)?;
+        db::put(
+            tx,
+            "last_prune",
+            &json!({"time_ms": t - 60_000, "books": 12, "market_frames": 3, "raw_noise": 1}),
+        )?;
+        db::put(
+            tx,
+            "market_meta:5399001",
+            &json!({"id": "5399001", "start": t - 30_000, "end": t + 270_000}),
+        )?;
+        db::lock(tx, "5399001", "当前场次测试冻结")?;
+        db::put(
+            tx,
+            "diag:sig:web:diag1",
+            &crate::engine::DecisionDiag {
+                cause_code: "PRICE_PRECISION_BOUNDARY".into(),
+                cause_cn: "价格精度边界".into(),
+                precision_boundary_hit: true,
+                raw_vwap: Some("0.519999999999999999".parse()?),
+                recovered_vwap: Some("0.52".parse()?),
+                recorded_ms: t,
+                ..Default::default()
+            },
+        )?;
+        tx.execute(
+            "INSERT INTO decisions VALUES('sig:web:diag1','5399001',?,'BUY','U',?,?,?,0,'深度、限价或起订量',180,NULL,NULL,NULL)",
+            rusqlite::params![wa, t - 2_000, t - 1_900, t - 1_800],
+        )?;
+        Ok(())
+    })?;
+
+    // 1. Overview exposes capital_breakdown, 4-bucket locked_markets, db_health, shadow_requotes, and default-OFF flags.
+    let ov = s.get("/api/overview", Some(TOKEN)).await?.body;
+    assert!(
+        ov["capital_breakdown"]["available_cash"].is_string(),
+        "{ov}"
+    );
+    assert_eq!(ov["locked_markets"]["counts"]["active_blocking"], json!(1));
+    assert_eq!(ov["db_health"]["tables"]["diag_kv"], json!(1));
+    assert!(ov["shadow_requotes"].is_array());
+    assert_eq!(ov["limits"]["exact_tick_recovery"], json!(false));
+    assert_eq!(ov["limits"]["add_min_interval_ms"], json!(0));
+    assert_eq!(ov["limits"]["add_no_raise_avg_cost"], json!(false));
+
+    // 2. Round-trip all 5 new risk guardrails through /api/limits.
+    let base = ov["limits"]["risk"].clone();
+    let mut next = base.clone();
+    next["exactTickRecovery"] = json!(true);
+    next["maxAdds"] = json!(2);
+    next["addMinIntervalMs"] = json!(3000);
+    next["addMaxOrder"] = json!("20");
+    next["addNoRaiseAvgCost"] = json!(true);
+    next["addCutoffMs"] = json!(45000);
+    let chk = s
+        .post_json(
+            "/api/limits",
+            &json!({"base": base, "limits": next, "check": true}),
+        )
+        .await?;
+    assert_eq!(chk.status, 200, "{}", chk.body);
+    let saved = s
+        .post_json("/api/limits", &json!({"base": base, "limits": next}))
+        .await?;
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    assert_eq!(saved.body["limits"]["exact_tick_recovery"], json!(true));
+    assert_eq!(saved.body["limits"]["add_min_interval_ms"], json!(3000));
+    assert_eq!(saved.body["limits"]["add_max_order"], json!("20"));
+    assert_eq!(saved.body["limits"]["add_no_raise_avg_cost"], json!(true));
+    assert_eq!(saved.body["limits"]["add_cutoff_ms"], json!(45000));
+
+    // 3. Decisions & Review expose granular cause_code, diag, missed_summary_buckets, granular_reasons.
+    let decs = s.get("/api/decisions", Some(TOKEN)).await?.body;
+    let d0 = &decs.as_array().unwrap()[0];
+    assert_eq!(d0["cause_code"], json!("PRICE_PRECISION_BOUNDARY"));
+    assert_eq!(d0["diag"]["precision_boundary_hit"], json!(true));
+    assert_eq!(d0["diag"]["recovered_vwap"], json!("0.52"));
+
+    let rev = s.get("/api/review", Some(TOKEN)).await?.body;
+    assert_eq!(
+        rev["missed_summary_buckets"]["precision_boundary_hits"],
+        json!(1)
+    );
+    assert!(rev["granular_reasons"].is_array());
     Ok(())
 }

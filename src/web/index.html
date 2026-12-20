@@ -66,9 +66,20 @@
           <div class="meter-fill" id="risk-fill"></div>
         </div>
         <p class="meter-text" id="risk-text"></p>
+        <div id="o-risk-warnings" class="warn-list" hidden></div>
+      </div>
+
+      <div id="o-capital-card" class="card" hidden>
+        <div class="card-head"><h2>资金明细（统一口径）</h2><span id="o-capital-sub" class="muted small"></span></div>
+        <dl id="o-capital-detail" class="kv cap-grid"></dl>
       </div>
 
       <div id="o-hedges" class="card hedge-card" hidden></div>
+
+      <div id="o-shadow-card" class="card" hidden>
+        <div class="card-head"><h2>零成交影子重报实验（只读记录，不发实盘订单）</h2><span id="o-shadow-sub" class="muted small"></span></div>
+        <div id="o-shadow-table" class="scroll"></div>
+      </div>
 
       <div class="grid2">
         <div class="card">
@@ -110,12 +121,16 @@
           <div class="card">
             <h2>数据源与冻结</h2>
             <ul id="sources" class="sources"></ul>
+            <details id="locks-panel" class="locks-panel" hidden>
+              <summary id="locks-summary">冻结市场四分类明细</summary>
+              <div id="locks-body" class="locks-body"></div>
+            </details>
           </div>
         </div>
       </div>
 
       <div class="grid2">
-        <div class="card"><h2>运行信息</h2><dl id="runtime" class="kv"></dl></div>
+        <div class="card"><h2>运行信息与数据库健康</h2><dl id="runtime" class="kv"></dl></div>
         <div class="card" id="limits-card">
           <div class="card-head">
             <h2>风控参数</h2>
@@ -199,6 +214,11 @@
               <span class="hint" id="h-max-chase-pct">0 为关闭；例如 0.2 表示低价档追价不超过目标均价 +20%（且不超过固定追价）</span>
             </div>
             <div class="field-row">
+              <label for="f-exact-tick">单笔精确跳档还原</label>
+              <span class="field"><select id="f-exact-tick"><option value="off">关闭（默认严格模式）</option><option value="on">开启（仅还原可证明的单笔 1-wei 截断）</option></select></span>
+              <span class="hint">仅当单笔成交满足 cash == floor(qty × tick_price)（误差 ≤ 1 wei）才还原到精确档位；多笔混合成交与真实档间均价绝不上调</span>
+            </div>
+            <div class="field-row">
               <label for="f-dynamic-shrink">盘口不足动态缩单</label>
               <span class="field"><select id="f-dynamic-shrink"><option value="off">关闭（必须全额凑齐）</option><option value="on">开启（深度略少时缩单一次成交）</option></select></span>
               <span class="hint">例如预算 50 U、限价内可买 49.98 U 时自动缩单一次买入，绝不拆单追买</span>
@@ -214,14 +234,33 @@
               <span class="hint" id="h-limit-wait-ms">0 为关闭；建议测试 100–500（最大 2000），仅在卖价略高/深度不足时按盘口推送触发，不重复下单</span>
             </div>
             <div class="field-row">
-              <label for="f-requote-zero">零成交作废安全重报</label>
-              <span class="field"><select id="f-requote-zero"><option value="off">关闭（作废后不再补单）</option><option value="on">开启（确认零成交后按盘口最多重报 1 次）</option></select></span>
-              <span class="hint">仅当 FOK 终态确认 0 成交（过期/交易所取消）且原信号仍在短等窗口内才重报；状态未知或部分成交绝不重报</span>
+              <label for="f-requote-zero">零成交影子重报实验</label>
+              <span class="field"><select id="f-requote-zero"><option value="off">关闭（作废后不再记录/重报）</option><option value="on">开启（实盘仅只读影子记录；模拟盘最多重报 1 次）</option></select></span>
+              <span class="hint">实盘模式下严格只读评估若重报是否可成交，绝不自动提交实盘订单或预占资金；状态未知或部分成交绝不触发</span>
             </div>
             <div class="field-row">
               <label for="f-max-adds">同地址同向加仓上限</label>
               <span class="field"><input id="f-max-adds" inputmode="numeric" spellcheck="false" aria-describedby="h-max-adds"><span class="unit">次</span></span>
-              <span class="hint" id="h-max-adds">0 为禁止加仓（默认）；填 1–10 允许同一钱包同方向连续买入时按风控上限追加买入</span>
+              <span class="hint" id="h-max-adds">0 为禁止加仓（默认）；填 1–10 允许同一钱包同方向新订单按风控上限追加买入（同一拆单哈希自动去重）</span>
+            </div>
+            <div class="field-row" id="row-add-min-interval" hidden>
+              <label for="f-add-min-interval">加仓最小间隔</label>
+              <span class="field"><input id="f-add-min-interval" inputmode="numeric" spellcheck="false"><span class="unit">毫秒</span></span>
+              <span class="hint">0 为不限；例如 5000 表示距上次成交至少间隔 5 秒才允许加仓</span>
+            </div>
+            <div class="field-row" id="row-add-max-order" hidden>
+              <label for="f-add-max-order">单次加仓上限</label>
+              <span class="field"><input id="f-add-max-order" inputmode="decimal" spellcheck="false"><span class="unit">U</span></span>
+              <span class="hint">0 为沿用单笔上限；填正数可单独限制加仓金额（不超过单笔上限）</span>
+            </div>
+            <div class="field-row" id="row-add-no-raise" hidden>
+              <label for="f-add-no-raise">加仓不抬高持仓均价</label>
+              <span class="field"><select id="f-add-no-raise"><option value="off">关闭</option><option value="on">开启（新买价不得高于当前持仓均价）</option></select></span>
+            </div>
+            <div class="field-row" id="row-add-cutoff" hidden>
+              <label for="f-add-cutoff">收盘前禁止加仓</label>
+              <span class="field"><input id="f-add-cutoff" inputmode="numeric" spellcheck="false"><span class="unit">秒</span></span>
+              <span class="hint">0 为沿用收盘前停开设置；填更大秒数可更早停止加仓（最大 300 秒）</span>
             </div>
             <div class="field-row">
               <label for="f-trigger-mode">触发模式</label>
@@ -266,7 +305,8 @@
     <section id="tab-decisions" class="tab" role="tabpanel" aria-labelledby="t-decisions" hidden>
       <div class="filters">
         <label>原因 <select id="d-reason"><option value="">全部</option></select></label>
-        <label>搜索 <input id="d-search" type="search" placeholder="用户名 / 地址 / 市场" spellcheck="false"></label>
+        <label>细分诊断 <select id="d-cause"><option value="">全部</option></select></label>
+        <label>搜索 <input id="d-search" type="search" placeholder="用户名 / 地址 / 市场 / 原因" spellcheck="false"></label>
         <label class="check"><input id="d-missed" type="checkbox"> 只看未买上</label>
         <label class="check"><input id="d-history" type="checkbox"> 隐藏历史补账</label>
         <span id="d-count" class="muted small"></span>
@@ -310,6 +350,11 @@
       <div class="card flush">
         <div class="card-head pad"><h2>每一期</h2><span class="muted small">新的在上。盈亏 = 卖出所得 + 结算可兑付 − 买入花费</span></div>
         <div id="v-table" class="scroll"></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>漏单四桶汇总与细粒度原因</h2><span id="v-buckets-sub" class="muted small"></span></div>
+        <div id="v-missed-buckets" class="kpis"></div>
+        <div id="v-granular-reasons" class="scroll"></div>
       </div>
       <div class="card flush">
         <div class="card-head pad"><h2>按市场漏单汇总</h2><span id="v-missed-markets-sub" class="muted small">自动归类各市场成交与未买上原因</span></div>
@@ -560,6 +605,13 @@
       <button id="rule-save" type="submit" class="primary">保存</button>
     </div>
   </form>
+</dialog>
+<dialog id="decision-dialog" aria-labelledby="dd-title">
+  <div class="card-head">
+    <h2 id="dd-title">决策与执行诊断详情</h2>
+    <button id="dd-close" type="button" class="ghost mini">关闭</button>
+  </div>
+  <div id="dd-body"></div>
 </dialog>
 <div id="tooltip" class="tooltip" role="tooltip" hidden></div>
 </body>

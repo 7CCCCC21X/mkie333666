@@ -61,19 +61,23 @@ fn hedges_json(p: &Portfolio, names: &BTreeMap<&str, String>) -> Vec<Value> {
 }
 
 pub fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
+    use rusqlite::OptionalExtension;
     let t = now();
     let g = Graph::load(c, w)?;
     let live = db::flag(c, "live")?;
     let beat = db::get::<i64>(c, "heartbeat")?;
     let p = Portfolio::load(c, cfg, t)?;
     let exit_gaps = load_exit_gaps(c)?;
-    let pending_markets: std::collections::BTreeSet<String> = {
+    let mut pending_counts: BTreeMap<String, usize> = BTreeMap::new();
+    {
         let mut q = c.prepare_cached(
-            "SELECT DISTINCT market FROM intents WHERE status IN ('UNKNOWN','PENDING')",
+            "SELECT market, count(*) FROM intents WHERE status IN ('UNKNOWN','PENDING') GROUP BY market",
         )?;
-        q.query_map([], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<_>>()?
-    };
+        for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+            let (m, n) = row?;
+            pending_counts.insert(m, n.max(0) as usize);
+        }
+    }
     let mut active_meta = std::collections::BTreeSet::<String>::new();
     let mut has_any_meta = false;
     {
@@ -103,12 +107,20 @@ pub fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
     // Keep active frozen markets (still running, open position, or unresolved order) in `sources`;
     // distinguish locks with open exposure (`held_locks`) from active running locks (`active_locks`)
     // and fold already-ended historical locks into `ended_locks` without auto-unlocking anything.
+    // Also build the 4-bucket `locked_markets` view for Console / Check / Telegram.
     let mut held_locks = Vec::<String>::new();
     let mut active_locks = Vec::<String>::new();
     let mut ended_locks = 0usize;
+    let mut bucket_active = Vec::<Value>::new();
+    let mut bucket_held = Vec::<Value>::new();
+    let mut bucket_pending = Vec::<Value>::new();
+    let mut bucket_ended = Vec::<(i64, String, Value)>::new();
     {
         let mut q =
             c.prepare_cached("SELECT key,value FROM kv WHERE key>'lock:' AND key<'lock;'")?;
+        let mut alert_q = c.prepare_cached(
+            "SELECT id,created_ms FROM alerts WHERE id>?1 AND id<?2 ORDER BY rowid DESC LIMIT 1",
+        )?;
         for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
             let (key, raw) = row?;
             let val: Value = serde_json::from_str(&raw)?;
@@ -116,16 +128,66 @@ pub fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
                 continue;
             }
             let id = key.strip_prefix("lock:").unwrap_or_default();
-            let has_open = p
+            let open_qty = p
                 .positions
                 .iter()
-                .any(|(k, x)| crate::orders::pos_market(k) == id && x.qty > ZERO);
-            let has_pending = pending_markets.contains(id);
+                .filter(|(k, x)| crate::orders::pos_market(k) == id && x.qty > ZERO)
+                .try_fold(ZERO, |acc, (_, x)| acc.plus(x.qty))?;
+            let has_open = open_qty > ZERO;
+            let pending_count = pending_counts.get(id).copied().unwrap_or(0);
+            let has_pending = pending_count > 0;
             let has_winner = db::get::<Value>(c, &format!("winner:{id}"))?.is_some();
-            let still_matters = has_open
-                || has_pending
-                || active_meta.contains(id)
-                || (!has_any_meta && !has_winner);
+            let is_active = active_meta.contains(id) || (!has_any_meta && !has_winner);
+            let still_matters = has_open || has_pending || is_active;
+            let prefix = format!("lock:{id}:");
+            let alert: Option<(String, i64)> = alert_q
+                .query_row([prefix.clone(), format!("lock:{id};")], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .optional()?;
+            let reason = alert
+                .as_ref()
+                .and_then(|(aid, _)| aid.strip_prefix(&prefix))
+                .filter(|w| !w.is_empty())
+                .unwrap_or("原因未记录")
+                .to_owned();
+            let locked_ms = alert.as_ref().map(|(_, ms)| *ms);
+            let (category, advice) = if has_pending {
+                ("pending_orders", "存在未决订单，等待核对终态后再评估解锁")
+            } else if has_open {
+                (
+                    "held_positions",
+                    "存在未结清持仓，核对链上份额与账本后手动处理",
+                )
+            } else if is_active {
+                (
+                    "active_blocking",
+                    "当前交易市场已冻结并拦截新单，核对异常后可人工解锁",
+                )
+            } else {
+                (
+                    "ended_historical",
+                    "已结束历史市场，不影响当前与新市场跟单，保留审计记录",
+                )
+            };
+            let detail = json!({
+                "market": id,
+                "category": category,
+                "reason": reason,
+                "locked_ms": locked_ms,
+                "open_qty": open_qty,
+                "pending_count": pending_count,
+                "advice": advice,
+            });
+            if has_pending {
+                bucket_pending.push(detail);
+            } else if has_open {
+                bucket_held.push(detail);
+            } else if is_active {
+                bucket_active.push(detail);
+            } else {
+                bucket_ended.push((locked_ms.unwrap_or(0), id.to_owned(), detail));
+            }
             if still_matters {
                 if has_open || has_pending {
                     held_locks.push(id.to_owned());
@@ -138,6 +200,25 @@ pub fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
             }
         }
     }
+    bucket_ended.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let ended_shown: Vec<Value> = bucket_ended
+        .into_iter()
+        .take(50)
+        .map(|(_, _, v)| v)
+        .collect();
+    let locked_markets = json!({
+        "counts": {
+            "active_blocking": bucket_active.len(),
+            "held_positions": bucket_held.len(),
+            "pending_orders": bucket_pending.len(),
+            "ended_historical": ended_locks,
+            "total": bucket_active.len() + bucket_held.len() + bucket_pending.len() + ended_locks,
+        },
+        "active_blocking": bucket_active,
+        "held_positions": bucket_held,
+        "pending_orders": bucket_pending,
+        "ended_historical": ended_shown,
+    });
     // Outages that ended before they were alerted, counted for today only.
     let today = beijing_day(t);
     let mut q = c.prepare_cached("SELECT key,value FROM kv WHERE key>'brief:' AND key<'brief;'")?;
@@ -150,7 +231,7 @@ pub fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
     }
     let cash_dirty = db::flag(c, "cash_dirty")?;
     let exec_cash_val = db::get::<Value>(c, "execution_cash")?;
-    let available_cash = if live {
+    let confirmed_cash = if live {
         if cash_dirty {
             p.cash
         } else {
@@ -159,10 +240,16 @@ pub fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
     } else {
         p.cash
     };
+    let (pending_buy_principal, max_fee_hold) = crate::orders::pending_buy_breakdown(c)?;
+    let pending_buy_hold = pending_buy_principal.plus(max_fee_hold)?;
+    let available_cash = confirmed_cash.saturating_sub(pending_buy_hold);
+    let shadow_requotes = crate::engine::load_shadow_requotes(c)?;
     Ok(json!({
         "mode":if live{"live"}else{"paper"},"live":live,"version":crate::check::version(),
         "exchange_compiled":cfg!(feature="exchange"),
-        "execution_cash":exec_cash_val,"available_cash":available_cash,"cash_dirty":cash_dirty,
+        "execution_cash":exec_cash_val,"confirmed_cash":confirmed_cash,
+        "pending_buy_principal":pending_buy_principal,"max_fee_hold":max_fee_hold,"pending_buy_hold":pending_buy_hold,
+        "available_cash":available_cash,"cash_dirty":cash_dirty,
         "funds_ready":db::flag(c,"funds_ready")?,
         "wallet_ready":db::flag(c,"wallet_ready")?,"feed":db::get::<String>(c,"feed")?,
         "running":db::running(c,t)?,
@@ -173,7 +260,170 @@ pub fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
         "telegram":if db::get::<Vec<i64>>(c,"routes")?.is_some_and(|v|!v.is_empty()){"enabled"}else{"preview"},
         "delivery":db::notifications(c)?,"metrics":db::metrics(c,false)?,"sources":health,
         "held_locks":held_locks,"active_locks":active_locks,"ended_locks":ended_locks,
+        "locked_markets":locked_markets,
+        "shadow_requotes":shadow_requotes,
         "ws_degraded":db::get::<Value>(c,"ws_degraded")?,
+    }))
+}
+
+/// Computes unified capital & risk-ratio breakdown shared by Web Overview, `/balance`, and `/check`.
+/// Unrealized PnL is computed strictly from latest archived best bids; when any open position lacks
+/// a bid quote, `unrealized_pnl` is `null` (never fabricated).
+pub fn capital_breakdown(
+    c: &Connection,
+    cfg: &Config,
+    t: i64,
+    performance: Option<&Value>,
+) -> Result<Value> {
+    use rusqlite::OptionalExtension;
+    let live = db::flag(c, "live")?;
+    let risk = Risk::load(c, cfg)?;
+    let p = Portfolio::load(c, cfg, t)?;
+    let cash_dirty = db::flag(c, "cash_dirty")?;
+    let confirmed_cash = if live {
+        if cash_dirty {
+            p.cash
+        } else {
+            crate::orders::live_cash(c)?.unwrap_or(p.cash)
+        }
+    } else {
+        p.cash
+    };
+    let (pending_buy_principal, max_fee_hold) = crate::orders::pending_buy_breakdown(c)?;
+    let pending_buy_hold = pending_buy_principal.plus(max_fee_hold)?;
+    let available_cash = confirmed_cash.saturating_sub(pending_buy_hold);
+    let open: Vec<_> = p
+        .positions
+        .iter()
+        .filter(|(_, x)| x.qty >= crate::protocol::MIN_SHARES)
+        .collect();
+    let open_basis = open.iter().try_fold(ZERO, |n, (_, x)| n.plus(x.basis))?;
+    let unredeemed = if live {
+        crate::orders::live_unredeemed(c, confirmed_cash)?
+    } else {
+        ZERO
+    };
+    // Mark-to-market unrealized PnL using latest archived best bid per open position.
+    let mut mark_wei: i128 = 0;
+    let mut basis_wei: i128 = 0;
+    let mut missing_quote = false;
+    let mut oldest_age_ms: Option<i64> = None;
+    let mut book_q = c.prepare_cached(
+        "SELECT snapshot, observed_ms FROM books WHERE market=? ORDER BY time_ms DESC LIMIT 1",
+    )?;
+    for (k, x) in &open {
+        let market = crate::orders::pos_market(k);
+        let row: Option<(String, i64)> = book_q
+            .query_row([market], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let Some((snap, obs_ms)) = row else {
+            missing_quote = true;
+            continue;
+        };
+        let Some(book) = crate::protocol::Book::from_snapshot_json(&snap) else {
+            missing_quote = true;
+            continue;
+        };
+        let Ok(levels) = book.levels(x.dir, crate::protocol::Side::Sell) else {
+            missing_quote = true;
+            continue;
+        };
+        let Some((best_bid, _)) = levels.first().copied() else {
+            missing_quote = true;
+            continue;
+        };
+        let age = t.saturating_sub(obs_ms).max(0);
+        oldest_age_ms = Some(oldest_age_ms.map_or(age, |old| old.max(age)));
+        let mv = x.qty.cost(best_bid)?;
+        mark_wei = mark_wei.saturating_add(i128::try_from(mv.0).unwrap_or(i128::MAX));
+        basis_wei = basis_wei.saturating_add(i128::try_from(x.basis.0).unwrap_or(i128::MAX));
+    }
+    let (unrealized_pnl, unrealized_note) = if open.is_empty() {
+        (Some("0".to_owned()), None)
+    } else if missing_quote {
+        (None, Some("部分持仓缺少最新买盘报价，暂不估算浮动盈亏"))
+    } else {
+        (
+            Some(crate::review::money(mark_wei.saturating_sub(basis_wei))),
+            None,
+        )
+    };
+    let unrealized_stale = oldest_age_ms.is_some_and(|age| age > 60_000);
+
+    // Next executable single-order ceiling considering cash, daily loss room, and max_balance_pct.
+    let loss_room = risk
+        .loss
+        .saturating_sub(p.loss.plus(open_basis)?.plus(pending_buy_hold)?);
+    let mut next_cap = risk.max_order.min(available_cash).min(loss_room);
+    if risk.ratio == ZERO {
+        next_cap = next_cap.min(risk.fixed);
+    }
+    if risk.max_balance_pct > ZERO {
+        let bal_cap = available_cash.cost(risk.max_balance_pct)?;
+        next_cap = next_cap.min(bal_cap);
+    }
+
+    let daily_loss_to_cash_ratio = if available_cash > ZERO {
+        Some(((risk.loss.0 as f64 / available_cash.0 as f64) * 100.0).round() / 100.0)
+    } else {
+        None
+    };
+    let mut risk_warnings = Vec::<String>::new();
+    if available_cash > ZERO && risk.loss > available_cash {
+        let ratio_str = daily_loss_to_cash_ratio
+            .map(|r| format!("{r:.1} 倍"))
+            .unwrap_or_default();
+        risk_warnings.push(format!(
+            "日亏损上限 {} U 超过真实可用余额 {} U（{ratio_str}），建议调低以起到日止损保护",
+            crate::units::short(risk.loss),
+            crate::units::short(available_cash),
+        ));
+    }
+    let single_order_ref = if risk.ratio == ZERO {
+        risk.fixed.min(risk.max_order)
+    } else {
+        risk.max_order
+    };
+    if available_cash > ZERO
+        && single_order_ref > ZERO
+        && single_order_ref.0.saturating_mul(5) > available_cash.0
+    {
+        let pct = (single_order_ref.0 as f64 / available_cash.0 as f64 * 100.0).round() as u64;
+        let survive = (available_cash.0 / single_order_ref.0) as u64;
+        risk_warnings.push(format!(
+            "单笔上限 {} U 占可用余额 {} U 的 {pct}%（高风险，全亏最多连续承受 {survive} 单）",
+            crate::units::short(single_order_ref),
+            crate::units::short(available_cash),
+        ));
+    }
+    let realized_pnl_today = performance
+        .and_then(|v| v["today"]["pnl"].as_str())
+        .map(str::to_owned);
+    let realized_pnl_total = performance
+        .and_then(|v| v["overall"]["pnl"].as_str())
+        .map(str::to_owned);
+
+    Ok(json!({
+        "confirmed_cash": confirmed_cash,
+        "pending_buy_principal": pending_buy_principal,
+        "max_fee_hold": max_fee_hold,
+        "pending_buy_hold": pending_buy_hold,
+        "available_cash": available_cash,
+        "cash_dirty": cash_dirty,
+        "open_position_cost": open_basis,
+        "unredeemed_payout": unredeemed,
+        "realized_pnl_today": realized_pnl_today,
+        "realized_pnl_total": realized_pnl_total,
+        "unrealized_pnl": unrealized_pnl,
+        "unrealized_note": unrealized_note,
+        "unrealized_stale": unrealized_stale,
+        "unrealized_book_age_ms": oldest_age_ms,
+        "next_executable_buy": next_cap,
+        "daily_loss_used": p.loss,
+        "daily_loss_cap": risk.loss,
+        "daily_loss_room": loss_room,
+        "daily_loss_to_cash_ratio": daily_loss_to_cash_ratio,
+        "risk_warnings": risk_warnings,
     }))
 }
 
@@ -203,10 +453,15 @@ fn limits(c: &Connection, cfg: &Config) -> Result<Value> {
         "sizing_mode":risk.sizing_mode.as_str(),
         "max_balance_pct":risk.max_balance_pct,
         "max_chase_pct":risk.max_chase_pct,
+        "exact_tick_recovery":risk.exact_tick_recovery,
         "dynamic_shrink":risk.dynamic_shrink,
         "min_fill_ratio":risk.effective_min_fill_ratio(),
         "limit_wait_ms":risk.limit_wait_ms,
         "max_adds":risk.max_adds,
+        "add_min_interval_ms":risk.add_min_interval_ms,
+        "add_max_order":risk.add_max_order,
+        "add_no_raise_avg_cost":risk.add_no_raise_avg_cost,
+        "add_cutoff_ms":risk.add_cutoff_ms,
         "requote_on_zero_fill":risk.requote_on_zero_fill,
         "instant_follow":risk.instant_follow,
         "trigger":risk.effective_trigger(cfg),"window_ms":risk.effective_window_ms(cfg),
@@ -233,6 +488,16 @@ pub fn overview_with(
     w: &Watchlist,
     performance: Option<Value>,
 ) -> Result<Value> {
+    overview_with_cached(c, cfg, w, performance, None)
+}
+
+pub fn overview_with_cached(
+    c: &Connection,
+    cfg: &Config,
+    w: &Watchlist,
+    performance: Option<Value>,
+    cached_db_health: Option<Value>,
+) -> Result<Value> {
     let t = now();
     let g = Graph::load(c, w)?;
     let name_map = names(&g);
@@ -250,6 +515,11 @@ pub fn overview_with(
         Some(perf) => perf,
         None => crate::review::overview_summary(c, cfg, w, t)?,
     };
+    let cap_breakdown = capital_breakdown(c, cfg, t, Some(&performance))?;
+    let db_health = match cached_db_health {
+        Some(h) => h,
+        None => db::health_stats(c, t)?,
+    };
     let inline_closed = p.positions.values().filter(|x| x.qty == ZERO).count();
     let total_closed = crate::orders::closed_positions_count(c, inline_closed)?;
     let extra = json!({
@@ -260,6 +530,8 @@ pub fn overview_with(
         "hedges":hedges,
         "limits":limits(c, cfg)?,
         "performance":performance,
+        "capital_breakdown":cap_breakdown,
+        "db_health":db_health,
     });
     if let (Value::Object(all), Value::Object(more)) = (&mut v, extra) {
         all.extend(more);
@@ -334,8 +606,10 @@ pub fn positions(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
     }))
 }
 
-/// The newest fill decisions, with the account name for known wallets and linked order terminal status.
+/// The newest fill decisions, with the account name for known wallets, linked order terminal status,
+/// raw venue error details, and granular `DecisionDiag` diagnostics.
 pub fn decisions(c: &Connection, w: &Watchlist, limit: usize) -> Result<Value> {
+    use rusqlite::OptionalExtension;
     let g = Graph::load(c, w)?;
     let names = names(&g);
     let mut q = c.prepare(
@@ -346,15 +620,23 @@ pub fn decisions(c: &Connection, w: &Watchlist, limit: usize) -> Result<Value> {
          LEFT JOIN intents i ON i.hash=d.intent
          ORDER BY d.rowid DESC LIMIT ?",
     )?;
+    let mut diag_q = c.prepare_cached("SELECT value FROM kv WHERE key=?1")?;
     let mut rows = q.query([limit as i64])?;
     let mut list = vec![];
     while let Some(r) = rows.next()? {
+        let id: String = r.get(0)?;
         let wallet: String = r.get(2)?;
         let intent_status: Option<String> = r.get(15)?;
         let intent_data: Option<String> = r.get(16)?;
         let parsed = intent_data
             .as_deref()
             .and_then(|s| serde_json::from_str::<crate::orders::Intent>(s).ok());
+        let diag_raw: Option<String> = diag_q
+            .query_row([format!("diag:{id}")], |dr| dr.get(0))
+            .optional()?;
+        let diag = diag_raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<crate::engine::DecisionDiag>(s).ok());
         let term_cn = parsed.as_ref().map(|i| {
             crate::orders::terminal_reason_cn(
                 i.terminal_reason.as_deref(),
@@ -363,7 +645,7 @@ pub fn decisions(c: &Connection, w: &Watchlist, limit: usize) -> Result<Value> {
             )
         });
         list.push(json!({
-            "id":r.get::<_,String>(0)?,"market":r.get::<_,String>(1)?,"name":names.get(wallet.as_str()),
+            "id":id,"market":r.get::<_,String>(1)?,"name":names.get(wallet.as_str()),
             "wallet":wallet,"side":r.get::<_,String>(3)?,"dir":r.get::<_,String>(4)?,
             "source_ms":r.get::<_,i64>(5)?,"observed_ms":r.get::<_,i64>(6)?,"decided_ms":r.get::<_,i64>(7)?,
             "history":r.get::<_,bool>(8)?,"reason":r.get::<_,String>(9)?,"decision_us":r.get::<_,i64>(10)?,
@@ -372,6 +654,10 @@ pub fn decisions(c: &Connection, w: &Watchlist, limit: usize) -> Result<Value> {
             "intent_status":intent_status,
             "terminal_reason":parsed.as_ref().and_then(|i| i.terminal_reason.as_deref()),
             "terminal_reason_cn":term_cn,
+            "raw_venue_status":parsed.as_ref().and_then(|i| i.raw_venue_status.as_deref()),
+            "error_code":parsed.as_ref().and_then(|i| i.error_code.as_deref()),
+            "error_message":parsed.as_ref().and_then(|i| i.error_message.as_deref()),
+            "cancel_source":parsed.as_ref().and_then(|i| i.cancel_source.as_deref()),
             "filled_qty":parsed.as_ref().map(|i| i.filled.qty),
             "filled_cash":parsed.as_ref().map(|i| i.filled.cash),
             "requested":parsed.as_ref().map(|i| i.requested),
@@ -379,6 +665,9 @@ pub fn decisions(c: &Connection, w: &Watchlist, limit: usize) -> Result<Value> {
             "requote_attempt":parsed.as_ref().map_or(0, |i| i.requote_attempt),
             "submit_book":parsed.as_ref().and_then(|i| i.submit_book.as_ref()),
             "exec_timing":parsed.as_ref().and_then(|i| i.exec_timing.as_ref()),
+            "cause_code":diag.as_ref().map(|d| d.cause_code.as_str()),
+            "cause_cn":diag.as_ref().map(|d| d.cause_cn.as_str()),
+            "diag":diag,
         }));
     }
     Ok(json!(list))

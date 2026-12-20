@@ -361,6 +361,8 @@ fn zero_balance_safety_guardrails_and_exit_under_unfollow() -> Result<()> {
             pre_buy_shares: ZERO,
             opens: 1,
             adds: 0,
+            last_buy_ms: 0,
+            buy_order_hashes: Vec::new(),
             sold: false,
             seq: 1,
         },
@@ -439,6 +441,11 @@ fn zero_balance_safety_guardrails_and_exit_under_unfollow() -> Result<()> {
         terminal_reason: None,
         submit_book: None,
         exec_timing: None,
+        source_order_hash: None,
+        raw_venue_status: None,
+        error_code: None,
+        error_message: None,
+        cancel_source: None,
     };
     c.execute(
         "INSERT INTO intents(id,hash,market,status,source,data) VALUES(?,?,?,?,?,?)",

@@ -581,6 +581,15 @@ impl Network {
                     eprintln!("市场 {id} 限价回落触发检查失败：{e:#}");
                     self.engine.mark_waits_dirty();
                 }
+            } else if self.engine.has_shadow_requotes_for(id)
+                && let Some(market) = self.cache.read().await.markets.get(id).cloned()
+            {
+                let engine = std::sync::Arc::clone(&self.engine);
+                let book_now = b.clone();
+                let _ = self
+                    .db
+                    .atomic(move |c| engine.eval_shadow_requotes(c, &market, &book_now, now()))
+                    .await;
             }
             // Books are the busiest feed. One commit per update made the socket wait for
             // the disk and queued fill decisions behind each sync on the one writer thread.

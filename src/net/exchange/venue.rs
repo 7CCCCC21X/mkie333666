@@ -31,14 +31,230 @@ const RENEW_MIN_AGE_MS: i64 = 30_000;
 /// The request failed before entering the matching engine: refused locally, no connection
 /// opened, or deterministically rejected by HTTP validation/auth/rate-limit (400/401/403/422/429).
 /// Every other failure of a submission (5xx, 408, timeout, mid-stream drop) leaves the order unknown.
-#[derive(Debug)]
-pub(super) struct NotSent(pub &'static str);
+#[derive(Debug, Clone)]
+pub(super) struct NotSent {
+    pub reason: &'static str,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+}
+impl NotSent {
+    pub fn local(reason: &'static str) -> Self {
+        Self {
+            reason,
+            error_code: None,
+            error_message: None,
+        }
+    }
+    pub fn http(
+        reason: &'static str,
+        http_status: u16,
+        error_code: Option<String>,
+        error_message: Option<String>,
+    ) -> Self {
+        Self {
+            reason,
+            error_code: Some(error_code.unwrap_or_else(|| format!("HTTP_{http_status}"))),
+            error_message,
+        }
+    }
+}
 impl std::fmt::Display for NotSent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
+        f.write_str(self.reason)
     }
 }
 impl std::error::Error for NotSent {}
+
+/// Non-deterministic HTTP rejection (e.g. 5xx, 408) where the order may or may not have entered
+/// the matching engine: leaves order `UNKNOWN` while preserving sanitized HTTP/venue diagnostics.
+#[derive(Debug, Clone)]
+pub(super) struct VenueHttpError {
+    pub http_status: u16,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+}
+impl std::fmt::Display for VenueHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "交易接口拒绝或未确认，HTTP {}", self.http_status)
+    }
+}
+impl std::error::Error for VenueHttpError {}
+
+/// Sanitizes an error snippet from a venue HTTP body so no JWT, bearer token, API key,
+/// session token, 64-hex private key/signature, or control character can ever be persisted or displayed.
+pub(super) fn sanitize_venue_text(
+    raw: &str,
+    api_key: &str,
+    session_token: Option<&str>,
+    max_chars: usize,
+) -> Option<String> {
+    let mut cleaned = raw.replace(['\r', '\n', '\t'], " ");
+    let scrub_secret = |buf: &mut String, secret: &str| {
+        if secret.len() < 6 {
+            return;
+        }
+        *buf = buf.replace(secret, "[REDACTED]");
+        // Also scrub prefixes in case 512-byte body truncation cut a echoed secret mid-token.
+        if secret.len() >= 12 {
+            let prefix: String = secret.chars().take(12).collect();
+            if buf.contains(&prefix) {
+                let mut out = String::with_capacity(buf.len());
+                let mut rest = buf.as_str();
+                while let Some(pos) = rest.find(&prefix) {
+                    out.push_str(&rest[..pos]);
+                    out.push_str("[REDACTED]");
+                    let after = &rest[pos + prefix.len()..];
+                    let skip = after
+                        .find(|c: char| {
+                            c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '{' | '}')
+                        })
+                        .unwrap_or(after.len());
+                    rest = &after[skip..];
+                }
+                out.push_str(rest);
+                *buf = out;
+            }
+        }
+    };
+    scrub_secret(&mut cleaned, api_key);
+    if let Some(tok) = session_token {
+        scrub_secret(&mut cleaned, tok);
+    }
+    let is_jwt_str = |s: &str| s.starts_with("eyJ") && s.len() >= 20 && s.contains('.');
+    let is_long_hex_str = |s: &str| {
+        let low = s.to_ascii_lowercase();
+        let body = low.strip_prefix("0x").unwrap_or(&low);
+        body.len() >= 64 && body.bytes().all(|b| b.is_ascii_hexdigit())
+    };
+    let is_secret_key = |k: &str| {
+        let low = k
+            .trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | '{' | '}' | '[' | ']'))
+            .to_ascii_lowercase();
+        matches!(
+            low.as_str(),
+            "api_key"
+                | "apikey"
+                | "api-key"
+                | "x-api-key"
+                | "authorization"
+                | "private_key"
+                | "private-key"
+                | "secret"
+                | "signature"
+                | "sig"
+                | "jwt"
+                | "token"
+                | "access_token"
+                | "auth_token"
+        ) || low.contains("api_key")
+            || low.contains("apikey")
+            || low.contains("api-key")
+            || low.contains("authorization")
+            || low.contains("private_key")
+            || low.contains("private-key")
+            || low.contains("secret")
+            || low.contains("signature")
+    };
+    let mut tokens: Vec<String> = Vec::new();
+    let mut redact_next = false;
+    for part in cleaned.split_whitespace() {
+        let stripped = part
+            .trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | '{' | '}' | '[' | ']'));
+        if redact_next {
+            tokens.push("[REDACTED]".into());
+            redact_next = false;
+            continue;
+        }
+        let lower = stripped.to_ascii_lowercase();
+        if lower == "bearer"
+            || lower.ends_with(":\"bearer")
+            || lower.ends_with(":bearer")
+            || lower.ends_with("=bearer")
+        {
+            tokens.push("[REDACTED_FIELD]".into());
+            redact_next = true;
+            continue;
+        }
+        let has_secret_val = stripped
+            .split(['=', ':'])
+            .map(|seg| {
+                seg.trim_matches(|c: char| {
+                    matches!(c, '"' | '\'' | ',' | ';' | '{' | '}' | '[' | ']')
+                })
+            })
+            .any(|seg| is_jwt_str(seg) || is_long_hex_str(seg));
+        if is_jwt_str(stripped) || is_long_hex_str(stripped) || has_secret_val {
+            tokens.push("[REDACTED]".into());
+            continue;
+        }
+        if let Some((k, v)) = stripped.split_once(['=', ':']) {
+            let v_clean = v.trim_matches(|c: char| {
+                matches!(c, '"' | '\'' | ',' | ';' | '{' | '}' | '[' | ']')
+            });
+            if is_secret_key(k) {
+                tokens.push("[REDACTED_FIELD]".into());
+                // Space-separated KV such as `"token": "opaque_secret"` has empty RHS in this token.
+                if v_clean.is_empty() || v_clean.eq_ignore_ascii_case("bearer") {
+                    redact_next = true;
+                }
+                continue;
+            }
+        } else if is_secret_key(stripped) {
+            tokens.push("[REDACTED_FIELD]".into());
+            redact_next = true;
+            continue;
+        }
+        tokens.push(part.chars().filter(|c| !c.is_control()).collect());
+    }
+    let joined = tokens.join(" ");
+    let trimmed = joined.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut out: String = trimmed.chars().take(max_chars).collect();
+    if trimmed.chars().count() > max_chars {
+        out.push('…');
+    }
+    Some(out)
+}
+
+/// Extracts sanitized `(error_code, error_message)` from a bounded non-2xx response body.
+pub(super) fn extract_venue_error(
+    body: &[u8],
+    api_key: &str,
+    session_token: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    if body.is_empty() {
+        return (None, None);
+    }
+    if let Ok(v) = serde_json::from_slice::<Value>(body) {
+        let pick_str = |val: &Value| -> Option<String> {
+            if let Some(s) = val.as_str() {
+                Some(s.to_owned())
+            } else if val.is_number() {
+                Some(val.to_string())
+            } else {
+                None
+            }
+        };
+        let raw_code = pick_str(&v["code"])
+            .or_else(|| pick_str(&v["errorCode"]))
+            .or_else(|| pick_str(&v["error"]["code"]))
+            .or_else(|| pick_str(&v["statusCode"]));
+        let raw_msg = pick_str(&v["message"])
+            .or_else(|| pick_str(&v["error"]["message"]))
+            .or_else(|| pick_str(&v["error"]))
+            .or_else(|| pick_str(&v["detail"]))
+            .or_else(|| pick_str(&v["reason"]));
+        let code = raw_code.and_then(|s| sanitize_venue_text(&s, api_key, session_token, 48));
+        let msg = raw_msg.and_then(|s| sanitize_venue_text(&s, api_key, session_token, 160));
+        if code.is_some() || msg.is_some() {
+            return (code, msg);
+        }
+    }
+    let raw = String::from_utf8_lossy(body);
+    (None, sanitize_venue_text(&raw, api_key, session_token, 160))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum CancelOutcome {
@@ -124,13 +340,15 @@ impl Venue {
         token: Option<&str>,
     ) -> Result<Value> {
         if now() < self.wait_until.load(Ordering::Acquire) {
-            return Err(NotSent("交易接口退避中").into());
+            return Err(NotSent::local("交易接口退避中").into());
         }
         let root = match protocol {
             Protocol::Legacy => &self.base,
             Protocol::Predict => &self.base_v2,
         };
-        let url = root.join(path).map_err(|_| NotSent("交易接口路径无效"))?;
+        let url = root
+            .join(path)
+            .map_err(|_| NotSent::local("交易接口路径无效"))?;
         let is_post = data.is_some();
         let mut req = if let Some(body) = data {
             self.client.post(url).json(&body)
@@ -149,7 +367,7 @@ impl Venue {
                 // A connect error means DNS, TCP, TLS or the proxy failed before a
                 // connection existed, so no part of the request was written.
                 if e.is_connect() {
-                    anyhow::Error::new(NotSent("交易接口无法连接"))
+                    anyhow::Error::new(NotSent::local("交易接口无法连接"))
                 } else {
                     anyhow::anyhow!("交易请求未确认")
                 }
@@ -193,6 +411,19 @@ impl Venue {
             }
         }
         if !res.status().is_success() {
+            // Read at most 512 bytes of the error body for sanitized diagnostics (never blocks long or leaks secrets).
+            let mut err_buf = Zeroizing::new(Vec::new());
+            while err_buf.len() < 512 {
+                match res.chunk().await {
+                    Ok(Some(chunk)) => {
+                        let rem = 512 - err_buf.len();
+                        err_buf.extend_from_slice(&chunk[..chunk.len().min(rem)]);
+                    }
+                    _ => break,
+                }
+            }
+            let api_key_str = self.api_key.to_str().unwrap_or("");
+            let (err_code, err_msg) = extract_venue_error(&err_buf, api_key_str, token);
             // Deterministic HTTP rejections before matching cannot leave a live resting order.
             if is_post && matches!(code, 400 | 401 | 403 | 422 | 429) {
                 let reason = match code {
@@ -201,9 +432,14 @@ impl Venue {
                     429 => "交易所触发限频",
                     _ => "交易所拒绝请求",
                 };
-                return Err(NotSent(reason).into());
+                return Err(NotSent::http(reason, code, err_code, err_msg).into());
             }
-            bail!("交易接口拒绝或未确认，HTTP {code}");
+            return Err(VenueHttpError {
+                http_status: code,
+                error_code: Some(err_code.unwrap_or_else(|| format!("HTTP_{code}"))),
+                error_message: err_msg,
+            }
+            .into());
         }
         let mut buf = Zeroizing::new(Vec::new());
         while let Some(b) = res
@@ -352,15 +588,15 @@ impl Venue {
         session: &Session,
     ) -> Result<Option<i64>> {
         if session.expires <= now() + 5000 {
-            return Err(NotSent("会话即将失效").into());
+            return Err(NotSent::local("会话即将失效").into());
         }
-        let expected = plan.hash().map_err(|_| NotSent("订单哈希无效"))?;
+        let expected = plan.hash().map_err(|_| NotSent::local("订单哈希无效"))?;
         let body = self
             .signer
             .order(plan)
-            .map_err(|_| NotSent("订单签名失败"))?;
+            .map_err(|_| NotSent::local("订单签名失败"))?;
         if now() > expires {
-            return Err(NotSent("请求前信号已过期").into());
+            return Err(NotSent::local("请求前信号已过期").into());
         }
         let d = self
             .request_for(plan.protocol, "orders", Some(body), Some(&session.token))
@@ -576,5 +812,47 @@ mod tests {
         assert_ne!(venue.jwt().await?.token, current.token);
         assert_eq!(logins.load(SeqCst), 2);
         Ok(())
+    }
+
+    #[test]
+    fn venue_error_extraction_redacts_secrets_and_preserves_codes() {
+        let api_key = "pk_live_supersecret_987654321";
+        let session_tok = "sess_tok_very_sensitive_123456";
+        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let priv_hex = format!("0x{}", "ab".repeat(32));
+        let bare_hex = "cd".repeat(32);
+        let body = format!(
+            r#"{{"code":"FOK_NO_MATCH","message":"Order failed with Bearer {jwt} api_key={api_key} sig={priv_hex} {bare_hex} and insufficient liquidity"}}"#
+        );
+        let (code, msg) = extract_venue_error(body.as_bytes(), api_key, Some(session_tok));
+        assert_eq!(code.as_deref(), Some("FOK_NO_MATCH"));
+        let m = msg.expect("sanitized message");
+        assert!(m.contains("insufficient liquidity"), "{m}");
+        assert!(!m.contains(api_key), "API key leaked: {m}");
+        assert!(!m.contains("eyJhbG"), "JWT leaked: {m}");
+        assert!(!m.contains(&priv_hex), "0x 64-hex leaked: {m}");
+        assert!(!m.contains(&bare_hex), "bare 64-hex leaked: {m}");
+        assert!(m.contains("[REDACTED]"));
+
+        // Spaced KV, x-api-key, embedded Authorization:Bearer, and truncated secret prefixes.
+        let spaced = format!(
+            r#"{{ "token": "opaque_secret_val_99", "x-api-key": "k_val_77", "Authorization":"Bearer secret_bearer_88", "cut": "{}" }}"#,
+            &session_tok[..14]
+        );
+        let (_, m2) = extract_venue_error(spaced.as_bytes(), api_key, Some(session_tok));
+        let m2 = m2.expect("sanitized spaced body");
+        assert!(
+            !m2.contains("opaque_secret_val_99"),
+            "spaced token leaked: {m2}"
+        );
+        assert!(!m2.contains("k_val_77"), "x-api-key leaked: {m2}");
+        assert!(
+            !m2.contains("secret_bearer_88"),
+            "embedded Bearer leaked: {m2}"
+        );
+        assert!(
+            !m2.contains("sess_tok_very"),
+            "truncated session token leaked: {m2}"
+        );
     }
 }

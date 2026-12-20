@@ -341,6 +341,13 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
     if current.is_none() && next.is_none() {
         p.push("没有找到当前或下一期市场，暂时不会跟单".into());
     }
+    let mut pending_markets: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut pq = c.prepare_cached(
+        "SELECT DISTINCT market FROM intents WHERE status IN ('UNKNOWN','PENDING')",
+    )?;
+    for mid in pq.query_map([], |r| r.get::<_, String>(0))? {
+        pending_markets.insert(mid?);
+    }
     let mut locked = vec![];
     let mut q = c.prepare_cached(
         "SELECT substr(key,6) FROM kv WHERE key>'lock:' AND key<'lock;' AND value='true'",
@@ -350,7 +357,11 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
     }
     let mut old = 0;
     for id in &locked {
-        let matters = rounds.iter().any(|r| r.0 == *id) || open.iter().any(|(m, _)| *m == id);
+        let matters = rounds.iter().any(|r| r.0 == *id)
+            || open
+                .iter()
+                .any(|(k, _)| crate::orders::pos_market(k) == id.as_str())
+            || pending_markets.contains(id);
         if !matters {
             old += 1;
             continue;
@@ -472,6 +483,8 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
             }
         }
     }
+    let (pending_principal, pending_fee) = crate::orders::pending_buy_breakdown(c)?;
+    let pending_hold = pending_principal.plus(pending_fee)?;
     if live {
         if live_unred > ZERO {
             writeln!(
@@ -495,6 +508,19 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
             short(pf.cash),
             short(basis)
         )?;
+    }
+    if pending_hold > ZERO {
+        if pending_fee > ZERO {
+            writeln!(
+                s,
+                "在途买入预占：{} U（本金 {} U + 最大费率预占 {} U）",
+                short(pending_hold),
+                short(pending_principal),
+                short(pending_fee)
+            )?;
+        } else {
+            writeln!(s, "在途买入预占：{} U", short(pending_hold))?;
+        }
     }
     writeln!(
         s,
@@ -561,6 +587,9 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
             crate::risk::format_pct(risk.max_chase_pct)
         )?;
     }
+    if risk.exact_tick_recovery {
+        s.push_str("，单笔精确跳档还原开");
+    }
     if risk.dynamic_shrink {
         write!(
             s,
@@ -575,7 +604,11 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
         write!(s, "，同地址最多加仓 {} 次", risk.max_adds)?;
     }
     if risk.requote_on_zero_fill {
-        s.push_str("，零成交安全重报开");
+        if live {
+            s.push_str("，零成交影子重报实验开（只读不发实盘单）");
+        } else {
+            s.push_str("，零成交模拟重报开");
+        }
     }
     s.push('\n');
     let streaks = crate::risk::StreakState::load(c, t)?;
@@ -929,6 +962,22 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
     if !latest.is_empty() {
         writeln!(s, "最近提醒：{}", latest.join("；"))?;
     }
+    if let Ok(h) = db::health_stats(c, t) {
+        let size_bytes = h["size_bytes"].as_i64().unwrap_or(0);
+        let tb = &h["tables"];
+        let dec = tb["decisions"].as_i64().unwrap_or(0);
+        let ord = tb["intents"].as_i64().unwrap_or(0);
+        let bk = tb["books"].as_i64().unwrap_or(0);
+        let pruned_at = h["last_prune"]["time_ms"].as_i64().filter(|ms| *ms > 0);
+        if pruned_at.is_some() || dec > 0 || ord > 0 || size_bytes >= 10 * 1024 * 1024 {
+            let mb = size_bytes as f64 / (1024.0 * 1024.0);
+            let prune_str = pruned_at.map_or_else(|| "尚未触发".to_owned(), |ms| when(t, ms));
+            writeln!(
+                s,
+                "\n【数据库】占用 {mb:.2} MB（决策 {dec} / 订单 {ord} / 盘口 {bk} 行），最近清理：{prune_str}"
+            )?;
+        }
+    }
 
     let mut out = String::from("全面检查\n");
     if p.is_empty() {
@@ -991,6 +1040,9 @@ pub(crate) fn explain(reason: &str, cfg: &Config) -> String {
         "等待期间目标已减仓" => "没跟：等待限价回落期间目标已卖出减仓",
         "等待限价回落" => "等待中：盘口卖价略高或深度略少，短暂等待回落至限价内",
         "等待零成交重报" => "等待中：原单确认零成交，等待新盘口评估安全重报",
+        "实盘禁止自动零成交重发" => {
+            "没跟：实盘模式禁止自动重发零成交作废订单（仅记录只读影子实验）"
+        }
         "集群去重或反手次数已满" => {
             "没跟：这一场已有持仓（跟的别人或同一方向），或反手次数已满"
         }
@@ -1247,15 +1299,26 @@ pub fn orders(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Str
         };
         let buy = i.side == Side::Buy;
         let at = at.map_or_else(|| "时间未知".to_owned(), |x| stamp(t, x));
+        let state_label = if i.terminal_reason.is_some() {
+            crate::orders::terminal_reason_cn(i.terminal_reason.as_deref(), i.status, buy)
+        } else {
+            order_state(&status).to_owned()
+        };
         write!(
             s,
-            "\n{at} {}{} · {}，跟随 {}\n→ {}",
+            "\n{at} {}{} · {}，跟随 {}\n→ {state_label}",
             i.side.cn(),
             i.dir.cn(),
             clip(&i.market, 20),
             names.of(&i.leader),
-            order_state(&status)
         )?;
+        if let Some(ref code) = i.error_code {
+            if let Some(ref msg) = i.error_message {
+                write!(s, "（{code}: {}）", clip(msg, 48))?;
+            } else {
+                write!(s, "（{code}）")?;
+            }
+        }
         if i.filled.qty > ZERO {
             let avg = i.filled.cash.ratio(ONE, i.filled.qty)?;
             write!(
@@ -1289,6 +1352,389 @@ pub fn orders(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Str
         if unknown > 0 {
             write!(s, "，其中状态未知 {unknown} 笔，那一场核对完前不再下单")?;
         }
+    }
+    Ok(s.trim_end().to_owned())
+}
+
+/// Telegram `/balance`: unified capital breakdown matching Web Console Overview.
+pub fn balance_page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<String> {
+    let live = db::flag(c, "live")?;
+    let perf = review::overview_summary(c, cfg, w, t)?;
+    let cap = report::capital_breakdown(c, cfg, t, Some(&perf))?;
+    let val = |k: &str| {
+        cap[k]
+            .as_str()
+            .and_then(|s| s.parse::<Amount>().ok())
+            .map(short)
+            .unwrap_or_else(|| "0".to_owned())
+    };
+    let mut s = format!("资金与余额详情（{}）\n", if live { "实盘" } else { "模拟" });
+    writeln!(s, "确认余额：{} U", val("confirmed_cash"))?;
+    let hold_str = val("pending_buy_hold");
+    if hold_str != "0" {
+        writeln!(
+            s,
+            "在途买入预占：{} U（本金 {} U + 最大费率预占 {} U）",
+            hold_str,
+            val("pending_buy_principal"),
+            val("max_fee_hold")
+        )?;
+    } else {
+        writeln!(s, "在途买入预占：0 U")?;
+    }
+    writeln!(
+        s,
+        "真实可用余额：{} U{}",
+        val("available_cash"),
+        if cap["cash_dirty"].as_bool() == Some(true) {
+            "（成交同步中）"
+        } else {
+            ""
+        }
+    )?;
+    writeln!(s, "当前持仓成本：{} U", val("open_position_cost"))?;
+    let unred = val("unredeemed_payout");
+    if unred != "0" {
+        writeln!(s, "待兑付赢单：约 {unred} U")?;
+    }
+    match cap["unrealized_pnl"].as_str() {
+        Some(u) => {
+            let stale = if cap["unrealized_stale"].as_bool() == Some(true) {
+                "（盘口超 60 秒）"
+            } else {
+                ""
+            };
+            writeln!(s, "未实现盈亏：{u} U{stale}")?;
+        }
+        None => {
+            let note = cap["unrealized_note"]
+                .as_str()
+                .unwrap_or("缺少最新报价，暂不估算");
+            writeln!(s, "未实现盈亏：—（{note}）")?;
+        }
+    }
+    if let Some(today_pnl) = cap["realized_pnl_today"].as_str() {
+        writeln!(s, "今日已实现盈亏：{today_pnl} U")?;
+    }
+    if let Some(total_pnl) = cap["realized_pnl_total"].as_str() {
+        writeln!(s, "累计已实现盈亏：{total_pnl} U")?;
+    }
+    writeln!(
+        s,
+        "今日亏损额度：已用 {} / {} U（剩余 {} U）",
+        val("daily_loss_used"),
+        val("daily_loss_cap"),
+        val("daily_loss_room")
+    )?;
+    writeln!(s, "下一单最高可执行：{} U", val("next_executable_buy"))?;
+    if let Some(warns) = cap["risk_warnings"].as_array()
+        && !warns.is_empty()
+    {
+        s.push_str("\n【风险提醒】");
+        for w_msg in warns {
+            if let Some(txt) = w_msg.as_str() {
+                writeln!(s, "\n⚠️ {txt}")?;
+            }
+        }
+    }
+    Ok(s.trim_end().to_owned())
+}
+
+/// Telegram `/positions`: open positions with mark-to-market, hedges, exit gaps, and pending orders.
+pub fn positions_page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<String> {
+    let cfg = &Risk::config(c, cfg)?;
+    let names = Names::new(&Graph::load(c, w)?);
+    let pf = Portfolio::load(c, cfg, t)?;
+    let open: Vec<_> = pf
+        .positions
+        .iter()
+        .filter(|(_, x)| x.qty >= MIN_SHARES)
+        .collect();
+    let basis = open.iter().try_fold(ZERO, |n, (_, x)| n.plus(x.basis))?;
+    let mut s = format!("当前持仓（{} 个，总成本 {} U）\n", open.len(), short(basis));
+    if open.is_empty() {
+        s.push_str("\n当前无持仓。");
+    } else {
+        let mut book_q = c.prepare_cached(
+            "SELECT snapshot, observed_ms FROM books WHERE market=? ORDER BY time_ms DESC LIMIT 1",
+        )?;
+        for (key, x) in &open {
+            let market = crate::orders::pos_market(key);
+            let avg = x.basis.ratio(ONE, x.qty).ok().map(price);
+            let mut line = format!(
+                "\n市场 {} {} {} 份 · 成本 {} U",
+                clip(market, 20),
+                x.dir.cn(),
+                short(x.qty),
+                short(x.basis)
+            );
+            if let Some(a) = avg {
+                write!(line, "（均价 {a}）")?;
+            }
+            write!(line, " · 跟随 {}", names.of(&x.leader))?;
+            if x.adds > 0 {
+                write!(line, " · 加仓 {} 次", x.adds)?;
+            }
+            if let Ok(Some((snap, _))) = book_q
+                .query_row([market], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })
+                .optional()
+                && let Some(book) = crate::protocol::Book::from_snapshot_json(&snap)
+                && let Ok(lvls) = book.levels(x.dir, Side::Sell)
+                && let Some((bid, _)) = lvls.first().copied()
+                && let Ok(mv) = x.qty.cost(bid)
+            {
+                let mv_i = i128::try_from(mv.0).unwrap_or(0);
+                let bs_i = i128::try_from(x.basis.0).unwrap_or(0);
+                write!(
+                    line,
+                    "\n  买一 {}｜估算浮盈 {} U",
+                    price(bid),
+                    review::money(mv_i.saturating_sub(bs_i))
+                )?;
+            }
+            s.push_str(&line);
+        }
+    }
+    let hedges = pf.hedges();
+    if !hedges.is_empty() {
+        s.push_str("\n\n【双边反向持仓】");
+        for h in hedges {
+            writeln!(
+                s,
+                "\n市场 {}：涨 {} 份 + 跌 {} 份｜若涨胜 {} U，若跌胜 {} U{}",
+                h.market,
+                short(h.up_qty),
+                short(h.down_qty),
+                review::money(h.if_up_wins_wei),
+                review::money(h.if_down_wins_wei),
+                if h.guaranteed_loss {
+                    " ⚠️双边预计亏损"
+                } else {
+                    ""
+                }
+            )?;
+        }
+    }
+    let pending: i64 = c.query_row(
+        "SELECT count(*) FROM intents WHERE status IN ('UNKNOWN','PENDING')",
+        [],
+        |r| r.get(0),
+    )?;
+    if pending > 0 {
+        writeln!(s, "\n\n未完成订单：{pending} 笔（发 /orders 查看明细）")?;
+    }
+    Ok(s.trim_end().to_owned())
+}
+
+/// Telegram `/risk`: concise view of active risk parameters, guardrails, cooldowns, and warnings.
+pub fn risk_page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<String> {
+    let live = db::flag(c, "live")?;
+    let risk = Risk::load(c, cfg)?;
+    let eff = Risk::config(c, cfg)?;
+    let cap = report::capital_breakdown(c, cfg, t, None)?;
+    let names = Names::new(&Graph::load(c, w)?);
+    let streaks = crate::risk::StreakState::load(c, t)?;
+    let mut s = String::from("当前风控与策略开关\n");
+    let mode_desc = if risk.ratio > ZERO {
+        let basis = match risk.sizing_mode {
+            crate::risk::SizingMode::TargetCash => "目标买入额",
+            crate::risk::SizingMode::TargetShares => "目标买入份额",
+            crate::risk::SizingMode::Balance => "可用余额",
+        };
+        format!(
+            "按{basis} × {}（单笔上限 {} U）",
+            risk.ratio,
+            short(risk.max_order)
+        )
+    } else {
+        format!(
+            "固定 {} U（单笔上限 {} U）",
+            short(risk.fixed),
+            short(risk.max_order)
+        )
+    };
+    writeln!(s, "\n【金额与仓位】\n下单方式：{mode_desc}")?;
+    writeln!(
+        s,
+        "单场累计上限：{} U · 同时持仓市场：{} 个 · 日亏上限：{} U",
+        short(risk.max_market),
+        risk.max_markets,
+        short(risk.loss)
+    )?;
+    if risk.max_balance_pct > ZERO {
+        writeln!(
+            s,
+            "单笔余额占比上限：{}",
+            crate::risk::format_pct(risk.max_balance_pct)
+        )?;
+    }
+    writeln!(
+        s,
+        "跟单模式：{} · 即时跟单：{} · 同向确认：{} 个钱包",
+        risk.copy_mode.cn(),
+        if risk.instant_follow { "开" } else { "关" },
+        eff.confirmations
+    )?;
+    writeln!(
+        s,
+        "追价：+{} · 最高买价：{} · 收盘前停开：{} 秒",
+        price(eff.chase),
+        price(eff.max_price),
+        eff.cutoff / 1000
+    )?;
+    writeln!(s, "\n【执行与实验开关（默认关闭）】")?;
+    writeln!(
+        s,
+        "单笔精确跳档还原：{}（/tickfix on|off）",
+        if risk.exact_tick_recovery {
+            "开"
+        } else {
+            "关（严格模式）"
+        }
+    )?;
+    writeln!(
+        s,
+        "动态缩单：{}",
+        if risk.dynamic_shrink {
+            format!(
+                "开（最低覆盖 {}）",
+                crate::risk::format_pct(risk.effective_min_fill_ratio())
+            )
+        } else {
+            "关".to_owned()
+        }
+    )?;
+    writeln!(
+        s,
+        "限价短等：{}",
+        if risk.limit_wait_ms > 0 {
+            format!("{} ms", risk.limit_wait_ms)
+        } else {
+            "关".to_owned()
+        }
+    )?;
+    writeln!(
+        s,
+        "同向加仓：{}",
+        if risk.max_adds > 0 {
+            format!(
+                "最多 {} 次（间隔 ≥ {} ms，单次上限 {} U，不抬高成本：{}，收盘前 {} 秒禁加）",
+                risk.max_adds,
+                risk.add_min_interval_ms,
+                if risk.add_max_order > ZERO {
+                    short(risk.add_max_order)
+                } else {
+                    "沿用单笔".to_owned()
+                },
+                if risk.add_no_raise_avg_cost {
+                    "开"
+                } else {
+                    "关"
+                },
+                risk.add_cutoff_ms / 1000
+            )
+        } else {
+            "关".to_owned()
+        }
+    )?;
+    writeln!(
+        s,
+        "零成交重报：{}",
+        if risk.requote_on_zero_fill {
+            if live {
+                "开（实盘仅只读影子实验，不自动重发订单）"
+            } else {
+                "开（模拟重报）"
+            }
+        } else {
+            "关"
+        }
+    )?;
+    let cooling: Vec<String> = streaks
+        .wallet_cooldown
+        .iter()
+        .filter(|(_, until)| **until > t)
+        .map(|(a, until)| format!("{}（至 {}）", names.of(a), clock(*until)))
+        .collect();
+    writeln!(
+        s,
+        "\n【连亏保护】全局连亏 {}/{} · 单钱包连亏 {} 期冷却 {} 分钟",
+        streaks.global_losses,
+        risk.max_loss_streak,
+        risk.wallet_loss_streak,
+        if risk.wallet_cooldown_mins > 0 {
+            risk.wallet_cooldown_mins
+        } else {
+            30
+        }
+    )?;
+    if !cooling.is_empty() {
+        writeln!(s, "当前冷却中：{}", cooling.join("、"))?;
+    }
+    if let Some(warns) = cap["risk_warnings"].as_array()
+        && !warns.is_empty()
+    {
+        s.push_str("\n【风险警告】");
+        for w_msg in warns {
+            if let Some(txt) = w_msg.as_str() {
+                writeln!(s, "\n⚠️ {txt}")?;
+            }
+        }
+    }
+    Ok(s.trim_end().to_owned())
+}
+
+/// Telegram `/latency`: full P50/P95/P99/Max signal and order latency breakdown.
+pub fn latency_page(c: &Connection, w: &Watchlist, t: i64) -> Result<String> {
+    let live = db::flag(c, "live")?;
+    let timing = report::latency(c, w, 5, 0)?;
+    let stages = &timing["signals"]["stages"];
+    let mut s = String::from("延迟诊断（出块 → 推送 → 决策 → 下单）\n");
+    let n = stages["total"]["n"].as_u64().unwrap_or(0);
+    if n == 0 {
+        s.push_str("\n暂无实时成交延迟样本。");
+    } else {
+        writeln!(s, "\n实时样本：{n} 笔（单位：ms）")?;
+        for (label, key) in [
+            ("链上推送", "push"),
+            ("区块头校验", "header"),
+            ("本地决策", "decision"),
+            ("下单往返", "order"),
+            ("端到端总计", "total"),
+        ] {
+            let st = &stages[key];
+            if st["n"].as_u64().unwrap_or(0) > 0 {
+                writeln!(
+                    s,
+                    "{label}：P50 {}｜P95 {}｜P99 {}｜最大 {}",
+                    ms(&st["p50"]),
+                    ms(&st["p95"]),
+                    ms(&st["p99"]),
+                    ms(&st["max"]),
+                )?;
+            }
+        }
+    }
+    if let Some(run) = timing["runs"].get(0) {
+        let est = if live {
+            &run["estimates"]["live_sent"]
+        } else {
+            &run["estimates"]["paper_buy"]
+        };
+        let at = run["started_ms"]
+            .as_i64()
+            .map_or_else(|| "时间未知".to_owned(), |x| when(t, x));
+        writeln!(
+            s,
+            "\n最近测速（{at}）：出块到{} P50 {} ms｜P95 {} ms",
+            if live { "发出订单" } else { "模拟成交" },
+            ms(&est["p50"]),
+            ms(&est["p95"])
+        )?;
+    } else {
+        s.push_str("\n最近测速：暂无（可在控制台“测速”页运行一次）");
     }
     Ok(s.trim_end().to_owned())
 }
@@ -1748,6 +2194,8 @@ mod tests {
                 spent: a("5"),
                 opens: 1,
                 adds: 0,
+                last_buy_ms: 0,
+                buy_order_hashes: Vec::new(),
                 sold: false,
                 seq: 1,
                 leg_cost: a("5"),
@@ -1770,6 +2218,8 @@ mod tests {
                 spent: a("5"),
                 opens: 1,
                 adds: 0,
+                last_buy_ms: 0,
+                buy_order_hashes: Vec::new(),
                 sold: true,
                 seq: 1,
                 leg_cost: ZERO,
@@ -2053,6 +2503,11 @@ mod tests {
             terminal_reason: None,
             submit_book: None,
             exec_timing: None,
+            source_order_hash: None,
+            raw_venue_status: None,
+            error_code: None,
+            error_message: None,
+            cancel_source: None,
             status,
             filled: Receipt {
                 cash: a(cash),
@@ -2259,6 +2714,8 @@ mod tests {
             spent: a(basis),
             opens: 1,
             adds: 0,
+            last_buy_ms: 0,
+            buy_order_hashes: Vec::new(),
             sold: false,
             seq: 1,
             leg_cost: a(basis),

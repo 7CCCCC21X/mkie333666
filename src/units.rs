@@ -69,49 +69,58 @@ impl Amount {
     }
 }
 
-/// Computes a target fill's VWAP (`cash / qty`) and recovers an exact market price tick ONLY
-/// when `cash / qty` falls below the immediately adjacent tick strictly due to integer wei
-/// truncation of on-chain `makerAmount`/`takerAmount` (never rounding genuine sub-tick averages
-/// upward).
+/// Computes `(raw_vwap, recovered_tick_vwap)` where `raw_vwap = floor(cash * SCALE / qty)`.
 ///
-/// Proof invariants for recovering `p_next = ((p_raw / tick) + 1) * tick`:
-/// 1. `tick > 0`, `p_raw` is not already a multiple of `tick`, and `p_next <= ONE`.
-/// 2. The exact cross-multiplied deficit `qty * p_next - cash * SCALE` is within the integer
-///    truncation envelope of `n = fill_count.clamp(1, 200)` fills: `n * (SCALE + p_next)`
-///    (at most 1 wei of USDT + 1 wei of shares per fill).
+/// Recovers the immediately adjacent market tick `p_next = ((p_raw / tick) + 1) * tick`
+/// ONLY when ALL strict single-fill integer-truncation invariants hold:
+/// 1. `fill_count == 1`: multi-fill aggregates may span mixed ticks and NEVER round up.
+/// 2. `tick > 0`, `p_raw` is not already an exact multiple of `tick`, and `p_next <= ONE`.
 /// 3. `p_next - p_raw <= (tick / 1_000_000).max(1)` (<= 0.0001% of one tick), so genuine
-///    sub-tick averages (e.g. `0.51999`) are never rounded up.
-pub fn exact_tick_vwap(cash: Amount, qty: Amount, tick: u128, fill_count: u32) -> Result<Amount> {
+///    sub-tick averages (e.g. `0.51999`, `0.482797...`) never round up.
+/// 4. Exact cross-multiplied deficit `qty * p_next - cash * SCALE <= SCALE + p_next`
+///    (at most 1 wei of USDT + 1 wei of shares from on-chain integer truncation).
+pub fn check_exact_tick_recovery(
+    cash: Amount,
+    qty: Amount,
+    tick: u128,
+    fill_count: u32,
+) -> Result<(Amount, Option<Amount>)> {
     let raw = cash.ratio(ONE, qty)?;
-    if tick == 0 || raw.0.is_multiple_of(tick) {
-        return Ok(raw);
+    if fill_count != 1 || tick == 0 || raw.0.is_multiple_of(tick) {
+        return Ok((raw, None));
     }
     let Some(next_raw) = (raw.0 / tick)
         .checked_add(1)
         .and_then(|k| k.checked_mul(tick))
     else {
-        return Ok(raw);
+        return Ok((raw, None));
     };
     if next_raw > ONE.0 {
-        return Ok(raw);
+        return Ok((raw, None));
     }
     let max_price_eps = (tick / 1_000_000).max(1);
     if next_raw - raw.0 > max_price_eps {
-        return Ok(raw);
+        return Ok((raw, None));
     }
     let lhs = U256::from(qty.0) * U256::from(next_raw);
     let rhs = U256::from(cash.0) * U256::from(SCALE);
     if lhs <= rhs {
-        return Ok(Amount(next_raw));
+        return Ok((raw, Some(Amount(next_raw))));
     }
     let deficit = lhs - rhs;
-    let n = U256::from(fill_count.clamp(1, 200) as u128);
-    let max_deficit = n * (U256::from(SCALE) + U256::from(next_raw));
+    let max_deficit = U256::from(SCALE) + U256::from(next_raw);
     if deficit <= max_deficit {
-        Ok(Amount(next_raw))
+        Ok((raw, Some(Amount(next_raw))))
     } else {
-        Ok(raw)
+        Ok((raw, None))
     }
+}
+
+/// Convenience wrapper returning the recovered single-fill exact tick VWAP when strictly proved,
+/// otherwise the exact floored `cash / qty`.
+pub fn exact_tick_vwap(cash: Amount, qty: Amount, tick: u128, fill_count: u32) -> Result<Amount> {
+    let (raw, recovered) = check_exact_tick_recovery(cash, qty, tick, fill_count)?;
+    Ok(recovered.unwrap_or(raw))
 }
 impl FromStr for Amount {
     type Err = anyhow::Error;
@@ -492,23 +501,41 @@ mod tests {
     #[test]
     fn exact_tick_vwap_recovers_only_wei_truncation() -> Result<()> {
         let tick = SCALE / 100; // 0.01
-        // Real live trade 5366076 (22:35:19): cash/qty floored to 0.519999999999999999 -> exact 0.52.
-        let c1: Amount = "481.48148148148148148".parse()?;
-        let q1: Amount = "925.925925925925925924".parse()?;
-        assert_eq!(c1.ratio(ONE, q1)?, "0.519999999999999999".parse()?);
-        assert_eq!(exact_tick_vwap(c1, q1, tick, 1)?, "0.52".parse()?);
+        // Sample A (22:26:29): 893.412881355932085264 / 1718.101694915254010124 -> 0.519999... -> 0.52.
+        let ca: Amount = "893.412881355932085264".parse()?;
+        let qa: Amount = "1718.101694915254010124".parse()?;
+        assert_eq!(ca.ratio(ONE, qa)?, "0.519999999999999999".parse()?);
+        assert_eq!(exact_tick_vwap(ca, qa, tick, 1)?, "0.52".parse()?);
+        // Multi-fill aggregate (fill_count > 1) MUST NEVER recover upward (mixed-tick safety).
+        assert_eq!(
+            check_exact_tick_recovery(ca, qa, tick, 2)?,
+            ("0.519999999999999999".parse()?, None)
+        );
+
+        // Sample B (22:35:19, 5366076): 481.48148148148148148 / 925.925925925925925924 -> exact 0.52.
+        let cb: Amount = "481.48148148148148148".parse()?;
+        let qb: Amount = "925.925925925925925924".parse()?;
+        assert_eq!(cb.ratio(ONE, qb)?, "0.519999999999999999".parse()?);
+        assert_eq!(exact_tick_vwap(cb, qb, tick, 1)?, "0.52".parse()?);
+
+        // Sample C (22:40:12, 5366161): 499.999999999999999999 / 1111.11111111111111111 -> exact 0.45.
+        let cc: Amount = "499.999999999999999999".parse()?;
+        let qc: Amount = "1111.11111111111111111".parse()?;
+        assert_eq!(cc.ratio(ONE, qc)?, "0.449999999999999999".parse()?);
+        assert_eq!(exact_tick_vwap(cc, qc, tick, 1)?, "0.45".parse()?);
+
+        // Sample D (22:43:47, 5366161): 835.725382906594972093 / 1731.005487564479534884 -> MUST NOT round up!
+        let cd: Amount = "835.725382906594972093".parse()?;
+        let qd: Amount = "1731.005487564479534884".parse()?;
+        let raw_d = cd.ratio(ONE, qd)?;
+        assert_eq!(check_exact_tick_recovery(cd, qd, tick, 1)?, (raw_d, None));
+        assert_eq!(exact_tick_vwap(cd, qd, tick, 1)?, raw_d);
 
         // Real live trade 5364604 (0.03): cash/qty floored to 0.029999999999999999 -> exact 0.03.
         let c2: Amount = "85.714285714285714285".parse()?;
         let q2: Amount = "2857.142857142857142856".parse()?;
         assert_eq!(c2.ratio(ONE, q2)?, "0.029999999999999999".parse()?);
         assert_eq!(exact_tick_vwap(c2, q2, tick, 1)?, "0.03".parse()?);
-
-        // Real live trade 5366161 boundary (0.45): 1-wei truncated -> exact 0.45.
-        let q3: Amount = "1111.111111111111111112".parse()?;
-        let c3 = q3.cost("0.45".parse()?)?;
-        assert_eq!(c3.ratio(ONE, q3)?, "0.449999999999999999".parse()?);
-        assert_eq!(exact_tick_vwap(c3, q3, tick, 1)?, "0.45".parse()?);
 
         // Genuine sub-tick averages MUST NOT be rounded up to the next tick!
         for (cash_s, qty_s) in [

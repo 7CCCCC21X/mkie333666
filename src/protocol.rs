@@ -692,6 +692,18 @@ impl Book {
         }
         Ok(book)
     }
+    /// Decodes a `books.snapshot` row stored by production archiving (`serde_json::to_string(&Book)`),
+    /// falling back to raw wire JSON (`Book::parse`) for legacy fixtures, and skipping empty tombstones.
+    pub fn from_snapshot_json(raw: &str) -> Option<Self> {
+        let book = serde_json::from_str::<Self>(raw).ok().or_else(|| {
+            let v: Value = serde_json::from_str(raw).ok()?;
+            Self::parse(&v).ok()
+        })?;
+        if book.bids.is_empty() && book.asks.is_empty() {
+            return None;
+        }
+        Some(book)
+    }
     /// Returns validated price levels ordered best-first (ascending for Buy, descending for Sell).
     /// Takes advantage of `Book::parse`'s sorted invariant (`asks` ascending, `bids` descending)
     /// to avoid O(N log N) sorting on the hot path while falling back to sorting if unsorted.

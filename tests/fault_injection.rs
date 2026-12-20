@@ -122,6 +122,11 @@ fn mk_intent(
         terminal_reason: None,
         submit_book: None,
         exec_timing: None,
+        source_order_hash: None,
+        raw_venue_status: None,
+        error_code: None,
+        error_message: None,
+        cancel_source: None,
     }
 }
 
@@ -1803,6 +1808,8 @@ fn s21_p1_portfolio_compaction_scales_to_10k_closed_markets() -> Result<()> {
                 spent: a("5"),
                 opens: 1,
                 adds: 0,
+                last_buy_ms: 0,
+                buy_order_hashes: Vec::new(),
                 sold: true,
                 seq: 2,
                 leg_cost: ZERO,
@@ -2231,6 +2238,8 @@ fn bench_r21_closed_market_buy_latency() -> Result<()> {
                         spent: a("5"),
                         opens: 1,
                         adds: 0,
+                        last_buy_ms: 0,
+                        buy_order_hashes: Vec::new(),
                         sold: true,
                         seq: 2,
                         leg_cost: ZERO,

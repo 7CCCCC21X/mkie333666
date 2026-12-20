@@ -857,10 +857,16 @@ pub fn set_muted_checked(
 
 /// Addresses pasted as text, read as the console's import reads them: one or more on a line,
 /// and a line with one address can carry a name after it. Every word that starts with 0x must
-/// be a whole address. Returns each address once, and the lines or words that are not
-/// addresses.
+/// Parses pasted addresses (bare `0x...` or strict Predict.fun / BscScan wallet URLs).
+/// Every `0x` word or URL token must yield a valid 20-byte wallet address; transaction URLs,
+/// hashes, and untrusted domains are rejected into `bad`.
 pub fn parse(text: &str, follow: bool) -> (Vec<Item>, Vec<String>) {
-    let starts = |w: &str| w.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("0x"));
+    let looks_addr_or_url = |w: &str| {
+        w.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("0x"))
+            || w.contains("://")
+            || w.to_ascii_lowercase().starts_with("predict.fun/")
+            || w.to_ascii_lowercase().starts_with("bscscan.com/")
+    };
     let mut items: Vec<Item> = vec![];
     let mut bad = vec![];
     for line in text.lines() {
@@ -871,27 +877,28 @@ pub fn parse(text: &str, follow: bool) -> (Vec<Item>, Vec<String>) {
         if words.is_empty() {
             continue;
         }
-        let found = words
-            .iter()
-            .filter(|w| starts(w))
-            .map(|w| w.to_ascii_lowercase())
-            .collect::<Vec<_>>();
-        let wrong = found
-            .iter()
-            .filter(|w| address(w).is_err())
-            .map(|w| clip(w, 64))
-            .collect::<Vec<_>>();
-        if found.is_empty() {
-            bad.push(clip(line.trim(), 64));
-            continue;
+        let mut found = vec![];
+        let mut wrong = vec![];
+        let mut name_words = vec![];
+        for w in &words {
+            if let Some(a) = crate::units::extract_wallet_address(w) {
+                found.push(a);
+            } else if looks_addr_or_url(w) {
+                wrong.push(clip(w, 64));
+            } else {
+                name_words.push(*w);
+            }
         }
         if !wrong.is_empty() {
             bad.extend(wrong);
             continue;
         }
+        if found.is_empty() {
+            bad.push(clip(line.trim(), 64));
+            continue;
+        }
         let name = if found.len() == 1 {
-            let rest = words.iter().filter(|w| !starts(w)).copied();
-            clip(&rest.collect::<Vec<_>>().join(" "), NAME)
+            clip(&name_words.join(" "), NAME)
         } else {
             String::new()
         };

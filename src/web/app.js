@@ -91,8 +91,194 @@
   const DIR = { U: '涨', D: '跌' };
   const REASON = { BUY: '买入下单', SELL: '卖出下单' };
   const reasonLabel = (r) => REASON[r] || r;
-  const ADDRESS = /^0x[0-9a-f]{40}$/;
+  const ADDRESS = /^0x[0-9a-f]{40}$/i;
+  const TX_HASH = /^0x[0-9a-f]{64}$/i;
   const short = (s) => (typeof s === 'string' && s.length > 14 ? s.slice(0, 6) + '…' + s.slice(-4) : s || '—');
+
+  // ---------- EIP-55 checksum & canonical external URLs ----------
+  const KECCAK_M = (1n << 64n) - 1n;
+  const KECCAK_RC = (() => {
+    let lf = 1;
+    const rc = [];
+    for (let i = 0; i < 24; i++) {
+      let c = 0n;
+      for (let j = 0; j < 7; j++) {
+        const bit = lf & 1;
+        lf = ((lf << 1) ^ ((lf & 0x80) ? 0x71 : 0)) & 0xff;
+        if (bit) c |= 1n << BigInt((1 << j) - 1);
+      }
+      rc.push(c);
+    }
+    return rc;
+  })();
+  const KECCAK_ROT = (() => {
+    const rot = new Array(25).fill(0);
+    let x = 1;
+    let y = 0;
+    for (let t = 0; t < 24; t++) {
+      rot[x + 5 * y] = (((t + 1) * (t + 2)) / 2) % 64;
+      [x, y] = [y, (2 * x + 3 * y) % 5];
+    }
+    return rot;
+  })();
+  const rol64 = (x, s) => (s ? ((x << BigInt(s)) | (x >> BigInt(64 - s))) & KECCAK_M : x);
+  function keccak256Ascii(str) {
+    const rate = 136;
+    const bytes = Array.from(str, (c) => c.charCodeAt(0));
+    bytes.push(0x01);
+    while (bytes.length % rate !== 0) bytes.push(0);
+    bytes[bytes.length - 1] |= 0x80;
+    const st = new Array(25).fill(0n);
+    for (let off = 0; off < bytes.length; off += rate) {
+      for (let i = 0; i < 17; i++) {
+        let lane = 0n;
+        for (let b = 0; b < 8; b++) lane |= BigInt(bytes[off + i * 8 + b]) << BigInt(8 * b);
+        st[i] ^= lane;
+      }
+      for (let r = 0; r < 24; r++) {
+        const C = new Array(5);
+        for (let x = 0; x < 5; x++) C[x] = st[x] ^ st[x + 5] ^ st[x + 10] ^ st[x + 15] ^ st[x + 20];
+        for (let x = 0; x < 5; x++) {
+          const D = C[(x + 4) % 5] ^ rol64(C[(x + 1) % 5], 1);
+          for (let y = 0; y < 25; y += 5) st[x + y] ^= D;
+        }
+        const B = new Array(25);
+        for (let x = 0; x < 5; x++) {
+          for (let y = 0; y < 5; y++) B[y + 5 * ((2 * x + 3 * y) % 5)] = rol64(st[x + 5 * y], KECCAK_ROT[x + 5 * y]);
+        }
+        for (let x = 0; x < 5; x++) {
+          for (let y = 0; y < 5; y++) st[x + 5 * y] = B[x + 5 * y] ^ ((~B[((x + 1) % 5) + 5 * y] & KECCAK_M) & B[((x + 2) % 5) + 5 * y]);
+        }
+        st[0] ^= KECCAK_RC[r];
+      }
+    }
+    let hex = '';
+    for (let i = 0; i < 4; i++) {
+      const lane = st[i];
+      for (let b = 0; b < 8; b++) hex += Number((lane >> BigInt(8 * b)) & 0xffn).toString(16).padStart(2, '0');
+    }
+    return hex;
+  }
+  const checksumCache = new Map();
+  function checksumAddress(addr) {
+    if (typeof addr !== 'string' || !ADDRESS.test(addr)) return null;
+    const lower = addr.toLowerCase();
+    const hit = checksumCache.get(lower);
+    if (hit) return hit;
+    const body = lower.slice(2);
+    const hash = keccak256Ascii(body);
+    let out = '0x';
+    for (let i = 0; i < 40; i++) out += parseInt(hash[i], 16) >= 8 ? body[i].toUpperCase() : body[i];
+    if (checksumCache.size > 4096) checksumCache.clear();
+    checksumCache.set(lower, out);
+    return out;
+  }
+  function predictPortfolioUrl(addr) {
+    const cs = checksumAddress(addr);
+    return cs ? 'https://predict.fun/zh-cn/portfolio/' + cs : null;
+  }
+  function bscscanAddressUrl(addr) {
+    const cs = checksumAddress(addr);
+    return cs ? 'https://bscscan.com/address/' + cs : null;
+  }
+  function bscscanTxUrl(tx) {
+    if (typeof tx !== 'string' || !TX_HASH.test(tx)) return null;
+    return 'https://bscscan.com/tx/' + tx.toLowerCase();
+  }
+  function extractWalletAddress(raw) {
+    if (typeof raw !== 'string') return null;
+    const token = raw.trim().replace(/^[<([（"'`]+|[>)\])）"'`]+$/g, '');
+    if (!token) return null;
+    if (ADDRESS.test(token)) return token.toLowerCase();
+    if (!token.startsWith('https://')) return null;
+    let parsed;
+    try {
+      parsed = new URL(token);
+    } catch {
+      return null;
+    }
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) return null;
+    const host = parsed.hostname.toLowerCase();
+    const segs = parsed.pathname.split('/').filter(Boolean);
+    let candidate = null;
+    if (host === 'predict.fun') {
+      if (segs.length === 2 && /^(portfolio|profile)$/i.test(segs[0])) candidate = segs[1];
+      else if (segs.length === 3 && /^(zh-cn|en)$/i.test(segs[0]) && /^(portfolio|profile)$/i.test(segs[1])) candidate = segs[2];
+    } else if (host === 'bscscan.com') {
+      if (segs.length === 2 && /^address$/i.test(segs[0])) candidate = segs[1];
+    }
+    return candidate && ADDRESS.test(candidate) ? candidate.toLowerCase() : null;
+  }
+  function safeAlertLink(token) {
+    if (typeof token !== 'string' || !token.startsWith('https://')) return null;
+    let parsed;
+    try {
+      parsed = new URL(token);
+    } catch {
+      return null;
+    }
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) return null;
+    const host = parsed.hostname.toLowerCase();
+    const segs = parsed.pathname.split('/').filter(Boolean);
+    if (host === 'predict.fun') {
+      let candidate = null;
+      if (segs.length === 2 && /^(portfolio|profile)$/i.test(segs[0])) candidate = segs[1];
+      else if (segs.length === 3 && /^(zh-cn|en)$/i.test(segs[0]) && /^(portfolio|profile)$/i.test(segs[1])) candidate = segs[2];
+      const url = candidate ? predictPortfolioUrl(candidate) : null;
+      return url ? { href: url, text: url } : null;
+    }
+    if (host === 'bscscan.com') {
+      if (segs.length === 2 && /^address$/i.test(segs[0])) {
+        const url = bscscanAddressUrl(segs[1]);
+        return url ? { href: url, text: url } : null;
+      }
+      if (segs.length === 2 && /^tx$/i.test(segs[0])) {
+        const url = bscscanTxUrl(segs[1]);
+        return url ? { href: url, text: url } : null;
+      }
+    }
+    return null;
+  }
+  function renderAlertBody(text) {
+    const p = h('p', { class: 'alert-body' });
+    const raw = String(text || '');
+    const re = /https:\/\/[^\s<>()[\]"'`，。；：！？）】]+/g;
+    let last = 0;
+    let m;
+    while ((m = re.exec(raw)) !== null) {
+      if (m.index > last) p.append(document.createTextNode(raw.slice(last, m.index)));
+      const found = m[0];
+      const link = safeAlertLink(found);
+      if (link) {
+        p.append(h('a', {
+          href: link.href,
+          target: '_blank',
+          rel: 'noopener noreferrer',
+          text: link.text,
+        }));
+      } else {
+        p.append(document.createTextNode(found));
+      }
+      last = m.index + found.length;
+    }
+    if (last < raw.length) p.append(document.createTextNode(raw.slice(last)));
+    return p;
+  }
+  async function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.append(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+  }
 
   // ---------- DOM ----------
   function h(tag, props, ...kids) {
@@ -125,22 +311,37 @@
       sub ? h('div', { class: 'sub', text: sub }) : null);
   }
   function address(addr) {
-    if (typeof addr !== 'string' || !ADDRESS.test(addr)) return h('span', { class: 'mono', text: addr || '—' });
-    return h('a', {
-      class: 'mono', href: 'https://bscscan.com/address/' + encodeURIComponent(addr), target: '_blank',
-      rel: 'noopener noreferrer', title: addr, text: short(addr),
-    });
-  }
-  function who(addr, name) {
-    const known = name && (!addr || name !== addr.slice(0, 10) + '…');
-    if (typeof addr === 'string' && ADDRESS.test(addr)) {
-      return h('a', {
-        class: known ? null : 'mono',
-        href: 'https://predict.fun/profile/' + encodeURIComponent(addr),
+    const cs = checksumAddress(addr);
+    if (!cs) return h('span', { class: 'mono', text: addr || '—' });
+    return h('span', { class: 'addr-cell' },
+      h('a', {
+        class: 'mono',
+        href: bscscanAddressUrl(cs),
         target: '_blank',
         rel: 'noopener noreferrer',
-        title: addr,
-        text: known ? name : short(addr),
+        title: '在 BscScan 查看 ' + cs,
+        text: short(cs),
+      }),
+      h('button', {
+        type: 'button',
+        class: 'copy-btn',
+        'data-copy-addr': cs,
+        title: '复制完整地址 ' + cs,
+        'aria-label': '复制完整地址',
+        text: '复制',
+      }));
+  }
+  function who(addr, name) {
+    const cs = checksumAddress(addr);
+    const known = name && (!addr || name.toLowerCase() !== addr.slice(0, 10).toLowerCase() + '…');
+    if (cs) {
+      return h('a', {
+        class: known ? null : 'mono',
+        href: predictPortfolioUrl(cs),
+        target: '_blank',
+        rel: 'noopener noreferrer',
+        title: '在 Predict 查看 ' + cs,
+        text: known ? name : short(cs),
       });
     }
     return h('span', { title: addr || '' }, name || '—');
@@ -880,7 +1081,8 @@
     const reason = $('d-reason').value;
     const hide = $('d-history').checked;
     const missedOnly = $('d-missed').checked;
-    const q = $('d-search').value.trim().toLowerCase();
+    const rawQ = $('d-search').value.trim();
+    const q = (extractWalletAddress(rawQ) || rawQ).toLowerCase();
     const rows = decisionRows.filter((d) => {
       if (reason && d.reason !== reason) return false;
       if (hide && d.history) return false;
@@ -1145,7 +1347,7 @@
         KIND[a.kind] ? chip(KIND[a.kind], a.kind) : h('span', { class: 'chip plain', text: a.kind }),
         h('span', { class: 'muted small', text: when(a.time_ms) }),
         h('span', { class: 'muted small', text: 'Telegram：' + delivery(a.delivery) })),
-      h('p', { class: 'alert-body', text: a.text }))));
+      renderAlertBody(a.text))));
   }
 
   // ---------- watch ----------
@@ -1256,13 +1458,13 @@
       sub.length ? h('span', { class: 'muted small', text: ' ' + sub.join(' · ') }) : '');
   }
   function accountNameCell(a) {
-    const label = a.name || '—';
+    const link = who(a.address, a.name);
     if (a.predict_exists === false) {
       const badge = chip('warning', 'Predict 无此地址');
       badge.title = 'Predict 账号接口返回 404 且无成交记录，可点击右侧“屏蔽”隐藏，不影响自动关联地址查询';
-      return h('span', null, label, ' ', badge);
+      return h('span', null, link, ' ', badge);
     }
-    return label;
+    return link;
   }
   function tierCell(a) {
     const code = a.tier || 'normal';
@@ -1292,7 +1494,8 @@
     if (!w) return;
     const edit = editable();
     const followed = w.live ? '实盘跟单' : '模拟跟单';
-    const q = $('w-search').value.trim().toLowerCase();
+    const rawQ = $('w-search').value.trim();
+    const q = (extractWalletAddress(rawQ) || rawQ).toLowerCase();
     const filterBy = $('w-filter') ? $('w-filter').value : 'all';
     const onlyFollow = $('w-only-follow').checked;
     const showMuted = $('w-show-muted') ? $('w-show-muted').checked : false;
@@ -1884,23 +2087,39 @@
     $('import-error').textContent = text || '';
     $('import-error').hidden = !text;
   }
-  // One address per line can carry a name after it. Every word that starts with 0x must be
-  // a whole address.
+  // One address (or strict Predict/BscScan wallet URL) per line can carry a name after it.
+  // Any 0x token or URL that does not resolve to a valid 20-byte wallet address is rejected.
   function parseImport(text, most) {
+    const looksAddrOrUrl = (x) => /^0x/i.test(x) || x.includes('://') || /^(predict\.fun|bscscan\.com)\//i.test(x);
     const items = [];
     const seen = new Set();
     const bad = [];
     for (const line of text.split(/\r?\n/)) {
       const words = line.split(/[\s,，;；]+/).filter(Boolean);
       if (!words.length) continue;
-      const found = words.filter((x) => /^0x/i.test(x));
-      const wrong = found.filter((x) => !/^0x[0-9a-f]{40}$/i.test(x));
-      if (!found.length || wrong.length) {
-        bad.push(...(wrong.length ? wrong : [line.trim()]));
+      const found = [];
+      const wrong = [];
+      const nameWords = [];
+      for (const word of words) {
+        const extracted = extractWalletAddress(word);
+        if (extracted) {
+          found.push(extracted);
+        } else if (looksAddrOrUrl(word)) {
+          wrong.push(word);
+        } else {
+          nameWords.push(word);
+        }
+      }
+      if (wrong.length) {
+        bad.push(...wrong);
         continue;
       }
-      const name = found.length === 1 ? Array.from(words.filter((x) => !/^0x/i.test(x)).join(' ')).slice(0, most.name).join('') : '';
-      for (const a of found.map((x) => x.toLowerCase())) {
+      if (!found.length) {
+        bad.push(line.trim());
+        continue;
+      }
+      const name = found.length === 1 ? Array.from(nameWords.join(' ')).slice(0, most.name).join('') : '';
+      for (const a of found) {
         if (seen.has(a)) continue;
         seen.add(a);
         items.push({ address: a, follow: false, name });
@@ -1908,6 +2127,18 @@
     }
     return { items, bad };
   }
+  document.addEventListener('click', async (e) => {
+    const btn = e.target && e.target.closest ? e.target.closest('button[data-copy-addr]') : null;
+    if (!btn) return;
+    const addr = btn.dataset.copyAddr;
+    if (!addr) return;
+    try {
+      await copyText(addr);
+      flash('已复制完整地址：' + short(addr), 'ok');
+    } catch {
+      flash('复制失败，请手动复制：' + addr, 'bad');
+    }
+  });
   function closeImport(clear) {
     importSeq += 1;
     importRows = null;
@@ -1919,7 +2150,8 @@
   }
   function prefillImport(addr) {
     const text = $('import-text').value.trim();
-    if (!text.toLowerCase().includes(addr.toLowerCase())) $('import-text').value = (text ? text + '\n' : '') + addr + ' ';
+    const show = checksumAddress(addr) || addr;
+    if (!text.toLowerCase().includes(show.toLowerCase())) $('import-text').value = (text ? text + '\n' : '') + show + ' ';
     closeImport(false);
     $('import-text').focus();
     $('import-text').scrollIntoView({ block: 'center' });
@@ -1938,7 +2170,7 @@
       + (usable ? '逐个选好后点“导入”，保存前会再确认一次。' : '');
     put('import-table', table([
       { label: '地址', cell: (r) => address(r.address) },
-      { label: '名称', cell: (r) => r.name || '—' },
+      { label: '名称 / Predict', cell: (r) => who(r.address, r.name) },
       {
         label: '现在', wrap: true, cell: (r) => (STATE[r.state] || r.state)
           + (r.state === 'account' ? (r.followed ? '，跟单中' : '，只观察') : '')

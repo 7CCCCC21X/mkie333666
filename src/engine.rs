@@ -444,15 +444,17 @@ impl Engine {
                     None => wallet.clone(),
                 };
                 let detail = info.trim_start_matches('·').trim_start();
+                let portfolio = predict_portfolio_url(&wallet)?;
+                let tx_url = bscscan_transaction_url(&log.transaction_hash)
+                    .unwrap_or_else(|_| format!("https://bscscan.com/tx/{}", log.transaction_hash));
                 db::emit(
                     c,
                     &first,
                     "首笔观察",
                     observed,
                     &format!(
-                        "{who}\n{detail}\n目标{}单，方向未映射，仅归档\nToken {asset}\nhttps://predict.fun/profile/{wallet}\nhttps://bscscan.com/tx/{}",
-                        side.cn(),
-                        log.transaction_hash
+                        "{who}\n{detail}\n目标{}单，方向未映射，仅归档\nToken {asset}\n{portfolio}\n{tx_url}",
+                        side.cn()
                     ),
                 )?;
                 db::put(c, &first, &true)?;
@@ -737,20 +739,21 @@ impl Engine {
                 } else {
                     format!("{} {extra}", decision.reason)
                 };
+                let portfolio = predict_portfolio_url(&f.wallet)?;
+                let tx_url = bscscan_transaction_url(&f.tx)
+                    .unwrap_or_else(|_| format!("https://bscscan.com/tx/{}", f.tx));
                 db::emit(
                     c,
                     &alert_id,
                     kind,
                     o.now,
                     &format!(
-                        "{who}\n{detail}\n市场 {} · 目标{}{}，{} U / {} 份\n{outcome}\nhttps://predict.fun/profile/{}\nhttps://bscscan.com/tx/{}",
+                        "{who}\n{detail}\n市场 {} · 目标{}{}，{} U / {} 份\n{outcome}\n{portfolio}\n{tx_url}",
                         f.market,
                         f.side.cn(),
                         f.dir.cn(),
                         f.cash,
-                        f.qty,
-                        f.wallet,
-                        f.tx
+                        f.qty
                     ),
                 )?;
             }

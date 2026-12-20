@@ -333,7 +333,7 @@
         <div class="card-head pad">
           <h2>观察账号</h2>
           <div class="filters compact">
-            <input id="w-search" type="search" placeholder="搜名称或地址" spellcheck="false" aria-label="搜名称或地址">
+            <input id="w-search" type="search" placeholder="搜名称 / 地址 / 钱包链接" spellcheck="false" aria-label="搜名称、地址或钱包链接">
             <select id="w-filter" aria-label="筛选账号">
               <option value="all">筛选：全部</option>
               <option value="has_bal">仅看有余额</option>
@@ -367,8 +367,8 @@
       <div class="card">
         <div class="card-head"><h2>导入地址</h2></div>
         <form id="import-form" class="import-form" autocomplete="off" novalidate>
-          <label for="import-text" class="muted small" id="import-label">每行一个地址，地址后空一格可以写备注名。检查后逐个选择只观察还是跟单，确认后才保存。</label>
-          <textarea id="import-text" rows="4" spellcheck="false" placeholder="0x… 备注名"></textarea>
+          <label for="import-text" class="muted small" id="import-label">每行一个地址（支持裸地址、EIP-55 地址、Predict 资产页链接或 BscScan 地址页链接），后空一格可写备注名。检查后逐个选择只观察还是跟单，确认后才保存。</label>
+          <textarea id="import-text" rows="4" spellcheck="false" placeholder="0x… 或 https://predict.fun/zh-cn/portfolio/0x… 备注名"></textarea>
           <p id="import-error" class="error" role="alert" hidden></p>
           <div class="form-actions">
             <button id="import-check" type="submit" class="primary">检查</button>

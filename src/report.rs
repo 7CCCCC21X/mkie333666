@@ -305,7 +305,8 @@ pub fn alerts(c: &Connection, limit: usize) -> Result<Value> {
         index.insert(id.clone(), list.len());
         list.push(json!({
             "id":id,"kind":r.get::<_,String>(1)?,"time_ms":r.get::<_,i64>(2)?,
-            "text":display(&r.get::<_,String>(3)?),"delivery":{},
+            "text":crate::units::normalize_legacy_predict_links(&display(&r.get::<_,String>(3)?)),
+            "delivery":{},
         }));
     }
     let mut q = c.prepare(

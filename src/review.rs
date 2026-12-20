@@ -1913,7 +1913,8 @@ pub fn page_for(c: &Connection, cfg: &Config, w: &Watchlist, arg: &str, t: i64) 
 
 /// Resolves a username, remark, address, or address prefix into exact or ambiguous matches.
 fn find_wallets(g: &Graph, names: &Names, all: &[Round], query: &str) -> Vec<String> {
-    let ql = clean(query.trim()).to_ascii_lowercase();
+    let ql = crate::units::extract_wallet_address(query.trim())
+        .unwrap_or_else(|| clean(query.trim()).to_ascii_lowercase());
     let mut candidates = BTreeMap::<String, String>::new();
     for (a, acc) in &g.accounts {
         candidates.insert(a.clone(), clean(&acc.name));
@@ -3000,8 +3001,14 @@ pub fn wallet_page(
     let t24 = tally_since(Some(t.saturating_sub(86_400_000)));
     let t7 = tally_since(Some(t.saturating_sub(7 * 86_400_000)));
     let tall = tally_since(None);
+    let portfolio_line = crate::units::predict_portfolio_url(addr)
+        .map(|u| format!("Predict 主页：{u}\n"))
+        .unwrap_or_default();
+    let bsc_line = crate::units::bscscan_address_url(addr)
+        .map(|u| format!("BscScan：{u}\n"))
+        .unwrap_or_default();
     let mut s = format!(
-        "钱包详情：{display}\n{addr}\n状态：{role}{predict_note} · 最近确认现金 {cash} · 最近投注 {recent_bet}\n"
+        "钱包详情：{display}\n{addr}\n{portfolio_line}{bsc_line}状态：{role}{predict_note} · 最近确认现金 {cash} · 最近投注 {recent_bet}\n"
     );
     if let Some(st) = act_status
         && (st.consecutive_failures > 0 || st.v1_ok == Some(false) || st.v2_ok == Some(false))

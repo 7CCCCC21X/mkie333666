@@ -3,6 +3,7 @@ use anyhow::{Result, ensure};
 use chrono::{DateTime, FixedOffset, Utc};
 use ethnum::U256;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use sha3::{Digest, Keccak256};
 use std::{fmt, str::FromStr};
 pub const SCALE: u128 = 1_000_000_000_000_000_000;
 
@@ -193,6 +194,151 @@ pub fn hex(s: &str, bytes: usize) -> bool {
 pub fn address(a: &str) -> Result<String> {
     ensure!(hex(a, 20), "钱包地址格式错误");
     Ok(a.to_ascii_lowercase())
+}
+/// Validates a 20-byte EVM wallet address (lowercase, uppercase, or mixed-case EIP-55)
+/// and returns its canonical lowercase form for internal storage and matching.
+pub fn validate_wallet_address(a: &str) -> Result<String> {
+    address(a)
+}
+/// Computes the canonical EIP-55 mixed-case checksummed address using Keccak-256.
+/// Available in both default and `exchange` builds without altering signing paths.
+pub fn checksum_address(a: &str) -> Result<String> {
+    let lower = address(a)?;
+    let digest = Keccak256::digest(&lower.as_bytes()[2..]);
+    let mut out = String::with_capacity(42);
+    out.push_str("0x");
+    for (i, b) in lower.as_bytes()[2..].iter().copied().enumerate() {
+        let nibble = if i % 2 == 0 {
+            digest[i / 2] >> 4
+        } else {
+            digest[i / 2] & 0x0f
+        };
+        let ch = if b.is_ascii_alphabetic() && nibble >= 8 {
+            b.to_ascii_uppercase()
+        } else {
+            b
+        };
+        out.push(ch as char);
+    }
+    Ok(out)
+}
+/// Canonical Predict.fun Chinese portfolio URL using an EIP-55 checksummed wallet address.
+pub fn predict_portfolio_url(a: &str) -> Result<String> {
+    Ok(format!(
+        "https://predict.fun/zh-cn/portfolio/{}",
+        checksum_address(a)?
+    ))
+}
+/// Canonical BscScan wallet address URL using an EIP-55 checksummed wallet address.
+pub fn bscscan_address_url(a: &str) -> Result<String> {
+    Ok(format!(
+        "https://bscscan.com/address/{}",
+        checksum_address(a)?
+    ))
+}
+/// Canonical BscScan transaction URL for a validated 32-byte transaction hash.
+pub fn bscscan_transaction_url(tx: &str) -> Result<String> {
+    ensure!(hex(tx, 32), "交易哈希格式错误");
+    Ok(format!(
+        "https://bscscan.com/tx/{}",
+        tx.to_ascii_lowercase()
+    ))
+}
+/// Strictly extracts a normalized lowercase 20-byte wallet address from either:
+/// - a bare 20-byte `0x...` address (any valid hex casing),
+/// - an HTTPS Predict.fun wallet URL (`portfolio` or legacy `profile`, optional `/zh-cn/` or `/en/`),
+/// - an HTTPS BscScan address URL (`https://bscscan.com/address/0x...`).
+///
+/// Rejects transaction URLs (`/tx/`), 32-byte hashes, non-HTTPS schemes, and untrusted hosts.
+pub fn extract_wallet_address(raw: &str) -> Option<String> {
+    let token = raw.trim().trim_matches(|c: char| {
+        matches!(
+            c,
+            '<' | '>' | '(' | ')' | '[' | ']' | '（' | '）' | '"' | '\'' | '`'
+        )
+    });
+    if token.is_empty() {
+        return None;
+    }
+    if token.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("0x")) {
+        return address(&token.to_ascii_lowercase()).ok();
+    }
+    let rest = token.strip_prefix("https://")?;
+    let (host, path) = rest.split_once('/')?;
+    let host_lc = host.to_ascii_lowercase();
+    let path_clean = path.split(['?', '#']).next().unwrap_or("");
+    let segs: Vec<&str> = path_clean.split('/').filter(|s| !s.is_empty()).collect();
+    let candidate = if host_lc == "predict.fun" {
+        match segs.as_slice() {
+            [kind, addr]
+                if kind.eq_ignore_ascii_case("portfolio")
+                    || kind.eq_ignore_ascii_case("profile") =>
+            {
+                Some(*addr)
+            }
+            [lang, kind, addr]
+                if (lang.eq_ignore_ascii_case("zh-cn") || lang.eq_ignore_ascii_case("en"))
+                    && (kind.eq_ignore_ascii_case("portfolio")
+                        || kind.eq_ignore_ascii_case("profile")) =>
+            {
+                Some(*addr)
+            }
+            _ => None,
+        }
+    } else if host_lc == "bscscan.com" {
+        match segs.as_slice() {
+            [kind, addr] if kind.eq_ignore_ascii_case("address") => Some(*addr),
+            _ => None,
+        }
+    } else {
+        None
+    }?;
+    address(&candidate.to_ascii_lowercase()).ok()
+}
+/// Safely normalizes legacy Predict wallet URLs (`/profile/` and `/zh-cn/profile/`, plus
+/// non-localized or non-checksummed `/portfolio/` URLs) inside stored or queued alert text
+/// into `https://predict.fun/zh-cn/portfolio/{EIP55}` at display/send time without mutating
+/// the underlying SQLite records. Idempotent on already-correct URLs.
+pub fn normalize_legacy_predict_links(text: &str) -> String {
+    const PREFIXES: [&str; 4] = [
+        "https://predict.fun/zh-cn/profile/",
+        "https://predict.fun/profile/",
+        "https://predict.fun/zh-cn/portfolio/",
+        "https://predict.fun/portfolio/",
+    ];
+    if !text.contains("https://predict.fun/") {
+        return text.to_owned();
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut pos = 0usize;
+    while let Some(rel) = text[pos..].find("https://predict.fun/") {
+        let start = pos + rel;
+        out.push_str(&text[pos..start]);
+        let tail = &text[start..];
+        let matched = PREFIXES.iter().find_map(|prefix| {
+            let after = tail.strip_prefix(prefix)?;
+            let raw_addr = after.get(..42)?;
+            // Must be strictly 42 chars (0x + 40 hex) and NOT followed by hex/word chars (e.g. tx hash).
+            let next_byte = bytes.get(start + prefix.len() + 42).copied();
+            let boundary_ok = next_byte.is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_');
+            if boundary_ok && let Ok(canonical) = predict_portfolio_url(raw_addr) {
+                Some((prefix.len() + 42, canonical))
+            } else {
+                None
+            }
+        });
+        if let Some((consumed, canonical)) = matched {
+            out.push_str(&canonical);
+            pos = start + consumed;
+        } else {
+            let step = "https://predict.fun/".len();
+            out.push_str(&text[start..start + step]);
+            pos = start + step;
+        }
+    }
+    out.push_str(&text[pos..]);
+    out
 }
 pub fn hex_height(s: &str) -> Result<u64> {
     ensure!(s.starts_with("0x"), "无效区块高度");

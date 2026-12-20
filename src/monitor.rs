@@ -178,14 +178,15 @@ impl Graph {
                 steps
                     .iter()
                     .map(|h| {
+                        let tx_url = bscscan_transaction_url(&h.tx)
+                            .unwrap_or_else(|_| format!("https://bscscan.com/tx/{}", h.tx));
                         format!(
-                            "{} → {}\n{} U，{}，区块 {}\nhttps://bscscan.com/tx/{}",
+                            "{} → {}\n{} U，{}，区块 {}\n{tx_url}",
                             h.from,
                             h.to,
                             h.amount,
                             bjt(h.time),
-                            h.block,
-                            h.tx
+                            h.block
                         )
                     })
                     .collect::<Vec<_>>()
@@ -232,9 +233,9 @@ impl Graph {
         } else {
             format!("cross:{a}:{event}")
         };
-        let body = format!(
-            "{title}\n{a}\nPredict 钱包现金 {cash}，持仓另计\nhttps://predict.fun/profile/{a}\n{info}\n{path}"
-        );
+        let portfolio = predict_portfolio_url(a)?;
+        let body =
+            format!("{title}\n{a}\nPredict 钱包现金 {cash}，持仓另计\n{portfolio}\n{info}\n{path}");
         if new {
             return db::emit(db, &key, "新关联账号", time, body.trim());
         }
@@ -579,10 +580,9 @@ impl<'a> Tracker<'a> {
                 && old <= self.cfg.threshold
                 && balance > self.cfg.threshold
             {
-                let mut note = format!(
-                    "跨过 {} U\nhttps://bscscan.com/tx/{}",
-                    self.cfg.threshold, first.tx
-                );
+                let tx_url = bscscan_transaction_url(&first.tx)
+                    .unwrap_or_else(|_| format!("https://bscscan.com/tx/{}", first.tx));
+                let mut note = format!("跨过 {} U\n{tx_url}", self.cfg.threshold);
                 if let Some(current) = catchup.and_then(|snapshot| snapshot.get(&a)) {
                     note.push_str(&format!("\n断线补报，当前已确认现金 {current} U"));
                 }

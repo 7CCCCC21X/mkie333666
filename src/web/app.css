@@ -267,6 +267,19 @@ tr.dim td { color: var(--ink-2); }
 .alert { background: var(--surface); border: 1px solid var(--ring); border-radius: 12px; padding: 12px 16px; display: grid; gap: 6px; }
 .alert-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
 .alert-body { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; font-size: 13px; }
+.alert-body a { color: var(--series-1); text-decoration: underline; text-underline-offset: 2px; }
+.addr-cell { display: inline-flex; align-items: center; gap: 6px; }
+button.copy-btn {
+  padding: 1px 6px;
+  font-size: 11px;
+  line-height: 1.4;
+  border-radius: 5px;
+  border: 1px solid var(--ring);
+  background: transparent;
+  color: var(--ink-2);
+  cursor: pointer;
+}
+button.copy-btn:hover { background: var(--wash); color: var(--ink); }
 
 dialog {
   border: 1px solid var(--ring);

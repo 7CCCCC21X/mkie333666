@@ -524,8 +524,11 @@ fn emit_wake_alert(
     };
     let followed = follow::has(c, addr)?.unwrap_or(false);
     let role = if followed { "跟单中" } else { "仅观察" };
+    let portfolio = predict_portfolio_url(addr)
+        .map(|u| format!("\n{u}"))
+        .unwrap_or_default();
     let body = format!(
-        "{who}\n状态：{role} · 已自动唤醒并加入优先核验队列\n触发原因：{reason}\n说明：唤醒仅恢复监控核验频率，不会自动开启或更改原有跟单授权与风控。"
+        "{who}\n状态：{role} · 已自动唤醒并加入优先核验队列\n触发原因：{reason}{portfolio}\n说明：唤醒仅恢复监控核验频率，不会自动开启或更改原有跟单授权与风控。"
     );
     db::emit(c, &key, "自动唤醒", time, &body)?;
     Ok(())
@@ -1162,7 +1165,7 @@ pub fn resolve_watched_address(
         return Ok(Err("请附上钱包地址或名称，例如 /wake 0x...".into()));
     }
     let g = Graph::load(c, w)?;
-    if let Ok(addr) = address(raw) {
+    if let Some(addr) = extract_wallet_address(raw) {
         if let Some(acc) = g.accounts.get(&addr) {
             return Ok(Ok((addr, clean(&acc.name))));
         }

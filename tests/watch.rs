@@ -122,13 +122,14 @@ fn a_balance_alert_rounds_the_cash_and_shows_the_address_when_there_is_no_note()
             &b,
         ),
     ] {
+        let expected_portfolio = predict_cluster::units::predict_portfolio_url(who)?;
         assert_eq!(
             top(body),
             [
                 title,
                 who.clone(),
                 "Predict 钱包现金 1000.06 U，持仓另计".to_owned(),
-                format!("https://predict.fun/profile/{who}"),
+                expected_portfolio,
             ],
             "{body}"
         );

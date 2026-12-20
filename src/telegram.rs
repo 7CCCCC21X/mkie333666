@@ -1568,8 +1568,11 @@ impl Bot {
         self.send_with_ids(job).await.0
     }
     async fn send_with_ids(&self, job: &Delivery) -> (SendResult, Vec<i64>) {
+        // Normalize legacy `/profile/` links before pagination, truncation, and UTF-16 entity
+        // offset computation without modifying historical rows or delivery IDs in SQLite.
+        let body = crate::units::normalize_legacy_predict_links(&job.text);
         if job.chat == 0 {
-            println!("Telegram 预览\n{}", job.text);
+            println!("Telegram 预览\n{body}");
             return (SendResult::Sent, vec![]);
         }
         if !self.chats.contains(&job.chat) {
@@ -1577,7 +1580,7 @@ impl Bot {
         }
         // Long read-only pages (/list, /review, /rank) and long /unfollow prompts are split
         // cleanly on newline boundaries instead of dropping trailing lines.
-        let mut pages = split_pages(&job.text);
+        let mut pages = split_pages(&body);
         // When a force_reply prompt (e.g. /unfollow with 95 followed accounts) spans multiple
         // pages, Telegram's reply box quotes the final message. Put the instruction on its own
         // final message so the quoted message always carries `mode.prompt()` and force_reply.
@@ -3635,7 +3638,8 @@ mod tests {
             assert!(codes(text).is_empty(), "{text}");
         }
         // An address in a link stays plain. A mark there would cut the link short.
-        let link = format!("https://predict.fun/profile/{a}");
+        let link = crate::units::predict_portfolio_url(a).unwrap();
+        assert!(link.starts_with("https://predict.fun/zh-cn/portfolio/"));
         assert!(codes(&link).is_empty());
         assert!(codes(&format!("资料页：{link}")).is_empty());
         assert_eq!(
@@ -4219,6 +4223,97 @@ mod tests {
         // 5. `/wallet` detail view includes monitoring tier and reason.
         let (wd, _) = dm(&bot, &mut c, 8, 7, &format!("/wallet {}", &sleeper[..10]))?.unwrap();
         assert!(wd.contains("监控分层：") && wd.contains("重点监控"), "{wd}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn telegram_normalizes_legacy_queued_links_and_accepts_pasted_urls() -> Result<()> {
+        let mut c = db::memory()?;
+        let mut bot = test_bot()?;
+        bot.chats = vec![42];
+        let ok = (200, json!({"ok":true,"result":{"message_id":1}}));
+        let (base, task) = server(vec![ok.clone(), ok.clone(), ok.clone(), ok]).await?;
+        bot.base = base;
+        bot.install(&c)?;
+
+        let lower = "0x02d202e2ff628c84f3458575dc49a7ce1bb74137";
+        let expected_url =
+            "https://predict.fun/zh-cn/portfolio/0x02d202e2fF628C84f3458575dC49a7CE1bB74137";
+        let legacy1 = format!(
+            "【实盘 · 余额超线】2026-12-19 08:00:00 北京时间\n🎯 目标钱包 {lower}\nhttps://predict.fun/profile/{lower}\n另一行"
+        );
+        let legacy2 = format!(
+            "【实盘 · 模拟跟单】2026-12-19 08:01:00 北京时间\n中文和Emoji🚀 {lower}\nhttps://predict.fun/zh-cn/profile/{lower}"
+        );
+        // Exceed MESSAGE_UNITS (4000 UTF-16 code units) so `split_pages` genuinely emits 2 pages.
+        let filler = "历史回放明细行，包含中文和表情🔥，验证分页与实体偏移。\n".repeat(145);
+        let legacy_long = format!(
+            "【实盘 · 新关联账号】2026-12-19 08:02:00 北京时间\n{filler}末尾钱包 {lower}\nhttps://predict.fun/profile/{lower}"
+        );
+        for (id, body, attempts) in [("legacy-q1", &legacy1, 0i64), ("legacy-q2", &legacy2, 2i64)] {
+            c.execute(
+                "INSERT INTO alerts(id,kind,created_ms,body) VALUES(?,'余额超线',1000,?)",
+                params![id, body],
+            )?;
+            c.execute(
+                "INSERT INTO delivery(alert,chat,state,attempts,due_ms,lease_until) VALUES(?,42,'queued',?,0,0)",
+                params![id, attempts],
+            )?;
+        }
+        // Deliver both queued & retried legacy alerts.
+        let mut delivered = 0;
+        while bot.deliver(&mut c).await? {
+            delivered += 1;
+        }
+        assert_eq!(delivered, 2);
+
+        // Also test multi-page paginated legacy message via direct send.
+        let _ = bot
+            .send(&Delivery {
+                id: "legacy-paged".into(),
+                chat: 42,
+                kind: "新关联账号".into(),
+                text: legacy_long,
+                attempts: 0,
+                lease: 0,
+            })
+            .await;
+
+        let sent = tokio::time::timeout(Duration::from_secs(5), task).await??;
+        assert_eq!(sent.len(), 4);
+        let assert_marked_only_lower = |idx: usize, msg: &Value| -> Result<()> {
+            let txt = msg["text"].as_str().unwrap();
+            assert!(!txt.contains("/profile/"), "msg {idx}: {txt}");
+            assert!(txt.contains(expected_url), "msg {idx}: {txt}");
+            let ents = msg["entities"].as_array().unwrap();
+            assert_eq!(ents.len(), 1, "msg {idx}: {ents:?}");
+            let off = ents[0]["offset"].as_u64().unwrap() as usize;
+            let len = ents[0]["length"].as_u64().unwrap() as usize;
+            let utf16: Vec<u16> = txt.encode_utf16().collect();
+            let marked = String::from_utf16(&utf16[off..off + len])?;
+            assert_eq!(marked, lower);
+            Ok(())
+        };
+        assert_marked_only_lower(0, &sent[0])?;
+        assert_marked_only_lower(1, &sent[1])?;
+        let page1 = sent[2]["text"].as_str().unwrap();
+        assert!(page1.ends_with("（第 1/2 页）"), "{page1}");
+        assert!(!page1.contains("/profile/"));
+        let page2 = sent[3]["text"].as_str().unwrap();
+        assert!(page2.ends_with("（第 2/2 页）"), "{page2}");
+        assert_marked_only_lower(3, &sent[3])?;
+        // Stored SQLite rows MUST remain untouched!
+        let stored1: String =
+            c.query_row("SELECT body FROM alerts WHERE id='legacy-q1'", [], |r| {
+                r.get(0)
+            })?;
+        assert_eq!(stored1, legacy1);
+
+        // Pasting a Predict portfolio URL alone in DM triggers follow preview (Ask::Paste),
+        // while a BscScan tx URL is NOT misrecognized as a wallet address.
+        assert_eq!(ask(expected_url, Some("Bot"), None), Some(Ask::Paste));
+        let tx_url = format!("https://bscscan.com/tx/{}", crate::protocol::keccak("tx1"));
+        assert_eq!(ask(&tx_url, Some("Bot"), None), None);
         Ok(())
     }
 }

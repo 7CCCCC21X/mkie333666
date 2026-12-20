@@ -1944,5 +1944,37 @@ async fn monitor_tier_and_wake_endpoints_work_end_to_end() -> Result<()> {
         .await?;
     assert_eq!(ref_r.status, 200, "{}", ref_r.body);
     assert_eq!(find(&ref_r.body, &watch_only)["follow"], json!(false));
+
+    // 5. `/api/alerts` normalizes legacy `/profile/` & `/zh-cn/profile/` links without modifying SQLite.
+    let target = "0x02d202e2ff628c84f3458575dc49a7ce1bb74137";
+    let expected = "https://predict.fun/zh-cn/portfolio/0x02d202e2fF628C84f3458575dC49a7CE1bB74137";
+    let raw_legacy = format!(
+        "【模拟 · 余额超线】2026-12-19 08:00:00 北京时间\n旧A：https://predict.fun/profile/{target}\n旧B：https://predict.fun/zh-cn/profile/{target}"
+    );
+    db::write(&mut c, |tx| {
+        tx.execute(
+            "INSERT INTO alerts(id,kind,created_ms,body) VALUES('web-legacy-1','余额超线',?,?)",
+            rusqlite::params![now_ms, raw_legacy],
+        )?;
+        Ok(())
+    })?;
+    let al = s.get("/api/alerts", Some(TOKEN)).await?;
+    assert_eq!(al.status, 200);
+    let row_al = al
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "web-legacy-1")
+        .unwrap();
+    let txt = row_al["text"].as_str().unwrap();
+    assert!(txt.contains(&format!("旧A：{expected}")), "{txt}");
+    assert!(txt.contains(&format!("旧B：{expected}")), "{txt}");
+    assert!(!txt.contains("/profile/"), "{txt}");
+    let db_body: String =
+        c.query_row("SELECT body FROM alerts WHERE id='web-legacy-1'", [], |r| {
+            r.get(0)
+        })?;
+    assert_eq!(db_body, raw_legacy);
     Ok(())
 }

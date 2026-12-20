@@ -127,7 +127,7 @@ Telegram 在模拟模式下也能独立工作。要收到新资金和新成交�
 mkie333666  ·  模拟跟单
 0xea19c59a0f350a2ee314f99995a0d45885ed8188
 Predict 钱包现金 47623.71 U，持仓另计
-https://predict.fun/profile/0xea19c59a0f350a2ee314f99995a0d45885ed8188
+https://predict.fun/zh-cn/portfolio/0xEA19C59A0F350a2ee314f99995a0d45885ed8188
 已确认区块 139303308，严格超过 1000 U
 同一账号每天只提醒第一次超线（北京时间）
 ```

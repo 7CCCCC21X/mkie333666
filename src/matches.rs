@@ -55,6 +55,32 @@ pub fn direction(m: &Market, outcome: &Value) -> Result<Direction> {
     }
     Ok(d)
 }
+fn leg_candidates(x: &Value) -> Vec<&str> {
+    fn pick<'a>(obj: &'a Value, key: &str) -> Option<&'a str> {
+        obj.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+    let mut out = Vec::with_capacity(4);
+    for cand in [
+        pick(x, "maker"),
+        pick(x, "signer"),
+        x.get("order").and_then(|o| pick(o, "maker")),
+        x.get("order").and_then(|o| pick(o, "signer")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !out
+            .iter()
+            .any(|prev: &&str| prev.eq_ignore_ascii_case(cand))
+        {
+            out.push(cand);
+        }
+    }
+    out
+}
 pub fn legs(
     m: &Market,
     row: &Value,
@@ -73,15 +99,17 @@ pub fn legs(
         if x.is_null() {
             continue;
         }
-        let raw_signer = x
-            .get("signer")
-            .or_else(|| x.get("maker"))
-            .and_then(Value::as_str)
-            .context("未知成交腿 signer/maker")?;
-        let wallet = address(raw_signer)?;
-        if !targets.contains(&wallet) {
-            continue;
+        let cands = leg_candidates(x);
+        ensure!(!cands.is_empty(), "未知成交腿 signer/maker");
+        // Resolve one canonical address per fill leg: prefer a non-null `maker` (asset holder)
+        // matching `targets`, then `signer`, never emitting two legs for the same fill (A06).
+        let mut parsed = Vec::with_capacity(cands.len());
+        for raw in cands {
+            parsed.push(address(raw)?);
         }
+        let Some(wallet) = parsed.into_iter().find(|w| targets.contains(w)) else {
+            continue;
+        };
         let order = scalar(&x["hash"])?.to_ascii_lowercase();
         ensure!(hex(&order, 32), "订单哈希无效");
         // v1 sends `quoteType: "BID"|"ASK"`, v2 sends `side: "BID"|"ASK"` (or "BUY"|"SELL").
@@ -215,6 +243,7 @@ pub fn record(
         .iter()
         .find_map(|k| row.get(*k).filter(|v| !v.is_null()))
         .and_then(|v| timestamp(v).ok());
+    let ceiling = observed.max(now());
     let mut stored = 0;
     for (i, leg) in entries.iter().enumerate() {
         let key = format!(
@@ -240,10 +269,27 @@ pub fn record(
             if serde_json::from_str::<Value>(&prev)?["target"] != payload["target"] {
                 db::lock(c, &m.id, "同键成交信息冲突，无法归并")?;
                 db::audit(c, "conflict", &payload)?;
+            } else if let Some(t) = executed {
+                // Already-archived verified market REST fill still updates the display
+                // activity index without double-counting `totals` or funds (A10).
+                crate::follow::record_activity_ts(
+                    c,
+                    &format!("last_bet_rest:{}", leg.wallet),
+                    t,
+                    ceiling,
+                )?;
             }
             continue;
         }
         add(c, &key, &m.id, leg.qty, Source::Rest, observed + grace)?;
+        if let Some(t) = executed {
+            crate::follow::record_activity_ts(
+                c,
+                &format!("last_bet_rest:{}", leg.wallet),
+                t,
+                ceiling,
+            )?;
+        }
         // A wallet added while the market runs: REST lists its earlier fills as well, and the
         // chain side has none of them. Such a leg alone is no sign of a missed log.
         let since = db::get::<i64>(c, &format!("{}{}", crate::monitor::TRACKED, leg.wallet))?;

@@ -624,7 +624,9 @@ impl Network {
                             }
                         }
                         if has_unmapped_target {
-                            engine.unmapped(c, &log, now())?;
+                            let mapped_tokens: BTreeSet<String> =
+                                predict_by_token.keys().map(|k| (*k).to_owned()).collect();
+                            engine.unmapped_excluding(c, &log, now(), &mapped_tokens)?;
                         }
                         continue;
                     }
@@ -838,8 +840,12 @@ impl Network {
                             unmapped.push((log, seen.at));
                         }
                     }
-                    for (log, at) in unmapped {
-                        engine.unmapped(c, &log, at)?;
+                    if !unmapped.is_empty() {
+                        let mapped_tokens: BTreeSet<String> =
+                            by_token.keys().map(|k| (*k).to_owned()).collect();
+                        for (log, at) in unmapped {
+                            engine.unmapped_excluding(c, &log, at, &mapped_tokens)?;
+                        }
                     }
                     items.sort_by_key(|(_, f, _, _)| (f.block, f.index, f.sub_index()));
                     let t = now();

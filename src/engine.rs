@@ -291,19 +291,48 @@ pub struct ExitGap {
     pub time: i64,
 }
 
+/// Per-day, per-wallet summary of fills observed in unmapped (other) markets,
+/// keyed by `other_day:{beijing_day}:{wallet}` so cross-day activity never overwrites
+/// yesterday's review attribution (A11).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OtherDayActivity {
+    #[serde(default)]
+    pub buy_count: u64,
+    #[serde(default)]
+    pub sell_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_buy_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sell_ms: Option<i64>,
+}
+
 impl Engine {
     /// Retain logs for other markets, but never infer a direction or place an order.
     /// Supports both legacy `OrderFilled` and Predict v2 `Exchange__OrdersMatched`.
     pub fn unmapped(&self, c: &Connection, log: &Log, observed: i64) -> Result<()> {
+        let empty = BTreeSet::new();
+        self.unmapped_excluding(c, log, observed, &empty)
+    }
+    /// Same as `unmapped`, additionally excluding any fill legs whose `pos_id` belongs to
+    /// a currently tracked market so mixed-market V2 `OrdersMatched` logs never misclassify
+    /// tracked fills as other-market activity (A04).
+    pub fn unmapped_excluding(
+        &self,
+        c: &Connection,
+        log: &Log,
+        observed: i64,
+        mapped_tokens: &BTreeSet<String>,
+    ) -> Result<()> {
         if !db::raw(c, "unmapped", &log.id()?, observed, log)? {
             return Ok(());
         }
         let entries: Vec<(String, String, Side)> = if log.is_orders_matched() {
             let raw_fills = log.raw_orders_matched()?;
-            // Collect tracked account set from ledger `graph` + `follow` + configured seeds so
-            // unrelated counterparties in the same v2 match event never pollute `elsewhere`.
+            // Collect tracked account set from ledger `watch_graph` (A03) + `follow` + configured
+            // seeds so dynamically discovered watch-only accounts are recognized while unrelated
+            // counterparties in the same v2 match event never pollute `elsewhere`.
             let mut known = BTreeSet::<String>::new();
-            if let Ok(Some(gval)) = db::get::<serde_json::Value>(c, "graph")
+            if let Ok(Some(gval)) = db::get::<serde_json::Value>(c, "watch_graph")
                 && let Some(obj) = gval.get("accounts").and_then(|v| v.as_object())
             {
                 for addr in obj.keys() {
@@ -315,9 +344,13 @@ impl Engine {
                 known.extend(list);
             }
             let mut matched = Vec::new();
-            let mut seen_w = BTreeSet::new();
+            let mut seen_leg = BTreeSet::new();
             for (_, maker, pos_id, side, ..) in &raw_fills {
-                if known.contains(maker) && seen_w.insert(maker.clone()) {
+                if mapped_tokens.contains(pos_id) {
+                    continue;
+                }
+                if known.contains(maker) && seen_leg.insert((maker.clone(), pos_id.clone(), *side))
+                {
                     matched.push((maker.clone(), pos_id.clone(), *side));
                 }
             }
@@ -327,39 +360,69 @@ impl Engine {
         } else {
             let wallet = log.owner()?;
             let (asset, side) = log.asset().unwrap_or_else(|_| (String::new(), Side::Buy));
-            vec![(wallet, asset, side)]
+            if mapped_tokens.contains(&asset) {
+                Vec::new()
+            } else {
+                vec![(wallet, asset, side)]
+            }
         };
         if entries.is_empty() {
             return Ok(());
         }
-        // Only shown, so a value that does not read starts over instead of failing the block.
-        let at = log.time().unwrap_or(observed);
-        let day = beijing_day(at);
-        let mut seen = db::get::<Elsewhere>(c, "elsewhere")
-            .ok()
-            .flatten()
-            .unwrap_or(Elsewhere {
-                day,
-                count: 0,
-                last: 0,
-                wallet: String::new(),
-            });
-        if day > seen.day {
-            seen.day = day;
-            seen.count = 0;
-        }
-        if day == seen.day {
-            seen.count = seen.count.saturating_add(entries.len() as u64);
-        }
-        for (wallet, asset, side) in entries {
-            if at >= seen.last {
-                seen.last = at;
-                seen.wallet.clone_from(&wallet);
+        // Only record activity timestamps from a valid on-chain block timestamp; never
+        // fabricate a trade time from `observed` or allow corrupt future timestamps (A07).
+        let ceiling = observed.max(now());
+        let valid_at = log.time().ok().filter(|&ms| valid_activity_ts(ms, ceiling));
+        let mut seen = valid_at.map(|at| {
+            let day = beijing_day(at);
+            let mut s = db::get::<Elsewhere>(c, "elsewhere")
+                .ok()
+                .flatten()
+                .unwrap_or(Elsewhere {
+                    day,
+                    count: 0,
+                    last: 0,
+                    wallet: String::new(),
+                });
+            if !valid_activity_ts(s.last, ceiling) {
+                s.last = 0;
             }
-            let last_key = format!("last_bet_other:{wallet}");
-            let prev = db::get::<i64>(c, &last_key).ok().flatten().unwrap_or(0);
-            if at > prev {
-                db::put(c, &last_key, &at)?;
+            if day > s.day {
+                s.day = day;
+                s.count = 0;
+            }
+            if day == s.day {
+                s.count = s.count.saturating_add(entries.len() as u64);
+            }
+            (at, day, s)
+        });
+        for (wallet, asset, side) in entries {
+            if let Some((at, day, ref mut s)) = seen {
+                if at >= s.last {
+                    s.last = at;
+                    s.wallet.clone_from(&wallet);
+                }
+                follow::record_activity_ts(c, &format!("last_bet_other:{wallet}"), at, ceiling)?;
+                let day_key = format!("other_day:{day}:{wallet}");
+                let mut act = db::get::<OtherDayActivity>(c, &day_key)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                match side {
+                    Side::Buy => {
+                        act.buy_count = act.buy_count.saturating_add(1);
+                        if act.last_buy_ms.is_none_or(|old| at > old) {
+                            act.last_buy_ms = Some(at);
+                        }
+                    }
+                    Side::Sell => {
+                        act.sell_count = act.sell_count.saturating_add(1);
+                        if act.last_sell_ms.is_none_or(|old| at > old) {
+                            act.last_sell_ms = Some(at);
+                        }
+                    }
+                }
+                db::put(c, &day_key, &act)?;
             }
             let first = format!("first:{wallet}");
             if self.cfg.telegram_notify_first_fill
@@ -388,7 +451,9 @@ impl Engine {
                 db::put(c, &first, &true)?;
             }
         }
-        db::put(c, "elsewhere", &seen)?;
+        if let Some((_, _, s)) = seen {
+            db::put(c, "elsewhere", &s)?;
+        }
         Ok(())
     }
     /// Caller holds an IMMEDIATE transaction covering raw evidence, position, intent and outbox.
@@ -465,6 +530,7 @@ impl Engine {
         }
         let start = Instant::now();
         let mut merged: Option<Fill> = None;
+        let mut latest_time = 0i64;
         let mut ids = Vec::new();
         let mut first_seen = None;
         let mut ordered = true;
@@ -493,6 +559,7 @@ impl Engine {
             last = Some(index);
             ids.push(&f.id);
             first_seen.get_or_insert(*seen);
+            latest_time = latest_time.max(f.time);
             if let Some(sum) = &mut merged {
                 sum.qty = sum.qty.plus(f.qty)?;
                 sum.cash = sum.cash.plus(f.cash)?;
@@ -509,6 +576,14 @@ impl Engine {
         let Some(f) = merged else {
             return Ok(Decision::skip("重复"));
         };
+        // Keep earliest `sum.time` on `f` for strategy/latency accounting while recording the
+        // burst's true latest fill timestamp for recent activity display (A09).
+        follow::record_activity_ts(
+            c,
+            &format!("last_bet_tracked:{}", f.wallet),
+            latest_time,
+            time,
+        )?;
         db::put(c, &format!("components:{}", f.id), &ids)?;
         if !ordered {
             db::lock(c, &market.id, "同一卖单成交顺序异常，等待持仓核对")?;

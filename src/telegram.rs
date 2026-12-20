@@ -3111,7 +3111,7 @@ mod tests {
         }));
         let (reply, _) = dm(&bot, &mut c, 5, 7, "跟单名单")?.unwrap();
         assert!(
-            reply.contains(&format!("\n鲸鱼乙 {lower} · 最近投注 暂无\n")),
+            reply.contains(&format!("\n鲸鱼乙 {lower} · 最近投注 等待首次查询\n")),
             "{reply}"
         );
         Ok(())

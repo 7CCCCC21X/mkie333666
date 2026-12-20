@@ -1151,6 +1151,8 @@ struct WalletMiss {
     copied_buys: i64,
     backfill_buys: i64,
     other_market_ms: Option<i64>,
+    other_buy_count: u64,
+    other_sell_count: u64,
     reasons: Vec<(String, i64)>,
 }
 fn wallet_misses(
@@ -1167,6 +1169,8 @@ fn wallet_misses(
         copied_buys: i64,
         backfill_buys: i64,
         other_market_ms: Option<i64>,
+        other_buy_count: u64,
+        other_sell_count: u64,
         reasons: HashMap<String, i64>,
     }
     let mut map: BTreeMap<String, Acc> = BTreeMap::new();
@@ -1187,6 +1191,8 @@ fn wallet_misses(
             copied_buys: 0,
             backfill_buys: 0,
             other_market_ms: None,
+            other_buy_count: 0,
+            other_sell_count: 0,
             reasons: HashMap::new(),
         });
         if history {
@@ -1209,13 +1215,54 @@ fn wallet_misses(
             *acc.reasons.entry(label).or_insert(0) += 1;
         }
     }
-    // Also detect wallets whose only recorded bet on this day was in a non-tracked market.
+    // Read per-day unmapped-market records first so subsequent days never erase yesterday's
+    // other-market attribution and buy/sell counts stay distinct (A11).
+    let day = beijing_day(from);
+    let day_prefix = format!("other_day:{day}:");
+    let day_upper = format!("other_day:{day};");
+    let day_start = (day_prefix.len() + 1) as i64;
+    let mut seen_other_day = std::collections::BTreeSet::<String>::new();
+    let mut q = c.prepare_cached("SELECT substr(key,?1),value FROM kv WHERE key>?2 AND key<?3")?;
+    for row in q.query_map(rusqlite::params![day_start, day_prefix, day_upper], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })? {
+        let (wallet, raw) = row?;
+        if only_wallet.is_some_and(|w| w != wallet) {
+            continue;
+        }
+        let Ok(act) = serde_json::from_str::<crate::engine::OtherDayActivity>(&raw) else {
+            continue;
+        };
+        if act.buy_count == 0 && act.sell_count == 0 {
+            continue;
+        }
+        let latest_ms = [act.last_buy_ms, act.last_sell_ms]
+            .into_iter()
+            .flatten()
+            .max();
+        seen_other_day.insert(wallet.clone());
+        let acc = map.entry(wallet).or_insert_with(|| Acc {
+            realtime_buys: 0,
+            copied_buys: 0,
+            backfill_buys: 0,
+            other_market_ms: None,
+            other_buy_count: 0,
+            other_sell_count: 0,
+            reasons: HashMap::new(),
+        });
+        acc.other_buy_count = acc.other_buy_count.saturating_add(act.buy_count);
+        acc.other_sell_count = acc.other_sell_count.saturating_add(act.sell_count);
+        if let Some(ms) = latest_ms {
+            acc.other_market_ms = Some(acc.other_market_ms.map_or(ms, |old| old.max(ms)));
+        }
+    }
+    // Backwards-compatible fallback for historical rows recorded only in `last_bet_other:`.
     let mut q = c.prepare_cached(
         "SELECT substr(key,16),value FROM kv WHERE key>'last_bet_other:' AND key<'last_bet_other;'",
     )?;
     for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
         let (wallet, raw) = row?;
-        if only_wallet.is_some_and(|w| w != wallet) {
+        if seen_other_day.contains(&wallet) || only_wallet.is_some_and(|w| w != wallet) {
             continue;
         }
         let Ok(ms) = serde_json::from_str::<i64>(&raw) else {
@@ -1227,6 +1274,8 @@ fn wallet_misses(
                 copied_buys: 0,
                 backfill_buys: 0,
                 other_market_ms: None,
+                other_buy_count: 0,
+                other_sell_count: 0,
                 reasons: HashMap::new(),
             });
             acc.other_market_ms = Some(acc.other_market_ms.map_or(ms, |old| old.max(ms)));
@@ -1235,8 +1284,11 @@ fn wallet_misses(
     let mut out = vec![];
     for (wallet, acc) in map {
         let is_followed = followed.contains(&wallet);
-        let has_unfollowed =
-            !acc.reasons.is_empty() || acc.backfill_buys > 0 || acc.other_market_ms.is_some();
+        let has_unfollowed = !acc.reasons.is_empty()
+            || acc.backfill_buys > 0
+            || acc.other_market_ms.is_some()
+            || acc.other_buy_count > 0
+            || acc.other_sell_count > 0;
         if !has_unfollowed {
             continue;
         }
@@ -1254,6 +1306,8 @@ fn wallet_misses(
             copied_buys: acc.copied_buys,
             backfill_buys: acc.backfill_buys,
             other_market_ms: acc.other_market_ms,
+            other_buy_count: acc.other_buy_count,
+            other_sell_count: acc.other_sell_count,
             reasons,
         });
     }
@@ -1290,13 +1344,23 @@ fn wallet_miss_line(x: &WalletMiss, name: &str) -> String {
     if x.backfill_buys > 0 {
         parts.push(format!("{} 笔历史补录未实时跟单", x.backfill_buys));
     }
-    if let Some(ms) = x.other_market_ms {
+    if x.other_buy_count > 0 || x.other_sell_count > 0 || x.other_market_ms.is_some() {
         let prefix = if x.realtime_buys == 0 && x.backfill_buys == 0 {
             "仅在"
         } else {
             "另在"
         };
-        parts.push(format!("{prefix}其他非跟踪市场投注（{}）", clock(ms)));
+        let time_part = x
+            .other_market_ms
+            .map(|ms| format!("（{}）", clock(ms)))
+            .unwrap_or_default();
+        let detail = match (x.other_buy_count, x.other_sell_count) {
+            (b, s) if b > 0 && s > 0 => format!("其他非跟踪市场买入 {b} 笔、卖出 {s} 笔"),
+            (b, 0) if b > 0 => format!("其他非跟踪市场买入 {b} 笔"),
+            (0, s) if s > 0 => format!("其他非跟踪市场卖出 {s} 笔"),
+            _ => "其他非跟踪市场投注".to_owned(),
+        };
+        parts.push(format!("{prefix}{detail}{time_part}"));
     }
     format!("{name}（{role}）：{}", parts.join("；"))
 }
@@ -2638,11 +2702,14 @@ impl StatsStamp {
         let mut h = DefaultHasher::new();
         let mut q = c.prepare_cached(
             "SELECT key,value FROM kv
-             WHERE key IN ('pause','emergency','reorg','live','risk','follow','follow_list',
-                           'muted_accounts','graph','execution_cash','cash_dirty','funds_ready',
+             WHERE key IN ('pause','emergency','reorg','live','risk','follow',
+                           'muted_accounts','watch_graph','execution_cash','cash_dirty','funds_ready',
                            'wallet_ready','streak_state','wallet_rules','unredeemed_pending',
                            'unredeemed_ref_cash','live_cash_baseline')
                 OR (key>='last_bet_' AND key<'last_bet`')
+                OR (key>'activity_status:' AND key<'activity_status;')
+                OR (key>'other_day:' AND key<'other_day;')
+                OR (key>'predict_exists:' AND key<'predict_exists;')
                 OR (key>'unredeemed:' AND key<'unredeemed;')
                 OR (key>'health:' AND key<'health;')
              ORDER BY key",
@@ -2690,7 +2757,8 @@ fn leaderboard(
     all: &[Round],
     t: i64,
 ) -> Result<Value> {
-    let bets = crate::follow::last_bets(c)?;
+    let bets = crate::follow::last_bets_at(c, t)?;
+    let statuses = crate::follow::activity_statuses(c)?;
     let followed = followed_hint(c, w)?;
     let build = |since: Option<i64>| {
         let rows = by_leader(
@@ -2700,12 +2768,17 @@ fn leaderboard(
         rows.into_iter()
             .map(|(a, tally)| {
                 let mut v = tally.json();
-                let last = bets.get(&a).and_then(crate::follow::LastBet::latest);
+                let bet = bets.get(&a);
+                let st = statuses.get(&a);
+                let last = bet.and_then(crate::follow::LastBet::latest_detail);
                 v["leader"] = json!(a);
                 v["name"] = json!(names.of(&a));
                 v["follow"] = json!(followed.contains(&a));
-                v["last_bet_ms"] = json!(last.map(|(ms, _)| ms));
-                v["last_bet_tracked"] = json!(last.and_then(|(_, tr)| tr));
+                v["last_bet_ms"] = json!(last.map(|(ms, _, _)| ms));
+                v["last_bet_tracked"] = json!(last.and_then(|(_, _, tr)| tr));
+                v["last_bet_source"] = json!(last.map(|(_, src, _)| src));
+                v["activity_state"] = json!(crate::follow::activity_state(bet, st));
+                v["activity_status"] = json!(st);
                 v
             })
             .collect::<Vec<_>>()
@@ -2900,25 +2973,12 @@ pub fn wallet_page(
         .balances
         .get(addr)
         .map_or_else(|| "未知".to_owned(), |n| format!("{} U", short(*n)));
-    let bets = crate::follow::last_bets(c)?;
-    let latest_bet = bets.get(addr).and_then(crate::follow::LastBet::latest);
-    let recent_bet = match latest_bet {
-        Some((ms, tracked)) => {
-            let full = bjt(ms);
-            let stamp = if beijing_day(ms) == beijing_day(t) {
-                full.get(11..16)
-            } else {
-                full.get(5..16)
-            }
-            .unwrap_or(&full);
-            if tracked == Some(false) {
-                format!("{stamp}（其他市场）")
-            } else {
-                stamp.to_owned()
-            }
-        }
-        None => "暂无".to_owned(),
-    };
+    let bets = crate::follow::last_bets_at(c, t)?;
+    let statuses = crate::follow::activity_statuses(c)?;
+    let bet = bets.get(addr);
+    let act_status = statuses.get(addr);
+    let latest_bet = bet.and_then(crate::follow::LastBet::latest_detail);
+    let recent_bet = crate::follow::format_bet_time(t, bet, act_status);
     let predict_note = if latest_bet.is_none()
         && db::get::<bool>(c, &format!("predict_exists:{addr}"))? == Some(false)
     {
@@ -2942,6 +3002,27 @@ pub fn wallet_page(
     let mut s = format!(
         "钱包详情：{display}\n{addr}\n状态：{role}{predict_note} · 最近确认现金 {cash} · 最近投注 {recent_bet}\n"
     );
+    if let Some(st) = act_status
+        && (st.consecutive_failures > 0 || st.v1_ok == Some(false) || st.v2_ok == Some(false))
+    {
+        let fmt_ok = |ok: Option<bool>| match ok {
+            Some(true) => "正常",
+            Some(false) => "失败",
+            None => "未查",
+        };
+        let err_part = st
+            .last_error
+            .as_deref()
+            .filter(|e| !e.is_empty())
+            .map(|e| format!("（{e}）"))
+            .unwrap_or_default();
+        s.push_str(&format!(
+            "成交查询：V1 {} · V2 {} · 连续失败 {} 次{err_part}\n",
+            fmt_ok(st.v1_ok),
+            fmt_ok(st.v2_ok),
+            st.consecutive_failures
+        ));
+    }
     let risk = crate::risk::Risk::load(c, cfg)?;
     let rules = crate::risk::wallet_rules(c)?;
     let rule = rules.get(addr);

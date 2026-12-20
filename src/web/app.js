@@ -59,6 +59,26 @@
     timeZone: 'Asia/Shanghai', hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit',
   });
   const when = (ms) => (typeof ms === 'number' && ms > 0 ? timeFmt.format(new Date(ms)) : '—');
+  function bjtParts(ms) {
+    const d = new Date(ms + 8 * 3600 * 1000);
+    const pad = (n) => String(n).padStart(2, '0');
+    return {
+      y: d.getUTCFullYear(),
+      m: pad(d.getUTCMonth() + 1),
+      d: pad(d.getUTCDate()),
+      h: pad(d.getUTCHours()),
+      min: pad(d.getUTCMinutes()),
+      s: pad(d.getUTCSeconds()),
+    };
+  }
+  function formatActivityTime(ms, nowMs = Date.now()) {
+    if (typeof ms !== 'number' || ms <= 0) return '—';
+    const p = bjtParts(ms);
+    const n = bjtParts(nowMs);
+    if (p.y === n.y && p.m === n.m && p.d === n.d) return `${p.h}:${p.min}:${p.s}`;
+    if (p.y === n.y) return `${p.m}-${p.d} ${p.h}:${p.min}:${p.s}`;
+    return `${p.y}-${p.m}-${p.d} ${p.h}:${p.min}:${p.s}`;
+  }
   function ago(ms) {
     if (typeof ms !== 'number' || ms < 0) return '';
     const s = Math.round(ms / 1000);
@@ -464,6 +484,7 @@
 
   function renderSources(o) {
     const items = [];
+    const heldSet = new Set(Array.isArray(o.held_locks) ? o.held_locks : []);
     for (const [k, v] of Object.entries(o.sources || {}).sort()) {
       if (k.startsWith('health:')) {
         const name = k.slice(7);
@@ -472,7 +493,10 @@
         const back = typeof brief === 'number' && brief > 0 ? '（今日短暂中断 ' + brief + ' 次，已自动恢复）' : '';
         items.push(h('li', null, v === true ? chip('good', name + ' 正常' + back) : chip('critical', name + ' 不可用' + why)));
       } else if (k.startsWith('lock:') && v === true) {
-        items.push(h('li', null, chip('serious', '市场 ' + k.slice(5) + ' 已冻结')));
+        const mid = k.slice(5);
+        items.push(h('li', null, heldSet.has(mid)
+          ? chip('critical', '市场 ' + mid + ' 已冻结（有未平仓/在途单）')
+          : chip('serious', '市场 ' + mid + ' 已冻结')));
       }
     }
     if (o.ws_degraded && typeof o.ws_degraded === 'object') {
@@ -1126,14 +1150,52 @@
   let watchView = null;
   const editable = () => !!(watchView && watchView.follow_editable);
   const mini = (text, data) => h('button', { type: 'button', class: 'mini', ...data, text });
+  const ACTIVITY_SOURCE = {
+    tracked: '跟踪市场',
+    rest_market: '市场 REST 对账',
+    other: '其他市场',
+    rest_v2: 'Predict V2',
+    rest_v1: 'Predict V1',
+    rest: 'Predict REST',
+  };
+  function activityStatusTip(a) {
+    const st = a.activity_status;
+    const parts = [];
+    if (a.last_bet_ms) {
+      const rel = ago(Date.now() - a.last_bet_ms);
+      if (rel) parts.push(rel);
+      const src = ACTIVITY_SOURCE[a.last_bet_source];
+      if (src) parts.push('来源：' + src);
+    }
+    if (st && typeof st === 'object') {
+      const fmtOk = (v) => (v === true ? '正常' : (v === false ? '失败' : '未查'));
+      parts.push('V1 ' + fmtOk(st.v1_ok) + ' / V2 ' + fmtOk(st.v2_ok));
+      if (st.last_checked_ms > 0) parts.push('最近查询 ' + formatActivityTime(st.last_checked_ms));
+      if (st.consecutive_failures > 0) parts.push('连续失败 ' + st.consecutive_failures + ' 次');
+      if (st.last_error) parts.push(st.last_error);
+    } else if (a.predict_exists === false) {
+      parts.push('未在 Predict 查到该地址');
+    }
+    return parts.join(' · ');
+  }
   function lastBetCell(a) {
+    const state = a.activity_state || (a.last_bet_ms ? 'ok' : 'pending');
+    const tip = activityStatusTip(a);
     if (!a.last_bet_ms) {
-      const tipText = a.predict_exists === false ? '未在 Predict 查到该地址' : '';
-      return h('span', { class: 'muted', title: tipText || null, text: '暂无' });
+      if (state === 'fail') return h('span', { title: tip || null }, chip('serious', '查询失败'));
+      if (state === 'partial_fail') return h('span', { title: tip || null }, chip('warning', '部分查询失败'));
+      if (state === 'empty') return h('span', { class: 'muted', title: tip || null, text: '已查未见成交' });
+      return h('span', { class: 'muted', title: tip || null, text: '等待首次查询' });
     }
     const suffix = a.last_bet_tracked === false ? '（其他市场）' : '';
-    const rel = ago(Date.now() - a.last_bet_ms);
-    return h('span', { title: rel ? rel : '' }, when(a.last_bet_ms) + suffix);
+    const text = formatActivityTime(a.last_bet_ms) + suffix;
+    if (state === 'fail') {
+      return h('span', { title: tip || null }, text, ' ', chip('serious', '查询失败'));
+    }
+    if (state === 'partial_fail') {
+      return h('span', { title: tip || null }, text, ' ', chip('warning', '部分查询失败'));
+    }
+    return h('span', { title: tip || null, text });
   }
   function walletRuleCell(a) {
     const parts = [];

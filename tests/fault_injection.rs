@@ -2256,3 +2256,341 @@ fn bench_r21_closed_market_buy_latency() -> Result<()> {
     }
     Ok(())
 }
+
+/// Helper to build a Predict V2 `Exchange__OrdersMatched` log with arbitrary fill legs `(maker, pos_id, side)`.
+/// First leg is encoded as `takerFill`, remaining legs as `makerFills`.
+fn build_v2_orders_matched_log(
+    seed: &str,
+    block_ts_secs: Option<i64>,
+    legs: &[(&str, u128, Side)],
+) -> Log {
+    let encode_fill = |data: &mut String, idx: usize, (maker, pos_id, side): (&str, u128, Side)| {
+        data.push_str(&keccak(format!("order-{seed}-{idx}"))[2..]);
+        data.push_str(&format!("{:064x}", (idx + 1) as u64));
+        data.push_str(&format!("{:0>64}", maker.trim_start_matches("0x")));
+        data.push_str(&format!("{:064x}", pos_id));
+        data.push_str(&format!("{:064x}", if side == Buy { 0u64 } else { 1u64 }));
+        data.push_str(&format!("{:064x}", a("250").0));
+        data.push_str(&format!("{:064x}", a("500").0));
+        data.push_str(&format!("{:064x}", a("1").0));
+    };
+    let mut data = String::from("0x");
+    encode_fill(&mut data, 0, legs[0]);
+    // makerFills offset = 9 * 32 = 288, followed by count and inline 8-word structs
+    data.push_str(&format!("{:064x}", 288u64));
+    let makers = &legs[1..];
+    data.push_str(&format!("{:064x}", makers.len()));
+    for (idx, leg) in makers.iter().enumerate() {
+        encode_fill(&mut data, idx + 1, *leg);
+    }
+    Log {
+        address: PREDICT_EXCHANGE.to_owned(),
+        transaction_hash: keccak(format!("tx-{seed}")),
+        block_number: "0x400".into(),
+        log_index: "0x2".into(),
+        block_timestamp: block_ts_secs.map(|s| format!("0x{s:x}")),
+        block_hash: Some(keccak(format!("blk-{seed}"))),
+        removed: false,
+        topics: vec![ORDERS_MATCHED.clone()],
+        data,
+    }
+}
+
+/// A03 + A04 + A07: dynamic `watch_graph` wallet recognition in `unmapped`, mixed-market V2
+/// `OrdersMatched` exclusion of tracked tokens, and rejection of missing/future timestamps.
+#[test]
+fn s24_a03_a04_a07_watch_graph_mixed_v2_log_and_missing_timestamp() -> Result<()> {
+    let cfg = Config::load("config.json")?;
+    let w = Watchlist::load("watchlist.json")?;
+    let mut c = db::memory()?;
+    let e = Engine::new(&cfg, &w);
+    let t = predict_cluster::units::now();
+    let ts_secs = (t - 60_000) / 1000;
+    let ts_ms = ts_secs * 1000;
+
+    // A03: Dynamically add a watch-only wallet into `watch_graph` (not in `watchlist.json` or `follow`).
+    let dynamic_wallet = format!("0x{:040x}", 0xabc123_u64);
+    let mut g = predict_cluster::monitor::Graph::load(&c, &w)?;
+    g.accounts.insert(
+        dynamic_wallet.clone(),
+        predict_cluster::config::Account {
+            name: "动态观察号".into(),
+            address: dynamic_wallet.clone(),
+            group: "watch_only".into(),
+            paper_signal: false,
+        },
+    );
+    db::write(&mut c, |tx| g.save(tx))?;
+
+    // A04: Mixed V2 OrdersMatched log containing tracked wallet A on a MAPPED token AND
+    // dynamic wallet B on an UNMAPPED token.
+    let tracked_wallet = w.accounts[0].address.clone();
+    let mapped_pos: u128 = 777_001;
+    let unmapped_pos: u128 = 888_999;
+    let mapped_tokens = std::collections::BTreeSet::from([mapped_pos.to_string()]);
+    let mixed_log = build_v2_orders_matched_log(
+        "s24-mixed",
+        Some(ts_secs),
+        &[
+            (&tracked_wallet, mapped_pos, Buy),
+            (&dynamic_wallet, unmapped_pos, Sell),
+        ],
+    );
+    db::write(&mut c, |tx| {
+        e.unmapped_excluding(tx, &mixed_log, t, &mapped_tokens)
+    })?;
+
+    // Tracked wallet's mapped leg must NOT be misclassified into `last_bet_other` or `other_day`.
+    assert_eq!(
+        db::get::<i64>(&c, &format!("last_bet_other:{tracked_wallet}"))?,
+        None
+    );
+    let day = beijing_day(ts_ms);
+    assert!(
+        db::get::<predict_cluster::engine::OtherDayActivity>(
+            &c,
+            &format!("other_day:{day}:{tracked_wallet}")
+        )?
+        .is_none()
+    );
+    // Dynamic watch-only wallet's unmapped leg IS recognized via `watch_graph` (A03) and recorded cleanly.
+    assert_eq!(
+        db::get::<i64>(&c, &format!("last_bet_other:{dynamic_wallet}"))?,
+        Some(ts_ms)
+    );
+    let act = db::get::<predict_cluster::engine::OtherDayActivity>(
+        &c,
+        &format!("other_day:{day}:{dynamic_wallet}"),
+    )?
+    .expect("other_day entry for dynamic wallet");
+    assert_eq!(act.buy_count, 0);
+    assert_eq!(act.sell_count, 1);
+    assert_eq!(act.last_sell_ms, Some(ts_ms));
+
+    // A07: Missing block_timestamp must NOT fall back to `observed`, and future block_timestamp
+    // must be rejected without poisoning `last_bet_other` or `elsewhere`.
+    let clean_wallet = w.accounts[2].address.clone();
+    let missing_ts_log =
+        build_v2_orders_matched_log("s24-no-ts", None, &[(&clean_wallet, unmapped_pos, Buy)]);
+    let future_ts_log = build_v2_orders_matched_log(
+        "s24-future-ts",
+        Some((t + 3_600_000) / 1000),
+        &[(&clean_wallet, unmapped_pos, Buy)],
+    );
+    db::write(&mut c, |tx| {
+        e.unmapped_excluding(tx, &missing_ts_log, t, &mapped_tokens)?;
+        e.unmapped_excluding(tx, &future_ts_log, t, &mapped_tokens)
+    })?;
+    assert_eq!(
+        db::get::<i64>(&c, &format!("last_bet_other:{clean_wallet}"))?,
+        None,
+        "missing or future block timestamps must never fabricate or poison last_bet_other"
+    );
+    Ok(())
+}
+
+/// A08 + A09 + A11 + A12 + A14 + #21: exact timestamp merge (no 5s swallow), sell burst latest
+/// activity tracking without changing strategy `source_ms`, cross-day `other_day` preservation,
+/// `StatsStamp` cache invalidation on `watch_graph`/`follow`/`activity_status`/`other_day`,
+/// unified Beijing time formatting, and `held_locks`/`active_locks`/`ended_locks` separation.
+#[test]
+fn s25_a08_a09_a11_a12_a14_exact_merge_burst_cross_day_cache_and_locks() -> Result<()> {
+    let cfg = Config::load("config.json")?;
+    let w = Watchlist::load("watchlist.json")?;
+    let mut c = db::memory()?;
+    let e = Engine::new(&cfg, &w);
+    let t = predict_cluster::units::now();
+    let mut m = fixture_market()?;
+    m.start = t - 120_000;
+    m.end = t + 180_000;
+    m.valid_until = m.end;
+
+    let w0 = w.accounts[0].address.clone();
+    let w1 = w.accounts[1].address.clone();
+
+    // A08: REST fill only 3 seconds newer than tracked fill must NOT be swallowed by a 5s window.
+    let tracked_t = t - 20_000;
+    let newer_rest_t = t - 17_000;
+    db::write(&mut c, |tx| {
+        tx.execute(
+            "INSERT INTO decisions VALUES('a08-d1',?,?,'BUY','U',?,?,?,0,'BUY',40,NULL,NULL,NULL)",
+            rusqlite::params![&m.id, &w1, tracked_t, tracked_t + 100, tracked_t + 200],
+        )?;
+        db::put(tx, &format!("last_bet_api_v1:{w1}"), &newer_rest_t)
+    })?;
+    let watch = predict_cluster::report::watch(&c, &cfg, &w)?;
+    let acc1 = watch["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["address"] == w1)
+        .unwrap();
+    assert_eq!(acc1["last_bet_ms"], serde_json::json!(newer_rest_t));
+    assert_eq!(acc1["last_bet_source"], serde_json::json!("rest_v1"));
+
+    // A09: Multi-fill sell burst keeps earliest `source_ms` on `decisions` while updating
+    // displayed activity (`last_bet_tracked`) to the latest fill timestamp in the burst.
+    let buy_t = t - 30_000;
+    let b_buy = flat_book(buy_t, "0.49", "0.51", "500");
+    let buy = mk_fill(&m, &w0, 1, U, Buy, "1200", "0.50", buy_t);
+    assert_eq!(
+        ingest(&mut c, &e, &m, &b_buy, &buy, buy_t, buy_t, false)?,
+        "BUY"
+    );
+    let sell1_t = t - 10_000;
+    let sell2_t = t - 8_500;
+    let obs_t = sell2_t + 20;
+    let b_sell = flat_book(obs_t, "0.49", "0.51", "500");
+    let mut s1 = mk_fill(&m, &w0, 2, U, Sell, "300", "0.50", sell1_t);
+    let mut s2 = mk_fill(&m, &w0, 3, U, Sell, "300", "0.50", sell2_t);
+    s1.hash = keccak("a09-burst");
+    s2.hash = keccak("a09-burst");
+    let burst_reason = db::write(&mut c, |tx| {
+        let d = e.ingest_burst(
+            tx,
+            &m,
+            Some(&b_sell),
+            &[
+                (s1.clone(), s1.clone(), sell2_t),
+                (s2.clone(), s2.clone(), obs_t),
+            ],
+            obs_t,
+            false,
+        )?;
+        Ok(d.reason)
+    })?;
+    assert_eq!(burst_reason, "SELL");
+    let sell_source_ms: i64 = c.query_row(
+        "SELECT source_ms FROM decisions WHERE wallet=?1 AND side='SELL' ORDER BY rowid DESC LIMIT 1",
+        [&w0],
+        |r| r.get(0),
+    )?;
+    assert_eq!(
+        sell_source_ms, sell1_t,
+        "strategy/latency source_ms stays earliest fill"
+    );
+    assert_eq!(
+        db::get::<i64>(&c, &format!("last_bet_tracked:{w0}"))?,
+        Some(sell2_t),
+        "display activity captures latest fill in burst"
+    );
+    let watch2 = predict_cluster::report::watch(&c, &cfg, &w)?;
+    let acc0 = watch2["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["address"] == w0)
+        .unwrap();
+    assert_eq!(acc0["last_bet_ms"], serde_json::json!(sell2_t));
+    assert_eq!(acc0["last_bet_source"], serde_json::json!("tracked"));
+
+    // A11: Cross-day other-market activity persists yesterday's buy/sell counts even after today trades.
+    let w2 = w.accounts[2].address.clone();
+    let yest_secs = (t - 86_400_000) / 1000;
+    let today_secs = (t - 60_000) / 1000;
+    let log_yest_buy = build_v2_orders_matched_log("a11-yb", Some(yest_secs), &[(&w2, 9991, Buy)]);
+    let log_yest_sell =
+        build_v2_orders_matched_log("a11-ys", Some(yest_secs + 10), &[(&w2, 9991, Sell)]);
+    let log_today_buy =
+        build_v2_orders_matched_log("a11-tb", Some(today_secs), &[(&w2, 9992, Buy)]);
+    db::write(&mut c, |tx| {
+        e.unmapped(tx, &log_yest_buy, t)?;
+        e.unmapped(tx, &log_yest_sell, t)?;
+        e.unmapped(tx, &log_today_buy, t)
+    })?;
+    let yest_page = review::page_for(&c, &cfg, &w, "昨天", t)?;
+    assert!(
+        yest_page.contains("其他非跟踪市场买入 1 笔、卖出 1 笔"),
+        "yesterday's other-market activity must survive today's newer fills:\n{yest_page}"
+    );
+    let today_page = review::page_for(&c, &cfg, &w, "今天", t)?;
+    assert!(
+        today_page.contains("其他非跟踪市场买入 1 笔"),
+        "today's other-market activity must show buy count:\n{today_page}"
+    );
+
+    // A12: `StatsStamp` invalidates immediately on `watch_graph`, `follow`, `activity_status`, and `other_day`.
+    let st0 = review::StatsStamp::load(&c)?;
+    let mut g = predict_cluster::monitor::Graph::load(&c, &w)?;
+    g.accounts.get_mut(&w2).unwrap().name = "新改名".into();
+    db::write(&mut c, |tx| g.save(tx))?;
+    let st1 = review::StatsStamp::load(&c)?;
+    assert_ne!(st0, st1, "watch_graph update must bust StatsStamp");
+    db::write(&mut c, |tx| {
+        db::put(
+            tx,
+            &format!("activity_status:{w2}"),
+            &follow::WalletActivityStatus {
+                last_checked_ms: t,
+                last_ok_ms: Some(t),
+                v1_ok: Some(true),
+                v2_ok: Some(true),
+                consecutive_failures: 0,
+                last_error: None,
+            },
+        )
+    })?;
+    let st2 = review::StatsStamp::load(&c)?;
+    assert_ne!(st1, st2, "activity_status update must bust StatsStamp");
+    db::write(&mut c, |tx| {
+        db::put(
+            tx,
+            &format!("other_day:{}:{w2}", beijing_day(t)),
+            &predict_cluster::engine::OtherDayActivity {
+                buy_count: 2,
+                sell_count: 0,
+                last_buy_ms: Some(t - 5_000),
+                last_sell_ms: None,
+            },
+        )
+    })?;
+    let st3 = review::StatsStamp::load(&c)?;
+    assert_ne!(st2, st3, "other_day update must bust StatsStamp");
+
+    // A14: Unified Beijing formatting (same day HH:MM:SS, same year MM-DD HH:MM:SS, cross-year YYYY-MM-DD HH:MM:SS).
+    let ref_ms = 1_797_773_400_000i64; // 2026-12-20 21:30:00 BJT
+    let same_day = predict_cluster::units::format_activity_bjt(ref_ms, ref_ms - 3_600_000);
+    assert_eq!(same_day.len(), 8, "same day must be HH:MM:SS: {same_day}");
+    let same_year = predict_cluster::units::format_activity_bjt(ref_ms, ref_ms - 2 * 86_400_000);
+    assert!(
+        same_year.starts_with("12-18 ") && same_year.len() == 14,
+        "{same_year}"
+    );
+    let prev_year = predict_cluster::units::format_activity_bjt(ref_ms, ref_ms - 400 * 86_400_000);
+    assert!(
+        prev_year.starts_with("2025-") && prev_year.len() == 19,
+        "{prev_year}"
+    );
+
+    // #21: Frozen markets cleanly categorized into `held_locks` (open position), `active_locks`,
+    // and `ended_locks` without auto-unlocking any lock in DB.
+    db::write(&mut c, |tx| {
+        db::put(
+            tx,
+            &format!("market_meta:{}", m.id),
+            &serde_json::json!({"id": &m.id, "start": m.start, "end": m.end}),
+        )?;
+        db::put(
+            tx,
+            "market_meta:ended-99",
+            &serde_json::json!({"id": "ended-99", "start": t - 600_000, "end": t - 300_000}),
+        )?;
+        db::put(
+            tx,
+            "market_meta:running-88",
+            &serde_json::json!({"id": "running-88", "start": t - 30_000, "end": t + 270_000}),
+        )?;
+        db::put(tx, &format!("lock:{}", m.id), &true)?;
+        db::put(tx, "lock:ended-99", &true)?;
+        db::put(tx, "lock:running-88", &true)
+    })?;
+    let st_json = predict_cluster::report::status(&c, &cfg, &w)?;
+    assert_eq!(st_json["held_locks"], serde_json::json!([m.id]));
+    assert_eq!(st_json["active_locks"], serde_json::json!(["running-88"]));
+    assert_eq!(st_json["ended_locks"], serde_json::json!(1));
+    assert!(
+        db::flag(&c, "lock:ended-99")?,
+        "locks must never be auto-unlocked"
+    );
+    Ok(())
+}

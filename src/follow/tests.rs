@@ -500,7 +500,7 @@ fn follow_list_and_watch_report_show_recent_bet_time() -> Result<()> {
         d_line.contains("最近投注 12-") && !d_line.contains("其他市场"),
         "{d_line}"
     );
-    assert!(e_line.ends_with("最近投注 暂无"), "{e_line}");
+    assert!(e_line.ends_with("最近投注 等待首次查询"), "{e_line}");
     // Lines are ordered by most recent bet descending: b (T-30s) -> a (T-60s) -> d (T-1d) -> e (none).
     let pos_of = |addr: &str| reply.lines().position(|l| l.contains(addr)).unwrap();
     assert!(

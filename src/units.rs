@@ -152,6 +152,25 @@ pub fn clock(ms: i64) -> String {
     let part = full.get(11..16).map(str::to_owned);
     part.unwrap_or(full)
 }
+/// Earliest plausible Predict activity timestamp (2020-01-01T00:00:00Z).
+pub const MIN_ACTIVITY_MS: i64 = 1_577_836_800_000;
+/// Validates an activity timestamp: plausible epoch ms and not ahead of wall clock beyond skew.
+pub fn valid_activity_ts(ms: i64, now_ms: i64) -> bool {
+    ms >= MIN_ACTIVITY_MS && ms <= now_ms.saturating_add(CLOCK_SKEW_MS)
+}
+/// Unified Beijing time formatting for recent activity across Web and Telegram:
+/// same day `HH:MM:SS`, same year `MM-DD HH:MM:SS`, cross-year `YYYY-MM-DD HH:MM:SS`.
+pub fn format_activity_bjt(now_ms: i64, ms: i64) -> String {
+    let full = bjt(ms);
+    let now_full = bjt(now_ms);
+    if beijing_day(ms) == beijing_day(now_ms) {
+        full.get(11..19).unwrap_or(&full).to_owned()
+    } else if full.get(..4) == now_full.get(..4) {
+        full.get(5..19).unwrap_or(&full).to_owned()
+    } else {
+        full
+    }
+}
 /// At most two decimals, as people read money and shares: "150.06", "50", "0.5".
 pub fn short(a: Amount) -> String {
     let cents = a.0 / (SCALE / 100);

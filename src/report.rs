@@ -67,7 +67,10 @@ pub fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
         }
     }
     // Keep active frozen markets (still running, open position, or unresolved order) in `sources`;
-    // fold already-ended historical locks into `ended_locks` so they never alarm the console header.
+    // distinguish locks with open exposure (`held_locks`) from active running locks (`active_locks`)
+    // and fold already-ended historical locks into `ended_locks` without auto-unlocking anything.
+    let mut held_locks = Vec::<String>::new();
+    let mut active_locks = Vec::<String>::new();
     let mut ended_locks = 0usize;
     {
         let mut q =
@@ -87,6 +90,11 @@ pub fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
                 || active_meta.contains(id)
                 || (!has_any_meta && !has_winner);
             if still_matters {
+                if has_open || has_pending {
+                    held_locks.push(id.to_owned());
+                } else {
+                    active_locks.push(id.to_owned());
+                }
                 health.insert(key, val);
             } else {
                 ended_locks += 1;
@@ -127,7 +135,7 @@ pub fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
         "pending":db::pending(c,None)?,"portfolio":p,"exit_gaps":exit_gaps,
         "telegram":if db::get::<Vec<i64>>(c,"routes")?.is_some_and(|v|!v.is_empty()){"enabled"}else{"preview"},
         "delivery":db::notifications(c)?,"metrics":db::metrics(c,false)?,"sources":health,
-        "ended_locks":ended_locks,
+        "held_locks":held_locks,"active_locks":active_locks,"ended_locks":ended_locks,
         "ws_degraded":db::get::<Value>(c,"ws_degraded")?,
     }))
 }
@@ -323,7 +331,8 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
     let followed = follow::list(c, cfg, w)?;
     let muted = follow::muted(c)?;
     let predict_statuses = follow::predict_statuses(c)?;
-    let bets = follow::last_bets(c)?;
+    let bets = follow::last_bets_at(c, t)?;
+    let activity_statuses = follow::activity_statuses(c)?;
     let risk = Risk::load(c, cfg)?;
     let rules = risk::wallet_rules(c)?;
     let rules_rev = risk::wallet_rules_hash(&rules)?;
@@ -344,7 +353,10 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
         .accounts
         .iter()
         .map(|(a, x)| {
-            let last = bets.get(a).and_then(follow::LastBet::latest);
+            let bet = bets.get(a);
+            let act_status = activity_statuses.get(a);
+            let last = bet.and_then(follow::LastBet::latest_detail);
+            let act_state = follow::activity_state(bet, act_status);
             let is_muted = muted.contains(a);
             let predict_exists = if last.is_some() {
                 Some(true)
@@ -386,8 +398,11 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
                 "address":a,"name":clean(&x.name),"group":clean(&x.group),"follow":followed.contains(a),
                 "muted":is_muted,"predict_exists":predict_exists,
                 "cash":g.balances.get(a),"hops":g.paths.get(a).map(Vec::len),
-                "last_bet_ms":last.map(|(ms, _)| ms),
-                "last_bet_tracked":last.and_then(|(_, tracked)| tracked),
+                "last_bet_ms":last.map(|(ms, _, _)| ms),
+                "last_bet_tracked":last.and_then(|(_, _, tracked)| tracked),
+                "last_bet_source":last.map(|(_, src, _)| src),
+                "activity_state":act_state,
+                "activity_status":act_status,
                 "my_perf":perf_map.get(a).map(crate::review::WalletPerf::json),
                 "rule":rule,
                 "rule_text":rule.map(risk::WalletRule::describe),

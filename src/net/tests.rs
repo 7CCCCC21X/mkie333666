@@ -632,6 +632,7 @@ async fn rest_overlap_same_millisecond_late_pages_and_dynamic_market_metadata() 
     let seen = Arc::new(AtomicU64::new(0));
     let requests = seen.clone();
     let mock=Mock::start(move|path,_|{
+        if path.starts_with("GET /v2/orders/matches"){return (200,json!({"data":[]}))}
         assert!(path.starts_with("GET /v1/"));
         if path.contains("orderbook"){return (200,json!({"data":{"marketId":77,"updateTimestampMs":now(),"bids":[["0.44",1]],"asks":[["0.48",1]]}}))}
         if path.contains("markets/77"){return (200,json!({"data":info}))}
@@ -3691,6 +3692,372 @@ async fn upcoming_open_round_is_verified_and_reconciled_three_minutes_before_sta
             r.get::<_, String>(0)
         })?,
         "100"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn activity_a01_a02_a05_v1_v2_independent_and_status_transitions() -> Result<()> {
+    use std::sync::atomic::AtomicU8;
+    let (cfg, w) = settings()?;
+    let wallet_a = w.accounts[0].address.clone();
+    let wallet_empty = w.accounts[1].address.clone();
+    let t = now();
+    let old_v1_ts = t - 2 * 3_600_000;
+    let v2_ts = t - 900_000;
+    // Phase 0: V1 returns old trade (>60s ago), V2 returns empty (even with NO V2 market cached!).
+    // Phase 1: V1 returns 503, V2 returns newer trade -> V2 still runs & persists (partial_fail).
+    // Phase 2: V1 returns 200 empty, V2 returns 503 -> V1 still runs & preserves last good ts.
+    // Phase 3: Both V1 and V2 return 503 -> preserves last good ts, consecutive_failures increments.
+    // Phase 4: Both return 200 -> recovers cleanly to ok / empty.
+    let phase = Arc::new(AtomicU8::new(0));
+    let v2_hits = Arc::new(AtomicU64::new(0));
+    let phase_s = phase.clone();
+    let v2_hits_s = v2_hits.clone();
+    let wa = wallet_a.clone();
+    let mock = Mock::start(move |path, _| {
+        let p = phase_s.load(SeqCst);
+        let is_v2 = path.starts_with("GET /v2/");
+        if is_v2 {
+            v2_hits_s.fetch_add(1, SeqCst);
+        }
+        let is_a = path.contains(&wa);
+        match (p, is_v2, is_a) {
+            (0, false, true) => (
+                200,
+                json!({"data":[{"id":"v1-old","executedAt":old_v1_ts,"transactionHash":keccak("a01-v1"),
+                    "taker":{"maker":wa,"signer":wa,"quoteType":"BID","outcome":"UP","amount":"100","hash":keccak("o1"),"price":"0.5"},"makers":[]}]}),
+            ),
+            (0, true, true) => (200, json!({"data":[]})),
+            (0, _, false) => (200, json!({"data":[]})),
+            (1, false, true) => (503, json!({"error":"v1 down"})),
+            (1, true, true) => (
+                200,
+                json!({"data":[{"id":"v2-new","executedAt":v2_ts,"transactionHash":keccak("a02-v2"),
+                    "taker":{"maker":wa,"signer":wa,"side":"BUY","positionId":"111","amount":"100","hash":keccak("o2"),"price":"0.6"},"makers":[]}]}),
+            ),
+            (2, false, true) => (200, json!({"data":[]})),
+            (2, true, true) => (503, json!({"error":"v2 down"})),
+            (3, _, true) => (503, json!({"error":"both down"})),
+            _ => (200, json!({"data":[]})),
+        }
+    })
+    .await?;
+
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("activity.sqlite");
+    // Pass EMPTY market list so `cache.has_predict() == false`: V2 signer query must STILL run!
+    let net = Network::new(
+        &path,
+        cfg.clone(),
+        w.clone(),
+        ReadClients::local(mock.url.clone(), local_ws().await?.1)?,
+        vec![],
+    )?;
+    let c = db::open(&path)?;
+    // Pre-populate legacy V1 cursor simulating an upgraded 35d9e8b database whose cursor
+    // already moved past `old_v1_ts` (A01 upgrade recovery).
+    db::put(&c, &format!("cursor:signerAddress:{wallet_a}"), &t)?;
+
+    // Phase 0: recovers historical old_v1_ts without creating any intents, and queries V2 despite no V2 market.
+    net.scan(None, Some(&wallet_a)).await?;
+    assert!(
+        v2_hits.load(SeqCst) >= 1,
+        "V2 must be polled even without cached V2 markets"
+    );
+    assert_eq!(
+        db::get::<i64>(&c, &format!("last_bet_api_v1:{wallet_a}"))?,
+        Some(old_v1_ts)
+    );
+    assert_eq!(
+        c.query_row("SELECT count(*) FROM intents", [], |r| r.get::<_, i64>(0))?,
+        0
+    );
+    // Wallet with 0 trades transitions from "pending" -> "empty" ("已查未见成交").
+    let before_watch = crate::report::watch(&c, &cfg, &w)?;
+    let find_acc = |view: &Value, addr: &str| {
+        view["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["address"] == addr)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        find_acc(&before_watch, &wallet_empty)["activity_state"],
+        json!("pending")
+    );
+    net.scan(None, Some(&wallet_empty)).await?;
+    let after_empty = crate::report::watch(&c, &cfg, &w)?;
+    assert_eq!(
+        find_acc(&after_empty, &wallet_empty)["activity_state"],
+        json!("empty")
+    );
+    let tg_list = crate::follow::text(&c, &cfg, &w)?;
+    let empty_line = tg_list.lines().find(|l| l.contains(&wallet_empty)).unwrap();
+    assert!(
+        empty_line.ends_with("最近投注 已查未见成交"),
+        "{empty_line}"
+    );
+
+    // Phase 1: V1 fails (503) while V2 succeeds with newer `v2_ts`.
+    phase.store(1, SeqCst);
+    let old_v1_cursor = db::get::<i64>(&c, &format!("cursor:signerAddress:{wallet_a}"))?;
+    let err = net.scan(None, Some(&wallet_a)).await.unwrap_err();
+    assert!(format!("{err:#}").contains("V1"), "{err:#}");
+    assert_eq!(
+        db::get::<i64>(&c, &format!("cursor:signerAddress:{wallet_a}"))?,
+        old_v1_cursor,
+        "V1 cursor must not advance on V1 failure"
+    );
+    assert_eq!(
+        db::get::<i64>(&c, &format!("last_bet_api_v2:{wallet_a}"))?,
+        Some(v2_ts),
+        "V2 must still run and persist activity even when V1 fails"
+    );
+    let view1 = crate::report::watch(&c, &cfg, &w)?;
+    let acc1 = find_acc(&view1, &wallet_a);
+    assert_eq!(acc1["activity_state"], json!("partial_fail"));
+    assert_eq!(acc1["last_bet_ms"], json!(v2_ts));
+    assert_eq!(acc1["last_bet_source"], json!("rest_v2"));
+    assert_eq!(acc1["activity_status"]["v1_ok"], json!(false));
+    assert_eq!(acc1["activity_status"]["v2_ok"], json!(true));
+
+    // Phase 2: V1 succeeds, V2 fails -> partial_fail, last good v2_ts preserved.
+    phase.store(2, SeqCst);
+    let err = net.scan(None, Some(&wallet_a)).await.unwrap_err();
+    assert!(format!("{err:#}").contains("V2"), "{err:#}");
+    let view2 = crate::report::watch(&c, &cfg, &w)?;
+    let acc2 = find_acc(&view2, &wallet_a);
+    assert_eq!(acc2["activity_state"], json!("partial_fail"));
+    assert_eq!(acc2["last_bet_ms"], json!(v2_ts));
+    assert_eq!(acc2["activity_status"]["consecutive_failures"], json!(2));
+
+    // Phase 3: Both V1 and V2 fail -> fail state, last good timestamp still preserved, TG detail shows error.
+    phase.store(3, SeqCst);
+    assert!(net.scan(None, Some(&wallet_a)).await.is_err());
+    let view3 = crate::report::watch(&c, &cfg, &w)?;
+    let acc3 = find_acc(&view3, &wallet_a);
+    assert_eq!(acc3["activity_state"], json!("fail"));
+    assert_eq!(acc3["last_bet_ms"], json!(v2_ts));
+    assert_eq!(acc3["activity_status"]["consecutive_failures"], json!(3));
+    let detail = crate::review::wallet_page(&c, &cfg, &w, &wallet_a, now())?;
+    assert!(
+        detail.contains("（查询失败）") && detail.contains("V1 失败 · V2 失败 · 连续失败 3 次"),
+        "{detail}"
+    );
+
+    // Fair scheduling check (A05): never-checked wallets come before already-checked failing wallet.
+    let mut targets = BTreeSet::new();
+    targets.insert(wallet_a.clone());
+    targets.insert(wallet_empty.clone());
+    let wallet_unchecked = w.accounts[2].address.clone();
+    targets.insert(wallet_unchecked.clone());
+    let picked = predict::pick_signer_target(&c, &cfg, &w, &targets)?;
+    assert_eq!(picked, Some((wallet_unchecked.clone(), true)));
+
+    // Phase 4: Recovery clears consecutive_failures and restores "ok".
+    phase.store(4, SeqCst);
+    net.scan(None, Some(&wallet_a)).await?;
+    let view4 = crate::report::watch(&c, &cfg, &w)?;
+    let acc4 = find_acc(&view4, &wallet_a);
+    assert_eq!(acc4["activity_state"], json!("ok"));
+    assert_eq!(acc4["activity_status"]["consecutive_failures"], json!(0));
+    assert_eq!(acc4["last_bet_ms"], json!(v2_ts));
+    Ok(())
+}
+
+#[tokio::test]
+async fn activity_a06_a07_a10_a13_signer_maker_cursor_and_timestamp_guards() -> Result<()> {
+    use crate::{config::QuantityUnit, matches};
+    let (cfg, w) = settings()?;
+    let mut m = market()?;
+    let t = now();
+    m.start = t - 60_000;
+    m.end = t + 240_000;
+    let smart_wallet = w.accounts[0].address.clone();
+    let eoa_signer = w.accounts[1].address.clone();
+    let valid_ts = t - 120_000;
+    let future_ts = t + 3_600_000;
+    let page2_ts = t - 30_000;
+    let page3_ts = t - 15_000;
+
+    // A06: `matches::legs` handles null signer + valid maker, EOA signer + smart wallet maker,
+    // and emits at most ONE leg per fill when both maker and signer are watched (zero double-counting).
+    let up_tok = m
+        .tokens
+        .iter()
+        .find(|(_, d)| **d == Direction::U)
+        .unwrap()
+        .0
+        .clone();
+    let targets_smart = BTreeSet::from([smart_wallet.clone()]);
+    let row_null_signer = json!({
+        "marketId": m.id, "id": "leg1", "executedAt": valid_ts, "transactionHash": keccak("a06-1"),
+        "taker": {"signer": null, "maker": smart_wallet, "quoteType": "BID", "outcome": {"onChainId": up_tok, "name": "Up"},
+                  "amount": "100", "hash": keccak("o-a06-1"), "price": "0.5", "fee": "0"},
+        "makers": []
+    });
+    let parsed1 = matches::legs(&m, &row_null_signer, &targets_smart, QuantityUnit::Wei)?;
+    assert_eq!(parsed1.len(), 1);
+    assert_eq!(parsed1[0].wallet, smart_wallet);
+
+    let targets_both = BTreeSet::from([smart_wallet.clone(), eoa_signer.clone()]);
+    let row_both = json!({
+        "marketId": m.id, "id": "leg2", "executedAt": valid_ts, "transactionHash": keccak("a06-2"),
+        "taker": {"signer": eoa_signer, "maker": smart_wallet, "quoteType": "BID", "outcome": {"onChainId": up_tok, "name": "Up"},
+                  "amount": "200", "hash": keccak("o-a06-2"), "price": "0.5", "fee": "0"},
+        "makers": []
+    });
+    let parsed2 = matches::legs(&m, &row_both, &targets_both, QuantityUnit::Wei)?;
+    assert_eq!(
+        parsed2.len(),
+        1,
+        "same fill leg must never be counted twice"
+    );
+    assert_eq!(
+        parsed2[0].wallet, smart_wallet,
+        "maker takes canonical precedence over signer"
+    );
+
+    // A10: Market REST dedup still restores `last_bet_rest:{wallet}` without double-counting `totals`.
+    let mem = db::memory()?;
+    assert_eq!(
+        matches::record(
+            &mem,
+            &m,
+            &row_null_signer,
+            &targets_smart,
+            QuantityUnit::Wei,
+            t,
+            1000
+        )?,
+        1
+    );
+    assert_eq!(
+        db::get::<i64>(&mem, &format!("last_bet_rest:{smart_wallet}"))?,
+        Some(valid_ts)
+    );
+    mem.execute(
+        "DELETE FROM kv WHERE key=?",
+        [format!("last_bet_rest:{smart_wallet}")],
+    )?;
+    // Replay the exact same verified REST row: `stored == 0`, `totals.rest_qty` stays "100",
+    // AND `last_bet_rest` is recovered.
+    assert_eq!(
+        matches::record(
+            &mem,
+            &m,
+            &row_null_signer,
+            &targets_smart,
+            QuantityUnit::Wei,
+            t,
+            1000
+        )?,
+        0
+    );
+    assert_eq!(
+        mem.query_row("SELECT rest_qty FROM totals", [], |r| r.get::<_, String>(0))?,
+        "100"
+    );
+    assert_eq!(
+        db::get::<i64>(&mem, &format!("last_bet_rest:{smart_wallet}"))?,
+        Some(valid_ts)
+    );
+
+    // A13 + A06 + A07: cursor fallback (`cursor: null -> nextCursor`, `cursor: "" -> pageInfo.endCursor`,
+    // `hasNextPage: false` stops) + future timestamp rejection & self-healing of corrupted stored ts.
+    let pages = Arc::new(AtomicU64::new(0));
+    let pages_s = pages.clone();
+    let sw = smart_wallet.clone();
+    let eoa = eoa_signer.clone();
+    let mock = Mock::start(move |path, _| {
+        if path.starts_with("GET /v2/") {
+            return (200, json!({"data": []}));
+        }
+        pages_s.fetch_add(1, SeqCst);
+        if path.contains("after=p3") {
+            // Page 3: `hasNextPage: false` must terminate pagination even with non-empty `endCursor`.
+            (
+                200,
+                json!({
+                    "pageInfo": {"hasNextPage": false, "endCursor": "must-not-fetch"},
+                    "data": [{
+                        "id": "p3", "executedAt": page3_ts, "transactionHash": keccak("a13-p3"),
+                        "taker": {"signer": eoa, "maker": sw, "quoteType": "BID", "outcome": "UP", "amount": "100", "hash": keccak("op3"), "price": "0.5"},
+                        "makers": []
+                    }]
+                }),
+            )
+        } else if path.contains("after=p2") {
+            // Page 2: blank `cursor: ""` must fall through to `pageInfo.endCursor`.
+            (
+                200,
+                json!({
+                    "cursor": "",
+                    "pageInfo": {"hasNextPage": true, "endCursor": "p3"},
+                    "data": [{
+                        "id": "p2", "executedAt": page2_ts, "transactionHash": keccak("a13-p2"),
+                        "taker": {"signer": null, "maker": sw, "quoteType": "BID", "outcome": "UP", "amount": "100", "hash": keccak("op2"), "price": "0.5"},
+                        "makers": []
+                    }]
+                }),
+            )
+        } else {
+            // Page 1: `cursor: null` must fall through to `nextCursor`; row 0 has an anomalous
+            // future timestamp that must be rejected in favor of valid timestamps.
+            (
+                200,
+                json!({
+                    "cursor": null,
+                    "nextCursor": "p2",
+                    "data": [
+                        {
+                            "id": "bad-future", "executedAt": future_ts, "transactionHash": keccak("a07-fut"),
+                            "taker": {"signer": sw, "quoteType": "BID", "outcome": "UP", "amount": "100", "hash": keccak("ofut"), "price": "0.5"},
+                            "makers": []
+                        },
+                        {
+                            "id": "p1", "executedAt": valid_ts, "transactionHash": keccak("a13-p1"),
+                            "taker": {"signer": sw, "quoteType": "BID", "outcome": "UP", "amount": "100", "hash": keccak("op1"), "price": "0.5"},
+                            "makers": []
+                        }
+                    ]
+                }),
+            )
+        }
+    })
+    .await?;
+
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("guards.sqlite");
+    let net = Network::new(
+        &path,
+        cfg.clone(),
+        w.clone(),
+        ReadClients::local(mock.url.clone(), local_ws().await?.1)?,
+        vec![],
+    )?;
+    let c = db::open(&path)?;
+    // Pre-seed a corrupted future timestamp in DB; scan must reject future_ts AND self-heal it.
+    db::put(&c, &format!("last_bet_api:{smart_wallet}"), &future_ts)?;
+    db::put(&c, &format!("last_bet_api_v1:{smart_wallet}"), &future_ts)?;
+
+    net.scan(None, Some(&smart_wallet)).await?;
+    assert_eq!(
+        pages.load(SeqCst),
+        3,
+        "must paginate p1 -> p2 -> p3 and stop on hasNextPage=false"
+    );
+    assert_eq!(
+        db::get::<i64>(&c, &format!("last_bet_api_v1:{smart_wallet}"))?,
+        Some(page3_ts),
+        "corrupted future timestamp must be self-healed to the newest valid fill (page3_ts)"
+    );
+    assert_eq!(
+        db::get::<i64>(&c, &format!("last_bet_api:{smart_wallet}"))?,
+        Some(page3_ts)
     );
     Ok(())
 }

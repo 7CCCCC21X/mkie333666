@@ -49,15 +49,21 @@ fn profile_confirmed(data: Option<&Value>, a: &str) -> bool {
 }
 
 fn row_matches_signer(payload: &Value, a: &str) -> bool {
+    let matches_field = |obj: &Value, key: &str| {
+        obj.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|s| s.eq_ignore_ascii_case(a))
+    };
     std::iter::once(&payload["taker"])
         .chain(payload["makers"].as_array().into_iter().flatten())
+        .filter(|x| !x.is_null())
         .any(|x| {
-            x.get("signer")
-                .or_else(|| x.get("maker"))
-                .or_else(|| x.get("order").and_then(|o| o.get("signer")))
-                .or_else(|| x.get("order").and_then(|o| o.get("maker")))
-                .and_then(Value::as_str)
-                .is_some_and(|s| s.eq_ignore_ascii_case(a))
+            matches_field(x, "maker")
+                || matches_field(x, "signer")
+                || x.get("order")
+                    .is_some_and(|o| matches_field(o, "maker") || matches_field(o, "signer"))
         })
 }
 
@@ -76,17 +82,60 @@ fn record_predict_exists(
         db::put(c, &format!("predict_exists:{a}"), &true)?;
         return Ok(());
     }
-    let has_api = db::get::<i64>(c, &format!("last_bet_api:{a}"))?.unwrap_or(0) > 0;
-    let has_other = db::get::<i64>(c, &format!("last_bet_other:{a}"))?.unwrap_or(0) > 0;
+    let has_kv = [
+        "last_bet_api",
+        "last_bet_api_v1",
+        "last_bet_api_v2",
+        "last_bet_rest",
+        "last_bet_tracked",
+        "last_bet_other",
+    ]
+    .iter()
+    .any(|prefix| {
+        db::get::<i64>(c, &format!("{prefix}:{a}"))
+            .ok()
+            .flatten()
+            .unwrap_or(0)
+            > 0
+    });
     let has_decision: bool = c
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM decisions WHERE wallet=?1 AND source_ms>0)")?
         .query_row([a], |r| r.get(0))?;
-    if has_api || has_other || has_decision {
+    if has_kv || has_decision {
         db::put(c, &format!("predict_exists:{a}"), &true)?;
     } else {
         db::put(c, &format!("predict_exists:{a}"), &false)?;
     }
     Ok(())
+}
+
+/// Selects the next non-muted wallet for signer REST polling: never-checked accounts first
+/// (followed before watch-only) for rapid initial backfill, then oldest-checked first so a
+/// failing wallet never starves other accounts (A05).
+pub(super) fn pick_signer_target(
+    c: &rusqlite::Connection,
+    cfg: &Config,
+    w: &crate::config::Watchlist,
+    targets: &BTreeSet<String>,
+) -> Result<Option<(String, bool)>> {
+    let muted = follow::muted(c)?;
+    let followed = follow::list(c, cfg, w)?;
+    let statuses = follow::activity_statuses(c)?;
+    let mut candidates: Vec<(bool, i64, bool, String)> = targets
+        .iter()
+        .filter(|a| !muted.contains(*a))
+        .map(|a| {
+            let last_checked = statuses.get(a).map(|s| s.last_checked_ms).unwrap_or(0);
+            let checked = last_checked > 0;
+            (checked, last_checked, !followed.contains(a), a.clone())
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    candidates.sort();
+    let (checked, _, _, addr) = candidates.remove(0);
+    Ok(Some((addr, !checked)))
 }
 
 fn field<'a>(v: &'a Value, names: &[&str]) -> Result<&'a Value> {
@@ -430,13 +479,27 @@ pub(crate) async fn find_rounds(
     Ok(rounds)
 }
 fn cursor(page: &Value) -> Result<Option<String>> {
-    let Some(v) = page.get("cursor").or_else(|| page.get("nextCursor")) else {
+    fn pick<'a>(obj: &'a Value, key: &str) -> Option<&'a Value> {
+        obj.get(key)
+            .filter(|v| !v.is_null() && v.as_str().map(str::trim) != Some(""))
+    }
+    let page_info = page.get("pageInfo").and_then(|p| {
+        if p.get("hasNextPage").and_then(Value::as_bool) == Some(false) {
+            None
+        } else {
+            pick(p, "endCursor").or_else(|| pick(p, "nextCursor"))
+        }
+    });
+    let Some(v) = pick(page, "cursor")
+        .or_else(|| pick(page, "nextCursor"))
+        .or(page_info)
+    else {
         return Ok(None);
     };
-    if v.is_null() || v == "" {
+    let s = scalar(v)?.trim().to_owned();
+    if s.is_empty() {
         return Ok(None);
     }
-    let s = scalar(v)?;
     ensure!(s.len() <= 4096, "游标太长");
     Ok(Some(s))
 }
@@ -1015,9 +1078,24 @@ impl Network {
                 if follow::is_muted(c, &check_addr)? {
                     return Ok(false);
                 }
+                let has_activity = [
+                    "last_bet_api",
+                    "last_bet_api_v1",
+                    "last_bet_api_v2",
+                    "last_bet_rest",
+                    "last_bet_tracked",
+                    "last_bet_other",
+                ]
+                .iter()
+                .any(|prefix| {
+                    db::get::<i64>(c, &format!("{prefix}:{check_addr}"))
+                        .ok()
+                        .flatten()
+                        .unwrap_or(0)
+                        > 0
+                });
                 if db::get::<bool>(c, &format!("predict_exists:{check_addr}"))? == Some(true)
-                    || db::get::<i64>(c, &format!("last_bet_api:{check_addr}"))?.unwrap_or(0) > 0
-                    || db::get::<i64>(c, &format!("last_bet_other:{check_addr}"))?.unwrap_or(0) > 0
+                    || has_activity
                 {
                     return Ok(false);
                 }
@@ -1111,11 +1189,55 @@ impl Network {
                 self.scan_protocol(Some(m), None, use_v2).await
             }
             (None, Some(a)) => {
-                self.scan_protocol(None, Some(a), false).await?;
-                if self.cache.read().await.has_predict() {
-                    self.scan_protocol(None, Some(a), true).await?;
+                let addr = address(a)?;
+                // Always query V1 and V2 independently of each other and of the current market
+                // cache so V1 failures never skip V2 and V2 activity is captured even when only
+                // legacy markets are currently listed (A02).
+                let v1 = self.scan_protocol(None, Some(&addr), false).await;
+                let v2 = self.scan_protocol(None, Some(&addr), true).await;
+                let checked_ms = now();
+                let v1_ok = v1.is_ok();
+                let v2_ok = v2.is_ok();
+                let err_msg = match (&v1, &v2) {
+                    (Ok(()), Ok(())) => None,
+                    (Err(e1), Ok(())) => Some(clean(&format!("V1: {e1:#}"))),
+                    (Ok(()), Err(e2)) => Some(clean(&format!("V2: {e2:#}"))),
+                    (Err(e1), Err(e2)) => Some(clean(&format!("V1: {e1:#}; V2: {e2:#}"))),
+                };
+                let status_addr = addr.clone();
+                let err_copy = err_msg.clone();
+                self.db
+                    .atomic(move |c| {
+                        let key = format!("activity_status:{status_addr}");
+                        let mut st =
+                            db::get::<follow::WalletActivityStatus>(c, &key)?.unwrap_or_default();
+                        st.last_checked_ms = checked_ms;
+                        st.v1_ok = Some(v1_ok);
+                        st.v2_ok = Some(v2_ok);
+                        if v1_ok && v2_ok {
+                            st.last_ok_ms = Some(checked_ms);
+                            st.consecutive_failures = 0;
+                            st.last_error = None;
+                        } else {
+                            if v1_ok || v2_ok {
+                                st.last_ok_ms = Some(checked_ms);
+                            }
+                            st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+                            st.last_error = err_copy;
+                        }
+                        db::put(c, &key, &st)?;
+                        if v1_ok && v2_ok {
+                            db::put(c, &format!("bet_backfilled:{status_addr}"), &checked_ms)?;
+                        }
+                        Ok(())
+                    })
+                    .await?;
+                match (v1, v2) {
+                    (Ok(()), Ok(())) => Ok(()),
+                    (Err(e1), Ok(())) => Err(e1.context("V1 成交查询失败（V2 已完成）")),
+                    (Ok(()), Err(e2)) => Err(e2.context("V2 成交查询失败（V1 已完成）")),
+                    (Err(e1), Err(e2)) => bail!("V1 与 V2 成交查询均失败：V1={e1:#}；V2={e2:#}"),
                 }
-                Ok(())
             }
             _ => bail!("成交查询需要唯一筛选条件"),
         }
@@ -1161,6 +1283,7 @@ impl Network {
                 (Some(_), None) => bail!("成交接口不可用"),
             };
             let rows = page["data"].as_array().context("成交分页格式错误")?;
+            let stamp = now();
             let mut all_old = !rows.is_empty();
             // One commit per page. Rows of the page before one that fails are kept, as
             // when each row had its own commit, and the scan fails at that row.
@@ -1172,10 +1295,12 @@ impl Network {
                     .and_then(timestamp)
                     .ok();
                 // Predict sorts `orders/matches` by `executedAt DESC`. Capture the signer's
-                // real latest Predict trade timestamp BEFORE the `t < from` skip so wallets
-                // whose last trade predates this startup still display their real last bet time.
+                // real latest valid Predict trade timestamp BEFORE the `t < from` skip so
+                // wallets whose last trade predates startup still show real activity without
+                // replaying old rows into trading intents (A01/A07).
                 if market.is_none()
                     && let Some(ms) = t
+                    && valid_activity_ts(ms, stamp)
                     && ms > latest_api_ms
                     && row_matches_signer(row, &id)
                 {
@@ -1202,7 +1327,6 @@ impl Network {
                 }
                 batch.push(row.clone());
             }
-            let stamp = now();
             match market {
                 Some(_) if batch.is_empty() => {}
                 None if batch.is_empty() && latest_api_ms == 0 => {}
@@ -1240,6 +1364,11 @@ impl Network {
                 }
                 None => {
                     let a = id.clone();
+                    let proto_key = if use_v2 {
+                        format!("last_bet_api_v2:{a}")
+                    } else {
+                        format!("last_bet_api_v1:{a}")
+                    };
                     self.db
                         .atomic(move |c| {
                             let mut latest = latest_api_ms;
@@ -1250,17 +1379,20 @@ impl Network {
                                     if let Ok(ts) =
                                         field(payload, &["executedAt", "createdAt", "timestamp"])
                                             .and_then(timestamp)
+                                        && valid_activity_ts(ts, stamp)
                                     {
                                         latest = latest.max(ts);
                                     }
                                 }
                             }
                             if latest > 0 {
-                                let last_key = format!("last_bet_api:{a}");
-                                let prev = db::get::<i64>(c, &last_key).ok().flatten().unwrap_or(0);
-                                if latest > prev {
-                                    db::put(c, &last_key, &latest)?;
-                                }
+                                follow::record_activity_ts(c, &proto_key, latest, stamp)?;
+                                follow::record_activity_ts(
+                                    c,
+                                    &format!("last_bet_api:{a}"),
+                                    latest,
+                                    stamp,
+                                )?;
                                 record_predict_exists(c, &a, true, 0)?;
                             }
                             Ok(())
@@ -1282,17 +1414,7 @@ impl Network {
             query.truncate(2);
             query.push(("after", next));
         }
-        let mark_backfilled = market.is_none() && !use_v2;
-        let backfilled_id = id.clone();
-        self.db
-            .atomic(move |c| {
-                db::put(c, &key, &started)?;
-                if mark_backfilled {
-                    db::put(c, &format!("bet_backfilled:{backfilled_id}"), &started)?;
-                }
-                Ok(())
-            })
-            .await
+        self.db.atomic(move |c| db::put(c, &key, &started)).await
     }
     pub async fn matches_loop(&self) -> Result<()> {
         loop {
@@ -1317,7 +1439,6 @@ impl Network {
         }
     }
     pub async fn signer_loop(&self) -> Result<()> {
-        let mut index = 0usize;
         loop {
             let targets = self.cache.read().await.targets.clone();
             let mut fast_backfill = false;
@@ -1326,33 +1447,7 @@ impl Network {
                 let w = self.watch.clone();
                 let picked = self
                     .db
-                    .run(move |c| {
-                        let muted = follow::muted(c)?;
-                        let followed = follow::list(c, &cfg, &w)?;
-                        let active: Vec<String> =
-                            targets.into_iter().filter(|a| !muted.contains(a)).collect();
-                        if active.is_empty() {
-                            return Ok(None);
-                        }
-                        // Prioritize accounts whose historical last bet time has never been
-                        // backfilled yet (followed first), so the console populates rapidly.
-                        let mut pending: Vec<(bool, String)> = active
-                            .iter()
-                            .filter(|a| {
-                                db::get::<i64>(c, &format!("bet_backfilled:{a}"))
-                                    .ok()
-                                    .flatten()
-                                    .is_none()
-                            })
-                            .map(|a| (!followed.contains(a), a.clone()))
-                            .collect();
-                        if !pending.is_empty() {
-                            pending.sort();
-                            return Ok(Some((pending[0].1.clone(), true)));
-                        }
-                        let addr = active[index % active.len()].clone();
-                        Ok(Some((addr, false)))
-                    })
+                    .run(move |c| pick_signer_target(c, &cfg, &w, &targets))
                     .await?;
                 if let Some((addr, backfill)) = picked {
                     fast_backfill = backfill;
@@ -1362,9 +1457,6 @@ impl Network {
                         .await?;
                     if ok {
                         let _ = self.probe_predict_account(&addr).await;
-                    }
-                    if !backfill {
-                        index = index.wrapping_add(1);
                     }
                 }
             }

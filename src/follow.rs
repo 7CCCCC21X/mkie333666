@@ -17,10 +17,12 @@ use crate::{
     db,
     monitor::Graph,
     risk::Refused,
-    units::{address, beijing_day, bjt, clip, now},
+    units::{
+        CLOCK_SKEW_MS, MIN_ACTIVITY_MS, address, clip, format_activity_bjt, now, valid_activity_ts,
+    },
 };
 use anyhow::{Result, bail};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -867,87 +869,196 @@ pub const HOW: &str = "加入跟单：点“添加跟单”或发送 /follow，�
 也可以把地址写在指令后面一次发完，例如 /follow 地址 备注
 一行一个地址，备注可以不写，一次最多 50 个。机器人先核对，60 秒内点确认才保存。只能在和机器人的私信里修改，网页控制台的“集群”页也能改。";
 
-/// Most recent fill timestamps observed for a wallet across tracked markets, other on-chain
-/// markets, and Predict's REST signer scan.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct LastBet {
-    pub tracked_ms: Option<i64>,
-    pub other_ms: Option<i64>,
-    pub api_ms: Option<i64>,
-}
-impl LastBet {
-    /// Returns `(timestamp_ms, tracked_flag)`: `Some(true)` for tracked markets,
-    /// `Some(false)` when a newer fill was seen in another market, `None` when sourced
-    /// only from REST signer history whose market type was not checked.
-    pub(crate) fn latest(&self) -> Option<(i64, Option<bool>)> {
-        let mut best: Option<(i64, Option<bool>)> = None;
-        if let Some(ms) = self.tracked_ms {
-            best = Some((ms, Some(true)));
-        }
-        if let Some(ms) = self.other_ms
-            && best.is_none_or(|(old, _)| ms > old)
-        {
-            best = Some((ms, Some(false)));
-        }
-        if let Some(ms) = self.api_ms
-            && best.is_none_or(|(old, _)| ms > old.saturating_add(5_000))
-        {
-            best = Some((ms, None));
-        }
-        best
+/// Writes an activity timestamp to `kv` when valid and either newer than the stored value or
+/// replacing a corrupted/out-of-range stored timestamp (self-healing A07).
+pub fn record_activity_ts(c: &Connection, key: &str, ts: i64, now_ms: i64) -> Result<bool> {
+    if !valid_activity_ts(ts, now_ms) {
+        return Ok(false);
     }
+    let prev = db::get::<i64>(c, key).ok().flatten();
+    if prev.is_some_and(|old| valid_activity_ts(old, now_ms) && ts <= old) {
+        return Ok(false);
+    }
+    db::put(c, key, &ts)?;
+    Ok(true)
 }
 
-/// Reads each wallet's most recent known bet timestamp from `decisions` and `kv`.
-pub(crate) fn last_bets(c: &Connection) -> Result<BTreeMap<String, LastBet>> {
-    let mut out = BTreeMap::<String, LastBet>::new();
+/// Per-wallet signer REST query status persisted under `activity_status:{addr}` so Web and
+/// Telegram clearly distinguish never-checked, confirmed-empty, partial-failure, and failure.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WalletActivityStatus {
+    pub last_checked_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ok_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1_ok: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v2_ok: Option<bool>,
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+/// Loads all persisted per-wallet signer query statuses.
+pub(crate) fn activity_statuses(c: &Connection) -> Result<BTreeMap<String, WalletActivityStatus>> {
+    let mut out = BTreeMap::new();
     let mut q = c.prepare_cached(
-        "SELECT wallet, MAX(source_ms) FROM decisions WHERE source_ms > 0 GROUP BY wallet",
-    )?;
-    for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
-        let (wallet, ms) = row?;
-        out.entry(wallet).or_default().tracked_ms = Some(ms);
-    }
-    let mut q = c.prepare_cached(
-        "SELECT substr(key,16), value FROM kv WHERE key>'last_bet_other:' AND key<'last_bet_other;'",
+        "SELECT substr(key,17), value FROM kv WHERE key>'activity_status:' AND key<'activity_status;'",
     )?;
     for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
         let (wallet, raw) = row?;
-        if let Ok(ms) = serde_json::from_str::<i64>(&raw)
-            && ms > 0
-        {
-            out.entry(wallet).or_default().other_ms = Some(ms);
-        }
-    }
-    let mut q = c.prepare_cached(
-        "SELECT substr(key,14), value FROM kv WHERE key>'last_bet_api:' AND key<'last_bet_api;'",
-    )?;
-    for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-        let (wallet, raw) = row?;
-        if let Ok(ms) = serde_json::from_str::<i64>(&raw)
-            && ms > 0
-        {
-            out.entry(wallet).or_default().api_ms = Some(ms);
+        if let Ok(st) = serde_json::from_str::<WalletActivityStatus>(&raw) {
+            out.insert(wallet, st);
         }
     }
     Ok(out)
 }
 
-fn format_bet_time(t: i64, bet: Option<&LastBet>) -> String {
-    let Some((ms, tracked)) = bet.and_then(LastBet::latest) else {
-        return "暂无".to_owned();
-    };
-    let full = bjt(ms);
-    let stamp = if beijing_day(ms) == beijing_day(t) {
-        full.get(11..16)
-    } else {
-        full.get(5..16)
+/// Most recent fill timestamps observed for a wallet across tracked markets, market REST
+/// reconciliation, other on-chain markets, and Predict's V1/V2 REST signer scans.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LastBet {
+    pub tracked_ms: Option<i64>,
+    pub rest_market_ms: Option<i64>,
+    pub other_ms: Option<i64>,
+    pub api_v2_ms: Option<i64>,
+    pub api_v1_ms: Option<i64>,
+    pub api_legacy_ms: Option<i64>,
+}
+impl LastBet {
+    /// Returns `(timestamp_ms, source_code, tracked_flag)` using exact timestamp comparison
+    /// (no tolerance window swallowing newer fills) with deterministic semantic tie-breaking.
+    pub(crate) fn latest_detail(&self) -> Option<(i64, &'static str, Option<bool>)> {
+        let mut best: Option<(i64, &'static str, Option<bool>)> = None;
+        for (candidate, source, tracked) in [
+            (self.tracked_ms, "tracked", Some(true)),
+            (self.rest_market_ms, "rest_market", Some(true)),
+            (self.other_ms, "other", Some(false)),
+            (self.api_v2_ms, "rest_v2", None),
+            (self.api_v1_ms, "rest_v1", None),
+            (self.api_legacy_ms, "rest", None),
+        ] {
+            if let Some(ms) = candidate
+                && best.is_none_or(|(old, _, _)| ms > old)
+            {
+                best = Some((ms, source, tracked));
+            }
+        }
+        best
     }
-    .unwrap_or(&full);
+    /// Returns `(timestamp_ms, tracked_flag)`: `Some(true)` for tracked markets,
+    /// `Some(false)` when a newer fill was seen in another market, `None` when sourced
+    /// only from REST signer history whose market type was not checked.
+    pub(crate) fn latest(&self) -> Option<(i64, Option<bool>)> {
+        self.latest_detail().map(|(ms, _, tracked)| (ms, tracked))
+    }
+}
+
+/// Classifies a wallet's activity query state for consistent Web and Telegram display.
+pub(crate) fn activity_state(
+    bet: Option<&LastBet>,
+    status: Option<&WalletActivityStatus>,
+) -> &'static str {
+    if let Some(st) = status {
+        let partial = matches!(
+            (st.v1_ok, st.v2_ok),
+            (Some(true), Some(false)) | (Some(false), Some(true))
+        );
+        if partial {
+            return "partial_fail";
+        }
+        let full_fail = matches!((st.v1_ok, st.v2_ok), (Some(false), Some(false)))
+            || (st.consecutive_failures > 0 && st.v1_ok != Some(true) && st.v2_ok != Some(true));
+        if full_fail {
+            return "fail";
+        }
+    }
+    if bet.and_then(LastBet::latest_detail).is_some() {
+        return "ok";
+    }
+    if status.is_some_and(|st| st.last_ok_ms.is_some()) {
+        return "empty";
+    }
+    "pending"
+}
+
+fn merge_max(slot: &mut Option<i64>, ms: i64) {
+    if slot.is_none_or(|old| ms > old) {
+        *slot = Some(ms);
+    }
+}
+
+/// Reads each wallet's most recent valid bet timestamp from `decisions` and `kv` relative to `now_ms`.
+pub(crate) fn last_bets_at(c: &Connection, now_ms: i64) -> Result<BTreeMap<String, LastBet>> {
+    let mut out = BTreeMap::<String, LastBet>::new();
+    let max_ts = now_ms.saturating_add(CLOCK_SKEW_MS);
+    let mut q = c.prepare_cached(
+        "SELECT wallet, MAX(source_ms) FROM decisions WHERE source_ms >= ?1 AND source_ms <= ?2 GROUP BY wallet",
+    )?;
+    for row in q.query_map(params![MIN_ACTIVITY_MS, max_ts], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+    })? {
+        let (wallet, ms) = row?;
+        merge_max(&mut out.entry(wallet).or_default().tracked_ms, ms);
+    }
+    type BetSlot = fn(&mut LastBet) -> &mut Option<i64>;
+    let prefixes: &[(&str, BetSlot)] = &[
+        ("last_bet_tracked:", |b| &mut b.tracked_ms),
+        ("last_bet_rest:", |b| &mut b.rest_market_ms),
+        ("last_bet_other:", |b| &mut b.other_ms),
+        ("last_bet_api_v2:", |b| &mut b.api_v2_ms),
+        ("last_bet_api_v1:", |b| &mut b.api_v1_ms),
+        ("last_bet_api:", |b| &mut b.api_legacy_ms),
+    ];
+    for &(prefix, pick) in prefixes {
+        let upper = format!("{};", &prefix[..prefix.len() - 1]);
+        let start = (prefix.len() + 1) as i64;
+        let mut q =
+            c.prepare_cached("SELECT substr(key, ?1), value FROM kv WHERE key > ?2 AND key < ?3")?;
+        for row in q.query_map(params![start, prefix, upper], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })? {
+            let (wallet, raw) = row?;
+            if let Ok(ms) = serde_json::from_str::<i64>(&raw)
+                && valid_activity_ts(ms, now_ms)
+            {
+                merge_max(pick(out.entry(wallet).or_default()), ms);
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn format_bet_time(
+    t: i64,
+    bet: Option<&LastBet>,
+    status: Option<&WalletActivityStatus>,
+) -> String {
+    let state = activity_state(bet, status);
+    let Some((ms, _source, tracked)) = bet.and_then(LastBet::latest_detail) else {
+        return match state {
+            "empty" => "已查未见成交",
+            "partial_fail" => "部分查询失败",
+            "fail" => "查询失败",
+            _ => "等待首次查询",
+        }
+        .to_owned();
+    };
+    let stamp = format_activity_bjt(t, ms);
+    let mut tags = Vec::new();
     if tracked == Some(false) {
-        format!("{stamp}（其他市场）")
+        tags.push("其他市场");
+    }
+    match state {
+        "partial_fail" => tags.push("部分查询失败"),
+        "fail" => tags.push("查询失败"),
+        _ => {}
+    }
+    if tags.is_empty() {
+        stamp
     } else {
-        stamp.to_owned()
+        format!("{stamp}（{}）", tags.join("·"))
     }
 }
 
@@ -993,7 +1104,8 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<String> {
 fn text_at(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<String> {
     let g = Graph::load(c, w)?;
     let muted_set = muted(c)?;
-    let bets = last_bets(c)?;
+    let bets = last_bets_at(c, t)?;
+    let statuses = activity_statuses(c)?;
     let perf = crate::review::wallet_perf_map(c, t)?;
     let mut named = list(c, cfg, w)?
         .into_iter()
@@ -1051,7 +1163,7 @@ fn text_at(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<String
         ));
     }
     for (_, _, name, a) in named {
-        let recent = format_bet_time(t, bets.get(&a));
+        let recent = format_bet_time(t, bets.get(&a), statuses.get(&a));
         if name.is_empty() {
             s.push_str(&format!("{a} · 最近投注 {recent}\n"));
         } else {

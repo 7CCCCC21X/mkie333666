@@ -87,22 +87,28 @@ fn funds_ok_for(
     sub: &Submission,
     t: i64,
 ) -> Result<bool> {
-    if db::flag(c, "funds_ready")? {
-        return Ok(true);
+    let Some(state) = db::get::<State>(c, &format!("funds:{}", i.market))? else {
+        return Ok(false);
+    };
+    let fresh = (-CLOCK_SKEW_MS..=cfg.reconcile_ms.min(10_000)).contains(&(t - state.time));
+    if !fresh || !state.can_sell || state.nonce != sub.plan.nonce {
+        return Ok(false);
     }
-    // A protective SELL exit must not be blocked merely because an unrelated manual order
-    // set `orders_clear = false`. Require a fresh, sell-approved snapshot with enough shares.
-    if !sub.plan.buy
-        && let Some(state) = db::get::<State>(c, &format!("funds:{}", i.market))?
-    {
-        let fresh = (-CLOCK_SKEW_MS..=cfg.reconcile_ms.min(10_000)).contains(&(t - state.time));
+    if sub.plan.buy {
+        let required_cash = sub.plan.maker.plus(i.fee_hold)?;
+        Ok(db::flag(c, "funds_ready")?
+            && state.orders_clear
+            && state.cash >= required_cash
+            && state.allowance >= required_cash)
+    } else {
+        // A protective SELL exit must not be blocked merely because an unrelated manual order
+        // set `orders_clear = false`.
         let available = match i.dir {
             crate::protocol::Direction::U => state.up,
             crate::protocol::Direction::D => state.down,
         };
-        return Ok(fresh && state.can_sell && available >= sub.plan.amount);
+        Ok(available >= sub.plan.amount)
     }
-    Ok(false)
 }
 
 fn claim_all(c: &Connection, cfg: &Config, time: i64) -> Result<Vec<Job>> {
@@ -366,14 +372,23 @@ impl Exchange {
                         serde_json::json!([*ORDERS_MATCHED]),
                     )
                     .await?;
-                all.into_iter()
-                    .filter(|l| {
-                        l.raw_orders_matched().is_ok_and(|raw| {
-                            raw.iter()
-                                .any(|r| r.0 == job.hash && r.1 == job.submission.plan.wallet)
-                        })
-                    })
-                    .collect()
+                let mut matched = vec![];
+                for l in all {
+                    if l.removed {
+                        net.reorg().await?;
+                        bail!("执行日志重组");
+                    }
+                    // Never silently skip malformed or unknown-version OrdersMatched logs
+                    // before advancing the evidence checkpoint (ORD-07).
+                    let raw = l.raw_orders_matched()?;
+                    if raw
+                        .iter()
+                        .any(|r| r.0 == job.hash && r.1 == job.submission.plan.wallet)
+                    {
+                        matched.push(l);
+                    }
+                }
+                matched
             }
         };
         let mut logs = vec![];
@@ -654,9 +669,14 @@ impl Exchange {
                 if !past || !matches!(current.status, Status::Pending | Status::Unknown) {
                     return Ok(false);
                 }
+                let full_fill = if expected.buy {
+                    r.qty >= least && (r.cash >= expected.maker || r.qty >= expected.amount)
+                } else {
+                    r.qty >= least
+                };
                 let final_status = if r.qty == ZERO {
                     Status::Cancelled
-                } else if r.qty >= least {
+                } else if full_fill {
                     Status::Filled
                 } else {
                     Status::PartialCancelled

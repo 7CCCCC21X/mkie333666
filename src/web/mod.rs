@@ -544,7 +544,8 @@ impl App {
         }
         let app = self.clone();
         let value = tokio::task::spawn_blocking(move || {
-            let c = app.reader.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut conn = app.reader.lock().unwrap_or_else(PoisonError::into_inner);
+            let c = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
             match view {
                 View::Overview => {
                     let t = now();
@@ -731,12 +732,16 @@ impl App {
         };
         let app = self.clone();
         let saved = tokio::task::spawn_blocking(move || {
-            let mut c = app.writer.lock().unwrap_or_else(PoisonError::into_inner);
-            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            follow::set_auto(&tx, change.on, now())?;
-            tx.commit()?;
+            {
+                let mut c = app.writer.lock().unwrap_or_else(PoisonError::into_inner);
+                let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                follow::set_auto(&tx, change.on, now())?;
+                tx.commit()?;
+            }
             app.clear_caches();
-            report::watch(&c, &app.cfg, &app.w)
+            let mut r = app.reader.lock().unwrap_or_else(PoisonError::into_inner);
+            let tx = r.transaction_with_behavior(TransactionBehavior::Deferred)?;
+            report::watch(&tx, &app.cfg, &app.w)
         });
         match saved.await? {
             Ok(view) => Ok(json_reply(StatusCode::OK, &view)),
@@ -760,18 +765,22 @@ impl App {
         };
         let app = self.clone();
         let saved = tokio::task::spawn_blocking(move || {
-            let mut c = app.writer.lock().unwrap_or_else(PoisonError::into_inner);
-            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            risk::set_wallet_rule_checked(
-                &tx,
-                &wallet,
-                change.rule,
-                change.revision.as_deref().unwrap_or(""),
-                now(),
-            )?;
-            tx.commit()?;
+            {
+                let mut c = app.writer.lock().unwrap_or_else(PoisonError::into_inner);
+                let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                risk::set_wallet_rule_checked(
+                    &tx,
+                    &wallet,
+                    change.rule,
+                    change.revision.as_deref().unwrap_or(""),
+                    now(),
+                )?;
+                tx.commit()?;
+            }
             app.clear_caches();
-            report::watch(&c, &app.cfg, &app.w)
+            let mut r = app.reader.lock().unwrap_or_else(PoisonError::into_inner);
+            let tx = r.transaction_with_behavior(TransactionBehavior::Deferred)?;
+            report::watch(&tx, &app.cfg, &app.w)
         });
         match saved.await? {
             Ok(view) => Ok(json_reply(StatusCode::OK, &view)),
@@ -789,112 +798,154 @@ impl App {
             let tx = c.transaction()?;
             return follow::check(&tx, &self.cfg, &self.w, &change.items);
         }
-        let mut c = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
-        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let lines = follow::change_checked(
-            &tx,
-            &self.cfg,
-            &self.w,
-            &change.items,
-            follow::By::Web,
-            now(),
-            change.revision.as_deref().unwrap_or(""),
-        )?;
-        tx.commit()?;
+        let lines = {
+            let mut c = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let lines = follow::change_checked(
+                &tx,
+                &self.cfg,
+                &self.w,
+                &change.items,
+                follow::By::Web,
+                now(),
+                change.revision.as_deref().unwrap_or(""),
+            )?;
+            tx.commit()?;
+            lines
+        };
         self.clear_caches();
-        let mut view = report::watch(&c, &self.cfg, &self.w)?;
+        let mut r = self.reader.lock().unwrap_or_else(PoisonError::into_inner);
+        let tx = r.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let mut view = report::watch(&tx, &self.cfg, &self.w)?;
         view["changes"] = json!(lines);
         Ok(view)
     }
     /// A check runs the change in a transaction that is rolled back, so that it refuses and
     /// lists exactly what saving would.
     fn change_limits(&self, change: &LimitsChange) -> Result<Value> {
-        let mut c = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
-        let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let old = Risk::load(&tx, &self.cfg)?;
-        let lines = risk::change(&tx, &self.cfg, &change.base, &change.limits, now())?;
-        if !change.check {
-            tx.commit()?;
-            self.clear_caches();
-            return report::overview(&c, &self.cfg, &self.w);
-        }
-        let mut notes = vec![];
-        let cash_dirty = db::flag(&tx, "cash_dirty")?;
-        let pf = Portfolio::load(&tx, &self.cfg, now())?;
-        let wallet = db::get::<Value>(&tx, "execution_cash")?
-            .and_then(|v| v.as_str().and_then(|x| x.parse::<Amount>().ok()));
-        let available = if self.live {
-            if cash_dirty { Some(pf.cash) } else { wallet }
-        } else {
-            Some(pf.cash)
+        let committed = {
+            let mut c = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let old = Risk::load(&tx, &self.cfg)?;
+            let lines = risk::change(&tx, &self.cfg, &change.base, &change.limits, now())?;
+            if !change.check {
+                tx.commit()?;
+                None
+            } else {
+                let mut notes = vec![];
+                let cash_dirty = db::flag(&tx, "cash_dirty")?;
+                let pf = Portfolio::load(&tx, &self.cfg, now())?;
+                let wallet = db::get::<Value>(&tx, "execution_cash")?
+                    .and_then(|v| v.as_str().and_then(|x| x.parse::<Amount>().ok()));
+                let available = if self.live {
+                    if cash_dirty { Some(pf.cash) } else { wallet }
+                } else {
+                    Some(pf.cash)
+                };
+                if self.live
+                    && let Some(cash) = available
+                {
+                    if cash < change.limits.largest() {
+                        notes.push(format!(
+                            "执行钱包现在有 {cash} U 现金，不够一单 {} U。钱包现金不够一单时不会下单",
+                            change.limits.largest()
+                        ));
+                    }
+                    if change.limits.loss > cash {
+                        notes.push(format!(
+                            "今日亏损上限 {} U 超过当前执行钱包余额 {cash} U，建议调低以起到日止损保护",
+                            change.limits.loss
+                        ));
+                    }
+                }
+                let unit = change.limits.largest();
+                let cash_losses = available
+                    .filter(|_| unit > crate::units::ZERO)
+                    .map(|c_amt| (c_amt.0 / unit.0) as u64);
+                let cap_losses =
+                    (unit > crate::units::ZERO).then(|| (change.limits.loss.0 / unit.0) as u64);
+                Some(json!({
+                    "changes": lines,
+                    "raises": old.raises_with(&change.limits, &self.cfg, self.live),
+                    "notes": notes,
+                    "preview": {
+                        "effective_order": crate::units::short(unit),
+                        "ratio_mode": change.limits.ratio > crate::units::ZERO,
+                        "available_cash": available.map(crate::units::short),
+                        "cash_losses": cash_losses,
+                        "cap_losses": cap_losses,
+                        "streak_pause": change.limits.max_loss_streak,
+                    }
+                }))
+            }
         };
-        if self.live
-            && let Some(cash) = available
-        {
-            if cash < change.limits.largest() {
-                notes.push(format!(
-                    "执行钱包现在有 {cash} U 现金，不够一单 {} U。钱包现金不够一单时不会下单",
-                    change.limits.largest()
-                ));
-            }
-            if change.limits.loss > cash {
-                notes.push(format!(
-                    "今日亏损上限 {} U 超过当前执行钱包余额 {cash} U，建议调低以起到日止损保护",
-                    change.limits.loss
-                ));
-            }
-        }
-        let unit = change.limits.largest();
-        let cash_losses = available
-            .filter(|_| unit > crate::units::ZERO)
-            .map(|c_amt| (c_amt.0 / unit.0) as u64);
-        let cap_losses =
-            (unit > crate::units::ZERO).then(|| (change.limits.loss.0 / unit.0) as u64);
-        Ok(json!({
-            "changes": lines,
-            "raises": old.raises_with(&change.limits, &self.cfg, self.live),
-            "notes": notes,
-            "preview": {
-                "effective_order": crate::units::short(unit),
-                "ratio_mode": change.limits.ratio > crate::units::ZERO,
-                "available_cash": available.map(crate::units::short),
-                "cash_losses": cash_losses,
-                "cap_losses": cap_losses,
-                "streak_pause": change.limits.max_loss_streak,
-            }
-        }))
-    }
-    /// The same change and alert as the command line, marked as coming from the web.
-    fn apply(&self, action: Control) -> Result<Option<Value>> {
-        let mut c = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
-        let applied = db::write(&mut c, |c| {
-            if action == Control::Resume && (db::flag(c, "reorg")? || db::pending(c, None)?) {
-                return Ok(false);
-            }
-            db::control(c, action)?;
-            let time = now();
-            let kind = match action {
-                Control::Pause => "暂停新开仓",
-                Control::Emergency => "紧急停止",
-                Control::Resume => "本地恢复",
-            };
-            db::emit(
-                c,
-                &format!("control:{action:?}:{time}"),
-                kind,
-                time,
-                &format!(
-                    "来自网页控制台\n{}",
-                    Portfolio::load(c, &self.cfg, time)?.summary()
-                ),
-            )?;
-            Ok(true)
-        })?;
-        if !applied {
-            return Ok(None);
+        if let Some(preview) = committed {
+            return Ok(preview);
         }
         self.clear_caches();
-        Ok(Some(report::overview(&c, &self.cfg, &self.w)?))
+        let mut r = self.reader.lock().unwrap_or_else(PoisonError::into_inner);
+        let tx = r.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        report::overview(&tx, &self.cfg, &self.w)
+    }
+    /// The same change and alert as the command line, marked as coming from the web.
+    /// Commits first and immediately releases the writer lock so emergency/pause actions
+    /// are never delayed or turned into 500 errors by slow overview aggregation (UX-09).
+    fn apply(&self, action: Control) -> Result<Option<Value>> {
+        let state = {
+            let mut c = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+            let applied = db::write(&mut c, |c| {
+                if action == Control::Resume && (db::flag(c, "reorg")? || db::pending(c, None)?) {
+                    return Ok(false);
+                }
+                db::control(c, action)?;
+                let time = now();
+                let kind = match action {
+                    Control::Pause => "暂停新开仓",
+                    Control::Emergency => "紧急停止",
+                    Control::Resume => "本地恢复",
+                };
+                db::emit(
+                    c,
+                    &format!("control:{action:?}:{time}"),
+                    kind,
+                    time,
+                    &format!(
+                        "来自网页控制台\n{}",
+                        Portfolio::load(c, &self.cfg, time)?.summary()
+                    ),
+                )?;
+                Ok(true)
+            })?;
+            if !applied {
+                return Ok(None);
+            }
+            (db::flag(&c, "pause")?, db::flag(&c, "emergency")?)
+        };
+        // Only review_cache depends on control flags; perf_cache holds settled round PnL.
+        *self
+            .review_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        let cached_perf = self
+            .perf_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|hit| hit.value.clone());
+        let view = (|| -> Result<Value> {
+            let mut r = self.reader.lock().unwrap_or_else(PoisonError::into_inner);
+            let tx = r.transaction_with_behavior(TransactionBehavior::Deferred)?;
+            report::overview_with(&tx, &self.cfg, &self.w, cached_perf)
+        })();
+        Ok(Some(match view {
+            Ok(v) => v,
+            Err(_) => json!({
+                "committed": true,
+                "live": self.live,
+                "paused": state.0,
+                "emergency": state.1,
+            }),
+        }))
     }
 }
 

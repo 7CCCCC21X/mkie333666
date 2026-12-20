@@ -415,9 +415,6 @@ impl Venue {
                         .any(|x| x.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&h)))
                 })
         };
-        let any_bucket = ["removed", "noop", "pending", "rejected"]
-            .iter()
-            .any(|k| resp.get(*k).is_some() || resp["data"].get(*k).is_some());
         if has_in("removed") {
             Ok(CancelOutcome::Removed)
         } else if has_in("noop") {
@@ -426,10 +423,8 @@ impl Venue {
             Ok(CancelOutcome::Pending)
         } else if has_in("rejected") {
             Ok(CancelOutcome::Rejected)
-        } else if !any_bucket {
-            // Backwards compatibility with minimal legacy mocks that return `{"success":true,"data":{}}`.
-            Ok(CancelOutcome::Removed)
         } else {
+            // An ambiguous or empty cancel response must stay pending until verified (ORD-06).
             Ok(CancelOutcome::Pending)
         }
     }

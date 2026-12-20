@@ -63,7 +63,9 @@ impl Limits {
                 && self.max_price <= ONE
                 && self.chase < ONE
                 && self.sell_slip < ONE
+                && self.ratio <= ONE
                 && (self.fixed > ZERO || self.ratio > ZERO)
+                && (self.ratio > ZERO || self.fixed <= self.max_order)
                 && (1..=12).contains(&self.confirmations)
                 && [self.expiry, self.book_age, self.window_ms, self.confirm_ms]
                     .into_iter()
@@ -235,6 +237,29 @@ impl Exchange {
                     .is_some()
             {
                 return Ok(false);
+            }
+            // Enforce per-wallet daily loss cap with the exact same `max_fee` hold (R07/Q06).
+            if let Some(cap) = crate::risk::wallet_rules(c)?
+                .get(&i.leader)
+                .and_then(|r| r.daily_loss)
+            {
+                let streaks = crate::risk::StreakState::load(c, ob.now)?;
+                let today_loss = streaks
+                    .wallet_daily_loss
+                    .get(&i.leader)
+                    .copied()
+                    .unwrap_or(ZERO);
+                let (_, _, pending_by_wallet) = crate::orders::pending_buy_exposure_all(c)?;
+                let pending_w = pending_by_wallet.get(&i.leader).copied().unwrap_or(ZERO);
+                let wallet_open_risk = portfolio
+                    .positions
+                    .values()
+                    .filter(|p| p.qty >= crate::protocol::MIN_SHARES && p.leader == i.leader)
+                    .try_fold(ZERO, |acc, p| acc.plus(p.worst_round_loss()))?
+                    .plus(pending_w)?;
+                if today_loss.plus(wallet_open_risk)?.plus(required_cash)? > cap {
+                    return Ok(false);
+                }
             }
             i.fee_hold = max_fee;
         } else {

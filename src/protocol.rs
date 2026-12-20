@@ -488,14 +488,17 @@ impl Log {
             "OrdersMatched offset 未对齐"
         );
         let arr_word = offset_bytes / 32;
-        ensure!(arr_word < words, "OrdersMatched 数组越界");
+        ensure!(
+            arr_word >= 9 && arr_word < words,
+            "OrdersMatched offset 越界或指向固定头部"
+        );
         let count = usize::try_from(U256::from_str_radix(self.word(arr_word), 16)?)
             .context("OrdersMatched makerFills 长度溢出")?;
         ensure!(count <= 256, "OrdersMatched makerFills 数量超限");
         let first_maker = arr_word + 1;
         ensure!(
-            first_maker + count * 8 <= words,
-            "OrdersMatched makerFills 截断"
+            first_maker + count * 8 == words,
+            "OrdersMatched makerFills 截断或含多余尾部数据"
         );
         for i in 0..count {
             out.push(decode_fill_log(first_maker + i * 8, false)?);
@@ -511,10 +514,20 @@ impl Log {
     /// All distinct trader addresses participating in this fill log (1 for LEGACY, 1+ for PREDICT).
     pub fn all_owners(&self) -> Result<Vec<String>> {
         if self.is_orders_matched() {
-            let mut seen = Vec::new();
-            for (_, maker, ..) in self.raw_orders_matched()? {
-                if !seen.contains(&maker) {
-                    seen.push(maker);
+            let raw = self.raw_orders_matched()?;
+            let mut seen = Vec::with_capacity(raw.len());
+            if raw.len() <= 8 {
+                for (_, maker, ..) in raw {
+                    if !seen.contains(&maker) {
+                        seen.push(maker);
+                    }
+                }
+            } else {
+                let mut set = std::collections::HashSet::with_capacity(raw.len());
+                for (_, maker, ..) in raw {
+                    if set.insert(maker.clone()) {
+                        seen.push(maker);
+                    }
                 }
             }
             return Ok(seen);

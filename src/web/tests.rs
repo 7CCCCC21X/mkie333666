@@ -1605,3 +1605,100 @@ async fn extended_limits_and_wallet_rule_api_work_end_to_end() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn watch_snapshot_revision_matches_rules_and_overview_exposes_order_split_and_exit_gaps()
+-> Result<()> {
+    let s = Console::start(false).await?;
+    let cfg = Config::load("config.json")?;
+    let w = Watchlist::load("watchlist.json")?;
+    let target = w.accounts[0].address.clone();
+    let mut c = db::open(&s.path)?;
+    db::write(&mut c, |tx| {
+        risk::adopt(tx, &cfg, now())?;
+        risk::set_wallet_rule(
+            tx,
+            &target,
+            Some(risk::WalletRule {
+                fixed: Some("8".parse()?),
+                max_price: None,
+                daily_loss: Some("25".parse()?),
+                loss_streak: None,
+                cooldown_mins: None,
+            }),
+            now(),
+        )?;
+        // Populate split order states (PENDING, CANCELLED, FAILED, FILLED) for A3 metrics check.
+        for (idx, (id, hash, st)) in [
+            ("cluster:1:1", "0xh1", "PENDING"),
+            ("cluster:1:2", "0xh2", "CANCELLED"),
+            ("cluster:1:3", "0xh3", "FAILED"),
+            ("cluster:1:4", "0xh4", "FILLED"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let intent = json!({
+                "id": id, "hash": hash, "market": "1", "source": format!("56:tx:{idx}"),
+                "leader": target, "dir": "U", "side": "BUY", "seq": idx + 1,
+                "target_qty": "0", "requested": "5", "limit": "0.6", "vwap": "0.5", "slippage": "",
+                "expected": {"qty":"10","cash":"5","fee":"0","fee_in_received_asset":"0","avg":"0.5","worst":"0.5","impact":"","full":true},
+                "status": st, "filled": {"cash":"0","qty":"0","fee_asset":"0"}
+            });
+            tx.execute(
+                "INSERT INTO intents VALUES(?,?,'1',?,'src',?)",
+                rusqlite::params![id, hash, st, intent.to_string()],
+            )?;
+        }
+        // Populate an active ExitGap for R05 surfacing check.
+        db::put(
+            tx,
+            "exit_gap:77",
+            &crate::engine::ExitGap {
+                market: "77".into(),
+                leader: target.clone(),
+                dir: crate::protocol::Direction::U,
+                actual_qty: "10".parse()?,
+                ideal_qty: "5".parse()?,
+                gap_qty: "5".parse()?,
+                target_before: "1000".parse()?,
+                target_after: "500".parse()?,
+                reason: "历史补账".into(),
+                fill_id: "56:tx:1".into(),
+                time: now(),
+            },
+        )?;
+        Ok(())
+    })?;
+
+    // UX-02: `/api/watch` revision must match `wallet_rules_hash` of the exact snapshot rules.
+    let watch = s.get("/api/watch", Some(TOKEN)).await?;
+    assert_eq!(watch.status, 200);
+    let rules = risk::wallet_rules(&c)?;
+    assert_eq!(
+        watch.body["wallet_rules_revision"],
+        json!(risk::wallet_rules_hash(&rules)?)
+    );
+
+    // A3 + R05: `/api/overview` splits pending/cancelled/failed orders and exposes `exit_gaps`.
+    let ov = s.get("/api/overview", Some(TOKEN)).await?;
+    assert_eq!(ov.status, 200);
+    assert_eq!(ov.body["metrics"]["orders"], json!(4));
+    assert_eq!(ov.body["metrics"]["pending_orders"], json!(1));
+    assert_eq!(ov.body["metrics"]["cancelled_orders"], json!(1));
+    assert_eq!(ov.body["metrics"]["failed"], json!(1));
+    assert_eq!(ov.body["exit_gaps"]["77"]["gap_qty"], json!("5"));
+
+    let pos = s.get("/api/positions", Some(TOKEN)).await?;
+    assert_eq!(pos.status, 200);
+    assert_eq!(pos.body["exit_gaps"]["77"]["ideal_qty"], json!("5"));
+
+    // UX-09: Warm review cache + emergency stop commits cleanly and invalidates review cache.
+    let _ = s.get("/api/review", Some(TOKEN)).await?;
+    let em = s.post("/api/control/emergency", "").await?;
+    assert_eq!(em.status, 200, "{}", em.body);
+    assert_eq!(em.body["emergency"], json!(true));
+    assert_eq!(em.body["paused"], json!(true));
+    assert!(s.flag("emergency")?);
+    Ok(())
+}

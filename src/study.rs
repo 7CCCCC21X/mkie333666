@@ -115,11 +115,26 @@ fn inputs(c: &Connection, m: &Market, w: &Watchlist) -> Result<Option<Vec<Input>
 }
 
 // The venue timestamp alone is insufficient. A late book published before a
-// decision but received after it must never be used by that decision.
+// decision but received after it must never be used by that decision. An empty
+// tombstone snapshot (both sides empty) marks a dropped/crossed or disconnected book (A6).
 fn book_at(c: &Connection, id: &str, t: i64) -> Result<Option<Book>> {
-    let raw:Option<String>=c.prepare_cached("SELECT snapshot FROM books WHERE market=?1 AND time_ms<=?2 AND observed_ms<=?2 ORDER BY time_ms DESC, observed_ms DESC LIMIT 1")?
-        .query_row(params![id,t],|r|r.get(0)).optional()?;
-    raw.map(|s| Ok(serde_json::from_str(&s)?)).transpose()
+    let raw: Option<(i64, String)> = c
+        .prepare_cached("SELECT observed_ms, snapshot FROM books WHERE market=?1 AND time_ms<=?2 AND observed_ms<=?2 ORDER BY time_ms DESC, observed_ms DESC LIMIT 1")?
+        .query_row(params![id, t], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((observed_ms, s)) = raw else {
+        return Ok(None);
+    };
+    if let Some(gaps) = db::get::<Vec<i64>>(c, &format!("book_gaps:{id}"))?
+        && gaps.iter().any(|&g| g >= observed_ms && g <= t)
+    {
+        return Ok(None);
+    }
+    let book: Book = serde_json::from_str(&s)?;
+    if book.bids.is_empty() && book.asks.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(book))
 }
 fn terms_at(c: &Connection, market: &Market, t: i64) -> Result<Option<Market>> {
     let raw:Option<(String,i64)>=c.prepare_cached("SELECT metadata,valid_until FROM market_frames WHERE market=?1 AND observed_ms<=?2 ORDER BY observed_ms DESC LIMIT 1")?
@@ -621,6 +636,17 @@ pub fn sweep_archive(path: &Path, cfg: &Config, w: &Watchlist) -> Result<Value> 
     let mut archive = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let c = archive.transaction()?;
     ensure!(!db::flag(&c, "live")?, "只分析模拟数据");
+    if db::flag(&c, "reorg")? {
+        return Ok(json!({
+            "status": "insufficient",
+            "reason": "账本存在未核对的链重组，不能用于因果回放分析。",
+            "markets_count": 0,
+            "out_of_sample": {"available": false, "reason": "存在链重组"},
+            "groups": {}
+        }));
+    }
+    let head = db::get::<Head>(&c, "head")?;
+    let first_snap = db::get::<i64>(&c, "first_snapshot")?;
     let mut ids = Vec::<String>::new();
     {
         let mut q = c.prepare(
@@ -645,6 +671,8 @@ pub fn sweep_archive(path: &Path, cfg: &Config, w: &Watchlist) -> Result<Value> 
             || now() < m.end
             || db::flag(&c, &format!("lock:{id}"))?
             || db::pending(&c, Some(&id))?
+            || head.as_ref().is_none_or(|h| h.time < m.end)
+            || first_snap.is_none_or(|t| t >= m.start)
         {
             continue;
         }
@@ -673,8 +701,9 @@ pub fn sweep_archive(path: &Path, cfg: &Config, w: &Watchlist) -> Result<Value> 
             "groups": {}
         }));
     }
-    let run_set = |slice: &[(Market, Direction, Vec<Input>)]| -> Result<Value> {
+    let run_set = |slice: &[(Market, Direction, Vec<Input>)]| -> Result<(Value, usize)> {
         let mut groups = serde_json::Map::new();
+        let mut max_simulated = 0usize;
         for (name, specs) in default_sweep_specs(cfg, false) {
             let mut rows = Vec::with_capacity(specs.len());
             for spec in specs {
@@ -691,42 +720,60 @@ pub fn sweep_archive(path: &Path, cfg: &Config, w: &Watchlist) -> Result<Value> 
                         &spec,
                     )?;
                     match out.status {
-                        "simulated" => agg.simulated += 1,
+                        "simulated" => {
+                            agg.simulated += 1;
+                            if let Some(p) = out.pnl_wei {
+                                agg.net_wei += p;
+                                if p > 0 {
+                                    agg.wins += 1;
+                                } else if p < 0 {
+                                    agg.losses += 1;
+                                }
+                            }
+                            agg.fees = agg.fees.plus(out.fees)?;
+                            agg.buys += out.buys;
+                            agg.sells += out.sells;
+                            agg.orders += out.buys + out.sells;
+                        }
                         "no_order" => agg.no_order += 1,
                         _ => agg.insufficient += 1,
                     }
-                    if let Some(p) = out.pnl_wei {
-                        agg.net_wei += p;
-                        if p > 0 {
-                            agg.wins += 1;
-                        } else if p < 0 {
-                            agg.losses += 1;
+                    for (k, v) in out.reasons {
+                        if k != "BUY" && k != "SELL" {
+                            *agg.skipped_reasons.entry(k).or_default() += v;
                         }
                     }
-                    agg.fees = agg.fees.plus(out.fees)?;
-                    agg.buys += out.buys;
-                    agg.sells += out.sells;
-                    agg.orders += out.buys + out.sells;
-                    for (k, v) in out.reasons {
-                        *agg.skipped_reasons.entry(k).or_default() += v;
-                    }
                 }
+                max_simulated = max_simulated.max(agg.simulated);
                 rows.push(agg.json(&spec.label));
             }
             groups.insert(name.to_owned(), Value::Array(rows));
         }
-        Ok(Value::Object(groups))
+        Ok((Value::Object(groups), max_simulated))
     };
-    let all_groups = run_set(&eligible)?;
+    let (all_groups, _) = run_set(&eligible)?;
     let oos = if eligible.len() >= 4 {
         let mid = eligible.len() / 2;
-        json!({
-            "available": true,
-            "train_markets": mid,
-            "test_markets": eligible.len() - mid,
-            "train": run_set(&eligible[..mid])?,
-            "test": run_set(&eligible[mid..])?,
-        })
+        let (train, train_sim) = run_set(&eligible[..mid])?;
+        let (test, test_sim) = run_set(&eligible[mid..])?;
+        if train_sim > 0 && test_sim > 0 {
+            json!({
+                "available": true,
+                "train_markets": mid,
+                "test_markets": eligible.len() - mid,
+                "train": train,
+                "test": test,
+            })
+        } else {
+            json!({
+                "available": false,
+                "reason": "样本内或样本外有效成交场次为 0，无法构成有效样本外验证。",
+                "train_markets": mid,
+                "test_markets": eligible.len() - mid,
+                "train": train,
+                "test": test,
+            })
+        }
     } else {
         json!({
             "available": false,

@@ -161,19 +161,35 @@ fn secret_file(path: &Path, key: &str) -> Result<String> {
 }
 
 /// The command in a message, without the `@botname` that clients add in groups.
-/// Anything else, such as arguments or a malformed name, is not a command. Nor is a
-/// command for another bot in the same group, once `me` is known.
+/// Anything else, such as arguments or a malformed name, is not a command. A command
+/// addressed to `@botname` is only accepted once our own username `me` is known and matches,
+/// preventing accidental execution of another bot's group command before `getMe` completes (UX-04).
 fn command<'a>(text: &'a str, me: Option<&str>) -> Option<&'a str> {
+    parse_command_inner(text, me, false)
+}
+
+/// Like `command`, used only by `chat_summary` to inspect candidate chat IDs from `/start`
+/// or `/status` updates without executing any command.
+fn command_any_bot(text: &str) -> Option<&str> {
+    parse_command_inner(text, None, true)
+}
+
+fn parse_command_inner<'a>(
+    text: &'a str,
+    me: Option<&str>,
+    allow_unknown_mention: bool,
+) -> Option<&'a str> {
     let text = text.trim();
     let name = match text.split_once('@') {
         Some((name, bot))
             if !bot.is_empty() && bot.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') =>
         {
-            // Telegram usernames ignore letter case.
-            if me.is_some_and(|me| !me.eq_ignore_ascii_case(bot)) {
-                return None;
+            match me {
+                // Telegram usernames ignore letter case.
+                Some(me) if me.eq_ignore_ascii_case(bot) => name,
+                None if allow_unknown_mention => name,
+                _ => return None,
             }
-            name
         }
         Some(_) => return None,
         None => text,
@@ -530,6 +546,11 @@ fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
                 .or_else(|| replied.map(Ask::Reply))
                 .or_else(|| {
                     // Only a text that is all whole addresses, such as one pasted alone.
+                    // Never let an unrecognized slash command (e.g. /unfollow@OtherBot 0x...)
+                    // silently fall through into an add-follow paste.
+                    if text.trim_start().starts_with('/') {
+                        return None;
+                    }
                     let (items, bad) = follow::parse(text, true);
                     (!items.is_empty() && bad.is_empty()).then_some(Ask::Paste)
                 })?,
@@ -607,14 +628,19 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
             short(risk.max_order)
         )
     };
+    let confirm_note = if cfg.confirmations > 1 {
+        format!("，仍需 {} 个账号同向确认", cfg.confirmations)
+    } else {
+        String::new()
+    };
     let trigger = if risk.instant_follow {
         format!(
-            "即时跟单（已开启）：目标一有主动买入就自动跟（已关闭 {eff_window_s} 秒满 {} U 门槛）",
+            "即时跟单（已开启）：跳过 {eff_window_s} 秒满 {} U 门槛{confirm_note}",
             short(eff_trigger)
         )
     } else {
         format!(
-            "按门槛触发（即时跟单已关闭）：{eff_window_s} 秒内主动买入满 {} U 才跟",
+            "按门槛触发（即时跟单已关闭）：{eff_window_s} 秒内主动买入满 {} U 才跟{confirm_note}",
             short(eff_trigger)
         )
     };
@@ -650,7 +676,7 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
 快捷修改（私信机器人发送，核对后点确认保存）：\n\
 • /ratio 10% 50 — 按目标买入额 10% 跟单，单笔上限 50 U（也可写 /ratio 0.1 50 或 /ratio 10%）\n\
 • /fixed 20 — 切回每单固定 20 U（也可 /fixed 20 50 同时设单笔上限）\n\
-• /instant on — 开启即时跟单（一有主动买入就自动跟）\n\
+• /instant on — 开启即时跟单（跳过金额门槛，仍受同向确认与风控限制）\n\
 • /instant off — 关闭即时跟单（恢复 {eff_window_s} 秒满 {} U 门槛）\n\
 • 直接点下方“即时跟单”按钮可一键核对切换",
         short(risk.max_market),
@@ -774,7 +800,14 @@ fn preview_ratio(
         );
     }
     let ratio = match parse_ratio(parts[0]) {
-        Ok(r) => r,
+        Ok(r) if r > ZERO => r,
+        Ok(_) => {
+            return Ok((
+                "比例必须大于 0（若想关闭按比例并恢复固定金额，请发 /ratio off 或 /fixed 金额）"
+                    .into(),
+                None,
+            ));
+        }
         Err(msg) => return Ok((msg, None)),
     };
     let mut next = current.clone();
@@ -891,7 +924,7 @@ fn preview_instant(
     };
     if target == current.instant_follow {
         let msg = if current.instant_follow {
-            "即时跟单已经是开启状态（目标一有主动买入就自动跟）。如需恢复门槛模式，请发 /instant off。"
+            "即时跟单已经是开启状态（跳过金额门槛，仍受同向确认与风控限制）。如需恢复门槛模式，请发 /instant off。"
                 .into()
         } else {
             format!(
@@ -903,9 +936,14 @@ fn preview_instant(
     }
     let mut next = current.clone();
     next.instant_follow = target;
+    let conf_clause = if cfg.confirmations > 1 {
+        format!("{} 个账号同向确认、", cfg.confirmations)
+    } else {
+        String::new()
+    };
     let extra = if target {
         format!(
-            "开启后：目标钱包任意一笔主动买入出块就立刻触发跟单，不再要求 {eff_window_s} 秒内买满 {} U。\n（被动挂单过滤、单笔/单场/日亏损上限、最高买价和同场去重等风控仍保持生效）",
+            "开启后：目标钱包主动买入不再要求 {eff_window_s} 秒内买满 {} U。\n（{conf_clause}被动挂单过滤、单笔/单场/日亏损上限、最高买价和同场去重等风控仍保持生效）",
             short(eff_trigger)
         )
     } else {
@@ -1304,7 +1342,7 @@ impl Bot {
         for update in data.as_array().into_iter().flatten().rev() {
             let m = &update["message"];
             if !matches!(
-                m["text"].as_str().and_then(|text| command(text, None)),
+                m["text"].as_str().and_then(command_any_bot),
                 Some("/start" | "/status")
             ) || m["from"]["is_bot"] == true
                 || m.get("forward_origin").is_some()
@@ -2026,9 +2064,11 @@ impl Bot {
         // between batches, it would also delete an update whose id restarted below it.
         // So it is sent once, to confirm the batch just handled, and then dropped.
         let mut confirm: Option<i64> = None;
-        let mut conflict = false;
+        let mut unhealthy = false;
+        let mut fail_streak: u32 = 0;
         let mut retry = db::Retry::new("Telegram 指令");
         let mut named: Option<Instant> = None;
+        let poll_why = "why:Telegram 指令";
         loop {
             if self.name.get().is_none()
                 && named.is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
@@ -2048,18 +2088,23 @@ impl Bot {
                 Ok(Value::Array(items)) => {
                     // The offset just sent has confirmed the batch before.
                     confirm = None;
-                    if conflict {
+                    fail_streak = 0;
+                    if unhealthy {
                         let db = db.clone();
                         let res = tokio::task::spawn_blocking(move || {
                             let mut c = db
                                 .lock()
                                 .map_err(|_| anyhow::anyhow!("Telegram 指令数据库连接锁异常"))?;
-                            db::write(&mut c, |c| db::put(c, POLL_HEALTH, &true))
+                            db::write(&mut c, |c| {
+                                db::put(c, POLL_HEALTH, &true)?;
+                                c.execute("DELETE FROM kv WHERE key=?", [poll_why])?;
+                                Ok(())
+                            })
                         })
                         .await
                         .context("Telegram 指令健康状态写入异常")?;
                         if retry.step(res)?.is_some() {
-                            conflict = false;
+                            unhealthy = false;
                         }
                     }
                     let mut handled = true;
@@ -2090,11 +2135,33 @@ impl Bot {
                         sleep(Duration::from_secs(1)).await
                     }
                 }
-                Err(SendResult::Retry(delay, _)) => sleep(Duration::from_secs(delay.max(3))).await,
+                Err(SendResult::Retry(delay, why)) => {
+                    fail_streak = fail_streak.saturating_add(1);
+                    if fail_streak >= 3 && !unhealthy {
+                        let db = db.clone();
+                        let reason = format!("轮询连续失败（{why}）");
+                        let res = tokio::task::spawn_blocking(move || {
+                            let mut c = db
+                                .lock()
+                                .map_err(|_| anyhow::anyhow!("Telegram 指令数据库连接锁异常"))?;
+                            db::write(&mut c, |c| {
+                                db::put(c, POLL_HEALTH, &false)?;
+                                db::put(c, poll_why, &reason)?;
+                                Ok(())
+                            })
+                        })
+                        .await
+                        .context("Telegram 指令健康状态写入异常")?;
+                        if retry.step(res)?.is_some() {
+                            unhealthy = true;
+                        }
+                    }
+                    sleep(Duration::from_secs(delay.max(3))).await
+                }
                 Err(SendResult::Rejected(409)) => {
                     // Another program polls this token, or a webhook is set. A /pause or
                     // /emergency can then reach that program instead of this one.
-                    conflict = true;
+                    unhealthy = true;
                     let db = db.clone();
                     let res = tokio::task::spawn_blocking(move || {
                         let mut c = db
@@ -2102,6 +2169,7 @@ impl Bot {
                             .map_err(|_| anyhow::anyhow!("Telegram 指令数据库连接锁异常"))?;
                         db::write(&mut c, |c| {
                             db::put(c, POLL_HEALTH, &false)?;
+                            db::put(c, poll_why, &"另一程序或 webhook 占用了同一个机器人（HTTP 409）")?;
                             let t = now();
                             // One alert an hour while it lasts.
                             db::emit(
@@ -2119,8 +2187,30 @@ impl Bot {
                     retry.step(res)?;
                     sleep(Duration::from_secs(3)).await
                 }
-                _ => {
+                other => {
                     eprintln!("Telegram 指令轮询失败，请检查 Bot 配置");
+                    let reason = match other {
+                        Err(SendResult::Rejected(code)) => {
+                            format!("Telegram 拒绝轮询（HTTP {code}），请检查 Bot Token")
+                        }
+                        _ => "Telegram 轮询返回异常响应".to_owned(),
+                    };
+                    let db = db.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        let mut c = db
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("Telegram 指令数据库连接锁异常"))?;
+                        db::write(&mut c, |c| {
+                            db::put(c, POLL_HEALTH, &false)?;
+                            db::put(c, poll_why, &reason)?;
+                            Ok(())
+                        })
+                    })
+                    .await
+                    .context("Telegram 指令健康状态写入异常")?;
+                    if retry.step(res)?.is_some() {
+                        unhealthy = true;
+                    }
                     sleep(Duration::from_secs(30)).await
                 }
             }
@@ -2357,7 +2447,11 @@ mod tests {
         let bot = test_bot()?;
         bot.install(&c)?;
         let msg = |update: i64, message: i64, text: &str| json!({"update_id":update,"message":{"message_id":message,"chat":{"id":42},"from":{"id":7},"text":text}});
+        // Before `getMe` fills the bot username, bare commands work but `@OtherBot` mentions are ignored (UX-04).
         assert!(bot.handle(&mut c, &msg(900_000_000, 10, "/status"))?);
+        assert!(!bot.handle(&mut c, &msg(4, 109, "/pause@OtherBot"))?);
+        assert!(!db::flag(&c, "pause")?);
+        let _ = bot.name.set("Predict_Bot".into());
         // A week without updates: Telegram restarts update ids at a random lower number.
         assert!(bot.handle(&mut c, &msg(5, 11, "/pause@Predict_Bot"))?);
         assert!(db::flag(&c, "pause")?);
@@ -2368,6 +2462,7 @@ mod tests {
             "/emergency now",
             "/emergency@",
             "/emergency@bad-name",
+            "/emergency@OtherBot",
             "/Emergency",
             "emergency",
         ] {
@@ -2416,6 +2511,7 @@ mod tests {
     fn menu_buttons_ask_once_more_before_stopping() -> Result<()> {
         let mut c = db::memory()?;
         let mut bot = test_bot()?;
+        let _ = bot.name.set("Predict_Bot".into());
         bot.users = vec![7, 8];
         bot.install(&c)?;
         let main = [
@@ -2822,6 +2918,7 @@ mod tests {
             ))
         });
         let bot = test_bot()?.with_pages(pages);
+        let _ = bot.name.set("Predict_Bot".into());
         for (id, text, title) in [
             (2, "全面检查", "全面检查"),
             (3, " /check ", "全面检查"),
@@ -3024,8 +3121,12 @@ mod tests {
     fn watch_unfollow_and_pasted_addresses_in_a_private_chat() -> Result<()> {
         let mut c = db::memory()?;
         let (bot, cfg, w) = follow_bot(&c)?;
+        let _ = bot.name.set("Predict_Bot".into());
         let followed = w.signals().into_iter().next().unwrap();
         let other = "0x00000000000000000000000000000000000000cd";
+        // A slash command addressed to another bot must never fall through to pasted-address follow.
+        assert!(dm(&bot, &mut c, 99, 7, &format!("/unfollow@OtherBot {other}"))?.is_none());
+        assert_eq!(follow::has(&c, other)?, Some(false));
         // An address pasted alone asks to follow it.
         let (reply, keys) = dm(&bot, &mut c, 1, 7, other)?.unwrap();
         assert!(

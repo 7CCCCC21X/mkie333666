@@ -337,8 +337,16 @@ impl Network {
                     self.reorg().await?;
                     bail!("日志与规范区块不符");
                 }
-                if log.all_owners()?.iter().any(|o| g.accounts.contains_key(o)) {
-                    found.insert(log.order()?, log);
+                match log.all_owners() {
+                    Ok(owners) if owners.iter().any(|o| g.accounts.contains_key(o)) => {
+                        found.insert(log.order()?, log);
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        // Retain malformed/unknown-version Predict exchange log so `sync_once`
+                        // isolates it cleanly with `event-version` pause instead of failing `range()`.
+                        found.insert(log.order()?, log);
+                    }
                 }
             }
         }
@@ -565,21 +573,40 @@ impl Network {
                 if let Some(v) = values {
                     graph.snapshot(c, &settings, &v, n, end.time)?;
                 }
+                // Build O(1) token -> Predict market lookup once per sync batch (R02 + R31).
+                let mut predict_by_token: BTreeMap<&str, &crate::protocol::Market> =
+                    BTreeMap::new();
+                for m in markets.values().filter(|m| m.protocol == Protocol::Predict) {
+                    for tok in m.tokens.keys() {
+                        predict_by_token.insert(tok.as_str(), m);
+                    }
+                }
                 for log in order_logs {
                     if log.is_orders_matched() {
-                        if log.raw_orders_matched().is_err() {
+                        let Ok(raw_fills) = log.raw_orders_matched() else {
                             db::pause(c, "event-version", "未知成交事件，暂停新开仓")?;
                             db::raw(c, "unmapped", &log.id()?, now(), &log)?;
                             continue;
+                        };
+                        let mut matched_markets: BTreeSet<&str> = BTreeSet::new();
+                        let mut has_unmapped_target = false;
+                        for (_, maker, pos_id, ..) in &raw_fills {
+                            if !graph.accounts.contains_key(maker) {
+                                continue;
+                            }
+                            if let Some(m) = predict_by_token.get(pos_id.as_str()) {
+                                matched_markets.insert(m.id.as_str());
+                            } else {
+                                has_unmapped_target = true;
+                            }
                         }
-                        let mut matched_any = false;
-                        for m in markets.values().filter(|m| m.protocol == Protocol::Predict) {
+                        for mid in matched_markets {
+                            let m = &markets[mid];
                             let fills = log.decode_all(m)?;
                             for fill in fills {
                                 if !graph.accounts.contains_key(&fill.wallet) {
                                     continue;
                                 }
-                                matched_any = true;
                                 let t = now();
                                 engine.ingest_with_note(
                                     c,
@@ -596,7 +623,7 @@ impl Network {
                                 )?;
                             }
                         }
-                        if !matched_any {
+                        if has_unmapped_target {
                             engine.unmapped(c, &log, now())?;
                         }
                         continue;
@@ -747,7 +774,13 @@ impl Network {
                 .filter(|m| m.protocol == Protocol::Predict)
                 .cloned()
                 .collect::<Vec<_>>();
-            let books = cache.books.clone();
+            // Only clone books for active Predict markets instead of all cached markets (R31).
+            let mut books = BTreeMap::new();
+            for m in &predict_markets {
+                if let Some(b) = cache.books.get(&m.id) {
+                    books.insert(m.id.clone(), b.clone());
+                }
+            }
             let first_snapshot = cache.first_snapshot;
             drop(cache);
             let engine = self.engine.clone();
@@ -756,17 +789,35 @@ impl Network {
                 .db
                 .urgent(move |c| {
                     let checkpoint = db::get::<Head>(c, "head")?.context("尚无基线")?;
+                    let mut by_token: BTreeMap<&str, usize> = BTreeMap::new();
+                    for (mi, m) in predict_markets.iter().enumerate() {
+                        for tok in m.tokens.keys() {
+                            by_token.insert(tok.as_str(), mi);
+                        }
+                    }
                     let mut items: Vec<(usize, crate::protocol::Fill, Log, Seen)> = Vec::new();
                     let mut unmapped = Vec::new();
                     for (log, seen) in events {
                         let log_id = log.id()?;
-                        let mut matched = false;
-                        for (mi, m) in predict_markets.iter().enumerate() {
+                        let raw_fills = log.raw_orders_matched()?;
+                        let mut matched_mi: BTreeSet<usize> = BTreeSet::new();
+                        let mut has_unmapped_target = false;
+                        for (_, maker, pos_id, ..) in &raw_fills {
+                            if !targets.contains(maker) {
+                                continue;
+                            }
+                            if let Some(&mi) = by_token.get(pos_id.as_str()) {
+                                matched_mi.insert(mi);
+                            } else {
+                                has_unmapped_target = true;
+                            }
+                        }
+                        for mi in matched_mi {
+                            let m = &predict_markets[mi];
                             for f in log.decode_all(m)? {
                                 if !targets.contains(&f.wallet) {
                                     continue;
                                 }
-                                matched = true;
                                 if f.block <= checkpoint.height {
                                     continue;
                                 }
@@ -783,7 +834,7 @@ impl Network {
                                 items.push((mi, f, log.clone(), seen));
                             }
                         }
-                        if !matched && log.all_owners()?.iter().any(|o| targets.contains(o)) {
+                        if has_unmapped_target {
                             unmapped.push((log, seen.at));
                         }
                     }
@@ -1318,11 +1369,16 @@ impl Network {
         inbox: &mut Inbox,
         heads: &mut Heads,
     ) -> Result<Announced> {
-        let https = self.http.announced(wait.n);
+        let https = self.ws_hub.announced_singleflight(&self.http, wait.n);
         tokio::pin!(https);
         let budget = ANNOUNCED_RETRY_MS.iter().sum::<u64>() as i64;
         let left = (wait.seen + budget - now()).max(0) as u64;
         let give_up = tokio::time::Instant::now() + Duration::from_millis(left);
+        // Unconditional absolute ceiling so a stalled HTTPS RPC node can never block WS
+        // ingestion past signal expiry (R16/NET-04).
+        let hard_limit = self.cfg.expiry.clamp(budget, 5_000);
+        let hard_left = (wait.seen + hard_limit - now()).max(0) as u64;
+        let hard_give_up = tokio::time::Instant::now() + Duration::from_millis(hard_left);
         let mut failed = None;
         loop {
             // Register notification interest BEFORE checking `get_head` so a concurrent peer WS
@@ -1362,6 +1418,11 @@ impl Network {
                     if let Some(e) = failed.take() {
                         return Err(e);
                     }
+                },
+                _ = sleep_until(hard_give_up) => {
+                    return Err(failed.take().unwrap_or_else(|| {
+                        anyhow::anyhow!("等待区块头超时（{} ms）", hard_limit)
+                    }));
                 },
                 next = inbox.messages.next(), if inbox.lost.is_none() => match read(next) {
                     Err(e) => inbox.lost = Some(e),

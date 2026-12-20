@@ -174,12 +174,20 @@ pub fn next_start(c: &Connection, cfg: &Config, configured: &List) -> Result<Lis
             for a in last.difference(configured) {
                 current.remove(a);
             }
-            current.extend(configured.difference(&last).cloned());
+            current.retain(|a| permitted(cfg, a));
+            for a in configured.difference(&last) {
+                if permitted(cfg, a) && current.len() < MOST_ITEMS {
+                    current.insert(a.clone());
+                }
+            }
             current
         }
         _ => configured.clone(),
     };
     next.retain(|a| permitted(cfg, a));
+    while next.len() > MOST_ITEMS {
+        let _ = next.pop_last();
+    }
     Ok(next)
 }
 

@@ -386,13 +386,18 @@ impl<'a> Tracker<'a> {
                     .retain(|addr, v| addr != a && !v.path.iter().any(|x| x.from == *a));
                 for (account, path) in &g.paths {
                     if path.iter().any(|h| h.from == *a) {
+                        let role = if crate::follow::has(db, account)?.unwrap_or(false) {
+                            "跟单中账号"
+                        } else {
+                            "仅观察账号"
+                        };
                         db::emit(
                             db,
                             &format!("review-public:{a}:{account}"),
                             "关联路径待复核",
                             h.time,
                             &format!(
-                                "资金来源 {a} 已触发批量转出规则。请复核仅观察账号 {account} 的路径。"
+                                "资金来源 {a} 已触发批量转出规则。请复核{role} {account} 的路径。"
                             ),
                         )?;
                     }

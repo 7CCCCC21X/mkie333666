@@ -10,6 +10,14 @@
   let busy = false;
   let again = false;
   let live = false;
+  let sessionGen = 0;
+  let actionGen = 0;
+  let controlGen = 0;
+  let confirmGen = 0;
+  let activeConfirm = null;
+  let ruleDialogGen = 0;
+  let editWindowMs = null;
+  const inFlight = new Set();
   let decisionRows = [];
   let signalRows = [];
   let alertRows = [];
@@ -156,6 +164,7 @@
     // `redirect: 'manual'` lets us distinguish proxy session expiry (`opaqueredirect`)
     // from SSH tunnel drops (`502/503/504`) and console token rejections (`401`).
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    if (controller) inFlight.add(controller);
     const timeoutId = controller ? setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS) : 0;
     const init = {
       method, cache: 'no-store', credentials: 'same-origin', redirect: 'manual',
@@ -199,6 +208,7 @@
       return data;
     } finally {
       if (timeoutId) clearTimeout(timeoutId);
+      if (controller) inFlight.delete(controller);
     }
   }
 
@@ -214,6 +224,8 @@
     else pills.push(chip('good', '未暂停开仓'));
     if (o.reorg) pills.push(chip('critical', '链重组待核对'));
     if (o.pending) pills.push(chip('warning', '有未决订单'));
+    const gaps = o.exit_gaps && typeof o.exit_gaps === 'object' ? Object.keys(o.exit_gaps).length : 0;
+    if (gaps) pills.push(chip('warning', gaps + ' 个持仓退出差额待核对'));
     const sources = o.sources || {};
     const locks = Object.keys(sources).filter((k) => k.startsWith('lock:') && sources[k] === true);
     if (locks.length) pills.push(chip('serious', locks.length + ' 个市场已冻结'));
@@ -361,7 +373,9 @@
     value('k-open', p.open + ' / ' + L.max_markets, '个');
     $('k-open-sub').textContent = '持仓成本 ' + usd(p.open_basis) + '，已平仓 ' + p.closed + ' 个';
     value('k-orders', num(m.orders, 0), '笔');
-    $('k-orders-sub').textContent = '未完成 ' + m.incomplete + '，失败 ' + m.failed;
+    $('k-orders-sub').textContent = m.pending_orders !== undefined
+      ? '未决 ' + num(m.pending_orders, 0) + '，已撤/部分 ' + num(m.cancelled_orders || 0, 0) + '，失败 ' + num(m.failed, 0)
+      : '未完成 ' + m.incomplete + '，失败 ' + m.failed;
 
     if (changed('overview-perf', perf)) {
       lastPerf = perf;
@@ -533,8 +547,9 @@
     }
     const st = L.streaks || {};
     if (st.global_losses > 0) streakParts.push('当前连亏 ' + st.global_losses + ' 期');
+    const confirmNote = L.confirmations > 1 ? '；仍需 ' + L.confirmations + ' 个账号同向确认与风控检查' : '；仍受风控与限价约束';
     const triggerCell = L.instant_follow
-      ? [chip('good', '即时跟单'), ' 一有主动买入就自动跟（已关闭 ' + num(L.window_ms / 1000, 1) + ' 秒满 ' + usd(L.trigger) + ' 门槛）']
+      ? [chip('good', '即时跟单'), ' 跳过 ' + num(L.window_ms / 1000, 1) + ' 秒满 ' + usd(L.trigger) + ' 门槛' + confirmNote]
       : '单账号 ' + num(L.window_ms / 1000, 1) + ' 秒内主动买入累计 ' + usd(L.trigger);
     const pairs = [
       o.live
@@ -593,6 +608,10 @@
     $('row-trigger').hidden = instant;
     $('row-window').hidden = instant;
   }
+  function formatWindowSec(msVal) {
+    const n = Number(msVal) || 0;
+    return n % 1000 === 0 ? String(n / 1000) : norm((n / 1000).toFixed(3));
+  }
   function openLimits() {
     if (!limitsView || !limitsView.editable) return;
     const v = limitsView;
@@ -604,7 +623,8 @@
     $('f-max-price').value = String(v.R.maxPrice !== undefined ? v.R.maxPrice : v.L.max_price);
     $('f-trigger-mode').value = v.R.instantFollow ? 'instant' : 'threshold';
     $('f-trigger').value = String(v.R.trigger !== undefined ? v.R.trigger : v.L.trigger);
-    $('f-window-sec').value = String(Math.round((v.R.windowMs !== undefined ? v.R.windowMs : v.L.window_ms) / 1000));
+    editWindowMs = v.R.windowMs !== undefined ? Number(v.R.windowMs) : Number(v.L.window_ms);
+    $('f-window-sec').value = formatWindowSec(editWindowMs);
     $('f-max-loss-streak').value = String(v.R.maxLossStreak || 0);
     $('f-wallet-loss-streak').value = String(v.R.walletLossStreak || 0);
     $('f-wallet-cooldown-mins').value = String(v.R.walletCooldownMins || 0);
@@ -627,6 +647,7 @@
   function closeLimits(focus = true) {
     $('limits-form').hidden = true;
     editBase = null;
+    editWindowMs = null;
     limitsError('');
     const show = !!(limitsView && limitsView.editable);
     $('limits-edit').hidden = !show;
@@ -657,6 +678,11 @@
       if (!ok) bad.push(f.name);
       else out[f.key] = f.count ? Number(text) : norm(text);
     }
+    if (ratio && out.ratio !== undefined && !(Number(out.ratio) > 0)) {
+      $('f-ratio').setAttribute('aria-invalid', 'true');
+      limitsError('按比例跟单时，比例必须大于 0（若要切回固定金额，请改选“每单固定金额”）');
+      return null;
+    }
     if (instant) out.instantFollow = true;
     const readDecOpt = (id, label, key, defVal) => {
       const inp = $(id);
@@ -678,12 +704,13 @@
       readDecOpt('f-trigger', '触发门槛', 'trigger', L.trigger);
       const winInp = $('f-window-sec');
       const winTxt = winInp.value.trim();
-      if (!COUNT.test(winTxt) || Number(winTxt) < 1 || Number(winTxt) >= 300) {
+      const unchangedMs = editWindowMs !== null && winTxt === formatWindowSec(editWindowMs);
+      const msVal = unchangedMs ? editWindowMs : Math.round(Number(winTxt) * 1000);
+      if (!AMOUNT.test(winTxt) || !Number.isFinite(msVal) || msVal < 1000 || msVal >= 300000) {
         winInp.setAttribute('aria-invalid', 'true');
         bad.push('触发窗口');
       } else {
         winInp.removeAttribute('aria-invalid');
-        const msVal = Number(winTxt) * 1000;
         if (editBase.windowMs !== undefined || msVal !== Number(L.window_ms)) out.windowMs = msVal;
       }
     }
@@ -711,7 +738,11 @@
   }
   async function toggleInstantFollow() {
     if (!limitsView || !limitsView.editable) return;
+    const sGen = sessionGen;
+    const aGen = actionGen;
     const base = limitsView.R;
+    const L = limitsView.L || {};
+    const isLive = limitsView.live;
     const nextOn = !base.instantFollow;
     const limits = { ...base };
     if (nextOn) limits.instantFollow = true;
@@ -720,24 +751,29 @@
     btn.disabled = true;
     try {
       const check = await api('/api/limits', 'POST', { base, limits, check: true });
+      if (sGen !== sessionGen || aGen !== actionGen) return;
       const lines = [...check.changes];
+      const conf = L.confirmations > 1 ? '（仍需 ' + L.confirmations + ' 个账号同向确认与风控检查）' : '（仍受最高买价与风控额度约束）';
       lines.push(nextOn
-        ? '开启后：目标钱包任意一笔主动买入出块即跟单，不再等待窗口内买满门槛。'
+        ? '开启后：目标钱包主动买入不再等待窗口内买满门槛' + conf + '。'
         : '关闭后：恢复按时间窗口与金额门槛触发。');
       lines.push(...check.notes.map((n) => '注意：' + n));
       const ok = await confirmed({
         title: nextOn ? '开启即时跟单？' : '关闭即时跟单？',
         text: lines.join('\n') + '\n\n保存后从下一笔决策起生效，Telegram 会收到提醒。',
         ok: nextOn ? '确认开启' : '确认关闭',
-        danger: limitsView.live && nextOn,
+        danger: isLive && nextOn,
       });
-      if (!ok) return;
-      renderOverview(await api('/api/limits', 'POST', { base, limits }));
+      if (!ok || sGen !== sessionGen || aGen !== actionGen) return;
+      const updated = await api('/api/limits', 'POST', { base, limits });
+      if (sGen !== sessionGen) return;
+      controlGen += 1;
+      renderOverview(updated);
       flash(nextOn ? '已开启即时跟单，下一笔决策起生效' : '已关闭即时跟单，恢复门槛触发', 'ok');
       refresh();
     } catch (err) {
       if (err instanceof AuthError) return logout('令牌已失效，请重新输入');
-      flash(err.message, 'bad');
+      if (sGen === sessionGen && aGen === actionGen) flash(err.message, 'bad');
     } finally {
       btn.disabled = false;
     }
@@ -747,13 +783,17 @@
     if (!editBase) return;
     const limits = readLimits();
     if (!limits) return;
+    const sGen = sessionGen;
+    const aGen = actionGen;
     const base = editBase;
+    const isLive = !!(limitsView && limitsView.live);
     const button = $('limits-save');
     button.disabled = true;
     limitsError('');
     try {
       // The server checks and lists the change without saving it.
       const check = await api('/api/limits', 'POST', { base, limits, check: true });
+      if (sGen !== sessionGen || aGen !== actionGen) return;
       const lines = [...check.changes];
       if (check.preview) {
         const pv = check.preview;
@@ -768,16 +808,19 @@
         title: '修改风控？',
         text: lines.join('\n') + '\n\n保存后从机器人的下一笔决策起生效，Telegram 会收到提醒。',
         ok: '确认修改',
-        danger: limitsView.live && check.raises,
+        danger: isLive && check.raises,
       });
-      if (!ok) return;
-      renderOverview(await api('/api/limits', 'POST', { base, limits }));
+      if (!ok || sGen !== sessionGen || aGen !== actionGen) return;
+      const updated = await api('/api/limits', 'POST', { base, limits });
+      if (sGen !== sessionGen) return;
+      controlGen += 1;
+      renderOverview(updated);
       closeLimits();
       flash('风控已修改，下一笔决策起生效', 'ok');
       refresh();
     } catch (err) {
       if (err instanceof AuthError) return logout('令牌已失效，请重新输入');
-      limitsError(err.message);
+      if (sGen === sessionGen && aGen === actionGen) limitsError(err.message);
     } finally {
       button.disabled = false;
     }
@@ -850,6 +893,11 @@
   }
   function positionState(p) {
     if (p.locked) return chip('serious', '已冻结');
+    if (p.exit_gap && p.open) {
+      return h('span', null,
+        chip('warning', '待核对退出差额 ' + num(p.exit_gap.gap_qty, 4) + ' 份'),
+        h('span', { class: 'muted small', text: '（理想 ' + num(p.exit_gap.ideal_qty, 4) + '）' }));
+    }
     if (p.open) return '持有';
     if (p.winner) return '已结算，' + (DIR[p.winner] || p.winner) + '方胜';
     return '已平仓';
@@ -1090,12 +1138,19 @@
     if (a.wallet_losses > 0) parts.push(chip('serious', '连亏 ' + num(a.wallet_losses, 0) + ' 期'));
     const lossMeta = [];
     const dl = Number(a.wallet_daily_loss || 0);
+    const openRisk = Number(a.wallet_open_risk || 0);
     if (a.rule && a.rule.dailyLoss !== undefined && a.rule.dailyLoss !== null) {
-      lossMeta.push('今日已亏 ' + usd(dl) + ' / ' + usd(a.rule.dailyLoss) + '（剩 ' + usd(a.wallet_remaining_loss ?? Math.max(0, Number(a.rule.dailyLoss) - dl)) + '）');
+      const riskPart = openRisk > 0 ? ' + 在途/持仓 ' + usd(openRisk) : '';
+      lossMeta.push('今日已亏 ' + usd(dl) + riskPart + ' / ' + usd(a.rule.dailyLoss) + '（剩 ' + usd(a.wallet_remaining_loss ?? Math.max(0, Number(a.rule.dailyLoss) - dl - openRisk)) + '）');
     } else if (dl > 0) {
       lossMeta.push('今日已亏 ' + usd(dl));
     }
-    if (a.rule_text) lossMeta.push(a.rule_text);
+    if (a.rule_text) {
+      const effFixed = a.effective_rule && a.effective_rule.fixed;
+      const capped = a.rule && a.rule.fixed !== undefined && a.rule.fixed !== null
+        && effFixed !== undefined && effFixed !== null && norm(effFixed) !== norm(a.rule.fixed);
+      lossMeta.push(a.rule_text + (capped ? '（受全局单笔上限限制，实际每单 ' + usd(effFixed) + '）' : ''));
+    }
     if (lossMeta.length) parts.push(h('span', { class: 'small', text: lossMeta.join(' · ') }));
     if (!parts.length) return h('span', { class: 'muted', text: '沿用全局' });
     return h('span', null, ...parts.flatMap((el, idx) => (idx ? [' ', el] : [el])));
@@ -1255,7 +1310,9 @@
   async function saveFollow(items, report = (text) => flash(text, 'bad'), opts = {}) {
     const { baseRevision = null, stillValid = () => true } = opts;
     const session = token;
-    const valid = () => !!token && token === session && stillValid();
+    const sGen = sessionGen;
+    const aGen = actionGen;
+    const valid = () => !!token && token === session && sGen === sessionGen && aGen === actionGen && stillValid();
     try {
       const plan = await api('/api/follow', 'POST', { items, check: true });
       if (!valid()) return false;
@@ -1303,7 +1360,7 @@
         return false;
       }
       const view = await api('/api/follow', 'POST', { items, revision: plan.revision });
-      if (!token || token !== session) return false;
+      if (!token || token !== session || sGen !== sessionGen) return false;
       drawn.delete('watch');
       if (tab === 'watch') renderWatch(view);
       const done = view.changes || [];
@@ -1332,6 +1389,7 @@
     if (!watchView || !editable()) return;
     const acc = (watchView.accounts || []).find((a) => a.address === addr);
     if (!acc) return;
+    ruleDialogGen += 1;
     ruleWallet = addr;
     ruleRevision = watchView.wallet_rules_revision || null;
     const r = acc.rule || {};
@@ -1343,6 +1401,8 @@
     $('wr-loss-streak').value = r.lossStreak !== undefined && r.lossStreak !== null ? String(r.lossStreak) : '';
     $('wr-cooldown-mins').value = r.cooldownMins !== undefined && r.cooldownMins !== null ? String(r.cooldownMins) : '';
     ruleError('');
+    $('rule-save').disabled = false;
+    $('rule-clear').disabled = false;
     $('rule-dialog').showModal();
     $('wr-fixed').focus();
   }
@@ -1350,33 +1410,58 @@
     if (!ruleWallet) return;
     const wallet = ruleWallet;
     const revision = ruleRevision || (watchView && watchView.wallet_rules_revision) || '';
+    const gen = ruleDialogGen;
+    const sGen = sessionGen;
     $('rule-save').disabled = true;
     $('rule-clear').disabled = true;
     ruleError('');
     try {
       const view = await api('/api/wallet-rule', 'POST', { wallet, rule, revision });
-      $('rule-dialog').close();
-      ruleWallet = null;
-      ruleRevision = null;
+      if (sGen !== sessionGen) return;
       drawn.delete('watch');
       if (tab === 'watch') renderWatch(view);
+      if (gen === ruleDialogGen) {
+        $('rule-dialog').close();
+        ruleWallet = null;
+        ruleRevision = null;
+      }
       flash(rule ? '单钱包独立风控已保存' : '已恢复该钱包为全局风控', 'ok');
       refresh();
     } catch (err) {
       if (err instanceof AuthError) return logout('令牌已失效，请重新输入');
-      ruleError(err.message);
-      if (err.message && err.message.includes('其他窗口或设备修改')) refresh();
+      if (sGen === sessionGen && gen === ruleDialogGen) {
+        ruleError(err.message);
+        if (err.message && err.message.includes('其他窗口或设备修改')) refresh();
+      }
     } finally {
-      $('rule-save').disabled = false;
-      $('rule-clear').disabled = false;
+      if (sGen === sessionGen && gen === ruleDialogGen) {
+        $('rule-save').disabled = false;
+        $('rule-clear').disabled = false;
+      }
     }
   }
   $('rule-cancel').addEventListener('click', () => {
+    ruleDialogGen += 1;
     ruleWallet = null;
     ruleRevision = null;
     $('rule-dialog').close();
   });
-  $('rule-clear').addEventListener('click', () => submitWalletRule(null));
+  $('rule-clear').addEventListener('click', async () => {
+    if (!ruleWallet) return;
+    const acc = watchView && (watchView.accounts || []).find((a) => a.address === ruleWallet);
+    if (acc && acc.rule) {
+      const gen = ruleDialogGen;
+      const sGen = sessionGen;
+      const ok = await confirmed({
+        title: '清除单钱包独立风控？',
+        text: '将移除 ' + (acc.name || short(ruleWallet)) + ' 的独立规则（' + (acc.rule_text || '独立限制') + '），恢复沿用全局风控。\n若此前设定了更严格的单笔金额、最高买价或单钱包日亏损上限，清除后将按全局上限生效。',
+        ok: '确认恢复全局',
+        danger: !!(watchView && watchView.live),
+      });
+      if (!ok || sGen !== sessionGen || gen !== ruleDialogGen) return;
+    }
+    submitWalletRule(null);
+  });
   $('rule-form').addEventListener('submit', (e) => {
     e.preventDefault();
     const rule = {};
@@ -1854,12 +1939,25 @@
     }
     busy = true;
     const current = tab;
+    const sGen = sessionGen;
+    const cGen = controlGen;
     try {
       const view = VIEWS[current];
       const path = view && (typeof view[0] === 'function' ? view[0]() : view[0]);
       const reqs = [api('/api/overview'), view ? api(path) : null];
       if (current === 'review') reqs.push(api('/api/quality'));
       const [o, data, quality] = await Promise.all(reqs);
+      if (sGen !== sessionGen) {
+        busy = false;
+        return;
+      }
+      if (cGen !== controlGen) {
+        // A control or risk change committed while this poll was in flight; re-poll instead of drawing stale data.
+        busy = false;
+        again = false;
+        refresh();
+        return;
+      }
       failStreak = 0;
       renderOverview(o);
       if (view && current === tab && changed(current, data)) view[1](data);
@@ -1867,6 +1965,10 @@
       setStale(null);
       $('updated').textContent = '更新于 ' + clockFmt.format(new Date());
     } catch (e) {
+      if (sGen !== sessionGen) {
+        busy = false;
+        return;
+      }
       if (e instanceof AuthError) {
         busy = false;
         logout('令牌已失效，请重新输入');
@@ -1948,8 +2050,21 @@
   });
 
   // ---------- controls ----------
-  function confirmed(action) {
+  // Exclusive confirmation dialog: opening a new confirmation immediately cancels any
+  // prior unresolved confirmation so a single click can never execute two actions (R03/UX-01).
+  function cancelPendingConfirm() {
+    if (activeConfirm) {
+      const cancel = activeConfirm;
+      activeConfirm = null;
+      cancel(false);
+    }
     const d = $('confirm');
+    if (d && d.open) d.close('cancel');
+  }
+  function confirmed(action) {
+    cancelPendingConfirm();
+    const d = $('confirm');
+    const gen = ++confirmGen;
     $('confirm-title').textContent = action.title;
     $('confirm-text').textContent = action.text;
     const ok = $('confirm-ok');
@@ -1957,7 +2072,17 @@
     ok.className = action.danger ? 'danger-confirm' : 'primary';
     d.returnValue = '';
     return new Promise((resolve) => {
-      d.addEventListener('close', () => resolve(d.returnValue === 'ok'), { once: true });
+      let settled = false;
+      const onClose = () => finish(gen === confirmGen && d.returnValue === 'ok');
+      const finish = (val) => {
+        if (settled) return;
+        settled = true;
+        d.removeEventListener('close', onClose);
+        if (activeConfirm === finish) activeConfirm = null;
+        resolve(val);
+      };
+      activeConfirm = finish;
+      d.addEventListener('close', onClose);
       d.showModal();
       $('confirm-cancel').focus();
     });
@@ -1984,15 +2109,21 @@
     };
   }
   async function act(name) {
+    const sGen = sessionGen;
+    const aGen = ++actionGen;
     const action = actions(live)[name];
     if (!(await confirmed(action))) return;
+    if (sGen !== sessionGen || aGen !== actionGen) return;
     try {
-      renderOverview(await api('/api/control/' + name, 'POST'));
+      const res = await api('/api/control/' + name, 'POST');
+      if (sGen !== sessionGen) return;
+      controlGen += 1;
+      if (res && res.portfolio) renderOverview(res);
       flash(action.done, 'ok');
       refresh();
     } catch (e) {
       if (e instanceof AuthError) return logout('令牌已失效，请重新输入');
-      flash(e.message, 'bad');
+      if (sGen === sessionGen) flash(e.message, 'bad');
     }
   }
   for (const name of ['pause', 'emergency', 'resume']) {
@@ -2008,6 +2139,15 @@
     $('token').focus();
   }
   function logout(message) {
+    sessionGen += 1;
+    actionGen += 1;
+    controlGen += 1;
+    confirmGen += 1;
+    ruleDialogGen += 1;
+    for (const c of [...inFlight]) {
+      try { c.abort(); } catch (_) {}
+    }
+    inFlight.clear();
     token = null;
     sessionStorage.removeItem(KEY);
     clearTimeout(timer);
@@ -2018,11 +2158,12 @@
     drawn.clear();
     closeImport(true);
     editBase = null;
+    editWindowMs = null;
     limitsView = null;
     $('limits-form').hidden = true;
     $('limits-error').textContent = '';
     $('limits-error').hidden = true;
-    if ($('confirm').open) $('confirm').close('cancel');
+    cancelPendingConfirm();
     ruleWallet = null;
     ruleRevision = null;
     if ($('rule-dialog').open) $('rule-dialog').close();

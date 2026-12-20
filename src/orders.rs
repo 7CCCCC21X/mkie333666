@@ -153,6 +153,85 @@ pub struct Position {
     #[serde(default)]
     pub leg_proceeds: Amount,
 }
+impl Position {
+    /// Worst-case remaining round loss exposure for this open position: total cost of the
+    /// active direction leg minus net proceeds already recovered from partial exits.
+    /// Falls back to `basis` on pre-upgrade rows that lack `leg_cost`.
+    pub fn worst_round_loss(&self) -> Amount {
+        let cost = if self.leg_cost > ZERO {
+            self.leg_cost
+        } else {
+            self.basis
+        };
+        cost.saturating_sub(self.leg_proceeds)
+    }
+}
+
+/// Allocates a strictly monotonic per-market intent attempt sequence inside the current write
+/// transaction so a zero-fill terminal order (`Cancelled`/`Failed`) never blocks a subsequent
+/// independent exit or entry signal on `intents.id = cluster:{market}:{seq}`.
+pub fn next_attempt_seq(c: &Connection, market: &str, pos_seq: u32) -> Result<u32> {
+    let key = format!("intent_seq:{market}");
+    let stored = db::get::<u32>(c, &key)?.unwrap_or(0);
+    let mut floor = stored.max(pos_seq);
+    // Backfill from existing intents rows on upgraded ledgers that predate `intent_seq:*`.
+    if stored == 0 {
+        let prefix = format!("cluster:{market}:");
+        let mut q = c.prepare_cached("SELECT id FROM intents WHERE market=?")?;
+        for row in q.query_map([market], |r| r.get::<_, String>(0))? {
+            let id = row?;
+            if let Some(tail) = id.strip_prefix(&prefix)
+                && let Ok(n) = tail.parse::<u32>()
+            {
+                floor = floor.max(n);
+            }
+        }
+    }
+    floor.checked_add(1).context("订单尝试序号溢出")
+}
+
+/// Reconstructs `(leg_cost, leg_proceeds)` for the active direction leg of a pre-upgrade
+/// `Position` whose `leg_cost` was zero-initialized by serde after upgrading mid-round.
+fn reconstruct_leg_totals(
+    c: &Connection,
+    market: &str,
+    leader: &str,
+    dir: Direction,
+) -> Result<Option<(Amount, Amount)>> {
+    let mut q = c.prepare_cached("SELECT data FROM intents WHERE market=? ORDER BY rowid ASC")?;
+    let mut leg_cost = ZERO;
+    let mut leg_proceeds = ZERO;
+    let mut saw_buy = false;
+    for row in q.query_map([market], |r| r.get::<_, String>(0))? {
+        let i: Intent = serde_json::from_str(&row?)?;
+        if i.filled.qty == ZERO || i.leader != leader || i.dir != dir {
+            continue;
+        }
+        match i.side {
+            Side::Buy => {
+                // Start a fresh leg if a prior BUY had already been followed by a SELL on this leg.
+                if saw_buy && leg_proceeds > ZERO {
+                    leg_cost = ZERO;
+                    leg_proceeds = ZERO;
+                }
+                let spent = if i.fee_in_cash {
+                    i.filled.cash.plus(i.filled.fee_asset)?
+                } else {
+                    i.filled.cash
+                };
+                leg_cost = leg_cost.plus(spent)?;
+                saw_buy = true;
+            }
+            Side::Sell if saw_buy => {
+                let net = i.filled.cash.saturating_sub(i.filled.fee_asset);
+                leg_proceeds = leg_proceeds.plus(net)?;
+            }
+            Side::Sell => {}
+        }
+    }
+    Ok((saw_buy && leg_cost > ZERO).then_some((leg_cost, leg_proceeds)))
+}
+
 /// Live execution wallet's last confirmed on-chain USDT balance, if known.
 pub fn live_cash(c: &Connection) -> Result<Option<Amount>> {
     Ok(db::get::<serde_json::Value>(c, "execution_cash")?
@@ -242,11 +321,15 @@ pub fn reconcile_unredeemed(
     Ok(())
 }
 
-/// Sums USDT capital reserved by unresolved (`PENDING` / `UNKNOWN`) BUY intents so concurrent
-/// triggers across targets or markets can never over-commit cash, market caps, or loss limits.
-pub fn pending_buy_exposure(c: &Connection) -> Result<(Amount, BTreeMap<String, Amount>)> {
+/// Aggregated unresolved BUY exposure: `(global_total, by_market, by_wallet)`.
+pub type PendingBuyExposure = (Amount, BTreeMap<String, Amount>, BTreeMap<String, Amount>);
+
+/// Sums USDT capital reserved by unresolved (`PENDING` / `UNKNOWN`) BUY intents globally,
+/// per market, and per target wallet so concurrent entries never breach global or wallet caps.
+pub fn pending_buy_exposure_all(c: &Connection) -> Result<PendingBuyExposure> {
     let mut total = ZERO;
     let mut by_market: BTreeMap<String, Amount> = BTreeMap::new();
+    let mut by_wallet: BTreeMap<String, Amount> = BTreeMap::new();
     let mut q =
         c.prepare_cached("SELECT data FROM intents WHERE status IN ('UNKNOWN','PENDING')")?;
     for row in q.query_map([], |r| r.get::<_, String>(0))? {
@@ -268,9 +351,18 @@ pub fn pending_buy_exposure(c: &Connection) -> Result<(Amount, BTreeMap<String, 
                 total = total.plus(rem)?;
                 let entry = by_market.entry(i.market).or_insert(ZERO);
                 *entry = entry.plus(rem)?;
+                let wentry = by_wallet.entry(i.leader).or_insert(ZERO);
+                *wentry = wentry.plus(rem)?;
             }
         }
     }
+    Ok((total, by_market, by_wallet))
+}
+
+/// Sums USDT capital reserved by unresolved (`PENDING` / `UNKNOWN`) BUY intents globally
+/// and per market.
+pub fn pending_buy_exposure(c: &Connection) -> Result<(Amount, BTreeMap<String, Amount>)> {
+    let (total, by_market, _) = pending_buy_exposure_all(c)?;
     Ok((total, by_market))
 }
 
@@ -318,6 +410,20 @@ impl Portfolio {
         }
         Ok(p)
     }
+    /// Keep at most this many most-recently-closed (`qty == ZERO`) markets inline inside the
+    /// hot `portfolio` JSON blob; older closed markets spill to per-market `closed_pos:{id}` keys
+    /// so `Portfolio::load` and `Portfolio::save` stay O(1) even after tens of thousands of rounds (R21).
+    pub const RECENT_CLOSED_INLINE: usize = 8;
+
+    /// Looks up a market's position in O(1), checking the hot inline map first and falling back
+    /// to archived `closed_pos:{id}` if that closed market was spilled out of `portfolio`.
+    pub fn position_in(&self, c: &Connection, id: &str) -> Result<Option<Position>> {
+        if let Some(p) = self.positions.get(id) {
+            return Ok(Some(p.clone()));
+        }
+        db::get::<Position>(c, &format!("closed_pos:{id}"))
+    }
+
     pub fn summary_for(&self, live: bool) -> String {
         let label = if live { "钱包余额" } else { "策略现金" };
         let mut text = format!("{label} {} U，今日已实现亏损 {} U", self.cash, self.loss);
@@ -336,8 +442,40 @@ impl Portfolio {
     }
     pub fn save(&self, c: &Connection) -> Result<()> {
         let live = self.live || db::flag(c, "live")?;
-        db::put(c, "portfolio", self)?;
-        db::put(c, "portfolio_summary", &self.summary_for(live))
+        let mut closed_ids: Vec<&str> = self
+            .positions
+            .iter()
+            .filter(|(_, p)| p.qty == ZERO)
+            .map(|(id, _)| id.as_str())
+            .collect();
+        if closed_ids.len() <= Self::RECENT_CLOSED_INLINE {
+            db::put(c, "portfolio", self)?;
+            return db::put(c, "portfolio_summary", &self.summary_for(live));
+        }
+        // Keep newest closed market IDs inline (numeric market IDs grow with time);
+        // spill all older closed entries into individual `closed_pos:{id}` keys.
+        closed_ids.sort_by(|a, b| (b.len(), *b).cmp(&(a.len(), *a)));
+        let keep_closed: std::collections::HashSet<&str> = closed_ids
+            .iter()
+            .take(Self::RECENT_CLOSED_INLINE)
+            .copied()
+            .collect();
+        let mut compact = Self {
+            cash: self.cash,
+            loss: self.loss,
+            day: self.day,
+            positions: BTreeMap::new(),
+            live: self.live,
+        };
+        for (id, pos) in &self.positions {
+            if pos.qty > ZERO || keep_closed.contains(id.as_str()) {
+                compact.positions.insert(id.clone(), pos.clone());
+            } else {
+                db::put(c, &format!("closed_pos:{id}"), pos)?;
+            }
+        }
+        db::put(c, "portfolio", &compact)?;
+        db::put(c, "portfolio_summary", &compact.summary_for(live))
     }
     /// Like `check_open`, also accounting for USDT and market slots already reserved by
     /// `PENDING`/`UNKNOWN` BUY intents in `c` so concurrent entries never exceed limits.
@@ -361,11 +499,13 @@ impl Portfolio {
         extra_fee: Amount,
     ) -> Result<Option<(&'static str, String)>> {
         let (pending_total, pending_by_market) = pending_buy_exposure(c)?;
+        let prior_spent = self.position_in(c, id)?.map_or(ZERO, |p| p.spent);
         self.check_open_reserved(
             risk,
             id,
             budget,
             extra_fee,
+            prior_spent,
             pending_total,
             &pending_by_market,
         )
@@ -378,14 +518,17 @@ impl Portfolio {
         id: &str,
         budget: Amount,
     ) -> Result<Option<(&'static str, String)>> {
-        self.check_open_reserved(risk, id, budget, ZERO, ZERO, &BTreeMap::new())
+        let prior_spent = self.positions.get(id).map_or(ZERO, |p| p.spent);
+        self.check_open_reserved(risk, id, budget, ZERO, prior_spent, ZERO, &BTreeMap::new())
     }
+    #[allow(clippy::too_many_arguments)]
     fn check_open_reserved(
         &self,
         risk: &Risk,
         id: &str,
         budget: Amount,
         extra_fee: Amount,
+        prior_spent: Amount,
         pending_total: Amount,
         pending_by_market: &BTreeMap<String, Amount>,
     ) -> Result<Option<(&'static str, String)>> {
@@ -426,11 +569,7 @@ impl Portfolio {
                 ),
             )));
         }
-        let spent = self
-            .positions
-            .get(id)
-            .map_or(ZERO, |p| p.spent)
-            .plus(pending_by_market.get(id).copied().unwrap_or(ZERO))?;
+        let spent = prior_spent.plus(pending_by_market.get(id).copied().unwrap_or(ZERO))?;
         if spent.plus(total_cost)? > risk.max_market {
             return Ok(Some((
                 "单场累计已满",
@@ -613,6 +752,14 @@ impl Intent {
         {
             return Ok(false);
         }
+        // Source idempotency guard: the same fill source must never reserve two attempts
+        // even when monotonic attempt sequence numbers advance across terminal failures.
+        let dup_source: bool = c
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM intents WHERE market=?1 AND source=?2)")?
+            .query_row(params![self.market, self.source], |r| r.get(0))?;
+        if dup_source {
+            return Ok(false);
+        }
         let inserted = c
             .prepare_cached("INSERT INTO intents VALUES (?,?,?,?,?,?) ON CONFLICT DO NOTHING")?
             .execute(params![
@@ -623,6 +770,13 @@ impl Intent {
                 self.source,
                 serde_json::to_string(self)?
             ])?;
+        if inserted == 1 {
+            let seq_key = format!("intent_seq:{}", self.market);
+            let prev = db::get::<u32>(c, &seq_key)?.unwrap_or(0);
+            if self.seq > prev {
+                db::put(c, &seq_key, &self.seq)?;
+            }
+        }
         Ok(inserted == 1)
     }
     pub fn by_hash(c: &Connection, hash: &str) -> Result<Option<Self>> {
@@ -738,6 +892,16 @@ pub fn reconcile(
                 } else {
                     ZERO
                 };
+                if !portfolio.positions.contains_key(&intent.market)
+                    && let Some(archived) =
+                        db::get::<Position>(c, &format!("closed_pos:{}", intent.market))?
+                {
+                    portfolio.positions.insert(intent.market.clone(), archived);
+                    c.execute(
+                        "DELETE FROM kv WHERE key=?",
+                        [format!("closed_pos:{}", intent.market)],
+                    )?;
+                }
                 let p = portfolio
                     .positions
                     .entry(intent.market.clone())
@@ -814,7 +978,14 @@ pub fn reconcile(
                 );
                 let cost = p.basis.ratio(delta, p.qty)?;
                 if p.leg_cost == ZERO {
-                    p.leg_cost = p.basis;
+                    if let Some((rcost, rproc)) =
+                        reconstruct_leg_totals(c, &intent.market, &p.leader, p.dir)?
+                    {
+                        p.leg_cost = rcost;
+                        p.leg_proceeds = rproc;
+                    } else {
+                        p.leg_cost = p.basis;
+                    }
                 }
                 p.leg_proceeds = p.leg_proceeds.plus(net)?;
                 p.qty = p.qty.minus(delta)?;
@@ -848,16 +1019,33 @@ pub fn reconcile(
         portfolio.write_off_leftover(&intent.market)?;
         if let Some(pos) = portfolio.positions.get_mut(&intent.market)
             && pos.qty == ZERO
-            && pos.leg_cost > ZERO
         {
-            closed_round = Some((pos.leader.clone(), pos.leg_cost, pos.leg_proceeds));
-            pos.leg_cost = ZERO;
-            pos.leg_proceeds = ZERO;
+            if pos.leg_cost > ZERO {
+                closed_round = Some((pos.leader.clone(), pos.leg_cost, pos.leg_proceeds));
+                pos.leg_cost = ZERO;
+                pos.leg_proceeds = ZERO;
+            }
+            c.execute(
+                "DELETE FROM kv WHERE key IN (?1,?2)",
+                params![
+                    format!("exit_gap:{}", intent.market),
+                    format!("ideal_goal:{}:{}", intent.market, intent.dir)
+                ],
+            )?;
         }
     }
     if intent.side == Side::Buy && delta > ZERO {
-        let key = format!("goal:{}:{}", intent.market, intent.dir);
-        db::put(c, &key, &portfolio.positions[&intent.market].qty)?;
+        let qty = portfolio.positions[&intent.market].qty;
+        db::put(c, &format!("goal:{}:{}", intent.market, intent.dir), &qty)?;
+        db::put(
+            c,
+            &format!("ideal_goal:{}:{}", intent.market, intent.dir),
+            &qty,
+        )?;
+        c.execute(
+            "DELETE FROM kv WHERE key=?",
+            [format!("exit_gap:{}", intent.market)],
+        )?;
     }
     portfolio.save(c)?;
     if r.qty > ZERO {
@@ -922,12 +1110,16 @@ pub fn settle(
         let paid = if pos.dir == winner { pos.qty } else { ZERO };
         let basis = pos.basis;
         let leader = pos.leader.clone();
-        let round_cost = if pos.leg_cost > ZERO {
-            pos.leg_cost
+        let (round_cost, round_proceeds) = if pos.leg_cost > ZERO {
+            (pos.leg_cost, pos.leg_proceeds)
+        } else if pos.sold
+            && let Some((rcost, rproc)) = reconstruct_leg_totals(c, &m.id, &leader, pos.dir)?
+        {
+            (rcost, rproc)
         } else {
-            basis
+            (basis, pos.leg_proceeds)
         };
-        let round_credit = pos.leg_proceeds.plus(paid)?;
+        let round_credit = round_proceeds.plus(paid)?;
         pos.qty = ZERO;
         pos.basis = ZERO;
         pos.leg_cost = ZERO;
@@ -961,6 +1153,14 @@ pub fn settle(
             settled_outcome = Some((leader, round_cost, round_credit));
         }
     }
+    c.execute(
+        "DELETE FROM kv WHERE key IN (?1,?2,?3)",
+        params![
+            format!("exit_gap:{}", m.id),
+            format!("ideal_goal:{}:U", m.id),
+            format!("ideal_goal:{}:D", m.id)
+        ],
+    )?;
     if let Some((leader, cost, credit)) = settled_outcome {
         crate::risk::record_round_result(c, cfg, &leader, cost, credit, time)?;
     }
@@ -974,4 +1174,42 @@ pub fn settle(
         "settled",
         json!({"market":m.id,"winner":winner,"reported":now()}),
     )
+}
+
+/// Total number of closed markets (`qty == ZERO`), counting both inline entries in `portfolio`
+/// and archived `closed_pos:{market}` rows in `kv`.
+pub fn closed_positions_count(c: &Connection, inline_closed: usize) -> Result<usize> {
+    let archived: i64 = c
+        .prepare_cached("SELECT count(*) FROM kv WHERE key>'closed_pos:' AND key<'closed_pos;'")?
+        .query_row([], |r| r.get(0))?;
+    Ok(inline_closed.saturating_add(archived.max(0) as usize))
+}
+
+/// Fetches up to `limit` newest archived closed positions (`closed_pos:{market}`), skipping any
+/// market IDs already present in `skip`. Scans keys only first, then deserializes at most `limit` rows.
+pub fn recent_archived_closed(
+    c: &Connection,
+    skip: &std::collections::HashSet<String>,
+    limit: usize,
+) -> Result<Vec<(String, Position)>> {
+    if limit == 0 {
+        return Ok(vec![]);
+    }
+    let mut q = c.prepare_cached(
+        "SELECT substr(key,12) FROM kv WHERE key>'closed_pos:' AND key<'closed_pos;'",
+    )?;
+    let mut ids: Vec<String> = q
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|id| !skip.contains(id))
+        .collect();
+    ids.sort_by(|a, b| (b.len(), b.as_str()).cmp(&(a.len(), a.as_str())));
+    let mut out = Vec::with_capacity(limit.min(ids.len()));
+    for id in ids.into_iter().take(limit) {
+        if let Some(pos) = db::get::<Position>(c, &format!("closed_pos:{id}"))? {
+            out.push((id, pos));
+        }
+    }
+    Ok(out)
 }

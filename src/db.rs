@@ -45,6 +45,18 @@ pub fn open(path: impl AsRef<Path>) -> Result<Connection> {
     }
     Ok(con)
 }
+/// Opens an existing ledger strictly read-only without running DDL migrations or acquiring write
+/// locks, suitable for preflight inspection (`live-check`) alongside a running daemon (OPS-02).
+pub fn open_readonly(path: impl AsRef<Path>) -> Result<Connection> {
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let con = Connection::open_with_flags(path.as_ref(), flags)?;
+    con.busy_timeout(Duration::from_secs(5))?;
+    con.pragma_update(None, "query_only", true)?;
+    let version: i64 = con.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    ensure!(version <= 1, "数据库来自更新版本，请先备份并检查迁移");
+    Ok(con)
+}
 /// A new ledger is readable by its owner only, and SQLite gives its `-wal` and `-shm`
 /// files the same mode. An existing file keeps its mode.
 fn create_private(path: &Path) -> Result<()> {
@@ -270,7 +282,17 @@ pub fn metrics(db: &Connection, synthetic: bool) -> Result<Value> {
         v.sort_unstable();
         Some([50, 95, 99].map(|p| v[(p * v.len()).div_ceil(100) - 1]))
     }
-    let (total,failed,incomplete):(i64,i64,i64)=db.query_row("SELECT count(*),count(*) FILTER(WHERE status='FAILED'),count(*) FILTER(WHERE status!='FILLED') FROM intents",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    let (total, failed, incomplete, pending_orders, cancelled_orders): (i64, i64, i64, i64, i64) =
+        db.query_row(
+            "SELECT count(*),
+                    count(*) FILTER(WHERE status='FAILED'),
+                    count(*) FILTER(WHERE status!='FILLED'),
+                    count(*) FILTER(WHERE status IN ('PENDING','UNKNOWN')),
+                    count(*) FILTER(WHERE status IN ('CANCELLED','PARTIAL_CANCELLED'))
+             FROM intents",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
     let live = flag(db, "live")?;
     let submission = if live {
         "venue_submit_us"
@@ -282,9 +304,21 @@ pub fn metrics(db: &Connection, synthetic: bool) -> Result<Value> {
     } else {
         "paper_confirmation_us"
     };
-    Ok(
-        json!({"samples":decisions.len(),"percentiles":[50,95,99],"source_seconds_upper":percentile(lag),"decision_us":percentile(decisions),(submission):percentile(submit),(fill):percentile(confirm),"reasons":counts,"orders":total,"incomplete":incomplete,"failed":failed,"failure_rate_ppm":(failed*1_000_000).checked_div(total)}),
-    )
+    Ok(json!({
+        "samples": decisions.len(),
+        "percentiles": [50, 95, 99],
+        "source_seconds_upper": percentile(lag),
+        "decision_us": percentile(decisions),
+        (submission): percentile(submit),
+        (fill): percentile(confirm),
+        "reasons": counts,
+        "orders": total,
+        "incomplete": incomplete,
+        "pending_orders": pending_orders,
+        "cancelled_orders": cancelled_orders,
+        "failed": failed,
+        "failure_rate_ppm": (failed * 1_000_000).checked_div(total)
+    }))
 }
 
 /// A dedicated writer keeps SQLite/fsync off asynchronous network tasks. The reply only

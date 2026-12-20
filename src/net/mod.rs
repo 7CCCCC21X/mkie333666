@@ -91,11 +91,20 @@ impl WsNode {
 /// fastest node wins without splitting bursts, shares pushed block headers across all nodes,
 /// tracks per-node seen logs, and triggers forced reconnects whenever confirmed `eth_getLogs`
 /// catches a fill that an active session silently missed.
+struct InflightHead {
+    seq: u64,
+    tx: tokio::sync::broadcast::Sender<std::result::Result<chain::Announced, String>>,
+    waiters: usize,
+    cancel: Arc<Notify>,
+}
+
 struct WsHub {
     nodes: Mutex<Vec<WsNode>>,
     dispatched: Mutex<BoundedSet>,
     heads: Mutex<chain::Heads>,
     head_notify: Notify,
+    inflight_seq: std::sync::atomic::AtomicU64,
+    inflight_heads: Mutex<std::collections::HashMap<u64, InflightHead>>,
 }
 impl WsHub {
     fn new(count: usize) -> Self {
@@ -106,6 +115,103 @@ impl WsHub {
             dispatched: Mutex::new(BoundedSet::default()),
             heads: Mutex::new(chain::Heads::default()),
             head_notify: Notify::new(),
+            inflight_seq: std::sync::atomic::AtomicU64::new(1),
+            inflight_heads: Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+    /// Coalesces concurrent HTTPS `announced(n)` header fetches across racing BSC WS nodes
+    /// into a single in-flight RPC call per block height (R17/NET-05), and cancels the shared
+    /// HTTPS retry loop immediately once all waiters complete (e.g., when a WS `newHeads`
+    /// push wins the race).
+    pub(super) async fn announced_singleflight(
+        self: &Arc<Self>,
+        http: &ReadClients,
+        n: u64,
+    ) -> Result<chain::Announced> {
+        struct WaitGuard {
+            hub: Arc<WsHub>,
+            n: u64,
+            seq: u64,
+        }
+        impl Drop for WaitGuard {
+            fn drop(&mut self) {
+                let mut map = self
+                    .hub
+                    .inflight_heads
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(entry) = map.get_mut(&self.n)
+                    && entry.seq == self.seq
+                {
+                    entry.waiters = entry.waiters.saturating_sub(1);
+                    if entry.waiters == 0
+                        && let Some(done) = map.remove(&self.n)
+                    {
+                        done.cancel.notify_one();
+                    }
+                }
+            }
+        }
+        let (mut rx, seq) = {
+            let mut map = self
+                .inflight_heads
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = map.get_mut(&n) {
+                entry.waiters += 1;
+                (entry.tx.subscribe(), entry.seq)
+            } else {
+                let seq = self
+                    .inflight_seq
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let (tx, rx) = tokio::sync::broadcast::channel(1);
+                let cancel = Arc::new(Notify::new());
+                map.insert(
+                    n,
+                    InflightHead {
+                        seq,
+                        tx: tx.clone(),
+                        waiters: 1,
+                        cancel: cancel.clone(),
+                    },
+                );
+                let hub = Arc::clone(self);
+                let http = http.clone();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        res = http.announced(n) => {
+                            let msg = match res {
+                                Ok(block) => {
+                                    hub.keep_head(block.clone());
+                                    Ok(block)
+                                }
+                                Err(e) => Err(format!("{e:#}")),
+                            };
+                            let mut map = hub
+                                .inflight_heads
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner);
+                            if map.get(&n).is_some_and(|e| e.seq == seq) {
+                                map.remove(&n);
+                            }
+                            drop(map);
+                            let _ = tx.send(msg);
+                        }
+                        _ = cancel.notified() => {}
+                    }
+                });
+                (rx, seq)
+            }
+        };
+        let _guard = WaitGuard {
+            hub: Arc::clone(self),
+            n,
+            seq,
+        };
+        match rx.recv().await {
+            Ok(Ok(block)) => Ok(block),
+            Ok(Err(e)) => anyhow::bail!("{e}"),
+            Err(_) => http.announced(n).await,
         }
     }
     fn get_head(&self, n: u64, hash: &str) -> Option<chain::Announced> {
@@ -311,20 +417,36 @@ impl Cache {
 }
 /// Book snapshots on their way to the `books` table, which only `compare` reads.
 /// Decisions use the books in memory, so the feed never waits for the disk.
+type BookRow = (String, i64, i64, String);
+type BookGap = (String, i64);
+
 #[derive(Default)]
 struct Archive {
-    rows: Mutex<Vec<(String, i64, i64, String)>>,
+    rows: Mutex<Vec<BookRow>>,
+    gaps: Mutex<Vec<BookGap>>,
     ready: Notify,
 }
 impl Archive {
     /// Queues one row and returns how many are waiting.
-    fn push(&self, row: (String, i64, i64, String)) -> usize {
+    fn push(&self, row: BookRow) -> usize {
         let mut rows = self.rows.lock().unwrap_or_else(PoisonError::into_inner);
         rows.push(row);
         rows.len()
     }
-    fn take(&self) -> Vec<(String, i64, i64, String)> {
+    /// Queues one book-clear gap timestamp and returns how many gap markers are waiting.
+    fn push_gap(&self, gap: BookGap) -> usize {
+        let mut gaps = self.gaps.lock().unwrap_or_else(PoisonError::into_inner);
+        gaps.push(gap);
+        gaps.len()
+    }
+    #[cfg(test)]
+    fn take(&self) -> Vec<BookRow> {
         std::mem::take(&mut *self.rows.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+    fn take_all(&self) -> (Vec<BookRow>, Vec<BookGap>) {
+        let rows = std::mem::take(&mut *self.rows.lock().unwrap_or_else(PoisonError::into_inner));
+        let gaps = std::mem::take(&mut *self.gaps.lock().unwrap_or_else(PoisonError::into_inner));
+        (rows, gaps)
     }
 }
 #[derive(Clone)]
@@ -361,8 +483,15 @@ impl Network {
         for m in ms {
             cache.install(m)?;
         }
-        // Recover open or recently expired markets before scanning gaps after a restart.
+        // Recover open, recently expired, or unresolved-order markets before scanning gaps after a restart (NET-02).
         let positions = crate::orders::Portfolio::load(&conn, &cfg, now())?.positions;
+        let pending_markets: std::collections::BTreeSet<String> = {
+            let mut pq = conn.prepare(
+                "SELECT DISTINCT market FROM intents WHERE status IN ('UNKNOWN','PENDING')",
+            )?;
+            pq.query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
         let mut q = conn
             .prepare("SELECT value FROM kv WHERE key >= 'market_meta:' AND key < 'market_meta;'")?;
         for row in q.query_map([], |r| r.get::<_, String>(0))? {
@@ -371,6 +500,7 @@ impl Network {
                 || positions
                     .get(&m.id)
                     .is_some_and(|p| p.qty > crate::units::ZERO)
+                || pending_markets.contains(&m.id)
             {
                 cache.install(m)?;
             }

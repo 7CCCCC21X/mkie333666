@@ -453,21 +453,53 @@ impl Network {
         }
         Ok(())
     }
-    /// Commits every queued book snapshot in one transaction. The writer thread takes
-    /// the queue when the job runs, so rows reach the table in the order observed.
+    /// Records a book-clear tombstone timestamp in `kv["book_gaps:{market}"]` whenever live
+    /// book state is cleared (crossed/malformed frame or WS disconnect) so counterfactual
+    /// replay treats that interval as book-unavailable without polluting `books` (A6).
+    async fn archive_book_tombstone(&self, id: &str) {
+        let t = now();
+        if self.archive.push_gap((id.to_owned(), t)) >= ARCHIVE_BACKLOG {
+            let _ = self.flush_books().await;
+        } else {
+            self.archive.ready.notify_one();
+        }
+    }
+    /// Commits every queued book snapshot and book-clear tombstone in one transaction.
+    /// The writer thread takes the queue when the job runs, so rows reach the table in
+    /// the order observed.
     pub async fn flush_books(&self) -> Result<()> {
         let archive = self.archive.clone();
         self.db
             .run(move |c| {
-                let rows = archive.take();
-                if rows.is_empty() {
+                let (rows, gaps) = archive.take_all();
+                if rows.is_empty() && gaps.is_empty() {
                     return Ok(());
                 }
                 db::write(c, |c| {
-                    let mut insert =
-                        c.prepare_cached("INSERT OR IGNORE INTO books VALUES(?,?,?,?)")?;
-                    for (market, time, observed, snapshot) in &rows {
-                        insert.execute(rusqlite::params![market, time, observed, snapshot])?;
+                    if !rows.is_empty() {
+                        let mut insert =
+                            c.prepare_cached("INSERT OR IGNORE INTO books VALUES(?,?,?,?)")?;
+                        for (market, time, observed, snapshot) in &rows {
+                            insert.execute(rusqlite::params![market, time, observed, snapshot])?;
+                        }
+                    }
+                    if !gaps.is_empty() {
+                        let mut by_market: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+                        for (market, t) in gaps {
+                            by_market.entry(market).or_default().push(t);
+                        }
+                        for (market, mut times) in by_market {
+                            let key = format!("book_gaps:{market}");
+                            let mut existing = db::get::<Vec<i64>>(c, &key)?.unwrap_or_default();
+                            existing.append(&mut times);
+                            existing.sort_unstable();
+                            existing.dedup();
+                            if existing.len() > 256 {
+                                let drop_n = existing.len() - 256;
+                                existing.drain(..drop_n);
+                            }
+                            db::put(c, &key, &existing)?;
+                        }
                     }
                     Ok(())
                 })
@@ -707,6 +739,7 @@ impl Network {
                     // Drop a transiently crossed/malformed book frame for this market alone
                     // instead of tearing down the whole WS session and clearing other markets.
                     self.cache.write().await.books.remove(id);
+                    self.archive_book_tombstone(id).await;
                     eprintln!("市场 {id} 跳过异常盘口帧：{e:#}");
                     continue;
                 }
@@ -736,7 +769,15 @@ impl Network {
             }
             let start = now();
             let result = self.book_session(&ids).await;
-            self.cache.write().await.books.clear();
+            let cleared: Vec<String> = {
+                let mut cache = self.cache.write().await;
+                let keys = cache.books.keys().cloned().collect();
+                cache.books.clear();
+                keys
+            };
+            for id in cleared {
+                self.archive_book_tombstone(&id).await;
+            }
             if let Err(e) = result {
                 self.health_of("Predict WS", Err(format!("{e:#}"))).await?;
                 if now() - start > 30000 {

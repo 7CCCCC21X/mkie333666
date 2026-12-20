@@ -72,12 +72,13 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
                 if timeout{(408,json!({}))}else{ok(placed)}
             },
             "/v1/orders/remove-by-hash"=>{
-                assert!(b["data"]["hashes"]==json!([calls.order.lock().unwrap()["hash"]]));
+                let hash = calls.order.lock().unwrap()["hash"].clone();
+                assert!(b["data"]["hashes"]==json!([hash]));
                 calls.cancels.fetch_add(1,SeqCst);
                 if calls.fail_cancel.load(SeqCst) {
                     (503, json!({"success": false}))
                 } else {
-                    ok(json!({}))
+                    (200, json!({"success": true, "removed": [hash], "noop": []}))
                 }
             },
             s if s.starts_with("/v1/orders/0x") && calls.missing.load(SeqCst)=>(404,json!({})),
@@ -1039,5 +1040,242 @@ async fn claim_all_prioritizes_unsent_protective_sell_ahead_of_stale_unknown_ord
     assert!(jobs[0].send && !jobs[0].submission.plan.buy);
     assert_eq!(jobs[1].hash, buy_hash);
     assert!(!jobs[1].send);
+    Ok(())
+}
+
+#[tokio::test]
+async fn ambiguous_remove_by_hash_response_keeps_cancel_pending_for_retry() -> Result<()> {
+    // R06/ORD-06: If `/v1/orders/remove-by-hash` returns `{success:true}` without placing the
+    // hash into `removed` or `noop`, `cancel_owned` must return `Pending` (not `Removed`).
+    let mock = Mock::start(
+        |line, _| match line.split_whitespace().nth(1).unwrap_or_default() {
+            "/v1/auth/message" => (200, json!({"success": true, "data": {"message": "chal"}})),
+            "/v1/auth" => {
+                let payload =
+                    URL_SAFE_NO_PAD.encode(json!({"exp": now() / 1000 + 1500}).to_string());
+                (
+                    200,
+                    json!({"success": true, "data": {"token": format!("local.{payload}.only")}}),
+                )
+            }
+            "/v1/orders/remove-by-hash" => (200, json!({"success": true})),
+            _ => (404, json!({})),
+        },
+    )
+    .await?;
+    let signer = Signer::ephemeral(false)?;
+    let wallet = signer.wallet.clone();
+    let venue = Venue::local(signer, mock.url.join("v1/")?)?;
+    let plan = crate::net::exchange::signing::Plan {
+        wallet,
+        exchange: market()?.exchange,
+        token: "11".into(),
+        buy: true,
+        protocol: Protocol::Legacy,
+        price: amount("0.5"),
+        amount: amount("10"),
+        maker: amount("5"),
+        taker: amount("10"),
+        salt: 99,
+        nonce: "0".into(),
+        fee_rate_bps: 0,
+        expiration: now() / 1000 + 60,
+        slippage_bps: 200,
+    };
+    let outcome = venue.cancel_owned(&plan).await?;
+    assert_eq!(outcome, CancelOutcome::Pending);
+    Ok(())
+}
+
+#[tokio::test]
+async fn predict_v2_malformed_evidence_log_errors_without_advancing_checkpoint() -> Result<()> {
+    // R06/ORD-07: Malformed Predict v2 `OrdersMatched` logs returned during `evidence()` must
+    // fail explicitly instead of being silently dropped and advancing `proof:{hash}.checkpoint`.
+    let mock = Mock::start(|_, b| match b["method"].as_str().unwrap_or_default() {
+        "eth_chainId" => rpc(json!("0x38")),
+        "eth_blockNumber" => rpc(json!("0x36")),
+        "eth_getBlockByNumber" => {
+            let n = hex_height(&scalar(&b["params"][0]).unwrap()).unwrap();
+            rpc(block(n, now()))
+        }
+        "eth_getLogs" => rpc(json!([{
+            "address": crate::config::PREDICT_EXCHANGE,
+            "transactionHash": keccak("bad-v2-ev"),
+            "blockHash": keccak("51"),
+            "blockNumber": "0x33",
+            "logIndex": "0x1",
+            "topics": [*crate::protocol::ORDERS_MATCHED],
+            // Truncated/malformed ABI payload (only 1 word instead of >= 10 words).
+            "data": "0x0000000000000000000000000000000000000000000000000000000000000001"
+        }])),
+        _ => (404, json!({})),
+    })
+    .await?;
+    let (cfg, w) = settings()?;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("v2_ev.sqlite");
+    let c = db::open(&path)?;
+    db::put(
+        &c,
+        "head",
+        &Head {
+            height: 51,
+            hash: keccak("51"),
+            time: now(),
+        },
+    )?;
+    let signer = Signer::ephemeral(false)?;
+    let wallet = signer.wallet.clone();
+    let x = Arc::new(Exchange {
+        api: Venue::local(signer, mock.url.join("v1/")?)?,
+        wake: Notify::new(),
+        recheck: Notify::new(),
+    });
+    let rpc_clients = ReadClients::local(mock.url.clone(), Url::parse("ws://127.0.0.1:1/")?)?;
+    let net = Network::new(&path, cfg, w, rpc_clients, vec![])?;
+
+    let mut m = market()?;
+    m.protocol = Protocol::Predict;
+    m.exchange = crate::config::PREDICT_EXCHANGE.to_owned();
+    let plan = crate::net::exchange::signing::Plan {
+        wallet,
+        exchange: m.exchange.clone(),
+        token: "11".into(),
+        buy: true,
+        protocol: Protocol::Predict,
+        price: amount("0.5"),
+        amount: amount("10"),
+        maker: amount("5"),
+        taker: amount("10"),
+        salt: 7,
+        nonce: "0".into(),
+        fee_rate_bps: 200,
+        expiration: now() / 1000 + 60,
+        slippage_bps: 200,
+    };
+    let hash = plan.hash()?;
+    let job = Job {
+        hash: hash.clone(),
+        intent: Intent {
+            id: "cluster:77:1".into(),
+            hash: hash.clone(),
+            market: m.id.clone(),
+            source: "56:src:1".into(),
+            leader: net.watch.accounts[0].address.clone(),
+            dir: Direction::U,
+            side: Side::Buy,
+            seq: 1,
+            target_qty: amount("1000"),
+            requested: amount("5"),
+            limit: amount("0.52"),
+            vwap: amount("0.5"),
+            slippage: "0".into(),
+            expected: crate::orders::Quote {
+                qty: amount("10"),
+                cash: amount("5"),
+                fee: amount("0.05"),
+                fee_in_received_asset: amount("0.05"),
+                avg: amount("0.5"),
+                worst: amount("0.5"),
+                impact: "0".into(),
+                full: true,
+            },
+            status: Status::Unknown,
+            filled: Receipt::default(),
+            shares: None,
+            fee_in_cash: true,
+            fee_hold: amount("0.05"),
+        },
+        submission: Submission {
+            plan,
+            market: m,
+            from: 50,
+            created: now() - 1000,
+            expires: now() + 15_000,
+            attempted: Some(now() - 500),
+            cancel_requested: false,
+            locked_until: None,
+        },
+        send: false,
+    };
+    assert!(x.evidence(&net, &job).await.is_err());
+    // Checkpoint must NOT have advanced over the malformed block 51!
+    assert!(db::get::<Evidence>(&c, &format!("proof:{hash}"))?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn funds_ok_for_enforces_fresh_market_snapshot_and_nonce_even_when_global_ready() -> Result<()>
+{
+    // R09/ORD-04: Global `funds_ready=true` is not sufficient; BUY must verify fresh
+    // `funds:{market}`, matching nonce, `orders_clear`, cash, and allowance.
+    let t = TestRun::init(false).await?;
+    let _hash = t.plan(amount("50"))?.unwrap();
+    let j = t.take()?.unwrap();
+    let c = db::open(&t.path)?;
+    let ts = now();
+    assert!(db::flag(&c, "funds_ready")?);
+    assert!(funds_ok_for(&c, &t.net.cfg, &j.intent, &j.submission, ts)?);
+
+    let base: State = db::get(&c, "funds:77")?.unwrap();
+    // 1. Stale snapshot (> 10s old) is rejected even while global `funds_ready=true`.
+    let mut stale = base.clone();
+    stale.time = ts - 15_000;
+    db::put(&c, "funds:77", &stale)?;
+    assert!(!funds_ok_for(&c, &t.net.cfg, &j.intent, &j.submission, ts)?);
+
+    // 2. Nonce drift is rejected.
+    let mut bad_nonce = base.clone();
+    bad_nonce.time = ts;
+    bad_nonce.nonce = "999".into();
+    db::put(&c, "funds:77", &bad_nonce)?;
+    assert!(!funds_ok_for(&c, &t.net.cfg, &j.intent, &j.submission, ts)?);
+
+    // 3. Unrelated open orders (`orders_clear = false`) is rejected for BUY.
+    let mut dirty_orders = base.clone();
+    dirty_orders.time = ts;
+    dirty_orders.orders_clear = false;
+    db::put(&c, "funds:77", &dirty_orders)?;
+    assert!(!funds_ok_for(&c, &t.net.cfg, &j.intent, &j.submission, ts)?);
+
+    // 4. Insufficient allowance for required cash is rejected.
+    let mut low_allow = base.clone();
+    low_allow.time = ts;
+    low_allow.allowance = amount("1");
+    db::put(&c, "funds:77", &low_allow)?;
+    assert!(!funds_ok_for(&c, &t.net.cfg, &j.intent, &j.submission, ts)?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_network_recovery_retains_expired_market_with_unresolved_intent() -> Result<()> {
+    // R10/NET-02: On restart, an already-expired market that still has an `UNKNOWN` or `PENDING`
+    // intent MUST be restored from `market_meta:{id}` into `Network.cache.markets`.
+    let (cfg, w) = settings()?;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("recover_expired.sqlite");
+    let c = db::open(&path)?;
+    let mut expired = market()?;
+    expired.id = "987654".into();
+    expired.end = now() - cfg.overlap_ms - 600_000;
+    expired.start = expired.end - 300_000;
+    expired.valid_until = expired.end;
+    db::put(&c, &format!("market_meta:{}", expired.id), &expired)?;
+    c.execute(
+        "INSERT INTO intents VALUES('cluster:987654:1','0x1111','987654','UNKNOWN','56:tx:1','{}')",
+        [],
+    )?;
+    drop(c);
+
+    let rpc_clients = ReadClients::local(
+        Url::parse("http://127.0.0.1:1/")?,
+        Url::parse("ws://127.0.0.1:1/")?,
+    )?;
+    let net = Network::new(&path, cfg, w, rpc_clients, vec![])?;
+    let cache = net.cache.read().await;
+    assert!(
+        cache.markets.contains_key("987654"),
+        "expired market with UNKNOWN intent must be recovered into cache on startup"
+    );
     Ok(())
 }

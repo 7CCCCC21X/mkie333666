@@ -412,6 +412,7 @@ impl Risk {
     }
     pub fn raises_for(&self, new: &Self, live: bool) -> bool {
         let weaker_streak = |old: u32, cur: u32| old > 0 && (cur == 0 || cur > old);
+        let eff_cd = |m: u32| if m == 0 { 30 } else { m };
         (!live && new.capital > self.capital)
             || new.largest() > self.largest()
             || new.max_order > self.max_order
@@ -426,6 +427,7 @@ impl Risk {
             || matches!((self.max_price, new.max_price), (Some(o), Some(n)) if n > o)
             || weaker_streak(self.max_loss_streak, new.max_loss_streak)
             || weaker_streak(self.wallet_loss_streak, new.wallet_loss_streak)
+            || eff_cd(new.wallet_cooldown_mins) < eff_cd(self.wallet_cooldown_mins)
     }
     /// Like `raises_for`, resolving `None` strategy fields against `cfg`.
     pub fn raises_with(&self, new: &Self, cfg: &Config, live: bool) -> bool {
@@ -800,10 +802,14 @@ pub fn wallet_rules(c: &Connection) -> Result<BTreeMap<String, WalletRule>> {
     Ok(db::get(c, WALLET_RULES)?.unwrap_or_default())
 }
 
+/// Optimistic-concurrency revision token computed directly from an already-loaded rules map.
+pub fn wallet_rules_hash(all: &BTreeMap<String, WalletRule>) -> Result<String> {
+    Ok(crate::protocol::keccak(serde_json::to_string(all)?))
+}
+
 /// Optimistic-concurrency revision token for `wallet_rules`.
 pub fn wallet_rules_revision(c: &Connection) -> Result<String> {
-    let all = wallet_rules(c)?;
-    Ok(crate::protocol::keccak(serde_json::to_string(&all)?))
+    wallet_rules_hash(&wallet_rules(c)?)
 }
 
 /// Sets or clears one wallet's independent risk rule after checking `expected_revision`
@@ -884,7 +890,15 @@ pub fn record_round_result(
     if credit >= cost {
         state.global_losses = 0;
         state.wallet_losses.insert(leader.to_owned(), 0);
-        state.wallet_cooldown.remove(leader);
+        // Keep an active cooldown deadline intact so a concurrent market settling flat/up
+        // cannot prematurely lift a cooldown just triggered by a losing streak (ORD-08).
+        if state
+            .wallet_cooldown
+            .get(leader)
+            .is_some_and(|&until| until <= time)
+        {
+            state.wallet_cooldown.remove(leader);
+        }
     } else {
         let loss_amt = cost.saturating_sub(credit);
         state.global_losses = state.global_losses.saturating_add(1);

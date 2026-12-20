@@ -877,23 +877,32 @@ fn missed_side(
             }
         }
     }
-    // 2. Realtime decisions skipped for actionable reasons (not routine noise).
+    // 2. Realtime decisions skipped for actionable reasons, plus backfilled sells that
+    //    triggered a held-position exit check ('需核对退出') so `/missed 卖` never hides them (A4/R05).
     let side_sql = if want == Side::Buy { "BUY" } else { "SELL" };
-    let mut q = c.prepare_cached(
-        "SELECT d.market,d.wallet,d.outcome,d.observed_ms,d.reason,n.detail
+    let sql = if want == Side::Buy {
+        "SELECT d.market,d.wallet,d.outcome,d.observed_ms,d.reason,n.detail,d.history
          FROM decisions d LEFT JOIN decision_notes n ON n.id=d.id
          WHERE d.history=0 AND d.side=? AND d.intent IS NULL AND d.observed_ms>=? AND d.observed_ms<?
-         ORDER BY d.rowid",
-    )?;
+         ORDER BY d.rowid"
+    } else {
+        "SELECT d.market,d.wallet,d.outcome,d.observed_ms,d.reason,n.detail,d.history
+         FROM decisions d LEFT JOIN decision_notes n ON n.id=d.id
+         WHERE d.side=? AND d.intent IS NULL AND d.observed_ms>=? AND d.observed_ms<?
+           AND (d.history=0 OR (d.history=1 AND d.reason='历史补账' AND n.detail LIKE '%需核对退出%'))
+         ORDER BY d.rowid"
+    };
+    let mut q = c.prepare_cached(sql)?;
     let mut rows = q.query(rusqlite::params![side_sql, from, to])?;
     while let Some(r) = rows.next()? {
-        let (market, wallet, dir, observed_ms, raw_reason, detail): (
+        let (market, wallet, dir, observed_ms, raw_reason, detail, is_hist): (
             String,
             String,
             String,
             i64,
             String,
             Option<String>,
+            bool,
         ) = (
             r.get(0)?,
             r.get(1)?,
@@ -901,8 +910,11 @@ fn missed_side(
             r.get(3)?,
             r.get(4)?,
             r.get(5)?,
+            r.get(6)?,
         );
-        let routine = if want == Side::Buy {
+        let routine = if is_hist {
+            false
+        } else if want == Side::Buy {
             is_routine_buy_skip(&raw_reason)
         } else {
             is_routine_sell_skip(&raw_reason)
@@ -910,7 +922,11 @@ fn missed_side(
         if routine {
             continue;
         }
-        let reason = describe_skip(&raw_reason, &market, cfg, freezes);
+        let reason = if is_hist {
+            "历史补录卖出（需核对退出）".to_owned()
+        } else {
+            describe_skip(&raw_reason, &market, cfg, freezes)
+        };
         let detail = detail.filter(|x| !x.is_empty());
         let key: Key = (
             market.clone(),
@@ -2061,6 +2077,32 @@ pub fn missed_page(
         vec![]
     };
     let e = events(c, from, to)?;
+    let pf_now = crate::orders::Portfolio::load(c, cfg, t)?;
+    let mut exit_gaps: Vec<(String, String, crate::engine::ExitGap)> = vec![];
+    {
+        let mut q = c.prepare_cached(
+            "SELECT substr(key,10),value FROM kv WHERE key>'exit_gap:' AND key<'exit_gap;'",
+        )?;
+        for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (market, raw) = row?;
+            let Ok(gap) = serde_json::from_str::<crate::engine::ExitGap>(&raw) else {
+                continue;
+            };
+            let Some(pos) = pf_now.positions.get(&market).filter(|p| p.qty > ZERO) else {
+                continue;
+            };
+            if filter.is_some_and(|a| pos.leader != a) {
+                continue;
+            }
+            if kw.is_some_and(|k| {
+                !gap.reason.contains(k) && !k.contains("卖出") && !k.contains("余仓")
+            }) {
+                continue;
+            }
+            exit_gaps.push((market, pos.leader.clone(), gap));
+        }
+        exit_gaps.sort_by(|a, b| b.2.time.cmp(&a.2.time));
+    }
 
     let paged_len = match section {
         MissedSection::All => missed_buys.len(),
@@ -2072,6 +2114,19 @@ pub fn missed_page(
     let cur_page = page_num.clamp(1, total_pages);
     let page_start = (cur_page - 1) * MISSED_PAGE_SHOWN;
     let page_end = (page_start + MISSED_PAGE_SHOWN).min(paged_len);
+
+    let mut ctx_parts = vec![];
+    if let Some(ref d) = explicit_day {
+        ctx_parts.push(d.as_str());
+    }
+    if !rest.is_empty() {
+        ctx_parts.push(rest.as_str());
+    }
+    let ctx_prefix = if ctx_parts.is_empty() {
+        String::new()
+    } else {
+        format!("{} ", ctx_parts.join(" "))
+    };
 
     let sec_tag = match section {
         MissedSection::All => "",
@@ -2126,8 +2181,35 @@ pub fn missed_page(
             String::new()
         }
     };
+    let write_exit_gaps = |s: &mut String, any: &mut bool| {
+        if !exit_gaps.is_empty() {
+            *any = true;
+            write!(
+                s,
+                "\n\n【⚠️ 当前持仓待复核退出差额（{} 个市场，未自动补卖）】",
+                exit_gaps.len()
+            )
+            .ok();
+            for (market, leader, gap) in &exit_gaps {
+                write!(
+                    s,
+                    "\n{} 市场 {market} · {} → 实际持仓 {} 份，理想余仓 {} 份，差额 {} 份（{}）",
+                    clock(gap.time),
+                    names.of(leader),
+                    short(gap.actual_qty),
+                    short(gap.ideal_qty),
+                    short(gap.gap_qty),
+                    gap.reason
+                )
+                .ok();
+            }
+        }
+    };
     match section {
         MissedSection::Sell => {
+            if cur_page == 1 {
+                write_exit_gaps(&mut s, &mut any);
+            }
             if !missed_sell.is_empty() {
                 any = true;
                 write!(
@@ -2183,6 +2265,9 @@ pub fn missed_page(
             }
         }
         MissedSection::All => {
+            if cur_page == 1 {
+                write_exit_gaps(&mut s, &mut any);
+            }
             if cur_page == 1 && !missed_sell.is_empty() {
                 any = true;
                 write!(
@@ -2197,7 +2282,7 @@ pub fn missed_page(
                 if missed_sell.len() > MISSED_PAGE_SHOWN {
                     write!(
                         s,
-                        "\n… 还有 {} 处，发 /missed 卖 2 翻页查看",
+                        "\n… 还有 {} 处，发 /missed {ctx_prefix}卖 2 翻页查看",
                         missed_sell.len() - MISSED_PAGE_SHOWN
                     )
                     .ok();
@@ -2240,7 +2325,7 @@ pub fn missed_page(
                 if backfills.len() > 10 {
                     write!(
                         s,
-                        "\n… 还有 {} 处，发 /missed 补录 2 翻页查看",
+                        "\n… 还有 {} 处，发 /missed {ctx_prefix}补录 1 查看完整列表",
                         backfills.len() - 10
                     )
                     .ok();
@@ -2263,7 +2348,7 @@ pub fn missed_page(
                 if wallets.len() > 20 {
                     write!(
                         s,
-                        "\n… 还有 {} 个，发 /missed 钱包 2 翻页查看",
+                        "\n… 还有 {} 个，发 /missed {ctx_prefix}钱包 2 翻页查看",
                         wallets.len() - 20
                     )
                     .ok();
@@ -2280,7 +2365,13 @@ pub fn missed_page(
         }
     }
     if !any {
-        s.push_str("\n\n这一天没有未买上、漏卖或有下单却 0 跟单的记录。");
+        let empty = match section {
+            MissedSection::Sell => "\n\n这一天没有未跟上卖出的记录。",
+            MissedSection::Backfill => "\n\n这一天没有历史补录未实时跟单的记录。",
+            MissedSection::Wallets => "\n\n这一天没有有下单却 0 跟单的钱包。",
+            MissedSection::All => "\n\n这一天没有未买上、漏卖或有下单却 0 跟单的记录。",
+        };
+        s.push_str(empty);
     }
     let mut cmd_prefix = vec![];
     if let Some(d) = explicit_day {
@@ -2867,13 +2958,36 @@ pub fn wallet_page(
             30
         });
     let today_loss = streaks.wallet_daily_loss.get(addr).copied().unwrap_or(ZERO);
+    let pf_now = crate::orders::Portfolio::load(c, cfg, t)?;
+    let (_, _, pending_by_wallet) = crate::orders::pending_buy_exposure_all(c)?;
+    let mut wallet_open_risk = pending_by_wallet.get(addr).copied().unwrap_or(ZERO);
+    for pos in pf_now
+        .positions
+        .values()
+        .filter(|p| p.qty > ZERO && p.leader == *addr)
+    {
+        wallet_open_risk = wallet_open_risk.plus(pos.worst_round_loss())?;
+    }
     let loss_line = match rule.and_then(|r| r.daily_loss) {
-        Some(cap) => format!(
-            "单钱包日亏 {} / {} U（剩 {} U）",
-            short(today_loss),
-            short(cap),
-            short(cap.saturating_sub(today_loss))
-        ),
+        Some(cap) => {
+            let used = today_loss.plus(wallet_open_risk).unwrap_or(cap);
+            if wallet_open_risk > ZERO {
+                format!(
+                    "单钱包日亏 {} + 在途/持仓风险 {} / {} U（剩 {} U）",
+                    short(today_loss),
+                    short(wallet_open_risk),
+                    short(cap),
+                    short(cap.saturating_sub(used))
+                )
+            } else {
+                format!(
+                    "单钱包日亏 {} / {} U（剩 {} U）",
+                    short(today_loss),
+                    short(cap),
+                    short(cap.saturating_sub(used))
+                )
+            }
+        }
         None => format!(
             "今日已亏 {} U（沿用全局上限 {} U）",
             short(today_loss),
@@ -3139,16 +3253,26 @@ struct TargetMarketAcc {
     proceeds: Amount,
     held: [Amount; 2],
     fills: usize,
+    incomplete_cost: bool,
 }
 
 #[derive(Default)]
 struct TargetWalletAcc {
     rounds: usize,
+    incomplete_rounds: usize,
     wins: usize,
     losses: usize,
     pnl_wei: i128,
     cost: Amount,
     per_market: HashMap<String, i128>,
+}
+
+fn fill_canonical_order(f: &crate::protocol::Fill) -> (u64, u64, usize, &str) {
+    let sub =
+        f.id.rsplit_once(":m")
+            .and_then(|(_, n)| n.parse::<usize>().ok())
+            .map_or(0, |k| k + 1);
+    (f.block, f.index, sub, f.id.as_str())
 }
 
 #[derive(Default)]
@@ -3319,10 +3443,10 @@ pub fn quality_report(c: &Connection, cfg: &Config, w: &Watchlist, _t: i64) -> R
     let markets = load_full_markets(c)?;
 
     // 1. Reconstruct each target wallet's raw settled PnL from recorded `raw` chain fills.
-    // Index settled markets by `(lowercase_exchange, token_id)` for O(1) lookup and match
-    // strictly on `f.id == raw_id` so K-fill Predict v2 logs are counted once per stored leg
-    // without quadratic re-counting or unrelated counterparty leakage.
-    let mut raw_by_wm: HashMap<(String, String), TargetMarketAcc> = HashMap::new();
+    // Collect fills per `(wallet, market)` first and sort strictly in canonical on-chain
+    // order `(block, log_index, sub_index)` before folding inventory so tx-hash ordering can
+    // never reorder a SELL ahead of its BUY (R24/A2).
+    let mut fills_by_wm: HashMap<(String, String), Vec<crate::protocol::Fill>> = HashMap::new();
     if !markets.is_empty() && !winners.is_empty() {
         let mut by_exchange_token: HashMap<(String, String), &crate::protocol::Market> =
             HashMap::new();
@@ -3382,9 +3506,20 @@ pub fn quality_report(c: &Connection, cfg: &Config, w: &Watchlist, _t: i64) -> R
             let Some((m, f)) = matched_fill else {
                 continue;
             };
-            let acc = raw_by_wm
+            fills_by_wm
                 .entry((f.wallet.clone(), m.id.clone()))
-                .or_default();
+                .or_default()
+                .push(f);
+        }
+    }
+    let mut target_wallets: HashMap<String, TargetWalletAcc> = HashMap::new();
+    for ((wallet, market), mut fills) in fills_by_wm {
+        let Some(&winner) = winners.get(&market) else {
+            continue;
+        };
+        fills.sort_by(|a, b| fill_canonical_order(a).cmp(&fill_canonical_order(b)));
+        let mut acc = TargetMarketAcc::default();
+        for f in fills {
             acc.fills += 1;
             match f.side {
                 Side::Buy => {
@@ -3402,22 +3537,24 @@ pub fn quality_report(c: &Connection, cfg: &Config, w: &Watchlist, _t: i64) -> R
                     let net = f.cash.saturating_sub(f.fee);
                     acc.proceeds = acc.proceeds.plus(net).unwrap_or(acc.proceeds);
                     let idx = side(f.dir);
+                    if f.qty > acc.held[idx] {
+                        // Missing opening cost basis (e.g., split/transfer or pre-recording fill).
+                        acc.incomplete_cost = true;
+                    }
                     acc.held[idx] = acc.held[idx].saturating_sub(f.qty);
                 }
             }
         }
-    }
-    let mut target_wallets: HashMap<String, TargetWalletAcc> = HashMap::new();
-    for ((wallet, market), acc) in raw_by_wm {
-        let Some(&winner) = winners.get(&market) else {
-            continue;
-        };
         if acc.cost == ZERO && acc.proceeds == ZERO {
+            continue;
+        }
+        let tw = target_wallets.entry(wallet).or_default();
+        if acc.incomplete_cost {
+            tw.incomplete_rounds += 1;
             continue;
         }
         let payout = acc.held[side(winner)];
         let pnl = wei(acc.proceeds) + wei(payout) - wei(acc.cost);
-        let tw = target_wallets.entry(wallet).or_default();
         tw.rounds += 1;
         tw.pnl_wei += pnl;
         tw.cost = tw.cost.plus(acc.cost).unwrap_or(tw.cost);
@@ -3484,11 +3621,14 @@ pub fn quality_report(c: &Connection, cfg: &Config, w: &Watchlist, _t: i64) -> R
     }
 
     // 3. Scan realtime decisions for signal funnel (copied, actionable missed, active skipped, reasons).
+    // Keep BUY and SELL denominators strictly separate so SELL exits never dilute BUY miss rate (R25/A3).
     #[derive(Default)]
     struct FunnelAcc {
         realtime: usize,
-        copied: usize,
-        missed: usize,
+        buy_copied: usize,
+        buy_missed: usize,
+        sell_copied: usize,
+        sell_missed: usize,
         skipped: usize,
         reasons: BTreeMap<String, u64>,
     }
@@ -3506,6 +3646,7 @@ pub fn quality_report(c: &Connection, cfg: &Config, w: &Watchlist, _t: i64) -> R
                 | "重复"
                 | "空批次"
                 | "无对应持仓"
+                | "无对应策略仓位"
         )
     };
     {
@@ -3520,11 +3661,19 @@ pub fn quality_report(c: &Connection, cfg: &Config, w: &Watchlist, _t: i64) -> R
             for f in [&mut global_funnel, wallet_funnel.entry(wallet).or_default()] {
                 f.realtime += 1;
                 if intent.is_some() {
-                    f.copied += 1;
+                    if side_s == "SELL" {
+                        f.sell_copied += 1;
+                    } else {
+                        f.buy_copied += 1;
+                    }
                 } else {
                     f.skipped += 1;
-                    if side_s == "BUY" && !is_benign_skip(&reason) {
-                        f.missed += 1;
+                    if !is_benign_skip(&reason) {
+                        if side_s == "SELL" {
+                            f.sell_missed += 1;
+                        } else {
+                            f.buy_missed += 1;
+                        }
                     }
                     *f.reasons.entry(explain(&reason, cfg)).or_default() += 1;
                 }
@@ -3650,9 +3799,12 @@ pub fn quality_report(c: &Connection, cfg: &Config, w: &Watchlist, _t: i64) -> R
             .filter(|x| x.settled > 0)
             .map(|x| (x.wins as f64 * 1000.0 / x.settled as f64).round() / 10.0);
         let copy_ok = (sub > 0).then(|| (fl as f64 * 1000.0 / sub as f64).round() / 10.0);
-        let miss_rate = fnl
-            .filter(|f| f.copied + f.missed > 0)
-            .map(|f| (f.missed as f64 * 1000.0 / (f.copied + f.missed) as f64).round() / 10.0);
+        let miss_rate = fnl.filter(|f| f.buy_copied + f.buy_missed > 0).map(|f| {
+            (f.buy_missed as f64 * 1000.0 / (f.buy_copied + f.buy_missed) as f64).round() / 10.0
+        });
+        let sell_miss_rate = fnl.filter(|f| f.sell_copied + f.sell_missed > 0).map(|f| {
+            (f.sell_missed as f64 * 1000.0 / (f.sell_copied + f.sell_missed) as f64).round() / 10.0
+        });
         let skip_rate = fnl
             .filter(|f| f.realtime > 0)
             .map(|f| (f.skipped as f64 * 1000.0 / f.realtime as f64).round() / 10.0);
@@ -3676,6 +3828,7 @@ pub fn quality_report(c: &Connection, cfg: &Config, w: &Watchlist, _t: i64) -> R
             "name": names.of(&addr),
             "follow": followed.contains(&addr),
             "target_rounds": tw.map_or(0, |x| x.rounds),
+            "target_incomplete_rounds": tw.map_or(0, |x| x.incomplete_rounds),
             "target_wins": tw.map_or(0, |x| x.wins),
             "target_win_rate_pct": target_wr,
             "target_pnl_u": tw.map_or_else(|| "0".to_owned(), |x| money(x.pnl_wei)),
@@ -3687,6 +3840,7 @@ pub fn quality_report(c: &Connection, cfg: &Config, w: &Watchlist, _t: i64) -> R
             "my_pnl_wei": my.map_or(0, |x| x.pnl_wei),
             "copy_success_rate_pct": copy_ok,
             "miss_rate_pct": miss_rate,
+            "sell_miss_rate_pct": sell_miss_rate,
             "active_skip_rate_pct": skip_rate,
             "avg_delay_ms": avg_delay,
             "avg_slippage_cents": avg_slip,
@@ -3732,7 +3886,8 @@ pub fn quality_report(c: &Connection, cfg: &Config, w: &Watchlist, _t: i64) -> R
             "my_win_rate_pct": (overall_my.settled > 0).then(|| (overall_my.wins as f64 * 1000.0 / overall_my.settled as f64).round() / 10.0),
             "my_pnl_u": money(overall_my.pnl_wei),
             "copy_success_rate_pct": (total_sub > 0).then(|| (total_filled as f64 * 1000.0 / total_sub as f64).round() / 10.0),
-            "miss_rate_pct": (global_funnel.copied + global_funnel.missed > 0).then(|| (global_funnel.missed as f64 * 1000.0 / (global_funnel.copied + global_funnel.missed) as f64).round() / 10.0),
+            "miss_rate_pct": (global_funnel.buy_copied + global_funnel.buy_missed > 0).then(|| (global_funnel.buy_missed as f64 * 1000.0 / (global_funnel.buy_copied + global_funnel.buy_missed) as f64).round() / 10.0),
+            "sell_miss_rate_pct": (global_funnel.sell_copied + global_funnel.sell_missed > 0).then(|| (global_funnel.sell_missed as f64 * 1000.0 / (global_funnel.sell_copied + global_funnel.sell_missed) as f64).round() / 10.0),
             "active_skip_rate_pct": (global_funnel.realtime > 0).then(|| (global_funnel.skipped as f64 * 1000.0 / global_funnel.realtime as f64).round() / 10.0),
             "avg_delay_ms": (!all_delays.is_empty()).then(|| (all_delays.iter().sum::<f64>() * 10.0 / all_delays.len() as f64).round() / 10.0),
             "delay_spread_ms": crate::report::spread(all_delays),
@@ -3759,8 +3914,38 @@ pub fn quality_page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Resu
     let mut out = String::from("跟单质量与盈亏归因\n");
     let settled = s["my_settled"].as_u64().unwrap_or(0);
     let rounds = s["my_rounds"].as_u64().unwrap_or(0);
+    let b = &s["buy_exec"];
+    let sl = &s["sell_exec"];
+    let b_sub = b["submitted"].as_u64().unwrap_or(0);
+    let sl_sub = sl["submitted"].as_u64().unwrap_or(0);
     if rounds == 0 {
-        out.push_str("还没有已跟单的场次记录。\n");
+        out.push_str("还没有成交的跟单场次记录。\n");
+        if b_sub > 0 || sl_sub > 0 {
+            writeln!(
+                out,
+                "【下单执行】跟买提交 {b_sub} 笔（未成 {}），跟卖提交 {sl_sub} 笔（未成 {}）",
+                b["unfilled"].as_u64().unwrap_or(0),
+                sl["unfilled"].as_u64().unwrap_or(0),
+            )
+            .ok();
+        }
+        if let Some(skips) = s["top_skips"].as_array()
+            && !skips.is_empty()
+        {
+            let top = skips
+                .iter()
+                .take(4)
+                .map(|r| {
+                    format!(
+                        "{} {} 笔",
+                        r["reason"].as_str().unwrap_or("—"),
+                        r["count"].as_u64().unwrap_or(0)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("、");
+            writeln!(out, "主要未跟原因：{top}").ok();
+        }
     } else {
         let wr = s["my_win_rate_pct"]
             .as_f64()
@@ -3786,17 +3971,15 @@ pub fn quality_page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Resu
             s["fee_drag_u"].as_str().unwrap_or("0"),
         )
         .ok();
-        let b = &s["buy_exec"];
-        let sl = &s["sell_exec"];
         writeln!(
             out,
             "跟买：提交 {} / 成交 {}（部分 {}，未成 {}），手续费 {} U\n跟卖：提交 {} / 成交 {}（部分 {}，未成 {}），手续费 {} U",
-            b["submitted"].as_u64().unwrap_or(0),
+            b_sub,
             b["filled"].as_u64().unwrap_or(0) + b["partial"].as_u64().unwrap_or(0),
             b["partial"].as_u64().unwrap_or(0),
             b["unfilled"].as_u64().unwrap_or(0),
             b["fee_u"].as_str().unwrap_or("0"),
-            sl["submitted"].as_u64().unwrap_or(0),
+            sl_sub,
             sl["filled"].as_u64().unwrap_or(0) + sl["partial"].as_u64().unwrap_or(0),
             sl["partial"].as_u64().unwrap_or(0),
             sl["unfilled"].as_u64().unwrap_or(0),
@@ -3819,9 +4002,15 @@ pub fn quality_page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Resu
             let slip = row["avg_slippage_cents"]
                 .as_f64()
                 .map_or_else(|| "—".to_owned(), |v| format!("{v:+.2}¢"));
+            let inc = row["target_incomplete_rounds"].as_u64().unwrap_or(0);
+            let inc_note = if inc > 0 {
+                format!("（另 {inc} 期缺建仓成本未计入）")
+            } else {
+                String::new()
+            };
             writeln!(
                 out,
-                "\n{name}：目标 {} 期(胜率 {t_wr}, {} U) | 我方 {} 期(胜率 {m_wr}, {} U) | 滑点 {slip} · 费用 {} U",
+                "\n{name}：目标 {} 期(胜率 {t_wr}, {} U){inc_note} | 我方 {} 期(胜率 {m_wr}, {} U) | 滑点 {slip} · 费用 {} U",
                 row["target_rounds"].as_u64().unwrap_or(0),
                 row["target_pnl_u"].as_str().unwrap_or("0"),
                 row["my_rounds"].as_u64().unwrap_or(0),

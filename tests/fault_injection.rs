@@ -1418,3 +1418,841 @@ fn s16_predict_v2_same_wallet_multi_fill_and_exact_cash_fee_guard() -> Result<()
     assert_eq!(tw["target_pnl_u"].as_str(), Some("+598.5"));
     Ok(())
 }
+
+// =========================================================================
+// Audit Review cd91b26 P0 & P1 Regression Suite (s17–s24)
+// =========================================================================
+
+/// R01/Q01 (P0): A zero-fill cancelled SELL attempt must NOT block a subsequent legitimate
+/// exit signal via `intents.id` collision (`cluster:{market}:{pos.seq}`).
+#[test]
+fn s17_p0_zero_fill_cancel_allows_subsequent_exit() -> Result<()> {
+    let mut cfg = Config::load("config.json")?;
+    cfg.cash = a("100");
+    cfg.fixed = a("10");
+    cfg.max_order = a("10");
+    cfg.max_market = a("20");
+    cfg.loss = a("100");
+    let w = Watchlist::load("watchlist.json")?;
+    let mut m = fixture_market()?;
+    m.fee_rate_bps = 0;
+    let t = m.start + 30_000;
+    let b = flat_book(t, "0.50", "0.50", "500");
+    let e = Engine::new(&cfg, &w);
+    let mut c = db::memory()?;
+    let addr = &w.accounts[0].address;
+
+    // 1. Open 20 shares (10 U @ 0.50) following target's 1000-share buy.
+    let buy = mk_fill(&m, addr, 1, U, Buy, "1000", "0.50", t);
+    assert_eq!(ingest(&mut c, &e, &m, &b, &buy, t, t, false)?, "BUY");
+    let pos_after_buy = Portfolio::load(&c, &cfg, t)?.positions[&m.id].clone();
+    assert_eq!(pos_after_buy.qty, a("20"));
+
+    // 2. Simulate a first SELL attempt that got reserved with the next attempt seq, then
+    //    cancelled with ZERO fill (e.g., FOK missed the book).
+    let attempt_seq = orders::next_attempt_seq(&c, &m.id, pos_after_buy.seq)?;
+    let quote = Quote {
+        qty: a("20"),
+        cash: a("10"),
+        fee: ZERO,
+        fee_in_received_asset: ZERO,
+        avg: a("0.50"),
+        worst: a("0.50"),
+        impact: "0".into(),
+        full: true,
+    };
+    let mut failed_sell = mk_intent(
+        &format!("cluster:{}:{attempt_seq}", m.id),
+        "s17-zero-fill-sell",
+        &m.id,
+        addr,
+        Sell,
+        U,
+        "56:s17:failed-sell-1",
+        a("20"),
+        a("0.50"),
+        a("0.48"),
+        quote.clone(),
+        Status::Pending,
+        true,
+    );
+    failed_sell.seq = attempt_seq;
+    db::write(&mut c, |tx| {
+        assert!(failed_sell.reserve(tx)?);
+        // Same source fill ID must still be idempotently refused even with a higher seq.
+        let mut dup_source = failed_sell.clone();
+        dup_source.id = format!("cluster:{}:{}", m.id, attempt_seq + 1);
+        dup_source.hash = keccak("s17-dup-source");
+        dup_source.seq = attempt_seq + 1;
+        assert!(!dup_source.reserve(tx)?);
+        orders::reconcile(
+            tx,
+            &cfg,
+            &failed_sell.hash,
+            Status::Cancelled,
+            Receipt::default(),
+            t + 500,
+        )?;
+        Ok(())
+    })?;
+    // Position is still 20 shares and pos.seq did NOT advance.
+    assert_eq!(
+        Portfolio::load(&c, &cfg, t + 500)?.positions[&m.id].qty,
+        a("20")
+    );
+
+    // 3. Target now sends a new full-exit sell signal: MUST succeed with a fresh attempt seq
+    //    and close all 20 shares instead of failing with duplicate `intents.id`!
+    let sell = mk_fill(&m, addr, 2, U, Sell, "1000", "0.50", t + 2_000);
+    let b2 = flat_book(t + 2_000, "0.50", "0.50", "500");
+    assert_eq!(
+        ingest(&mut c, &e, &m, &b2, &sell, t + 2_000, t + 2_000, false)?,
+        "SELL"
+    );
+    assert_eq!(
+        Portfolio::load(&c, &cfg, t + 2_000)?.positions[&m.id].qty,
+        ZERO
+    );
+    Ok(())
+}
+
+/// R02/Q03 (P0): A 1-topic Predict v2 `OrdersMatched` log on an unmapped market must NOT
+/// abort or roll back `Engine::unmapped` when looking up `topics[2]`.
+#[test]
+fn s18_p0_v2_unmapped_orders_matched_does_not_abort() -> Result<()> {
+    let cfg = Config::load("config.json")?;
+    let w = Watchlist::load("watchlist.json")?;
+    let e = Engine::new(&cfg, &w);
+    let mut c = db::memory()?;
+    let tracked = &w.accounts[0].address;
+    let t = 1_766_100_000_000_i64;
+
+    let build_v2_log = |wallet: &str, seed: &str| -> Log {
+        let w_hex = wallet.strip_prefix("0x").unwrap();
+        let h0 = keccak(seed);
+        let unmapped_token = U256::from(999_888_777_u64);
+        let mut data = String::from("0x");
+        // takerFill: Buy 500 shares for 250 U, fee 1 U
+        data.push_str(h0.strip_prefix("0x").unwrap());
+        data.push_str(&format!("{:064x}", 1u64));
+        data.push_str(&format!("{:0>64}", w_hex));
+        data.push_str(&format!("{unmapped_token:064x}"));
+        data.push_str(&format!("{:064x}", 0u64));
+        data.push_str(&format!("{:064x}", a("250").0));
+        data.push_str(&format!("{:064x}", a("500").0));
+        data.push_str(&format!("{:064x}", a("1").0));
+        // makerFills offset = 9 * 32 = 288, count = 0
+        data.push_str(&format!("{:064x}", 288u64));
+        data.push_str(&format!("{:064x}", 0u64));
+        Log {
+            address: PREDICT_EXCHANGE.to_owned(),
+            transaction_hash: keccak(format!("tx-{seed}")),
+            block_number: "0x3e8".into(),
+            log_index: "0x1".into(),
+            block_timestamp: Some(format!("0x{:x}", t / 1000)),
+            block_hash: Some(keccak("blk-1000")),
+            removed: false,
+            // Predict v2 OrdersMatched has ONLY topics[0] (no indexed maker/taker topics!).
+            topics: vec![ORDERS_MATCHED.clone()],
+            data,
+        }
+    };
+
+    // 1. Unrelated wallet on unmapped v2 market -> Ok(()), no rollback, no alert.
+    let unrelated = format!("0x{:040x}", 0xdeadbeef_u64);
+    let log_other = build_v2_log(&unrelated, "s18-unrelated");
+    db::write(&mut c, |tx| e.unmapped(tx, &log_other, t))?;
+    assert!(db::get::<i64>(&c, &format!("last_bet_other:{unrelated}"))?.is_none());
+
+    // 2. Tracked wallet on unmapped v2 market -> Ok(()), records last_bet_other and elsewhere cleanly.
+    let log_tracked = build_v2_log(tracked, "s18-tracked");
+    db::write(&mut c, |tx| e.unmapped(tx, &log_tracked, t + 1000))?;
+    assert_eq!(
+        db::get::<i64>(&c, &format!("last_bet_other:{tracked}"))?,
+        Some(t / 1000 * 1000)
+    );
+    let elsewhere: serde_json::Value = db::get(&c, "elsewhere")?.expect("elsewhere updated");
+    assert_eq!(elsewhere["count"], serde_json::json!(1));
+    assert_eq!(elsewhere["wallet"], serde_json::json!(tracked));
+    Ok(())
+}
+
+/// R04/Q02 (P0): Per-wallet daily loss cap must account for realized partial-sell loss PLUS
+/// remaining open basis (`worst_round_loss`) across concurrent markets.
+#[test]
+fn s19_p0_partial_sell_loss_enforces_wallet_daily_cap() -> Result<()> {
+    let mut cfg = Config::load("config.json")?;
+    cfg.cash = a("100");
+    cfg.fixed = a("5");
+    cfg.max_order = a("5");
+    cfg.max_market = a("10");
+    cfg.max_markets = 2;
+    cfg.loss = a("100");
+    let w = Watchlist::load("watchlist.json")?;
+    let addr = &w.accounts[0].address;
+    let mut m1 = fixture_market()?;
+    m1.fee_rate_bps = 0;
+    let mut m2 = m1.clone();
+    m2.id = "999019".into();
+    let t = m1.start + 30_000;
+    let e = Engine::new(&cfg, &w);
+    let mut c = db::memory()?;
+
+    db::write(&mut c, |tx| {
+        risk::adopt(tx, &cfg, t)?;
+        risk::set_wallet_rule(
+            tx,
+            addr,
+            Some(WalletRule {
+                fixed: None,
+                max_price: None,
+                daily_loss: Some(a("5")),
+                loss_streak: None,
+                cooldown_mins: None,
+            }),
+            t,
+        )
+    })?;
+
+    // 1. Open Market 1 for 5 U (10 shares @ 0.50).
+    let b1 = flat_book(t, "0.50", "0.50", "500");
+    let f_buy1 = mk_fill(&m1, addr, 1, U, Buy, "1000", "0.50", t);
+    assert_eq!(ingest(&mut c, &e, &m1, &b1, &f_buy1, t, t, false)?, "BUY");
+
+    // 2. Target sells 50% (500 shares) after price drops to 0.26 -> we sell 5 shares for 1.30 U.
+    //    Round leg_cost = 5.0 U, leg_proceeds = 1.30 U => worst_round_loss = 3.70 U
+    //    (1.20 U already lost on sold half + 2.50 U still at risk on remaining 5 shares).
+    let b2 = flat_book(t + 1_000, "0.26", "0.28", "500");
+    let f_sell1 = mk_fill(&m1, addr, 2, U, Sell, "500", "0.26", t + 1_000);
+    assert_eq!(
+        ingest(&mut c, &e, &m1, &b2, &f_sell1, t + 1_000, t + 1_000, false)?,
+        "SELL"
+    );
+    let pos1 = Portfolio::load(&c, &cfg, t + 1_000)?.positions[&m1.id].clone();
+    assert_eq!(pos1.qty, a("5"));
+    assert_eq!(pos1.worst_round_loss(), a("3.7"));
+
+    // 3. Target tries to open Market 2 for 3 U (3.70 + 3.00 = 6.70 > 5.00 daily cap):
+    //    MUST be rejected with "单钱包日亏损已满"!
+    let mut r3 = Risk::load(&c, &cfg)?;
+    r3.fixed = a("3");
+    db::put(&c, "risk", &r3)?;
+    let b3 = flat_book(t + 2_000, "0.50", "0.50", "500");
+    let f_buy2_big = mk_fill(&m2, addr, 3, U, Buy, "1200", "0.50", t + 2_000);
+    assert_eq!(
+        ingest(
+            &mut c,
+            &e,
+            &m2,
+            &b3,
+            &f_buy2_big,
+            t + 2_000,
+            t + 2_000,
+            false
+        )?,
+        "单钱包日亏损已满"
+    );
+
+    // 4. Verify `report::watch` and `review::wallet_page` reflect open risk 3.7 U & remaining 1.3 U.
+    let watch_view = predict_cluster::report::watch(&c, &cfg, &w)?;
+    let acc_view = watch_view["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["address"] == addr.as_str())
+        .unwrap();
+    assert_eq!(acc_view["wallet_open_risk"], serde_json::json!("3.7"));
+    assert_eq!(acc_view["wallet_remaining_loss"], serde_json::json!("1.3"));
+    let wp = review::wallet_page(&c, &cfg, &w, addr, t + 2_000)?;
+    assert!(wp.contains("在途/持仓风险 3.7 / 5 U（剩 1.3 U）"), "{wp}");
+
+    // 5. Lowering fixed to 1 U (3.70 + 1.00 = 4.70 <= 5.00) fits cleanly.
+    r3.fixed = a("1");
+    db::put(&c, "risk", &r3)?;
+    let f_buy2_ok = mk_fill(&m2, addr, 4, U, Buy, "1200", "0.50", t + 6_000);
+    let b4 = flat_book(t + 6_000, "0.50", "0.50", "500");
+    assert_eq!(
+        ingest(
+            &mut c,
+            &e,
+            &m2,
+            &b4,
+            &f_buy2_ok,
+            t + 6_000,
+            t + 6_000,
+            false
+        )?,
+        "BUY"
+    );
+    Ok(())
+}
+
+/// R05/Q04/A4 (P0): A backfilled target sell on a held position must NOT submit an unauthorized
+/// auto-sell, MUST record an auditable `ExitGap`, MUST surface in `/missed 卖` and `/api/positions`,
+/// and MUST keep tracking ideal remaining shares across subsequent realtime sells.
+#[test]
+fn s20_p0_backfilled_sell_tracks_exit_gap_and_surfaces_in_missed_sell() -> Result<()> {
+    let mut cfg = Config::load("config.json")?;
+    cfg.cash = a("100");
+    cfg.fixed = a("5");
+    cfg.max_order = a("5");
+    cfg.max_market = a("10");
+    cfg.loss = a("100");
+    let w = Watchlist::load("watchlist.json")?;
+    let addr = &w.accounts[0].address;
+    let mut m = fixture_market()?;
+    m.fee_rate_bps = 0;
+    let t = m.start + 30_000;
+    let b = flat_book(t, "0.50", "0.50", "500");
+    let e = Engine::new(&cfg, &w);
+    let mut c = db::memory()?;
+
+    // 1. Open 10 shares (5 U @ 0.50) matching target's 1000 shares.
+    let buy = mk_fill(&m, addr, 1, U, Buy, "1000", "0.50", t);
+    assert_eq!(ingest(&mut c, &e, &m, &b, &buy, t, t, false)?, "BUY");
+    assert_eq!(Portfolio::load(&c, &cfg, t)?.positions[&m.id].qty, a("10"));
+
+    // 2. Historical backfill arrives: target sold 500 of 1000 shares (50%) while disconnected.
+    let bf_sell = mk_fill(&m, addr, 2, U, Sell, "500", "0.50", t + 1_000);
+    assert_eq!(
+        ingest(&mut c, &e, &m, &b, &bf_sell, t + 1_000, t + 1_000, true)?,
+        "历史补账"
+    );
+    // Must pause opening, keep all 10 shares (no unauthorized auto-sell), and persist ExitGap(10 vs 5).
+    assert!(db::flag(&c, "pause")?);
+    assert_eq!(
+        Portfolio::load(&c, &cfg, t + 1_000)?.positions[&m.id].qty,
+        a("10")
+    );
+    let gap: predict_cluster::engine::ExitGap =
+        db::get(&c, &format!("exit_gap:{}", m.id))?.expect("exit_gap persisted");
+    assert_eq!(gap.actual_qty, a("10"));
+    assert_eq!(gap.ideal_qty, a("5"));
+    assert_eq!(gap.gap_qty, a("5"));
+
+    // `/missed 卖` surfaces both the active exit gap AND the backfilled held sell!
+    let missed_sell = review::missed_page(&c, &cfg, &w, "卖", t + 1_500)?;
+    assert!(
+        missed_sell.contains("待复核退出差额")
+            && missed_sell.contains("实际持仓 10 份，理想余仓 5 份，差额 5 份")
+            && missed_sell.contains("需核对退出"),
+        "{missed_sell}"
+    );
+    // Web positions & overview views expose `exit_gaps`.
+    let pos_view = predict_cluster::report::positions(&c, &cfg, &w)?;
+    assert_eq!(
+        pos_view["exit_gaps"][&m.id]["gap_qty"],
+        serde_json::json!("5")
+    );
+    let ov_view = predict_cluster::report::overview(&c, &cfg, &w)?;
+    assert_eq!(
+        ov_view["exit_gaps"][&m.id]["gap_qty"],
+        serde_json::json!("5")
+    );
+
+    // 3. Resume and receive a realtime 50% sell of target's remaining 500 shares (250 sold, 250 left):
+    //    Bot sells 50% of its actual 10 shares (= 5 sold, 5 actual remaining), while ideal advances
+    //    from 5 -> 2.5 and ExitGap updates to actual=5, ideal=2.5, gap=2.5!
+    db::control(&c, Control::Resume)?;
+    let rt_sell = mk_fill(&m, addr, 3, U, Sell, "250", "0.50", t + 3_000);
+    let b2 = flat_book(t + 3_000, "0.50", "0.50", "500");
+    assert_eq!(
+        ingest(&mut c, &e, &m, &b2, &rt_sell, t + 3_000, t + 3_000, false)?,
+        "SELL"
+    );
+    assert_eq!(
+        Portfolio::load(&c, &cfg, t + 3_000)?.positions[&m.id].qty,
+        a("5")
+    );
+    let gap2: predict_cluster::engine::ExitGap =
+        db::get(&c, &format!("exit_gap:{}", m.id))?.expect("updated exit_gap");
+    assert_eq!(gap2.actual_qty, a("5"));
+    assert_eq!(gap2.ideal_qty, a("2.5"));
+    assert_eq!(gap2.gap_qty, a("2.5"));
+    Ok(())
+}
+
+/// R21 (P1): Compaction of closed positions into `closed_pos:{market}` keeps hot-path
+/// `kv["portfolio"]` O(1) even with 10,000 closed markets while preserving overview & positions views.
+#[test]
+fn s21_p1_portfolio_compaction_scales_to_10k_closed_markets() -> Result<()> {
+    let mut cfg = Config::load("config.json")?;
+    cfg.cash = a("100");
+    cfg.fixed = a("5");
+    cfg.max_order = a("5");
+    cfg.max_market = a("10");
+    cfg.loss = a("100");
+    let w = Watchlist::load("watchlist.json")?;
+    let mut c = db::memory()?;
+    let t = 1_766_100_000_000_i64;
+
+    let mut pf = Portfolio::load(&c, &cfg, t)?;
+    for i in 1..=10_000u64 {
+        pf.positions.insert(
+            format!("{i}"),
+            orders::Position {
+                leader: w.accounts[0].address.clone(),
+                dir: U,
+                qty: ZERO,
+                basis: ZERO,
+                spent: a("5"),
+                opens: 1,
+                sold: true,
+                seq: 2,
+                leg_cost: ZERO,
+                leg_proceeds: ZERO,
+            },
+        );
+    }
+    db::write(&mut c, |tx| pf.save(tx))?;
+
+    // Hot `kv["portfolio"]` JSON must contain at most 8 closed positions (RECENT_CLOSED_INLINE).
+    let loaded = Portfolio::load(&c, &cfg, t + 20_000)?;
+    assert!(
+        loaded.positions.len() <= 8,
+        "expected <=8 inline closed positions, got {}",
+        loaded.positions.len()
+    );
+    assert_eq!(
+        orders::closed_positions_count(&c, loaded.positions.len())?,
+        10_000
+    );
+
+    // Hot-path Engine::decide BUY on market 10001 works cleanly and fast.
+    let mut m = fixture_market()?;
+    m.id = "10001".into();
+    m.fee_rate_bps = 0;
+    let tm = m.start + 30_000;
+    let b = flat_book(tm, "0.50", "0.50", "500");
+    let e = Engine::new(&cfg, &w);
+    let buy = mk_fill(&m, &w.accounts[0].address, 1, U, Buy, "1200", "0.50", tm);
+    assert_eq!(ingest(&mut c, &e, &m, &b, &buy, tm, tm, false)?, "BUY");
+
+    // Overview and positions views still report all 10,000 closed markets accurately.
+    let ov = predict_cluster::report::overview(&c, &cfg, &w)?;
+    assert_eq!(ov["portfolio"]["open"], serde_json::json!(1));
+    assert_eq!(ov["portfolio"]["closed"], serde_json::json!(10_000));
+    let pv = predict_cluster::report::positions(&c, &cfg, &w)?;
+    assert_eq!(pv["closed_total"], serde_json::json!(10_000));
+    assert_eq!(pv["closed_shown"], serde_json::json!(100));
+    assert_eq!(pv["positions"][0]["market"], serde_json::json!("10001"));
+    assert_eq!(pv["positions"][1]["market"], serde_json::json!("10000"));
+    Ok(())
+}
+
+/// R24/R25 (P1): `quality_report` must fold target fills in canonical `(block, index, sub_index)`
+/// order (invariant to tx hash lexicographic order), isolate incomplete-cost sell-only rounds,
+/// and keep BUY miss rate separate from SELL skips.
+#[test]
+fn s22_p1_quality_pnl_order_invariant_and_incomplete_cost_guard() -> Result<()> {
+    let cfg = Config::load("config.json")?;
+    let w = Watchlist::load("watchlist.json")?;
+    let wallet = &w.accounts[0].address;
+    let mut c = db::memory()?;
+    let m1 = fixture_market()?;
+    let mut m2 = m1.clone();
+    m2.id = "999022".into();
+    m2.tokens.clear();
+    m2.tokens.insert("99902201".into(), U);
+    m2.tokens.insert("99902202".into(), D);
+    let t = m1.start + 60_000;
+
+    // Helper to build a Legacy OrderFilled raw Log with explicit tx_hash and block.
+    let mk_raw_log =
+        |m: &Market, tx_hash: &str, block: u64, buy: bool, qty_s: &str, cash_s: &str| {
+            let tok_u = m
+                .tokens
+                .iter()
+                .find_map(|(tok, dir)| (*dir == U).then_some(tok.as_str()))
+                .unwrap();
+            let tok_u_num = U256::from_str_radix(tok_u, 10).unwrap();
+            let filled_topic = keccak(
+                "OrderFilled(bytes32,address,address,uint256,uint256,uint256,uint256,uint256)",
+            );
+            let w_topic = format!("0x{:0>64}", wallet.strip_prefix("0x").unwrap());
+            let other_topic = format!("0x{:0>64}", "1111111111111111111111111111111111111111");
+            let (ma, ta, m_amt, t_amt) = if buy {
+                (U256::ZERO, tok_u_num, a(cash_s).0, a(qty_s).0)
+            } else {
+                (tok_u_num, U256::ZERO, a(qty_s).0, a(cash_s).0)
+            };
+            let data = format!("0x{ma:064x}{ta:064x}{m_amt:064x}{t_amt:064x}{:064x}", 0u128);
+            Log {
+                address: m.exchange.clone(),
+                transaction_hash: tx_hash.to_owned(),
+                block_number: format!("0x{block:x}"),
+                log_index: "0x1".into(),
+                block_timestamp: Some(format!("0x{:x}", t / 1000)),
+                block_hash: Some(keccak(format!("blk-{block}"))),
+                removed: false,
+                topics: vec![filled_topic, keccak(tx_hash), w_topic, other_topic],
+                data,
+            }
+        };
+
+    // Market 1: BUY 100 shares for 60 U in block 100 with tx_hash `0xff...ff`,
+    //           SELL 100 shares for 59 U in block 101 with tx_hash `0x00...01` (smaller string!).
+    // True economic PnL = 59 - 60 = -1 U (must NOT depend on tx_hash sort order!).
+    let buy_tx = format!("0x{}", "f".repeat(64));
+    let sell_tx = format!("0x{}1", "0".repeat(63));
+    let buy_log = mk_raw_log(&m1, &buy_tx, 100, true, "100", "60");
+    let sell_log = mk_raw_log(&m1, &sell_tx, 101, false, "100", "59");
+
+    // Market 2: Incomplete cost basis (target SELL 100 shares for 50 U with NO prior BUY).
+    let orphan_sell_tx = format!("0x{}2", "0".repeat(63));
+    let orphan_sell_log = mk_raw_log(&m2, &orphan_sell_tx, 102, false, "100", "50");
+
+    db::write(&mut c, |tx| {
+        db::put(tx, &format!("market_meta:{}", m1.id), &m1)?;
+        db::put(tx, &format!("winner:{}", m1.id), &U)?;
+        db::put(tx, &format!("market_meta:{}", m2.id), &m2)?;
+        db::put(tx, &format!("winner:{}", m2.id), &U)?;
+        // Insert SELL before BUY in `raw` table (smaller PK string) to deliberately stress ordering!
+        tx.execute(
+            "INSERT INTO raw VALUES('chain',?,?,?)",
+            rusqlite::params![
+                format!("56:{sell_tx}:1"),
+                t + 1000,
+                serde_json::to_string(&sell_log)?
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO raw VALUES('chain',?,?,?)",
+            rusqlite::params![
+                format!("56:{buy_tx}:1"),
+                t,
+                serde_json::to_string(&buy_log)?
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO raw VALUES('chain',?,?,?)",
+            rusqlite::params![
+                format!("56:{orphan_sell_tx}:1"),
+                t + 2000,
+                serde_json::to_string(&orphan_sell_log)?
+            ],
+        )?;
+        // Insert 1 BUY missed (reason=盘口不足) and 10 SELL skips (无对应策略仓位):
+        // BUY miss_rate_pct must be 100%, NOT diluted by SELL skips!
+        tx.execute(
+            "INSERT INTO decisions VALUES('d-buy-1',?,?,'Buy','U',1000,1010,1020,0,'盘口不足',50,NULL,NULL,NULL)",
+            rusqlite::params![m1.id, wallet],
+        )?;
+        for i in 0..10 {
+            tx.execute(
+                "INSERT INTO decisions VALUES(?,?,?,'Sell','U',1000,1010,1020,0,'无对应策略仓位',50,NULL,NULL,NULL)",
+                rusqlite::params![format!("d-sell-{i}"), m1.id, wallet],
+            )?;
+        }
+        Ok(())
+    })?;
+
+    let qr = review::quality_report(&c, &cfg, &w, m1.end + 5_000)?;
+    let tw = qr["by_wallet"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["wallet"] == wallet.as_str())
+        .expect("wallet entry");
+    assert_eq!(tw["target_rounds"], serde_json::json!(1));
+    assert_eq!(tw["target_incomplete_rounds"], serde_json::json!(1));
+    assert_eq!(tw["target_pnl_u"], serde_json::json!("-1"));
+    assert_eq!(tw["miss_rate_pct"].as_f64(), Some(100.0));
+    assert!(tw["sell_miss_rate_pct"].is_null());
+
+    // `quality_page` must also surface skip reasons even when my_rounds == 0 (A3).
+    let qp = review::quality_page(&c, &cfg, &w, m1.end + 5_000)?;
+    assert!(
+        qp.contains("主要未跟原因") && qp.contains("盘口不足"),
+        "{qp}"
+    );
+    Ok(())
+}
+
+/// R08/Q05/ORD-08 (P1):
+/// 1. A concurrent win/breakeven resets `wallet_losses` to 0 WITHOUT erasing an active
+///    `wallet_cooldown` window (`until > time`).
+/// 2. Multi-wallet confirmation (`confirmations = 2`) re-validates prior voters at quorum time
+///    so an unfollowed or dual-sided prior voter cannot contribute a confirmation vote.
+#[test]
+fn s23_p1_cooldown_preserved_on_concurrent_win_and_vote_revalidation() -> Result<()> {
+    let mut cfg = Config::load("config.json")?;
+    cfg.confirmations = 2;
+    cfg.cash = a("100");
+    cfg.fixed = a("5");
+    cfg.max_order = a("5");
+    cfg.max_market = a("10");
+    cfg.loss = a("100");
+    let w = Watchlist::load("watchlist.json")?;
+    let a0 = w.accounts[0].address.clone();
+    let a1 = w.accounts[1].address.clone();
+    let mut m = fixture_market()?;
+    m.fee_rate_bps = 0;
+    let t = m.start + 30_000;
+    let b = flat_book(t, "0.50", "0.50", "500");
+    let e = Engine::new(&cfg, &w);
+    let mut c = db::memory()?;
+
+    // 1. ORD-08: Trigger 30-min wallet cooldown on loss, then settle a concurrent WIN 10s later.
+    let mut r = Risk::of(&cfg);
+    r.wallet_loss_streak = 1;
+    r.wallet_cooldown_mins = 30;
+    db::put(&c, "risk", &r)?;
+    db::write(&mut c, |tx| {
+        risk::record_round_result(tx, &cfg, &a0, a("5"), ZERO, t)?;
+        Ok(())
+    })?;
+    let st1 = risk::StreakState::load(&c, t)?;
+    let until = *st1.wallet_cooldown.get(&a0).expect("cooldown activated");
+    assert_eq!(until, t + 30 * 60_000);
+    db::write(&mut c, |tx| {
+        // Concurrent market closes with a WIN (+3 U) while cooldown still has 29m50s left.
+        risk::record_round_result(tx, &cfg, &a0, a("5"), a("8"), t + 10_000)?;
+        Ok(())
+    })?;
+    let st2 = risk::StreakState::load(&c, t + 10_000)?;
+    assert_eq!(st2.wallet_losses.get(&a0).copied().unwrap_or(0), 0);
+    assert_eq!(
+        st2.wallet_cooldown.get(&a0).copied(),
+        Some(until),
+        "active cooldown must NOT be deleted early by a concurrent win"
+    );
+
+    // 2. Q05: Reset cooldown, adopt follow list, have Wallet A vote UP, then unfollow Wallet A.
+    //    Wallet B's UP buy must NOT reach 2-wallet quorum using A's stale vote!
+    db::put(&c, "streak_state", &risk::StreakState::default())?;
+    db::write(&mut c, |tx| {
+        follow::adopt(tx, &cfg, &w, &follow::configured(&cfg, &w, false), t)
+    })?;
+    let f_a = mk_fill(&m, &a0, 1, U, Buy, "1200", "0.50", t);
+    assert_eq!(
+        ingest(&mut c, &e, &m, &b, &f_a, t, t, false)?,
+        "等待同向确认"
+    );
+    // Unfollow Wallet A before Wallet B buys.
+    let rev = follow::revision(&c, &cfg, &w)?;
+    db::write(&mut c, |tx| {
+        follow::change_checked(
+            tx,
+            &cfg,
+            &w,
+            &[Item {
+                address: a0.clone(),
+                name: String::new(),
+                follow: false,
+            }],
+            By::Web,
+            t + 500,
+            &rev,
+        )
+    })?;
+    let f_b = mk_fill(&m, &a1, 2, U, Buy, "1200", "0.50", t + 1_000);
+    let b2 = flat_book(t + 1_000, "0.50", "0.50", "500");
+    assert_eq!(
+        ingest(&mut c, &e, &m, &b2, &f_b, t + 1_000, t + 1_000, false)?,
+        "等待同向确认"
+    );
+    assert!(
+        !Portfolio::load(&c, &cfg, t + 1_000)?
+            .positions
+            .contains_key(&m.id)
+    );
+    Ok(())
+}
+
+/// R26/A6 (P1): Recording a `book_gaps:{market}` tombstone (e.g., on crossed frame or Predict WS
+/// disconnect) prevents `study::compare` from reusing a pre-gap book snapshot during replay.
+#[test]
+fn s24_p1_book_tombstone_prevents_stale_replay_reuse() -> Result<()> {
+    let cfg = Config::load("config.json")?;
+    let w = Watchlist::load("watchlist.json")?;
+    let mut m = fixture_market()?;
+    m.id = "999024".into();
+    let wallet = &w.accounts[0].address;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("study_gap.sqlite");
+    let mut c = db::open(&path)?;
+
+    let t_book = m.start + 10_000;
+    let t_gap = t_book + 100;
+    let t_fill = t_gap + 100;
+    let tok_u = m
+        .tokens
+        .iter()
+        .find_map(|(tok, dir)| (*dir == U).then_some(tok.as_str()))
+        .unwrap();
+    let tok_u_num = U256::from_str_radix(tok_u, 10).unwrap();
+    let filled_topic =
+        keccak("OrderFilled(bytes32,address,address,uint256,uint256,uint256,uint256,uint256)");
+    let tx_hash = keccak("s24-gap-tx");
+    let raw_log = Log {
+        address: m.exchange.clone(),
+        transaction_hash: tx_hash.clone(),
+        block_number: "0x64".into(),
+        log_index: "0x1".into(),
+        block_timestamp: Some(format!("0x{:x}", t_fill / 1000)),
+        block_hash: Some(keccak("blk-100")),
+        removed: false,
+        topics: vec![
+            filled_topic,
+            keccak("s24-ord"),
+            format!("0x{:0>64}", wallet.strip_prefix("0x").unwrap()),
+            format!("0x{:0>64}", m.exchange.strip_prefix("0x").unwrap()),
+        ],
+        data: format!(
+            "0x{:064x}{tok_u_num:064x}{:064x}{:064x}{:064x}",
+            0u128,
+            a("600").0,
+            a("1200").0,
+            0u128
+        ),
+    };
+    let fill_id = format!("56:{tx_hash}:1");
+    let book = flat_book(t_book, "0.49", "0.50", "500");
+
+    db::write(&mut c, |tx| {
+        db::put(tx, &format!("market_meta:{}", m.id), &m)?;
+        db::put(tx, &format!("winner:{}", m.id), &U)?;
+        db::put(tx, "first_snapshot", &(m.start - 5_000))?;
+        db::put(
+            tx,
+            "head",
+            &serde_json::json!({"height": 200, "hash": keccak("200"), "time": m.end + 10_000}),
+        )?;
+        tx.execute(
+            "INSERT INTO market_frames VALUES(?,?,?,?)",
+            rusqlite::params![m.id, m.start, m.valid_until, serde_json::to_string(&m)?],
+        )?;
+        tx.execute(
+            "INSERT INTO totals VALUES(?,?,?,?,NULL,1)",
+            rusqlite::params![fill_id, m.id, "1200", "1200"],
+        )?;
+        tx.execute(
+            "INSERT INTO books VALUES(?,?,?,?)",
+            rusqlite::params![m.id, t_book, t_book, serde_json::to_string(&book)?],
+        )?;
+        tx.execute(
+            "INSERT INTO raw VALUES('chain',?,?,?)",
+            rusqlite::params![fill_id, t_fill, serde_json::to_string(&raw_log)?],
+        )?;
+        tx.execute(
+            "INSERT INTO decisions VALUES(?,?,?,'Buy','U',?,?,?,0,'BUY',40,NULL,NULL,NULL)",
+            rusqlite::params![fill_id, m.id, wallet, t_fill, t_fill, t_fill],
+        )?;
+        // Record book clear tombstone at t_gap between t_book and t_fill!
+        db::put(tx, &format!("book_gaps:{}", m.id), &vec![t_gap])?;
+        Ok(())
+    })?;
+    drop(c);
+
+    let report = study::compare(&path, &cfg, &w, Some(&m.id))?;
+    let scenarios = report["scenarios"].as_array().expect("scenarios");
+    let c1_500 = scenarios
+        .iter()
+        .find(|s| s["confirmations"] == 1 && s["extra_delay_ms"] == 500)
+        .expect("confirmations=1 delay=500 scenario");
+    // Because the book was cleared at t_gap before t_fill, `book_at` MUST return None
+    // ("盘口过期" / insufficient) instead of reusing the stale pre-gap book from t_book!
+    assert_eq!(
+        c1_500["status"],
+        serde_json::json!("insufficient"),
+        "{report}"
+    );
+    assert_eq!(
+        c1_500["reasons"]["盘口过期"],
+        serde_json::json!(1),
+        "{report}"
+    );
+
+    // Control check: deleting the tombstone proves the exact same pre-gap book would have simulated!
+    let c2 = db::open(&path)?;
+    c2.execute(
+        "DELETE FROM kv WHERE key=?",
+        [format!("book_gaps:{}", m.id)],
+    )?;
+    drop(c2);
+    let control = study::compare(&path, &cfg, &w, Some(&m.id))?;
+    let c1_500_ctrl = control["scenarios"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["confirmations"] == 1 && s["extra_delay_ms"] == 500)
+        .unwrap();
+    assert_eq!(
+        c1_500_ctrl["status"],
+        serde_json::json!("simulated"),
+        "{control}"
+    );
+    Ok(())
+}
+
+/// Reproducible benchmark for R21 portfolio compaction:
+/// `cargo test --release --locked --offline --test fault_injection bench_r21 -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn bench_r21_closed_market_buy_latency() -> Result<()> {
+    let mut cfg = Config::load("config.json")?;
+    cfg.cash = a("10000");
+    cfg.fixed = a("5");
+    cfg.max_order = a("5");
+    cfg.max_market = a("10");
+    cfg.max_markets = 1;
+    cfg.loss = a("10000");
+    let w = Watchlist::load("watchlist.json")?;
+    let addr = &w.accounts[0].address;
+    let base_m = fixture_market()?;
+    let tm = base_m.start + 30_000;
+    let b = flat_book(tm, "0.50", "0.50", "500");
+    let e = Engine::new(&cfg, &w);
+
+    for closed_n in [0u64, 100, 1_000, 5_000, 10_000] {
+        let mut c = db::memory()?;
+        if closed_n > 0 {
+            let mut pf = Portfolio::load(&c, &cfg, tm)?;
+            for i in 1..=closed_n {
+                pf.positions.insert(
+                    format!("{i}"),
+                    orders::Position {
+                        leader: addr.clone(),
+                        dir: U,
+                        qty: ZERO,
+                        basis: ZERO,
+                        spent: a("5"),
+                        opens: 1,
+                        sold: true,
+                        seq: 2,
+                        leg_cost: ZERO,
+                        leg_proceeds: ZERO,
+                    },
+                );
+            }
+            db::write(&mut c, |tx| pf.save(tx))?;
+        }
+        // Warm up prepared statements.
+        let mut samples_us = Vec::with_capacity(100);
+        for k in 0..105u64 {
+            let mut m = base_m.clone();
+            m.id = format!("{}", 50_000 + k);
+            m.fee_rate_bps = 0;
+            let buy = mk_fill(&m, addr, 1, U, Buy, "1200", "0.50", tm);
+            let start = std::time::Instant::now();
+            let reason = ingest(&mut c, &e, &m, &b, &buy, tm, tm, false)?;
+            let us = start.elapsed().as_micros();
+            assert_eq!(reason, "BUY");
+            // Settle outside the BUY timer so every sample runs at open=0, closed=closed_n+k.
+            db::write(&mut c, |tx| orders::settle(tx, &cfg, &m, U, m.end + 1_000))?;
+            if k >= 5 {
+                samples_us.push(us);
+            }
+        }
+        samples_us.sort_unstable();
+        let p50 = samples_us[49] as f64 / 1000.0;
+        let p95 = samples_us[94] as f64 / 1000.0;
+        let max = *samples_us.last().unwrap() as f64 / 1000.0;
+        let inline_len = Portfolio::load(&c, &cfg, tm)?.positions.len();
+        eprintln!(
+            "R21_BENCH closed={closed_n:<6} inline={inline_len:<2} buy_p50={p50:.3}ms buy_p95={p95:.3}ms buy_max={max:.3}ms"
+        );
+    }
+    Ok(())
+}

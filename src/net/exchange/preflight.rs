@@ -85,6 +85,7 @@ async fn inspect(cfg: &Config, http: &ReadClients, venue: Venue) -> Result<Value
     let mut notes: Vec<String> = vec![];
     let mut listed = BTreeSet::new();
     let mut has_predict = false;
+    let mut max_predict_fee_bps: u32 = 0;
     let mut markets = vec![];
     let found = match find_series(http, cfg).await {
         Ok(slugs) => find_rounds(http, cfg, &slugs, t).await,
@@ -96,6 +97,7 @@ async fn inspect(cfg: &Config, http: &ReadClients, venue: Venue) -> Result<Value
                 listed.insert(m.exchange.clone());
                 if m.protocol == Protocol::Predict {
                     has_predict = true;
+                    max_predict_fee_bps = max_predict_fee_bps.max(m.fee_rate_bps);
                 }
                 let kind_label = if m.protocol == Protocol::Predict {
                     Some("Predict v2 市场")
@@ -159,12 +161,25 @@ async fn inspect(cfg: &Config, http: &ReadClients, venue: Venue) -> Result<Value
     if has_predict {
         let spenders = [wallet, PREDICT_EXCHANGE];
         let allowance = view(http, USDT, "allowance(address,address)", &spenders, h).await?;
-        let usdt = allowance >= U256::from(cfg.max_order.0);
+        // Predict v2 holds makerAmount + max taker fee on BUY creation (ORD-16).
+        let fee_headroom = Amount(
+            cfg.max_order
+                .0
+                .saturating_mul(u128::from(max_predict_fee_bps))
+                .div_ceil(10_000),
+        );
+        let v2_need = cfg.max_order.plus(fee_headroom)?;
+        let usdt = allowance >= U256::from(v2_need.0);
         if !usdt {
-            problems.push(
-                "Predict v2 市场缺少 USDT 额度：请用这个钱包在 Predict 网页完成一次交易授权"
-                    .to_owned(),
-            );
+            problems.push(format!(
+                "Predict v2 市场 USDT 额度不足（需覆盖单笔上限与手续费预占共 {} U）：请用这个钱包在 Predict 网页完成一次交易授权",
+                v2_need
+            ));
+        }
+        if cash >= cfg.max_order && cash < v2_need {
+            notes.push(format!(
+                "Predict v2 买入需额外预占手续费：当前余额 {cash} U 略低于单笔含费预占 {v2_need} U，建议多留手续费余量"
+            ));
         }
         approvals.push(json!({
             "markets": "Predict v2 市场",

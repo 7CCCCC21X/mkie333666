@@ -353,15 +353,17 @@ const LIVE_DATABASE: &str = "predict-rust-live.sqlite";
 fn live_control(dir: &Path, command: &Command, settings: Result<Settings>) -> Result<()> {
     let path = dir.join(LIVE_DATABASE);
     ensure!(path.is_file(), "未初始化实盘账本");
+    if matches!(command, Command::Health) {
+        let c = db::open_readonly(&path)?;
+        ensure!(db::flag(&c, "live")?, "账本模式不符");
+        ensure!(db::running(&c, now())?, "运行心跳失效");
+        return Ok(());
+    }
     let mut c = db::open(&path)?;
     ensure!(db::flag(&c, "live")?, "账本模式不符");
     let (action, title) = match command {
         Command::Pause => (Control::Pause, "暂停新开仓"),
-        Command::Emergency => (Control::Emergency, "紧急停止"),
-        _ => {
-            ensure!(db::running(&c, now())?, "运行心跳失效");
-            return Ok(());
-        }
+        _ => (Control::Emergency, "紧急停止"),
     };
     db::write(&mut c, |c| {
         db::control(c, action)?;
@@ -470,7 +472,12 @@ async fn main() -> Result<()> {
             let configured = follow::configured(&cfg, &w, true);
             let mut follows = configured.clone();
             if ledger.is_file() {
-                let c = db::open(&ledger)?;
+                let c = db::open_readonly(&ledger)?;
+                ensure!(db::flag(&c, "live")?, "实盘账本模式不符");
+                ensure!(
+                    db::get::<String>(&c, "executor")?.is_none_or(|x| x == wallet),
+                    "执行钱包与现有实盘账本不符"
+                );
                 let next = risk::next_start(&c, &cfg)?;
                 console = next != risk::Risk::of(&cfg);
                 next.apply(&mut cfg);
@@ -550,6 +557,16 @@ async fn main() -> Result<()> {
     if matches!(command, Command::Run) {
         return serve(&path, cfg, w, &cli.markets, executor).await;
     }
+    if matches!(command, Command::Health) {
+        ensure!(path.is_file(), "运行心跳失效");
+        let c = db::open_readonly(&path)?;
+        ensure!(
+            db::flag(&c, "live")? == live && db::get::<String>(&c, "executor")? == executor,
+            "账本模式或执行钱包不符"
+        );
+        ensure!(db::running(&c, now())?, "运行心跳失效");
+        return Ok(());
+    }
     if live {
         ensure!(path.is_file(), "未初始化实盘账本");
     }
@@ -577,10 +594,7 @@ async fn main() -> Result<()> {
             let rows=q.query_map([],|r|Ok(json!({"kind":r.get::<_,String>(0)?,"time":bjt(r.get(1)?),"text":r.get::<_,String>(2)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
             print(json!(rows))
         }
-        Command::Health => {
-            ensure!(db::running(&c, now())?, "运行心跳失效");
-            Ok(())
-        }
+        Command::Health => unreachable!(),
         Command::Pause | Command::Emergency | Command::Resume => {
             let action = match command {
                 Command::Pause => Control::Pause,

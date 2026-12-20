@@ -12,6 +12,20 @@ use rusqlite::Connection;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
+fn load_exit_gaps(c: &Connection) -> Result<BTreeMap<String, crate::engine::ExitGap>> {
+    let mut out = BTreeMap::new();
+    let mut q = c.prepare_cached(
+        "SELECT substr(key,10),value FROM kv WHERE key>'exit_gap:' AND key<'exit_gap;'",
+    )?;
+    for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (market, raw) = row?;
+        if let Ok(gap) = serde_json::from_str::<crate::engine::ExitGap>(&raw) {
+            out.insert(market, gap);
+        }
+    }
+    Ok(out)
+}
+
 pub fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
     let g = Graph::load(c, w)?;
     let live = db::flag(c, "live")?;
@@ -38,6 +52,7 @@ pub fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
     }
     let t = now();
     let p = Portfolio::load(c, cfg, t)?;
+    let exit_gaps = load_exit_gaps(c)?;
     let cash_dirty = db::flag(c, "cash_dirty")?;
     let exec_cash_val = db::get::<Value>(c, "execution_cash")?;
     let available_cash = if live {
@@ -59,7 +74,7 @@ pub fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
         "heartbeat":beat.filter(|t|*t>0).map(bjt),"head":db::get::<Value>(c,"head")?,
         "wallets":w.seeds().len(),"signals":follow::list(c,cfg,w)?.len(),"follow_auto":follow::auto(c)?,"accounts":g.accounts.len(),"candidates":g.candidates.len(),
         "paused":db::flag(c,"pause")?,"emergency":db::flag(c,"emergency")?,"reorg":db::flag(c,"reorg")?,
-        "pending":db::pending(c,None)?,"portfolio":p,
+        "pending":db::pending(c,None)?,"portfolio":p,"exit_gaps":exit_gaps,
         "telegram":if db::get::<Vec<i64>>(c,"routes")?.is_some_and(|v|!v.is_empty()){"enabled"}else{"preview"},
         "delivery":db::notifications(c)?,"metrics":db::metrics(c,false)?,"sources":health,
         "ws_degraded":db::get::<Value>(c,"ws_degraded")?,
@@ -122,11 +137,13 @@ pub fn overview_with(
         Some(perf) => perf,
         None => crate::review::overview_summary(c, cfg, w, t)?,
     };
+    let inline_closed = p.positions.values().filter(|x| x.qty == ZERO).count();
+    let total_closed = crate::orders::closed_positions_count(c, inline_closed)?;
     let extra = json!({
         "now":t,
         "heartbeat_ms":db::get::<i64>(c,"heartbeat")?.filter(|t|*t>0),
         "executor":db::get::<String>(c,"executor")?,
-        "portfolio":{"cash":p.cash,"loss":p.loss,"day":p.day,"open":open.count(),"open_basis":basis,"closed":p.positions.values().filter(|x|x.qty==ZERO).count()},
+        "portfolio":{"cash":p.cash,"loss":p.loss,"day":p.day,"open":open.count(),"open_basis":basis,"closed":total_closed},
         "limits":limits(c, cfg)?,
         "performance":performance,
     });
@@ -142,24 +159,38 @@ pub fn positions(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
     let g = Graph::load(c, w)?;
     let names = names(&g);
     let p = Portfolio::load(c, cfg, now())?;
-    let mut held = p.positions.iter().collect::<Vec<_>>();
+    let exit_gaps = load_exit_gaps(c)?;
+    let inline_closed = p.positions.values().filter(|x| x.qty == ZERO).count();
+    let total_closed = crate::orders::closed_positions_count(c, inline_closed)?;
+    let skip: std::collections::HashSet<String> = p.positions.keys().cloned().collect();
+    let mut held: Vec<(String, crate::orders::Position)> = p
+        .positions
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if inline_closed < CLOSED {
+        held.extend(crate::orders::recent_archived_closed(
+            c,
+            &skip,
+            CLOSED - inline_closed,
+        )?);
+    }
     // Market IDs are numbers that grow with time. Open positions first, then newest first.
     held.sort_by(|(a, x), (b, y)| {
         (x.qty == ZERO)
             .cmp(&(y.qty == ZERO))
             .then_with(|| (b.len(), b.as_str()).cmp(&(a.len(), a.as_str())))
     });
-    let closed = held.iter().filter(|(_, x)| x.qty == ZERO).count();
+    let open_count = held.iter().filter(|(_, x)| x.qty > ZERO).count();
+    let closed_shown = CLOSED.min(total_closed);
     let mut rows = vec![];
-    for (id, x) in held
-        .into_iter()
-        .take(p.positions.len() - closed + CLOSED.min(closed))
-    {
+    for (id, x) in held.into_iter().take(open_count + closed_shown) {
         rows.push(json!({
             "market":id,"leader":x.leader,"name":names.get(x.leader.as_str()),"dir":x.dir,
             "qty":x.qty,"basis":x.basis,"spent":x.spent,"opens":x.opens,"sold":x.sold,"open":x.qty>ZERO,
             "winner":db::get::<Value>(c,&format!("winner:{id}"))?,
             "locked":db::flag(c,&format!("lock:{id}"))?,
+            "exit_gap":exit_gaps.get(id.as_str()),
         }));
     }
     let mut q = c.prepare("SELECT data FROM intents ORDER BY rowid DESC LIMIT 100")?;
@@ -172,8 +203,8 @@ pub fn positions(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
         orders.push(order);
     }
     Ok(json!({
-        "cash":p.cash,"loss":p.loss,"day":p.day,"positions":rows,
-        "closed_total":closed,"closed_shown":CLOSED.min(closed),"orders":orders,
+        "cash":p.cash,"loss":p.loss,"day":p.day,"positions":rows,"exit_gaps":exit_gaps,
+        "closed_total":total_closed,"closed_shown":closed_shown,"orders":orders,
     }))
 }
 
@@ -242,8 +273,17 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
     let bets = follow::last_bets(c)?;
     let risk = Risk::load(c, cfg)?;
     let rules = risk::wallet_rules(c)?;
-    let rules_rev = risk::wallet_rules_revision(c)?;
+    let rules_rev = risk::wallet_rules_hash(&rules)?;
     let streaks = risk::StreakState::load(c, t)?;
+    let pf = Portfolio::load(c, cfg, t)?;
+    let (_, _, pending_by_wallet) = crate::orders::pending_buy_exposure_all(c)?;
+    let mut open_risk_by_wallet: BTreeMap<&str, crate::units::Amount> = BTreeMap::new();
+    for pos in pf.positions.values().filter(|p| p.qty > ZERO) {
+        let e = open_risk_by_wallet
+            .entry(pos.leader.as_str())
+            .or_insert(ZERO);
+        *e = e.plus(pos.worst_round_loss())?;
+    }
     let perf_map = crate::review::wallet_perf_map(c, t)?;
     let accounts = g
         .accounts
@@ -253,9 +293,15 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
             let rule = rules.get(a);
             let cooldown_until = streaks.wallet_cooldown.get(a).copied().filter(|&u| u > t);
             let daily_loss = streaks.wallet_daily_loss.get(a).copied().unwrap_or(ZERO);
+            let open_risk = open_risk_by_wallet
+                .get(a.as_str())
+                .copied()
+                .unwrap_or(ZERO)
+                .plus(pending_by_wallet.get(a).copied().unwrap_or(ZERO))
+                .unwrap_or(ZERO);
             let remaining_loss = rule
                 .and_then(|r| r.daily_loss)
-                .map(|cap| cap.saturating_sub(daily_loss));
+                .map(|cap| cap.saturating_sub(daily_loss.plus(open_risk).unwrap_or(cap)));
             let eff_fixed = rule.and_then(|r| r.fixed).map(|f| f.min(risk.max_order));
             let eff_max_price = rule
                 .and_then(|r| r.max_price)
@@ -281,6 +327,7 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
                 "cooldown_until":cooldown_until,
                 "wallet_losses":streaks.wallet_losses.get(a).copied().unwrap_or(0),
                 "wallet_daily_loss":streaks.wallet_daily_loss.get(a),
+                "wallet_open_risk":open_risk,
                 "wallet_remaining_loss":remaining_loss,
                 "effective_rule":{
                     "fixed":eff_fixed,

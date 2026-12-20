@@ -6,9 +6,11 @@ use crate::{
     monitor::Graph,
     orders,
     protocol::{Book, Direction, MIN_SHARES, Market, keccak, mark, outcome_id, scalar, timestamp},
+    tier,
     units::*,
 };
 use anyhow::{Context, Result, bail, ensure};
+use futures_util::stream::{self, StreamExt};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -112,6 +114,7 @@ fn record_predict_exists(
 /// Selects the next non-muted wallet for signer REST polling: never-checked accounts first
 /// (followed before watch-only) for rapid initial backfill, then oldest-checked first so a
 /// failing wallet never starves other accounts (A05).
+#[cfg(test)]
 pub(super) fn pick_signer_target(
     c: &rusqlite::Connection,
     cfg: &Config,
@@ -1003,9 +1006,15 @@ impl Network {
             .run(move |c| {
                 let followed = follow::list(c, &cfg, &w)?;
                 let muted = follow::muted(c)?;
+                let tcfg = tier::TierConfig::load(c)?;
+                let mons = tier::WalletMonitor::load_all(c)?;
                 let mut list = vec![];
                 for a in unnamed {
                     if muted.contains(&a) {
+                        continue;
+                    }
+                    let tier_rank = mons.get(&a).map_or(tier::Tier::Normal, |m| m.tier);
+                    if tcfg.enabled && tier_rank == tier::Tier::Dormant {
                         continue;
                     }
                     let last = db::get::<i64>(c, &format!("name_checked:{a}"))?.unwrap_or(0);
@@ -1013,14 +1022,14 @@ impl Network {
                     if (last == 0 || t.saturating_sub(last) >= NAME_RETRY_MS)
                         && (failed == 0 || t.saturating_sub(failed) >= NAME_FAIL_RETRY_MS)
                     {
-                        list.push((!followed.contains(&a), a));
+                        list.push((tier_rank as u8, !followed.contains(&a), a));
                     }
                 }
                 list.sort();
                 Ok(list
                     .into_iter()
                     .take(NAME_BATCH)
-                    .map(|(_, a)| a)
+                    .map(|(_, _, a)| a)
                     .collect::<Vec<_>>())
             })
             .await?;
@@ -1206,6 +1215,8 @@ impl Network {
                 };
                 let status_addr = addr.clone();
                 let err_copy = err_msg.clone();
+                let cfg_poll = self.cfg.clone();
+                let w_poll = self.watch.clone();
                 self.db
                     .atomic(move |c| {
                         let key = format!("activity_status:{status_addr}");
@@ -1223,12 +1234,22 @@ impl Network {
                                 st.last_ok_ms = Some(checked_ms);
                             }
                             st.consecutive_failures = st.consecutive_failures.saturating_add(1);
-                            st.last_error = err_copy;
+                            st.last_error = err_copy.clone();
                         }
                         db::put(c, &key, &st)?;
                         if v1_ok && v2_ok {
                             db::put(c, &format!("bet_backfilled:{status_addr}"), &checked_ms)?;
                         }
+                        tier::on_signer_poll_finished(
+                            c,
+                            &cfg_poll,
+                            &w_poll,
+                            &status_addr,
+                            v1_ok,
+                            v2_ok,
+                            err_copy.as_deref(),
+                            checked_ms,
+                        )?;
                         Ok(())
                     })
                     .await?;
@@ -1441,31 +1462,46 @@ impl Network {
     pub async fn signer_loop(&self) -> Result<()> {
         loop {
             let targets = self.cache.read().await.targets.clone();
-            let mut fast_backfill = false;
+            let mut wait_ms = self.cfg.review_ms;
             if !targets.is_empty() {
                 let cfg = self.cfg.clone();
                 let w = self.watch.clone();
-                let picked = self
+                let (picked, next_wait, conc) = self
                     .db
-                    .run(move |c| pick_signer_target(c, &cfg, &w, &targets))
+                    .run(move |c| {
+                        let tcfg = tier::TierConfig::load(c)?;
+                        let conc = tcfg.signer_concurrency.clamp(1, 4);
+                        let (due, pace) =
+                            tier::pick_due_signers(c, &cfg, &w, &targets, now(), conc)?;
+                        Ok((due, pace, conc))
+                    })
                     .await?;
-                if let Some((addr, backfill)) = picked {
-                    fast_backfill = backfill;
-                    let state = self.scan(None, Some(&addr)).await;
-                    let ok = state.is_ok();
-                    self.health_of("按地址补账", state.map_err(|e| format!("{e:#}")))
-                        .await?;
-                    if ok {
-                        let _ = self.probe_predict_account(&addr).await;
+                wait_ms = next_wait;
+                if !picked.is_empty() {
+                    let results: Vec<Result<()>> = stream::iter(picked)
+                        .map(|addr| async move {
+                            let state = self.scan(None, Some(&addr)).await;
+                            if state.is_ok() {
+                                let _ = self.probe_predict_account(&addr).await;
+                            }
+                            state
+                        })
+                        .buffer_unordered(conc)
+                        .collect()
+                        .await;
+                    let mut overall = Ok(());
+                    for r in results {
+                        if let Err(e) = r {
+                            overall = Err(format!("{e:#}"));
+                        }
                     }
+                    self.health_of("按地址补账", overall).await?;
                 }
             }
-            let wait_ms = if fast_backfill {
-                self.cfg.review_ms.min(1000)
-            } else {
-                self.cfg.review_ms
-            };
-            sleep(Duration::from_millis(wait_ms)).await
+            tokio::select! {
+                _ = self.signer_wake.notified() => {}
+                _ = sleep(Duration::from_millis(wait_ms)) => {}
+            }
         }
     }
     pub async fn mark_once(&self) -> Result<()> {
@@ -1477,6 +1513,8 @@ impl Network {
         let max_age = self.cfg.book_age;
         self.db.run(move |c| {
             let g=Graph::load(c,&w)?;
+            let tcfg=tier::TierConfig::load(c)?;
+            let mons=if tcfg.enabled { tier::WalletMonitor::load_all(c)? } else { BTreeMap::new() };
             let mut summary=vec![];
             let time=now();
             let mut mapped=vec![];
@@ -1487,6 +1525,18 @@ impl Network {
                 mapped.push((id,snapshot,winner));
             }
             for a in g.addresses(&w){
+                let cash=g.balances.get(&a).copied();
+                // Skip zero-cash Dormant watch-only wallets with no tracked holdings when
+                // smart dormancy is enabled to cut JSON serialization and SQLite write load.
+                if tcfg.enabled
+                    && cash == Some(ZERO)
+                    && mons.get(&a).is_some_and(|m| m.tier == tier::Tier::Dormant)
+                    && !mapped.iter().any(|(_, s, _)| {
+                        s.as_ref().and_then(|h| h.entries.get(&a)).is_some_and(|p| p[0] > ZERO || p[1] > ZERO)
+                    })
+                {
+                    continue;
+                }
                 let mut value=ZERO;
                 let mut known=!mapped.is_empty()&&g.accounts.contains_key(&a);
                 let mut details=vec![];
@@ -1509,7 +1559,7 @@ impl Network {
                 }
                 let row=json!({
                     "address":a,"group":g.accounts.get(&a).map(|x|x.group.as_str()).unwrap_or("external"),
-                    "cash":g.balances.get(&a),"tracked_position_value":known.then_some(value),"markets":details,
+                    "cash":cash,"tracked_position_value":known.then_some(value),"markets":details,
                     "as_of":bjt(time)
                 });
                 summary.push(row);

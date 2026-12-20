@@ -312,6 +312,24 @@ struct MuteChange {
     revision: Option<String>,
 }
 
+/// Manually wakes or refreshes a watched wallet into Priority verification without touching
+/// follow permissions or risk limits.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WakeChange {
+    address: String,
+    #[serde(default)]
+    refresh: bool,
+}
+
+/// Updates smart-dormancy monitoring parameters (or toggles the master switch off to restore
+/// full legacy monitoring across all wallets).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TierConfigChange {
+    config: crate::tier::TierConfig,
+}
+
 struct ReviewCache {
     day: Option<i64>,
     today: i64,
@@ -541,6 +559,18 @@ impl App {
                     return Ok(not_allowed("POST"));
                 }
                 return self.mute(req).await;
+            }
+            "/api/wake" => {
+                if get {
+                    return Ok(not_allowed("POST"));
+                }
+                return self.wake(req).await;
+            }
+            "/api/monitor-tier" => {
+                if get {
+                    return Ok(not_allowed("POST"));
+                }
+                return self.monitor_tier(req).await;
             }
             _ => {
                 let action = match path.as_str() {
@@ -845,6 +875,85 @@ impl App {
             let mut view = report::watch(&tx, &app.cfg, &app.w)?;
             view["changes"] = json!(lines);
             Ok::<_, anyhow::Error>(view)
+        });
+        match saved.await? {
+            Ok(view) => Ok(json_reply(StatusCode::OK, &view)),
+            Err(e) => match e.downcast_ref::<Refused>() {
+                Some(refused) => Ok(error(StatusCode::CONFLICT, &refused.0)),
+                None => Err(e),
+            },
+        }
+    }
+    /// Manually wakes or refreshes a watched wallet into Priority verification without changing
+    /// follow permissions or risk limits.
+    async fn wake(self: Arc<Self>, req: Request<Incoming>) -> Result<Reply> {
+        let body = match body(req, limit("/api/wake")).await {
+            Ok(body) => body,
+            Err(reply) => return Ok(reply),
+        };
+        let Ok(change) = serde_json::from_slice::<WakeChange>(&body) else {
+            return Ok(error(StatusCode::BAD_REQUEST, "唤醒请求的格式不对"));
+        };
+        let Ok(addr) = crate::units::address(&change.address) else {
+            return Ok(error(StatusCode::BAD_REQUEST, "钱包地址格式错误"));
+        };
+        let app = self.clone();
+        let saved = tokio::task::spawn_blocking(move || {
+            {
+                let mut c = app.writer.lock().unwrap_or_else(PoisonError::into_inner);
+                let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let g = crate::monitor::Graph::load(&tx, &app.w)?;
+                if !g.accounts.contains_key(&addr) {
+                    anyhow::bail!(Refused("观察名单里没有这个地址".into()));
+                }
+                if change.refresh {
+                    crate::tier::request_refresh(&tx, &addr, "web", now())?;
+                } else {
+                    crate::tier::wake_wallet(
+                        &tx,
+                        &addr,
+                        "网页控制台手动唤醒",
+                        "manual",
+                        now(),
+                        false,
+                    )?;
+                }
+                tx.commit()?;
+            }
+            app.clear_caches();
+            let mut r = app.reader.lock().unwrap_or_else(PoisonError::into_inner);
+            let tx = r.transaction_with_behavior(TransactionBehavior::Deferred)?;
+            report::watch(&tx, &app.cfg, &app.w)
+        });
+        match saved.await? {
+            Ok(view) => Ok(json_reply(StatusCode::OK, &view)),
+            Err(e) => match e.downcast_ref::<Refused>() {
+                Some(refused) => Ok(error(StatusCode::CONFLICT, &refused.0)),
+                None => Err(e),
+            },
+        }
+    }
+    /// Updates smart-dormancy monitoring parameters or toggles the master switch on/off.
+    async fn monitor_tier(self: Arc<Self>, req: Request<Incoming>) -> Result<Reply> {
+        let body = match body(req, limit("/api/monitor-tier")).await {
+            Ok(body) => body,
+            Err(reply) => return Ok(reply),
+        };
+        let Ok(change) = serde_json::from_slice::<TierConfigChange>(&body) else {
+            return Ok(error(StatusCode::BAD_REQUEST, "监控分层配置的格式不对"));
+        };
+        let app = self.clone();
+        let saved = tokio::task::spawn_blocking(move || {
+            {
+                let mut c = app.writer.lock().unwrap_or_else(PoisonError::into_inner);
+                let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                change.config.save(&tx, "web")?;
+                tx.commit()?;
+            }
+            app.clear_caches();
+            let mut r = app.reader.lock().unwrap_or_else(PoisonError::into_inner);
+            let tx = r.transaction_with_behavior(TransactionBehavior::Deferred)?;
+            report::watch(&tx, &app.cfg, &app.w)
         });
         match saved.await? {
             Ok(view) => Ok(json_reply(StatusCode::OK, &view)),

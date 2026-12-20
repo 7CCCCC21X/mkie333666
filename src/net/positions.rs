@@ -119,7 +119,7 @@ impl Network {
         };
         let t = now();
         let cache = self.cache.read().await;
-        let accounts = cache.targets.iter().cloned().collect::<Vec<_>>();
+        let all_targets = cache.targets.clone();
         // Verify target share balances as soon as Predict opens the upcoming round's orderbook
         // (matching `Network::relevant`) so pre-round trades never fall back to `目标持仓待核验`.
         // Only blocks before a market's end: after end, winning shares settle out without fills.
@@ -135,20 +135,38 @@ impl Network {
         }
         let mut snapshots = vec![];
         for m in markets {
+            let cfg_sel = self.cfg.clone();
+            let w_sel = self.watch.clone();
+            let targets_sel = all_targets.clone();
+            let mid = m.id.clone();
+            let accounts = self
+                .db
+                .run(move |c| {
+                    crate::tier::select_position_targets(c, &cfg_sel, &w_sel, &targets_sel, &mid, t)
+                })
+                .await?;
+            if accounts.is_empty() {
+                continue;
+            }
             snapshots.push((
                 m.id.clone(),
                 self.http.holdings(&m, &accounts, &head).await?,
             ));
         }
+        if snapshots.is_empty() {
+            return Ok(());
+        }
         if self.http.header(head.height).await?.hash != head.hash {
             self.reorg().await?;
             anyhow::bail!("持仓核对期间发生重组");
         }
-        self.db
+        let woke_any = self
+            .db
             .atomic(move |c| {
                 if db::flag(c, "reorg")? {
-                    return Ok(());
+                    return Ok(false);
                 }
+                let mut woke = false;
                 for (id, holdings) in snapshots {
                     for (a, values) in &holdings.entries {
                         Engine::verify_target(
@@ -159,12 +177,34 @@ impl Network {
                             *values,
                             holdings.observed,
                         )?;
+                        if values[0] > ZERO || values[1] > ZERO {
+                            woke |= crate::tier::on_chain_activity(
+                                c,
+                                a,
+                                &format!("市场 {id} 检测到目标持仓份额"),
+                                "shares",
+                                holdings.observed,
+                            )?;
+                        }
                     }
-                    db::put(c, &format!("holdings:{id}"), &holdings)?;
+                    let key = format!("holdings:{id}");
+                    let mut merged = db::get::<Holdings>(c, &key)?.unwrap_or_else(|| Holdings {
+                        block: holdings.block,
+                        observed: holdings.observed,
+                        entries: BTreeMap::new(),
+                    });
+                    merged.block = holdings.block;
+                    merged.observed = holdings.observed;
+                    merged.entries.extend(holdings.entries);
+                    db::put(c, &key, &merged)?;
                 }
-                Ok(())
+                Ok(woke)
             })
-            .await
+            .await?;
+        if woke_any {
+            self.signer_wake.notify_one();
+        }
+        Ok(())
     }
     pub(super) async fn positions_loop(&self) -> Result<()> {
         let mut failures = 0u32;

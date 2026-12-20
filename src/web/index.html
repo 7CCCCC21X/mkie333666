@@ -309,6 +309,18 @@
       <div class="intro">
         <p id="w-sub" class="muted small"></p>
         <p id="w-note" class="muted small"></p>
+        <p id="w-trimmed-note" class="error" role="status" hidden></p>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h2>钱包监控分层</h2>
+          <div class="filters compact">
+            <span id="tier-mode-state"></span>
+            <button id="tier-toggle" type="button" class="mini"></button>
+          </div>
+        </div>
+        <div id="w-monitor-kpis" class="kpis"></div>
+        <p id="w-monitor-sub" class="muted small"></p>
       </div>
       <div class="card">
         <div class="card-head"><h2>新关联账号自动跟单</h2><span id="auto-state"></span></div>
@@ -322,6 +334,16 @@
           <h2>观察账号</h2>
           <div class="filters compact">
             <input id="w-search" type="search" placeholder="搜名称或地址" spellcheck="false" aria-label="搜名称或地址">
+            <select id="w-filter" aria-label="筛选账号">
+              <option value="all">筛选：全部</option>
+              <option value="has_bal">仅看有余额</option>
+              <option value="zero_bal">仅看零余额</option>
+              <option value="active">仅看活跃（重点+正常）</option>
+              <option value="sleeping">仅看低频与休眠</option>
+              <option value="error">仅看查询异常</option>
+              <option value="position">仅看存在持仓</option>
+              <option value="woken">仅看今日自动唤醒</option>
+            </select>
             <select id="w-sort" aria-label="排序方式">
               <option value="default">排序：默认（跟单优先）</option>
               <option value="pnl_desc">排序：我的盈亏（高 → 低）</option>

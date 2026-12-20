@@ -333,6 +333,8 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
     let predict_statuses = follow::predict_statuses(c)?;
     let bets = follow::last_bets_at(c, t)?;
     let activity_statuses = follow::activity_statuses(c)?;
+    let mon = crate::tier::evaluate_all(c, cfg, w, t)?;
+    let historical_trimmed = follow::historical_trimmed_audit(c)?;
     let risk = Risk::load(c, cfg)?;
     let rules = risk::wallet_rules(c)?;
     let rules_rev = risk::wallet_rules_hash(&rules)?;
@@ -357,6 +359,8 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
             let act_status = activity_statuses.get(a);
             let last = bet.and_then(follow::LastBet::latest_detail);
             let act_state = follow::activity_state(bet, act_status);
+            let wmon = mon.wallets.get(a);
+            let tier_val = wmon.map_or(crate::tier::Tier::Normal, |m| m.tier);
             let is_muted = muted.contains(a);
             let predict_exists = if last.is_some() {
                 Some(true)
@@ -394,7 +398,7 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
                     30
                 },
             );
-            json!({
+            let mut row = json!({
                 "address":a,"name":clean(&x.name),"group":clean(&x.group),"follow":followed.contains(a),
                 "muted":is_muted,"predict_exists":predict_exists,
                 "cash":g.balances.get(a),"hops":g.paths.get(a).map(Vec::len),
@@ -420,7 +424,22 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
                     "loss_streak":eff_streak,
                     "cooldown_mins":eff_cooldown,
                 },
-            })
+            });
+            row["tier"] = json!(tier_val.code());
+            row["tier_label"] = json!(tier_val.label());
+            row["tier_icon"] = json!(tier_val.icon());
+            row["tier_reason"] = json!(wmon.map(|m| m.reason.as_str()).unwrap_or(""));
+            row["balance_checked_ms"] =
+                json!(wmon.map(|m| m.state.balance_checked_ms).filter(|&v| v > 0));
+            row["balance_block"] = json!(wmon.map(|m| m.state.balance_block).filter(|&v| v > 0));
+            row["next_poll_ms"] = json!(wmon.map(|m| m.state.next_poll_ms).filter(|&v| v > 0));
+            row["last_wake_ms"] = json!(wmon.and_then(|m| m.state.last_wake_ms));
+            row["last_wake_day"] = json!(wmon.map(|m| m.state.last_wake_day).unwrap_or(0));
+            row["wake_reason"] = json!(wmon.and_then(|m| m.state.wake_reason.as_deref()));
+            row["has_open_position"] = json!(wmon.is_some_and(|m| m.has_our_position));
+            row["has_target_position"] = json!(wmon.is_some_and(|m| m.has_target_position));
+            row["has_pending_order"] = json!(wmon.is_some_and(|m| m.has_pending_order));
+            row
         })
         .collect::<Vec<_>>();
     let mut candidates = g.candidates.iter().collect::<Vec<_>>();
@@ -441,8 +460,11 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
         external.insert(a, json!(v));
     }
     Ok(json!({
-        "live":live,"follow_count":followed.len(),"muted_count":muted_count,"missing_predict_count":missing_predict_count,
+        "live":live,"follow_count":followed.len(),"follow_limit":follow::MOST,
+        "muted_count":muted_count,"missing_predict_count":missing_predict_count,
         "follow_editable":follow::editable(c)?,"follow_auto":follow::auto(c)?,"follow_revision":follow::revision(c, cfg, w)?,"wallet_rules_revision":rules_rev,"most_items":follow::MOST_ITEMS,"name_chars":follow::NAME,
+        "monitor_summary":mon.summary,"tier_config":mon.config,"historical_trimmed":historical_trimmed,
+        "today_bjt":beijing_day(t),
         "accounts":accounts,"candidates":candidates,"external_above":external,
         "public":g.public.len(),"contracts":g.contracts.len(),"paths":g.paths.len(),
         "threshold":cfg.threshold,"head":db::get::<Value>(c,"head")?,

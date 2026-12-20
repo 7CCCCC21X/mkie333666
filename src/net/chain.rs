@@ -497,22 +497,17 @@ impl Network {
                 contracts.insert(a);
             }
         }
-        let audit = g
-            .last_snapshot
-            .is_none_or(|last| n.saturating_sub(last) >= self.cfg.audit_blocks)
-            || previous.is_none();
-        let values = if audit {
-            Some(self.http.balances(&g.addresses(&self.watch), n).await?)
-        } else {
-            None
-        };
-        // A brief outage can fit within one RPC range. A credit followed by
-        // a debit in that range still needs the latest confirmed balance in its
-        // notification, even when the range already ends at the chain cursor.
+        let mut transfer_addrs = BTreeSet::new();
         let mut incoming = BTreeSet::new();
         let mut transient = BTreeSet::new();
         for tx in &grouped {
             for h in tx {
+                if g.accounts.contains_key(&h.from) {
+                    transfer_addrs.insert(h.from.clone());
+                }
+                if g.accounts.contains_key(&h.to) {
+                    transfer_addrs.insert(h.to.clone());
+                }
                 if incoming.contains(&h.from) {
                     transient.insert(h.from.clone());
                 }
@@ -523,6 +518,38 @@ impl Network {
                 }
             }
         }
+        let has_account_deposit = !incoming.is_empty();
+        let audit = g
+            .last_snapshot
+            .is_none_or(|last| n.saturating_sub(last) >= self.cfg.audit_blocks)
+            || previous.is_none();
+        let values = if audit {
+            let all_addrs = g.addresses(&self.watch);
+            let cfg_sel = self.cfg.clone();
+            let w_sel = self.watch.clone();
+            let g_sel = g.clone();
+            let tx_sel = transfer_addrs.clone();
+            let to_query = self
+                .db
+                .run(move |c| {
+                    crate::tier::select_balance_audit_targets(
+                        c,
+                        &cfg_sel,
+                        &w_sel,
+                        &all_addrs,
+                        &g_sel,
+                        &tx_sel,
+                        now(),
+                    )
+                })
+                .await?;
+            Some(self.http.balances(&to_query, n).await?)
+        } else {
+            None
+        };
+        // A brief outage can fit within one RPC range. A credit followed by
+        // a debit in that range still needs the latest confirmed balance in its
+        // notification, even when the range already ends at the chain cursor.
         let report = if n < confirmed { incoming } else { transient };
         let catchup = if report.is_empty() {
             None
@@ -667,6 +694,10 @@ impl Network {
             self.reorg().await?;
             bail!("实时成交在确认后消失")
         };
+        if has_account_deposit {
+            self.signer_wake.notify_one();
+            self.market_wake.notify_one();
+        }
         let kicked = self.ws_hub.check_missed_logs(&confirmed_fills);
         if !kicked.is_empty() {
             let hosts = kicked

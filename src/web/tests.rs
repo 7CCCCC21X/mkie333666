@@ -1822,3 +1822,127 @@ async fn mute_endpoint_and_predict_absence_badges_work_end_to_end() -> Result<()
     assert_eq!(find(&unmuted.body, &non_predict)["follow"], json!(false));
     Ok(())
 }
+
+#[tokio::test]
+async fn monitor_tier_and_wake_endpoints_work_end_to_end() -> Result<()> {
+    let s = Console::start(false).await?;
+    let cfg = Config::load("config.json")?;
+    let w = Watchlist::load("watchlist.json")?;
+    let watch_only = w
+        .accounts
+        .iter()
+        .find(|a| !a.paper_signal)
+        .unwrap_or(&w.accounts[0])
+        .address
+        .clone();
+    let now_ms = now();
+    let ten_days_ago = now_ms - 10 * 86_400_000;
+    let mut c = db::open(&s.path)?;
+    db::write(&mut c, |tx| {
+        follow::adopt(tx, &cfg, &w, &follow::configured(&cfg, &w, false), now_ms)?;
+        // Ensure `watch_only` is watch-only and has 10 days of confirmed zero balance + clean activity.
+        let mut list = follow::list(tx, &cfg, &w)?;
+        list.remove(&watch_only);
+        db::put(tx, follow::IN_FORCE, &list)?;
+        let mut g = crate::monitor::Graph::load(tx, &w)?;
+        g.snapshot(
+            tx,
+            &cfg,
+            &crate::monitor::Balances::from([(watch_only.clone(), crate::units::ZERO)]),
+            100,
+            ten_days_ago,
+        )?;
+        g.snapshot(
+            tx,
+            &cfg,
+            &crate::monitor::Balances::from([(watch_only.clone(), crate::units::ZERO)]),
+            200,
+            now_ms - 60_000,
+        )?;
+        g.save(tx)?;
+        let mut st = crate::tier::WalletMonitor::load_one(tx, &watch_only)?;
+        st.zero_since_ms = Some(ten_days_ago);
+        st.balance_checked_ms = now_ms - 60_000;
+        st.save_one(tx, &watch_only)?;
+        db::put(
+            tx,
+            &format!("activity_status:{watch_only}"),
+            &follow::WalletActivityStatus {
+                last_checked_ms: now_ms - 60_000,
+                last_ok_ms: Some(now_ms - 60_000),
+                v1_ok: Some(true),
+                v2_ok: Some(true),
+                consecutive_failures: 0,
+                last_error: None,
+            },
+        )?;
+        Ok(())
+    })?;
+
+    // 1. `/api/watch` exposes `monitor_summary`, `tier_config`, `follow_limit: 100`, and Dormant row.
+    let w0 = s.get("/api/watch", Some(TOKEN)).await?;
+    assert_eq!(w0.status, 200, "{}", w0.body);
+    assert_eq!(w0.body["follow_limit"], json!(100));
+    assert_eq!(w0.body["tier_config"]["enabled"], json!(true));
+    assert_eq!(w0.body["monitor_summary"]["dormant"], json!(1));
+    let find = |body: &Value, addr: &str| {
+        body["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["address"] == json!(addr))
+            .unwrap()
+            .clone()
+    };
+    let row0 = find(&w0.body, &watch_only);
+    assert_eq!(row0["tier"], json!("dormant"));
+    assert_eq!(row0["follow"], json!(false));
+
+    // 2. `POST /api/monitor-tier` turns smart dormancy OFF -> Dormant immediately restores to Normal.
+    let off = s
+        .post_json("/api/monitor-tier", &json!({"config": {"enabled": false}}))
+        .await?;
+    assert_eq!(off.status, 200, "{}", off.body);
+    assert_eq!(off.body["tier_config"]["enabled"], json!(false));
+    assert_eq!(off.body["monitor_summary"]["dormant"], json!(0));
+    assert_eq!(find(&off.body, &watch_only)["tier"], json!("normal"));
+
+    // Invalid threshold rejected with 409 Conflict.
+    let bad = s
+        .post_json(
+            "/api/monitor-tier",
+            &json!({"config": {"lowIdleHours": 9999}}),
+        )
+        .await?;
+    assert_eq!(bad.status, 409, "{}", bad.body);
+
+    // Re-enable smart dormancy -> returns to Dormant cleanly.
+    let on = s
+        .post_json("/api/monitor-tier", &json!({"config": {"enabled": true}}))
+        .await?;
+    assert_eq!(on.status, 200, "{}", on.body);
+    assert_eq!(find(&on.body, &watch_only)["tier"], json!("dormant"));
+
+    // 3. `POST /api/wake` wakes the dormant wallet to Priority WITHOUT auto-enabling follow.
+    let woken = s
+        .post_json(
+            "/api/wake",
+            &json!({"address": watch_only, "refresh": false}),
+        )
+        .await?;
+    assert_eq!(woken.status, 200, "{}", woken.body);
+    let row_w = find(&woken.body, &watch_only);
+    assert_eq!(row_w["tier"], json!("priority"));
+    assert_eq!(row_w["follow"], json!(false));
+
+    // 4. `POST /api/wake` with `refresh: true` succeeds cleanly.
+    let ref_r = s
+        .post_json(
+            "/api/wake",
+            &json!({"address": watch_only, "refresh": true}),
+        )
+        .await?;
+    assert_eq!(ref_r.status, 200, "{}", ref_r.body);
+    assert_eq!(find(&ref_r.body, &watch_only)["follow"], json!(false));
+    Ok(())
+}

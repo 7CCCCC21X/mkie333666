@@ -2705,9 +2705,10 @@ impl StatsStamp {
              WHERE key IN ('pause','emergency','reorg','live','risk','follow',
                            'muted_accounts','watch_graph','execution_cash','cash_dirty','funds_ready',
                            'wallet_ready','streak_state','wallet_rules','unredeemed_pending',
-                           'unredeemed_ref_cash','live_cash_baseline')
+                           'unredeemed_ref_cash','live_cash_baseline','monitor_tier_cfg')
                 OR (key>='last_bet_' AND key<'last_bet`')
                 OR (key>'activity_status:' AND key<'activity_status;')
+                OR (key>'wallet_mon:' AND key<'wallet_mon;')
                 OR (key>'other_day:' AND key<'other_day;')
                 OR (key>'predict_exists:' AND key<'predict_exists;')
                 OR (key>'unredeemed:' AND key<'unredeemed;')
@@ -3021,6 +3022,35 @@ pub fn wallet_page(
             fmt_ok(st.v1_ok),
             fmt_ok(st.v2_ok),
             st.consecutive_failures
+        ));
+    }
+    if let Ok(mon) = crate::tier::evaluate_all(c, cfg, w, t)
+        && let Some(eval) = mon.wallets.get(addr)
+    {
+        let mut meta = vec![eval.reason.clone()];
+        if eval.state.balance_checked_ms > 0 {
+            meta.push(format!(
+                "余额核对 {}",
+                crate::units::format_activity_bjt(t, eval.state.balance_checked_ms)
+            ));
+        }
+        if eval.state.next_poll_ms > t {
+            meta.push(format!(
+                "下次补查 {}",
+                crate::units::format_activity_bjt(t, eval.state.next_poll_ms)
+            ));
+        }
+        if let Some(w_ms) = eval.state.last_wake_ms {
+            meta.push(format!(
+                "最近唤醒 {}",
+                crate::units::format_activity_bjt(t, w_ms)
+            ));
+        }
+        s.push_str(&format!(
+            "监控分层：{} {}（{}）\n",
+            eval.tier.icon(),
+            eval.tier.label(),
+            meta.join(" · ")
         ));
     }
     let risk = crate::risk::Risk::load(c, cfg)?;

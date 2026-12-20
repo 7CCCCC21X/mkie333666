@@ -15,5 +15,6 @@ pub mod review;
 pub mod risk;
 pub mod study;
 pub mod telegram;
+pub mod tier;
 pub mod units;
 pub mod web;

@@ -77,15 +77,38 @@ impl Graph {
             follow::stored(db)?,
             follow::muted(db)?,
         );
+        // Load existing `tracked:` and `context:` maps in two single-scan queries so saving
+        // 500-1000 accounts only writes rows that actually changed.
+        let mut existing_tracked = BTreeSet::<String>::new();
+        {
+            let mut q = db.prepare_cached(
+                "SELECT substr(key,9) FROM kv WHERE key>'tracked:' AND key<'tracked;'",
+            )?;
+            for row in q.query_map([], |r| r.get::<_, String>(0))? {
+                existing_tracked.insert(row?);
+            }
+        }
+        let mut existing_context = BTreeMap::<String, String>::new();
+        {
+            let mut q = db.prepare_cached(
+                "SELECT substr(key,9), value FROM kv WHERE key>'context:' AND key<'context;'",
+            )?;
+            for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+                let (k, raw) = row?;
+                if let Ok(v) = serde_json::from_str::<String>(&raw) {
+                    existing_context.insert(k, v);
+                }
+            }
+        }
         // Accounts saved before these times were kept count as tracked all along.
-        let kept: bool = db
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM kv WHERE key>=?1||':' AND key<?1||';')")?
-            .query_row([TRACKED.trim_end_matches(':')], |r| r.get(0))?;
-        let time = if kept { now() } else { 0 };
+        let time = if existing_tracked.is_empty() {
+            0
+        } else {
+            now()
+        };
         for (a, account) in &self.accounts {
-            let since = format!("{TRACKED}{a}");
-            if db::get::<i64>(db, &since)?.is_none() {
-                db::put(db, &since, &time)?;
+            if !existing_tracked.contains(a) {
+                db::put(db, &format!("{TRACKED}{a}"), &time)?;
             }
             let group = permission(live, followed.as_ref(), muted.contains(a), a, account);
             let cash = self
@@ -99,7 +122,10 @@ impl Graph {
                 cash,
                 self.describe_path(a)
             );
-            db::put(db, &format!("context:{a}"), summary.trim())?;
+            let trimmed = summary.trim();
+            if existing_context.get(a).map(String::as_str) != Some(trimmed) {
+                db::put(db, &format!("context:{a}"), trimmed)?;
+            }
         }
         db::put(db, "watch_graph", self)
     }
@@ -232,9 +258,14 @@ impl Graph {
         block: u64,
         time: i64,
     ) -> Result<Vec<String>> {
+        let tcfg = crate::tier::TierConfig::load(db)?;
         let mut sent = vec![];
         for (a, &v) in values {
             let old = self.balances.insert(a.clone(), v);
+            if self.accounts.contains_key(a) {
+                let _ =
+                    crate::tier::record_balance_observation(db, a, v, block, time, &tcfg, true)?;
+            }
             if !cfg.own.contains(a)
                 && !cfg.blocked.contains(a)
                 && v > cfg.threshold
@@ -512,6 +543,7 @@ impl<'a> Tracker<'a> {
         };
         let mut changes = BTreeMap::<String, (Amount, Amount)>::new();
         let mut last = None;
+        let mut credited_accounts = BTreeMap::<String, Amount>::new();
         for h in events {
             ensure!(
                 h.tx == first.tx && h.block == first.block && last.is_none_or(|i| i < h.index),
@@ -522,6 +554,10 @@ impl<'a> Tracker<'a> {
                 continue;
             }
             self.trace(db, g, h)?;
+            if g.accounts.contains_key(&h.to) {
+                let entry = credited_accounts.entry(h.to.clone()).or_insert(ZERO);
+                *entry = entry.plus(h.amount)?;
+            }
             if g.balances.contains_key(&h.from) {
                 let entry = changes.entry(h.from.clone()).or_default();
                 entry.1 = entry.1.plus(h.amount)?;
@@ -530,6 +566,9 @@ impl<'a> Tracker<'a> {
                 let entry = changes.entry(h.to.clone()).or_default();
                 entry.0 = entry.0.plus(h.amount)?;
             }
+        }
+        for (a, credit) in credited_accounts {
+            let _ = crate::tier::on_deposit(db, &a, credit, first.time)?;
         }
         let mut sent = vec![];
         for (a, (credit, debit)) in changes {

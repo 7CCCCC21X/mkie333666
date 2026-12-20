@@ -471,6 +471,7 @@ async fn main() -> Result<()> {
             let mut console = false;
             let configured = follow::configured(&cfg, &w, true);
             let mut follows = configured.clone();
+            let mut refused_follows = Vec::new();
             if ledger.is_file() {
                 let c = db::open_readonly(&ledger)?;
                 ensure!(db::flag(&c, "live")?, "实盘账本模式不符");
@@ -481,19 +482,32 @@ async fn main() -> Result<()> {
                 let next = risk::next_start(&c, &cfg)?;
                 console = next != risk::Risk::of(&cfg);
                 next.apply(&mut cfg);
-                follows = follow::next_start(&c, &cfg, &configured)?;
+                let merge = follow::next_start_detail(&c, &cfg, &configured)?;
+                follows = merge.list;
+                refused_follows = merge.refused;
             }
             let mut report = net::exchange::check(&cfg, &w, wallet).await?;
             let settings = Bot::load(&cfg).and_then(|_| check::daily_at(&cfg));
             check::refuse_settings(&mut report, settings.map(drop));
             // The accounts the start will follow, the console's changes included.
             report["signals"] = json!(follows.len());
+            report["signals_limit"] = json!(follow::MOST);
+            if !refused_follows.is_empty()
+                && let Some(notes) = report["notes"].as_array_mut()
+            {
+                notes.push(json!(format!(
+                    "跟单账号已满 {} 个，本次配置新增的 {} 个账号将被拒绝（不会裁剪已有跟单名单）",
+                    follow::MOST,
+                    refused_follows.len()
+                )));
+            }
             if follows != configured
                 && let Some(notes) = report["notes"].as_array_mut()
             {
                 notes.push(json!(format!(
-                    "跟单名单含网页控制台的改动：启动后跟单 {} 个账号，LIVE_ALLOWLIST 里是 {} 个。在控制台“集群”页可以查看和修改",
+                    "跟单名单含网页控制台的改动：启动后跟单 {} / {} 个账号，LIVE_ALLOWLIST 里是 {} 个。在控制台“集群”页可以查看和修改",
                     follows.len(),
+                    follow::MOST,
                     configured.len()
                 )));
             }

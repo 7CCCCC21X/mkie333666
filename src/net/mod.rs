@@ -459,6 +459,7 @@ pub struct Network {
     cache: Arc<RwLock<Cache>>,
     wake: Arc<Notify>,
     market_wake: Arc<Notify>,
+    signer_wake: Arc<Notify>,
     archive: Arc<Archive>,
     ws_hub: Arc<WsHub>,
 }
@@ -518,6 +519,7 @@ impl Network {
             cache: Arc::new(RwLock::new(cache)),
             wake: Arc::new(Notify::new()),
             market_wake: Arc::new(Notify::new()),
+            signer_wake: Arc::new(Notify::new()),
             archive: Arc::default(),
             ws_hub: Arc::new(WsHub::new(ws_count)),
         })

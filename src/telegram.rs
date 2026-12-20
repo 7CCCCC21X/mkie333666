@@ -216,7 +216,7 @@ const RISK_CONFIRM_TAG: &str = "confirm_risk";
 /// A confirmation counts only this soon after the tap that asked for it.
 const CONFIRM_MS: i64 = 60_000;
 /// The list behind Telegram's menu button. Picking one sends it at once, like typing it.
-const MENU: [(&str, &str); 20] = [
+const MENU: [(&str, &str); 25] = [
     ("status", "查看数据源、暂停状态和持仓"),
     (
         "check",
@@ -242,6 +242,20 @@ const MENU: [(&str, &str); 20] = [
         "单钱包详情：/wallet 用户名或地址，查看我的跟单盈亏胜率和最近投注",
     ),
     ("list", "跟单名单：当前跟单地址、我的盈亏胜率和最近投注时间"),
+    (
+        "monitor",
+        "监控资源与四级分层统计（重点/正常/低频/休眠与唤醒）",
+    ),
+    ("active", "活跃钱包：查看当前重点与正常监控的账号"),
+    ("sleeping", "休眠钱包：查看当前低频监控与长期休眠的账号"),
+    (
+        "wake",
+        "手动唤醒：/wake 地址或名称，立即恢复优先核验（私信）",
+    ),
+    (
+        "refresh",
+        "立即核验：/refresh 地址或名称，立即排入优先刷新（私信）",
+    ),
     (
         "settings",
         "跟单设置：查看当前下单比例/固定金额与即时跟单开关",
@@ -272,6 +286,7 @@ const MENU_TEXT: &str = "按钮在输入框下方：
 钱包排行：按近 24 小时、7 天、全部统计我跟各钱包的胜率、ROI 与净盈亏（/wallet 用户名或地址 看单钱包详情）
 跟单质量（/quality）：对比目标原始盈亏与我方实盘盈亏、滑点、手续费及“目标赢但我方亏”归因
 跟单名单：现在跟单的账号、我的跟单盈亏胜率、最近投注时间和修改方法
+监控分层（/monitor、/active、/sleeping）：查看四级监控统计、活跃/低频/休眠钱包与今日唤醒
 添加跟单：弹出回复框，直接回复要跟单的地址
 跟单设置：查看当前的下单方式（固定金额/按比例）、单笔上限和即时跟单开关
 即时跟单：一键核对并切换“一有主动买入就自动跟”（开启后不再要求 3 秒内买满 500 U）
@@ -281,6 +296,7 @@ const MENU_TEXT: &str = "按钮在输入框下方：
 输入框旁的“菜单”里也有这些指令，选中后立即执行，不再确认。
 私信机器人：
 • 改跟单名单：点“添加跟单”或发 /follow、/watch、/unfollow，核对后 60 秒内点确认保存。
+• 唤醒与刷新：发 /wake 地址或名称 手动唤醒，/refresh 地址或名称 立即核验（不改跟单授权）。
 • 设跟单比例/固定金额：发 /ratio 10% 50（按目标 10%，上限 50 U）或 /fixed 20（每单固定 20 U）。
 • 切换即时跟单：点“即时跟单”或发 /instant on / /instant off。";
 
@@ -434,6 +450,16 @@ enum Ask {
     Reply(Mode),
     /// The button that saves a checked change, carrying its unique confirmation code.
     Apply(Mode, Option<i64>),
+    /// Tiered wallet monitoring resource & counts summary (`/monitor`).
+    Monitor,
+    /// Active (Priority + Normal) watched wallets (`/active`).
+    Active,
+    /// Low-frequency and Dormant watched wallets (`/sleeping`).
+    Sleeping,
+    /// Manually wakes a watched wallet (`/wake <addr|name>`, private chat only).
+    Wake(String),
+    /// Requests immediate verification for a watched wallet (`/refresh <addr|name>`, private chat only).
+    Refresh(String),
 }
 /// Room reserved for the "【实盘 · 机器人状态】YYYY-MM-DD HH:MM:SS 北京时间\n" alert header.
 const CONFIRM_HEADER_MARGIN: usize = 80;
@@ -483,6 +509,12 @@ fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
         if name == "/wallet" {
             return Some(Ask::Wallet(addresses(text).trim().to_owned()));
         }
+        if name == "/wake" {
+            return Some(Ask::Wake(addresses(text).trim().to_owned()));
+        }
+        if name == "/refresh" {
+            return Some(Ask::Refresh(addresses(text).trim().to_owned()));
+        }
         if name == "/review" {
             let arg = addresses(text).trim();
             if !arg.is_empty() {
@@ -515,6 +547,9 @@ fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
     Some(match command(text, me) {
         Some("/status") => Ask::Status,
         Some("/settings" | "/config") => Ask::Settings,
+        Some("/monitor") => Ask::Monitor,
+        Some("/active") => Ask::Active,
+        Some("/sleeping") => Ask::Sleeping,
         Some("/start" | "/menu") => Ask::Menu,
         Some("/pause" | "/stop_open") => Ask::Now(Act::Pause),
         Some("/emergency") => Ask::Now(Act::Emergency),
@@ -1772,6 +1807,9 @@ impl Bot {
             Ask::ReviewDay(arg) => Some(self.review_day(db, arg)),
             Ask::MissedFor(arg) => Some(self.missed_detail(db, arg)),
             Ask::Settings => Some(self.settings_view(db)),
+            Ask::Monitor => Some(self.monitor_view(db)),
+            Ask::Active => Some(self.active_view(db)),
+            Ask::Sleeping => Some(self.sleeping_view(db)),
             _ => None,
         };
         db::write(db, |c| {
@@ -1809,7 +1847,62 @@ impl Bot {
                 | Ask::Wallet(_)
                 | Ask::ReviewDay(_)
                 | Ask::MissedFor(_)
-                | Ask::Settings => page.take().unwrap_or_default(),
+                | Ask::Settings
+                | Ask::Monitor
+                | Ask::Active
+                | Ask::Sleeping => page.take().unwrap_or_default(),
+                Ask::Wake(_) | Ask::Refresh(_) if !private => {
+                    "唤醒或立即核验只能在和机器人的私信里执行，请私信机器人。".to_owned()
+                }
+                Ask::Wake(_) | Ask::Refresh(_) if self.settings.is_none() => {
+                    "唤醒或立即核验只能由常驻进程执行。".to_owned()
+                }
+                Ask::Wake(query) => {
+                    let (_, w) = self.settings.as_deref().context("缺少设置")?;
+                    match crate::tier::resolve_watched_address(c, w, &query)? {
+                        Ok((addr, name)) => {
+                            let label = if name.is_empty() {
+                                addr.clone()
+                            } else {
+                                format!("{name} {addr}")
+                            };
+                            crate::tier::wake_wallet(
+                                c,
+                                &addr,
+                                &format!("Telegram 手动唤醒（用户 {user}）"),
+                                "manual",
+                                time,
+                                false,
+                            )?;
+                            format!(
+                                "已唤醒并加入优先核验队列：{label}\n将立即重新核对余额、持仓与最近成交（不会更改原有跟单授权与风控）。"
+                            )
+                        }
+                        Err(msg) => msg,
+                    }
+                }
+                Ask::Refresh(query) => {
+                    let (_, w) = self.settings.as_deref().context("缺少设置")?;
+                    match crate::tier::resolve_watched_address(c, w, &query)? {
+                        Ok((addr, name)) => {
+                            let label = if name.is_empty() {
+                                addr.clone()
+                            } else {
+                                format!("{name} {addr}")
+                            };
+                            crate::tier::request_refresh(
+                                c,
+                                &addr,
+                                &format!("telegram:{user}"),
+                                time,
+                            )?;
+                            format!(
+                                "已排入立即核验队列：{label}\n将优先刷新余额、持仓与最近成交（不会更改原有跟单授权与风控）。"
+                            )
+                        }
+                        Err(msg) => msg,
+                    }
+                }
                 Ask::Menu => MENU_TEXT.to_owned(),
                 Ask::Cancel => "已取消，没有执行任何操作。".to_owned(),
                 Ask::Confirm(act) => {
@@ -2032,6 +2125,30 @@ impl Bot {
         let (cfg, _) = settings.as_ref();
         crate::check::snapshot(db, |c| settings_page(c, cfg))
             .unwrap_or_else(|e| format!("跟单设置没有完成：{e:#}"))
+    }
+    fn monitor_view(&self, db: &mut Connection) -> String {
+        let Some(settings) = &self.settings else {
+            return "监控统计只能在常驻进程里使用".to_owned();
+        };
+        let (cfg, w) = settings.as_ref();
+        crate::check::snapshot(db, |c| crate::tier::monitor_page(c, cfg, w, now()))
+            .unwrap_or_else(|e| format!("监控统计没有完成：{e:#}"))
+    }
+    fn active_view(&self, db: &mut Connection) -> String {
+        let Some(settings) = &self.settings else {
+            return "活跃钱包列表只能在常驻进程里使用".to_owned();
+        };
+        let (cfg, w) = settings.as_ref();
+        crate::check::snapshot(db, |c| crate::tier::active_page(c, cfg, w, now()))
+            .unwrap_or_else(|e| format!("活跃钱包列表没有完成：{e:#}"))
+    }
+    fn sleeping_view(&self, db: &mut Connection) -> String {
+        let Some(settings) = &self.settings else {
+            return "休眠钱包列表只能在常驻进程里使用".to_owned();
+        };
+        let (cfg, w) = settings.as_ref();
+        crate::check::snapshot(db, |c| crate::tier::sleeping_page(c, cfg, w, now()))
+            .unwrap_or_else(|e| format!("休眠钱包列表没有完成：{e:#}"))
     }
     /// Fill the menu button's list, for the allowed chats only. Telegram keeps the list,
     /// so a failure here only waits for the next start; typed commands work regardless.
@@ -2764,6 +2881,11 @@ mod tests {
                     "quality",
                     "wallet",
                     "list",
+                    "monitor",
+                    "active",
+                    "sleeping",
+                    "wake",
+                    "refresh",
                     "settings",
                     "ratio",
                     "fixed",
@@ -4002,6 +4124,101 @@ mod tests {
             "{saved_off}"
         );
         assert!(!Risk::load(&c, &cfg)?.instant_follow);
+        Ok(())
+    }
+
+    #[test]
+    fn telegram_monitor_active_sleeping_wake_and_refresh_commands() -> Result<()> {
+        let mut c = db::memory()?;
+        let (mut bot, cfg, w) = follow_bot(&c)?;
+        bot.chats.push(42);
+        bot.install(&c)?;
+        let now_ms = now();
+        let ten_days_ago = now_ms - 10 * 86_400_000;
+        let sleeper = w.accounts[0].address.clone();
+
+        // Make `sleeper` watch-only with 10-day confirmed zero balance so it enters Dormant.
+        let mut list = follow::list(&c, &cfg, &w)?;
+        list.remove(&sleeper);
+        db::put(&c, follow::IN_FORCE, &list)?;
+        let mut g = crate::monitor::Graph::load(&c, &w)?;
+        g.snapshot(
+            &c,
+            &cfg,
+            &crate::monitor::Balances::from([(sleeper.clone(), ZERO)]),
+            100,
+            ten_days_ago,
+        )?;
+        g.snapshot(
+            &c,
+            &cfg,
+            &crate::monitor::Balances::from([(sleeper.clone(), ZERO)]),
+            200,
+            now_ms - 60_000,
+        )?;
+        g.save(&c)?;
+        let mut st = crate::tier::WalletMonitor::load_one(&c, &sleeper)?;
+        st.zero_since_ms = Some(ten_days_ago);
+        st.balance_checked_ms = now_ms - 60_000;
+        st.save_one(&c, &sleeper)?;
+        db::put(
+            &c,
+            &format!("activity_status:{sleeper}"),
+            &follow::WalletActivityStatus {
+                last_checked_ms: now_ms - 60_000,
+                last_ok_ms: Some(now_ms - 60_000),
+                v1_ok: Some(true),
+                v2_ok: Some(true),
+                consecutive_failures: 0,
+                last_error: None,
+            },
+        )?;
+
+        // 1. Read-only `/monitor`, `/active`, `/sleeping` work in both DM and group chats.
+        let (mon, _) = dm(&bot, &mut c, 1, 7, "/monitor")?.unwrap();
+        assert!(
+            mon.contains("钱包监控资源与分层状态")
+                && mon.contains("⚪ 长期休眠：1")
+                && mon.contains("/ 100"),
+            "{mon}"
+        );
+        let (act, _) = tap(&bot, &mut c, 2, 7, "/active")?.unwrap();
+        assert!(act.contains("活跃监控钱包"), "{act}");
+        let (slp, _) = dm(&bot, &mut c, 3, 7, "/sleeping")?.unwrap();
+        assert!(
+            slp.contains("低频与休眠钱包") && slp.contains(&sleeper),
+            "{slp}"
+        );
+
+        // 2. Group chat cannot invoke `/wake` or `/refresh`.
+        let (gw, _) = tap(&bot, &mut c, 4, 7, &format!("/wake {sleeper}"))?.unwrap();
+        assert!(gw.contains("只能在和机器人的私信里"), "{gw}");
+        let (gr, _) = tap(&bot, &mut c, 5, 7, &format!("/refresh {sleeper}"))?.unwrap();
+        assert!(gr.contains("只能在和机器人的私信里"), "{gr}");
+
+        // 3. Private chat `/wake` wakes `sleeper` to Priority without enabling follow.
+        let (woke, _) = dm(&bot, &mut c, 6, 7, &format!("/wake {}", &sleeper[..10]))?.unwrap();
+        assert!(
+            woke.contains("已唤醒并加入优先核验队列") && woke.contains(&sleeper),
+            "{woke}"
+        );
+        assert_eq!(follow::has(&c, &sleeper)?, Some(false));
+        assert_eq!(
+            crate::tier::evaluate_all(&c, &cfg, &w, now_ms)?.wallets[&sleeper].tier,
+            crate::tier::Tier::Priority
+        );
+
+        // 4. Private chat `/refresh` schedules immediate re-verification cleanly.
+        let (refr, _) = dm(&bot, &mut c, 7, 7, &format!("/refresh {}", &sleeper[..10]))?.unwrap();
+        assert!(
+            refr.contains("已排入立即核验队列") && refr.contains(&sleeper),
+            "{refr}"
+        );
+        assert_eq!(follow::has(&c, &sleeper)?, Some(false));
+
+        // 5. `/wallet` detail view includes monitoring tier and reason.
+        let (wd, _) = dm(&bot, &mut c, 8, 7, &format!("/wallet {}", &sleeper[..10]))?.unwrap();
+        assert!(wd.contains("监控分层：") && wd.contains("重点监控"), "{wd}");
         Ok(())
     }
 }

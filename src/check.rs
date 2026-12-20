@@ -671,6 +671,28 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
     if follow::auto(c)? {
         s.push_str("新关联账号自动跟单：已打开，可在网页控制台“集群”页关闭\n");
     }
+    let mon = crate::tier::evaluate_all(c, cfg, w, t)?;
+    let has_mon_rows = !crate::tier::WalletMonitor::load_all(c)?.is_empty();
+    if has_mon_rows || !mon.config.enabled || mon.summary.error_count > 0 {
+        let sm = &mon.summary;
+        let mode_note = if mon.config.enabled {
+            "智能降频已开"
+        } else {
+            "智能降频已关（完整监控）"
+        };
+        writeln!(
+            s,
+            "监控分层：🟢重点 {} · 🔵正常 {} · 🟡低频 {} · ⚪休眠 {}（跟单 {}/{}，今日唤醒 {}，异常 {}；{mode_note}）",
+            sm.priority,
+            sm.normal,
+            sm.low,
+            sm.dormant,
+            sm.follow_count,
+            sm.follow_limit,
+            sm.woken_today,
+            sm.error_count,
+        )?;
+    }
     let mut seen = 0i64;
     let mut late = 0i64;
     let mut reasons = vec![];

@@ -205,30 +205,111 @@ pub fn discovered(c: &Connection, cfg: &Config, a: &str) -> Result<Option<String
     )))
 }
 
-/// The list a start with `configured` puts in force: the configured one on a first start,
-/// otherwise the one in force with what the configuration changed since the last start.
-pub fn next_start(c: &Connection, cfg: &Config, configured: &List) -> Result<List> {
+/// Result of merging configured follow list with persisted console edits at startup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartMerge {
+    pub list: List,
+    /// Newly configured accounts refused because the `MOST` (100) follow limit is full.
+    pub refused: Vec<String>,
+}
+
+/// Computes the startup follow list and any newly configured additions refused due to `MOST` (100).
+/// Never truncates or pops existing legal followed accounts on restart.
+pub fn next_start_detail(c: &Connection, cfg: &Config, configured: &List) -> Result<StartMerge> {
     let muted_set = muted(c)?;
-    let mut next = match (db::get::<List>(c, CONFIGURED)?, stored(c)?) {
+    let mut refused = Vec::new();
+    let list = match (db::get::<List>(c, CONFIGURED)?, stored(c)?) {
         (Some(last), Some(mut current)) => {
             for a in last.difference(configured) {
                 current.remove(a);
             }
             current.retain(|a| permitted(cfg, a) && !muted_set.contains(a));
             for a in configured.difference(&last) {
-                if permitted(cfg, a) && !muted_set.contains(a) && current.len() < MOST_ITEMS {
+                if !permitted(cfg, a) || muted_set.contains(a) || current.contains(a) {
+                    continue;
+                }
+                if current.len() < MOST {
                     current.insert(a.clone());
+                } else {
+                    refused.push(a.clone());
                 }
             }
             current
         }
-        _ => configured.clone(),
+        _ => {
+            let filtered: List = configured
+                .iter()
+                .filter(|a| permitted(cfg, a) && !muted_set.contains(*a))
+                .cloned()
+                .collect();
+            if filtered.len() > MOST {
+                bail!(
+                    "配置的跟单账号共 {} 个，超过上限 {MOST} 个，请缩减后再启动",
+                    filtered.len()
+                );
+            }
+            filtered
+        }
     };
-    next.retain(|a| permitted(cfg, a) && !muted_set.contains(a));
-    while next.len() > MOST_ITEMS {
-        let _ = next.pop_last();
+    Ok(StartMerge { list, refused })
+}
+
+/// The list a start with `configured` puts in force: the configured one on a first start,
+/// otherwise the one in force with what the configuration changed since the last start.
+pub fn next_start(c: &Connection, cfg: &Config, configured: &List) -> Result<List> {
+    Ok(next_start_detail(c, cfg, configured)?.list)
+}
+
+/// Inspects `audit` for any historical startup truncation caused by the legacy 50-account bug
+/// (`from.len() > MOST_ITEMS && to.len() == MOST_ITEMS`). Read-only for operator review;
+/// never auto-enables live copying without explicit user action.
+pub fn historical_trimmed_audit(c: &Connection) -> Result<Vec<Value>> {
+    let current = stored(c)?.unwrap_or_default();
+    let muted_set = muted(c)?;
+    let mut q = c.prepare_cached(
+        "SELECT time_ms, data FROM audit WHERE kind='follow' ORDER BY id DESC LIMIT 100",
+    )?;
+    let mut out = Vec::new();
+    let mut seen_addrs = BTreeSet::new();
+    for row in q.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
+        let (ts, raw) = row?;
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if v.get("by").and_then(Value::as_str) != Some("start") {
+            continue;
+        }
+        let (Some(from_arr), Some(to_arr)) = (
+            v.get("from").and_then(Value::as_array),
+            v.get("to").and_then(Value::as_array),
+        ) else {
+            continue;
+        };
+        if from_arr.len() <= MOST_ITEMS || to_arr.len() != MOST_ITEMS {
+            continue;
+        }
+        let to_set: BTreeSet<&str> = to_arr.iter().filter_map(Value::as_str).collect();
+        let dropped: Vec<String> = from_arr
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|a| {
+                !to_set.contains(*a)
+                    && !current.contains(*a)
+                    && !muted_set.contains(*a)
+                    && seen_addrs.insert((*a).to_owned())
+            })
+            .map(str::to_owned)
+            .collect();
+        if !dropped.is_empty() {
+            out.push(json!({
+                "time_ms": ts,
+                "from_count": from_arr.len(),
+                "to_count": to_arr.len(),
+                "dropped": dropped,
+            }));
+        }
     }
-    Ok(next)
+    Ok(out)
 }
 
 /// At start, puts `next_start` in force. Returns what changed, for an alert.
@@ -240,29 +321,53 @@ pub fn adopt(
     time: i64,
 ) -> Result<Option<String>> {
     let old = stored(c)?;
-    let new = next_start(c, cfg, configured)?;
+    let merge = next_start_detail(c, cfg, configured)?;
+    let new = merge.list;
     db::put(c, IN_FORCE, &new)?;
     db::put(c, CONFIGURED, configured)?;
     c.execute("DELETE FROM kv WHERE key=?", [LEGACY])?;
-    // A first start of this version follows exactly whom the last one did.
-    let Some(old) = old.filter(|old| *old != new) else {
-        return Ok(None);
-    };
     let g = Graph::load(c, w)?;
-    let lines = new
-        .difference(&old)
-        .map(|a| format!("加入跟单：{}", label(&g, a)))
-        .chain(
-            old.difference(&new)
-                .map(|a| format!("取消跟单：{}", label(&g, a))),
-        )
-        .collect::<Vec<_>>();
-    let text = format!(
-        "配置有改动，启动时按改动增减了跟单名单：\n{}\n现在跟单 {} 个账号",
-        lines.join("\n"),
-        new.len()
-    );
-    db::audit(c, "follow", json!({"by": "start", "from": old, "to": new}))?;
+    let mut alert_parts = Vec::new();
+    if let Some(ref old) = old.as_ref().filter(|old| **old != new) {
+        let lines = new
+            .difference(old)
+            .map(|a| format!("加入跟单：{}", label(&g, a)))
+            .chain(
+                old.difference(&new)
+                    .map(|a| format!("取消跟单：{}", label(&g, a))),
+            )
+            .collect::<Vec<_>>();
+        alert_parts.push(format!(
+            "配置有改动，启动时按改动增减了跟单名单：\n{}\n现在跟单 {} 个账号",
+            lines.join("\n"),
+            new.len()
+        ));
+        db::audit(
+            c,
+            "follow",
+            json!({"by": "start", "from": old, "to": new, "refused": merge.refused}),
+        )?;
+    }
+    if !merge.refused.is_empty() {
+        let refused_lines = merge
+            .refused
+            .iter()
+            .map(|a| format!("已拒绝超限新增：{}", label(&g, a)))
+            .collect::<Vec<_>>();
+        alert_parts.push(format!(
+            "跟单账号已满 {MOST} 个，以下配置新增项已拒绝（原有跟单名单未裁剪）：\n{}",
+            refused_lines.join("\n")
+        ));
+        db::audit(
+            c,
+            "follow_cap_refused",
+            json!({"by": "start", "limit": MOST, "count": new.len(), "refused": merge.refused}),
+        )?;
+    }
+    if alert_parts.is_empty() {
+        return Ok(None);
+    }
+    let text = alert_parts.join("\n");
     db::emit(c, &alert_id(c), CHANGED, time, &text)?;
     Ok(Some(text))
 }
@@ -599,6 +704,11 @@ fn apply_change(
     // The list first: saving the graph names each account's part in its alert context.
     db::put(c, IN_FORCE, &p.list)?;
     p.graph.save(c)?;
+    for r in &changed {
+        if r.follow && !r.followed {
+            let _ = crate::tier::wake_wallet(c, &r.address, "新增跟单授权", "follow", time, false)?;
+        }
+    }
     let lines = changed.iter().map(|r| r.line()).collect::<Vec<_>>();
     let mut audit = json!({"by": "web", "items": items, "from": p.before, "to": p.list});
     if let By::Telegram(user) = by {
@@ -1185,7 +1295,13 @@ fn text_at(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<String
         ));
     }
     let auto = if auto(c)? { "已打开" } else { "已关闭" };
-    s.push_str(&format!("新关联账号自动跟单：{auto}\n\n{HOW}"));
+    s.push_str(&format!(
+        "跟单上限：{} / {MOST} 个（发 /monitor 查看监控分层）\n新关联账号自动跟单：{auto}\n\n{HOW}",
+        list(c, cfg, w)?
+            .into_iter()
+            .filter(|a| !muted_set.contains(a))
+            .count()
+    ));
     Ok(s)
 }
 

@@ -424,6 +424,13 @@ impl Engine {
                 }
                 db::put(c, &day_key, &act)?;
             }
+            let _ = crate::tier::on_chain_activity(
+                c,
+                &wallet,
+                &format!("其他市场发现链上{}成交", side.cn()),
+                "fill",
+                observed,
+            )?;
             let first = format!("first:{wallet}");
             if self.cfg.telegram_notify_first_fill
                 && !self.cfg.own.contains(&wallet)
@@ -645,6 +652,13 @@ impl Engine {
             c.prepare_cached("INSERT OR REPLACE INTO decision_notes VALUES(?,?)")?
                 .execute(params![f.id, detail])?;
         }
+        let _ = crate::tier::on_chain_activity(
+            c,
+            &f.wallet,
+            &format!("市场 {} 发现链上{}成交", f.market, f.side.cn()),
+            "fill",
+            o.now,
+        )?;
         if !o.history && !self.cfg.own.contains(&f.wallet) && !self.cfg.blocked.contains(&f.wallet)
         {
             let muted = follow::is_muted(c, &f.wallet)?;

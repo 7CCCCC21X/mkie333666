@@ -118,6 +118,12 @@
   function chip(level, label) {
     return h('span', { class: 'chip s-' + level }, h('span', { class: 'icon', 'aria-hidden': 'true', text: ICON[level] }), label);
   }
+  function kpi(label, value, sub) {
+    return h('div', { class: 'tile' },
+      h('div', { class: 'label', text: label }),
+      h('div', { class: 'value', text: value }),
+      sub ? h('div', { class: 'sub', text: sub }) : null);
+  }
   function address(addr) {
     if (typeof addr !== 'string' || !ADDRESS.test(addr)) return h('span', { class: 'mono', text: addr || '—' });
     return h('a', {
@@ -1258,17 +1264,42 @@
     }
     return label;
   }
+  function tierCell(a) {
+    const code = a.tier || 'normal';
+    const label = (a.tier_icon ? a.tier_icon + ' ' : '') + (a.tier_label || '正常监控');
+    const kind = code === 'priority' ? 'good' : (code === 'low' ? 'warning' : 'neutral');
+    const tips = [];
+    if (a.tier_reason) tips.push(a.tier_reason);
+    if (a.balance_checked_ms) {
+      tips.push('余额确认：' + formatActivityTime(a.balance_checked_ms) + (a.balance_block ? '（区块 ' + a.balance_block + '）' : ''));
+    }
+    if (a.next_poll_ms) tips.push('下次计划补查：' + formatActivityTime(a.next_poll_ms));
+    if (a.last_wake_ms) tips.push('最近唤醒：' + formatActivityTime(a.last_wake_ms));
+    const el = chip(kind, label);
+    if (tips.length) el.title = tips.join(' · ');
+    return el;
+  }
+  function isZeroRawCash(a) {
+    if (a.cash === null || a.cash === undefined || a.cash === '') return false;
+    return /^0(?:\.0+)?$/.test(String(a.cash).trim());
+  }
+  function isPositiveRawCash(a) {
+    if (a.cash === null || a.cash === undefined || a.cash === '') return false;
+    return !isZeroRawCash(a) && Number(a.cash) > 0;
+  }
   function drawWatchAccounts() {
     const w = watchView;
     if (!w) return;
     const edit = editable();
     const followed = w.live ? '实盘跟单' : '模拟跟单';
     const q = $('w-search').value.trim().toLowerCase();
+    const filterBy = $('w-filter') ? $('w-filter').value : 'all';
     const onlyFollow = $('w-only-follow').checked;
     const showMuted = $('w-show-muted') ? $('w-show-muted').checked : false;
     const sortBy = $('w-sort') ? $('w-sort').value : 'default';
     const mutedCount = Number(w.muted_count || 0);
     const missingCount = Number(w.missing_predict_count || 0);
+    const todayBjt = Number(w.today_bjt || 0);
     if ($('w-muted-count')) $('w-muted-count').textContent = mutedCount > 0 ? ' (' + mutedCount + ')' : '';
     const muteBtn = $('w-mute-missing');
     if (muteBtn) {
@@ -1284,10 +1315,18 @@
       .filter((a) => {
         if (!showMuted && a.muted) return false;
         if (onlyFollow && !a.follow) return false;
+        if (filterBy === 'has_bal' && !isPositiveRawCash(a)) return false;
+        if (filterBy === 'zero_bal' && !isZeroRawCash(a)) return false;
+        if (filterBy === 'active' && !['priority', 'normal'].includes(a.tier || 'normal')) return false;
+        if (filterBy === 'sleeping' && !['low', 'dormant'].includes(a.tier || 'normal')) return false;
+        if (filterBy === 'error' && !['fail', 'partial_fail'].includes(a.activity_state || '')) return false;
+        if (filterBy === 'position' && !(a.has_open_position || a.has_target_position || a.has_pending_order)) return false;
+        if (filterBy === 'woken' && !(a.last_wake_ms && todayBjt > 0 && Number(a.last_wake_day || 0) === todayBjt)) return false;
         if (q) {
           const hit = String(a.address || '').toLowerCase().includes(q)
             || String(a.name || '').toLowerCase().includes(q)
-            || String(GROUP[a.group] || a.group || '').toLowerCase().includes(q);
+            || String(GROUP[a.group] || a.group || '').toLowerCase().includes(q)
+            || String(a.tier_label || '').toLowerCase().includes(q);
           if (!hit) return false;
         }
         return true;
@@ -1330,19 +1369,21 @@
       });
     const visibleTotal = showMuted ? w.accounts.length : Math.max(0, w.accounts.length - mutedCount);
     const mutedPart = mutedCount > 0 && !showMuted ? ' · 已隐藏屏蔽 ' + mutedCount + ' 个' : '';
-    $('w-follow').textContent = (q || onlyFollow)
-      ? '显示 ' + accounts.length + ' / ' + visibleTotal + ' 个（跟单 ' + w.follow_count + ' 个' + mutedPart + '）'
-      : '跟单 ' + w.follow_count + ' 个' + mutedPart;
+    const limitPart = w.follow_limit ? ' / ' + w.follow_limit : '';
+    $('w-follow').textContent = (q || onlyFollow || filterBy !== 'all')
+      ? '显示 ' + accounts.length + ' / ' + visibleTotal + ' 个（跟单 ' + w.follow_count + limitPart + ' 个' + mutedPart + '）'
+      : '跟单 ' + w.follow_count + limitPart + ' 个' + mutedPart;
     put('w-accounts', table([
       { label: '名称', cell: accountNameCell },
       { label: '分组', cell: (a) => h('span', { title: a.group || '' }, GROUP[a.group] || a.group || '—') },
       { label: '地址', cell: (a) => address(a.address) },
       {
-        label: '跟单',
+        label: '跟单权限',
         cell: (a) => (a.muted
           ? chip('neutral', '已屏蔽')
           : (a.follow ? chip('good', followed) : '仅观察')),
       },
+      { label: '监控分层', cell: tierCell },
       { label: '我的跟单（胜率）', cell: myPerfRateCell },
       { label: '我的盈亏', num: true, cell: myPerfPnlCell },
       { label: '独立风控', wrap: true, cell: walletRuleCell },
@@ -1351,18 +1392,24 @@
       { label: '资金路径', num: true, cell: (a) => (a.hops ? a.hops + ' 跳' : '—') },
       edit && {
         label: '操作',
-        cell: (a) => (a.muted
-          ? mini('取消屏蔽', { 'data-mute-address': a.address, 'data-mute': 'false' })
-          : h('span', null,
+        cell: (a) => {
+          if (a.muted) return mini('取消屏蔽', { 'data-mute-address': a.address, 'data-mute': 'false' });
+          const sleeping = a.tier === 'low' || a.tier === 'dormant';
+          return h('span', null,
             mini(a.follow ? '取消跟单' : '跟单', { 'data-address': a.address, 'data-follow': String(!a.follow) }),
+            ' ',
+            sleeping
+              ? mini('唤醒', { 'data-wake-address': a.address, 'data-refresh': 'false' })
+              : mini('刷新', { 'data-wake-address': a.address, 'data-refresh': 'true' }),
             ' ',
             mini('风控', { 'data-rule-address': a.address }),
             ' ',
-            mini('屏蔽', { 'data-mute-address': a.address, 'data-mute': 'true' }))),
+            mini('屏蔽', { 'data-mute-address': a.address, 'data-mute': 'true' }));
+        },
       },
     ].filter(Boolean), accounts, {
       rowClass: (a) => (a.muted ? 'dim' : null),
-      empty: (q || onlyFollow) ? '没有符合条件的账号' : '没有观察账号',
+      empty: (q || onlyFollow || filterBy !== 'all') ? '没有符合条件的账号' : '没有观察账号',
     }));
   }
   function renderWatch(w) {
@@ -1373,8 +1420,46 @@
     $('w-sub').textContent = '图谱账号 ' + w.accounts.length + ' 个' + mutedPart + '，待复核 ' + w.candidates.length + ' 个，公共路径地址 ' + w.public + ' 个，合约 ' + w.contracts + ' 个，外部大额阈值 ' + usd(w.threshold) + head;
     const edit = editable();
     $('w-note').textContent = edit
-      ? '跟单的账号主动买入满足跟单条件时' + (w.live ? '，机器人用执行钱包的真钱下单' : '，模拟盘跟单') + '；只观察的账号只监控资金往来和余额；已屏蔽的账号默认隐藏、不跟单且不发提醒，但自动关联地址仍正常查询。这里改的名单从机器人的下一笔决策起生效，发 Telegram 提醒，重启后保留。'
+      ? '跟单权限、监控分层和交易风控彼此独立：进入“低频监控”绝不代表取消跟单，实时成交与 USDT 转入监听始终保持开启；收到转账或链上成交会自动唤醒。已屏蔽的账号默认隐藏、不跟单且不发提醒，但自动关联地址仍正常查询。'
       : '机器人换上新版本后，才能在这里修改跟单名单和导入地址（' + (w.live ? '实盘：sudo bash live.sh start' : '重启模拟盘') + '）。';
+    const trimmed = Array.isArray(w.historical_trimmed) ? w.historical_trimmed : [];
+    const trimEl = $('w-trimmed-note');
+    if (trimEl) {
+      if (trimmed.length > 0) {
+        const dropped = trimmed.flatMap((x) => x.dropped || []);
+        trimEl.hidden = false;
+        trimEl.textContent = '历史审计提醒：旧版 50 上限曾在重启时移出 ' + dropped.length + ' 个跟单账号（'
+          + dropped.slice(0, 5).map(short).join('、') + (dropped.length > 5 ? ' 等' : '')
+          + '）。系统不会自动重新开启实盘跟单，请按需在下方手动核对。';
+      } else {
+        trimEl.hidden = true;
+        trimEl.textContent = '';
+      }
+    }
+    const ms = w.monitor_summary || {};
+    const tc = w.tier_config || {};
+    const enabled = tc.enabled !== false;
+    if ($('tier-mode-state')) {
+      put('tier-mode-state', chip(enabled ? 'good' : 'neutral', enabled ? '智能降频：已开启' : '智能降频：已关闭（完整监控）'));
+    }
+    if ($('tier-toggle')) {
+      $('tier-toggle').textContent = enabled ? '关闭智能降频（恢复完整监控）' : '开启智能降频';
+      $('tier-toggle').disabled = !edit;
+    }
+    if ($('w-monitor-kpis')) {
+      put('w-monitor-kpis',
+        kpi('观察账号', num(ms.total_accounts ?? w.accounts.length, 0), '跟单 ' + num(ms.follow_count ?? w.follow_count, 0) + ' / ' + num(ms.follow_limit ?? w.follow_limit ?? 100, 0)),
+        kpi('🟢 重点监控', num(ms.priority || 0, 0), '持仓 / 活跃 / 已唤醒'),
+        kpi('🔵 正常监控', num(ms.normal || 0, 0), '有余额 / 常规核验'),
+        kpi('🟡 低频监控', num(ms.low || 0, 0), '每 ' + num(tc.lowPollMins || 30, 0) + ' 分钟补查'),
+        kpi('⚪ 长期休眠', num(ms.dormant || 0, 0), '每 ' + num(tc.dormantPollHours || 6, 0) + ' 小时补查'),
+        kpi('今日自动唤醒', num(ms.woken_today || 0, 0), '异常 ' + num(ms.error_count || 0, 0) + ' · 待首查 ' + num(ms.pending_count || 0, 0)),
+      );
+    }
+    if ($('w-monitor-sub')) {
+      const sweep = ms.last_full_sweep_ms ? formatActivityTime(ms.last_full_sweep_ms) : '尚未完成首轮全量巡检';
+      $('w-monitor-sub').textContent = '最近完整巡检：' + sweep + ' · 低频阈值：连续确认 0 U 且 ' + num(tc.lowIdleHours || 24, 0) + ' 小时无活动 · 休眠阈值：仅观察且 ' + num(tc.dormantIdleDays || 7, 0) + ' 天零余额无活动 · 后台并发：' + num(tc.signerConcurrency || 2, 0);
+    }
     $('import-check').disabled = !edit;
     const auto = !!w.follow_auto;
     put('auto-state', chip(auto ? 'good' : 'neutral', auto ? '已打开' : '已关闭'));
@@ -1664,6 +1749,23 @@
         openWalletRule(b.dataset.ruleAddress);
         return;
       }
+      if (b.dataset.wakeAddress) {
+        b.disabled = true;
+        try {
+          const isRefresh = b.dataset.refresh === 'true';
+          const view = await api('/api/wake', 'POST', { address: b.dataset.wakeAddress, refresh: isRefresh });
+          drawn.delete('watch');
+          if (tab === 'watch') renderWatch(view);
+          flash(isRefresh ? '已加入优先刷新队列（不改跟单权限）' : '已唤醒并加入优先核验队列（不改跟单权限）', 'ok');
+          refresh();
+        } catch (err) {
+          if (err instanceof AuthError) return logout('令牌已失效，请重新输入');
+          flash(err.message || '操作失败', 'bad');
+        } finally {
+          b.disabled = false;
+        }
+        return;
+      }
       if (b.dataset.muteAddress) {
         if (!editable()) return;
         b.disabled = true;
@@ -1685,6 +1787,38 @@
         );
       } finally {
         b.disabled = false;
+      }
+    });
+  }
+  if ($('w-filter')) {
+    $('w-filter').addEventListener('change', () => drawWatchAccounts());
+  }
+  if ($('tier-toggle')) {
+    $('tier-toggle').addEventListener('click', async () => {
+      if (!watchView || !editable()) return;
+      const tc = { ...(watchView.tier_config || {}) };
+      const nextOn = tc.enabled === false;
+      const ok = await confirmed({
+        title: nextOn ? '开启智能降频监控？' : '关闭智能降频（恢复完整监控）？',
+        text: nextOn
+          ? '开启后，连续 2 次确认 0 U 且 24 小时无活动的账号将降低后台历史补查频率；实盘跟单权限、实时成交与 USDT 转入监听不受影响，收到转账或成交自动唤醒。'
+          : '关闭后，所有观察账号立即恢复原有完整频率监控，不会改变任何跟单授权或风控参数。',
+        ok: nextOn ? '开启智能降频' : '恢复完整监控',
+      });
+      if (!ok) return;
+      tc.enabled = nextOn;
+      $('tier-toggle').disabled = true;
+      try {
+        const view = await api('/api/monitor-tier', 'POST', { config: tc });
+        drawn.delete('watch');
+        if (tab === 'watch') renderWatch(view);
+        flash(nextOn ? '智能降频监控已开启' : '已关闭智能降频，恢复完整监控模式', 'ok');
+        refresh();
+      } catch (err) {
+        if (err instanceof AuthError) return logout('令牌已失效，请重新输入');
+        flash(err.message || '保存失败', 'bad');
+      } finally {
+        $('tier-toggle').disabled = !editable();
       }
     });
   }

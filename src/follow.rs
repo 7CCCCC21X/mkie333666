@@ -27,6 +27,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// The list in force. `has` spells this key in its query.
 pub const IN_FORCE: &str = "follow";
+/// Watched accounts muted by the user: never followed, hidden by default, silent on alerts,
+/// while remaining in `Graph.accounts` so automatic cluster discovery keeps tracing normally.
+pub const MUTED: &str = "muted_accounts";
 /// The configured list at the last start.
 const CONFIGURED: &str = "follow_config";
 /// Whether new associated accounts are followed once confirmed.
@@ -37,6 +40,8 @@ const LEGACY: &str = "live_allowlist";
 pub const CHANGED: &str = "跟单名单已修改";
 /// The alert kind of accounts added on the console to watch only.
 pub const ADDED: &str = "观察账号已添加";
+/// The alert kind of accounts muted or unmuted on the console.
+pub const MUTED_ALERT: &str = "屏蔽名单已修改";
 /// Accounts followed at most. A slip of the hand stops here.
 pub const MOST: usize = 100;
 /// Addresses in one change from the console.
@@ -83,6 +88,35 @@ pub fn has(c: &Connection, a: &str) -> Result<Option<bool>> {
     )?
     .query_row([a], |r| r.get(0))
     .optional()?)
+}
+/// Accounts muted by the user. They stay in the cluster graph so automatic association
+/// discovery continues normally, but are never followed or alerted on.
+pub fn muted(c: &Connection) -> Result<List> {
+    Ok(db::get::<List>(c, MUTED)?.unwrap_or_default())
+}
+/// Fast in-place SQLite lookup for whether `a` is muted.
+pub fn is_muted(c: &Connection, a: &str) -> Result<bool> {
+    Ok(c.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM json_each(kv.value) AS j WHERE j.value=?1)
+             FROM kv WHERE kv.key='muted_accounts'",
+    )?
+    .query_row([a], |r| r.get(0))
+    .optional()?
+    .unwrap_or(false))
+}
+/// Cached Predict existence checks (`predict_exists:{wallet}` -> `true`/`false`).
+pub(crate) fn predict_statuses(c: &Connection) -> Result<BTreeMap<String, bool>> {
+    let mut out = BTreeMap::new();
+    let mut q = c.prepare_cached(
+        "SELECT substr(key,16), value FROM kv WHERE key>'predict_exists:' AND key<'predict_exists;'",
+    )?;
+    for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (wallet, raw) = row?;
+        if let Ok(exists) = serde_json::from_str::<bool>(&raw) {
+            out.insert(wallet, exists);
+        }
+    }
+    Ok(out)
 }
 /// Only a resident process of this version reads the list from the ledger. An older one
 /// would ignore a change.
@@ -138,6 +172,9 @@ pub fn discovered(c: &Connection, cfg: &Config, a: &str) -> Result<Option<String
     if list.contains(a) {
         return Ok(None);
     }
+    if is_muted(c, a)? {
+        return Ok(Some("该地址已屏蔽，没有自动加入跟单".into()));
+    }
     // Refuse our own execution wallet, EOA signer owner, exchanges (v1+v2), and excluded addresses.
     if db::get::<String>(c, "executor")?.as_deref() == Some(a)
         || db::get::<String>(c, "signer_owner")?.as_deref() == Some(a)
@@ -169,14 +206,15 @@ pub fn discovered(c: &Connection, cfg: &Config, a: &str) -> Result<Option<String
 /// The list a start with `configured` puts in force: the configured one on a first start,
 /// otherwise the one in force with what the configuration changed since the last start.
 pub fn next_start(c: &Connection, cfg: &Config, configured: &List) -> Result<List> {
+    let muted_set = muted(c)?;
     let mut next = match (db::get::<List>(c, CONFIGURED)?, stored(c)?) {
         (Some(last), Some(mut current)) => {
             for a in last.difference(configured) {
                 current.remove(a);
             }
-            current.retain(|a| permitted(cfg, a));
+            current.retain(|a| permitted(cfg, a) && !muted_set.contains(a));
             for a in configured.difference(&last) {
-                if permitted(cfg, a) && current.len() < MOST_ITEMS {
+                if permitted(cfg, a) && !muted_set.contains(a) && current.len() < MOST_ITEMS {
                     current.insert(a.clone());
                 }
             }
@@ -184,7 +222,7 @@ pub fn next_start(c: &Connection, cfg: &Config, configured: &List) -> Result<Lis
         }
         _ => configured.clone(),
     };
-    next.retain(|a| permitted(cfg, a));
+    next.retain(|a| permitted(cfg, a) && !muted_set.contains(a));
     while next.len() > MOST_ITEMS {
         let _ = next.pop_last();
     }
@@ -327,23 +365,25 @@ impl Row {
     }
 }
 
-/// Stable digest of the follow list, watched accounts, and candidates before a change.
+/// Stable digest of the follow list, muted set, watched accounts, and candidates before a change.
 /// Rejecting a save when the digest moved prevents two windows or Telegram from silently
-/// undoing a concurrent unfollow.
-fn fingerprint(before: &List, g: &Graph) -> String {
+/// undoing a concurrent unfollow or mute.
+fn fingerprint(before: &List, muted_set: &List, g: &Graph) -> String {
     let payload = json!({
         "follow": before,
+        "muted": muted_set,
         "accounts": g.accounts.keys().collect::<Vec<_>>(),
         "candidates": g.candidates.keys().collect::<Vec<_>>(),
     });
     crate::protocol::keccak(payload.to_string())
 }
 
-/// Current revision digest of the follow list and graph for optimistic concurrency checks.
+/// Current revision digest of the follow list, muted set, and graph for optimistic concurrency checks.
 pub fn revision(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<String> {
     let g = Graph::load(c, w)?;
     let before = list(c, cfg, w)?;
-    Ok(fingerprint(&before, &g))
+    let muted_set = muted(c)?;
+    Ok(fingerprint(&before, &muted_set, &g))
 }
 
 /// A change worked out against the ledger, not yet saved.
@@ -360,7 +400,8 @@ struct Plan {
 fn plan(c: &Connection, cfg: &Config, w: &Watchlist, items: &[Item]) -> Result<Plan> {
     let mut graph = Graph::load(c, w)?;
     let before = list(c, cfg, w)?;
-    let revision = fingerprint(&before, &graph);
+    let muted_set = muted(c)?;
+    let revision = fingerprint(&before, &muted_set, &graph);
     let mut after = before.clone();
     let executor = db::get::<String>(c, "executor")?;
     let signer_owner = db::get::<String>(c, "signer_owner")?;
@@ -395,6 +436,8 @@ fn plan(c: &Connection, cfg: &Config, w: &Watchlist, items: &[Item]) -> Result<P
         };
         let refused = if !seen.insert(a.clone()) {
             Some("这个地址在列表里重复了")
+        } else if item.follow && muted_set.contains(&a) {
+            Some("该地址已屏蔽，请先在控制台取消屏蔽后再加入跟单")
         } else if executor.as_ref() == Some(&a)
             || signer_owner.as_ref() == Some(&a)
             || cfg.own.contains(&a)
@@ -574,6 +617,129 @@ fn apply_change(
     }
     let kind = if follows { CHANGED } else { ADDED };
     db::emit(c, &alert_id(c), kind, time, &text)?;
+    Ok(lines)
+}
+
+/// Mutes or unmutes one or more watched accounts with optimistic concurrency verification.
+/// Muting removes an account from the follow list, hides it by default, and silences its
+/// alerts, while keeping it in `Graph.accounts` so automatic cluster discovery continues
+/// tracing its USDT transfers normally. Unmuting restores it as watch-only.
+#[allow(clippy::too_many_arguments)]
+pub fn set_muted_checked(
+    c: &Connection,
+    cfg: &Config,
+    w: &Watchlist,
+    addresses: &[String],
+    mute: bool,
+    by: By,
+    time: i64,
+    expected_revision: &str,
+) -> Result<Vec<String>> {
+    if !editable(c)? {
+        bail!(Refused(OLD.into()));
+    }
+    if addresses.is_empty() || addresses.len() > MOST {
+        bail!(Refused(format!("一次最多处理 1 到 {MOST} 个地址")));
+    }
+    let g = Graph::load(c, w)?;
+    let before_follow = list(c, cfg, w)?;
+    let before_muted = muted(c)?;
+    let rev = fingerprint(&before_follow, &before_muted, &g);
+    if expected_revision.trim().is_empty() {
+        bail!(Refused(
+            "请求缺少跟单名单版本号（可能是旧版页面），请刷新页面核对后再操作".into()
+        ));
+    }
+    if expected_revision != rev {
+        bail!(Refused(
+            "跟单名单刚才已在其他窗口或设备修改，请刷新核对后再操作".into()
+        ));
+    }
+    let mut normalized = Vec::with_capacity(addresses.len());
+    let mut seen = BTreeSet::new();
+    for raw in addresses {
+        let Ok(a) = address(raw.trim()) else {
+            bail!(Refused(format!(
+                "地址格式不对：{}（应为 0x 加 40 位十六进制字符）",
+                clip(raw.trim(), 64)
+            )));
+        };
+        if !g.accounts.contains_key(&a) {
+            bail!(Refused(format!("不在观察账号列表中：{a}")));
+        }
+        if seen.insert(a.clone()) {
+            normalized.push(a);
+        }
+    }
+    let mut after_muted = before_muted.clone();
+    let mut after_follow = before_follow.clone();
+    let mut changed = Vec::new();
+    let mut unfollowed = Vec::new();
+    for a in normalized {
+        if mute {
+            if after_muted.insert(a.clone()) {
+                let dropped = after_follow.remove(&a);
+                if dropped {
+                    unfollowed.push(a.clone());
+                }
+                changed.push((a, dropped));
+            }
+        } else if after_muted.remove(&a) {
+            changed.push((a, false));
+        }
+    }
+    if changed.is_empty() {
+        bail!(Refused("没有改动".into()));
+    }
+    db::put(c, MUTED, &after_muted)?;
+    if after_follow != before_follow {
+        db::put(c, IN_FORCE, &after_follow)?;
+    }
+    // Refresh materialized `context:{a}` labels (followed / watch-only / muted).
+    g.save(c)?;
+    let lines: Vec<String> = changed
+        .iter()
+        .map(|(a, dropped)| {
+            let who = label(&g, a);
+            if mute {
+                if *dropped {
+                    format!("已屏蔽并取消跟单：{who}")
+                } else {
+                    format!("已屏蔽：{who}")
+                }
+            } else {
+                format!("已取消屏蔽（恢复为仅观察）：{who}")
+            }
+        })
+        .collect();
+    let mut audit = json!({
+        "by": "web",
+        "mute": mute,
+        "addresses": changed.iter().map(|(a, _)| a).collect::<Vec<_>>(),
+        "unfollowed": unfollowed,
+        "muted_count": after_muted.len(),
+        "follow_count": after_follow.len(),
+    });
+    if let By::Telegram(user) = by {
+        audit["by"] = json!("telegram");
+        audit["user"] = json!(user);
+    }
+    db::audit(c, "mute", audit)?;
+    let mut text = format!("{}，立即生效\n{}", by.text(), lines.join("\n"));
+    if mute {
+        if !unfollowed.is_empty() {
+            text.push_str(&format!(
+                "\n现在跟单 {} 个账号（已取消跟单的账号不再开新仓，已有持仓仍跟随它减仓）",
+                after_follow.len()
+            ));
+        }
+        text.push_str(
+            "\n已屏蔽账号默认隐藏且不发余额/观察提醒；自动关联地址仍正常查询，随时可在控制台取消屏蔽",
+        );
+    } else {
+        text.push_str("\n取消屏蔽后默认恢复为“仅观察”，如需跟单请在控制台手动开启");
+    }
+    db::emit(c, &alert_id(c), MUTED_ALERT, time, &text)?;
     Ok(lines)
 }
 
@@ -789,9 +955,11 @@ fn format_bet_time(t: i64, bet: Option<&LastBet>) -> String {
 /// annotated with my copied PnL and win rate whenever that address has copied rounds.
 pub fn lines(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Vec<String>> {
     let g = Graph::load(c, w)?;
+    let muted_set = muted(c)?;
     let perf = crate::review::wallet_perf_map(c, now())?;
     let mut named = list(c, cfg, w)?
         .into_iter()
+        .filter(|a| !muted_set.contains(a))
         .map(|a| {
             let name = g
                 .accounts
@@ -824,10 +992,12 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<String> {
 }
 fn text_at(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<String> {
     let g = Graph::load(c, w)?;
+    let muted_set = muted(c)?;
     let bets = last_bets(c)?;
     let perf = crate::review::wallet_perf_map(c, t)?;
     let mut named = list(c, cfg, w)?
         .into_iter()
+        .filter(|a| !muted_set.contains(a))
         .map(|a| {
             let name = g
                 .accounts
@@ -892,6 +1062,15 @@ fn text_at(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<String
         {
             s.push_str(&format!("  └ 我的跟单：{}\n", p.compact_line()));
         }
+    }
+    let muted_in_graph = muted_set
+        .iter()
+        .filter(|a| g.accounts.contains_key(*a))
+        .count();
+    if muted_in_graph > 0 {
+        s.push_str(&format!(
+            "已屏蔽：{muted_in_graph} 个地址（不影响自动关联查询，可在控制台“集群”页取消屏蔽）\n"
+        ));
     }
     let auto = if auto(c)? { "已打开" } else { "已关闭" };
     s.push_str(&format!("新关联账号自动跟单：{auto}\n\n{HOW}"));

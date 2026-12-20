@@ -1093,7 +1093,7 @@
     risk: new Set(['紧急停止', '暂停新开仓', '市场已冻结', '数据源状态', '复核队列已满', '本地恢复', '机器人状态', '机器人启动', '每日巡检', '钱包风控冷却']),
     missed: new Set(['未买上']),
     trade: new Set(['实盘意图', '模拟跟单', '本人订单核对', '本期复盘', '首笔观察', '跳过']),
-    follow: new Set(['跟单名单已修改', '观察账号已添加', '自动跟单已开启', '自动跟单已关闭', '新关联账号', '余额超线', '风控已修改', '关联路径待复核']),
+    follow: new Set(['跟单名单已修改', '观察账号已添加', '屏蔽名单已修改', '自动跟单已开启', '自动跟单已关闭', '新关联账号', '余额超线', '风控已修改', '关联路径待复核']),
   };
   function renderAlerts(list) {
     alertRows = list || [];
@@ -1127,7 +1127,10 @@
   const editable = () => !!(watchView && watchView.follow_editable);
   const mini = (text, data) => h('button', { type: 'button', class: 'mini', ...data, text });
   function lastBetCell(a) {
-    if (!a.last_bet_ms) return h('span', { class: 'muted', text: '暂无' });
+    if (!a.last_bet_ms) {
+      const tipText = a.predict_exists === false ? '未在 Predict 查到该地址' : '';
+      return h('span', { class: 'muted', title: tipText || null, text: '暂无' });
+    }
     const suffix = a.last_bet_tracked === false ? '（其他市场）' : '';
     const rel = ago(Date.now() - a.last_bet_ms);
     return h('span', { title: rel ? rel : '' }, when(a.last_bet_ms) + suffix);
@@ -1184,6 +1187,15 @@
       pnlBadge(p),
       sub.length ? h('span', { class: 'muted small', text: ' ' + sub.join(' · ') }) : '');
   }
+  function accountNameCell(a) {
+    const label = a.name || '—';
+    if (a.predict_exists === false) {
+      const badge = chip('warning', 'Predict 无此地址');
+      badge.title = 'Predict 账号接口返回 404 且无成交记录，可点击右侧“屏蔽”隐藏，不影响自动关联地址查询';
+      return h('span', null, label, ' ', badge);
+    }
+    return label;
+  }
   function drawWatchAccounts() {
     const w = watchView;
     if (!w) return;
@@ -1191,13 +1203,24 @@
     const followed = w.live ? '实盘跟单' : '模拟跟单';
     const q = $('w-search').value.trim().toLowerCase();
     const onlyFollow = $('w-only-follow').checked;
+    const showMuted = $('w-show-muted') ? $('w-show-muted').checked : false;
     const sortBy = $('w-sort') ? $('w-sort').value : 'default';
-    const cmpDefault = (a, b) => Number(b.follow) - Number(a.follow)
+    const mutedCount = Number(w.muted_count || 0);
+    const missingCount = Number(w.missing_predict_count || 0);
+    if ($('w-muted-count')) $('w-muted-count').textContent = mutedCount > 0 ? ' (' + mutedCount + ')' : '';
+    const muteBtn = $('w-mute-missing');
+    if (muteBtn) {
+      muteBtn.hidden = !(edit && missingCount > 0);
+      muteBtn.textContent = '屏蔽未在 Predict 查到 (' + missingCount + ')';
+    }
+    const cmpDefault = (a, b) => Number(!!a.muted) - Number(!!b.muted)
+      || Number(b.follow) - Number(a.follow)
       || Number(!a.name) - Number(!b.name)
       || String(a.name || '').localeCompare(String(b.name || ''))
       || String(a.address).localeCompare(String(b.address));
     const accounts = [...w.accounts]
       .filter((a) => {
+        if (!showMuted && a.muted) return false;
         if (onlyFollow && !a.follow) return false;
         if (q) {
           const hit = String(a.address || '').toLowerCase().includes(q)
@@ -1211,39 +1234,53 @@
         const pa = a.my_perf;
         const pb = b.my_perf;
         if (sortBy === 'pnl_desc') {
-          return Number(!!(pb && pb.settled)) - Number(!!(pa && pa.settled))
+          return Number(!!a.muted) - Number(!!b.muted)
+            || Number(!!(pb && pb.settled)) - Number(!!(pa && pa.settled))
             || ((pb ? pb.pnl_num : 0) - (pa ? pa.pnl_num : 0))
             || cmpDefault(a, b);
         }
         if (sortBy === 'pnl_asc') {
-          return Number(!!(pb && pb.settled)) - Number(!!(pa && pa.settled))
+          return Number(!!a.muted) - Number(!!b.muted)
+            || Number(!!(pb && pb.settled)) - Number(!!(pa && pa.settled))
             || ((pa ? pa.pnl_num : 0) - (pb ? pb.pnl_num : 0))
             || cmpDefault(a, b);
         }
         if (sortBy === 'rate_desc') {
           const ha = pa && pa.win_rate !== null && pa.win_rate !== undefined;
           const hb = pb && pb.win_rate !== null && pb.win_rate !== undefined;
-          return Number(!!hb) - Number(!!ha)
+          return Number(!!a.muted) - Number(!!b.muted)
+            || Number(!!hb) - Number(!!ha)
             || ((hb ? pb.win_rate : -1) - (ha ? pa.win_rate : -1))
             || ((pb ? pb.rounds : 0) - (pa ? pa.rounds : 0))
             || cmpDefault(a, b);
         }
         if (sortBy === 'rounds_desc') {
-          return ((pb ? pb.rounds : 0) - (pa ? pa.rounds : 0)) || cmpDefault(a, b);
+          return Number(!!a.muted) - Number(!!b.muted)
+            || ((pb ? pb.rounds : 0) - (pa ? pa.rounds : 0))
+            || cmpDefault(a, b);
         }
         if (sortBy === 'bet_desc') {
-          return (Number(b.last_bet_ms || 0) - Number(a.last_bet_ms || 0)) || cmpDefault(a, b);
+          return Number(!!a.muted) - Number(!!b.muted)
+            || (Number(b.last_bet_ms || 0) - Number(a.last_bet_ms || 0))
+            || cmpDefault(a, b);
         }
         return cmpDefault(a, b);
       });
+    const visibleTotal = showMuted ? w.accounts.length : Math.max(0, w.accounts.length - mutedCount);
+    const mutedPart = mutedCount > 0 && !showMuted ? ' · 已隐藏屏蔽 ' + mutedCount + ' 个' : '';
     $('w-follow').textContent = (q || onlyFollow)
-      ? '显示 ' + accounts.length + ' / ' + w.accounts.length + ' 个（跟单 ' + w.follow_count + ' 个）'
-      : '跟单 ' + w.follow_count + ' 个';
+      ? '显示 ' + accounts.length + ' / ' + visibleTotal + ' 个（跟单 ' + w.follow_count + ' 个' + mutedPart + '）'
+      : '跟单 ' + w.follow_count + ' 个' + mutedPart;
     put('w-accounts', table([
-      { label: '名称', cell: (a) => a.name || '—' },
+      { label: '名称', cell: accountNameCell },
       { label: '分组', cell: (a) => h('span', { title: a.group || '' }, GROUP[a.group] || a.group || '—') },
       { label: '地址', cell: (a) => address(a.address) },
-      { label: '跟单', cell: (a) => (a.follow ? chip('good', followed) : '仅观察') },
+      {
+        label: '跟单',
+        cell: (a) => (a.muted
+          ? chip('neutral', '已屏蔽')
+          : (a.follow ? chip('good', followed) : '仅观察')),
+      },
       { label: '我的跟单（胜率）', cell: myPerfRateCell },
       { label: '我的盈亏', num: true, cell: myPerfPnlCell },
       { label: '独立风控', wrap: true, cell: walletRuleCell },
@@ -1252,21 +1289,29 @@
       { label: '资金路径', num: true, cell: (a) => (a.hops ? a.hops + ' 跳' : '—') },
       edit && {
         label: '操作',
-        cell: (a) => h('span', null,
-          mini(a.follow ? '取消跟单' : '跟单', { 'data-address': a.address, 'data-follow': String(!a.follow) }),
-          ' ',
-          mini('风控', { 'data-rule-address': a.address })),
+        cell: (a) => (a.muted
+          ? mini('取消屏蔽', { 'data-mute-address': a.address, 'data-mute': 'false' })
+          : h('span', null,
+            mini(a.follow ? '取消跟单' : '跟单', { 'data-address': a.address, 'data-follow': String(!a.follow) }),
+            ' ',
+            mini('风控', { 'data-rule-address': a.address }),
+            ' ',
+            mini('屏蔽', { 'data-mute-address': a.address, 'data-mute': 'true' }))),
       },
-    ].filter(Boolean), accounts, { empty: (q || onlyFollow) ? '没有符合条件的账号' : '没有观察账号' }));
+    ].filter(Boolean), accounts, {
+      rowClass: (a) => (a.muted ? 'dim' : null),
+      empty: (q || onlyFollow) ? '没有符合条件的账号' : '没有观察账号',
+    }));
   }
   function renderWatch(w) {
     watchView = w;
     const block = blockText(w.head);
     const head = block ? '，截至区块 ' + block : '';
-    $('w-sub').textContent = '图谱账号 ' + w.accounts.length + ' 个，待复核 ' + w.candidates.length + ' 个，公共路径地址 ' + w.public + ' 个，合约 ' + w.contracts + ' 个，外部大额阈值 ' + usd(w.threshold) + head;
+    const mutedPart = Number(w.muted_count || 0) > 0 ? '，已屏蔽 ' + w.muted_count + ' 个' : '';
+    $('w-sub').textContent = '图谱账号 ' + w.accounts.length + ' 个' + mutedPart + '，待复核 ' + w.candidates.length + ' 个，公共路径地址 ' + w.public + ' 个，合约 ' + w.contracts + ' 个，外部大额阈值 ' + usd(w.threshold) + head;
     const edit = editable();
     $('w-note').textContent = edit
-      ? '跟单的账号主动买入满足跟单条件时' + (w.live ? '，机器人用执行钱包的真钱下单' : '，模拟盘跟单') + '；只观察的账号只监控资金往来和余额。这里改的跟单名单从机器人的下一笔决策起生效，发 Telegram 提醒，重启后保留。'
+      ? '跟单的账号主动买入满足跟单条件时' + (w.live ? '，机器人用执行钱包的真钱下单' : '，模拟盘跟单') + '；只观察的账号只监控资金往来和余额；已屏蔽的账号默认隐藏、不跟单且不发提醒，但自动关联地址仍正常查询。这里改的名单从机器人的下一笔决策起生效，发 Telegram 提醒，重启后保留。'
       : '机器人换上新版本后，才能在这里修改跟单名单和导入地址（' + (w.live ? '实盘：sudo bash live.sh start' : '重启模拟盘') + '）。';
     $('import-check').disabled = !edit;
     const auto = !!w.follow_auto;
@@ -1487,6 +1532,64 @@
     if (bad.length) return ruleError(bad.join('、') + '：格式不正确');
     submitWalletRule(Object.keys(rule).length ? rule : null);
   });
+  async function saveMute(addresses, mute) {
+    if (!watchView || !editable() || !addresses.length) return false;
+    const baseRevision = watchView.follow_revision || '';
+    if (!baseRevision) {
+      flash('缺少跟单名单版本号，请刷新页面核对后再操作', 'bad');
+      refresh();
+      return false;
+    }
+    const session = token;
+    const sGen = sessionGen;
+    const aGen = ++actionGen;
+    const valid = () => !!token && token === session && sGen === sessionGen && aGen === actionGen;
+    const byAddr = new Map((watchView.accounts || []).map((a) => [a.address, a]));
+    const rows = addresses.map((addr) => byAddr.get(addr)).filter(Boolean);
+    const preview = rows.slice(0, 8).map((a) => (a.name ? a.name + ' ' : '') + short(a.address) + (a.follow ? '（当前跟单中）' : ''));
+    if (rows.length > 8) preview.push('… 等共 ' + rows.length + ' 个地址');
+    const dropping = rows.filter((a) => a.follow).length;
+    const lines = [];
+    if (mute) {
+      lines.push('将屏蔽以下 ' + rows.length + ' 个地址：');
+      lines.push(...preview, '');
+      if (dropping) {
+        lines.push('其中 ' + dropping + ' 个当前正在跟单，屏蔽后会自动取消跟单（已有持仓仍跟随它减仓）。');
+      }
+      lines.push('屏蔽后不再跟单、不发余额与观察提醒，且在列表中默认隐藏。');
+      lines.push('自动关联地址查询不受影响，仍会正常跟踪资金往来并发现关联账号。');
+      lines.push('随时可勾选“显示已屏蔽”并取消屏蔽。');
+    } else {
+      lines.push('将取消屏蔽：' + preview.join('、'), '');
+      lines.push('取消屏蔽后默认恢复为“仅观察”，不会自动恢复跟单；如需跟单请再手动点击“跟单”。');
+    }
+    const ok = await confirmed({
+      title: mute ? (rows.length > 1 ? '批量屏蔽地址？' : '屏蔽该地址？') : '取消屏蔽？',
+      text: lines.join('\n'),
+      ok: mute ? '确认屏蔽' : '取消屏蔽',
+    });
+    if (!ok || !valid()) return false;
+    try {
+      const view = await api('/api/mute', 'POST', { addresses, mute, revision: baseRevision });
+      if (!token || token !== session || sGen !== sessionGen) return false;
+      drawn.delete('watch');
+      if (tab === 'watch') renderWatch(view);
+      const done = view.changes || [];
+      flash(done.length > 3 ? (mute ? '已屏蔽 ' : '已取消屏蔽 ') + done.length + ' 个地址' : done.join('；'), 'ok');
+      refresh();
+      return true;
+    } catch (err) {
+      if (err instanceof AuthError) {
+        logout('令牌已失效，请重新输入');
+        return false;
+      }
+      if (valid()) {
+        flash(err.message, 'bad');
+        if (err.message && err.message.includes('其他窗口或设备修改')) refresh();
+      }
+      return false;
+    }
+  }
   for (const id of ['w-accounts', 'w-candidates', 'w-external']) {
     $(id).addEventListener('click', async (e) => {
       const b = e.target.closest('button');
@@ -1497,6 +1600,16 @@
       }
       if (b.dataset.ruleAddress) {
         openWalletRule(b.dataset.ruleAddress);
+        return;
+      }
+      if (b.dataset.muteAddress) {
+        if (!editable()) return;
+        b.disabled = true;
+        try {
+          await saveMute([b.dataset.muteAddress], b.dataset.mute === 'true');
+        } finally {
+          b.disabled = false;
+        }
         return;
       }
       if (!b.dataset.address || !editable()) return;
@@ -1513,6 +1626,20 @@
       }
     });
   }
+  $('w-mute-missing').addEventListener('click', async () => {
+    if (!watchView || !editable()) return;
+    const targets = (watchView.accounts || [])
+      .filter((a) => !a.muted && a.predict_exists === false)
+      .map((a) => a.address);
+    if (!targets.length) return;
+    const btn = $('w-mute-missing');
+    btn.disabled = true;
+    try {
+      await saveMute(targets, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
 
   $('auto-toggle').addEventListener('click', async () => {
     if (!watchView || !editable()) return;
@@ -2036,6 +2163,7 @@
   $('a-filter').addEventListener('change', drawAlerts);
   $('w-search').addEventListener('input', drawWatchAccounts);
   $('w-only-follow').addEventListener('change', drawWatchAccounts);
+  $('w-show-muted').addEventListener('change', drawWatchAccounts);
   $('w-sort').addEventListener('change', drawWatchAccounts);
   $('s-orders').addEventListener('change', drawSignals);
   for (const b of document.querySelectorAll('[data-rank]')) {
@@ -2186,6 +2314,7 @@
     $('a-filter').value = '';
     $('w-search').value = '';
     $('w-only-follow').checked = false;
+    $('w-show-muted').checked = false;
     $('w-sort').value = 'default';
     $('s-orders').checked = false;
     banner('');

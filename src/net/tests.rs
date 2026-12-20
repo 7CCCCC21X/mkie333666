@@ -3459,3 +3459,142 @@ async fn multi_node_wss_racing_deduplicates_realtime_fills() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn historical_last_bet_backfill_and_predict_absence_probe() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let active_wallet = w.accounts[0].address.clone();
+    let missing_named = format!("0x{:040x}", 0xdead_beefu64);
+    let muted_wallet = format!("0x{:040x}", 0x5555_6666u64);
+    let old_trade_ms = now() - 3 * 86_400_000;
+    let active_clone = active_wallet.clone();
+    let missing_clone = missing_named.clone();
+    let muted_clone = muted_wallet.clone();
+    let muted_hits = Arc::new(AtomicU64::new(0));
+    let mh = muted_hits.clone();
+    let mock = Mock::start(move |line, _| {
+        let path = line.split_whitespace().nth(1).unwrap_or_default();
+        if path.contains(&muted_clone) {
+            mh.fetch_add(1, SeqCst);
+            return (404, Value::Null);
+        }
+        if path.contains("/v1/orders/matches") && path.contains(&active_clone) {
+            // Historical match 3 days older than `from` (`now() - overlap_ms`).
+            return (
+                200,
+                json!({
+                    "data": [{
+                        "id": 991,
+                        "marketId": 42,
+                        "executedAt": old_trade_ms,
+                        "transactionHash": keccak("hist-tx-1"),
+                        "taker": {
+                            "signer": active_clone,
+                            "quoteType": "Bid",
+                            "outcome": "Up",
+                            "amount": "100",
+                            "hash": keccak("hist-ord-1"),
+                            "price": "0.55",
+                            "fee": "0"
+                        },
+                        "makers": []
+                    }]
+                }),
+            );
+        }
+        if path.contains("/v1/orders/matches") && path.contains(&missing_clone) {
+            // Predict returns 404 or empty data for non-Predict address.
+            return (404, Value::Null);
+        }
+        if path.contains("/v1/account/") && path.contains(&missing_clone) {
+            return (404, Value::Null);
+        }
+        (404, Value::Null)
+    })
+    .await?;
+
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("backfill.sqlite");
+    let net = Network::new(
+        &path,
+        cfg.clone(),
+        w.clone(),
+        ReadClients::local(mock.url.clone(), local_ws().await?.1)?,
+        vec![],
+    )?;
+    let c = db::open(&path)?;
+    crate::follow::adopt(
+        &c,
+        &cfg,
+        &w,
+        &crate::follow::configured(&cfg, &w, false),
+        now(),
+    )?;
+    crate::follow::change(
+        &c,
+        &cfg,
+        &w,
+        &[
+            crate::follow::Item {
+                address: missing_named.clone(),
+                follow: false,
+                name: "外部热钱包".into(),
+            },
+            crate::follow::Item {
+                address: muted_wallet.clone(),
+                follow: false,
+                name: String::new(),
+            },
+        ],
+        crate::follow::By::Web,
+        now(),
+    )?;
+    let rev = crate::follow::revision(&c, &cfg, &w)?;
+    crate::follow::set_muted_checked(
+        &c,
+        &cfg,
+        &w,
+        std::slice::from_ref(&muted_wallet),
+        true,
+        crate::follow::By::Web,
+        now(),
+        &rev,
+    )?;
+
+    // 1. Historical match older than `from` still populates `last_bet_api` and `predict_exists=true`
+    //    without polluting `raw(source='signer')`.
+    net.scan(None, Some(&active_wallet)).await?;
+    assert_eq!(
+        db::get::<i64>(&c, &format!("last_bet_api:{active_wallet}"))?,
+        Some(old_trade_ms)
+    );
+    assert_eq!(
+        db::get::<bool>(&c, &format!("predict_exists:{active_wallet}"))?,
+        Some(true)
+    );
+    assert!(db::get::<i64>(&c, &format!("bet_backfilled:{active_wallet}"))?.is_some());
+    assert_eq!(
+        c.query_row("SELECT count(*) FROM raw WHERE source='signer'", [], |r| {
+            r.get::<_, i64>(0)
+        })?,
+        0
+    );
+
+    // 2. Non-Predict address returning 404 on signer scan succeeds without health error,
+    //    and `probe_predict_account` flags `predict_exists=false`.
+    net.scan(None, Some(&missing_named)).await?;
+    net.probe_predict_account(&missing_named).await?;
+    assert_eq!(
+        db::get::<bool>(&c, &format!("predict_exists:{missing_named}"))?,
+        Some(false)
+    );
+    let view = crate::report::watch(&c, &cfg, &w)?;
+    assert_eq!(view["missing_predict_count"], json!(1));
+    assert_eq!(view["muted_count"], json!(1));
+
+    // 3. Muted addresses are skipped by both `review_once` (`refresh_names`) and `probe_predict_account`.
+    net.review_once().await?;
+    net.probe_predict_account(&muted_wallet).await?;
+    assert_eq!(muted_hits.load(SeqCst), 0);
+    Ok(())
+}

@@ -355,6 +355,7 @@ impl Engine {
             if self.cfg.telegram_notify_first_fill
                 && !self.cfg.own.contains(&wallet)
                 && !self.cfg.blocked.contains(&wallet)
+                && !follow::is_muted(c, &wallet)?
                 && !db::flag(c, &first)?
             {
                 let info = db::get::<String>(c, &format!("context:{wallet}"))?.unwrap_or_default();
@@ -561,17 +562,20 @@ impl Engine {
         }
         if !o.history && !self.cfg.own.contains(&f.wallet) && !self.cfg.blocked.contains(&f.wallet)
         {
+            let muted = follow::is_muted(c, &f.wallet)?;
             let first = format!("first:{}", f.wallet);
-            let is_first = self.cfg.telegram_notify_first_fill && !db::flag(c, &first)?;
+            let is_first = !muted && self.cfg.telegram_notify_first_fill && !db::flag(c, &first)?;
             if is_first {
                 db::put(c, &first, &true)?;
             }
             let trade = decision.intent.is_some() && self.cfg.telegram_notify_trades;
-            let missed = decision.intent.is_none()
+            let missed = !muted
+                && decision.intent.is_none()
                 && f.side == Side::Buy
                 && self.cfg.telegram_notify_trades
                 && is_missed_buy_trigger(decision.reason);
-            let skip = decision.intent.is_none()
+            let skip = !muted
+                && decision.intent.is_none()
                 && self.cfg.telegram_notify_skips
                 && !matches!(
                     decision.reason,
@@ -727,7 +731,8 @@ impl Engine {
         let listed = match follow::has(c, &f.wallet)? {
             Some(listed) => listed,
             None => self.configured.contains(&f.wallet),
-        } && !cfg.own.contains(&f.wallet)
+        } && !follow::is_muted(c, &f.wallet)?
+            && !cfg.own.contains(&f.wallet)
             && !cfg.blocked.contains(&f.wallet);
         // Track ideal continuous-ratio target shares for any followed position whenever the
         // target sells (whether realtime or backfilled) so any missed/blocked exit records a

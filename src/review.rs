@@ -2638,9 +2638,10 @@ impl StatsStamp {
         let mut h = DefaultHasher::new();
         let mut q = c.prepare_cached(
             "SELECT key,value FROM kv
-             WHERE key IN ('pause','emergency','reorg','live','risk','follow_list','graph',
-                           'execution_cash','cash_dirty','funds_ready','wallet_ready','streak_state',
-                           'wallet_rules','unredeemed_pending','unredeemed_ref_cash','live_cash_baseline')
+             WHERE key IN ('pause','emergency','reorg','live','risk','follow','follow_list',
+                           'muted_accounts','graph','execution_cash','cash_dirty','funds_ready',
+                           'wallet_ready','streak_state','wallet_rules','unredeemed_pending',
+                           'unredeemed_ref_cash','live_cash_baseline')
                 OR (key>='last_bet_' AND key<'last_bet`')
                 OR (key>'unredeemed:' AND key<'unredeemed;')
                 OR (key>'health:' AND key<'health;')
@@ -2885,7 +2886,10 @@ pub fn wallet_page(
     let addr = &matches[0];
     let display = names.of(addr);
     let live = db::flag(c, "live")?;
-    let role = if followed.contains(addr) {
+    let is_muted = crate::follow::is_muted(c, addr)?;
+    let role = if is_muted {
+        "已屏蔽（仍正常查询自动关联）"
+    } else if followed.contains(addr) {
         if live { "实盘跟单" } else { "模拟跟单" }
     } else if g.accounts.contains_key(addr) {
         "仅观察"
@@ -2897,7 +2901,8 @@ pub fn wallet_page(
         .get(addr)
         .map_or_else(|| "未知".to_owned(), |n| format!("{} U", short(*n)));
     let bets = crate::follow::last_bets(c)?;
-    let recent_bet = match bets.get(addr).and_then(crate::follow::LastBet::latest) {
+    let latest_bet = bets.get(addr).and_then(crate::follow::LastBet::latest);
+    let recent_bet = match latest_bet {
         Some((ms, tracked)) => {
             let full = bjt(ms);
             let stamp = if beijing_day(ms) == beijing_day(t) {
@@ -2914,6 +2919,13 @@ pub fn wallet_page(
         }
         None => "暂无".to_owned(),
     };
+    let predict_note = if latest_bet.is_none()
+        && db::get::<bool>(c, &format!("predict_exists:{addr}"))? == Some(false)
+    {
+        " · Predict 无此地址"
+    } else {
+        ""
+    };
     let mine = all.iter().filter(|x| &x.leader == addr).collect::<Vec<_>>();
     let tally_since = |since: Option<i64>| {
         let mut tly = Tally::default();
@@ -2928,7 +2940,7 @@ pub fn wallet_page(
     let t7 = tally_since(Some(t.saturating_sub(7 * 86_400_000)));
     let tall = tally_since(None);
     let mut s = format!(
-        "钱包详情：{display}\n{addr}\n状态：{role} · 最近确认现金 {cash} · 最近投注 {recent_bet}\n"
+        "钱包详情：{display}\n{addr}\n状态：{role}{predict_note} · 最近确认现金 {cash} · 最近投注 {recent_bet}\n"
     );
     let risk = crate::risk::Risk::load(c, cfg)?;
     let rules = crate::risk::wallet_rules(c)?;

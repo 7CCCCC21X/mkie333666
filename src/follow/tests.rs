@@ -578,3 +578,162 @@ fn concurrent_follow_list_edits_are_rejected_by_revision() -> Result<()> {
     assert_eq!(has(&c, &extra)?, Some(true));
     Ok(())
 }
+
+#[test]
+fn muting_unfollows_silences_alerts_and_preserves_cluster_discovery() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let c = db::memory()?;
+    let initial = configured(&cfg, &w, false);
+    adopt(&c, &cfg, &w, &initial, T)?;
+    let target = w.accounts[0].address.clone();
+    assert_eq!(has(&c, &target)?, Some(true));
+    assert!(!is_muted(&c, &target)?);
+
+    // Missing or stale revision must be refused.
+    let r1 = revision(&c, &cfg, &w)?;
+    assert!(
+        set_muted_checked(
+            &c,
+            &cfg,
+            &w,
+            std::slice::from_ref(&target),
+            true,
+            By::Web,
+            T,
+            ""
+        )
+        .is_err()
+    );
+    assert!(
+        set_muted_checked(
+            &c,
+            &cfg,
+            &w,
+            std::slice::from_ref(&target),
+            true,
+            By::Web,
+            T,
+            "0xstale"
+        )
+        .is_err()
+    );
+
+    // Muting removes from follow list, advances revision, and emits an audit alert.
+    let lines = set_muted_checked(
+        &c,
+        &cfg,
+        &w,
+        std::slice::from_ref(&target),
+        true,
+        By::Web,
+        T,
+        &r1,
+    )?;
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].contains("已屏蔽并取消跟单"), "{lines:?}");
+    assert!(is_muted(&c, &target)?);
+    assert_eq!(has(&c, &target)?, Some(false));
+    let r2 = revision(&c, &cfg, &w)?;
+    assert_ne!(r1, r2);
+
+    // Following a muted address must be refused until unmuted.
+    let err =
+        change_checked(&c, &cfg, &w, &[item(&target, true, "")], By::Web, T, &r2).unwrap_err();
+    let why = err.downcast_ref::<Refused>().context("refused")?.0.as_str();
+    assert!(why.contains("已屏蔽"), "{why}");
+
+    // Auto-follow and restart adoption must never re-follow a muted address.
+    set_auto(&c, true, T)?;
+    let auto_msg = discovered(&c, &cfg, &target)?.unwrap_or_default();
+    assert!(auto_msg.contains("已屏蔽"), "{auto_msg}");
+    assert!(!next_start(&c, &cfg, &initial)?.contains(&target));
+
+    // Telegram /list omits the muted address and reports the muted summary footer.
+    let reply = text_at(&c, &cfg, &w, T)?;
+    assert!(!reply.contains(&target), "{reply}");
+    assert!(
+        reply.contains("已屏蔽：1 个地址（不影响自动关联查询"),
+        "{reply}"
+    );
+
+    // CRITICAL: Automatic cluster discovery still keeps the muted address in Graph.addresses(w)
+    // and traces its outgoing USDT transfers into `g.candidates`, while silencing balance alerts.
+    let mut g = Graph::load(&c, &w)?;
+    assert!(g.accounts.contains_key(&target));
+    assert!(g.addresses(&w).contains(&target));
+    let downstream = addr(0xbeef);
+    let tracker = crate::monitor::Tracker::new(&w, &cfg);
+    g.balances.insert(target.clone(), "5000".parse()?);
+    let sent_alerts = tracker.transaction(
+        &c,
+        &mut g,
+        &[crate::protocol::Transfer {
+            token: crate::config::USDT.into(),
+            from: target.clone(),
+            to: downstream.clone(),
+            amount: "2000".parse()?,
+            block: 100,
+            index: 1,
+            tx: crate::protocol::keccak("muted-cluster-tx"),
+            time: T,
+        }],
+        None,
+    )?;
+    assert!(
+        sent_alerts.is_empty(),
+        "muted account must not emit balance-crossing alerts"
+    );
+    assert!(
+        g.candidates.contains_key(&downstream),
+        "outgoing USDT transfer from muted account must still create an automatic cluster candidate"
+    );
+    // Incoming credit crossing threshold on muted account also emits no alert.
+    g.balances.insert(target.clone(), "100".parse()?);
+    let cross_alerts = tracker.transaction(
+        &c,
+        &mut g,
+        &[crate::protocol::Transfer {
+            token: crate::config::USDT.into(),
+            from: addr(0xfeed),
+            to: target.clone(),
+            amount: "5000".parse()?,
+            block: 101,
+            index: 1,
+            tx: crate::protocol::keccak("muted-cross-tx"),
+            time: T + 1000,
+        }],
+        None,
+    )?;
+    assert!(
+        cross_alerts.is_empty(),
+        "threshold crossing on muted account must stay silent"
+    );
+
+    // Unmuting restores as watch-only (does NOT auto-follow) and allows manual follow again.
+    let r3 = revision(&c, &cfg, &w)?;
+    let unmuted = set_muted_checked(
+        &c,
+        &cfg,
+        &w,
+        std::slice::from_ref(&target),
+        false,
+        By::Web,
+        T + 2000,
+        &r3,
+    )?;
+    assert!(unmuted[0].contains("已取消屏蔽"), "{unmuted:?}");
+    assert!(!is_muted(&c, &target)?);
+    assert_eq!(has(&c, &target)?, Some(false));
+    let r4 = revision(&c, &cfg, &w)?;
+    change_checked(
+        &c,
+        &cfg,
+        &w,
+        &[item(&target, true, "")],
+        By::Web,
+        T + 3000,
+        &r4,
+    )?;
+    assert_eq!(has(&c, &target)?, Some(true));
+    Ok(())
+}

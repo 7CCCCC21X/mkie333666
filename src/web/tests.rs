@@ -1724,3 +1724,101 @@ async fn watch_snapshot_revision_matches_rules_and_overview_exposes_order_split_
     assert_eq!(ov_locks.body["sources"]["lock:5399999"], json!(true));
     Ok(())
 }
+
+#[tokio::test]
+async fn mute_endpoint_and_predict_absence_badges_work_end_to_end() -> Result<()> {
+    let s = Console::start(false).await?;
+    let cfg = Config::load("config.json")?;
+    let w = Watchlist::load("watchlist.json")?;
+    let target = w.accounts[0].address.clone();
+    let non_predict = format!("0x{:040x}", 0x9999_8888u64);
+    let mut c = db::open(&s.path)?;
+    db::write(&mut c, |tx| {
+        follow::adopt(tx, &cfg, &w, &follow::configured(&cfg, &w, false), now())?;
+        follow::change(
+            tx,
+            &cfg,
+            &w,
+            &[follow::Item {
+                address: non_predict.clone(),
+                follow: true,
+                name: String::new(),
+            }],
+            follow::By::Web,
+            now(),
+        )?;
+        db::put(tx, &format!("predict_exists:{non_predict}"), &false)?;
+        Ok(())
+    })?;
+
+    let w0 = s.get("/api/watch", Some(TOKEN)).await?;
+    assert_eq!(w0.status, 200);
+    assert_eq!(w0.body["muted_count"], json!(0));
+    assert_eq!(w0.body["missing_predict_count"], json!(1));
+    let rev0 = w0.body["follow_revision"]
+        .as_str()
+        .context("follow_revision")?
+        .to_owned();
+    let find = |body: &Value, addr: &str| {
+        body["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["address"] == json!(addr))
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(find(&w0.body, &non_predict)["predict_exists"], json!(false));
+    assert_eq!(find(&w0.body, &non_predict)["muted"], json!(false));
+    assert_eq!(find(&w0.body, &non_predict)["follow"], json!(true));
+
+    // Missing or stale revision is rejected with 409 Conflict.
+    let no_rev = s
+        .post_json(
+            "/api/mute",
+            &json!({"addresses": [non_predict], "mute": true}),
+        )
+        .await?;
+    assert_eq!(no_rev.status, 409, "{}", no_rev.body);
+
+    // Muting both `non_predict` and `target` removes them from follow and hides missing count.
+    let muted = s
+        .post_json(
+            "/api/mute",
+            &json!({"addresses": [non_predict, target], "mute": true, "revision": rev0}),
+        )
+        .await?;
+    assert_eq!(muted.status, 200, "{}", muted.body);
+    assert_eq!(muted.body["muted_count"], json!(2));
+    assert_eq!(muted.body["missing_predict_count"], json!(0));
+    assert_eq!(find(&muted.body, &non_predict)["muted"], json!(true));
+    assert_eq!(find(&muted.body, &non_predict)["follow"], json!(false));
+    let rev1 = muted.body["follow_revision"]
+        .as_str()
+        .context("rev1")?
+        .to_owned();
+    assert_ne!(rev0, rev1);
+
+    // Trying to follow a muted address via /api/follow is refused with 409.
+    let refollow = s
+        .post_json(
+            "/api/follow",
+            &json!({"items": [{"address": non_predict, "follow": true}], "revision": rev1}),
+        )
+        .await?;
+    assert_eq!(refollow.status, 409, "{}", refollow.body);
+
+    // Unmuting restores as watch-only (`follow: false`) and restores `missing_predict_count: 1`.
+    let unmuted = s
+        .post_json(
+            "/api/mute",
+            &json!({"addresses": [non_predict], "mute": false, "revision": rev1}),
+        )
+        .await?;
+    assert_eq!(unmuted.status, 200, "{}", unmuted.body);
+    assert_eq!(unmuted.body["muted_count"], json!(1));
+    assert_eq!(unmuted.body["missing_predict_count"], json!(1));
+    assert_eq!(find(&unmuted.body, &non_predict)["muted"], json!(false));
+    assert_eq!(find(&unmuted.body, &non_predict)["follow"], json!(false));
+    Ok(())
+}

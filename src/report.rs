@@ -321,6 +321,8 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
     let live = db::flag(c, "live")?;
     let g = Graph::load(c, w)?;
     let followed = follow::list(c, cfg, w)?;
+    let muted = follow::muted(c)?;
+    let predict_statuses = follow::predict_statuses(c)?;
     let bets = follow::last_bets(c)?;
     let risk = Risk::load(c, cfg)?;
     let rules = risk::wallet_rules(c)?;
@@ -336,11 +338,24 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
         *e = e.plus(pos.worst_round_loss())?;
     }
     let perf_map = crate::review::wallet_perf_map(c, t)?;
+    let mut muted_count = 0usize;
+    let mut missing_predict_count = 0usize;
     let accounts = g
         .accounts
         .iter()
         .map(|(a, x)| {
             let last = bets.get(a).and_then(follow::LastBet::latest);
+            let is_muted = muted.contains(a);
+            let predict_exists = if last.is_some() {
+                Some(true)
+            } else {
+                predict_statuses.get(a).copied()
+            };
+            if is_muted {
+                muted_count += 1;
+            } else if predict_exists == Some(false) {
+                missing_predict_count += 1;
+            }
             let rule = rules.get(a);
             let cooldown_until = streaks.wallet_cooldown.get(a).copied().filter(|&u| u > t);
             let daily_loss = streaks.wallet_daily_loss.get(a).copied().unwrap_or(ZERO);
@@ -369,6 +384,7 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
             );
             json!({
                 "address":a,"name":clean(&x.name),"group":clean(&x.group),"follow":followed.contains(a),
+                "muted":is_muted,"predict_exists":predict_exists,
                 "cash":g.balances.get(a),"hops":g.paths.get(a).map(Vec::len),
                 "last_bet_ms":last.map(|(ms, _)| ms),
                 "last_bet_tracked":last.and_then(|(_, tracked)| tracked),
@@ -410,7 +426,8 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
         external.insert(a, json!(v));
     }
     Ok(json!({
-        "live":live,"follow_count":followed.len(),"follow_editable":follow::editable(c)?,"follow_auto":follow::auto(c)?,"follow_revision":follow::revision(c, cfg, w)?,"wallet_rules_revision":rules_rev,"most_items":follow::MOST_ITEMS,"name_chars":follow::NAME,
+        "live":live,"follow_count":followed.len(),"muted_count":muted_count,"missing_predict_count":missing_predict_count,
+        "follow_editable":follow::editable(c)?,"follow_auto":follow::auto(c)?,"follow_revision":follow::revision(c, cfg, w)?,"wallet_rules_revision":rules_rev,"most_items":follow::MOST_ITEMS,"name_chars":follow::NAME,
         "accounts":accounts,"candidates":candidates,"external_above":external,
         "public":g.public.len(),"contracts":g.contracts.len(),"paths":g.paths.len(),
         "threshold":cfg.threshold,"head":db::get::<Value>(c,"head")?,

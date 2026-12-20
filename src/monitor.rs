@@ -72,7 +72,11 @@ impl Graph {
     }
     pub fn save(&self, db: &Connection) -> Result<()> {
         // A small materialized alert context avoids a profile lookup or full graph read on the fill path.
-        let (live, followed) = (db::flag(db, "live")?, follow::stored(db)?);
+        let (live, followed, muted) = (
+            db::flag(db, "live")?,
+            follow::stored(db)?,
+            follow::muted(db)?,
+        );
         // Accounts saved before these times were kept count as tracked all along.
         let kept: bool = db
             .prepare_cached("SELECT EXISTS(SELECT 1 FROM kv WHERE key>=?1||':' AND key<?1||';')")?
@@ -83,7 +87,7 @@ impl Graph {
             if db::get::<i64>(db, &since)?.is_none() {
                 db::put(db, &since, &time)?;
             }
-            let group = permission(live, followed.as_ref(), a, account);
+            let group = permission(live, followed.as_ref(), muted.contains(a), a, account);
             let cash = self
                 .balances
                 .get(a)
@@ -175,12 +179,21 @@ impl Graph {
         let Some(acc) = self.accounts.get(a) else {
             return Ok(false);
         };
+        if follow::is_muted(db, a)? {
+            return Ok(false);
+        }
         let cash = self
             .balances
             .get(a)
             .map_or_else(|| "未知".to_string(), |n| format!("{} U", short(*n)));
         let path = self.describe_path(a);
-        let label = permission(db::flag(db, "live")?, follow::stored(db)?.as_ref(), a, acc);
+        let label = permission(
+            db::flag(db, "live")?,
+            follow::stored(db)?.as_ref(),
+            false,
+            a,
+            acc,
+        );
         // An account added without a note goes by its address, on the next line.
         let name = clean(&acc.name);
         let title = if name.trim().is_empty() {
@@ -385,7 +398,7 @@ impl<'a> Tracker<'a> {
                 g.candidates
                     .retain(|addr, v| addr != a && !v.path.iter().any(|x| x.from == *a));
                 for (account, path) in &g.paths {
-                    if path.iter().any(|h| h.from == *a) {
+                    if path.iter().any(|h| h.from == *a) && !follow::is_muted(db, account)? {
                         let role = if crate::follow::has(db, account)?.unwrap_or(false) {
                             "跟单中账号"
                         } else {
@@ -548,9 +561,13 @@ impl<'a> Tracker<'a> {
 fn permission(
     live: bool,
     followed: Option<&follow::List>,
+    muted: bool,
     a: &str,
     account: &Account,
 ) -> &'static str {
+    if muted {
+        return "已屏蔽";
+    }
     let follows = match followed {
         Some(list) => list.contains(a),
         None => !live && account.paper_signal,

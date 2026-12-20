@@ -34,6 +34,61 @@ fn profile_name(profile: &Value) -> String {
     clip(raw, follow::NAME)
 }
 
+fn profile_confirmed(data: Option<&Value>, a: &str) -> bool {
+    data.and_then(|d| d.get("data")).is_some_and(|v| {
+        [
+            "predictAccount",
+            "smartWalletAddress",
+            "walletAddress",
+            "address",
+        ]
+        .iter()
+        .find_map(|k| v.get(*k).and_then(Value::as_str))
+        .is_some_and(|id| id.eq_ignore_ascii_case(a))
+    })
+}
+
+fn row_matches_signer(payload: &Value, a: &str) -> bool {
+    std::iter::once(&payload["taker"])
+        .chain(payload["makers"].as_array().into_iter().flatten())
+        .any(|x| {
+            x.get("signer")
+                .or_else(|| x.get("maker"))
+                .or_else(|| x.get("order").and_then(|o| o.get("signer")))
+                .or_else(|| x.get("order").and_then(|o| o.get("maker")))
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case(a))
+        })
+}
+
+/// Persists whether an address was confirmed on Predict. Never downgrades an address with
+/// recorded Predict fills to `false`.
+fn record_predict_exists(
+    c: &rusqlite::Connection,
+    a: &str,
+    exists: bool,
+    checked_ms: i64,
+) -> Result<()> {
+    if checked_ms > 0 {
+        db::put(c, &format!("predict_checked:{a}"), &checked_ms)?;
+    }
+    if exists {
+        db::put(c, &format!("predict_exists:{a}"), &true)?;
+        return Ok(());
+    }
+    let has_api = db::get::<i64>(c, &format!("last_bet_api:{a}"))?.unwrap_or(0) > 0;
+    let has_other = db::get::<i64>(c, &format!("last_bet_other:{a}"))?.unwrap_or(0) > 0;
+    let has_decision: bool = c
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM decisions WHERE wallet=?1 AND source_ms>0)")?
+        .query_row([a], |r| r.get(0))?;
+    if has_api || has_other || has_decision {
+        db::put(c, &format!("predict_exists:{a}"), &true)?;
+    } else {
+        db::put(c, &format!("predict_exists:{a}"), &false)?;
+    }
+    Ok(())
+}
+
 fn field<'a>(v: &'a Value, names: &[&str]) -> Result<&'a Value> {
     names
         .iter()
@@ -801,17 +856,7 @@ impl Network {
         let data = self.http.get(&format!("account/{a}"), &[]).await?;
         let profile = data.as_ref().and_then(|d| d.get("data"));
         // An EOA signer is not evidence for the address of its Predict smart wallet.
-        let confirmed = profile.is_some_and(|v| {
-            [
-                "predictAccount",
-                "smartWalletAddress",
-                "walletAddress",
-                "address",
-            ]
-            .iter()
-            .find_map(|k| v.get(*k).and_then(Value::as_str))
-            .is_some_and(|id| id.eq_ignore_ascii_case(&a))
-        });
+        let confirmed = profile_confirmed(data.as_ref(), &a);
         let name = profile.map(profile_name).unwrap_or_default();
         let mut contract = false;
         let mut balance = None;
@@ -856,7 +901,9 @@ impl Network {
                             return Ok(g);
                         }
                     }
-                    g.confirm(c, &cfg, &a, &name, balance, now())?;
+                    let t = now();
+                    g.confirm(c, &cfg, &a, &name, balance, t)?;
+                    record_predict_exists(c, &a, true, t)?;
                 }
                 g.save(c)?;
                 Ok(g)
@@ -865,8 +912,8 @@ impl Network {
         self.cache.write().await.wallets(&self.watch, &graph);
         Ok(())
     }
-    /// Backfills Predict usernames for accounts added without a manual note, without
-    /// overwriting any name already saved. Each missing profile waits `NAME_RETRY_MS`.
+    /// Backfills Predict usernames and existence status for unnamed, non-muted accounts
+    /// without overwriting any name already saved. Each check waits `NAME_RETRY_MS`.
     async fn refresh_names(&self, g: &Graph) -> Result<()> {
         let unnamed: Vec<String> = g
             .accounts
@@ -887,8 +934,12 @@ impl Network {
             .db
             .run(move |c| {
                 let followed = follow::list(c, &cfg, &w)?;
+                let muted = follow::muted(c)?;
                 let mut list = vec![];
                 for a in unnamed {
+                    if muted.contains(&a) {
+                        continue;
+                    }
                     let last = db::get::<i64>(c, &format!("name_checked:{a}"))?.unwrap_or(0);
                     let failed = db::get::<i64>(c, &format!("name_failed:{a}"))?.unwrap_or(0);
                     if (last == 0 || t.saturating_sub(last) >= NAME_RETRY_MS)
@@ -908,6 +959,7 @@ impl Network {
         for a in due {
             match self.http.get(&format!("account/{a}"), &[]).await {
                 Ok(data) => {
+                    let exists = profile_confirmed(data.as_ref(), &a);
                     let resolved = data
                         .as_ref()
                         .and_then(|d| d.get("data"))
@@ -919,6 +971,7 @@ impl Network {
                         .atomic(move |c| {
                             db::put(c, &format!("name_checked:{a}"), &checked)?;
                             c.execute("DELETE FROM kv WHERE key=?", [format!("name_failed:{a}")])?;
+                            record_predict_exists(c, &a, exists, checked)?;
                             if !resolved.is_empty() {
                                 let mut g = Graph::load(c, &watch)?;
                                 if let Some(account) = g.accounts.get_mut(&a)
@@ -939,6 +992,60 @@ impl Network {
                         .atomic(move |c| db::put(c, &format!("name_failed:{a}"), &failed))
                         .await;
                 }
+            }
+        }
+        Ok(())
+    }
+    /// Checks `GET /v1/account/{a}` for a trade-less watched account (such as a manually
+    /// annotated non-Predict address) so the console can flag addresses absent from Predict.
+    /// Rate-limited by `NAME_RETRY_MS` (and 15 min backoff on transient failures).
+    pub(crate) async fn probe_predict_account(&self, a: &str) -> Result<()> {
+        const FAIL_RETRY_MS: i64 = 15 * 60_000;
+        let addr = address(a)?;
+        let check_addr = addr.clone();
+        let t = now();
+        let should_probe = self
+            .db
+            .run(move |c| {
+                if follow::is_muted(c, &check_addr)? {
+                    return Ok(false);
+                }
+                if db::get::<bool>(c, &format!("predict_exists:{check_addr}"))? == Some(true)
+                    || db::get::<i64>(c, &format!("last_bet_api:{check_addr}"))?.unwrap_or(0) > 0
+                    || db::get::<i64>(c, &format!("last_bet_other:{check_addr}"))?.unwrap_or(0) > 0
+                {
+                    return Ok(false);
+                }
+                let last =
+                    db::get::<i64>(c, &format!("predict_checked:{check_addr}"))?.unwrap_or(0);
+                let failed = db::get::<i64>(c, &format!("name_failed:{check_addr}"))?.unwrap_or(0);
+                Ok((last == 0 || t.saturating_sub(last) >= NAME_RETRY_MS)
+                    && (failed == 0 || t.saturating_sub(failed) >= FAIL_RETRY_MS))
+            })
+            .await?;
+        if !should_probe {
+            return Ok(());
+        }
+        match self.http.get(&format!("account/{addr}"), &[]).await {
+            Ok(data) => {
+                let exists = profile_confirmed(data.as_ref(), &addr);
+                let checked = now();
+                self.db
+                    .atomic(move |c| {
+                        c.execute(
+                            "DELETE FROM kv WHERE key=?",
+                            [format!("name_failed:{addr}")],
+                        )?;
+                        record_predict_exists(c, &addr, exists, checked)
+                    })
+                    .await?;
+            }
+            Err(_) => {
+                let failed = now();
+                let _ = self
+                    .db
+                    .atomic(move |c| db::put(c, &format!("name_failed:{addr}"), &failed))
+                    .await;
             }
         }
         Ok(())
@@ -1036,22 +1143,39 @@ impl Network {
         let mut seen = BTreeSet::new();
         let mut query = vec![(field_name, id.clone()), ("first", "100".to_string())];
         loop {
-            let page = if use_v2 {
+            let page_opt = if use_v2 {
                 self.http.get_v2("orders/matches", &query).await?
             } else {
                 self.http.get("orders/matches", &query).await?
-            }
-            .context("成交接口不可用")?;
+            };
+            let page = match (market, page_opt) {
+                (_, Some(p)) => p,
+                // A signer address absent from Predict may answer 404; treat as no matches
+                // instead of alarming the per-address backfill health check.
+                (None, None) => break,
+                (Some(_), None) => bail!("成交接口不可用"),
+            };
             let rows = page["data"].as_array().context("成交分页格式错误")?;
             let mut all_old = !rows.is_empty();
             // One commit per page. Rows of the page before one that fails are kept, as
             // when each row had its own commit, and the scan fails at that row.
             let mut batch = Vec::with_capacity(rows.len());
+            let mut latest_api_ms = 0i64;
             let mut stop = None;
             for row in rows {
                 let t = field(row, &["executedAt", "createdAt", "timestamp"])
                     .and_then(timestamp)
                     .ok();
+                // Predict sorts `orders/matches` by `executedAt DESC`. Capture the signer's
+                // real latest Predict trade timestamp BEFORE the `t < from` skip so wallets
+                // whose last trade predates this startup still display their real last bet time.
+                if market.is_none()
+                    && let Some(ms) = t
+                    && ms > latest_api_ms
+                    && row_matches_signer(row, &id)
+                {
+                    latest_api_ms = ms;
+                }
                 if t.is_none_or(|ms| ms >= from) {
                     all_old = false
                 }
@@ -1075,7 +1199,8 @@ impl Network {
             }
             let stamp = now();
             match market {
-                _ if batch.is_empty() => {}
+                Some(_) if batch.is_empty() => {}
+                None if batch.is_empty() && latest_api_ms == 0 => {}
                 Some(m) => {
                     let m = m.clone();
                     let targets = target_set.clone();
@@ -1112,17 +1237,9 @@ impl Network {
                     let a = id.clone();
                     self.db
                         .atomic(move |c| {
-                            let mut latest = 0i64;
+                            let mut latest = latest_api_ms;
                             for payload in &batch {
-                                let matched = std::iter::once(&payload["taker"])
-                                    .chain(payload["makers"].as_array().into_iter().flatten())
-                                    .any(|x| {
-                                        x.get("signer")
-                                            .or_else(|| x.get("maker"))
-                                            .and_then(Value::as_str)
-                                            .is_some_and(|s| s.eq_ignore_ascii_case(&a))
-                                    });
-                                if matched {
+                                if row_matches_signer(payload, &a) {
                                     let key = keccak(format!("{a}:{payload}"));
                                     db::raw(c, "signer", &key, stamp, payload)?;
                                     if let Ok(ts) =
@@ -1139,6 +1256,7 @@ impl Network {
                                 if latest > prev {
                                     db::put(c, &last_key, &latest)?;
                                 }
+                                record_predict_exists(c, &a, true, 0)?;
                             }
                             Ok(())
                         })
@@ -1159,7 +1277,17 @@ impl Network {
             query.truncate(2);
             query.push(("after", next));
         }
-        self.db.run(move |c| db::put(c, &key, &started)).await
+        let mark_backfilled = market.is_none() && !use_v2;
+        let backfilled_id = id.clone();
+        self.db
+            .atomic(move |c| {
+                db::put(c, &key, &started)?;
+                if mark_backfilled {
+                    db::put(c, &format!("bet_backfilled:{backfilled_id}"), &started)?;
+                }
+                Ok(())
+            })
+            .await
     }
     pub async fn matches_loop(&self) -> Result<()> {
         loop {
@@ -1189,14 +1317,60 @@ impl Network {
         let mut index = 0usize;
         loop {
             let targets = self.cache.read().await.targets.clone();
+            let mut fast_backfill = false;
             if !targets.is_empty() {
-                let address = targets.iter().nth(index % targets.len()).unwrap();
-                let state = self.scan(None, Some(address)).await;
-                self.health_of("按地址补账", state.map_err(|e| format!("{e:#}")))
+                let cfg = self.cfg.clone();
+                let w = self.watch.clone();
+                let picked = self
+                    .db
+                    .run(move |c| {
+                        let muted = follow::muted(c)?;
+                        let followed = follow::list(c, &cfg, &w)?;
+                        let active: Vec<String> =
+                            targets.into_iter().filter(|a| !muted.contains(a)).collect();
+                        if active.is_empty() {
+                            return Ok(None);
+                        }
+                        // Prioritize accounts whose historical last bet time has never been
+                        // backfilled yet (followed first), so the console populates rapidly.
+                        let mut pending: Vec<(bool, String)> = active
+                            .iter()
+                            .filter(|a| {
+                                db::get::<i64>(c, &format!("bet_backfilled:{a}"))
+                                    .ok()
+                                    .flatten()
+                                    .is_none()
+                            })
+                            .map(|a| (!followed.contains(a), a.clone()))
+                            .collect();
+                        if !pending.is_empty() {
+                            pending.sort();
+                            return Ok(Some((pending[0].1.clone(), true)));
+                        }
+                        let addr = active[index % active.len()].clone();
+                        Ok(Some((addr, false)))
+                    })
                     .await?;
-                index = index.wrapping_add(1);
+                if let Some((addr, backfill)) = picked {
+                    fast_backfill = backfill;
+                    let state = self.scan(None, Some(&addr)).await;
+                    let ok = state.is_ok();
+                    self.health_of("按地址补账", state.map_err(|e| format!("{e:#}")))
+                        .await?;
+                    if ok {
+                        let _ = self.probe_predict_account(&addr).await;
+                    }
+                    if !backfill {
+                        index = index.wrapping_add(1);
+                    }
+                }
             }
-            sleep(Duration::from_millis(self.cfg.review_ms)).await
+            let wait_ms = if fast_backfill {
+                self.cfg.review_ms.min(1000)
+            } else {
+                self.cfg.review_ms
+            };
+            sleep(Duration::from_millis(wait_ms)).await
         }
     }
     pub async fn mark_once(&self) -> Result<()> {

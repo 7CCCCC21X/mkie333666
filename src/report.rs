@@ -845,7 +845,7 @@ pub fn decisions_page(
                 i.side == crate::protocol::Side::Buy,
             )
         });
-        list.push(json!({
+        let mut row = json!({
             "rowid":rowid,"id":id,"market":r.get::<_,String>(2)?,"name":names.get(wallet.as_str()),
             "wallet":wallet,"side":r.get::<_,String>(4)?,"dir":r.get::<_,String>(5)?,
             "source_ms":r.get::<_,i64>(6)?,"observed_ms":r.get::<_,i64>(7)?,"decided_ms":r.get::<_,i64>(8)?,
@@ -860,17 +860,39 @@ pub fn decisions_page(
             "error_code":parsed.as_ref().and_then(|i| i.error_code.as_deref()),
             "error_message":parsed.as_ref().and_then(|i| i.error_message.as_deref()),
             "cancel_source":parsed.as_ref().and_then(|i| i.cancel_source.as_deref()),
-            "filled_qty":parsed.as_ref().map(|i| i.filled.qty),
-            "filled_cash":parsed.as_ref().map(|i| i.filled.cash),
-            "requested":parsed.as_ref().map(|i| i.requested),
-            "is_add":parsed.as_ref().is_some_and(|i| i.is_add),
-            "requote_attempt":parsed.as_ref().map_or(0, |i| i.requote_attempt),
-            "submit_book":parsed.as_ref().and_then(|i| i.submit_book.as_ref()),
-            "exec_timing":parsed.as_ref().and_then(|i| i.exec_timing.as_ref()),
-            "cause_code":diag.as_ref().map(|d| d.cause_code.as_str()),
-            "cause_cn":diag.as_ref().map(|d| d.cause_cn.as_str()),
-            "diag":diag,
-        }));
+        });
+        if let Some(obj) = row.as_object_mut() {
+            let extra = json!({
+                "filled_qty":parsed.as_ref().map(|i| i.filled.qty),
+                "filled_cash":parsed.as_ref().map(|i| i.filled.cash),
+                "filled_fee":parsed.as_ref().map(|i| i.filled.fee_asset),
+                "requested":parsed.as_ref().map(|i| i.requested),
+                "sizing":parsed.as_ref().and_then(|i| i.sizing.as_deref()),
+                "global_ratio":parsed.as_ref().and_then(|i| i.global_ratio),
+                "wallet_ratio":parsed.as_ref().and_then(|i| i.wallet_ratio),
+                "effective_ratio":parsed.as_ref().and_then(|i| i.effective_ratio),
+                "ratio_source":parsed.as_ref().and_then(|i| i.ratio_source.as_deref()),
+                "risk_version_used":parsed.as_ref().map(|i| i.risk_version_used).filter(|&v| v > 0),
+                "net_target_before":parsed.as_ref().and_then(|i| i.net_target_before),
+                "net_target_after":parsed.as_ref().and_then(|i| i.net_target_after),
+                "net_our_before":parsed.as_ref().and_then(|i| i.net_our_before),
+                "net_desired_qty":parsed.as_ref().and_then(|i| i.net_desired_qty),
+                "net_planned_delta":parsed.as_ref().and_then(|i| i.net_planned_delta),
+                "net_catchup_shares":parsed.as_ref().map(|i| i.net_catchup_shares).filter(|&v| v > ZERO),
+                "net_limit_reason":parsed.as_ref().and_then(|i| i.net_limit_reason.as_deref()),
+                "is_add":parsed.as_ref().is_some_and(|i| i.is_add),
+                "requote_attempt":parsed.as_ref().map_or(0, |i| i.requote_attempt),
+                "submit_book":parsed.as_ref().and_then(|i| i.submit_book.as_ref()),
+                "exec_timing":parsed.as_ref().and_then(|i| i.exec_timing.as_ref()),
+                "cause_code":diag.as_ref().map(|d| d.cause_code.as_str()),
+                "cause_cn":diag.as_ref().map(|d| d.cause_cn.as_str()),
+                "diag":diag,
+            });
+            if let Value::Object(map) = extra {
+                obj.extend(map);
+            }
+        }
+        list.push(row);
     }
     let next_before = if has_more { last_rowid } else { None };
     Ok((json!(list), total, has_more, next_before))
@@ -928,12 +950,43 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
     let (_, _, pending_by_wallet) = crate::orders::pending_buy_exposure_all(c)?;
     let mut open_pos_leaders = std::collections::BTreeSet::new();
     let mut open_risk_by_wallet: BTreeMap<&str, crate::units::Amount> = BTreeMap::new();
+    let mut open_cost_by_wallet: BTreeMap<&str, crate::units::Amount> = BTreeMap::new();
     for pos in pf.positions.values().filter(|p| p.qty > ZERO) {
         open_pos_leaders.insert(pos.leader.as_str());
         let e = open_risk_by_wallet
             .entry(pos.leader.as_str())
             .or_insert(ZERO);
         *e = e.plus(pos.worst_round_loss())?;
+        let cb = open_cost_by_wallet
+            .entry(pos.leader.as_str())
+            .or_insert(ZERO);
+        *cb = cb.plus(pos.basis)?;
+    }
+    // Aggregate live active target vs our shares per wallet for actual position ratio & deviation.
+    let mut net_track_totals: BTreeMap<
+        String,
+        (crate::units::Amount, crate::units::Amount, usize, i64),
+    > = BTreeMap::new();
+    for st in crate::net_pos::list_all(c)? {
+        if db::get::<crate::protocol::Direction>(c, &format!("winner:{}", st.market))?.is_some() {
+            continue;
+        }
+        let t_live = crate::engine::Engine::target_qty(c, &st.market, &st.wallet, st.dir)?
+            .unwrap_or(st.last_target_qty);
+        let h_live = pf
+            .find_open_for(&st.market, &st.wallet)
+            .filter(|(_, p)| p.dir == st.dir)
+            .map_or(ZERO, |(_, p)| p.qty);
+        let eff_t = st.effective_target_qty(t_live);
+        let entry = net_track_totals
+            .entry(st.wallet.clone())
+            .or_insert((ZERO, ZERO, 0, 0));
+        entry.0 = entry.0.plus(eff_t)?;
+        entry.1 = entry.1.plus(h_live)?;
+        entry.2 += 1;
+        if st.deviation_bps.unsigned_abs() > entry.3.unsigned_abs() {
+            entry.3 = st.deviation_bps;
+        }
     }
     let mut open_intent_leaders = std::collections::BTreeSet::new();
     {
@@ -975,6 +1028,7 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
                 missing_predict_count += 1;
             }
             let rule = rules.get(a);
+            let ratio_info = risk.effective_ratio_info(rule);
             let cooldown_until = streaks.wallet_cooldown.get(a).copied().filter(|&u| u > t);
             let daily_loss = streaks.wallet_daily_loss.get(a).copied().unwrap_or(ZERO);
             let open_risk = open_risk_by_wallet
@@ -983,6 +1037,7 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
                 .unwrap_or(ZERO)
                 .plus(pending_by_wallet.get(a).copied().unwrap_or(ZERO))
                 .unwrap_or(ZERO);
+            let open_cost = open_cost_by_wallet.get(a.as_str()).copied().unwrap_or(ZERO);
             let remaining_loss = rule
                 .and_then(|r| r.daily_loss)
                 .map(|cap| cap.saturating_sub(daily_loss.plus(open_risk).unwrap_or(cap)));
@@ -992,12 +1047,14 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
             let eff_max_market = rule
                 .and_then(|r| r.max_market)
                 .map_or(risk.max_market, |v| v.min(risk.max_market));
+            let eff_max_balance_pct = risk.effective_max_balance_pct_for(rule);
+            let eff_max_chase_pct = risk.effective_max_chase_pct_for(rule);
+            let eff_add_max_order = risk.effective_add_max_order_for(rule);
+            let eff_add_min_interval_ms = risk.effective_add_min_interval_ms_for(rule);
             let eff_ratio = rule.and_then(|r| r.ratio).filter(|&v| v > ZERO);
             let eff_fixed = rule.and_then(|r| r.fixed).map(|f| f.min(eff_max_order));
-            let eff_chase = rule.and_then(|r| r.chase).unwrap_or(cfg.chase);
-            let eff_max_price = rule
-                .and_then(|r| r.max_price)
-                .unwrap_or_else(|| risk.effective_max_price(cfg));
+            let eff_chase = rule.and_then(|r| r.chase).map_or(cfg.chase, |v| v.min(cfg.chase));
+            let eff_max_price = risk.effective_max_price_for(cfg, rule);
             let eff_streak = rule
                 .and_then(|r| r.loss_streak)
                 .unwrap_or(risk.wallet_loss_streak);
@@ -1012,7 +1069,27 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
             let eff_allow_reversal = rule
                 .and_then(|r| r.allow_reversal)
                 .unwrap_or(cfg.reversals > 0);
-            let eff_max_adds = rule.and_then(|r| r.max_adds).unwrap_or(risk.max_adds);
+            let eff_max_adds = risk.effective_max_adds_for(rule);
+            let (actual_ratio_pct, net_dev_bps, net_tracking_count) =
+                match net_track_totals.get(a.as_str()) {
+                    Some(&(t_sum, h_sum, cnt, worst_dev)) if t_sum > ZERO => {
+                        let bps = ethnum::U256::from(h_sum.0) * ethnum::U256::from(10_000u64)
+                            / ethnum::U256::from(t_sum.0);
+                        let bps_u = u64::try_from(bps).unwrap_or(0);
+                        let whole = bps_u / 100;
+                        let frac = bps_u % 100;
+                        let pct_str = if frac == 0 {
+                            format!("{whole}%")
+                        } else if frac.is_multiple_of(10) {
+                            format!("{whole}.{}%", frac / 10)
+                        } else {
+                            format!("{whole}.{frac:02}%")
+                        };
+                        (Some(pct_str), Some(worst_dev), cnt)
+                    }
+                    Some(&(_, _, cnt, worst_dev)) => (None, Some(worst_dev), cnt),
+                    None => (None, None, 0),
+                };
             let delete_block_reason: Option<&'static str> = if open_pos_leaders.contains(a.as_str())
             {
                 Some("当前有未平仓策略持仓，请等待平仓或结算后再删除")
@@ -1023,6 +1100,46 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
             } else {
                 None
             };
+            let perf = perf_map.get(a);
+            let mut eff_rule = json!({
+                "fixed":eff_fixed,
+                "ratio":eff_ratio,
+                "effective_ratio":ratio_info.effective_ratio,
+                "ratio_source":ratio_info.ratio_source,
+                "ratio_source_cn":ratio_info.ratio_source_cn,
+                "sizing_mode":ratio_info.sizing_mode.as_str(),
+                "sizing_mode_cn":ratio_info.sizing_mode.cn(),
+                "ratio_mode":ratio_info.effective_ratio.is_some(),
+                "global_fixed":risk.fixed.min(eff_max_order),
+                "max_order":eff_max_order,
+                "max_balance_pct":(eff_max_balance_pct > ZERO).then_some(eff_max_balance_pct),
+                "max_market":eff_max_market,
+                "max_open_cost":rule.and_then(|r| r.max_open_cost),
+            });
+            if let Some(eo) = eff_rule.as_object_mut() {
+                let extra = json!({
+                    "chase":eff_chase,
+                    "max_chase_pct":(eff_max_chase_pct > ZERO).then_some(eff_max_chase_pct),
+                    "max_price":eff_max_price,
+                    "daily_loss":rule.and_then(|r| r.daily_loss),
+                    "loss_streak":eff_streak,
+                    "cooldown_mins":eff_cooldown,
+                    "follow_sell":eff_follow_sell,
+                    "allow_reversal":eff_allow_reversal,
+                    "max_adds":eff_max_adds,
+                    "add_max_order":(eff_add_max_order > ZERO).then_some(eff_add_max_order),
+                    "add_min_interval_ms":(eff_add_min_interval_ms > 0).then_some(eff_add_min_interval_ms),
+                    "catchup_enabled":crate::net_pos::effective_catchup(&risk, rule),
+                    "small_fill_accumulate":crate::net_pos::effective_small_accum(&risk, rule),
+                });
+                if let Value::Object(map) = extra {
+                    eo.extend(map);
+                }
+            }
+            let perf_json = perf.map(crate::review::WalletPerf::json);
+            let today_pnl = perf
+                .filter(|p| p.today.settled > 0)
+                .and_then(|_| perf_json.as_ref().and_then(|j| j.get("today_pnl").cloned()));
             let mut row = json!({
                 "address":a,"name":clean(&x.name),"group":clean(&x.group),"follow":followed.contains(a),
                 "muted":is_muted,"predict_exists":predict_exists,
@@ -1034,34 +1151,30 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
                 "last_bet_source":last.map(|(_, src, _)| src),
                 "activity_state":act_state,
                 "activity_status":act_status,
-                "my_perf":perf_map.get(a).map(crate::review::WalletPerf::json),
-                "rule":rule,
-                "rule_text":rule.map(risk::WalletRule::describe),
-                "cooldown_until":cooldown_until,
-                "wallet_losses":streaks.wallet_losses.get(a).copied().unwrap_or(0),
-                "wallet_daily_loss":streaks.wallet_daily_loss.get(a),
-                "wallet_open_risk":open_risk,
-                "wallet_remaining_loss":remaining_loss,
-                "effective_rule":{
-                    "fixed":eff_fixed,
-                    "ratio":eff_ratio,
-                    "sizing_mode":rule.and_then(|r| r.sizing_mode).unwrap_or(risk.sizing_mode).as_str(),
-                    "ratio_mode":eff_ratio.is_some() || (eff_fixed.is_none() && risk.ratio > ZERO),
-                    "global_fixed":risk.fixed.min(eff_max_order),
-                    "max_order":eff_max_order,
-                    "max_market":eff_max_market,
-                    "chase":eff_chase,
-                    "max_price":eff_max_price,
-                    "daily_loss":rule.and_then(|r| r.daily_loss),
-                    "loss_streak":eff_streak,
-                    "cooldown_mins":eff_cooldown,
-                    "follow_sell":eff_follow_sell,
-                    "allow_reversal":eff_allow_reversal,
-                    "max_adds":eff_max_adds,
-                    "catchup_enabled":crate::net_pos::effective_catchup(&risk, rule),
-                    "small_fill_accumulate":crate::net_pos::effective_small_accum(&risk, rule),
-                },
+                "my_perf":perf_json,
+                "today_pnl":today_pnl,
             });
+            if let Some(ro) = row.as_object_mut() {
+                let extra = json!({
+                    "open_cost":open_cost,
+                    "actual_ratio_pct":actual_ratio_pct,
+                    "net_deviation_bps":net_dev_bps,
+                    "net_deviation_pct":net_dev_bps.map(crate::net_pos::format_signed_bps),
+                    "net_tracking_count":net_tracking_count,
+                    "ratio_info":ratio_info.json(),
+                    "rule":rule,
+                    "rule_text":rule.map(risk::WalletRule::describe),
+                    "cooldown_until":cooldown_until,
+                    "wallet_losses":streaks.wallet_losses.get(a).copied().unwrap_or(0),
+                    "wallet_daily_loss":streaks.wallet_daily_loss.get(a),
+                    "wallet_open_risk":open_risk,
+                    "wallet_remaining_loss":remaining_loss,
+                    "effective_rule":eff_rule,
+                });
+                if let Value::Object(map) = extra {
+                    ro.extend(map);
+                }
+            }
             row["tier"] = json!(tier_val.code());
             row["tier_label"] = json!(tier_val.label());
             row["tier_icon"] = json!(tier_val.icon());
@@ -1124,6 +1237,18 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
         "muted_count":muted_count,"missing_predict_count":missing_predict_count,
         "deleted_count":deleted_accounts.len(),"deleted_accounts":deleted_accounts,
         "follow_editable":follow::editable(c)?,"follow_auto":follow::auto(c)?,"follow_revision":follow::revision(c, cfg, w)?,"wallet_rules_revision":rules_rev,"most_items":follow::MOST_ITEMS,"name_chars":follow::NAME,
+        "global_risk":{
+            "ratio":risk.ratio,
+            "ratio_pct":(risk.ratio > ZERO).then(|| crate::risk::format_pct(risk.ratio)),
+            "fixed":risk.fixed,
+            "sizing_mode":risk.sizing_mode.as_str(),
+            "sizing_mode_cn":risk.sizing_mode.cn(),
+            "copy_mode":risk.copy_mode.as_str(),
+            "copy_mode_cn":risk.copy_mode.cn(),
+            "max_order":risk.max_order,
+            "max_market":risk.max_market,
+            "loss":risk.loss,
+        },
         "monitor_summary":mon.summary,"tier_config":mon.config,"historical_trimmed":historical_trimmed,
         "today_bjt":beijing_day(t),
         "accounts":accounts,"candidates":candidates,"external_above":external,

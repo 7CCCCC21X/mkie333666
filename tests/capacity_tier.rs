@@ -451,6 +451,15 @@ fn zero_balance_safety_guardrails_and_exit_under_unfollow() -> Result<()> {
         net_planned_delta: None,
         net_catchup_shares: ZERO,
         net_clears_small_accum: false,
+        global_ratio: None,
+        wallet_ratio: None,
+        effective_ratio: None,
+        ratio_source: None,
+        risk_version_used: 0,
+        net_target_before: None,
+        net_target_after: None,
+        net_our_before: None,
+        net_limit_reason: None,
     };
     c.execute(
         "INSERT INTO intents(id,hash,market,status,source,data) VALUES(?,?,?,?,?,?)",

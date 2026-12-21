@@ -2458,6 +2458,15 @@ async fn web_api_roundtrips_addons_requote_shrink_40pct_and_missed_by_market() -
         net_planned_delta: None,
         net_catchup_shares: crate::units::ZERO,
         net_clears_small_accum: false,
+        global_ratio: None,
+        wallet_ratio: None,
+        effective_ratio: None,
+        ratio_source: None,
+        risk_version_used: 0,
+        net_target_before: None,
+        net_target_after: None,
+        net_our_before: None,
+        net_limit_reason: None,
     };
     db::write(&mut c, |tx| {
         tx.execute(
@@ -3080,6 +3089,291 @@ async fn net_position_web_api_version_guard_takeover_and_decisions_pagination() 
     assert_eq!(p3.status, 200);
     assert_eq!(p3.body.as_array().unwrap().len(), 25);
     assert_eq!(hdr(&p3, "x-decisions-has-more").as_deref(), Some("false"));
+
+    Ok(())
+}
+
+/// Scenarios 101, 103, 104, 109, 111, 115, 119:
+/// `POST /api/wallet-ratio` preview & commit, 5% -> 0.05 precision, preserving other rules on reset,
+/// optimistic revision conflict (409), unresolved order warnings, zero auto-orders on ratio change,
+/// enriched `/api/watch` fields, and `/api/decisions` historical ratio snapshot immutability.
+#[tokio::test]
+async fn wallet_ratio_api_and_concurrency_regression_scenarios_101_119() -> Result<()> {
+    let s = Console::start(false).await?;
+    let cfg = Config::load("config.json")?;
+    let w = Watchlist::load("watchlist.json")?;
+    let wa = w.accounts[0].address.clone();
+    let wa_eip55 = crate::units::checksum_address(&wa)?;
+    let t = now();
+    let mut c = db::open(&s.path)?;
+    let mut r = risk::Risk::of(&cfg);
+    r.capital = "1000".parse()?;
+    r.fixed = "50".parse()?;
+    r.ratio = "0.05".parse()?;
+    r.max_order = "100".parse()?;
+    r.max_market = "200".parse()?;
+    r.loss = "500".parse()?;
+    r.sizing_mode = risk::SizingMode::TargetNetPosition;
+    r.copy_mode = risk::CopyMode::Independent;
+    db::put(&c, "risk_file", &risk::Risk::of(&cfg))?;
+    db::put(&c, "risk", &r)?;
+    db::put(&c, "capital", &"1000".parse::<crate::units::Amount>()?)?;
+    // Seed an active target holding, an open strategy position, and a PENDING order for wa (Scenarios 103, 104, 115).
+    db::put(
+        &c,
+        &format!("target:5399500:{wa}"),
+        &json!({"up": "1000", "down": "0"}),
+    )?;
+    let mut pf = crate::orders::Portfolio::load(&c, &cfg, t)?;
+    let pk = crate::orders::pos_key("5399500", &wa, true);
+    pf.positions.insert(
+        pk,
+        crate::orders::Position {
+            leader: wa.clone(),
+            dir: crate::protocol::Direction::U,
+            qty: "50".parse()?,
+            basis: "25".parse()?,
+            spent: "25".parse()?,
+            leg_cost: "25".parse()?,
+            leg_proceeds: crate::units::ZERO,
+            opens: 1,
+            adds: 0,
+            seq: 1,
+            sold: false,
+            last_buy_ms: t - 5000,
+            buy_order_hashes: vec![],
+            buy_fee_shares: crate::units::ZERO,
+            rebate_shares: crate::units::ZERO,
+            buy_proof_height: 0,
+            rebate_checked_height: 0,
+            pre_buy_shares: crate::units::ZERO,
+        },
+    );
+    pf.save(&c)?;
+    // Seed a historical filled intent with immutable ratio snapshot + a PENDING order (Scenarios 115 & 119).
+    let filled_hash = crate::protocol::keccak("hist-ratio-119");
+    let mut hist_intent = crate::orders::Intent::plan(
+        &crate::protocol::Fill {
+            id: "sig:hist:1".into(),
+            market: "5399500".into(),
+            wallet: wa.clone(),
+            side: crate::protocol::Side::Buy,
+            dir: crate::protocol::Direction::U,
+            qty: "1000".parse()?,
+            cash: "500".parse()?,
+            fee: crate::units::ZERO,
+            fee_in_cash: false,
+            taker: true,
+            block: 100,
+            time: t - 10_000,
+            hash: crate::protocol::keccak("ord-hist-1"),
+            tx: crate::protocol::keccak("tx-hist-1"),
+            index: 0,
+        },
+        1,
+        "25".parse()?,
+        "0.51".parse()?,
+        "0.5".parse()?,
+        crate::orders::Quote::default(),
+    );
+    hist_intent.hash = filled_hash.clone();
+    hist_intent.status = crate::orders::Status::Filled;
+    hist_intent.filled = crate::orders::Receipt {
+        cash: "25".parse()?,
+        qty: "50".parse()?,
+        fee_asset: "0.2".parse()?,
+    };
+    hist_intent.global_ratio = Some("0.05".parse()?);
+    hist_intent.wallet_ratio = Some("0.1".parse()?);
+    hist_intent.effective_ratio = Some("0.1".parse()?);
+    hist_intent.ratio_source = Some("independent".into());
+    hist_intent.risk_version_used = 7;
+    hist_intent.net_target_before = Some(crate::units::ZERO);
+    hist_intent.net_target_after = Some("1000".parse()?);
+    hist_intent.net_our_before = Some(crate::units::ZERO);
+    hist_intent.net_desired_qty = Some("100".parse()?);
+    hist_intent.net_planned_delta = Some("100".parse()?);
+    hist_intent.net_limit_reason = Some("受单笔金额上限 25 U 约束".into());
+    let mut pend_intent = hist_intent.clone();
+    pend_intent.id = "cluster:5399500:2".into();
+    pend_intent.hash = crate::protocol::keccak("pend-order-115");
+    pend_intent.source = "sig:pend:2".into();
+    pend_intent.status = crate::orders::Status::Pending;
+    pend_intent.filled = crate::orders::Receipt::default();
+    db::write(&mut c, |tx| {
+        tx.execute(
+            "INSERT INTO intents VALUES(?,?,?,?,?,?)",
+            rusqlite::params![
+                hist_intent.id,
+                hist_intent.hash,
+                hist_intent.market,
+                "FILLED",
+                hist_intent.source,
+                serde_json::to_string(&hist_intent)?
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO decisions VALUES(?,?,?,?,?,?,?,?,0,'BUY',80,1000,1500,?)",
+            rusqlite::params![
+                hist_intent.source,
+                hist_intent.market,
+                wa,
+                "BUY",
+                "U",
+                t - 10_000,
+                t - 9_900,
+                t - 9_850,
+                hist_intent.hash
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO intents VALUES(?,?,?,?,?,?)",
+            rusqlite::params![
+                pend_intent.id,
+                pend_intent.hash,
+                pend_intent.market,
+                "PENDING",
+                pend_intent.source,
+                serde_json::to_string(&pend_intent)?
+            ],
+        )?;
+        // Also seed an existing independent rule on wa (`max_price=0.80`, `max_open_cost=60`).
+        risk::set_wallet_rule(
+            tx,
+            &wa,
+            Some(risk::WalletRule {
+                max_price: Some("0.8".parse()?),
+                max_open_cost: Some("60".parse()?),
+                ..Default::default()
+            }),
+            t - 20_000,
+        )?;
+        Ok(())
+    })?;
+    let db_path = s.path.clone();
+    drop(c);
+
+    // Scenario 109 + 104 + 115: Check `/api/wallet-ratio` with mixed-case EIP-55 address and ratio 0.1 (10%).
+    let pv = s
+        .post_json(
+            "/api/wallet-ratio",
+            &json!({
+                "wallet": wa_eip55,
+                "ratio": "0.1",
+                "effective_mode": "next_trade",
+                "check": true
+            }),
+        )
+        .await?;
+    assert_eq!(pv.status, 200, "{}", pv.body);
+    assert_eq!(pv.body["wallet"], json!(wa));
+    assert_eq!(pv.body["old_ratio_cn"], json!("5%（全局）"));
+    assert_eq!(pv.body["new_ratio_cn"], json!("10%（独立）"));
+    assert_eq!(pv.body["total_target_qty"], json!("1000"));
+    assert_eq!(pv.body["total_our_qty"], json!("50"));
+    assert_eq!(pv.body["total_old_desired_qty"], json!("50"));
+    assert_eq!(pv.body["total_new_desired_qty"], json!("100"));
+    assert_eq!(pv.body["pending_orders_count"], json!(1));
+    assert_eq!(pv.body["has_unresolved_orders"], json!(true));
+    let rev1 = pv.body["revision"].as_str().unwrap().to_owned();
+
+    // Reject ratio = 0 (Scenario 99).
+    let z = s
+        .post_json(
+            "/api/wallet-ratio",
+            &json!({"wallet": wa, "ratio": "0", "check": true}),
+        )
+        .await?;
+    assert_eq!(z.status, 409, "{}", z.body);
+
+    // Commit ratio = 0.10 with `reevaluate_now` — Scenario 103: MUST NOT place any new order!
+    let saved = s
+        .post_json(
+            "/api/wallet-ratio",
+            &json!({
+                "wallet": wa_eip55,
+                "ratio": "0.1",
+                "effective_mode": "reevaluate_now",
+                "check": false,
+                "revision": rev1
+            }),
+        )
+        .await?;
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    let rev2 = saved.body["wallet_rules_revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(rev1, rev2);
+
+    // Verify watch payload exposes ratio_info, open_cost, global_risk, and preserved max_price & max_open_cost!
+    let wa_row = saved.body["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["address"] == json!(wa))
+        .unwrap();
+    assert_eq!(wa_row["ratio_info"]["effective_ratio"], json!("0.1"));
+    assert_eq!(wa_row["ratio_info"]["ratio_source"], json!("independent"));
+    assert_eq!(wa_row["open_cost"], json!("25"));
+    assert_eq!(wa_row["rule"]["maxPrice"], json!("0.8"));
+    assert_eq!(wa_row["rule"]["maxOpenCost"], json!("60"));
+    assert_eq!(saved.body["global_risk"]["ratio"], json!("0.05"));
+
+    // Scenario 111: Stale revision `rev1` MUST be rejected with 409 CONFLICT!
+    let stale = s
+        .post_json(
+            "/api/wallet-ratio",
+            &json!({
+                "wallet": wa,
+                "ratio": "0.03",
+                "check": false,
+                "revision": rev1
+            }),
+        )
+        .await?;
+    assert_eq!(stale.status, 409, "{}", stale.body);
+
+    // Scenario 101: One-click restore global ratio (`clear_ratio: true`) clears ONLY `ratio`,
+    // preserving `maxPrice=0.8` and `maxOpenCost=60`!
+    let reset = s
+        .post_json(
+            "/api/wallet-ratio",
+            &json!({
+                "wallet": wa,
+                "clear_ratio": true,
+                "check": false,
+                "revision": rev2
+            }),
+        )
+        .await?;
+    assert_eq!(reset.status, 200, "{}", reset.body);
+    let wa_after = reset.body["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["address"] == json!(wa))
+        .unwrap();
+    assert_eq!(wa_after["ratio_info"]["ratio_source"], json!("global"));
+    assert_eq!(wa_after["ratio_info"]["effective_ratio"], json!("0.05"));
+    assert!(wa_after["rule"]["ratio"].is_null());
+    assert_eq!(wa_after["rule"]["maxPrice"], json!("0.8"));
+    assert_eq!(wa_after["rule"]["maxOpenCost"], json!("60"));
+
+    // Scenario 103 check: STILL exactly 2 intents in DB (zero automatic orders placed!).
+    let c2 = db::open(&db_path)?;
+    let intent_cnt: i64 = c2.query_row("SELECT COUNT(*) FROM intents", [], |r| r.get(0))?;
+    assert_eq!(intent_cnt, 2);
+
+    // Scenario 119: Historical decision still reports immutable ratio=0.1 / independent / limit_reason even after reset!
+    let decs = s.get("/api/decisions?limit=10", Some(TOKEN)).await?;
+    assert_eq!(decs.status, 200);
+    let d0 = &decs.body.as_array().unwrap()[0];
+    assert_eq!(d0["effective_ratio"], json!("0.1"));
+    assert_eq!(d0["ratio_source"], json!("independent"));
+    assert_eq!(d0["risk_version_used"], json!(7));
+    assert_eq!(d0["net_limit_reason"], json!("受单笔金额上限 25 U 约束"));
+    assert_eq!(d0["filled_fee"], json!("0.2"));
 
     Ok(())
 }

@@ -19,14 +19,23 @@
 //!   sweep (E84–E89 live in `src/web/tests.rs`; E90–E95 live in `src/telegram.rs`).
 //! - Real Historical Cases (R1–R4): Markets `5364604`, `5366161`, `10000 U` daily-cap warning,
 //!   and the canonical `2000 -> 1000` missed-fill + 50% proportional sell + catch-up lifecycle.
+//! - Group G (96–108): Per-wallet custom copy ratios (`WalletRule.ratio`) + global default,
+//!   higher/lower overrides, `ratio == 0` rejection, restart persistence, reset-to-global preserving
+//!   other overrides, global hard safety caps + `max_open_cost`, zero-auto-order `next_trade` &
+//!   `reevaluate_now`, multi-wallet independent add-ons/sells/opposite directions, unfollow/re-follow
+//!   `existing_rule` warning.
+//! - Group H (113–120): Mixed-case EIP-55 normalization, cluster auto-discovery zero rule
+//!   inheritance, pending/unknown order preview guards, per-wallet catchup/sell-without-reverse-buy/
+//!   full-exit round reset, immutable historical order ratio snapshots, and all 5 sizing modes.
 
 use anyhow::Result;
 use predict_cluster::{
     check,
-    config::{Config, Watchlist, read_json},
+    config::{Account, Config, Watchlist, read_json},
     db::{self, EXEC_LEASE_TTL_MS},
     engine::{self, Engine, Observation},
     follow,
+    monitor::{Candidate, Graph},
     net_pos::{
         self, DEFAULT_CATCHUP_MAX_AGE_MS, GapLot, MAX_GAP_LOTS, NetTrackState,
         SUGGESTED_DEFAULT_RATIO, buy_delta_shares, compute_deviation_bps, desired_net_shares,
@@ -35,12 +44,12 @@ use predict_cluster::{
         maybe_emit_deviation_alert, seed_waiting_for_existing_targets,
     },
     orders::{self, Intent, Portfolio, Receipt, Status},
-    protocol::{Book, Direction, Fill, Log, Market, Protocol, Side, keccak},
+    protocol::{Book, Direction, Fill, Log, Market, Protocol, Side, Transfer, keccak},
     replay::Simulation,
     report, review,
-    risk::{CopyMode, Risk, SizingMode, WalletRule},
+    risk::{self, CopyMode, Risk, SizingMode, WalletRule},
     study::{self, TimelineMarket},
-    units::{Amount, ZERO, now},
+    units::{Amount, ONE, ZERO, checksum_address, now},
 };
 use rusqlite::{Connection, params};
 use std::collections::BTreeMap;
@@ -3317,6 +3326,1383 @@ fn second_pass_audit_security_and_edge_case_regressions() -> Result<()> {
         assert_eq!(st_reset.baseline_target_qty, ZERO);
         assert_eq!(st_reset.round_id, 2);
         assert!(st_reset.pending_gaps.is_empty());
+    }
+
+    Ok(())
+}
+
+// ============================================================================
+// GROUP G (Scenarios 96–108): Per-wallet custom ratios, priority, hard caps,
+// zero-auto-order position safety, multi-wallet isolation & unfollow retention
+// ============================================================================
+
+/// Scenarios 96–108:
+/// - 96: Global 5% + Wallet A 10% + Wallet B 3% + Wallet C default (5%) in Independent mode.
+/// - 97: Global ratio change (5% -> 8%) does NOT overwrite Wallet A (10%) or B (3%), updates C (8%).
+/// - 98: Independent ratio both higher (10% > 5%) and lower (1% < 5%) than global work accurately.
+/// - 99: `ratio = 0` strictly refused in WalletRule & wallet-ratio APIs (never silently fixed).
+/// - 100: Restart persistence (`risk::adopt` + fresh `Engine`) preserves all per-wallet ratios.
+/// - 101: Resetting one wallet to global clears ONLY `ratio`, preserving all other overrides.
+/// - 102: Global hard safety caps (`max_order`, `max_balance_pct`, `max_price`, `chase`,
+///   `max_chase_pct`, `daily_loss`, `pause`/`emergency`) + per-wallet `max_open_cost`
+///   cannot be bypassed by any independent ratio, and record exact `limit_reason`.
+/// - 103 & 104: Modifying ratio while holding open positions (`next_trade` AND `reevaluate_now`)
+///   places ZERO automatic orders; `reevaluate_now` updates tracking snapshot/deviation only.
+/// - 105, 106, 107: Independent continuous add-ons, independent proportional sells, and opposite
+///   directions in the same market without cross-wallet interference.
+/// - 108: Unfollow + re-follow preserves `WalletRule` and surfaces `existing_rule` warning.
+#[test]
+fn group_g_per_wallet_custom_ratios_and_hard_caps_scenarios_96_108() -> Result<()> {
+    let (cfg, w, w1, w2) = base_cfg()?;
+    let w3 = w.accounts[2].address.clone();
+    let e = Engine::new(&cfg, &w);
+    let m1 = zero_fee_market("mkt-g-96")?;
+    let m2 = zero_fee_market("mkt-g-97")?;
+    let t = m1.start + 15_000;
+    let book = book_with(
+        t,
+        &[("0.50", "50000"), ("0.51", "50000")],
+        &[("0.49", "50000"), ("0.50", "50000")],
+    );
+
+    // ------------------------------------------------------------------------
+    // Scenarios 96, 97, 98, 99, 100, 101
+    // ------------------------------------------------------------------------
+    {
+        let mut c = db::memory()?;
+        let mut r = setup_net_risk(&c, &cfg, a("0.05"))?;
+        r.copy_mode = CopyMode::Independent;
+        r.capital = a("5000");
+        r.max_order = a("1000");
+        r.max_market = a("2000");
+        r.max_markets = 5;
+        r.loss = a("5000");
+        save_risk(&c, &cfg, &r)?;
+        db::put(&c, "capital", &a("5000"))?;
+
+        // Set Wallet A = 10% (higher than global 5%), Wallet B = 3% (lower than global 5%),
+        // Wallet C = no independent rule (inherits global 5%).
+        risk::set_wallet_rule(
+            &c,
+            &w1,
+            Some(WalletRule {
+                ratio: Some(a("0.10")),
+                max_order: Some(a("400")),
+                max_price: Some(a("0.85")),
+                max_open_cost: Some(a("500")),
+                daily_loss: Some(a("300")),
+                follow_sell: Some(true),
+                catchup_enabled: Some(true),
+                ..Default::default()
+            }),
+            t,
+        )?;
+        risk::set_wallet_rule(
+            &c,
+            &w2,
+            Some(WalletRule {
+                ratio: Some(a("0.03")),
+                ..Default::default()
+            }),
+            t,
+        )?;
+
+        // Scenario 99: `ratio = 0` is strictly refused everywhere (never silently switches to fixed).
+        let zero_rule = WalletRule {
+            ratio: Some(ZERO),
+            ..Default::default()
+        };
+        assert!(!zero_rule.problems().is_empty());
+        assert!(risk::set_wallet_rule(&c, &w3, Some(zero_rule), t).is_err());
+        assert!(
+            risk::preview_wallet_ratio_change(&c, &cfg, &w3, Some(ZERO), "next_trade", t).is_err()
+        );
+        let rev = risk::wallet_rules_revision(&c)?;
+        assert!(
+            risk::set_wallet_ratio_checked(
+                &c,
+                &cfg,
+                &w3,
+                Some(ZERO),
+                "next_trade",
+                &rev,
+                "test",
+                t
+            )
+            .is_err()
+        );
+        assert!(!risk::wallet_rules(&c)?.contains_key(&w3));
+
+        // Scenario 96 & 98: Each target buys 1,000 shares @ 0.50 -> A=100, B=30, C=50.
+        let d_a = obs(
+            &e,
+            &mut c,
+            &m1,
+            &mk_fill(&m1, &w1, 1, Direction::U, Side::Buy, a("500"), a("1000"), t),
+            &book,
+            t,
+        )?;
+        let d_b = obs(
+            &e,
+            &mut c,
+            &m1,
+            &mk_fill(
+                &m1,
+                &w2,
+                2,
+                Direction::U,
+                Side::Buy,
+                a("500"),
+                a("1000"),
+                t + 1_000,
+            ),
+            &book,
+            t + 1_000,
+        )?;
+        let d_c = obs(
+            &e,
+            &mut c,
+            &m1,
+            &mk_fill(
+                &m1,
+                &w3,
+                3,
+                Direction::U,
+                Side::Buy,
+                a("500"),
+                a("1000"),
+                t + 2_000,
+            ),
+            &book,
+            t + 2_000,
+        )?;
+        assert_eq!(d_a.reason, "BUY");
+        assert_eq!(d_b.reason, "BUY");
+        assert_eq!(d_c.reason, "BUY");
+        assert_eq!(our_qty(&c, &cfg, &m1.id, &w1, t + 2_000)?, a("100"));
+        assert_eq!(our_qty(&c, &cfg, &m1.id, &w2, t + 2_000)?, a("30"));
+        assert_eq!(our_qty(&c, &cfg, &m1.id, &w3, t + 2_000)?, a("50"));
+
+        // Scenario 98 lower bound: set Wallet B to 1% (0.01 < global 5%) and verify effective info.
+        let rev = risk::wallet_rules_revision(&c)?;
+        risk::set_wallet_ratio_checked(
+            &c,
+            &cfg,
+            &w2,
+            Some(a("0.01")),
+            "next_trade",
+            &rev,
+            "test",
+            t + 3_000,
+        )?;
+        let info_b = Risk::load(&c, &cfg)?.effective_ratio_info(risk::wallet_rules(&c)?.get(&w2));
+        assert_eq!(info_b.effective_ratio, Some(a("0.01")));
+        assert_eq!(info_b.ratio_source, "independent");
+
+        // Restore B back to 3% before testing Scenario 97 global change.
+        let rev = risk::wallet_rules_revision(&c)?;
+        risk::set_wallet_ratio_checked(
+            &c,
+            &cfg,
+            &w2,
+            Some(a("0.03")),
+            "next_trade",
+            &rev,
+            "test",
+            t + 4_000,
+        )?;
+
+        // Scenario 97: Global ratio changes 5% -> 8%. A stays 10%, B stays 3%, C becomes 8%.
+        let mut r_next = Risk::load(&c, &cfg)?;
+        r_next.ratio = a("0.08");
+        db::put(&c, "risk", &r_next)?;
+        let rules_after_global = risk::wallet_rules(&c)?;
+        assert_eq!(
+            r_next
+                .effective_ratio_info(rules_after_global.get(&w1))
+                .effective_ratio,
+            Some(a("0.10"))
+        );
+        assert_eq!(
+            r_next
+                .effective_ratio_info(rules_after_global.get(&w2))
+                .effective_ratio,
+            Some(a("0.03"))
+        );
+        assert_eq!(
+            r_next
+                .effective_ratio_info(rules_after_global.get(&w3))
+                .effective_ratio,
+            Some(a("0.08"))
+        );
+        assert_eq!(
+            r_next
+                .effective_ratio_info(rules_after_global.get(&w3))
+                .ratio_source,
+            "global"
+        );
+
+        // Scenario 100: Simulated restart (`risk::adopt` + brand new `Engine::new` instance)
+        // preserves per-wallet ratios and global overrides intact.
+        let _ = risk::adopt(&c, &cfg, t + 5_000)?;
+        let e_restarted = Engine::new(&cfg, &w);
+        assert_eq!(
+            risk::wallet_rules(&c)?.get(&w1).and_then(|x| x.ratio),
+            Some(a("0.10"))
+        );
+        assert_eq!(
+            risk::wallet_rules(&c)?.get(&w2).and_then(|x| x.ratio),
+            Some(a("0.03"))
+        );
+
+        // Trade in a fresh market `m2` after restart -> A=100 (10%), B=30 (3%), C=80 (global 8%).
+        let _ = obs(
+            &e_restarted,
+            &mut c,
+            &m2,
+            &mk_fill(
+                &m2,
+                &w1,
+                1,
+                Direction::U,
+                Side::Buy,
+                a("500"),
+                a("1000"),
+                t + 6_000,
+            ),
+            &book,
+            t + 6_000,
+        )?;
+        let _ = obs(
+            &e_restarted,
+            &mut c,
+            &m2,
+            &mk_fill(
+                &m2,
+                &w2,
+                2,
+                Direction::U,
+                Side::Buy,
+                a("500"),
+                a("1000"),
+                t + 7_000,
+            ),
+            &book,
+            t + 7_000,
+        )?;
+        let _ = obs(
+            &e_restarted,
+            &mut c,
+            &m2,
+            &mk_fill(
+                &m2,
+                &w3,
+                3,
+                Direction::U,
+                Side::Buy,
+                a("500"),
+                a("1000"),
+                t + 8_000,
+            ),
+            &book,
+            t + 8_000,
+        )?;
+        assert_eq!(our_qty(&c, &cfg, &m2.id, &w1, t + 8_000)?, a("100"));
+        assert_eq!(our_qty(&c, &cfg, &m2.id, &w2, t + 8_000)?, a("30"));
+        assert_eq!(our_qty(&c, &cfg, &m2.id, &w3, t + 8_000)?, a("80"));
+
+        // Scenario 101: Resetting Wallet A to global (`None`) clears ONLY `ratio`,
+        // preserving `max_order`, `max_price`, `max_open_cost`, `daily_loss`, `follow_sell`, `catchup_enabled`.
+        let rev = risk::wallet_rules_revision(&c)?;
+        risk::set_wallet_ratio_checked(&c, &cfg, &w1, None, "next_trade", &rev, "test", t + 9_000)?;
+        let rule_a = risk::wallet_rules(&c)?
+            .get(&w1)
+            .cloned()
+            .expect("other overrides must keep WalletRule present");
+        assert_eq!(rule_a.ratio, None);
+        assert_eq!(rule_a.max_order, Some(a("400")));
+        assert_eq!(rule_a.max_price, Some(a("0.85")));
+        assert_eq!(rule_a.max_open_cost, Some(a("500")));
+        assert_eq!(rule_a.daily_loss, Some(a("300")));
+        assert_eq!(rule_a.follow_sell, Some(true));
+        assert_eq!(rule_a.catchup_enabled, Some(true));
+        let info_a_after = Risk::load(&c, &cfg)?.effective_ratio_info(Some(&rule_a));
+        assert_eq!(info_a_after.effective_ratio, Some(a("0.08")));
+        assert_eq!(info_a_after.ratio_source, "global");
+    }
+
+    // ------------------------------------------------------------------------
+    // Scenario 102: Global hard safety caps + per-wallet max_open_cost
+    // ------------------------------------------------------------------------
+    {
+        let mut c = db::memory()?;
+        let mut r = setup_net_risk(&c, &cfg, a("0.05"))?;
+        r.copy_mode = CopyMode::Independent;
+        r.capital = a("1000");
+        r.max_order = a("20"); // hard global max_order = 20 U
+        r.max_balance_pct = a("0.015"); // hard global 1.5% of 1000 U = 15 U (< 20 U!)
+        r.max_market = a("50");
+        r.max_price = Some(a("0.70")); // hard global max_price = 0.70
+        r.max_chase_pct = a("0.02"); // hard global 2% chase cap
+        r.loss = a("100");
+        save_risk(&c, &cfg, &r)?;
+
+        // Wallet tries aggressive 50% ratio, higher max_order (500), higher max_price (0.95),
+        // higher chase (0.10), higher max_chase_pct (0.50), and tight per-wallet max_open_cost (15 U).
+        risk::set_wallet_rule(
+            &c,
+            &w1,
+            Some(WalletRule {
+                ratio: Some(a("0.50")),
+                max_order: Some(a("500")),
+                max_balance_pct: Some(a("0.50")),
+                max_price: Some(a("0.95")),
+                chase: Some(a("0.10")),
+                max_chase_pct: Some(a("0.50")),
+                max_open_cost: Some(a("15")),
+                ..Default::default()
+            }),
+            t,
+        )?;
+        let rule_w1 = risk::wallet_rules(&c)?.get(&w1).cloned();
+        // Verify hard global clamping helpers directly:
+        assert_eq!(
+            r.effective_max_price_for(&cfg, rule_w1.as_ref()),
+            a("0.70"),
+            "wallet max_price=0.95 must NOT bypass global 0.70"
+        );
+        assert_eq!(
+            r.effective_max_balance_pct_for(rule_w1.as_ref()),
+            a("0.015"),
+            "wallet max_balance_pct=0.50 must NOT bypass global 0.015"
+        );
+        assert_eq!(
+            r.effective_max_chase_pct_for(rule_w1.as_ref()),
+            a("0.02"),
+            "wallet max_chase_pct=0.50 must NOT bypass global 0.02"
+        );
+        // At vwap 0.50: global chase=0.01 and 2% of 0.50 = 0.01 -> must NOT reach wallet chase 0.10!
+        assert_eq!(
+            r.effective_chase_for_rule(&cfg, a("0.50"), rule_w1.as_ref())?,
+            a("0.01")
+        );
+
+        // Over-priced fill @ 0.75 must be blocked by global max_price 0.70 even though wallet has 0.95!
+        let book_hi = book_with(t, &[("0.75", "10000")], &[("0.74", "10000")]);
+        let d_price = obs(
+            &e,
+            &mut c,
+            &m1,
+            &mk_fill(&m1, &w1, 1, Direction::U, Side::Buy, a("75"), a("100"), t),
+            &book_hi,
+            t,
+        )?;
+        assert_ne!(d_price.reason, "BUY");
+
+        // Normal fill @ 0.50 (target buys 1000 -> ideal 500 shares = 250 U, but clamped by
+        // global max_balance_pct = 15 U => 30 shares!), recording `net_limit_reason`.
+        let d_cap = obs(
+            &e,
+            &mut c,
+            &m1,
+            &mk_fill(
+                &m1,
+                &w1,
+                2,
+                Direction::U,
+                Side::Buy,
+                a("500"),
+                a("1000"),
+                t + 1_000,
+            ),
+            &book,
+            t + 1_000,
+        )?;
+        assert_eq!(d_cap.reason, "BUY");
+        let intent_cap = load_intent(&c, d_cap.intent.as_deref().unwrap())?;
+        assert_eq!(intent_cap.expected.cash, a("15"));
+        assert_eq!(our_qty(&c, &cfg, &m1.id, &w1, t + 1_000)?, a("30"));
+        assert!(
+            intent_cap.net_limit_reason.is_some(),
+            "capped order must persist exact limit_reason on Intent"
+        );
+
+        // Second buy in a fresh market `m2`: wallet already holds 15 U open cost, which hits
+        // `max_open_cost = 15 U` -> MUST be blocked with `WALLET_MAX_OPEN_COST`!
+        let d_open = obs(
+            &e,
+            &mut c,
+            &m2,
+            &mk_fill(
+                &m2,
+                &w1,
+                3,
+                Direction::U,
+                Side::Buy,
+                a("100"),
+                a("200"),
+                t + 2_000,
+            ),
+            &book,
+            t + 2_000,
+        )?;
+        assert_ne!(d_open.reason, "BUY");
+        assert_eq!(diag_code(&d_open), Some("WALLET_MAX_OPEN_COST"));
+
+        // Global pause / emergency blocks even with aggressive wallet ratio.
+        db::put(&c, "pause", &true)?;
+        let d_pause = obs(
+            &e,
+            &mut c,
+            &m2,
+            &mk_fill(
+                &m2,
+                &w2,
+                4,
+                Direction::U,
+                Side::Buy,
+                a("100"),
+                a("200"),
+                t + 3_000,
+            ),
+            &book,
+            t + 3_000,
+        )?;
+        assert_ne!(d_pause.reason, "BUY");
+        db::put(&c, "pause", &false)?;
+        db::put(&c, "emergency", &true)?;
+        let d_emg = obs(
+            &e,
+            &mut c,
+            &m2,
+            &mk_fill(
+                &m2,
+                &w2,
+                5,
+                Direction::U,
+                Side::Buy,
+                a("100"),
+                a("200"),
+                t + 4_000,
+            ),
+            &book,
+            t + 4_000,
+        )?;
+        assert_ne!(d_emg.reason, "BUY");
+    }
+
+    // ------------------------------------------------------------------------
+    // Scenarios 103 & 104: Zero auto-orders when changing ratio while holding
+    // ------------------------------------------------------------------------
+    {
+        let mut c = db::memory()?;
+        let mut r = setup_net_risk(&c, &cfg, a("0.05"))?;
+        r.copy_mode = CopyMode::Independent;
+        save_risk(&c, &cfg, &r)?;
+        risk::set_wallet_rule(
+            &c,
+            &w1,
+            Some(WalletRule {
+                ratio: Some(a("0.05")),
+                ..Default::default()
+            }),
+            t,
+        )?;
+        let d1 = obs(
+            &e,
+            &mut c,
+            &m1,
+            &mk_fill(&m1, &w1, 1, Direction::U, Side::Buy, a("500"), a("1000"), t),
+            &book,
+            t,
+        )?;
+        assert_eq!(d1.reason, "BUY");
+        assert_eq!(our_qty(&c, &cfg, &m1.id, &w1, t)?, a("50"));
+        let intents_before: i64 = c.query_row("SELECT count(*) FROM intents", [], |r| r.get(0))?;
+
+        // Scenario 103: Raise 5% -> 10% with `next_trade`: ZERO orders placed, holding still 50.
+        let rev = risk::wallet_rules_revision(&c)?;
+        risk::set_wallet_ratio_checked(
+            &c,
+            &cfg,
+            &w1,
+            Some(a("0.10")),
+            "next_trade",
+            &rev,
+            "test",
+            t + 1_000,
+        )?;
+        let intents_after_next: i64 =
+            c.query_row("SELECT count(*) FROM intents", [], |r| r.get(0))?;
+        assert_eq!(intents_after_next, intents_before);
+        assert_eq!(our_qty(&c, &cfg, &m1.id, &w1, t + 1_000)?, a("50"));
+
+        // Scenario 104: Raise 10% -> 15% with `reevaluate_now`: STILL zero orders placed,
+        // holding still 50, AND `NetTrackState` refreshed to last_ratio=0.15, desired=150, dev=-6667 bps.
+        let rev2 = risk::wallet_rules_revision(&c)?;
+        risk::set_wallet_ratio_checked(
+            &c,
+            &cfg,
+            &w1,
+            Some(a("0.15")),
+            "reevaluate_now",
+            &rev2,
+            "test",
+            t + 2_000,
+        )?;
+        let intents_after_re: i64 =
+            c.query_row("SELECT count(*) FROM intents", [], |r| r.get(0))?;
+        assert_eq!(intents_after_re, intents_before);
+        assert_eq!(our_qty(&c, &cfg, &m1.id, &w1, t + 2_000)?, a("50"));
+        let st = NetTrackState::load(&c, &m1.id, &w1, Direction::U)?.unwrap();
+        assert_eq!(st.last_ratio, a("0.15"));
+        assert_eq!(st.last_desired_qty, a("150"));
+        assert_eq!(st.deviation_bps, compute_deviation_bps(a("50"), a("150")));
+    }
+
+    // ------------------------------------------------------------------------
+    // Scenarios 105, 106, 107: Multi-wallet independent add-ons, sells & opposite dirs
+    // ------------------------------------------------------------------------
+    {
+        let mut c = db::memory()?;
+        let mut r = setup_net_risk(&c, &cfg, a("0.05"))?;
+        r.copy_mode = CopyMode::Independent;
+        r.capital = a("5000");
+        r.max_order = a("1000");
+        r.max_market = a("2000");
+        r.loss = a("5000");
+        save_risk(&c, &cfg, &r)?;
+        db::put(&c, "capital", &a("5000"))?;
+        risk::set_wallet_rule(
+            &c,
+            &w1,
+            Some(WalletRule {
+                ratio: Some(a("0.10")),
+                ..Default::default()
+            }),
+            t,
+        )?;
+        risk::set_wallet_rule(
+            &c,
+            &w2,
+            Some(WalletRule {
+                ratio: Some(a("0.03")),
+                ..Default::default()
+            }),
+            t,
+        )?;
+
+        // Scenario 107 + 105: Wallet A buys UP 1000 (+500 add-on) @ 10% -> 100 -> 150;
+        // Wallet B simultaneously buys DOWN 1000 (+500 add-on) @ 3% -> 30 -> 45 in the SAME market!
+        let _ = obs(
+            &e,
+            &mut c,
+            &m1,
+            &mk_fill(&m1, &w1, 1, Direction::U, Side::Buy, a("500"), a("1000"), t),
+            &book,
+            t,
+        )?;
+        let _ = obs(
+            &e,
+            &mut c,
+            &m1,
+            &mk_fill(
+                &m1,
+                &w2,
+                2,
+                Direction::D,
+                Side::Buy,
+                a("500"),
+                a("1000"),
+                t + 1_000,
+            ),
+            &book,
+            t + 1_000,
+        )?;
+        assert_eq!(our_qty(&c, &cfg, &m1.id, &w1, t + 1_000)?, a("100"));
+        assert_eq!(our_qty(&c, &cfg, &m1.id, &w2, t + 1_000)?, a("30"));
+
+        // Continuous add-on +500 each:
+        let _ = obs(
+            &e,
+            &mut c,
+            &m1,
+            &mk_fill(
+                &m1,
+                &w1,
+                3,
+                Direction::U,
+                Side::Buy,
+                a("250"),
+                a("500"),
+                t + 2_000,
+            ),
+            &book,
+            t + 2_000,
+        )?;
+        let _ = obs(
+            &e,
+            &mut c,
+            &m1,
+            &mk_fill(
+                &m1,
+                &w2,
+                4,
+                Direction::D,
+                Side::Buy,
+                a("250"),
+                a("500"),
+                t + 3_000,
+            ),
+            &book,
+            t + 3_000,
+        )?;
+        assert_eq!(our_qty(&c, &cfg, &m1.id, &w1, t + 3_000)?, a("150"));
+        assert_eq!(our_qty(&c, &cfg, &m1.id, &w2, t + 3_000)?, a("45"));
+
+        // Scenario 106: Wallet A sells 50% (750 of 1500) -> A drops to 75, B remains 45.
+        let ds_a = obs(
+            &e,
+            &mut c,
+            &m1,
+            &mk_fill(
+                &m1,
+                &w1,
+                5,
+                Direction::U,
+                Side::Sell,
+                a("375"),
+                a("750"),
+                t + 4_000,
+            ),
+            &book,
+            t + 4_000,
+        )?;
+        assert_eq!(ds_a.reason, "SELL");
+        assert_eq!(our_qty(&c, &cfg, &m1.id, &w1, t + 4_000)?, a("75"));
+        assert_eq!(our_qty(&c, &cfg, &m1.id, &w2, t + 4_000)?, a("45"));
+
+        // Wallet B exits 100% (1500 of 1500) -> B drops to 0, A stays 75!
+        let ds_b = obs(
+            &e,
+            &mut c,
+            &m1,
+            &mk_fill(
+                &m1,
+                &w2,
+                6,
+                Direction::D,
+                Side::Sell,
+                a("750"),
+                a("1500"),
+                t + 5_000,
+            ),
+            &book,
+            t + 5_000,
+        )?;
+        assert_eq!(ds_b.reason, "SELL");
+        assert_eq!(our_qty(&c, &cfg, &m1.id, &w2, t + 5_000)?, ZERO);
+        assert_eq!(our_qty(&c, &cfg, &m1.id, &w1, t + 5_000)?, a("75"));
+    }
+
+    // ------------------------------------------------------------------------
+    // Scenario 108: Unfollow & re-follow preserves WalletRule & warns operator
+    // ------------------------------------------------------------------------
+    {
+        let c = db::memory()?;
+        let _ = follow::adopt(&c, &cfg, &w, &w.signals(), t)?;
+        risk::set_wallet_rule(
+            &c,
+            &w1,
+            Some(WalletRule {
+                ratio: Some(a("0.10")),
+                max_order: Some(a("100")),
+                ..Default::default()
+            }),
+            t,
+        )?;
+        let rev1 = follow::check(&c, &cfg, &w, &[])?["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let unfollow_item = follow::Item {
+            address: w1.clone(),
+            name: String::new(),
+            follow: false,
+        };
+        follow::change_checked(
+            &c,
+            &cfg,
+            &w,
+            &[unfollow_item],
+            follow::By::Web,
+            t + 1_000,
+            &rev1,
+        )?;
+        // WalletRule is still preserved in DB after unfollow.
+        assert_eq!(
+            risk::wallet_rules(&c)?.get(&w1).and_then(|x| x.ratio),
+            Some(a("0.10"))
+        );
+        // Re-follow check surfaces `existing_rule` warning reminder.
+        let refollow_item = follow::Item {
+            address: w1.clone(),
+            name: String::new(),
+            follow: true,
+        };
+        let chk = follow::check(&c, &cfg, &w, &[refollow_item])?;
+        let row = &chk["rows"][0];
+        let existing = row["existing_rule"].as_str().unwrap_or("");
+        assert!(
+            existing.contains("10%"),
+            "re-follow preview must warn about preserved independent rule, got: {existing}"
+        );
+    }
+
+    Ok(())
+}
+
+// ============================================================================
+// GROUP H (Scenarios 113–120): EIP-55 normalization, cluster non-inheritance,
+// unresolved order guards, catchup/sell/full-exit, immutable audit & 5 modes
+// ============================================================================
+
+#[test]
+fn group_h_wallet_ratio_isolation_catchup_immutability_and_five_modes_scenarios_113_120()
+-> Result<()> {
+    let (cfg, w, w1, w2) = base_cfg()?;
+    let w3 = w.accounts[2].address.clone();
+    let w4 = w.accounts[3].address.clone();
+    let e = Engine::new(&cfg, &w);
+    let m1 = zero_fee_market("mkt-h-113")?;
+    let t = m1.start + 15_000;
+    let book = book_with(
+        t,
+        &[("0.50", "50000"), ("0.51", "50000")],
+        &[("0.49", "50000"), ("0.50", "50000")],
+    );
+
+    // ------------------------------------------------------------------------
+    // Scenario 113: Mixed-case EIP-55 normalization — zero duplicate keys
+    // ------------------------------------------------------------------------
+    {
+        let mut c = db::memory()?;
+        setup_net_risk(&c, &cfg, a("0.05"))?;
+        let mixed = checksum_address(&w1)?;
+        let upper = format!("0x{}", w1.trim_start_matches("0x").to_ascii_uppercase());
+        assert_ne!(mixed, w1);
+        risk::set_wallet_rule(
+            &c,
+            &mixed,
+            Some(WalletRule {
+                ratio: Some(a("0.10")),
+                ..Default::default()
+            }),
+            t,
+        )?;
+        let rev = risk::wallet_rules_revision(&c)?;
+        risk::set_wallet_ratio_checked(
+            &c,
+            &cfg,
+            &upper,
+            Some(a("0.12")),
+            "next_trade",
+            &rev,
+            "test",
+            t + 500,
+        )?;
+        let rules = risk::wallet_rules(&c)?;
+        assert_eq!(rules.len(), 1, "must store single canonical lowercase key");
+        assert_eq!(rules.get(&w1).and_then(|r| r.ratio), Some(a("0.12")));
+
+        // Lowercase fill matches the 12% rule cleanly (1000 * 0.12 = 120 shares).
+        let d = obs(
+            &e,
+            &mut c,
+            &m1,
+            &mk_fill(
+                &m1,
+                &w1,
+                1,
+                Direction::U,
+                Side::Buy,
+                a("500"),
+                a("1000"),
+                t + 1_000,
+            ),
+            &book,
+            t + 1_000,
+        )?;
+        assert_eq!(d.reason, "BUY");
+        assert_eq!(our_qty(&c, &cfg, &m1.id, &w1, t + 1_000)?, a("120"));
+    }
+
+    // ------------------------------------------------------------------------
+    // Scenario 114: Cluster auto-discovered wallet NEVER inherits parent's ratio
+    // ------------------------------------------------------------------------
+    {
+        let c = db::memory()?;
+        setup_net_risk(&c, &cfg, a("0.05"))?;
+        let _ = follow::adopt(&c, &cfg, &w, &w.signals(), t)?;
+        db::put(&c, "follow_auto", &true)?;
+        // Parent wallet w1 has independent 15% ratio & tight custom overrides.
+        risk::set_wallet_rule(
+            &c,
+            &w1,
+            Some(WalletRule {
+                ratio: Some(a("0.15")),
+                max_order: Some(a("250")),
+                ..Default::default()
+            }),
+            t,
+        )?;
+        // Auto-discover a brand new child address funded directly from w1.
+        let child = "0x1234567890abcdef1234567890abcdef12345678".to_owned();
+        let mut g = Graph::load(&c, &w)?;
+        g.candidates.insert(
+            child.clone(),
+            Candidate {
+                path: vec![Transfer {
+                    token: predict_cluster::config::USDT.to_owned(),
+                    from: w1.clone(),
+                    to: child.clone(),
+                    amount: a("100"),
+                    block: 100,
+                    index: 1,
+                    tx: keccak("cluster-114"),
+                    time: t,
+                }],
+                next_ms: t,
+                attempts: 0,
+                reason: "direct funding".into(),
+            },
+        );
+        assert!(g.confirm(&c, &cfg, &child, "AutoChild114", Some(a("100")), t)?);
+        let rules = risk::wallet_rules(&c)?;
+        assert!(
+            !rules.contains_key(&child),
+            "auto-discovered child MUST NOT inherit parent wallet's WalletRule"
+        );
+        let eff_child = Risk::load(&c, &cfg)?.effective_ratio_info(rules.get(&child));
+        assert_eq!(eff_child.effective_ratio, Some(a("0.05")));
+        assert_eq!(eff_child.ratio_source, "global");
+    }
+
+    // ------------------------------------------------------------------------
+    // Scenario 115: Pending / Unknown orders reported in preview & left untouched
+    // ------------------------------------------------------------------------
+    {
+        let mut c = db::memory()?;
+        setup_net_risk(&c, &cfg, a("0.05"))?;
+        let m_u = zero_fee_market("mkt-h-115-u")?;
+        let f_p = mk_fill(&m1, &w1, 1, Direction::U, Side::Buy, a("100"), a("200"), t);
+        let f_u = mk_fill(
+            &m_u,
+            &w1,
+            2,
+            Direction::U,
+            Side::Buy,
+            a("100"),
+            a("200"),
+            t + 500,
+        );
+        let q_p = orders::quote(&m1, &book, Direction::U, Side::Buy, a("5"), a("0.51"))?;
+        let q_u = orders::quote(&m_u, &book, Direction::U, Side::Buy, a("5"), a("0.51"))?;
+        let i_pending = Intent::plan(&f_p, 1, a("5"), a("0.51"), a("0.50"), q_p);
+        let i_unknown = Intent::plan(&f_u, 1, a("5"), a("0.51"), a("0.50"), q_u);
+        db::write(&mut c, |tx| {
+            assert!(i_pending.reserve(tx)?);
+            tx.execute(
+                "INSERT INTO intents VALUES (?,?,?,?,?,?)",
+                params![
+                    i_unknown.id,
+                    i_unknown.hash,
+                    i_unknown.market,
+                    "UNKNOWN",
+                    i_unknown.source,
+                    serde_json::to_string(&i_unknown)?
+                ],
+            )?;
+            Ok(())
+        })?;
+        let prev = risk::preview_wallet_ratio_change(
+            &c,
+            &cfg,
+            &w1,
+            Some(a("0.10")),
+            "next_trade",
+            t + 1_000,
+        )?;
+        assert_eq!(prev["has_unresolved_orders"], true);
+        assert_eq!(prev["pending_orders_count"], 1);
+        assert_eq!(prev["unknown_orders_count"], 1);
+
+        let rev = prev["revision"].as_str().unwrap().to_owned();
+        risk::set_wallet_ratio_checked(
+            &c,
+            &cfg,
+            &w1,
+            Some(a("0.10")),
+            "next_trade",
+            &rev,
+            "test",
+            t + 1_000,
+        )?;
+        let st_p: String = c.query_row(
+            "SELECT status FROM intents WHERE hash=?",
+            [&i_pending.hash],
+            |r| r.get(0),
+        )?;
+        let st_u: String = c.query_row(
+            "SELECT status FROM intents WHERE hash=?",
+            [&i_unknown.hash],
+            |r| r.get(0),
+        )?;
+        assert_eq!(st_p, "PENDING");
+        assert_eq!(st_u, "UNKNOWN");
+    }
+
+    // ------------------------------------------------------------------------
+    // Scenarios 116, 117, 118: Independent 10% + catchup, proportional sell
+    // without reverse-buy when under-target, and full-exit round reset
+    // ------------------------------------------------------------------------
+    {
+        let mut c = db::memory()?;
+        let mut r = setup_net_risk(&c, &cfg, a("0.05"))?;
+        r.copy_mode = CopyMode::Independent;
+        r.capital = a("5000");
+        r.max_order = a("1000");
+        r.max_market = a("2000");
+        r.loss = a("5000");
+        // Verify global kill-switch: when global catchup_enabled=false, wallet Some(true) cannot bypass it.
+        let rule_catch = WalletRule {
+            ratio: Some(a("0.10")),
+            catchup_enabled: Some(true),
+            ..Default::default()
+        };
+        assert!(!effective_catchup(&r, Some(&rule_catch)));
+        r.catchup_enabled = true;
+        assert!(effective_catchup(&r, Some(&rule_catch)));
+        save_risk(&c, &cfg, &r)?;
+        db::put(&c, "capital", &a("5000"))?;
+
+        risk::set_wallet_rule(&c, &w1, Some(rule_catch), t)?;
+
+        // Fill 1: Buy 500 @ 0.50 -> we buy 50 shares (10%).
+        let d1 = obs(
+            &e,
+            &mut c,
+            &m1,
+            &mk_fill(&m1, &w1, 1, Direction::U, Side::Buy, a("250"), a("500"), t),
+            &book,
+            t,
+        )?;
+        assert_eq!(d1.reason, "BUY");
+        assert_eq!(our_qty(&c, &cfg, &m1.id, &w1, t)?, a("50"));
+
+        // Fill 2: Target adds 500 @ 0.50 (total 1000), but book is too expensive (0.60 > 0.51) ->
+        // MISSED -> records 50-share GapLot (max_price = 0.51), we remain under-target (50 vs 100).
+        let book_exp = book_with(t + 1_000, &[("0.60", "50000")], &[("0.49", "50000")]);
+        let d2 = obs(
+            &e,
+            &mut c,
+            &m1,
+            &mk_fill(
+                &m1,
+                &w1,
+                2,
+                Direction::U,
+                Side::Buy,
+                a("250"),
+                a("500"),
+                t + 1_000,
+            ),
+            &book_exp,
+            t + 1_000,
+        )?;
+        assert_ne!(d2.reason, "BUY");
+        assert_eq!(our_qty(&c, &cfg, &m1.id, &w1, t + 1_000)?, a("50"));
+        let st_gap = NetTrackState::load(&c, &m1.id, &w1, Direction::U)?.unwrap();
+        assert_eq!(st_gap.total_gap_shares()?, a("50"));
+
+        // Scenario 117: While under-target (50 actual vs 100 desired), target sells 50% (500 of 1000).
+        // We MUST sell 50% of actual holding (25 shares -> 25 left) and NEVER reverse-buy!
+        let d3 = obs(
+            &e,
+            &mut c,
+            &m1,
+            &mk_fill(
+                &m1,
+                &w1,
+                3,
+                Direction::U,
+                Side::Sell,
+                a("250"),
+                a("500"),
+                t + 2_000,
+            ),
+            &book,
+            t + 2_000,
+        )?;
+        assert_eq!(d3.reason, "SELL");
+        assert_eq!(our_qty(&c, &cfg, &m1.id, &w1, t + 2_000)?, a("25"));
+        // Gap shrinks proportionally by 50%: 50 -> 25.
+        let st_shrunk = NetTrackState::load(&c, &m1.id, &w1, Direction::U)?.unwrap();
+        assert_eq!(st_shrunk.total_gap_shares()?, a("25"));
+
+        // Scenario 116: Target buys 200 @ 0.50 (total 700, desired 70 vs actual 25 -> +20 new + 25 catchup = +45 -> 70)!
+        let d4 = obs(
+            &e,
+            &mut c,
+            &m1,
+            &mk_fill(
+                &m1,
+                &w1,
+                4,
+                Direction::U,
+                Side::Buy,
+                a("100"),
+                a("200"),
+                t + 3_000,
+            ),
+            &book,
+            t + 3_000,
+        )?;
+        assert_eq!(d4.reason, "BUY");
+        assert_eq!(our_qty(&c, &cfg, &m1.id, &w1, t + 3_000)?, a("70"));
+
+        // Add another missed fill (500 shares @ 0.60 expensive -> 50 gap), then Scenario 118:
+        // target sells ALL 1200 shares -> full exit wipes pending gaps & bumps round_id.
+        let _ = obs(
+            &e,
+            &mut c,
+            &m1,
+            &mk_fill(
+                &m1,
+                &w1,
+                5,
+                Direction::U,
+                Side::Buy,
+                a("250"),
+                a("500"),
+                t + 4_000,
+            ),
+            &book_exp,
+            t + 4_000,
+        )?;
+        let st_before_exit = NetTrackState::load(&c, &m1.id, &w1, Direction::U)?.unwrap();
+        assert_eq!(st_before_exit.total_gap_shares()?, a("50"));
+        let r_before = st_before_exit.round_id;
+
+        let d_exit = obs(
+            &e,
+            &mut c,
+            &m1,
+            &mk_fill(
+                &m1,
+                &w1,
+                6,
+                Direction::U,
+                Side::Sell,
+                a("600"),
+                a("1200"),
+                t + 5_000,
+            ),
+            &book,
+            t + 5_000,
+        )?;
+        assert_eq!(d_exit.reason, "SELL");
+        assert_eq!(our_qty(&c, &cfg, &m1.id, &w1, t + 5_000)?, ZERO);
+        let st_after_exit = NetTrackState::load(&c, &m1.id, &w1, Direction::U)?.unwrap();
+        assert!(st_after_exit.pending_gaps.is_empty());
+        assert_eq!(st_after_exit.round_id, r_before + 1);
+
+        // New buy in round+1 (100 shares @ 0.50) buys clean 10 shares, NOT 10 + old 50 gap!
+        let d_new = obs(
+            &e,
+            &mut c,
+            &m1,
+            &mk_fill(
+                &m1,
+                &w1,
+                7,
+                Direction::U,
+                Side::Buy,
+                a("50"),
+                a("100"),
+                t + 6_000,
+            ),
+            &book,
+            t + 6_000,
+        )?;
+        assert_eq!(d_new.reason, "BUY");
+        assert_eq!(our_qty(&c, &cfg, &m1.id, &w1, t + 6_000)?, a("10"));
+    }
+
+    // ------------------------------------------------------------------------
+    // Scenario 119: Immutable historical order ratio & net-position snapshot
+    // ------------------------------------------------------------------------
+    {
+        let mut c = db::memory()?;
+        setup_net_risk(&c, &cfg, a("0.05"))?;
+        risk::set_wallet_rule(
+            &c,
+            &w1,
+            Some(WalletRule {
+                ratio: Some(a("0.10")),
+                ..Default::default()
+            }),
+            t,
+        )?;
+        let ver_at_trade = risk::risk_version(&c)?;
+        assert!(ver_at_trade > 0);
+        let d = obs(
+            &e,
+            &mut c,
+            &m1,
+            &mk_fill(&m1, &w1, 1, Direction::U, Side::Buy, a("500"), a("1000"), t),
+            &book,
+            t,
+        )?;
+        assert_eq!(d.reason, "BUY");
+        let hash = d.intent.clone().unwrap();
+
+        // Now reset wallet A to global AND change global ratio to 2%.
+        let rev = risk::wallet_rules_revision(&c)?;
+        risk::set_wallet_ratio_checked(&c, &cfg, &w1, None, "next_trade", &rev, "test", t + 1_000)?;
+        let mut r2 = Risk::load(&c, &cfg)?;
+        r2.ratio = a("0.02");
+        db::put(&c, "risk", &r2)?;
+
+        // Historical Intent MUST remain completely immutable!
+        let intent = load_intent(&c, &hash)?;
+        assert_eq!(intent.global_ratio, Some(a("0.05")));
+        assert_eq!(intent.wallet_ratio, Some(a("0.10")));
+        assert_eq!(intent.effective_ratio, Some(a("0.10")));
+        assert_eq!(intent.ratio_source.as_deref(), Some("independent"));
+        assert_eq!(intent.risk_version_used, ver_at_trade);
+        assert_eq!(intent.net_target_before, Some(ZERO));
+        assert_eq!(intent.net_target_after, Some(a("1000")));
+        assert_eq!(intent.net_our_before, Some(ZERO));
+        assert_eq!(intent.net_desired_qty, Some(a("100")));
+        assert_eq!(intent.net_planned_delta, Some(a("100")));
+
+        // `report::decisions_page` MUST ALSO surface the immutable historical values!
+        let (rows, _, _, _) = report::decisions_page(&c, &w, 10, None)?;
+        let row0 = &rows[0];
+        assert_eq!(row0["global_ratio"], "0.05");
+        assert_eq!(row0["wallet_ratio"], "0.1");
+        assert_eq!(row0["effective_ratio"], "0.1");
+        assert_eq!(row0["ratio_source"], "independent");
+        assert_eq!(row0["risk_version_used"], ver_at_trade);
+        assert_eq!(row0["net_target_before"], "0");
+        assert_eq!(row0["net_target_after"], "1000");
+        assert_eq!(row0["net_our_before"], "0");
+        assert_eq!(row0["net_desired_qty"], "100");
+        assert_eq!(row0["net_planned_delta"], "100");
+    }
+
+    // ------------------------------------------------------------------------
+    // Scenario 120: All 5 sizing modes verified on per-wallet rules with exact math
+    // ------------------------------------------------------------------------
+    {
+        let mut c = db::memory()?;
+        let mut r = setup_net_risk(&c, &cfg, a("0.05"))?;
+        r.copy_mode = CopyMode::Independent;
+        r.capital = a("1000");
+        r.max_order = a("500");
+        r.max_market = a("500");
+        r.max_markets = 6;
+        r.loss = a("1000");
+        save_risk(&c, &cfg, &r)?;
+        db::put(&c, "capital", &a("1000"))?;
+
+        // Mode 1: Fixed 25 U (w1) -> @ 0.50 buys 50 shares (25 U).
+        risk::set_wallet_rule(
+            &c,
+            &w1,
+            Some(WalletRule {
+                fixed: Some(a("25")),
+                ..Default::default()
+            }),
+            t,
+        )?;
+        // Mode 2: TargetCash 10% (w2) -> target spends 100 U -> 10 U -> @ 0.50 buys 20 shares.
+        risk::set_wallet_rule(
+            &c,
+            &w2,
+            Some(WalletRule {
+                sizing_mode: Some(SizingMode::TargetCash),
+                ratio: Some(a("0.10")),
+                ..Default::default()
+            }),
+            t,
+        )?;
+        // Mode 3: TargetShares 10% (w3) -> target buys 200 shares @ 0.50; our book is cheaper @ 0.40,
+        // so budget = 10 U could buy 25 shares, BUT TargetShares caps fill qty to 200 * 10% = 20 shares (8 U)!
+        risk::set_wallet_rule(
+            &c,
+            &w3,
+            Some(WalletRule {
+                sizing_mode: Some(SizingMode::TargetShares),
+                ratio: Some(a("0.10")),
+                ..Default::default()
+            }),
+            t,
+        )?;
+        // Mode 4: Balance 10% (w4) -> free cash 1000 U -> 100 U -> @ 0.50 buys 200 shares.
+        risk::set_wallet_rule(
+            &c,
+            &w4,
+            Some(WalletRule {
+                sizing_mode: Some(SizingMode::Balance),
+                ratio: Some(a("0.10")),
+                ..Default::default()
+            }),
+            t,
+        )?;
+        // Mode 5: TargetNetPosition 10% (5th wallet) -> target buys 200 (+100 add-on) -> 20 -> 30 shares.
+        let w5 = w.accounts[4].address.clone();
+        risk::set_wallet_rule(
+            &c,
+            &w5,
+            Some(WalletRule {
+                sizing_mode: Some(SizingMode::TargetNetPosition),
+                ratio: Some(a("0.10")),
+                ..Default::default()
+            }),
+            t,
+        )?;
+
+        // Mode 4 first while free cash is exact 1000 U -> 10% of 1000 U = 100 U -> 200 shares!
+        let d4 = obs(
+            &e,
+            &mut c,
+            &m1,
+            &mk_fill(&m1, &w4, 1, Direction::U, Side::Buy, a("100"), a("200"), t),
+            &book,
+            t,
+        )?;
+        assert_eq!(d4.reason, "BUY");
+        assert_eq!(our_qty(&c, &cfg, &m1.id, &w4, t)?, a("200"));
+
+        // Mode 1 (Fixed 25 U) -> 50 shares @ 0.50.
+        let d1 = obs(
+            &e,
+            &mut c,
+            &m1,
+            &mk_fill(
+                &m1,
+                &w1,
+                2,
+                Direction::U,
+                Side::Buy,
+                a("100"),
+                a("200"),
+                t + 1_000,
+            ),
+            &book,
+            t + 1_000,
+        )?;
+        assert_eq!(d1.reason, "BUY");
+        assert_eq!(our_qty(&c, &cfg, &m1.id, &w1, t + 1_000)?, a("50"));
+
+        // Mode 2 (TargetCash 10%) -> 10 U -> 20 shares @ 0.50.
+        let d2 = obs(
+            &e,
+            &mut c,
+            &m1,
+            &mk_fill(
+                &m1,
+                &w2,
+                3,
+                Direction::U,
+                Side::Buy,
+                a("100"),
+                a("200"),
+                t + 2_000,
+            ),
+            &book,
+            t + 2_000,
+        )?;
+        assert_eq!(d2.reason, "BUY");
+        assert_eq!(our_qty(&c, &cfg, &m1.id, &w2, t + 2_000)?, a("20"));
+
+        // Mode 3 (TargetShares 10%) with cheaper book @ 0.40 -> capped to exact 20 shares (8 U)!
+        let book_cheap = book_with(t + 3_000, &[("0.40", "50000")], &[("0.39", "50000")]);
+        let d3 = obs(
+            &e,
+            &mut c,
+            &m1,
+            &mk_fill(
+                &m1,
+                &w3,
+                4,
+                Direction::U,
+                Side::Buy,
+                a("100"),
+                a("200"),
+                t + 3_000,
+            ),
+            &book_cheap,
+            t + 3_000,
+        )?;
+        assert_eq!(d3.reason, "BUY");
+        assert_eq!(our_qty(&c, &cfg, &m1.id, &w3, t + 3_000)?, a("20"));
+        assert_eq!(
+            load_intent(&c, d3.intent.as_deref().unwrap())?
+                .expected
+                .cash,
+            a("8")
+        );
+
+        // Mode 5 (TargetNetPosition 10%) -> 200 shares => 20; add-on +100 => 30 shares!
+        let d5a = obs(
+            &e,
+            &mut c,
+            &m1,
+            &mk_fill(
+                &m1,
+                &w5,
+                5,
+                Direction::U,
+                Side::Buy,
+                a("100"),
+                a("200"),
+                t + 4_000,
+            ),
+            &book,
+            t + 4_000,
+        )?;
+        let d5b = obs(
+            &e,
+            &mut c,
+            &m1,
+            &mk_fill(
+                &m1,
+                &w5,
+                6,
+                Direction::U,
+                Side::Buy,
+                a("50"),
+                a("100"),
+                t + 5_000,
+            ),
+            &book,
+            t + 5_000,
+        )?;
+        assert_eq!(d5a.reason, "BUY");
+        assert_eq!(d5b.reason, "BUY");
+        assert_eq!(our_qty(&c, &cfg, &m1.id, &w5, t + 5_000)?, a("30"));
+
+        // Verify `Account` & `ONE` sanity to avoid unused imports and verify 18-decimal precision.
+        let _ = Account {
+            name: "s120".into(),
+            address: w5,
+            group: "g".into(),
+            paper_signal: true,
+        };
+        assert_eq!(ONE, a("1"));
     }
 
     Ok(())

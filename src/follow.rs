@@ -469,6 +469,7 @@ struct Row {
     followed: bool,
     follow: bool,
     refused: Option<String>,
+    existing_rule: Option<String>,
 }
 impl Row {
     fn changes(&self) -> bool {
@@ -489,13 +490,25 @@ impl Row {
             .as_ref()
             .map(|r| format!("（{r}）"))
             .unwrap_or_default();
+        let rule_note = if self.follow && !self.followed {
+            self.existing_rule
+                .as_ref()
+                .map(|r| {
+                    format!("（保留原独立配置：{r}；如需恢复全局请在「修改比例/风控」里清除）")
+                })
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         match (self.state, self.followed, self.follow) {
             (State::Invalid, ..) => who,
-            (State::Candidate, _, true) => format!("确认为关联账号并加入跟单：{who}{why}"),
+            (State::Candidate, _, true) => {
+                format!("确认为关联账号并加入跟单：{who}{why}{rule_note}")
+            }
             (State::Candidate, _, false) => format!("确认为关联账号，只观察：{who}{why}"),
-            (State::New, _, true) => format!("新增并加入跟单：{who}"),
+            (State::New, _, true) => format!("新增并加入跟单：{who}{rule_note}"),
             (State::New, _, false) => format!("新增观察：{who}"),
-            (State::Account, false, true) => format!("加入跟单：{who}"),
+            (State::Account, false, true) => format!("加入跟单：{who}{rule_note}"),
             (State::Account, true, false) => format!("取消跟单，继续观察：{who}"),
             (State::Account, true, true) => format!("已在跟单，没有改动：{who}"),
             (State::Account, false, false) => format!("已在观察，没有改动：{who}"),
@@ -506,6 +519,7 @@ impl Row {
             "address": self.address, "name": self.name, "group": self.group,
             "state": self.state.key(), "reason": self.reason, "followed": self.followed,
             "follow": self.follow, "refused": self.refused, "changes": self.changes(),
+            "existing_rule": self.existing_rule,
             "text": self.refused.as_ref().map_or_else(|| self.line(), |why| why.clone()),
         })
     }
@@ -548,6 +562,7 @@ fn plan(c: &Connection, cfg: &Config, w: &Watchlist, items: &[Item]) -> Result<P
     let mut graph = Graph::load(c, w)?;
     let before = list(c, cfg, w)?;
     let muted_set = muted(c)?;
+    let saved_rules = crate::risk::wallet_rules(c)?;
     let revision = fingerprint(&before, &muted_set, &graph);
     let mut after = before.clone();
     let executor = db::get::<String>(c, "executor")?;
@@ -572,6 +587,7 @@ fn plan(c: &Connection, cfg: &Config, w: &Watchlist, items: &[Item]) -> Result<P
                 followed: false,
                 follow: item.follow,
                 refused: Some("地址格式不对：应为 0x 加 40 位十六进制字符".into()),
+                existing_rule: None,
             });
             continue;
         };
@@ -601,6 +617,7 @@ fn plan(c: &Connection, cfg: &Config, w: &Watchlist, items: &[Item]) -> Result<P
         } else {
             None
         };
+        let existing_rule = saved_rules.get(&a).map(crate::risk::WalletRule::describe);
         let row = Row {
             name: match account {
                 Some(x) => clip(&x.name, NAME),
@@ -623,6 +640,7 @@ fn plan(c: &Connection, cfg: &Config, w: &Watchlist, items: &[Item]) -> Result<P
             followed: before.contains(&a),
             follow: item.follow,
             refused: refused.map(str::to_owned),
+            existing_rule,
             address: a,
         };
         if row.refused.is_none() {

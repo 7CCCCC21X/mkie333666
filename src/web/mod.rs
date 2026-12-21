@@ -366,6 +366,24 @@ struct WalletRuleChange {
     revision: Option<String>,
 }
 
+/// Previews (`check: true`) or saves (`check: false`) a ratio-only change for one watched wallet,
+/// preserving all other independent `WalletRule` overrides and NEVER placing automatic orders.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WalletRatioChange {
+    wallet: String,
+    #[serde(default)]
+    ratio: Option<crate::units::Amount>,
+    #[serde(default)]
+    clear_ratio: bool,
+    #[serde(default)]
+    effective_mode: Option<String>,
+    #[serde(default)]
+    check: bool,
+    #[serde(default)]
+    revision: Option<String>,
+}
+
 /// Mutes or unmutes watched accounts while keeping automatic cluster discovery active.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -684,6 +702,12 @@ impl App {
                     return Ok(not_allowed("POST"));
                 }
                 return self.wallet_rule(req).await;
+            }
+            "/api/wallet-ratio" => {
+                if get {
+                    return Ok(not_allowed("POST"));
+                }
+                return self.wallet_ratio(req).await;
             }
             "/api/mute" => {
                 if get {
@@ -1033,6 +1057,88 @@ impl App {
             let mut r = app.reader.lock().unwrap_or_else(PoisonError::into_inner);
             let tx = r.transaction_with_behavior(TransactionBehavior::Deferred)?;
             report::watch(&tx, &app.cfg, &app.w)
+        });
+        match saved.await? {
+            Ok(view) => Ok(json_reply(StatusCode::OK, &view)),
+            Err(e) => match e.downcast_ref::<Refused>() {
+                Some(refused) => Ok(error(StatusCode::CONFLICT, &refused.0)),
+                None => Err(e),
+            },
+        }
+    }
+    /// Previews (`check: true`) or applies (`check: false`) a ratio-only change for one watched
+    /// wallet, preserving all other independent `WalletRule` overrides and never auto-trading.
+    async fn wallet_ratio(self: Arc<Self>, req: Request<Incoming>) -> Result<Reply> {
+        let body = match body(req, limit("/api/wallet-ratio")).await {
+            Ok(body) => body,
+            Err(reply) => return Ok(reply),
+        };
+        let Ok(change) = serde_json::from_slice::<WalletRatioChange>(&body) else {
+            return Ok(error(StatusCode::BAD_REQUEST, "单钱包比例请求的格式不对"));
+        };
+        let Ok(wallet) = crate::units::address(&change.wallet) else {
+            return Ok(error(StatusCode::BAD_REQUEST, "钱包地址格式错误"));
+        };
+        if change.clear_ratio && change.ratio.is_some() {
+            return Ok(error(
+                StatusCode::BAD_REQUEST,
+                "恢复全局比例时不能同时指定独立比例",
+            ));
+        }
+        let next_ratio = if change.clear_ratio {
+            None
+        } else {
+            change.ratio
+        };
+        let eff_mode = change
+            .effective_mode
+            .unwrap_or_else(|| "next_trade".to_owned());
+        let app = self.clone();
+        if change.check {
+            let checked = tokio::task::spawn_blocking(move || {
+                let mut r = app.reader.lock().unwrap_or_else(PoisonError::into_inner);
+                let tx = r.transaction_with_behavior(TransactionBehavior::Deferred)?;
+                risk::preview_wallet_ratio_change(
+                    &tx,
+                    &app.cfg,
+                    &wallet,
+                    next_ratio,
+                    &eff_mode,
+                    now(),
+                )
+            });
+            return match checked.await? {
+                Ok(preview) => Ok(json_reply(StatusCode::OK, &preview)),
+                Err(e) => match e.downcast_ref::<Refused>() {
+                    Some(refused) => Ok(error(StatusCode::CONFLICT, &refused.0)),
+                    None => Err(e),
+                },
+            };
+        }
+        let saved = tokio::task::spawn_blocking(move || {
+            let (summary, preview) = {
+                let mut c = app.writer.lock().unwrap_or_else(PoisonError::into_inner);
+                let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let out = risk::set_wallet_ratio_checked(
+                    &tx,
+                    &app.cfg,
+                    &wallet,
+                    next_ratio,
+                    &eff_mode,
+                    change.revision.as_deref().unwrap_or(""),
+                    "网页控制台",
+                    now(),
+                )?;
+                tx.commit()?;
+                out
+            };
+            app.clear_caches();
+            let mut r = app.reader.lock().unwrap_or_else(PoisonError::into_inner);
+            let tx = r.transaction_with_behavior(TransactionBehavior::Deferred)?;
+            let mut view = report::watch(&tx, &app.cfg, &app.w)?;
+            view["summary"] = json!(summary);
+            view["preview"] = preview;
+            Ok::<_, anyhow::Error>(view)
         });
         match saved.await? {
             Ok(view) => Ok(json_reply(StatusCode::OK, &view)),
@@ -1514,7 +1620,10 @@ fn limit(path: &str) -> usize {
         "/api/follow" | "/api/mute" | "/api/delete-accounts" | "/api/restore-accounts"
     ) {
         FOLLOW_LIMIT
-    } else if path == "/api/limits" || path == "/api/wallet-rule" {
+    } else if matches!(
+        path,
+        "/api/limits" | "/api/wallet-rule" | "/api/wallet-ratio"
+    ) {
         LIMITS_BODY_LIMIT
     } else {
         BODY_LIMIT

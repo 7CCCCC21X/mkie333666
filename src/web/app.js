@@ -16,6 +16,7 @@
   let confirmGen = 0;
   let activeConfirm = null;
   let ruleDialogGen = 0;
+  let ratioDialogGen = 0;
   let editWindowMs = null;
   const inFlight = new Set();
   const WATCH_SORT_KEY = 'predict-console-watch-sort';
@@ -360,6 +361,64 @@
     const whole = m[2];
     const frac = (m[3] || '').slice(0, 18).padEnd(18, '0');
     return sign * (BigInt(whole) * 1000000000000000000n + BigInt(frac));
+  }
+  function shiftDecLeft(decStr, places) {
+    const [rawInt, rawFrac = ''] = decStr.split('.');
+    const padded = rawInt.padStart(places + 1, '0');
+    const newInt = padded.slice(0, padded.length - places).replace(/^0+(?=\d)/, '') || '0';
+    const newFrac = (padded.slice(padded.length - places) + rawFrac).slice(0, 18).replace(/0+$/, '');
+    return newFrac ? newInt + '.' + newFrac : newInt;
+  }
+  function shiftDecRight(decStr, places) {
+    const [rawInt, rawFrac = ''] = decStr.split('.');
+    const paddedFrac = rawFrac.padEnd(places, '0');
+    const newInt = (rawInt + paddedFrac.slice(0, places)).replace(/^0+(?=\d)/, '') || '0';
+    const newFrac = paddedFrac.slice(places).replace(/0+$/, '');
+    return newFrac ? newInt + '.' + newFrac : newInt;
+  }
+  function parseRatioInput(raw, defaultIsPercent, label = '跟单比例') {
+    let t = String(raw || '').trim();
+    if (!t) return { ok: false, error: label + '不能为空' };
+    let isPct = !!defaultIsPercent;
+    if (t.endsWith('%') || t.endsWith('％')) {
+      isPct = true;
+      t = t.slice(0, -1).trim();
+    }
+    if (!/^\d+(?:\.\d{1,16})?$/.test(t)) {
+      return { ok: false, error: label + '格式不正确（例如 5% 或 0.05）' };
+    }
+    const dec = isPct ? shiftDecLeft(t, 2) : norm(t);
+    const bi = parseDecToBigInt(dec);
+    if (bi === null) return { ok: false, error: label + '格式不正确' };
+    if (bi <= 0n) {
+      return { ok: false, error: label + '不能为 0（不会自动切回固定金额；如需恢复全局请选择继承全局）' };
+    }
+    if (bi > 1000000000000000000n) {
+      return { ok: false, error: label + '不能超过 100%（1.0）' };
+    }
+    return { ok: true, value: dec };
+  }
+  function decimalToPctInput(decStr) {
+    if (decStr === null || decStr === undefined || decStr === '') return '';
+    const s = String(decStr).trim();
+    if (!/^\d+(?:\.\d+)?$/.test(s)) return '';
+    return shiftDecRight(s, 2);
+  }
+  function formatRatioPct(decStr) {
+    const p = decimalToPctInput(decStr);
+    return p ? p + '%' : '—';
+  }
+  function bigIntToTrimmed(bi, maxFrac = 2) {
+    if (bi === null || bi === undefined) return '—';
+    const neg = bi < 0n;
+    const abs = neg ? -bi : bi;
+    const scale = 1000000000000000000n;
+    const whole = abs / scale;
+    const rem = abs % scale;
+    const wholeStr = whole.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+    if (maxFrac <= 0 || rem === 0n) return (neg ? '\u2212' : '') + wholeStr;
+    const fracFull = rem.toString().padStart(18, '0').slice(0, maxFrac).replace(/0+$/, '');
+    return (neg ? '\u2212' : '') + (fracFull ? wholeStr + '.' + fracFull : wholeStr);
   }
   function cmpOptDec(aVal, bVal, dir) {
     const ba = parseDecToBigInt(aVal);
@@ -1809,13 +1868,60 @@
         basePairs.push(['交易所返回错误', (d.error_code ? '[' + d.error_code + '] ' : '') + (d.error_message || '—')]);
       }
       basePairs.push(['请求 / 成交', (d.requested != null ? (d.side === 'BUY' ? usd(d.requested) : num(d.requested, 4) + ' 份') : '—')
-        + ' / 成交 ' + num(d.filled_qty || 0, 4) + ' 份（' + usd(d.filled_cash || 0) + '）']);
+        + ' / 成交 ' + num(d.filled_qty || 0, 4) + ' 份（' + usd(d.filled_cash || 0)
+        + (Number(d.filled_fee || 0) > 0 ? '，手续费 ' + num(d.filled_fee, 4) : '') + '）']);
     }
     const baseDl = h('dl', { class: 'kv' });
     for (const [k, v] of basePairs) {
       baseDl.append(h('dt', { text: k }), h('dd', null, v instanceof Node ? v : String(v)));
     }
     sections.push(h('div', { class: 'diag-section' }, h('h3', { text: '基础与终态' }), baseDl));
+
+    const RATIO_SRC = {
+      independent: '独立比例',
+      global: '继承全局',
+      fixed_wallet: '单钱包固定',
+      fixed_global: '全局固定',
+    };
+    {
+      const g = (d.diag && typeof d.diag === 'object') ? d.diag : {};
+      const rSrc = d.ratio_source || g.ratio_source || null;
+      const gRatio = d.global_ratio ?? g.global_ratio ?? null;
+      const wRatio = d.wallet_ratio ?? g.wallet_ratio ?? null;
+      const eRatio = d.effective_ratio ?? g.ratio ?? null;
+      const tBefore = d.net_target_before ?? g.target_before ?? null;
+      const tAfter = d.net_target_after ?? g.target_after ?? null;
+      const oBefore = d.net_our_before ?? g.our_before ?? null;
+      const desired = d.net_desired_qty ?? g.desired_qty ?? null;
+      const plannedDelta = d.net_planned_delta ?? g.planned_delta ?? null;
+      const catchup = d.net_catchup_shares ?? g.catchup_shares ?? null;
+      const limWhy = d.net_limit_reason || g.limit_reason || null;
+      const ratioPairs = [];
+      if (d.sizing) ratioPairs.push(['下单方式 / 口径', d.sizing]);
+      if (eRatio != null || rSrc) {
+        const effStr = eRatio != null ? formatRatioPct(eRatio) + '（' + eRatio + '）' : '固定金额';
+        const srcTag = rSrc ? (RATIO_SRC[rSrc] || rSrc) : '—';
+        ratioPairs.push(['生效比例与来源', effStr + ' · ' + srcTag]);
+      }
+      if (gRatio != null || wRatio != null) {
+        ratioPairs.push(['全局 / 独立比例', (gRatio != null ? formatRatioPct(gRatio) : '未设') + ' / ' + (wRatio != null ? formatRatioPct(wRatio) : '继承全局')]);
+      }
+      if (d.risk_version_used) ratioPairs.push(['下单风控版本', '#' + d.risk_version_used]);
+      if (tBefore != null || tAfter != null) {
+        ratioPairs.push(['目标净持仓（前 → 后）', num(tBefore ?? 0, 4) + ' → ' + num(tAfter ?? 0, 4) + ' 份']);
+      }
+      if (oBefore != null) ratioPairs.push(['我方成交前净持仓', num(oBefore, 4) + ' 份']);
+      if (desired != null) ratioPairs.push(['理想目标份额', num(desired, 4) + ' 份']);
+      if (plannedDelta != null) {
+        ratioPairs.push(['计划新增 / 补齐', num(plannedDelta, 4) + ' 份' + (catchup != null && Number(catchup) > 0 ? '（含补齐 ' + num(catchup, 4) + ' 份）' : '')]);
+      }
+      if (limWhy) ratioPairs.push(['受限原因', chip('warning', limWhy)]);
+      if (ratioPairs.length) {
+        const rdl = h('dl', { class: 'kv' });
+        for (const [k, v] of ratioPairs) rdl.append(h('dt', { text: k }), h('dd', null, v instanceof Node ? v : String(v)));
+        sections.push(h('div', { class: 'diag-section' }, h('h3', { text: '比例与持仓快照（下单时留痕）' }), rdl));
+      }
+    }
 
     if (d.diag && typeof d.diag === 'object') {
       const g = d.diag;
@@ -2713,11 +2819,78 @@
     const cls = isWhaleRawCash(a) ? 'cash-whale' : (isPositiveRawCash(a) ? 'cash-pos' : 'cash-zero');
     return h('span', { class: cls, title: title || String(a.cash) + ' U' }, usd(a.cash));
   }
+  function effectiveRatioCell(a) {
+    const ri = a.ratio_info || {};
+    const er = a.effective_rule || {};
+    const src = ri.ratio_source || er.ratio_source || '';
+    const effR = ri.effective_ratio ?? er.effective_ratio ?? er.ratio ?? null;
+    if (effR != null && Number(effR) > 0) {
+      const pct = formatRatioPct(effR);
+      const isIndep = src === 'independent';
+      const label = pct + (isIndep ? '（独立）' : '（全局）');
+      const tip = isIndep
+        ? '独立比例 ' + pct + '（全局默认 ' + (ri.global_ratio && Number(ri.global_ratio) > 0 ? formatRatioPct(ri.global_ratio) : '固定') + '）'
+        : '继承全局默认比例 ' + pct;
+      const el = chip(isIndep ? 'good' : 'neutral', label);
+      el.title = tip;
+      return el;
+    }
+    const fixedAmt = ri.fixed_amount ?? er.fixed ?? null;
+    if (fixedAmt != null && Number(fixedAmt) > 0) {
+      const isIndep = src === 'fixed_wallet';
+      const el = chip(isIndep ? 'warning' : 'neutral', '固定 ' + usd(fixedAmt) + (isIndep ? '（独立）' : '（全局）'));
+      el.title = isIndep ? '单钱包固定金额' : '继承全局固定金额';
+      return el;
+    }
+    return h('span', { class: 'muted', text: '—' });
+  }
+  function sizingModeCell(a) {
+    const er = a.effective_rule || {};
+    const cn = er.sizing_mode_cn || (a.ratio_info && a.ratio_info.sizing_mode_cn) || '';
+    if (!er.ratio_mode) return h('span', { class: 'muted small', text: '固定金额' });
+    return h('span', { class: 'small', text: cn || '按比例' });
+  }
+  function actualRatioCell(a) {
+    if (!a.net_tracking_count) return h('span', { class: 'muted', text: '—' });
+    const parts = [];
+    if (a.actual_ratio_pct) parts.push(a.actual_ratio_pct);
+    if (a.net_deviation_pct) {
+      const devAbs = Math.abs(Number(a.net_deviation_bps || 0));
+      const tone = devAbs >= 1500 ? 'warning' : 'neutral';
+      parts.push(chip(tone, '偏 ' + a.net_deviation_pct));
+    }
+    if (!parts.length) return h('span', { class: 'muted', text: '—' });
+    return h('span', { title: '当前活跃净持仓跟踪 ' + a.net_tracking_count + ' 条' }, ...parts.flatMap((x, i) => (i ? [' ', x] : [x])));
+  }
+  function capCell(a) {
+    const er = a.effective_rule || {};
+    const mo = er.max_order != null ? usd(er.max_order) : '—';
+    const mm = er.max_market != null ? usd(er.max_market) : '—';
+    const tips = ['单笔上限 ' + mo, '单场上限 ' + mm];
+    if (er.max_balance_pct) tips.push('单笔余额占比上限 ' + formatRatioPct(er.max_balance_pct));
+    if (er.max_open_cost) tips.push('单钱包最大持仓成本 ' + usd(er.max_open_cost));
+    return h('span', { class: 'small', title: tips.join(' · '), text: mo + ' / ' + mm });
+  }
+  function openCostCell(a) {
+    const v = a.open_cost;
+    if (v === null || v === undefined || /^0(?:\.0+)?$/.test(String(v).trim())) {
+      return h('span', { class: 'muted', text: '—' });
+    }
+    return h('span', { class: 'cash-pos', title: '当前未平仓成本 ' + v + ' U' }, usd(v));
+  }
+  function todayPnlCell(a) {
+    if (!a.today_pnl) return h('span', { class: 'muted', text: '—' });
+    const s = String(a.today_pnl);
+    const tone = s.startsWith('+') ? 'good' : (s.startsWith('-') ? 'serious' : 'neutral');
+    return chip(tone, signed(s));
+  }
   const TIER_RANK = { priority: 0, normal: 1, low: 2, dormant: 3 };
   const WATCH_SORT_DEFAULT_DIR = {
     name: 'asc',
     group: 'asc',
     follow: 'desc',
+    ratio: 'desc',
+    open_cost: 'desc',
     tier: 'asc',
     rate: 'desc',
     rounds: 'desc',
@@ -2752,6 +2925,7 @@
   }
   function matchesWatchFilter(a, filterKey, todayBjt) {
     if (filterKey === 'follow') return !!a.follow && !a.muted;
+    if (filterKey === 'independent_ratio') return !!(a.rule && a.rule.ratio !== undefined && a.rule.ratio !== null);
     if (filterKey === 'watch_only') return !a.follow && !a.muted;
     if (filterKey === 'has_bal') return isPositiveRawCash(a);
     if (filterKey === 'whale') return isWhaleRawCash(a);
@@ -2839,6 +3013,7 @@
       const defs = [
         ['all', '全部'],
         ['follow', '跟单中'],
+        ['independent_ratio', '独立比例'],
         ['watch_only', '仅观察'],
         ['has_bal', '有余额'],
         ['whale', '大额 ≥1000 U'],
@@ -2889,6 +3064,14 @@
         const k = sortState.key;
         const dir = sortState.dir;
         const mul = dir === 'asc' ? 1 : -1;
+        if (k === 'ratio') {
+          const ra = a.ratio_info && a.ratio_info.effective_ratio;
+          const rb = b.ratio_info && b.ratio_info.effective_ratio;
+          return cmpOptDec(ra, rb, dir) || cmpDefault(a, b);
+        }
+        if (k === 'open_cost') {
+          return cmpOptDec(a.open_cost, b.open_cost, dir) || cmpDefault(a, b);
+        }
         if (k === 'cash') {
           return cmpOptDec(a.cash, b.cash, dir) || cmpDefault(a, b);
         }
@@ -2942,11 +3125,13 @@
     const summaryBar = $('w-summary-bar');
     if (summaryBar) {
       let followCnt = 0;
+      let indepRatioCnt = 0;
       let posCashCnt = 0;
       let betCnt = 0;
       let sumCash = 0;
       for (const a of accounts) {
         if (a.follow && !a.muted) followCnt += 1;
+        if (a.rule && a.rule.ratio !== undefined && a.rule.ratio !== null) indepRatioCnt += 1;
         if (isPositiveRawCash(a)) {
           posCashCnt += 1;
           const c = Number(a.cash);
@@ -2954,12 +3139,17 @@
         }
         if (a.last_bet_ms && Number(a.last_bet_ms) > 0) betCnt += 1;
       }
+      const gr = w.global_risk || {};
+      const globalRatioText = gr.ratio && Number(gr.ratio) > 0
+        ? formatRatioPct(gr.ratio) + '（' + (gr.sizing_mode_cn || '按比例') + '）'
+        : '固定 ' + usd(gr.fixed || 0);
       summaryBar.replaceChildren(
         h('span', null, '当前显示 ', h('strong', { text: num(accounts.length, 0) }), ' / ', num(visibleTotal, 0), ' 个'),
         h('span', null, '跟单中 ', h('strong', { text: num(followCnt, 0) })),
+        h('span', null, '全局默认 ', h('strong', { text: globalRatioText }), ' · 独立比例 ', h('strong', { text: num(indepRatioCnt, 0) }), ' 个'),
         h('span', null, '有余额 ', h('strong', { text: num(posCashCnt, 0) }), '（合计 ', h('strong', { text: usd(sumCash) }), '）'),
         h('span', null, '有投注 ', h('strong', { text: num(betCnt, 0) })),
-        h('span', { class: 'muted', text: '提示：点击「最近确认现金」「最近投注」「我的盈亏」等列标题可一键切换升/降序' }),
+        h('span', { class: 'muted', text: '提示：点击「生效比例」「最近确认现金」「最近投注」「我的盈亏」等列标题可一键切换升/降序' }),
       );
     }
     updateBatchBar(accounts);
@@ -3029,10 +3219,16 @@
           ? chip('neutral', '已屏蔽')
           : (a.follow ? chip('good', followed) : '仅观察')),
       },
-      { label: '监控分层', sortKey: 'tier', cell: tierCell },
+      { label: '跟单模式', cell: sizingModeCell },
+      { label: '生效比例', sortKey: 'ratio', cell: effectiveRatioCell },
+      { label: '实际比例 / 偏差', cell: actualRatioCell },
+      { label: '单笔 / 单场上限', num: true, cell: capCell },
+      { label: '持仓成本', num: true, sortKey: 'open_cost', cell: openCostCell },
+      { label: '今日盈亏', num: true, cell: todayPnlCell },
       { label: '我的跟单（胜率）', sortKey: 'rate', cell: myPerfRateCell },
       { label: '我的盈亏', num: true, sortKey: 'pnl', cell: myPerfPnlCell },
       { label: '独立风控', wrap: true, cell: walletRuleCell },
+      { label: '监控分层', sortKey: 'tier', cell: tierCell },
       { label: '最近投注', sortKey: 'bet', cell: lastBetCell },
       { label: '最近确认现金', num: true, sortKey: 'cash', sortTitle: '点击按「最近确认现金」切换升/降序（未知金额自动排在末尾）', cell: cashCell },
       { label: '资金路径', num: true, sortKey: 'hops', cell: (a) => (a.hops ? a.hops + ' 跳' : '—') },
@@ -3045,14 +3241,27 @@
               delMini(a));
           }
           const sleeping = a.tier === 'low' || a.tier === 'dormant';
-          return h('span', { class: 'act-group' },
+          const hasIndepRatio = !!(a.rule && a.rule.ratio !== undefined && a.rule.ratio !== null);
+          const btns = [
+            mini('修改比例', { 'data-ratio-address': a.address }),
+            mini('风控', { 'data-rule-address': a.address }),
+          ];
+          if (hasIndepRatio) {
+            btns.push(mini('恢复全局比例', { 'data-reset-ratio-address': a.address }));
+          }
+          if (a.net_tracking_count > 0 || a.has_open_position) {
+            btns.push(mini('持仓偏差', { 'data-jump-positions': a.address }));
+          }
+          btns.push(
+            mini('历史交易', { 'data-jump-decisions': a.address }),
             mini(a.follow ? '取消跟单' : '跟单', { 'data-address': a.address, 'data-follow': String(!a.follow) }),
             sleeping
               ? mini('唤醒', { 'data-wake-address': a.address, 'data-refresh': 'false' })
               : mini('刷新', { 'data-wake-address': a.address, 'data-refresh': 'true' }),
-            mini('风控', { 'data-rule-address': a.address }),
             mini('屏蔽', { 'data-mute-address': a.address, 'data-mute': 'true' }),
-            delMini(a));
+            delMini(a),
+          );
+          return h('span', { class: 'act-group' }, ...btns);
         },
       },
     ].filter(Boolean), accounts, {
@@ -3230,6 +3439,271 @@
       return false;
     }
   }
+  let ratioWallet = null;
+  let ratioRevision = null;
+  function ratioError(text) {
+    if (!$('ratio-error')) return;
+    $('ratio-error').textContent = text || '';
+    $('ratio-error').hidden = !text;
+  }
+  function currentRatioModalSelection() {
+    const useIndep = $('rm-independent') && $('rm-independent').checked;
+    if (!useIndep) {
+      return { ok: true, clear_ratio: true, ratio: null };
+    }
+    const raw = $('ratio-pct-input') ? $('ratio-pct-input').value : '';
+    const parsed = parseRatioInput(raw, true, '独立跟单比例');
+    if (!parsed.ok) return { ok: false, error: parsed.error };
+    return { ok: true, clear_ratio: false, ratio: parsed.value };
+  }
+  function renderRatioLivePreview() {
+    const box = $('ratio-live-preview');
+    if (!box || !watchView || !ratioWallet) return;
+    const acc = (watchView.accounts || []).find((a) => a.address === ratioWallet);
+    if (!acc) return;
+    const gr = watchView.global_risk || {};
+    const er = acc.effective_rule || {};
+    const useIndep = $('rm-independent') && $('rm-independent').checked;
+    if ($('ratio-input-wrap')) $('ratio-input-wrap').hidden = !useIndep;
+    const curRaw = $('ratio-pct-input') ? $('ratio-pct-input').value.trim().replace(/[%％]+$/, '') : '';
+    for (const btn of document.querySelectorAll('#ratio-dialog [data-ratio-preset]')) {
+      btn.classList.toggle('active', useIndep && curRaw === btn.dataset.ratioPreset);
+    }
+    let effRatioDec = null;
+    let sourceLabel = '';
+    if (useIndep) {
+      const p = parseRatioInput($('ratio-pct-input').value, true, '独立跟单比例');
+      if (!p.ok) {
+        box.replaceChildren(h('p', { class: 'muted small', text: '请输入大于 0% 且不超过 100% 的独立比例以查看实时测算示例。' }));
+        return;
+      }
+      effRatioDec = p.value;
+      sourceLabel = formatRatioPct(effRatioDec) + '（独立比例 · 内部值 ' + effRatioDec + '）';
+    } else if (gr.ratio && Number(gr.ratio) > 0) {
+      effRatioDec = String(gr.ratio);
+      sourceLabel = formatRatioPct(effRatioDec) + '（继承全局默认比例）';
+    } else {
+      const fx = er.global_fixed ?? gr.fixed ?? 0;
+      box.replaceChildren(h('p', { class: 'small', text: '继承全局默认：当前全局为固定金额模式（每单 ' + usd(fx) + '，单笔上限 ' + usd(er.max_order ?? gr.max_order) + '）。如需按比例跟单，请选「使用独立比例」或在总览页切换全局比例模式。' }));
+      return;
+    }
+    const ratioBi = parseDecToBigInt(effRatioDec);
+    const maxOrderStr = er.max_order ?? gr.max_order ?? '0';
+    const maxOrderBi = parseDecToBigInt(maxOrderStr);
+    const scale = 1000000000000000000n;
+    const samples = [100n, 1000n, 10000n].map((shares) => {
+      const idealBi = (shares * scale * ratioBi) / scale;
+      // Reference 0.50 U/share estimate for cap illustration only (exact BigInt).
+      const estCostBi = idealBi / 2n;
+      const capped = maxOrderBi !== null && maxOrderBi > 0n && estCostBi > maxOrderBi;
+      const execBi = capped ? (maxOrderBi * 2n) : idealBi;
+      return {
+        target: shares.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',') + ' 份',
+        ideal: bigIntToTrimmed(idealBi, 2) + ' 份',
+        cap: usd(maxOrderStr),
+        exec: bigIntToTrimmed(execBi, 2) + ' 份' + (capped ? '（受单笔上限约束）' : ''),
+      };
+    });
+    box.replaceChildren(
+      h('div', { class: 'small' }, '实时测算：', h('strong', { text: sourceLabel }), ' · 全局单笔硬上限 ', h('strong', { text: usd(maxOrderStr) }), '（下表按 0.50 U 均价示意，实盘仍严格受余额、最高买价与盘口深度限制）'),
+      h('div', { class: 'ratio-preview-table' }, table([
+        { label: '目标净仓', num: true, cell: (r) => r.target },
+        { label: '我方理想', num: true, cell: (r) => r.ideal },
+        { label: '单笔上限', num: true, cell: (r) => r.cap },
+        { label: '预计可买', num: true, cell: (r) => r.exec },
+      ], samples)),
+    );
+  }
+  function openRatioDialog(addr) {
+    if (!watchView || !editable() || !$('ratio-dialog')) return;
+    const acc = (watchView.accounts || []).find((a) => a.address === addr);
+    if (!acc) return;
+    ratioDialogGen += 1;
+    ratioWallet = addr;
+    ratioRevision = watchView.wallet_rules_revision || null;
+    const gr = watchView.global_risk || {};
+    const ri = acc.ratio_info || {};
+    const cs = checksumAddress(addr) || addr;
+    const hasIndep = !!(acc.rule && acc.rule.ratio !== undefined && acc.rule.ratio !== null);
+    $('ratio-title').textContent = '修改跟单比例 · ' + (acc.name || short(cs));
+    $('ratio-sub').textContent = cs + ' · 当前生效：' + (ri.display_cn || '—') + '（仅改比例，保留该钱包其余独立风控参数）';
+    const globalLbl = gr.ratio && Number(gr.ratio) > 0
+      ? '继承全局默认比例（当前全局 ' + formatRatioPct(gr.ratio) + '）'
+      : '继承全局默认（当前全局固定 ' + usd(gr.fixed || 0) + '）';
+    if ($('rm-global-label')) $('rm-global-label').textContent = globalLbl;
+    $('rm-global').checked = !hasIndep;
+    $('rm-independent').checked = hasIndep;
+    $('ratio-pct-input').value = hasIndep
+      ? decimalToPctInput(acc.rule.ratio)
+      : (gr.ratio && Number(gr.ratio) > 0 ? decimalToPctInput(gr.ratio) : '5');
+    if ($('ratio-eff-mode')) $('ratio-eff-mode').value = 'next_trade';
+    if ($('ratio-reset')) $('ratio-reset').hidden = !hasIndep;
+    ratioError('');
+    $('ratio-save').disabled = false;
+    if ($('ratio-reset')) $('ratio-reset').disabled = false;
+    renderRatioLivePreview();
+    $('ratio-dialog').showModal();
+    if (hasIndep) $('ratio-pct-input').focus();
+  }
+  async function executeWalletRatioChange(wallet, nextRatio, clearRatio, effectiveMode, onErr, opts = {}) {
+    const { closeModalOnDone = false, genCheck = null } = opts;
+    const sGen = sessionGen;
+    const aGen = ++actionGen;
+    const valid = () => sGen === sessionGen && aGen === actionGen && (!genCheck || genCheck());
+    try {
+      const payload = {
+        wallet,
+        clear_ratio: !!clearRatio,
+        effective_mode: effectiveMode || 'next_trade',
+        check: true,
+      };
+      if (!clearRatio && nextRatio !== null && nextRatio !== undefined) payload.ratio = nextRatio;
+      const pv = await api('/api/wallet-ratio', 'POST', payload);
+      if (!valid()) return false;
+      if (pv.unchanged && effectiveMode !== 'reevaluate_now') {
+        onErr('比例未发生变化，无需保存');
+        return false;
+      }
+      const lines = [
+        '钱包：' + (pv.name || short(pv.wallet)) + '（' + (pv.eip55 || pv.wallet) + '）',
+        '跟单比例：' + pv.old_ratio_cn + ' → ' + pv.new_ratio_cn,
+        '计算口径：' + (pv.sizing_mode_cn || '—'),
+        '生效时机：' + (pv.effective_mode_cn || '下一笔合格交易'),
+      ];
+      if (Array.isArray(pv.positions) && pv.positions.length > 0) {
+        lines.push(
+          '当前活跃仓位：目标净持仓 ' + num(pv.total_target_qty, 4) + ' 份 · 我方当前 ' + num(pv.total_our_qty, 4) + ' 份',
+          '理论理想持仓：' + num(pv.total_old_desired_qty, 4) + ' → ' + num(pv.total_new_desired_qty, 4) + ' 份（差额 ' + num(pv.total_possible_delta_shares, 4) + ' 份，估算新增资金 ' + usd(pv.est_added_cash) + '）',
+        );
+      } else {
+        lines.push('当前该钱包无活跃持仓。');
+      }
+      if (pv.has_unresolved_orders) {
+        lines.push('在途订单：待确认 ' + num(pv.pending_orders_count, 0) + ' 笔 · 状态未知 ' + num(pv.unknown_orders_count, 0) + ' 笔（不会撤改旧单）');
+      }
+      for (const w of (pv.risk_warnings || [])) lines.push('注意：' + w);
+      const isReeval = pv.effective_mode === 'reevaluate_now';
+      const title = clearRatio
+        ? '确认恢复全局默认比例？'
+        : (isReeval ? '确认修改比例并立即重新评估快照？' : '确认修改单钱包跟单比例？');
+      const ok = await confirmed({
+        title,
+        text: lines.join('\n') + '\n\n保存后绝不会自动买入或卖出已有持仓，Telegram 会收到通知。',
+        ok: clearRatio ? '确认恢复全局' : (isReeval ? '确认修改并重评快照' : '确认修改比例'),
+        danger: !!(watchView && watchView.live) && (pv.raised || isReeval),
+      });
+      if (!ok || !valid()) return false;
+      const commitPayload = {
+        wallet,
+        clear_ratio: !!clearRatio,
+        effective_mode: effectiveMode || 'next_trade',
+        check: false,
+        revision: pv.revision || ratioRevision || (watchView && watchView.wallet_rules_revision) || '',
+      };
+      if (!clearRatio && nextRatio !== null && nextRatio !== undefined) commitPayload.ratio = nextRatio;
+      const view = await api('/api/wallet-ratio', 'POST', commitPayload);
+      if (sGen !== sessionGen) return false;
+      controlGen += 1;
+      drawn.delete('watch');
+      if (tab === 'watch') renderWatch(view);
+      if (closeModalOnDone && $('ratio-dialog') && $('ratio-dialog').open) {
+        $('ratio-dialog').close();
+        ratioWallet = null;
+        ratioRevision = null;
+      }
+      flash(view.summary || (clearRatio ? '已恢复该钱包为全局默认比例' : '单钱包跟单比例已保存'), 'ok');
+      refresh();
+      return true;
+    } catch (err) {
+      if (err instanceof AuthError) {
+        logout('令牌已失效，请重新输入');
+        return false;
+      }
+      if (valid()) {
+        onErr(err.message || '修改失败');
+        if (err.message && err.message.includes('其他窗口或设备修改')) refresh();
+      }
+      return false;
+    }
+  }
+  if ($('rm-global')) $('rm-global').addEventListener('change', () => { ratioError(''); renderRatioLivePreview(); });
+  if ($('rm-independent')) {
+    $('rm-independent').addEventListener('change', () => {
+      ratioError('');
+      renderRatioLivePreview();
+      if ($('ratio-pct-input')) $('ratio-pct-input').focus();
+    });
+  }
+  if ($('ratio-pct-input')) {
+    $('ratio-pct-input').addEventListener('input', () => {
+      if ($('rm-independent')) $('rm-independent').checked = true;
+      ratioError('');
+      renderRatioLivePreview();
+    });
+  }
+  for (const btn of document.querySelectorAll('#ratio-dialog [data-ratio-preset]')) {
+    btn.addEventListener('click', () => {
+      if ($('rm-independent')) $('rm-independent').checked = true;
+      if ($('ratio-pct-input')) $('ratio-pct-input').value = btn.dataset.ratioPreset;
+      ratioError('');
+      renderRatioLivePreview();
+    });
+  }
+  if ($('ratio-cancel')) {
+    $('ratio-cancel').addEventListener('click', () => {
+      ratioDialogGen += 1;
+      ratioWallet = null;
+      ratioRevision = null;
+      $('ratio-dialog').close();
+    });
+  }
+  if ($('ratio-reset')) {
+    $('ratio-reset').addEventListener('click', async () => {
+      if (!ratioWallet) return;
+      const gen = ratioDialogGen;
+      const w = ratioWallet;
+      $('ratio-save').disabled = true;
+      $('ratio-reset').disabled = true;
+      ratioError('');
+      try {
+        await executeWalletRatioChange(w, null, true, 'next_trade', ratioError, {
+          closeModalOnDone: true,
+          genCheck: () => gen === ratioDialogGen,
+        });
+      } finally {
+        if (gen === ratioDialogGen) {
+          $('ratio-save').disabled = false;
+          $('ratio-reset').disabled = false;
+        }
+      }
+    });
+  }
+  if ($('ratio-form')) {
+    $('ratio-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (!ratioWallet) return;
+      const sel = currentRatioModalSelection();
+      if (!sel.ok) return ratioError(sel.error);
+      const effMode = $('ratio-eff-mode') ? $('ratio-eff-mode').value : 'next_trade';
+      const gen = ratioDialogGen;
+      const w = ratioWallet;
+      $('ratio-save').disabled = true;
+      if ($('ratio-reset')) $('ratio-reset').disabled = true;
+      ratioError('');
+      try {
+        await executeWalletRatioChange(w, sel.ratio, sel.clear_ratio, effMode, ratioError, {
+          closeModalOnDone: true,
+          genCheck: () => gen === ratioDialogGen,
+        });
+      } finally {
+        if (gen === ratioDialogGen) {
+          $('ratio-save').disabled = false;
+          if ($('ratio-reset')) $('ratio-reset').disabled = false;
+        }
+      }
+    });
+  }
+
   let ruleWallet = null;
   let ruleRevision = null;
   function ruleError(text) {
@@ -3245,7 +3719,7 @@
     ruleRevision = watchView.wallet_rules_revision || null;
     const r = acc.rule || {};
     $('rule-title').textContent = '单钱包风控 · ' + (acc.name || short(addr));
-    $('rule-sub').textContent = addr + '（留空项沿用全局风控；立即从下一笔决策生效）';
+    $('rule-sub').textContent = (checksumAddress(addr) || addr) + '（留空项沿用全局风控；立即从下一笔决策生效）';
     $('wr-ratio').value = r.ratio !== undefined && r.ratio !== null ? String(r.ratio) : '';
     if ($('wr-sizing-mode')) $('wr-sizing-mode').value = r.sizingMode || '';
     if ($('wr-catchup-enabled')) {
@@ -3256,8 +3730,11 @@
     }
     $('wr-fixed').value = r.fixed !== undefined && r.fixed !== null ? String(r.fixed) : '';
     $('wr-max-order').value = r.maxOrder !== undefined && r.maxOrder !== null ? String(r.maxOrder) : '';
+    if ($('wr-max-balance-pct')) $('wr-max-balance-pct').value = r.maxBalancePct !== undefined && r.maxBalancePct !== null ? String(r.maxBalancePct) : '';
     $('wr-max-market').value = r.maxMarket !== undefined && r.maxMarket !== null ? String(r.maxMarket) : '';
+    if ($('wr-max-open-cost')) $('wr-max-open-cost').value = r.maxOpenCost !== undefined && r.maxOpenCost !== null ? String(r.maxOpenCost) : '';
     $('wr-chase').value = r.chase !== undefined && r.chase !== null ? String(r.chase) : '';
+    if ($('wr-max-chase-pct')) $('wr-max-chase-pct').value = r.maxChasePct !== undefined && r.maxChasePct !== null ? String(r.maxChasePct) : '';
     $('wr-max-price').value = r.maxPrice !== undefined && r.maxPrice !== null ? String(r.maxPrice) : '';
     $('wr-daily-loss').value = r.dailyLoss !== undefined && r.dailyLoss !== null ? String(r.dailyLoss) : '';
     $('wr-loss-streak').value = r.lossStreak !== undefined && r.lossStreak !== null ? String(r.lossStreak) : '';
@@ -3265,6 +3742,8 @@
     $('wr-follow-sell').value = r.followSell === true ? 'true' : (r.followSell === false ? 'false' : '');
     $('wr-allow-reversal').value = r.allowReversal === true ? 'true' : (r.allowReversal === false ? 'false' : '');
     $('wr-max-adds').value = r.maxAdds !== undefined && r.maxAdds !== null ? String(r.maxAdds) : '';
+    if ($('wr-add-max-order')) $('wr-add-max-order').value = r.addMaxOrder !== undefined && r.addMaxOrder !== null ? String(r.addMaxOrder) : '';
+    if ($('wr-add-min-interval')) $('wr-add-min-interval').value = r.addMinIntervalMs !== undefined && r.addMinIntervalMs !== null ? String(r.addMinIntervalMs) : '';
     ruleError('');
     $('rule-save').disabled = false;
     $('rule-clear').disabled = false;
@@ -3332,24 +3811,50 @@
     e.preventDefault();
     const rule = {};
     const bad = [];
+    for (const [id, key, label] of [
+      ['wr-ratio', 'ratio', '跟单比例'],
+      ['wr-max-balance-pct', 'maxBalancePct', '单笔余额占比上限'],
+      ['wr-max-chase-pct', 'maxChasePct', '相对追价上限'],
+    ]) {
+      const el = $(id);
+      if (!el) continue;
+      const t = el.value.trim();
+      if (!t) continue;
+      const p = parseRatioInput(t, false, label);
+      if (!p.ok) return ruleError(p.error);
+      rule[key] = p.value;
+    }
     for (const [id, key, label, isCount] of [
-      ['wr-ratio', 'ratio', '跟单比例', false],
       ['wr-fixed', 'fixed', '每单金额', false],
       ['wr-max-order', 'maxOrder', '单笔上限', false],
       ['wr-max-market', 'maxMarket', '单场累计上限', false],
+      ['wr-max-open-cost', 'maxOpenCost', '最大持仓成本', false],
       ['wr-chase', 'chase', '允许追价', false],
       ['wr-max-price', 'maxPrice', '最高买价', false],
       ['wr-daily-loss', 'dailyLoss', '日亏损上限', false],
+      ['wr-add-max-order', 'addMaxOrder', '单次加仓上限', false],
       ['wr-loss-streak', 'lossStreak', '连亏冷却期数', true],
       ['wr-cooldown-mins', 'cooldownMins', '冷却时长', true],
       ['wr-max-adds', 'maxAdds', '同向加仓上限', true],
     ]) {
-      const t = $(id).value.trim();
+      const el = $(id);
+      if (!el) continue;
+      const t = el.value.trim();
       if (!t) continue;
       if (!(isCount ? COUNT : AMOUNT).test(t)) {
         bad.push(label);
       } else {
         rule[key] = isCount ? Number(t) : norm(t);
+      }
+    }
+    if ($('wr-add-min-interval')) {
+      const mit = $('wr-add-min-interval').value.trim();
+      if (mit) {
+        if (!/^\d{1,6}$/.test(mit) || Number(mit) > 300000) {
+          bad.push('加仓最小间隔（0–300000 毫秒）');
+        } else {
+          rule.addMinIntervalMs = Number(mit);
+        }
       }
     }
     if (rule.maxAdds !== undefined && rule.maxAdds > 10) {
@@ -3374,7 +3879,7 @@
       return ruleError('单钱包不能同时设置固定金额和跟单比例，请二选一');
     }
     if (rule.fixed !== undefined && rule.sizingMode === 'target_net_position') {
-      return ruleError('单钱包设置为「按目标实时净持仓比例」时不能同时填固定金额，请改填跟单比例（如 0.05）');
+      return ruleError('单钱包设置为「按目标实时净持仓比例」时不能同时填固定金额，请改填跟单比例（如 5% 或 0.05）');
     }
     const nextRule = Object.keys(rule).length ? rule : null;
     // BUG 26: Require explicit confirmation before saving high-risk per-wallet rule changes
@@ -3411,21 +3916,25 @@
     raisedNum('fixed', '每单固定金额', ' U');
     raisedNum('ratio', '跟单比例', '');
     raisedNum('maxOrder', '单笔上限', ' U');
+    raisedNum('maxBalancePct', '单笔余额占比上限', '');
     raisedNum('maxMarket', '单场累计上限', ' U');
+    raisedNum('maxOpenCost', '最大持仓成本', ' U');
+    raisedNum('addMaxOrder', '单次加仓上限', ' U');
     raisedNum('dailyLoss', '单钱包日亏损上限', ' U');
     raisedNum('maxPrice', '最高买价', '');
     raisedNum('chase', '允许追价', '');
+    raisedNum('maxChasePct', '相对追价上限', '');
     if (risks.length) {
       const gen = ruleDialogGen;
       const sGen = sessionGen;
       const whoLabel = acc ? (acc.name || short(ruleWallet)) : short(ruleWallet);
-      const posLine = acc && acc.has_position
-        ? '注意：该钱包当前存在未平仓策略持仓，规则保存后将立即影响后续决策！'
+      const posLine = acc && acc.has_open_position
+        ? '注意：该钱包当前存在未平仓策略持仓，规则保存后将从下一笔合格交易起生效（绝不自动买卖已有持仓）！'
         : '该钱包当前无未平仓策略持仓。';
       const ok = await confirmed({
         title: (watchView && watchView.live ? '确认实盘单钱包高风险修改？' : '确认单钱包风控修改？'),
         text: [
-          '目标账号：' + whoLabel + '（' + ruleWallet + '）',
+          '目标账号：' + whoLabel + '（' + (checksumAddress(ruleWallet) || ruleWallet) + '）',
           posLine,
           '',
           '本次将生效的风险改动：',
@@ -3766,6 +4275,36 @@
       if (b.classList.contains('th-sort')) return;
       if (b.dataset.import) {
         prefillImport(b.dataset.import);
+        return;
+      }
+      if (b.dataset.ratioAddress) {
+        openRatioDialog(b.dataset.ratioAddress);
+        return;
+      }
+      if (b.dataset.resetRatioAddress) {
+        if (!editable()) return;
+        b.disabled = true;
+        try {
+          await executeWalletRatioChange(
+            b.dataset.resetRatioAddress,
+            null,
+            true,
+            'next_trade',
+            (text) => flash(text, 'bad'),
+          );
+        } finally {
+          b.disabled = false;
+        }
+        return;
+      }
+      if (b.dataset.jumpPositions) {
+        select('positions', false);
+        return;
+      }
+      if (b.dataset.jumpDecisions) {
+        if ($('d-search')) $('d-search').value = b.dataset.jumpDecisions;
+        select('decisions', false);
+        drawDecisions();
         return;
       }
       if (b.dataset.ruleAddress) {
@@ -4543,6 +5082,7 @@
     controlGen += 1;
     confirmGen += 1;
     ruleDialogGen += 1;
+    ratioDialogGen += 1;
     for (const c of [...inFlight]) {
       try { c.abort(); } catch (_) {}
     }
@@ -4567,7 +5107,10 @@
     cancelPendingConfirm();
     ruleWallet = null;
     ruleRevision = null;
+    ratioWallet = null;
+    ratioRevision = null;
     if ($('rule-dialog').open) $('rule-dialog').close();
+    if ($('ratio-dialog') && $('ratio-dialog').open) $('ratio-dialog').close();
     if ($('decision-dialog') && $('decision-dialog').open) $('decision-dialog').close();
     if ($('deleted-dialog') && $('deleted-dialog').open) $('deleted-dialog').close();
     watchView = null;

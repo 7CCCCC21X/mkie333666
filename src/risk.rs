@@ -12,7 +12,7 @@ use crate::{
     orders::Portfolio,
     units::{Amount, ONE, ZERO, beijing_day, clock, short},
 };
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -63,6 +63,8 @@ pub const DEFAULT_MIN_FILL_RATIO: Amount = Amount(95 * ONE.0 / 100);
 const MIN_ALLOWED_FILL_RATIO: Amount = Amount(10 * ONE.0 / 100);
 /// Maximum permitted same-direction add-ons per wallet per market leg (0 = disabled).
 pub const MOST_ADDS: u32 = 10;
+/// Maximum permitted minimum add-on interval in milliseconds (5 minutes).
+const MOST_ADD_INTERVAL_MS: u32 = 300_000;
 /// The alert kind of every change.
 pub const CHANGED: &str = "风控已修改";
 
@@ -329,9 +331,15 @@ pub struct WalletRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_order: Option<Amount>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_balance_pct: Option<Amount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_market: Option<Amount>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_open_cost: Option<Amount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chase: Option<Amount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_chase_pct: Option<Amount>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_price: Option<Amount>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -347,6 +355,10 @@ pub struct WalletRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_adds: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub add_max_order: Option<Amount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub add_min_interval_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catchup_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub small_fill_accumulate: Option<bool>,
@@ -357,8 +369,11 @@ impl WalletRule {
             && self.ratio.is_none()
             && self.sizing_mode.is_none()
             && self.max_order.is_none()
+            && self.max_balance_pct.is_none()
             && self.max_market.is_none()
+            && self.max_open_cost.is_none()
             && self.chase.is_none()
+            && self.max_chase_pct.is_none()
             && self.max_price.is_none()
             && self.daily_loss.is_none()
             && self.loss_streak.is_none()
@@ -366,6 +381,8 @@ impl WalletRule {
             && self.follow_sell.is_none()
             && self.allow_reversal.is_none()
             && self.max_adds.is_none()
+            && self.add_max_order.is_none()
+            && self.add_min_interval_ms.is_none()
             && self.catchup_enabled.is_none()
             && self.small_fill_accumulate.is_none()
     }
@@ -383,20 +400,35 @@ impl WalletRule {
         {
             p.push(format!("单钱包每单金额必须在 0 到 {MOST} U 之间"));
         }
-        if let Some(v) = self.ratio
-            && (v == ZERO || v > ONE)
-        {
-            p.push("单钱包跟单比例必须在 0 到 1 之间（例如 0.1 表示 10%）".into());
+        if let Some(v) = self.ratio {
+            if v == ZERO {
+                p.push(
+                    "单钱包跟单比例不能为 0（不会自动切回固定金额）；如需恢复全局比例请选「恢复全局」，如需停止跟随请暂停或取消跟单"
+                        .into(),
+                );
+            } else if v > ONE {
+                p.push("单钱包跟单比例必须在 0 到 1 之间（例如 0.05 表示 5%）".into());
+            }
         }
         if let Some(v) = self.max_order
             && (v == ZERO || v > most)
         {
             p.push(format!("单钱包单笔上限必须在 0 到 {MOST} U 之间"));
         }
+        if let Some(v) = self.max_balance_pct
+            && (v == ZERO || v > ONE)
+        {
+            p.push("单钱包单笔余额占比上限必须在 0 到 1 之间（例如 0.1 表示 10%）".into());
+        }
         if let Some(v) = self.max_market
             && (v == ZERO || v > most)
         {
             p.push(format!("单钱包单场累计上限必须在 0 到 {MOST} U 之间"));
+        }
+        if let Some(v) = self.max_open_cost
+            && (v == ZERO || v > most)
+        {
+            p.push(format!("单钱包最大持仓成本必须在 0 到 {MOST} U 之间"));
         }
         if let (Some(mo), Some(mm)) = (self.max_order, self.max_market)
             && mo > mm
@@ -412,6 +444,11 @@ impl WalletRule {
             && v > ONE
         {
             p.push("单钱包允许追价必须在 0 到 1 之间（例如 0.01）".into());
+        }
+        if let Some(v) = self.max_chase_pct
+            && (v == ZERO || v > ONE)
+        {
+            p.push("单钱包相对追价上限必须在 0 到 1 之间（例如 0.05 表示 5%）".into());
         }
         if let Some(v) = self.max_price
             && (v == ZERO || v > ONE)
@@ -440,6 +477,23 @@ impl WalletRule {
         {
             p.push(format!("单钱包同向加仓次数上限最多 {MOST_ADDS} 次"));
         }
+        if let Some(v) = self.add_max_order
+            && (v == ZERO || v > most)
+        {
+            p.push(format!("单钱包单次加仓上限必须在 0 到 {MOST} U 之间"));
+        }
+        if let (Some(ao), Some(mo)) = (self.add_max_order, self.max_order)
+            && ao > mo
+        {
+            p.push("单钱包单次加仓上限不能超过单钱包单笔上限".into());
+        }
+        if let Some(v) = self.add_min_interval_ms
+            && v > MOST_ADD_INTERVAL_MS
+        {
+            p.push(format!(
+                "单钱包加仓最小间隔最多 {MOST_ADD_INTERVAL_MS} 毫秒"
+            ));
+        }
         p
     }
     pub fn describe(&self) -> String {
@@ -459,11 +513,20 @@ impl WalletRule {
         if let Some(v) = self.max_order {
             parts.push(format!("单笔上限 {} U", short(v)));
         }
+        if let Some(v) = self.max_balance_pct {
+            parts.push(format!("余额占比上限 {}", format_pct(v)));
+        }
         if let Some(v) = self.max_market {
             parts.push(format!("单场上限 {} U", short(v)));
         }
+        if let Some(v) = self.max_open_cost {
+            parts.push(format!("最大持仓成本 {} U", short(v)));
+        }
         if let Some(v) = self.chase {
             parts.push(format!("追价 +{v}"));
+        }
+        if let Some(v) = self.max_chase_pct {
+            parts.push(format!("相对追价 ≤ {}", format_pct(v)));
         }
         if let Some(v) = self.max_price {
             parts.push(format!("最高买价 {v}"));
@@ -494,6 +557,12 @@ impl WalletRule {
                 format!("最多同向加仓 {v} 次")
             });
         }
+        if let Some(v) = self.add_max_order {
+            parts.push(format!("单次加仓上限 {} U", short(v)));
+        }
+        if let Some(v) = self.add_min_interval_ms {
+            parts.push(format!("加仓间隔 ≥ {v}ms"));
+        }
         if let Some(v) = self.catchup_enabled {
             parts.push(
                 if v {
@@ -519,6 +588,42 @@ impl WalletRule {
         } else {
             parts.join("，")
         }
+    }
+}
+
+/// Resolved effective copy ratio and source for one wallet under global `Risk` + optional `WalletRule`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffectiveRatioInfo {
+    pub global_ratio: Amount,
+    pub wallet_ratio: Option<Amount>,
+    pub effective_ratio: Option<Amount>,
+    pub ratio_source: &'static str,
+    pub ratio_source_cn: &'static str,
+    pub sizing_mode: SizingMode,
+    pub fixed_amount: Option<Amount>,
+}
+impl EffectiveRatioInfo {
+    pub fn display_cn(&self) -> String {
+        if let Some(r) = self.effective_ratio {
+            format!("{}（{}）", format_pct(r), self.ratio_source_cn)
+        } else if let Some(f) = self.fixed_amount {
+            format!("固定 {} U（{}）", short(f), self.ratio_source_cn)
+        } else {
+            "未设置".into()
+        }
+    }
+    pub fn json(&self) -> serde_json::Value {
+        json!({
+            "global_ratio": self.global_ratio,
+            "wallet_ratio": self.wallet_ratio,
+            "effective_ratio": self.effective_ratio,
+            "ratio_source": self.ratio_source,
+            "ratio_source_cn": self.ratio_source_cn,
+            "sizing_mode": self.sizing_mode.as_str(),
+            "sizing_mode_cn": self.sizing_mode.cn(),
+            "fixed_amount": self.fixed_amount,
+            "display": self.display_cn(),
+        })
     }
 }
 
@@ -661,6 +766,24 @@ impl Risk {
         let base = wallet_chase.map_or(cfg.chase, |wc| wc.min(cfg.chase));
         if self.max_chase_pct > ZERO {
             Ok(base.min(vwap.cost(self.max_chase_pct)?))
+        } else {
+            Ok(base)
+        }
+    }
+    /// Effective price chase for one wallet, honoring both per-wallet absolute `chase`
+    /// and per-wallet relative `max_chase_pct` while never loosening global limits.
+    pub fn effective_chase_for_rule(
+        &self,
+        cfg: &Config,
+        vwap: Amount,
+        rule: Option<&WalletRule>,
+    ) -> Result<Amount> {
+        let base = rule
+            .and_then(|r| r.chase)
+            .map_or(cfg.chase, |wc| wc.min(cfg.chase));
+        let eff_pct = self.effective_max_chase_pct_for(rule);
+        if eff_pct > ZERO {
+            Ok(base.min(vwap.cost(eff_pct)?))
         } else {
             Ok(base)
         }
@@ -832,11 +955,101 @@ impl Risk {
             }
         };
         let mut capped = raw_budget.min(eff_max_order);
-        if self.max_balance_pct > ZERO {
-            let bal_cap = available_cash.cost(self.max_balance_pct)?;
+        let eff_bal_pct = self.effective_max_balance_pct_for(rule);
+        if eff_bal_pct > ZERO {
+            let bal_cap = available_cash.cost(eff_bal_pct)?;
             capped = capped.min(bal_cap);
         }
         Ok((capped, share_cap, label))
+    }
+    /// Effective per-wallet single-order balance percentage cap (strictly tightens global cap).
+    pub fn effective_max_balance_pct_for(&self, rule: Option<&WalletRule>) -> Amount {
+        match (
+            self.max_balance_pct > ZERO,
+            rule.and_then(|r| r.max_balance_pct).filter(|&v| v > ZERO),
+        ) {
+            (true, Some(w)) => self.max_balance_pct.min(w),
+            (true, None) => self.max_balance_pct,
+            (false, Some(w)) => w,
+            (false, None) => ZERO,
+        }
+    }
+    /// Effective per-wallet relative chase cap (strictly tightens global cap).
+    pub fn effective_max_chase_pct_for(&self, rule: Option<&WalletRule>) -> Amount {
+        match (
+            self.max_chase_pct > ZERO,
+            rule.and_then(|r| r.max_chase_pct).filter(|&v| v > ZERO),
+        ) {
+            (true, Some(w)) => self.max_chase_pct.min(w),
+            (true, None) => self.max_chase_pct,
+            (false, Some(w)) => w,
+            (false, None) => ZERO,
+        }
+    }
+    /// Effective per-wallet single add-on order cap (strictly tightens global cap).
+    pub fn effective_add_max_order_for(&self, rule: Option<&WalletRule>) -> Amount {
+        match (
+            self.add_max_order > ZERO,
+            rule.and_then(|r| r.add_max_order).filter(|&v| v > ZERO),
+        ) {
+            (true, Some(w)) => self.add_max_order.min(w),
+            (true, None) => self.add_max_order,
+            (false, Some(w)) => w,
+            (false, None) => ZERO,
+        }
+    }
+    /// Effective per-wallet minimum add-on interval in ms (larger interval is stricter).
+    pub fn effective_add_min_interval_ms_for(&self, rule: Option<&WalletRule>) -> u32 {
+        rule.and_then(|r| r.add_min_interval_ms)
+            .map_or(self.add_min_interval_ms, |w| {
+                self.add_min_interval_ms.max(w)
+            })
+    }
+    /// Resolves effective copy ratio, sizing mode, and explicit source (`independent` / `global` / `fixed_*`).
+    pub fn effective_ratio_info(&self, rule: Option<&WalletRule>) -> EffectiveRatioInfo {
+        let mode = rule.and_then(|r| r.sizing_mode).unwrap_or(self.sizing_mode);
+        if let Some(w_ratio) = rule.and_then(|r| r.ratio).filter(|&v| v > ZERO) {
+            return EffectiveRatioInfo {
+                global_ratio: self.ratio,
+                wallet_ratio: Some(w_ratio),
+                effective_ratio: Some(w_ratio),
+                ratio_source: "independent",
+                ratio_source_cn: "独立",
+                sizing_mode: mode,
+                fixed_amount: None,
+            };
+        }
+        if let Some(w_fixed) = rule.and_then(|r| r.fixed).filter(|&v| v > ZERO) {
+            return EffectiveRatioInfo {
+                global_ratio: self.ratio,
+                wallet_ratio: None,
+                effective_ratio: None,
+                ratio_source: "fixed_wallet",
+                ratio_source_cn: "单钱包固定",
+                sizing_mode: mode,
+                fixed_amount: Some(w_fixed),
+            };
+        }
+        if self.ratio > ZERO {
+            return EffectiveRatioInfo {
+                global_ratio: self.ratio,
+                wallet_ratio: None,
+                effective_ratio: Some(self.ratio),
+                ratio_source: "global",
+                ratio_source_cn: "全局",
+                sizing_mode: mode,
+                fixed_amount: None,
+            };
+        }
+        EffectiveRatioInfo {
+            global_ratio: ZERO,
+            wallet_ratio: None,
+            effective_ratio: None,
+            ratio_source: "fixed_global",
+            ratio_source_cn: "全局固定",
+            sizing_mode: mode,
+            fixed_amount: Some(self.fixed.min(self.max_order)),
+        }
     }
     /// The largest entry these limits can make (global default, without per-wallet rules).
     pub fn largest(&self) -> Amount {
@@ -877,8 +1090,9 @@ impl Risk {
             self.fixed
         };
         let mut out = raw.min(eff_max);
-        if self.max_balance_pct > ZERO
-            && let Ok(bal_cap) = available_cash.cost(self.max_balance_pct)
+        let eff_bal_pct = self.effective_max_balance_pct_for(rule);
+        if eff_bal_pct > ZERO
+            && let Ok(bal_cap) = available_cash.cost(eff_bal_pct)
         {
             out = out.min(bal_cap);
         }
@@ -2003,10 +2217,8 @@ pub fn set_wallet_rule(
     rule: Option<WalletRule>,
     time: i64,
 ) -> Result<String> {
-    let addr = wallet.trim().to_ascii_lowercase();
-    if addr.len() != 42 || !addr.starts_with("0x") {
-        bail!(Refused("钱包地址格式不正确".into()));
-    }
+    let addr = crate::units::address(wallet)
+        .map_err(|_| anyhow::Error::new(Refused("钱包地址格式不正确".into())))?;
     let mut all = wallet_rules(c)?;
     let risk_in_force = db::get::<Risk>(c, IN_FORCE)?;
     let prev_net = risk_in_force
@@ -2048,6 +2260,393 @@ pub fn set_wallet_rule(
     db::audit(c, "wallet_rule", json!({"wallet": addr, "desc": desc}))?;
     db::emit(c, &alert_id(c), CHANGED, time, &msg)?;
     Ok(msg)
+}
+
+fn build_updated_rule_for_ratio(
+    existing: Option<&WalletRule>,
+    next_ratio: Option<Amount>,
+) -> Result<Option<WalletRule>> {
+    let mut r = existing.cloned().unwrap_or_default();
+    match next_ratio {
+        Some(v) => {
+            if v == ZERO {
+                bail!(Refused(
+                    "单钱包跟单比例不能为 0（不会自动切回固定金额）；如需恢复全局比例请选「恢复全局」，如需停止跟随请暂停或取消跟单"
+                        .into()
+                ));
+            }
+            if v > ONE {
+                bail!(Refused(
+                    "单钱包跟单比例必须在 0 到 1 之间（例如 5% / 0.05）".into()
+                ));
+            }
+            r.ratio = Some(v);
+            r.fixed = None;
+            let probs = r.problems();
+            if !probs.is_empty() {
+                bail!(Refused(probs.join("；")));
+            }
+            Ok(Some(r))
+        }
+        None => {
+            // Clear ONLY the independent ratio field; preserve all other independent risk overrides.
+            r.ratio = None;
+            if r.is_empty() { Ok(None) } else { Ok(Some(r)) }
+        }
+    }
+}
+
+/// Read-only impact preview for modifying or resetting one wallet's independent copy ratio.
+/// Surfaces wallet identity, old/new effective ratio & source, active target/our positions,
+/// theoretical before/after holdings, possible share/cash delta, pending/unknown orders,
+/// and explicit risk warnings. NEVER places orders or mutates state.
+pub fn preview_wallet_ratio_change(
+    c: &Connection,
+    cfg: &Config,
+    wallet: &str,
+    next_ratio: Option<Amount>,
+    effective_mode: &str,
+    time: i64,
+) -> Result<serde_json::Value> {
+    let eff_mode = match effective_mode.trim() {
+        "" | "next_trade" => "next_trade",
+        "reevaluate_now" => "reevaluate_now",
+        other => bail!(Refused(format!(
+            "不支持的生效方式：{other}（仅支持 next_trade 或 reevaluate_now）"
+        ))),
+    };
+    let addr = crate::units::address(wallet)
+        .map_err(|_| anyhow::Error::new(Refused("钱包地址格式不正确".into())))?;
+    let risk = Risk::load(c, cfg)?;
+    let all = wallet_rules(c)?;
+    let revision = wallet_rules_hash(&all)?;
+    let old_rule = all.get(&addr);
+    let next_rule = build_updated_rule_for_ratio(old_rule, next_ratio)?;
+    let old_info = risk.effective_ratio_info(old_rule);
+    let new_info = risk.effective_ratio_info(next_rule.as_ref());
+    let who = crate::monitor::display_name(c, &addr)?;
+    let eip55 = crate::units::checksum_address(&addr).unwrap_or_else(|_| addr.clone());
+    let eff_max_order = next_rule
+        .as_ref()
+        .and_then(|r| r.max_order)
+        .map_or(risk.max_order, |v| v.min(risk.max_order));
+    let eff_max_market = next_rule
+        .as_ref()
+        .and_then(|r| r.max_market)
+        .map_or(risk.max_market, |v| v.min(risk.max_market));
+    let has_other_overrides = next_rule.as_ref().is_some_and(|r| {
+        let mut without_ratio = r.clone();
+        without_ratio.ratio = None;
+        !without_ratio.is_empty()
+    });
+
+    // Scan active unsettled target holdings and our open strategy positions for this wallet.
+    let portfolio = Portfolio::load(c, cfg, time)?;
+    let mut active_markets: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut t_q = c.prepare("SELECT key FROM kv WHERE key>'target:' AND key<'target;'")?;
+    for row in t_q.query_map([], |r| r.get::<_, String>(0))? {
+        let key = row?;
+        if let Some(rest) = key.strip_prefix("target:")
+            && let Some((mkt, w)) = rest.split_once(':')
+            && w.eq_ignore_ascii_case(&addr)
+            && db::get::<crate::protocol::Direction>(c, &format!("winner:{mkt}"))?.is_none()
+        {
+            active_markets.insert(mkt.to_owned());
+        }
+    }
+    for (pk, pos) in &portfolio.positions {
+        if pos.leader.eq_ignore_ascii_case(&addr) && pos.qty >= crate::protocol::MIN_SHARES {
+            let mkt = crate::orders::pos_market(pk);
+            if db::get::<crate::protocol::Direction>(c, &format!("winner:{mkt}"))?.is_none() {
+                active_markets.insert(mkt.to_owned());
+            }
+        }
+    }
+
+    let mut positions_out = Vec::new();
+    let mut total_target = ZERO;
+    let mut total_our = ZERO;
+    let mut total_old_desired = ZERO;
+    let mut total_new_desired = ZERO;
+    let mut total_delta_shares = ZERO;
+    let mut total_est_cash = ZERO;
+    let half_u = Amount(ONE.0 / 2);
+
+    for mkt in &active_markets {
+        let open_pos = portfolio.find_open_for(mkt, &addr).map(|(_, p)| p);
+        for dir in [crate::protocol::Direction::U, crate::protocol::Direction::D] {
+            let t_qty = crate::engine::Engine::target_qty(c, mkt, &addr, dir)?.unwrap_or(ZERO);
+            let h_qty = open_pos.filter(|p| p.dir == dir).map_or(ZERO, |p| p.qty);
+            if t_qty < crate::protocol::MIN_SHARES && h_qty < crate::protocol::MIN_SHARES {
+                continue;
+            }
+            let old_des = match old_info.effective_ratio {
+                Some(r) => crate::net_pos::desired_net_shares(t_qty, r)?,
+                None => ZERO,
+            };
+            let new_des = match new_info.effective_ratio {
+                Some(r) => crate::net_pos::desired_net_shares(t_qty, r)?,
+                None => ZERO,
+            };
+            let delta_vs_our = new_des.saturating_sub(h_qty);
+            let delta_vs_old = new_des.saturating_sub(old_des);
+            let ref_price = open_pos
+                .filter(|p| p.dir == dir && p.qty > ZERO && p.basis > ZERO)
+                .and_then(|p| p.basis.ratio(ONE, p.qty).ok())
+                .filter(|&p| p > ZERO && p <= ONE)
+                .unwrap_or(half_u);
+            let est_cash = delta_vs_our.cost(ref_price)?.min(eff_max_order);
+            total_target = total_target.plus(t_qty)?;
+            total_our = total_our.plus(h_qty)?;
+            total_old_desired = total_old_desired.plus(old_des)?;
+            total_new_desired = total_new_desired.plus(new_des)?;
+            total_delta_shares = total_delta_shares.plus(delta_vs_our)?;
+            total_est_cash = total_est_cash.plus(est_cash)?;
+            positions_out.push(json!({
+                "market": mkt,
+                "dir": dir,
+                "target_qty": t_qty,
+                "our_qty": h_qty,
+                "old_desired_qty": old_des,
+                "new_desired_qty": new_des,
+                "delta_vs_our": delta_vs_our,
+                "delta_vs_old": delta_vs_old,
+                "ref_price": ref_price,
+                "est_added_cash": est_cash,
+            }));
+        }
+    }
+
+    // Count pending and unknown intents belonging to this wallet (Scenario 115).
+    let mut pending_orders = 0u64;
+    let mut unknown_orders = 0u64;
+    let mut iq =
+        c.prepare("SELECT status, data FROM intents WHERE UPPER(status) IN ('PENDING','UNKNOWN')")?;
+    for row in iq.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (st, raw) = row?;
+        if let Ok(intent) = serde_json::from_str::<crate::orders::Intent>(&raw)
+            && intent.leader.eq_ignore_ascii_case(&addr)
+        {
+            if st.eq_ignore_ascii_case("unknown") {
+                unknown_orders += 1;
+            } else {
+                pending_orders += 1;
+            }
+        }
+    }
+
+    let raised = match (old_info.effective_ratio, new_info.effective_ratio) {
+        (Some(o), Some(n)) => n > o,
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    let unchanged = old_rule.and_then(|r| r.ratio) == next_rule.as_ref().and_then(|r| r.ratio)
+        && old_rule.and_then(|r| r.fixed) == next_rule.as_ref().and_then(|r| r.fixed);
+
+    let mut warnings = Vec::new();
+    if raised {
+        warnings.push(format!(
+            "跟单比例提高（{} → {}）：后续合格买入的目标份额与单次风险占用将上升。",
+            old_info.display_cn(),
+            new_info.display_cn()
+        ));
+    }
+    if unknown_orders > 0 || pending_orders > 0 {
+        warnings.push(format!(
+            "该钱包当前存在 {pending_orders} 笔待确认订单、{unknown_orders} 笔未知状态订单；修改比例不会撤改已有订单，仅作用于后续新信号。"
+        ));
+    }
+    if !positions_out.is_empty() {
+        if eff_mode == "reevaluate_now" {
+            warnings.push(format!(
+                "已选择「立即重新评估现有仓位」：将刷新 {} 条现有跟踪记录的理想目标与偏离度，但绝不会立即自动发单买入或卖出。",
+                positions_out.len()
+            ));
+        } else {
+            warnings.push(format!(
+                "该钱包当前有 {} 条活跃持仓/目标记录；保存后默认从下一笔合格交易起生效，绝不会对已有持仓自动买卖。",
+                positions_out.len()
+            ));
+        }
+    }
+    if next_ratio.is_none() && has_other_overrides {
+        warnings.push("恢复全局比例仅清除该钱包的独立比例字段，其余独立风控参数保持不变。".into());
+    }
+    warnings.push(format!(
+        "全局资金安全硬限制始终生效：单笔上限 {} U、单场上限 {} U、当日风险上限 {} U、最高买价与追价保护不可突破。",
+        short(eff_max_order),
+        short(eff_max_market),
+        short(risk.loss)
+    ));
+
+    let effective_mode_cn = if eff_mode == "reevaluate_now" {
+        "立即重新评估现有仓位（仅刷新快照，不自动买卖）"
+    } else {
+        "下一笔合格交易"
+    };
+
+    Ok(json!({
+        "wallet": addr,
+        "eip55": eip55,
+        "name": who,
+        "revision": revision,
+        "unchanged": unchanged,
+        "raised": raised,
+        "effective_mode": eff_mode,
+        "effective_mode_cn": effective_mode_cn,
+        "old_ratio": old_info.json(),
+        "new_ratio": new_info.json(),
+        "old_ratio_cn": old_info.display_cn(),
+        "new_ratio_cn": new_info.display_cn(),
+        "sizing_mode": new_info.sizing_mode.as_str(),
+        "sizing_mode_cn": new_info.sizing_mode.cn(),
+        "global_ratio": risk.ratio,
+        "max_order": eff_max_order,
+        "max_market": eff_max_market,
+        "has_other_overrides": has_other_overrides,
+        "positions": positions_out,
+        "total_target_qty": total_target,
+        "total_our_qty": total_our,
+        "total_old_desired_qty": total_old_desired,
+        "total_new_desired_qty": total_new_desired,
+        "total_possible_delta_shares": total_delta_shares,
+        "est_added_cash": total_est_cash,
+        "pending_orders_count": pending_orders,
+        "unknown_orders_count": unknown_orders,
+        "has_unresolved_orders": pending_orders > 0 || unknown_orders > 0,
+        "risk_warnings": warnings,
+    }))
+}
+
+/// Applies a ratio-only update (or clears ONLY the independent ratio to inherit global) for one
+/// wallet with optimistic revision protection, preserving all other `WalletRule` fields,
+/// NEVER placing any automatic order, recording audit log, and emitting the structured
+/// `【单钱包跟单比例已修改】` notification.
+#[allow(clippy::too_many_arguments)]
+pub fn set_wallet_ratio_checked(
+    c: &Connection,
+    cfg: &Config,
+    wallet: &str,
+    next_ratio: Option<Amount>,
+    effective_mode: &str,
+    expected_revision: &str,
+    by: &str,
+    time: i64,
+) -> Result<(String, serde_json::Value)> {
+    if expected_revision.trim().is_empty() {
+        bail!(Refused(
+            "缺少单钱包风控版本号，页面可能来自旧版本，请刷新后再修改比例".into()
+        ));
+    }
+    let current_rev = wallet_rules_revision(c)?;
+    if expected_revision != current_rev {
+        bail!(Refused(
+            "单钱包风控刚才已在其他窗口或设备修改，已刷新最新配置，请重新核对后再保存".into()
+        ));
+    }
+    let preview = preview_wallet_ratio_change(c, cfg, wallet, next_ratio, effective_mode, time)?;
+    let addr = preview["wallet"]
+        .as_str()
+        .context("wallet normalized")?
+        .to_owned();
+    let eff_mode = preview["effective_mode"]
+        .as_str()
+        .unwrap_or("next_trade")
+        .to_owned();
+    let mut all = wallet_rules(c)?;
+    let risk = Risk::load(c, cfg)?;
+    let prev_net = crate::net_pos::is_net_position_mode(&risk, all.get(&addr));
+    let next_rule = build_updated_rule_for_ratio(all.get(&addr), next_ratio)?;
+    match next_rule.clone() {
+        Some(r) => {
+            all.insert(addr.clone(), r);
+        }
+        None => {
+            all.remove(&addr);
+        }
+    }
+    db::put(c, WALLET_RULES, &all)?;
+    bump_risk_version(c)?;
+
+    let next_net = crate::net_pos::is_net_position_mode(&risk, all.get(&addr));
+    if prev_net.is_none()
+        && let Some(r_net) = next_net
+    {
+        let _ = crate::net_pos::seed_waiting_for_wallet(c, &addr, r_net, time)?;
+    }
+
+    // If user explicitly chose `reevaluate_now`, refresh tracking snapshots & deviation ONLY —
+    // NEVER create buy/sell intents or modify Portfolio!
+    if eff_mode == "reevaluate_now" {
+        let portfolio = Portfolio::load(c, cfg, time)?;
+        let eff_r = risk
+            .effective_ratio_info(all.get(&addr))
+            .effective_ratio
+            .unwrap_or(ZERO);
+        for mut st in crate::net_pos::list_all(c)? {
+            if !st.wallet.eq_ignore_ascii_case(&addr) {
+                continue;
+            }
+            if db::get::<crate::protocol::Direction>(c, &format!("winner:{}", st.market))?.is_some()
+            {
+                continue;
+            }
+            let t_live = crate::engine::Engine::target_qty(c, &st.market, &addr, st.dir)?
+                .unwrap_or(st.last_target_qty);
+            let h_live = portfolio
+                .find_open_for(&st.market, &addr)
+                .filter(|(_, p)| p.dir == st.dir)
+                .map_or(ZERO, |(_, p)| p.qty);
+            let eff_t = st.effective_target_qty(t_live);
+            let d_live = crate::net_pos::desired_net_shares(eff_t, eff_r)?;
+            st.last_target_qty = t_live;
+            st.last_our_qty = h_live;
+            st.last_ratio = eff_r;
+            st.last_desired_qty = d_live;
+            st.deviation_bps = crate::net_pos::compute_deviation_bps(h_live, d_live);
+            st.price_improved_overbuy = h_live > d_live && d_live > ZERO;
+            st.last_action = "重新评估现有仓位（仅刷新比例与偏差，未自动买卖）".to_owned();
+            st.last_updated_ms = time;
+            let _ = crate::net_pos::maybe_emit_deviation_alert(c, &risk, &mut st, time)?;
+            st.save(c)?;
+        }
+    }
+
+    let who = preview["name"].as_str().unwrap_or(&addr);
+    let old_cn = preview["old_ratio_cn"].as_str().unwrap_or("—");
+    let new_cn = preview["new_ratio_cn"].as_str().unwrap_or("—");
+    let mode_cn = preview["sizing_mode_cn"].as_str().unwrap_or("—");
+    let eff_cn = preview["effective_mode_cn"]
+        .as_str()
+        .unwrap_or("下一笔合格交易");
+    let eff_max_order = all
+        .get(&addr)
+        .and_then(|r| r.max_order)
+        .map_or(risk.max_order, |v| v.min(risk.max_order));
+    let eff_max_market = all
+        .get(&addr)
+        .and_then(|r| r.max_market)
+        .map_or(risk.max_market, |v| v.min(risk.max_market));
+    let msg = format!(
+        "目标钱包 {who}\n钱包地址 {addr}\n\n原跟单比例 {old_cn}\n新跟单比例 {new_cn}\n\n当前跟单方式 {mode_cn}\n生效方式 {eff_cn}\n单笔金额上限 {} U\n单场累计上限 {} U\n来源：{by}\n\n其他钱包跟单比例保持不变。",
+        short(eff_max_order),
+        short(eff_max_market),
+    );
+    db::audit(
+        c,
+        "wallet_ratio",
+        json!({
+            "wallet": addr,
+            "by": by,
+            "old_ratio": old_cn,
+            "new_ratio": new_cn,
+            "effective_mode": eff_mode,
+            "pending_orders": preview["pending_orders_count"],
+            "unknown_orders": preview["unknown_orders_count"],
+        }),
+    )?;
+    db::emit(c, &alert_id(c), "单钱包跟单比例已修改", time, &msg)?;
+    Ok((msg, preview))
 }
 
 /// Updates per-wallet consecutive loss streak, daily loss, and cooldown for one wallet's round.

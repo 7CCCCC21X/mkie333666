@@ -123,6 +123,26 @@ pub struct DecisionDiag {
     pub waited_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_resolved_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_ratio: Option<Amount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wallet_ratio: Option<Amount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ratio_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_before: Option<Amount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_after: Option<Amount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub our_before: Option<Amount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desired_qty: Option<Amount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planned_delta: Option<Amount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catchup_shares: Option<Amount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_reason: Option<String>,
 }
 
 /// Loads recent shadow zero-fill re-quote experiment records (read-only).
@@ -2680,11 +2700,10 @@ impl Engine {
         let rules = crate::risk::wallet_rules(c)?;
         let rule = rules.get(&f.wallet);
         let net_ratio = crate::net_pos::is_net_position_mode(&risk, rule);
+        let ratio_info = risk.effective_ratio_info(rule);
         let tick_applied = risk.exact_tick_recovery && recovered_vwap.is_some();
-        let eff_ratio = rule
-            .and_then(|r| r.ratio)
-            .filter(|&v| v > ZERO)
-            .or_else(|| (risk.ratio > ZERO).then_some(risk.ratio));
+        let eff_ratio = ratio_info.effective_ratio;
+        let eff_add_min_interval_ms = risk.effective_add_min_interval_ms_for(rule);
         let base_diag = |code: &str, cn: &str| DecisionDiag {
             cause_code: code.to_owned(),
             cause_cn: cn.to_owned(),
@@ -2695,24 +2714,17 @@ impl Engine {
             tick_recovery_applied: tick_applied,
             precision_boundary_hit: false,
             ratio: eff_ratio,
-            planned_budget: None,
-            max_price: None,
-            chase: None,
-            strict_limit: None,
+            global_ratio: (ratio_info.global_ratio > ZERO).then_some(ratio_info.global_ratio),
+            wallet_ratio: ratio_info.wallet_ratio,
+            ratio_source: Some(ratio_info.ratio_source.to_owned()),
+            target_before: Some(target_qty_before),
+            target_after: Some(target_qty_now),
             tick: Some(Amount(m.tick())),
-            max_exec_tick: None,
-            best_ask: None,
-            next_ask: None,
-            fillable_cash: None,
-            fillable_qty: None,
-            coverage_pct: None,
             book_age_ms: Some((time - book.time).max(0)),
             signal_lag_ms: Some((time - f.time).max(0)),
             submitted: false,
-            final_status: None,
             recorded_ms: time,
-            waited_ms: None,
-            wait_resolved_ms: None,
+            ..Default::default()
         };
         let streaks = crate::risk::StreakState::load(c, time)?;
         if let Some(&until) = streaks.wallet_cooldown.get(&f.wallet)
@@ -2826,19 +2838,19 @@ impl Engine {
                             ));
                         }
                         if !same_order_partial
-                            && risk.add_min_interval_ms > 0
+                            && eff_add_min_interval_ms > 0
                             && p.last_buy_ms > 0
                             && time.saturating_sub(p.last_buy_ms)
-                                < i64::from(risk.add_min_interval_ms)
+                                < i64::from(eff_add_min_interval_ms)
                         {
-                            let left_ms = i64::from(risk.add_min_interval_ms)
+                            let left_ms = i64::from(eff_add_min_interval_ms)
                                 - time.saturating_sub(p.last_buy_ms);
                             return Ok(BuyAttempt::Done(
                                 Decision::skip_note(
                                     "集群去重或反手次数已满",
                                     format!(
                                         "距上次加仓间隔不足（最小间隔 {}ms，还剩 {}ms）",
-                                        risk.add_min_interval_ms, left_ms
+                                        eff_add_min_interval_ms, left_ms
                                     ),
                                 )
                                 .with_diag(base_diag("ADDON_MIN_INTERVAL", "距上次加仓间隔不足")),
@@ -2912,19 +2924,19 @@ impl Engine {
                                 )),
                             ));
                         }
-                        if risk.add_min_interval_ms > 0
+                        if eff_add_min_interval_ms > 0
                             && p.last_buy_ms > 0
                             && time.saturating_sub(p.last_buy_ms)
-                                < i64::from(risk.add_min_interval_ms)
+                                < i64::from(eff_add_min_interval_ms)
                         {
-                            let left_ms = i64::from(risk.add_min_interval_ms)
+                            let left_ms = i64::from(eff_add_min_interval_ms)
                                 - time.saturating_sub(p.last_buy_ms);
                             return Ok(BuyAttempt::Done(
                                 Decision::skip_note(
                                     "集群去重或反手次数已满",
                                     format!(
                                         "距上次加仓间隔不足（最小间隔 {}ms，还剩 {}ms）",
-                                        risk.add_min_interval_ms, left_ms
+                                        eff_add_min_interval_ms, left_ms
                                     ),
                                 )
                                 .with_diag(base_diag("ADDON_MIN_INTERVAL", "距上次加仓间隔不足")),
@@ -2982,7 +2994,7 @@ impl Engine {
             (0, false)
         };
         let wallet_max_price = risk.effective_max_price_for(cfg, rule);
-        let eff_chase = risk.effective_chase_for(cfg, vwap, rule.and_then(|r| r.chase))?;
+        let eff_chase = risk.effective_chase_for_rule(cfg, vwap, rule)?;
         let chase_limit = vwap.plus(eff_chase)?;
         let unclamped_limit = wallet_max_price.min(chase_limit);
         // BUG 19 P0 guard: when `add_no_raise_avg_cost` is enabled, clamp `limit` BEFORE quoting
@@ -3030,8 +3042,13 @@ impl Engine {
             planned_net_delta: Amount,
             catchup_shares: Amount,
             clears_small_accum: bool,
+            our_before: Amount,
+            limit_reason: Option<String>,
         }
         let mut net_ctx: Option<NetPlanCtx> = None;
+        let mut non_net_limit_reason: Option<String> = None;
+        let eff_max_balance_pct = risk.effective_max_balance_pct_for(rule);
+        let eff_add_max_order = risk.effective_add_max_order_for(rule);
         let (planned_budget, share_cap, sizing_label) = if let Some(ratio) = net_ratio {
             let our_qty = own_pos
                 .as_ref()
@@ -3174,14 +3191,28 @@ impl Engine {
                 .and_then(|r| r.max_order)
                 .map_or(risk.max_order, |cap| cap.min(risk.max_order));
             let mut max_cash_cap = eff_max_order;
-            if risk.max_balance_pct > ZERO {
-                max_cash_cap = max_cash_cap.min(free_cash.cost(risk.max_balance_pct)?);
+            let mut cap_reason = format!("受单笔金额上限 {} U 约束", short(eff_max_order));
+            if eff_max_balance_pct > ZERO {
+                let bal_cap = free_cash.cost(eff_max_balance_pct)?;
+                if bal_cap < max_cash_cap {
+                    max_cash_cap = bal_cap;
+                    cap_reason = format!(
+                        "受单笔余额占比上限 {} 约束（{} U）",
+                        crate::risk::format_pct(eff_max_balance_pct),
+                        short(bal_cap)
+                    );
+                }
             }
-            if is_add && risk.add_max_order > ZERO {
-                max_cash_cap = max_cash_cap.min(risk.add_max_order);
+            if is_add && eff_add_max_order > ZERO && eff_add_max_order < max_cash_cap {
+                max_cash_cap = eff_add_max_order;
+                cap_reason = format!("受单次加仓上限 {} U 约束", short(eff_add_max_order));
             }
-            if time < m.start && risk.pre_round_max_order > ZERO {
-                max_cash_cap = max_cash_cap.min(risk.pre_round_max_order);
+            if time < m.start
+                && risk.pre_round_max_order > ZERO
+                && risk.pre_round_max_order < max_cash_cap
+            {
+                max_cash_cap = risk.pre_round_max_order;
+                cap_reason = format!("受盘前单笔上限 {} U 约束", short(risk.pre_round_max_order));
             }
             // Select eligible catch-up shares ONLY when `catchup_on` and on this qualified BUY,
             // measuring exact multi-level cash+fee spend against `catchup_max_order` and
@@ -3381,19 +3412,31 @@ impl Engine {
             } else {
                 Some(planned_net_delta)
             };
+            let net_limit_reason = if book_plan.hit_cash_cap {
+                Some(cap_reason)
+            } else if !book_plan.reached {
+                Some("受限价内盘口深度不足约束".to_owned())
+            } else {
+                None
+            };
             let pct = crate::risk::format_pct(ratio);
+            let src_tag = if ratio_info.ratio_source == "independent" {
+                "单钱包"
+            } else {
+                ""
+            };
             let label = if catchup_shares > ZERO {
                 format!(
-                    "按目标实时净持仓 {pct}（含补齐 {} 份）",
+                    "{src_tag}按目标实时净持仓 {pct}（含补齐 {} 份）",
                     short(catchup_shares)
                 )
             } else if small_used > ZERO {
                 format!(
-                    "按目标实时净持仓 {pct}（合并小额 {} 份）",
+                    "{src_tag}按目标实时净持仓 {pct}（合并小额 {} 份）",
                     short(small_used)
                 )
             } else {
-                format!("按目标实时净持仓 {pct}")
+                format!("{src_tag}按目标实时净持仓 {pct}")
             };
             st.save(c)?;
             net_ctx = Some(NetPlanCtx {
@@ -3403,16 +3446,26 @@ impl Engine {
                 planned_net_delta,
                 catchup_shares,
                 clears_small_accum: small_used > ZERO,
+                our_before: our_qty,
+                limit_reason: net_limit_reason,
             });
             (eff_net_cash_cap, eff_share_cap, label)
         } else {
             let (mut b, sc, lbl) =
                 risk.budget_for_wallet(total_cash, total_qty, limit, free_cash, rule)?;
-            if is_add && risk.add_max_order > ZERO {
-                b = b.min(risk.add_max_order);
+            if is_add && eff_add_max_order > ZERO && eff_add_max_order < b {
+                b = eff_add_max_order;
+                non_net_limit_reason = Some(format!(
+                    "受单次加仓上限 {} U 约束",
+                    short(eff_add_max_order)
+                ));
             }
-            if time < m.start && risk.pre_round_max_order > ZERO {
-                b = b.min(risk.pre_round_max_order);
+            if time < m.start && risk.pre_round_max_order > ZERO && risk.pre_round_max_order < b {
+                b = risk.pre_round_max_order;
+                non_net_limit_reason = Some(format!(
+                    "受盘前单笔上限 {} U 约束",
+                    short(risk.pre_round_max_order)
+                ));
             }
             (b, sc, lbl)
         };
@@ -3443,12 +3496,36 @@ impl Engine {
                 Ok(())
             };
 
+        let diag_our_before = net_ctx.as_ref().map_or_else(
+            || {
+                own_pos
+                    .as_ref()
+                    .filter(|(_, p)| p.dir == f.dir)
+                    .map_or(ZERO, |(_, p)| p.qty)
+            },
+            |nc| nc.our_before,
+        );
+        let diag_desired = net_ctx.as_ref().map(|nc| nc.desired);
+        let diag_planned_delta = net_ctx.as_ref().map(|nc| nc.planned_net_delta);
+        let diag_catchup = net_ctx
+            .as_ref()
+            .and_then(|nc| (nc.catchup_shares > ZERO).then_some(nc.catchup_shares));
+        let diag_limit_reason = net_ctx
+            .as_ref()
+            .and_then(|nc| nc.limit_reason.clone())
+            .or(non_net_limit_reason);
+
         let risk_diag = |code: &str, cn: &str| {
             let mut d = base_diag(code, cn);
             d.planned_budget = Some(planned_budget);
             d.max_price = Some(wallet_max_price);
             d.chase = Some(eff_chase);
             d.strict_limit = Some(limit);
+            d.our_before = Some(diag_our_before);
+            d.desired_qty = diag_desired;
+            d.planned_delta = diag_planned_delta;
+            d.catchup_shares = diag_catchup;
+            d.limit_reason = diag_limit_reason.clone();
             if m.tick() > 0 {
                 d.max_exec_tick = Some(Amount((limit.0 / m.tick()) * m.tick()));
             }
@@ -3481,6 +3558,19 @@ impl Engine {
         } else {
             ZERO
         };
+        let wallet_open_cost_cap = rule
+            .and_then(|r| r.max_open_cost)
+            .map(|cap| -> Result<_> {
+                let pending_w = pending_by_wallet.get(&f.wallet).copied().unwrap_or(ZERO);
+                let open_basis = portfolio
+                    .positions
+                    .values()
+                    .filter(|p| p.qty >= MIN_SHARES && p.leader == f.wallet)
+                    .try_fold(ZERO, |acc, p| acc.plus(p.basis))?
+                    .plus(pending_w)?;
+                Ok((cap, open_basis))
+            })
+            .transpose()?;
 
         // Pre-book risk checks (P1-2): ensure risk/balance rejections never enter limit-wait or
         // get mislabeled as orderbook misses. In TargetShares/TargetNetPosition mode, check against
@@ -3508,6 +3598,23 @@ impl Engine {
                     ),
                 )
                 .with_diag(risk_diag("WALLET_MARKET_CAP", "单钱包单场累计已满")),
+            ));
+        }
+        if let Some((cap, open_basis)) = wallet_open_cost_cap
+            && open_basis.plus(pre_budget)? > cap
+        {
+            record_net_miss_gap(c, &mut net_ctx, "单钱包最大持仓成本已满")?;
+            return Ok(BuyAttempt::Done(
+                Decision::skip_note(
+                    "单钱包最大持仓成本已满",
+                    format!(
+                        "该钱包当前持仓成本 {} U + 本单 {} U 超过独立持仓成本上限 {} U",
+                        short(open_basis),
+                        short(pre_budget),
+                        short(cap)
+                    ),
+                )
+                .with_diag(risk_diag("WALLET_MAX_OPEN_COST", "单钱包最大持仓成本已满")),
             ));
         }
         if let Some((cap, today_loss, wallet_open_risk)) = wallet_daily_cap
@@ -3610,7 +3717,7 @@ impl Engine {
                     ));
                 }
             }
-            let miss = diagnose_buy_book_miss(
+            let mut miss = diagnose_buy_book_miss(
                 m,
                 book,
                 f.dir,
@@ -3632,6 +3739,17 @@ impl Engine {
                 f.time,
                 time,
             )?;
+            miss.diag.global_ratio =
+                (ratio_info.global_ratio > ZERO).then_some(ratio_info.global_ratio);
+            miss.diag.wallet_ratio = ratio_info.wallet_ratio;
+            miss.diag.ratio_source = Some(ratio_info.ratio_source.to_owned());
+            miss.diag.target_before = Some(target_qty_before);
+            miss.diag.target_after = Some(target_qty_now);
+            miss.diag.our_before = Some(diag_our_before);
+            miss.diag.desired_qty = diag_desired;
+            miss.diag.planned_delta = diag_planned_delta;
+            miss.diag.catchup_shares = diag_catchup;
+            miss.diag.limit_reason = diag_limit_reason.clone();
             if allow_register_wait && miss.can_wait && risk.limit_wait_ms > 0 {
                 let max_valid = (f.time + cfg.expiry)
                     .min(m.end - cfg.cutoff)
@@ -3800,6 +3918,25 @@ impl Engine {
                 ));
             }
         }
+        if let Some((cap, open_basis)) = wallet_open_cost_cap {
+            let total_out = effective_budget.plus(extra_fee)?;
+            if open_basis.plus(total_out)? > cap {
+                record_net_miss_gap(c, &mut net_ctx, "单钱包最大持仓成本已满")?;
+                return Ok(BuyAttempt::Done(
+                    Decision::skip_note(
+                        "单钱包最大持仓成本已满",
+                        format!(
+                            "该钱包当前持仓成本 {} U + 本单{} {} U 超过独立持仓成本上限 {} U",
+                            short(open_basis),
+                            if extra_fee > ZERO { "含费" } else { "" },
+                            short(total_out),
+                            short(cap)
+                        ),
+                    )
+                    .with_diag(risk_diag("WALLET_MAX_OPEN_COST", "单钱包最大持仓成本已满")),
+                ));
+            }
+        }
         if let Some((cap, today_loss, wallet_open_risk)) = wallet_daily_cap {
             let total_out = effective_budget.plus(extra_fee)?;
             if today_loss.plus(wallet_open_risk)?.plus(total_out)? > cap {
@@ -3830,10 +3967,15 @@ impl Engine {
         let seq = orders::next_attempt_seq(c, &m.id, pos_seq)?;
         let submit_book =
             orders::SubmitBook::capture(m, book, f.dir, Side::Buy, limit, q.worst, time)?;
+        let final_limit_reason = diag_limit_reason
+            .clone()
+            .or_else(|| shrunk.then(|| "受限价内盘口深度缩单约束".to_owned()));
+        let risk_ver_now = crate::risk::risk_version(c)?;
         let mut plan_diag = risk_diag("BUY_PLANNED", "跟买下单");
         plan_diag.best_ask = (submit_book.best_price > ZERO).then_some(submit_book.best_price);
         plan_diag.fillable_cash = Some(submit_book.depth_cash);
         plan_diag.fillable_qty = Some(submit_book.depth_qty);
+        plan_diag.limit_reason = final_limit_reason.clone();
         plan_diag.submitted = true;
         plan_diag.final_status = Some("SUBMITTED".to_owned());
         let mut intent = Intent::plan(f, seq, effective_budget, limit, vwap, q);
@@ -3851,6 +3993,15 @@ impl Engine {
             reserved_ms: Some(time),
             ..Default::default()
         });
+        intent.global_ratio = (ratio_info.global_ratio > ZERO).then_some(ratio_info.global_ratio);
+        intent.wallet_ratio = ratio_info.wallet_ratio;
+        intent.effective_ratio = ratio_info.effective_ratio;
+        intent.ratio_source = Some(ratio_info.ratio_source.to_owned());
+        intent.risk_version_used = risk_ver_now;
+        intent.net_target_before = Some(target_qty_before);
+        intent.net_target_after = Some(target_qty_now);
+        intent.net_our_before = Some(diag_our_before);
+        intent.net_limit_reason = final_limit_reason;
         if let Some(ref nc) = net_ctx {
             intent.net_desired_qty = Some(nc.desired);
             intent.net_planned_delta = Some(nc.planned_net_delta);
@@ -4976,6 +5127,7 @@ fn diagnose_buy_book_miss(
         recorded_ms: now_ms,
         waited_ms: None,
         wait_resolved_ms: None,
+        ..Default::default()
     };
     Ok(BookMissDiag {
         cause,

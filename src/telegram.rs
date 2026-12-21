@@ -213,10 +213,13 @@ const INSTANT_BUTTON: &str = "即时跟单";
 /// Confirmation button prefix for risk/sizing/trigger changes in private chat.
 const RISK_CONFIRM_BUTTON: &str = "确认修改风控";
 const RISK_CONFIRM_TAG: &str = "confirm_risk";
+/// Confirmation button prefix for per-wallet ratio changes in private chat.
+const WALLET_RATIO_CONFIRM_BUTTON: &str = "确认修改单钱包比例";
+const WALLET_RATIO_CONFIRM_TAG: &str = "confirm_wratio";
 /// A confirmation counts only this soon after the tap that asked for it.
 const CONFIRM_MS: i64 = 60_000;
 /// The list behind Telegram's menu button. Picking one sends it at once, like typing it.
-const MENU: [(&str, &str); 36] = [
+const MENU: [(&str, &str); 38] = [
     ("status", "查看数据源、暂停状态和持仓"),
     (
         "check",
@@ -283,7 +286,15 @@ const MENU: [(&str, &str); 36] = [
     ),
     (
         "ratio",
-        "设置跟单比例：如 /ratio 5% 50 net（按目标实时净持仓 5%，上限 50 U；也支持 cash|shares|balance）",
+        "设置全局跟单比例：如 /ratio 5% 50 net（按目标实时净持仓 5%，上限 50 U；也支持 cash|shares|balance）",
+    ),
+    (
+        "wratios",
+        "单钱包比例列表：查看全部跟单及自定义比例钱包与生效来源",
+    ),
+    (
+        "wratio",
+        "单钱包比例：/wratio 地址或名称 [5%|default]（查或私信修改）",
     ),
     ("fixed", "设置每单固定金额：如 /fixed 20（或 /fixed 20 50）"),
     (
@@ -321,7 +332,7 @@ const MENU_TEXT: &str = "按钮在输入框下方：
 最近决策：目标钱包最近 10 笔实时成交，跟了没有，没跟的原因
 订单持仓：现金、当前持仓和最近 8 笔订单的结果
 复盘（/review、/daily）：顶部问题速览 + 每一期盈亏胜率 + 未跟原因（支持 /review 昨天 或 /review 2026-12-18）
-资金与快捷查询：/balance（资金余额明细）、/positions（当前持仓与浮盈）、/tracking（净持仓比例跟踪）、/gaps（漏单待补队列）、/pnl（收益与盈亏比）、/risk（风控开关与冷却）、/latency（延迟分布）
+资金与快捷查询：/balance（资金余额明细）、/positions（当前持仓与浮盈）、/tracking（净持仓比例跟踪）、/gaps（漏单待补队列）、/wratios（单钱包跟单比例列表）、/pnl（收益与盈亏比）、/risk（风控开关与冷却）、/latency（延迟分布）
 钱包排行：按近 24 小时、7 天、全部统计我跟各钱包的胜率、ROI 与净盈亏（/wallet 用户名或地址 看单钱包详情）
 跟单质量（/quality）：对比目标原始盈亏与我方实盘盈亏、滑点、手续费及“目标赢但我方亏”归因
 跟单名单：现在跟单的账号、我的跟单盈亏胜率、最近投注时间和修改方法
@@ -337,7 +348,8 @@ const MENU_TEXT: &str = "按钮在输入框下方：
 • 改跟单名单：点“添加跟单”或发 /follow、/watch、/unfollow，核对后 60 秒内点确认保存。
 • 唤醒与刷新：发 /wake 地址或名称 手动唤醒，/refresh 地址或名称 立即核验（不改跟单授权）。
 • 切跟单模式：发 /mode independent（多地址独立跟单）、/mode single（单地址先到先跟）或 /mode quorum 2（多钱包同向确认）。
-• 设跟单比例/固定金额：发 /ratio 5% 50 net（按目标实时净持仓 5%，上限 50 U）、/ratio 10% 50 或 /fixed 20。
+• 设全局跟单比例/固定金额：发 /ratio 5% 50 net（按目标实时净持仓 5%，上限 50 U）、/ratio 10% 50 或 /fixed 20。
+• 设单钱包独立比例：发 /wratio 地址或名称 10%（修改独立比例）、/wratio 地址或名称 default（仅恢复全局比例，保留其余风控）、/wratio 地址或名称（查看详情）或 /wratios（列表）。
 • 切换实验开关：发 /catchup on 30（漏单补齐，默认关）、/instant on|off、/tickfix on|off、/shrink on 40%、/wait 250、/add 2 或 /requote on|off（实盘零成交重报仅影子记录）。";
 
 /// The two risk-reducing actions a chat can take.
@@ -466,6 +478,10 @@ enum Ask {
     Settings,
     /// `/ratio <pct_or_dec> [max_order] [cash|shares|balance]`: configure copy ratio & sizing mode.
     Ratio(String),
+    /// `/wratio <addr_or_unique_name> [5%|0.05|default] [reevaluate]`: query or update one wallet's ratio.
+    WalletRatio(String),
+    /// `/wratios`: list all followed wallets and wallets with independent ratios & effective sources.
+    WalletRatios,
     /// `/fixed <amount> [max_order]`: configure fixed order size (private chat, confirmed).
     Fixed(String),
     /// `/instant [on|off]` or `即时跟单`: toggle instant-follow mode (private chat, confirmed).
@@ -490,6 +506,8 @@ enum Ask {
     Catchup(String),
     /// Confirmation button for a checked risk/sizing/trigger change.
     ApplyRisk(Option<i64>),
+    /// Confirmation button for a checked per-wallet ratio change.
+    ApplyWalletRatio(Option<i64>),
     Menu,
     /// A typed command, or one picked from the menu list: runs at once.
     Now(Act),
@@ -565,6 +583,19 @@ fn parse_apply_risk(text: &str) -> Option<Option<i64>> {
     }
     None
 }
+fn parse_apply_wallet_ratio(text: &str) -> Option<Option<i64>> {
+    if text == WALLET_RATIO_CONFIRM_BUTTON {
+        return Some(None);
+    }
+    if let Some(rest) = text.strip_prefix(WALLET_RATIO_CONFIRM_BUTTON)
+        && let Some(code) = rest.trim().strip_prefix('#')
+        && let Ok(id) = code.parse::<i64>()
+        && id > 0
+    {
+        return Some(Some(id));
+    }
+    None
+}
 /// The text after a change command, or all of it without one.
 fn addresses(text: &str) -> &str {
     let text = text.trim();
@@ -607,6 +638,9 @@ fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
         }
         if name == "/ratio" {
             return Some(Ask::Ratio(addresses(text).trim().to_owned()));
+        }
+        if name == "/wratio" {
+            return Some(Ask::WalletRatio(addresses(text).trim().to_owned()));
         }
         if name == "/fixed" {
             return Some(Ask::Fixed(addresses(text).trim().to_owned()));
@@ -652,6 +686,7 @@ fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
     Some(match command(text, me) {
         Some("/status") => Ask::Status,
         Some("/settings" | "/config") => Ask::Settings,
+        Some("/wratios") => Ask::WalletRatios,
         Some("/monitor") => Ask::Monitor,
         Some("/active") => Ask::Active,
         Some("/sleeping") => Ask::Sleeping,
@@ -688,6 +723,7 @@ fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
                 })
                 .or_else(|| parse_apply(text).map(|(m, code)| Ask::Apply(m, code)))
                 .or_else(|| parse_apply_risk(text).map(Ask::ApplyRisk))
+                .or_else(|| parse_apply_wallet_ratio(text).map(Ask::ApplyWalletRatio))
                 // Buttons keep their meaning while the reply box is open.
                 .or_else(|| replied.map(Ask::Reply))
                 .or_else(|| {
@@ -907,6 +943,7 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
 • /mode independent — 切为多地址独立跟单（single 单地址 / quorum 2 多钱包同向确认）\n\
 • /ratio 10% 50 — 按目标买入金额 10% 跟单，单笔上限 50 U（也支持 shares / balance）\n\
 • /ratio 5% 50 net — 按目标实时净持仓 5% 跟单，单笔上限 50 U\n\
+• /wratios — 查看全部跟单及自定义比例钱包；/wratio 地址或名称 10% 设独立比例；/wratio 地址或名称 default 恢复全局\n\
 • /tracking [钱包] — 查看净持仓比例跟踪与偏离；/gaps 查看待补漏单\n\
 • /catchup on 30 — 开启净持仓漏单补齐（30 秒内，仅下次合格买入触发；/catchup off 关闭）\n\
 • /fixed 20 — 切回每单固定 20 U（也可 /fixed 20 50 同时设单笔上限）\n\
@@ -1120,6 +1157,422 @@ fn preview_ratio(
         ),
     };
     preview_risk_change(c, cfg, "修改跟单比例", next, Some(extra), code)
+}
+
+/// Strictly resolves a wallet query for `/wratio` commands.
+/// Accepts a full 20-byte `0x...` address (any casing, or Predict/BscScan URL), or a unique
+/// username / address prefix. Refuses ambiguous or duplicate usernames listing every candidate's
+/// full EIP-55 address (Scenario 112).
+fn resolve_wallet_for_ratio(
+    c: &Connection,
+    w: &Watchlist,
+    query: &str,
+) -> Result<std::result::Result<(String, String), String>> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(Err("请提供钱包地址或唯一用户名。".into()));
+    }
+    let g = crate::monitor::Graph::load(c, w)?;
+    let rules = risk::wallet_rules(c)?;
+    if let Some(addr) = crate::units::extract_wallet_address(q) {
+        if let Some(acc) = g.accounts.get(&addr) {
+            return Ok(Ok((addr, acc.name.clone())));
+        }
+        if rules.contains_key(&addr) {
+            return Ok(Ok((addr, String::new())));
+        }
+        let cs = crate::units::checksum_address(&addr).unwrap_or_else(|_| addr.clone());
+        return Ok(Err(format!(
+            "未在观察名单中找到地址 {cs}。\n请先使用 /follow 或 /watch 添加该地址后再设置比例。"
+        )));
+    }
+    let q_low = q.to_ascii_lowercase();
+    let mut exact: Vec<(String, String)> = g
+        .accounts
+        .iter()
+        .filter(|(_, acc)| !acc.name.is_empty() && acc.name.eq_ignore_ascii_case(q))
+        .map(|(a, acc)| (a.clone(), acc.name.clone()))
+        .collect();
+    exact.sort_by(|x, y| x.0.cmp(&y.0));
+    if exact.len() == 1 {
+        return Ok(Ok(exact.remove(0)));
+    }
+    if exact.len() > 1 {
+        let mut msg = format!(
+            "存在 {} 个同名账号「{q}」，为防改错钱包已拒绝操作，请直接使用完整 0x 地址：\n",
+            exact.len()
+        );
+        for (a, name) in exact.iter().take(10) {
+            let cs = crate::units::checksum_address(a).unwrap_or_else(|_| a.clone());
+            msg.push_str(&format!("• {name}：{cs}\n"));
+        }
+        return Ok(Err(msg.trim_end().to_owned()));
+    }
+    let mut partial: Vec<(String, String)> = g
+        .accounts
+        .iter()
+        .filter(|(a, acc)| {
+            (q_low.starts_with("0x") && q_low.len() >= 6 && a.starts_with(&q_low))
+                || (!acc.name.is_empty() && acc.name.to_ascii_lowercase().contains(&q_low))
+        })
+        .map(|(a, acc)| (a.clone(), acc.name.clone()))
+        .collect();
+    partial.sort_by(|x, y| x.0.cmp(&y.0));
+    match partial.len() {
+        0 => Ok(Err(format!(
+            "未找到匹配的观察钱包：{q}。\n请检查用户名或直接输入完整 0x 地址。"
+        ))),
+        1 => Ok(Ok(partial.remove(0))),
+        n => {
+            let mut msg =
+                format!("「{q}」匹配到 {n} 个钱包，为防改错对象已拒绝操作，请改用完整 0x 地址：\n");
+            for (a, name) in partial.iter().take(10) {
+                let cs = crate::units::checksum_address(a).unwrap_or_else(|_| a.clone());
+                let label = if name.is_empty() {
+                    cs.clone()
+                } else {
+                    format!("{name}：{cs}")
+                };
+                msg.push_str(&format!("• {label}\n"));
+            }
+            Ok(Err(msg.trim_end().to_owned()))
+        }
+    }
+}
+
+/// Read-only `/wratios` list showing global default ratio and every followed / custom-rule wallet.
+fn wallet_ratios_page(c: &Connection, cfg: &Config, w: &Watchlist, time: i64) -> Result<String> {
+    let risk = Risk::load(c, cfg)?;
+    let rules = risk::wallet_rules(c)?;
+    let g = crate::monitor::Graph::load(c, w)?;
+    let followed = follow::list(c, cfg, w)?;
+    let muted = follow::muted(c)?;
+    let global_info = risk.effective_ratio_info(None);
+    let mut addrs: BTreeSet<String> = followed.iter().cloned().collect();
+    for a in rules.keys() {
+        addrs.insert(a.clone());
+    }
+    let mut rows: Vec<(bool, bool, String)> = addrs
+        .into_iter()
+        .filter(|a| !muted.contains(a))
+        .map(|a| {
+            let has_indep = rules.get(&a).and_then(|r| r.ratio).is_some();
+            let is_fol = followed.contains(&a);
+            (has_indep, is_fol, a)
+        })
+        .collect();
+    rows.sort_by(|x, y| y.0.cmp(&x.0).then(y.1.cmp(&x.1)).then(x.2.cmp(&y.2)));
+    let indep_cnt = rows.iter().filter(|r| r.0).count();
+    let mut out = format!(
+        "【单钱包跟单比例列表】\n\
+         全局默认：{}（{}）\n\
+         全局硬上限：单笔 {} U · 单场 {} U · 日风险 {} U\n\
+         展示 {} 个钱包（其中独立比例 {} 个，跟单中 {} 个）\n",
+        global_info.display_cn(),
+        global_info.sizing_mode.cn(),
+        short(risk.max_order),
+        short(risk.max_market),
+        short(risk.loss),
+        rows.len(),
+        indep_cnt,
+        followed.len(),
+    );
+    if rows.is_empty() {
+        out.push_str("\n当前暂无跟单中或配置了独立规则的钱包。");
+    } else {
+        out.push('\n');
+        let pf = crate::orders::Portfolio::load(c, cfg, time)?;
+        for (_, is_fol, a) in &rows {
+            let rule = rules.get(a);
+            let info = risk.effective_ratio_info(rule);
+            let name = g
+                .accounts
+                .get(a)
+                .map(|x| x.name.as_str())
+                .filter(|s| !s.is_empty());
+            let cs = crate::units::checksum_address(a).unwrap_or_else(|_| a.clone());
+            let who = match name {
+                Some(n) => format!("{n} ({cs})"),
+                None => cs,
+            };
+            let role = if *is_fol { "跟单中" } else { "仅观察" };
+            let open_cost = pf
+                .positions
+                .values()
+                .filter(|p| p.leader == *a && p.qty >= crate::protocol::MIN_SHARES)
+                .try_fold(ZERO, |acc, p| acc.plus(p.basis))?;
+            let cost_part = if open_cost > ZERO {
+                format!(" · 持仓成本 {} U", short(open_cost))
+            } else {
+                String::new()
+            };
+            let extra_rule = rule
+                .map(|r| {
+                    let mut copy = r.clone();
+                    copy.ratio = None;
+                    copy.describe()
+                })
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(" · 其余独立规则：{s}"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "• {who}\n  └ {role} · 生效：{}（{}）{cost_part}{extra_rule}\n",
+                info.display_cn(),
+                info.sizing_mode.cn(),
+            ));
+        }
+    }
+    out.push_str(
+        "\n用法：\n\
+         • /wratio 地址或名称 — 查看该钱包详细比例与生效上限\n\
+         • /wratio 地址或名称 10% — 私信设置独立跟单比例\n\
+         • /wratio 地址或名称 default — 私信恢复全局默认比例（保留其余独立风控）",
+    );
+    Ok(out)
+}
+
+/// Read-only `/wratio <target>` single-wallet ratio & effective parameter view.
+fn wallet_ratio_detail_page(
+    c: &Connection,
+    cfg: &Config,
+    w: &Watchlist,
+    query: &str,
+    time: i64,
+) -> Result<String> {
+    let (addr, name) = match resolve_wallet_for_ratio(c, w, query)? {
+        Ok(found) => found,
+        Err(msg) => return Ok(msg),
+    };
+    let risk = Risk::load(c, cfg)?;
+    let rules = risk::wallet_rules(c)?;
+    let rule = rules.get(&addr);
+    let info = risk.effective_ratio_info(rule);
+    let global_info = risk.effective_ratio_info(None);
+    let followed = follow::list(c, cfg, w)?.contains(&addr);
+    let cs = crate::units::checksum_address(&addr).unwrap_or_else(|_| addr.clone());
+    let who = if name.is_empty() {
+        cs.clone()
+    } else {
+        format!("{name} ({cs})")
+    };
+    let eff_max_order = rule
+        .and_then(|r| r.max_order)
+        .map_or(risk.max_order, |v| v.min(risk.max_order));
+    let eff_max_market = rule
+        .and_then(|r| r.max_market)
+        .map_or(risk.max_market, |v| v.min(risk.max_market));
+    let eff_max_price = risk.effective_max_price_for(cfg, rule);
+    let eff_bal_pct = risk.effective_max_balance_pct_for(rule);
+    let pv = risk::preview_wallet_ratio_change(
+        c,
+        cfg,
+        &addr,
+        rule.and_then(|r| r.ratio),
+        "next_trade",
+        time,
+    )?;
+    let mut out = format!(
+        "【单钱包跟单比例详情】\n\
+         钱包：{who}\n\
+         状态：{}\n\
+         当前生效：{}（{}）\n\
+         全局默认：{}\n\
+         生效上限：单笔 {} U · 单场 {} U · 最高买价 {}",
+        if followed { "跟单中" } else { "仅观察" },
+        info.display_cn(),
+        info.sizing_mode.cn(),
+        global_info.display_cn(),
+        short(eff_max_order),
+        short(eff_max_market),
+        crate::units::price(eff_max_price),
+    );
+    if eff_bal_pct > ZERO {
+        out.push_str(&format!(" · 余额占比 ≤ {}", risk::format_pct(eff_bal_pct)));
+    }
+    if let Some(oc) = rule.and_then(|r| r.max_open_cost) {
+        out.push_str(&format!(" · 最大持仓成本 {} U", short(oc)));
+    }
+    if let Some(r) = rule {
+        let desc = r.describe();
+        if !desc.is_empty() {
+            out.push_str(&format!("\n独立风控：{desc}"));
+        }
+    }
+    if let Some(arr) = pv["positions"].as_array()
+        && !arr.is_empty()
+    {
+        out.push_str(&format!(
+            "\n当前活跃仓位：{} 条 · 目标净持仓 {} 份 · 我方当前 {} 份 · 理想目标 {} 份",
+            arr.len(),
+            pv["total_target_qty"].as_str().unwrap_or("0"),
+            pv["total_our_qty"].as_str().unwrap_or("0"),
+            pv["total_new_desired_qty"].as_str().unwrap_or("0"),
+        ));
+    }
+    if pv["has_unresolved_orders"].as_bool() == Some(true) {
+        out.push_str(&format!(
+            "\n在途订单：待确认 {} 笔 · 状态未知 {} 笔",
+            pv["pending_orders_count"].as_u64().unwrap_or(0),
+            pv["unknown_orders_count"].as_u64().unwrap_or(0),
+        ));
+    }
+    out.push_str(&format!(
+        "\n\n快捷修改（私信发送，确认后生效）：\n\
+         • /wratio {cs} 10% — 设为独立比例 10%\n\
+         • /wratio {cs} default — 恢复全局默认比例（保留其余独立风控）"
+    ));
+    Ok(out)
+}
+
+/// Parses and previews `/wratio <target> <5%|0.05|default> [reevaluate]` for private-chat confirmation.
+fn preview_wallet_ratio(
+    c: &Connection,
+    cfg: &Config,
+    w: &Watchlist,
+    arg: &str,
+    code: i64,
+    time: i64,
+) -> Result<(String, Option<Value>)> {
+    let parts: Vec<&str> = arg.split_whitespace().collect();
+    if parts.len() < 2 || parts.len() > 3 {
+        return Ok((
+            "用法：\n\
+             • /wratio 地址或名称 — 查看该钱包当前比例\n\
+             • /wratio 地址或名称 10% — 设置独立比例 10%（也支持 0.1）\n\
+             • /wratio 地址或名称 default — 恢复全局默认比例（仅清除比例，保留其余风控）\n\
+             • /wratios — 查看全部跟单及自定义比例钱包"
+                .into(),
+            None,
+        ));
+    }
+    let (addr, _) = match resolve_wallet_for_ratio(c, w, parts[0])? {
+        Ok(found) => found,
+        Err(msg) => return Ok((msg, None)),
+    };
+    let val_low = parts[1].trim().to_ascii_lowercase();
+    let is_reset = matches!(
+        val_low.as_str(),
+        "default"
+            | "global"
+            | "inherit"
+            | "reset"
+            | "clear"
+            | "全局"
+            | "默认"
+            | "恢复全局"
+            | "继承全局"
+    );
+    let next_ratio = if is_reset {
+        None
+    } else {
+        match parse_ratio(parts[1]) {
+            Ok(r) if r == ZERO => {
+                return Ok((
+                    "单钱包跟单比例不能为 0（不会自动切回固定金额）。\n如需恢复全局默认比例，请发送：/wratio <地址> default；如需停止跟随请使用 /unfollow。"
+                        .into(),
+                    None,
+                ));
+            }
+            Ok(r) => Some(r),
+            Err(msg) => {
+                let cs = crate::units::checksum_address(&addr).unwrap_or_else(|_| addr.clone());
+                return Ok((
+                    format!(
+                        "{msg}\n示例：/wratio {cs} 10% 或 /wratio {cs} 0.1 或 /wratio {cs} default"
+                    ),
+                    None,
+                ));
+            }
+        }
+    };
+    let eff_mode = match parts.get(2).map(|s| s.trim().to_ascii_lowercase()) {
+        None => "next_trade",
+        Some(m) if matches!(m.as_str(), "next" | "next_trade" | "下一笔") => "next_trade",
+        Some(m)
+            if matches!(
+                m.as_str(),
+                "now" | "reevaluate" | "reevaluate_now" | "重评" | "立即重评"
+            ) =>
+        {
+            "reevaluate_now"
+        }
+        Some(other) => {
+            return Ok((
+                format!(
+                    "无法识别生效时机参数：{other}。可省略（默认下一笔合格交易），或填 reevaluate（仅重新评估快照，不自动买卖）。"
+                ),
+                None,
+            ));
+        }
+    };
+    let pv = match risk::preview_wallet_ratio_change(c, cfg, &addr, next_ratio, eff_mode, time) {
+        Ok(v) => v,
+        Err(e) => match e.downcast_ref::<Refused>() {
+            Some(why) => return Ok((format!("不能修改：{}", why.0), None)),
+            None => return Err(e),
+        },
+    };
+    if pv["unchanged"].as_bool() == Some(true) && eff_mode != "reevaluate_now" {
+        return Ok((
+            format!(
+                "没有改动：{} 当前已是 {}。",
+                pv["name"].as_str().unwrap_or(&addr),
+                pv["old_ratio_cn"].as_str().unwrap_or("—")
+            ),
+            None,
+        ));
+    }
+    let mut text = format!(
+        "请核对单钱包跟单比例修改：\n\
+         钱包：{}（{}）\n\
+         跟单比例：{} → {}\n\
+         计算口径：{}\n\
+         生效时机：{}",
+        pv["name"].as_str().unwrap_or(&addr),
+        pv["eip55"].as_str().unwrap_or(&addr),
+        pv["old_ratio_cn"].as_str().unwrap_or("—"),
+        pv["new_ratio_cn"].as_str().unwrap_or("—"),
+        pv["sizing_mode_cn"].as_str().unwrap_or("—"),
+        pv["effective_mode_cn"].as_str().unwrap_or("下一笔合格交易"),
+    );
+    if let Some(arr) = pv["positions"].as_array()
+        && !arr.is_empty()
+    {
+        text.push_str(&format!(
+            "\n当前活跃持仓：目标净持仓 {} 份 · 我方当前 {} 份\n\
+             理论理想持仓：{} → {} 份（差额 {} 份，估算新增资金 {} U）",
+            pv["total_target_qty"].as_str().unwrap_or("0"),
+            pv["total_our_qty"].as_str().unwrap_or("0"),
+            pv["total_old_desired_qty"].as_str().unwrap_or("0"),
+            pv["total_new_desired_qty"].as_str().unwrap_or("0"),
+            pv["total_possible_delta_shares"].as_str().unwrap_or("0"),
+            pv["est_added_cash"].as_str().unwrap_or("0"),
+        ));
+    }
+    if pv["has_unresolved_orders"].as_bool() == Some(true) {
+        text.push_str(&format!(
+            "\n⚠️ 在途订单：待确认 {} 笔 · 状态未知 {} 笔（不会撤改已有订单）",
+            pv["pending_orders_count"].as_u64().unwrap_or(0),
+            pv["unknown_orders_count"].as_u64().unwrap_or(0),
+        ));
+    }
+    if let Some(warns) = pv["risk_warnings"].as_array() {
+        for w_item in warns {
+            if let Some(s) = w_item.as_str() {
+                text.push_str(&format!("\n注意：{s}"));
+            }
+        }
+    }
+    text.push_str(&format!(
+        "\n\n60 秒内点“{WALLET_RATIO_CONFIRM_BUTTON} #{code}”保存（绝不自动买卖已有持仓），点“取消”放弃。"
+    ));
+    let plan = json!({
+        "wallet": addr,
+        "next_ratio": next_ratio,
+        "effective_mode": eff_mode,
+        "revision": pv["revision"].as_str().unwrap_or(""),
+    });
+    Ok((text, Some(plan)))
 }
 
 fn preview_fixed(
@@ -2178,7 +2631,7 @@ impl Bot {
             let mut statement=c.prepare_cached("SELECT d.alert,d.chat,a.kind,a.body,d.attempts FROM delivery d JOIN alerts a ON a.id=d.alert
                 WHERE d.state='queued' AND d.due_ms<=? AND d.lease_until<=?
                 AND d.chat IN (SELECT value FROM json_each(?)) ORDER BY CASE
-                    WHEN a.kind IN ('紧急停止','暂停新开仓','市场已冻结','机器人状态','风控已修改','跟单名单已修改') THEN 0
+                    WHEN a.kind IN ('紧急停止','暂停新开仓','市场已冻结','机器人状态','风控已修改','单钱包跟单比例已修改','跟单名单已修改') THEN 0
                     WHEN a.kind IN ('余额超线','新关联账号','观察账号已添加','数据源状态','反向持仓提醒') THEN 1
                     ELSE 2 END,d.rowid LIMIT 1")?;
             let job = statement
@@ -2260,7 +2713,7 @@ impl Bot {
             .find(|act| last == Some(act.tag()))
             .map(|act| act.confirm_button().to_owned())
             .or_else(|| {
-                // `<chat>:<msg>:confirm_follow:<code_id>` or `confirm_risk:<code_id>` binds the button.
+                // `<chat>:<msg>:confirm_follow:<code_id>`, `confirm_risk:<code_id>`, or `confirm_wratio:<code_id>` binds the button.
                 if parts.len() >= 4
                     && let Some(tag) = parts.get(parts.len() - 2).copied()
                     && let Some(code) = last
@@ -2268,6 +2721,9 @@ impl Bot {
                 {
                     if tag == RISK_CONFIRM_TAG {
                         return Some(format!("{RISK_CONFIRM_BUTTON} #{code}"));
+                    }
+                    if tag == WALLET_RATIO_CONFIRM_TAG {
+                        return Some(format!("{WALLET_RATIO_CONFIRM_BUTTON} #{code}"));
                     }
                     if let Some(mode) = Mode::ALL.into_iter().find(|m| m.tag() == tag) {
                         return Some(format!("{} #{code}", mode.confirm_button()));
@@ -2584,6 +3040,10 @@ impl Bot {
             Ask::ReviewDay(arg) => Some(self.review_day(db, arg)),
             Ask::MissedFor(arg) => Some(self.missed_detail(db, arg)),
             Ask::Settings => Some(self.settings_view(db)),
+            Ask::WalletRatios => Some(self.wratios_view(db)),
+            Ask::WalletRatio(arg) if arg.split_whitespace().count() <= 1 => {
+                Some(self.wratio_query_view(db, arg))
+            }
             Ask::Monitor => Some(self.monitor_view(db)),
             Ask::Active => Some(self.active_view(db)),
             Ask::Sleeping => Some(self.sleeping_view(db)),
@@ -2632,6 +3092,7 @@ impl Bot {
                 | Ask::ReviewDay(_)
                 | Ask::MissedFor(_)
                 | Ask::Settings
+                | Ask::WalletRatios
                 | Ask::Monitor
                 | Ask::Active
                 | Ask::Sleeping
@@ -2642,6 +3103,71 @@ impl Bot {
                 | Ask::Pnl
                 | Ask::RiskView
                 | Ask::Latency => page.take().unwrap_or_default(),
+                Ask::WalletRatio(_) if page.is_some() => page.take().unwrap_or_default(),
+                Ask::WalletRatio(_) | Ask::ApplyWalletRatio(_) if !private => {
+                    "单钱包跟单比例只能在和机器人的私信里修改，请私信机器人（群里可发 /wratios 或 /wratio 地址 只读查询）。"
+                        .to_owned()
+                }
+                Ask::WalletRatio(_) | Ask::ApplyWalletRatio(_) if self.settings.is_none() => {
+                    "单钱包跟单比例只能由常驻进程修改，请在运行机器人的服务器上操作。".to_owned()
+                }
+                Ask::WalletRatio(arg) => {
+                    let (cfg, w) = self.settings.as_deref().context("缺少设置")?;
+                    let (reply, plan) = preview_wallet_ratio(c, cfg, w, &arg, message, time)?;
+                    if let Some(plan) = plan {
+                        let tag = format!("{WALLET_RATIO_CONFIRM_TAG}:{message}");
+                        db::put(c, &waiting_key, &(tag.as_str(), time))?;
+                        db::put(c, &plan_key, &plan)?;
+                        key = format!("{key}:{tag}");
+                    }
+                    reply
+                }
+                Ask::ApplyWalletRatio(code) => {
+                    let matched = code.is_some_and(|id| {
+                        let tag = format!("{WALLET_RATIO_CONFIRM_TAG}:{id}");
+                        asked_for(&tag)
+                    });
+                    let parsed = if matched {
+                        planned.and_then(|v| {
+                            let wallet = v["wallet"].as_str()?.to_owned();
+                            let next_ratio: Option<Amount> =
+                                serde_json::from_value(v["next_ratio"].clone()).ok()?;
+                            let effective_mode = v["effective_mode"]
+                                .as_str()
+                                .unwrap_or("next_trade")
+                                .to_owned();
+                            let revision =
+                                v["revision"].as_str().filter(|s| !s.is_empty())?.to_owned();
+                            Some((wallet, next_ratio, effective_mode, revision))
+                        })
+                    } else {
+                        None
+                    };
+                    match parsed {
+                        Some((wallet, next_ratio, effective_mode, revision)) => {
+                            let (cfg, _) = self.settings.as_deref().context("缺少设置")?;
+                            match risk::set_wallet_ratio_checked(
+                                c,
+                                cfg,
+                                &wallet,
+                                next_ratio,
+                                &effective_mode,
+                                &revision,
+                                &format!("Telegram 用户 {user}"),
+                                time,
+                            ) {
+                                Ok((summary, _)) => format!("已保存：{summary}"),
+                                Err(e) => match e.downcast_ref::<Refused>() {
+                                    Some(why) => format!("没有保存：{}", why.0),
+                                    None => return Err(e),
+                                },
+                            }
+                        }
+                        None => format!(
+                            "没有保存：请先发送 /wratio 地址 比例（或 default），再在 60 秒内点最新核对消息里的“{WALLET_RATIO_CONFIRM_BUTTON}”按钮。"
+                        ),
+                    }
+                }
                 Ask::Wake(_) | Ask::Refresh(_) if !private => {
                     "唤醒或立即核验只能在和机器人的私信里执行，请私信机器人。".to_owned()
                 }
@@ -2962,6 +3488,33 @@ impl Bot {
         let (cfg, _) = settings.as_ref();
         crate::check::snapshot(db, |c| settings_page(c, cfg))
             .unwrap_or_else(|e| format!("跟单设置没有完成：{e:#}"))
+    }
+    /// All followed / custom-ratio wallets list for `/wratios`, built on one snapshot.
+    fn wratios_view(&self, db: &mut Connection) -> String {
+        let Some(settings) = &self.settings else {
+            return "单钱包比例列表只能在常驻进程里使用".to_owned();
+        };
+        let (cfg, w) = settings.as_ref();
+        crate::check::snapshot(db, |c| wallet_ratios_page(c, cfg, w, now()))
+            .unwrap_or_else(|e| format!("单钱包比例列表查询没有完成：{e:#}"))
+    }
+    /// Single-wallet ratio detail (or usage help when empty) for `/wratio [target]`.
+    fn wratio_query_view(&self, db: &mut Connection, arg: &str) -> String {
+        let q = arg.trim();
+        if q.is_empty() {
+            return "单钱包跟单比例用法：\n\
+                • /wratios — 查看全部跟单及独立比例钱包\n\
+                • /wratio 地址或名称 — 查看单个钱包生效比例与风控上限\n\
+                • /wratio 地址或名称 10% — 私信设置独立跟单比例（也支持 0.1）\n\
+                • /wratio 地址或名称 default — 私信恢复全局默认比例（保留其余风控）"
+                .to_owned();
+        }
+        let Some(settings) = &self.settings else {
+            return "单钱包比例详情只能在常驻进程里使用".to_owned();
+        };
+        let (cfg, w) = settings.as_ref();
+        crate::check::snapshot(db, |c| wallet_ratio_detail_page(c, cfg, w, q, now()))
+            .unwrap_or_else(|e| format!("单钱包比例查询没有完成：{e:#}"))
     }
     /// Active TargetNetPosition tracking summary for `/tracking [wallet]`.
     fn tracking_view(&self, db: &mut Connection, filter: &str) -> String {
@@ -3791,6 +4344,8 @@ mod tests {
                     "refresh",
                     "settings",
                     "ratio",
+                    "wratios",
+                    "wratio",
                     "fixed",
                     "tracking",
                     "gaps",
@@ -5632,6 +6187,172 @@ mod tests {
         assert!(sent[0]["text"].as_str().unwrap().contains("（第 1/2 页）"));
         assert!(sent[1]["text"].as_str().unwrap().contains("（第 2/2 页）"));
         assert!(sent[2]["text"].as_str().unwrap().contains("（第 2/2 页）"));
+        Ok(())
+    }
+
+    /// Scenarios 110, 111, 112, 113, 115:
+    /// `/wratios`, `/wratio <target>` (group + DM read-only), `/wratio <target> 10%` (DM confirmed),
+    /// `/wratio <target> default` preserving other independent rules, duplicate username refusal
+    /// listing full EIP-55 candidate addresses, mixed-case address normalization, group write block,
+    /// and concurrent Web ↔ Telegram stale-revision conflict rejection!
+    #[test]
+    fn telegram_wallet_ratio_commands_and_disambiguation_scenarios_110_115() -> Result<()> {
+        let mut c = db::memory()?;
+        let mut cfg = Config::load("config.json")?;
+        cfg.cash = "1000".parse()?;
+        cfg.fixed = "50".parse()?;
+        cfg.ratio = "0.05".parse()?;
+        cfg.max_order = "100".parse()?;
+        cfg.max_market = "200".parse()?;
+        cfg.loss = "500".parse()?;
+        let wa = "0x1111111111111111111111111111111111111111".to_owned();
+        let wa_eip55 = crate::units::checksum_address(&wa)?;
+        let wb = "0x2222222222222222222222222222222222222222".to_owned();
+        let wc = "0x3333333333333333333333333333333333333333".to_owned();
+        let mut w = Watchlist::load("watchlist.json")?;
+        w.accounts = vec![
+            crate::config::Account {
+                address: wa.clone(),
+                name: "UniqueAlpha".into(),
+                group: "original9".into(),
+                paper_signal: true,
+            },
+            crate::config::Account {
+                address: wb.clone(),
+                name: "DupTrader".into(),
+                group: "original9".into(),
+                paper_signal: true,
+            },
+            crate::config::Account {
+                address: wc.clone(),
+                name: "DupTrader".into(),
+                group: "original9".into(),
+                paper_signal: true,
+            },
+        ];
+        let mut r = Risk::of(&cfg);
+        r.ratio = "0.05".parse()?;
+        r.sizing_mode = risk::SizingMode::TargetNetPosition;
+        db::put(&c, "risk", &r)?;
+        crate::monitor::Graph::new(&w.accounts).save(&c)?;
+        risk::set_wallet_rule(
+            &c,
+            &wa,
+            Some(risk::WalletRule {
+                max_price: Some("0.75".parse()?),
+                daily_loss: Some("80".parse()?),
+                ..Default::default()
+            }),
+            now(),
+        )?;
+
+        let mut bot = test_bot()?;
+        bot.chats = vec![7, -100];
+        bot.users = vec![7];
+        bot.poll = true;
+        bot.settings = Some(Arc::new((cfg.clone(), w.clone())));
+        bot.install(&c)?;
+
+        // Group read-only `/wratios` and `/wratio UniqueAlpha` succeed, while group write is refused!
+        let grp_list = json!({"update_id":1,"message":{"chat":{"id":-100,"type":"supergroup"},"message_id":1,"from":{"id":7},"text":"/wratios"}});
+        assert!(bot.handle(&mut c, &grp_list)?);
+        let grp1_key = format!("{}:-100:1", bot.scope);
+        let reply_list: String = c.query_row(
+            "SELECT body FROM alerts WHERE id=?1 OR substr(id,1,length(?1)+1)=?1||':'",
+            [&grp1_key],
+            |row| row.get(0),
+        )?;
+        assert!(
+            reply_list.contains("UniqueAlpha") && reply_list.contains("5%（全局）"),
+            "{reply_list}"
+        );
+
+        let grp_write = json!({"update_id":2,"message":{"chat":{"id":-100,"type":"supergroup"},"message_id":2,"from":{"id":7},"text":"/wratio UniqueAlpha 10%"}});
+        assert!(bot.handle(&mut c, &grp_write)?);
+        let grp2_key = format!("{}:-100:2", bot.scope);
+        let reply_gw: String = c.query_row(
+            "SELECT body FROM alerts WHERE id=?1 OR substr(id,1,length(?1)+1)=?1||':'",
+            [&grp2_key],
+            |row| row.get(0),
+        )?;
+        assert!(reply_gw.contains("私信"), "{reply_gw}");
+
+        // Scenario 112: Duplicate username `DupTrader` MUST be refused listing both full candidate addresses!
+        let (dup_txt, dup_kb) = dm(&bot, &mut c, 10, 7, "/wratio DupTrader 10%")?.unwrap();
+        assert!(
+            dup_txt.contains("同名")
+                && dup_txt.contains(&crate::units::checksum_address(&wb)?)
+                && dup_txt.contains(&crate::units::checksum_address(&wc)?),
+            "{dup_txt}"
+        );
+        assert!(!dup_kb.iter().any(|b| b.contains("确认")), "{dup_kb:?}");
+
+        // Scenario 99: `ratio = 0` refused cleanly without confirm button.
+        let (zero_txt, zero_kb) = dm(&bot, &mut c, 11, 7, "/wratio UniqueAlpha 0%")?.unwrap();
+        assert!(zero_txt.contains("不能为 0"), "{zero_txt}");
+        assert!(!zero_kb.iter().any(|b| b.contains("确认")), "{zero_kb:?}");
+
+        // Scenario 110 + 113: DM `/wratio <mixed-case EIP-55> 10%` previews & confirms cleanly, preserving max_price/daily_loss!
+        let (pv_txt, pv_kb) = dm(&bot, &mut c, 12, 7, &format!("/wratio {wa_eip55} 10%"))?.unwrap();
+        assert!(pv_txt.contains("5%（全局） → 10%（独立）"), "{pv_txt}");
+        assert_eq!(pv_kb, ["确认修改单钱包比例 #12", "取消"]);
+        let (ok_txt, _) = dm(&bot, &mut c, 13, 7, "确认修改单钱包比例 #12")?.unwrap();
+        assert!(ok_txt.contains("已保存"), "{ok_txt}");
+        let rules_after = risk::wallet_rules(&c)?;
+        assert_eq!(
+            rules_after.len(),
+            1,
+            "must normalize to canonical lowercase key"
+        );
+        let ra = rules_after.get(&wa).unwrap();
+        assert_eq!(ra.ratio, Some("0.1".parse()?));
+        assert_eq!(ra.max_price, Some("0.75".parse()?));
+        assert_eq!(ra.daily_loss, Some("80".parse()?));
+
+        // Scenario 111: Concurrent Web edit between Telegram preview and Telegram confirm MUST reject stale confirm!
+        let (_, k_stale) = dm(&bot, &mut c, 14, 7, "/wratio UniqueAlpha 3%")?.unwrap();
+        assert_eq!(k_stale, ["确认修改单钱包比例 #14", "取消"]);
+        // Simulate Web Console saving 8% concurrently while Telegram awaits confirmation.
+        let cur_rev = risk::wallet_rules_revision(&c)?;
+        risk::set_wallet_ratio_checked(
+            &c,
+            &cfg,
+            &wa,
+            Some("0.08".parse()?),
+            "next_trade",
+            &cur_rev,
+            "网页控制台",
+            now(),
+        )?;
+        let (conflict_txt, _) = dm(&bot, &mut c, 15, 7, "确认修改单钱包比例 #14")?.unwrap();
+        assert!(
+            conflict_txt.contains("没有保存") && conflict_txt.contains("其他窗口或设备修改"),
+            "{conflict_txt}"
+        );
+        assert_eq!(
+            risk::wallet_rules(&c)?.get(&wa).unwrap().ratio,
+            Some("0.08".parse()?),
+            "Web's 8% must NOT be overwritten by stale Telegram confirm"
+        );
+
+        // Scenario 101 via Telegram: `/wratio UniqueAlpha default` clears ONLY `ratio`, keeping `max_price=0.75` and `daily_loss=80`!
+        let (rst_pv, rst_kb) = dm(&bot, &mut c, 16, 7, "/wratio UniqueAlpha default")?.unwrap();
+        assert!(rst_pv.contains("8%（独立） → 5%（全局）"), "{rst_pv}");
+        assert_eq!(rst_kb, ["确认修改单钱包比例 #16", "取消"]);
+        let (rst_ok, _) = dm(&bot, &mut c, 17, 7, "确认修改单钱包比例 #16")?.unwrap();
+        assert!(rst_ok.contains("已保存"), "{rst_ok}");
+        let ra2 = risk::wallet_rules(&c)?.get(&wa).cloned().unwrap();
+        assert_eq!(ra2.ratio, None);
+        assert_eq!(ra2.max_price, Some("0.75".parse()?));
+        assert_eq!(ra2.daily_loss, Some("80".parse()?));
+
+        // Read-only `/wratio UniqueAlpha` shows inherited global 5%.
+        let (detail_txt, _) = dm(&bot, &mut c, 18, 7, "/wratio UniqueAlpha")?.unwrap();
+        assert!(
+            detail_txt.contains("5%（全局）") && detail_txt.contains("0.75"),
+            "{detail_txt}"
+        );
+
         Ok(())
     }
 }

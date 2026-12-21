@@ -843,6 +843,15 @@ fn zero_fill_requote_enforces_strict_safety_guards_and_at_most_once() -> Result<
             net_planned_delta: None,
             net_catchup_shares: ZERO,
             net_clears_small_accum: false,
+            global_ratio: None,
+            wallet_ratio: None,
+            effective_ratio: None,
+            ratio_source: None,
+            risk_version_used: 0,
+            net_target_before: None,
+            net_target_after: None,
+            net_our_before: None,
+            net_limit_reason: None,
         };
         c.execute(
             "INSERT INTO intents VALUES(?,?,?,?,?,?)",
@@ -1129,6 +1138,15 @@ fn decisions_linkage_and_per_market_missed_summary_distinguish_terminal_reasons(
             net_planned_delta: None,
             net_catchup_shares: ZERO,
             net_clears_small_accum: false,
+            global_ratio: None,
+            wallet_ratio: None,
+            effective_ratio: None,
+            ratio_source: None,
+            risk_version_used: 0,
+            net_target_before: None,
+            net_target_after: None,
+            net_our_before: None,
+            net_limit_reason: None,
         };
         c.execute(
             "INSERT INTO intents VALUES(?,?,?,?,?,?)",

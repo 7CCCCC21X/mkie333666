@@ -1436,6 +1436,33 @@ pub struct Intent {
     /// True when this BUY intent includes buffered `small_accum` shares (cleared ONLY on confirmed fill).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub net_clears_small_accum: bool,
+    /// Global default ratio in force when this intent was planned (historical audit snapshot).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_ratio: Option<Amount>,
+    /// Per-wallet independent ratio in force when this intent was planned, if configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wallet_ratio: Option<Amount>,
+    /// Final effective ratio actually applied to this intent (never mutated by later rule edits).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_ratio: Option<Amount>,
+    /// Source of effective ratio: `"independent"`, `"global"`, `"fixed_wallet"`, or `"fixed_global"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ratio_source: Option<String>,
+    /// Monotonic risk/wallet-rules config version active when this intent was planned.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub risk_version_used: u64,
+    /// Target net shares before this signal in `TargetNetPosition` mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_target_before: Option<Amount>,
+    /// Target net shares after this signal in `TargetNetPosition` mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_target_after: Option<Amount>,
+    /// Our strategy net shares before this order in `TargetNetPosition` mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_our_before: Option<Amount>,
+    /// Explicit constraint explanation when actual planned/filled ratio was capped below configured ratio.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_limit_reason: Option<String>,
 }
 impl Intent {
     pub fn plan(
@@ -1488,6 +1515,15 @@ impl Intent {
             net_planned_delta: None,
             net_catchup_shares: ZERO,
             net_clears_small_accum: false,
+            global_ratio: None,
+            wallet_ratio: None,
+            effective_ratio: None,
+            ratio_source: None,
+            risk_version_used: 0,
+            net_target_before: None,
+            net_target_after: None,
+            net_our_before: None,
+            net_limit_reason: None,
         }
     }
     /// Atomically updates non-accounting telemetry/terminal metadata on an existing intent row.

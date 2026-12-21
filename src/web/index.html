@@ -528,6 +528,7 @@
             <select id="w-filter" aria-label="筛选账号">
               <option value="all">筛选：全部</option>
               <option value="follow">仅看跟单中</option>
+              <option value="independent_ratio">仅看独立比例</option>
               <option value="watch_only">仅看未跟单（仅观察）</option>
               <option value="has_bal">仅看有余额 (&gt; 0 U)</option>
               <option value="whale">仅看大额 (≥ 1,000 U)</option>
@@ -544,6 +545,10 @@
             </select>
             <select id="w-sort" aria-label="排序方式">
               <option value="default">排序：默认（跟单优先）</option>
+              <option value="ratio_desc">排序：生效比例（高 → 低）</option>
+              <option value="ratio_asc">排序：生效比例（低 → 高）</option>
+              <option value="open_cost_desc">排序：当前持仓成本（高 → 低）</option>
+              <option value="open_cost_asc">排序：当前持仓成本（低 → 高）</option>
               <option value="cash_desc">排序：最近确认现金（高 → 低）</option>
               <option value="cash_asc">排序：最近确认现金（低 → 高）</option>
               <option value="bet_desc">排序：最近投注（新 → 旧）</option>
@@ -658,13 +663,54 @@
     <button id="confirm-ok" type="button" class="primary">确认</button>
   </div>
 </dialog>
+<dialog id="ratio-dialog" aria-labelledby="ratio-title">
+  <form id="ratio-form" class="limits-form" autocomplete="off" novalidate>
+    <h2 id="ratio-title">修改单钱包跟单比例</h2>
+    <p id="ratio-sub" class="muted small"></p>
+    <div class="ratio-mode-group" role="radiogroup" aria-label="比例来源">
+      <label class="ratio-radio"><input type="radio" name="ratio-mode" id="rm-global" value="global"> <span id="rm-global-label">继承全局默认比例</span></label>
+      <label class="ratio-radio"><input type="radio" name="ratio-mode" id="rm-independent" value="independent"> <span>使用独立比例</span></label>
+    </div>
+    <div id="ratio-input-wrap" class="ratio-input-wrap">
+      <div class="field-row">
+        <label for="ratio-pct-input">独立跟单比例</label>
+        <span class="field"><input id="ratio-pct-input" inputmode="decimal" spellcheck="false" placeholder="如 5（代表 5%）"><span class="unit">%</span></span>
+        <span class="hint">填 5 或 5% 均按 5%（0.05）保存，不会误存为 500%；不可设为 0（不自动切回固定金额）</span>
+      </div>
+      <div class="preset-row" role="group" aria-label="快捷比例">
+        <span class="muted small">快捷比例：</span>
+        <button type="button" class="mini preset-btn" data-ratio-preset="1">1%</button>
+        <button type="button" class="mini preset-btn" data-ratio-preset="2">2%</button>
+        <button type="button" class="mini preset-btn" data-ratio-preset="3">3%</button>
+        <button type="button" class="mini preset-btn" data-ratio-preset="5">5%</button>
+        <button type="button" class="mini preset-btn" data-ratio-preset="10">10%</button>
+        <button type="button" class="mini preset-btn" data-ratio-preset="15">15%</button>
+        <button type="button" class="mini preset-btn" data-ratio-preset="20">20%</button>
+      </div>
+    </div>
+    <div id="ratio-live-preview" class="ratio-preview-box"></div>
+    <div class="field-row">
+      <label for="ratio-eff-mode">生效时机</label>
+      <span class="field"><select id="ratio-eff-mode">
+        <option value="next_trade">从下一笔合格交易起生效（默认，绝不自动买卖已有持仓）</option>
+        <option value="reevaluate_now">立即重新评估现有仓位（仅刷新理想持仓与偏离快照，绝不自动买卖）</option>
+      </select></span>
+    </div>
+    <p id="ratio-error" class="error" role="alert" hidden></p>
+    <div class="dialog-actions">
+      <button id="ratio-reset" type="button" class="ghost">恢复全局比例</button>
+      <button id="ratio-cancel" type="button" class="ghost">取消</button>
+      <button id="ratio-save" type="submit" class="primary">预览并保存</button>
+    </div>
+  </form>
+</dialog>
 <dialog id="rule-dialog" aria-labelledby="rule-title">
   <form id="rule-form" class="limits-form" autocomplete="off" novalidate>
     <h2 id="rule-title">单钱包独立风控</h2>
     <p id="rule-sub" class="muted small"></p>
     <div class="field-row">
       <label for="wr-ratio">跟单比例</label>
-      <span class="field"><input id="wr-ratio" inputmode="decimal" spellcheck="false" placeholder="如 0.1 表示 10%（与固定金额二选一）"></span>
+      <span class="field"><input id="wr-ratio" inputmode="decimal" spellcheck="false" placeholder="如 5% 或 0.05（与固定金额二选一；不可填 0）"></span>
     </div>
     <div class="field-row">
       <label for="wr-sizing-mode">比例计算口径</label>
@@ -701,12 +747,24 @@
       <span class="field"><input id="wr-max-order" inputmode="decimal" spellcheck="false" placeholder="留空沿用全局，不超过全局上限"><span class="unit">U</span></span>
     </div>
     <div class="field-row">
+      <label for="wr-max-balance-pct">单笔余额占比上限</label>
+      <span class="field"><input id="wr-max-balance-pct" inputmode="decimal" spellcheck="false" placeholder="如 10% 或 0.1，仅可收紧"></span>
+    </div>
+    <div class="field-row">
       <label for="wr-max-market">单场累计上限</label>
       <span class="field"><input id="wr-max-market" inputmode="decimal" spellcheck="false" placeholder="留空沿用全局，不超过全局上限"><span class="unit">U</span></span>
     </div>
     <div class="field-row">
+      <label for="wr-max-open-cost">最大持仓成本</label>
+      <span class="field"><input id="wr-max-open-cost" inputmode="decimal" spellcheck="false" placeholder="留空不限，按该钱包未平仓成本计"><span class="unit">U</span></span>
+    </div>
+    <div class="field-row">
       <label for="wr-chase">允许追价</label>
       <span class="field"><input id="wr-chase" inputmode="decimal" spellcheck="false" placeholder="留空沿用全局，仅可收紧（≤ 全局追价）"></span>
+    </div>
+    <div class="field-row">
+      <label for="wr-max-chase-pct">相对追价上限</label>
+      <span class="field"><input id="wr-max-chase-pct" inputmode="decimal" spellcheck="false" placeholder="如 5% 或 0.05，仅可收紧"></span>
     </div>
     <div class="field-row">
       <label for="wr-max-price">最高买价</label>
@@ -743,6 +801,14 @@
     <div class="field-row">
       <label for="wr-max-adds">同向加仓上限</label>
       <span class="field"><input id="wr-max-adds" inputmode="numeric" spellcheck="false" placeholder="留空沿用全局，仅可收紧（全局为 0 时禁用）"><span class="unit">次</span></span>
+    </div>
+    <div class="field-row">
+      <label for="wr-add-max-order">单次加仓上限</label>
+      <span class="field"><input id="wr-add-max-order" inputmode="decimal" spellcheck="false" placeholder="留空沿用全局，仅可收紧"><span class="unit">U</span></span>
+    </div>
+    <div class="field-row">
+      <label for="wr-add-min-interval">加仓最小间隔</label>
+      <span class="field"><input id="wr-add-min-interval" inputmode="numeric" spellcheck="false" placeholder="留空沿用全局，仅可加大（0–300000）"><span class="unit">毫秒</span></span>
     </div>
     <p id="rule-error" class="error" role="alert" hidden></p>
     <div class="dialog-actions">

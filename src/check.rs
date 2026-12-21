@@ -116,14 +116,18 @@ pub(crate) fn resume_command(live: bool) -> &'static str {
 pub(crate) struct Names(BTreeMap<String, String>);
 impl Names {
     pub(crate) fn new(g: &Graph) -> Self {
-        Self(
-            g.accounts
-                .iter()
-                // An account added without a note goes by its address.
-                .filter(|(_, x)| !x.name.trim().is_empty())
-                .map(|(a, x)| (a.clone(), clip(&x.name, 20)))
-                .collect(),
-        )
+        let mut map: BTreeMap<String, String> = g
+            .deleted_names
+            .iter()
+            .filter(|(_, name)| !name.trim().is_empty())
+            .map(|(a, name)| (a.clone(), clip(name, 20)))
+            .collect();
+        for (a, x) in &g.accounts {
+            if !x.name.trim().is_empty() {
+                map.insert(a.clone(), clip(&x.name, 20));
+            }
+        }
+        Self(map)
     }
     /// The name, or the start of the address for an account the graph does not know.
     pub(crate) fn of(&self, a: &str) -> String {

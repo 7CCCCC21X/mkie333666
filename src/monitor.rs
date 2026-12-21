@@ -39,6 +39,11 @@ pub struct Graph {
     #[serde(default)]
     recent_recipients: BTreeMap<String, BTreeMap<String, i64>>,
     pub last_snapshot: Option<u64>,
+    /// In-memory lookup of user-deleted accounts (`address -> archived display name`).
+    /// Loaded from `kv["deleted_accounts"]` so historical reviews keep usernames while active
+    /// monitoring, restarts, and discovery exclude deleted addresses.
+    #[serde(skip)]
+    pub deleted_names: BTreeMap<String, String>,
 }
 impl Graph {
     pub fn new(accounts: &[Account]) -> Self {
@@ -55,18 +60,31 @@ impl Graph {
             contracts: BTreeSet::new(),
             recent_recipients: BTreeMap::new(),
             last_snapshot: None,
+            deleted_names: BTreeMap::new(),
         }
     }
     pub fn load(db: &Connection, w: &Watchlist) -> Result<Self> {
         let mut graph =
             db::get::<Self>(db, "watch_graph")?.unwrap_or_else(|| Self::new(&w.accounts));
+        let deleted = follow::deleted(db)?;
+        graph.deleted_names = deleted
+            .iter()
+            .map(|(a, meta)| (a.clone(), clean(&meta.name)))
+            .collect();
         // `paper_signal` marks the watchlist's signal group, which only the checked file
         // sets. Whom the bot follows is the follow list in force.
         for a in graph.accounts.values_mut() {
             a.paper_signal = false;
         }
         for a in &w.accounts {
-            graph.accounts.insert(a.address.clone(), a.clone());
+            if !deleted.contains_key(&a.address) {
+                graph.accounts.insert(a.address.clone(), a.clone());
+            }
+        }
+        for a in deleted.keys() {
+            graph.accounts.remove(a);
+            graph.candidates.remove(a);
+            graph.balances.remove(a);
         }
         Ok(graph)
     }
@@ -132,11 +150,16 @@ impl Graph {
     pub fn addresses(&self, w: &Watchlist) -> BTreeSet<String> {
         w.seeds()
             .into_iter()
+            .filter(|a| !self.deleted_names.contains_key(a))
             .chain(self.accounts.keys().cloned())
             .chain(
                 self.candidates
                     .keys()
-                    .filter(|a| !self.contracts.contains(*a) && !self.public.contains(*a))
+                    .filter(|a| {
+                        !self.contracts.contains(*a)
+                            && !self.public.contains(*a)
+                            && !self.deleted_names.contains_key(*a)
+                    })
                     .cloned(),
             )
             .collect()
@@ -295,7 +318,8 @@ impl Graph {
         balance: Option<Amount>,
         time: i64,
     ) -> Result<bool> {
-        if self.accounts.contains_key(a) {
+        if self.accounts.contains_key(a) || self.deleted_names.contains_key(a) {
+            self.candidates.remove(a);
             return Ok(false);
         }
         let Some(candidate) = self.candidates.get(a) else {
@@ -369,6 +393,7 @@ impl<'a> Tracker<'a> {
             && h.from != h.to
             && !self.trusted.contains(&h.to)
             && !g.accounts.contains_key(&h.to)
+            && !g.deleted_names.contains_key(&h.to)
             && !self.excluded.contains(&h.from)
             && !self.excluded.contains(&h.to)
             && !g.public.contains(&h.from)

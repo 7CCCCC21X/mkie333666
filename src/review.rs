@@ -2978,7 +2978,7 @@ impl StatsStamp {
         let mut q = c.prepare_cached(
             "SELECT key,value FROM kv
              WHERE key IN ('pause','emergency','reorg','live','risk','follow',
-                           'muted_accounts','watch_graph','execution_cash','cash_dirty','funds_ready',
+                           'muted_accounts','deleted_accounts','watch_graph','execution_cash','cash_dirty','funds_ready',
                            'wallet_ready','streak_state','wallet_rules','unredeemed_pending',
                            'unredeemed_ref_cash','live_cash_baseline','monitor_tier_cfg',
                            'pending_waits')

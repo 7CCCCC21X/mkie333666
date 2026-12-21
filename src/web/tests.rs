@@ -2673,3 +2673,181 @@ async fn audit_3f672a9_web_api_wallet_impacts_preround_and_submitted_flag() -> R
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn delete_and_restore_accounts_with_position_guards_and_reimport() -> Result<()> {
+    let s = Console::start(false).await?;
+    let cfg = Config::load("config.json")?;
+    let w = Watchlist::load("watchlist.json")?;
+    let wa = w.accounts[0].address.clone();
+    let wa_name = w.accounts[0].name.clone();
+    let wb = w.accounts[1].address.clone();
+    let manual_addr = "0x1111111111111111111111111111111111119999".to_owned();
+    let t = now();
+    let mut c = db::open(&s.path)?;
+    db::write(&mut c, |tx| {
+        let configured = follow::configured(&cfg, &w, false);
+        follow::adopt(tx, &cfg, &w, &configured, t)?;
+        risk::adopt(tx, &cfg, t)?;
+        Ok(())
+    })?;
+
+    // 1. Add a manual account (`网页添加`) via /api/follow so we test deleting BOTH manual and watchlist accounts.
+    let w0 = s.get("/api/watch", Some(TOKEN)).await?.body;
+    let rev0 = w0["follow_revision"].as_str().unwrap().to_owned();
+    let add_res = s
+        .post_json(
+            "/api/follow",
+            &json!({
+                "items": [{"address": manual_addr, "follow": false, "name": "TempTrader99"}],
+                "revision": rev0
+            }),
+        )
+        .await?;
+    assert_eq!(add_res.status, 200, "{}", add_res.body);
+    let rev1 = add_res.body["follow_revision"].as_str().unwrap().to_owned();
+
+    // 2. Give `wb` an open strategy position -> `/api/watch` must report `can_delete = false`
+    //    and `/api/delete-accounts` must refuse with 409 Conflict!
+    db::write(&mut c, |tx| {
+        let mut pf = Portfolio::load(tx, &cfg, t)?;
+        pf.positions.insert(
+            format!("5500101#{wb}"),
+            crate::orders::Position {
+                leader: wb.clone(),
+                dir: crate::protocol::Direction::U,
+                qty: "25".parse()?,
+                basis: "10".parse()?,
+                spent: "10".parse()?,
+                opens: 1,
+                adds: 0,
+                last_buy_ms: t,
+                buy_order_hashes: Vec::new(),
+                sold: false,
+                seq: 1,
+                leg_cost: "10".parse()?,
+                leg_proceeds: crate::units::ZERO,
+                buy_fee_shares: crate::units::ZERO,
+                rebate_shares: crate::units::ZERO,
+                buy_proof_height: 0,
+                rebate_checked_height: 0,
+                pre_buy_shares: crate::units::ZERO,
+            },
+        );
+        pf.save(tx)?;
+        Ok(())
+    })?;
+    let w_pos = s.get("/api/watch", Some(TOKEN)).await?.body;
+    let wb_row = w_pos["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["address"] == wb)
+        .expect("wb row");
+    assert_eq!(wb_row["can_delete"], json!(false));
+    assert!(wb_row["delete_block_reason"].as_str().is_some());
+
+    let refuse_pos = s
+        .post_json(
+            "/api/delete-accounts",
+            &json!({"addresses": [wb], "revision": rev1}),
+        )
+        .await?;
+    assert_eq!(refuse_pos.status, 409, "{}", refuse_pos.body);
+    assert!(
+        refuse_pos.body["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("未平仓"),
+        "{}",
+        refuse_pos.body
+    );
+
+    // 3. Stale/missing revision must be refused with 409 Conflict.
+    let refuse_rev = s
+        .post_json(
+            "/api/delete-accounts",
+            &json!({"addresses": [manual_addr], "revision": "stale"}),
+        )
+        .await?;
+    assert_eq!(refuse_rev.status, 409, "{}", refuse_rev.body);
+
+    // 4. Delete BOTH the manual account AND a watchlist account (`wa`) in one batch!
+    let del_res = s
+        .post_json(
+            "/api/delete-accounts",
+            &json!({"addresses": [manual_addr, wa], "revision": rev1}),
+        )
+        .await?;
+    assert_eq!(del_res.status, 200, "{}", del_res.body);
+    assert_eq!(del_res.body["deleted_count"], json!(2));
+    let accs = del_res.body["accounts"].as_array().unwrap();
+    assert!(!accs.iter().any(|x| x["address"] == manual_addr));
+    assert!(!accs.iter().any(|x| x["address"] == wa));
+
+    // Verify Graph::load stays deleted, next_start_detail does NOT resurrect `wa`, and historical
+    // Names::new still resolves both archived usernames!
+    let c_read = db::open(&s.path)?;
+    let g_after = crate::monitor::Graph::load(&c_read, &w)?;
+    assert!(!g_after.accounts.contains_key(&manual_addr));
+    assert!(!g_after.accounts.contains_key(&wa));
+    assert!(!g_after.addresses(&w).contains(&wa));
+    assert_eq!(
+        g_after.deleted_names.get(&manual_addr).map(String::as_str),
+        Some("TempTrader99")
+    );
+    let names = crate::check::Names::new(&g_after);
+    assert_eq!(names.of(&manual_addr), "TempTrader99");
+    if !wa_name.is_empty() {
+        assert_eq!(names.of(&wa), crate::units::clip(&wa_name, 20));
+    }
+    let configured = follow::configured(&cfg, &w, false);
+    let merge = follow::next_start_detail(&c_read, &cfg, &configured)?;
+    assert!(
+        !merge.list.contains(&wa),
+        "deleted configured account must not be resurrected into follow list on restart"
+    );
+
+    // 5. Restore `wa` via /api/restore-accounts -> returns as watch-only (follow == false).
+    let rev2 = del_res.body["follow_revision"].as_str().unwrap().to_owned();
+    let rest_res = s
+        .post_json(
+            "/api/restore-accounts",
+            &json!({"addresses": [wa], "revision": rev2}),
+        )
+        .await?;
+    assert_eq!(rest_res.status, 200, "{}", rest_res.body);
+    assert_eq!(rest_res.body["deleted_count"], json!(1));
+    let wa_restored = rest_res.body["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["address"] == wa)
+        .expect("wa restored");
+    assert_eq!(wa_restored["follow"], json!(false));
+
+    // 6. Re-import `manual_addr` with empty name via /api/follow -> clears tombstone and preserves archived name!
+    let rev3 = rest_res.body["follow_revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let reimp = s
+        .post_json(
+            "/api/follow",
+            &json!({
+                "items": [{"address": manual_addr, "follow": false, "name": ""}],
+                "revision": rev3
+            }),
+        )
+        .await?;
+    assert_eq!(reimp.status, 200, "{}", reimp.body);
+    assert_eq!(reimp.body["deleted_count"], json!(0));
+    let m_row = reimp.body["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["address"] == manual_addr)
+        .expect("manual_addr re-imported");
+    assert_eq!(m_row["name"], json!("TempTrader99"));
+    Ok(())
+}

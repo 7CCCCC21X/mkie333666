@@ -1318,6 +1318,11 @@ impl Engine {
             if let Ok(Some(list)) = db::get::<Vec<String>>(c, crate::follow::IN_FORCE) {
                 known.extend(list);
             }
+            if let Ok(del) = crate::follow::deleted(c) {
+                for a in del.keys() {
+                    known.remove(a);
+                }
+            }
             let mut matched = Vec::new();
             let mut seen_leg = BTreeSet::new();
             for (_, maker, pos_id, side, ..) in &raw_fills {

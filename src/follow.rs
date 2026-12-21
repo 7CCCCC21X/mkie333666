@@ -32,6 +32,11 @@ pub const IN_FORCE: &str = "follow";
 /// Watched accounts muted by the user: never followed, hidden by default, silent on alerts,
 /// while remaining in `Graph.accounts` so automatic cluster discovery keeps tracing normally.
 pub const MUTED: &str = "muted_accounts";
+/// Watched accounts explicitly deleted by the user from the watch list (`address -> DeletedAccount`).
+/// Historical orders, reviews, and alert context stay intact; deleted addresses stop being
+/// monitored/followed and are not silently resurrected on restart or auto-discovery unless
+/// explicitly restored or re-imported.
+pub const DELETED: &str = "deleted_accounts";
 /// The configured list at the last start.
 const CONFIGURED: &str = "follow_config";
 /// Whether new associated accounts are followed once confirmed.
@@ -44,6 +49,10 @@ pub const CHANGED: &str = "跟单名单已修改";
 pub const ADDED: &str = "观察账号已添加";
 /// The alert kind of accounts muted or unmuted on the console.
 pub const MUTED_ALERT: &str = "屏蔽名单已修改";
+/// The alert kind of accounts removed from the watch list on the console.
+pub const DELETED_ALERT: &str = "观察账号已删除";
+/// The alert kind of deleted accounts restored to watch-only on the console.
+pub const RESTORED_ALERT: &str = "观察账号已恢复";
 /// Accounts followed at most. A slip of the hand stops here.
 pub const MOST: usize = 100;
 /// Addresses in one change from the console.
@@ -56,6 +65,16 @@ pub const MANUAL: &str = "manual";
 const OLD: &str = "机器人还在用旧版本，改了也不会生效。请先重启换上新版本（实盘：sudo bash live.sh start），再在这里修改";
 
 pub type List = BTreeSet<String>;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeletedAccount {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub group: String,
+    #[serde(default)]
+    pub deleted_ms: i64,
+}
 
 /// The configured list: LIVE_ALLOWLIST in live mode, the signal group in paper mode. Never
 /// our own or a blocked wallet.
@@ -105,6 +124,14 @@ pub fn is_muted(c: &Connection, a: &str) -> Result<bool> {
     .query_row([a], |r| r.get(0))
     .optional()?
     .unwrap_or(false))
+}
+/// Accounts explicitly deleted from the watch list by the user.
+pub fn deleted(c: &Connection) -> Result<BTreeMap<String, DeletedAccount>> {
+    Ok(db::get::<BTreeMap<String, DeletedAccount>>(c, DELETED)?.unwrap_or_default())
+}
+/// Fast lookup for whether `a` was explicitly deleted from the watch list.
+pub fn is_deleted(c: &Connection, a: &str) -> Result<bool> {
+    Ok(deleted(c)?.contains_key(a))
 }
 /// Cached Predict existence checks (`predict_exists:{wallet}` -> `true`/`false`).
 pub(crate) fn predict_statuses(c: &Connection) -> Result<BTreeMap<String, bool>> {
@@ -177,6 +204,9 @@ pub fn discovered(c: &Connection, cfg: &Config, a: &str) -> Result<Option<String
     if is_muted(c, a)? {
         return Ok(Some("该地址已屏蔽，没有自动加入跟单".into()));
     }
+    if is_deleted(c, a)? {
+        return Ok(Some("该地址已从观察名单删除，没有自动加入跟单".into()));
+    }
     // Refuse our own execution wallet, EOA signer owner, exchanges (v1+v2), and excluded addresses.
     if db::get::<String>(c, "executor")?.as_deref() == Some(a)
         || db::get::<String>(c, "signer_owner")?.as_deref() == Some(a)
@@ -217,15 +247,22 @@ pub struct StartMerge {
 /// Never truncates or pops existing legal followed accounts on restart.
 pub fn next_start_detail(c: &Connection, cfg: &Config, configured: &List) -> Result<StartMerge> {
     let muted_set = muted(c)?;
+    let deleted_map = deleted(c)?;
     let mut refused = Vec::new();
     let list = match (db::get::<List>(c, CONFIGURED)?, stored(c)?) {
         (Some(last), Some(mut current)) => {
             for a in last.difference(configured) {
                 current.remove(a);
             }
-            current.retain(|a| permitted(cfg, a) && !muted_set.contains(a));
+            current.retain(|a| {
+                permitted(cfg, a) && !muted_set.contains(a) && !deleted_map.contains_key(a)
+            });
             for a in configured.difference(&last) {
-                if !permitted(cfg, a) || muted_set.contains(a) || current.contains(a) {
+                if !permitted(cfg, a)
+                    || muted_set.contains(a)
+                    || deleted_map.contains_key(a)
+                    || current.contains(a)
+                {
                     continue;
                 }
                 if current.len() < MOST {
@@ -239,7 +276,9 @@ pub fn next_start_detail(c: &Connection, cfg: &Config, configured: &List) -> Res
         _ => {
             let filtered: List = configured
                 .iter()
-                .filter(|a| permitted(cfg, a) && !muted_set.contains(*a))
+                .filter(|a| {
+                    permitted(cfg, a) && !muted_set.contains(*a) && !deleted_map.contains_key(*a)
+                })
                 .cloned()
                 .collect();
             if filtered.len() > MOST {
@@ -472,13 +511,14 @@ impl Row {
     }
 }
 
-/// Stable digest of the follow list, muted set, watched accounts, and candidates before a change.
+/// Stable digest of the follow list, muted set, deleted set, watched accounts, and candidates before a change.
 /// Rejecting a save when the digest moved prevents two windows or Telegram from silently
-/// undoing a concurrent unfollow or mute.
+/// undoing a concurrent unfollow, mute, or deletion.
 fn fingerprint(before: &List, muted_set: &List, g: &Graph) -> String {
     let payload = json!({
         "follow": before,
         "muted": muted_set,
+        "deleted": g.deleted_names.keys().collect::<Vec<_>>(),
         "accounts": g.accounts.keys().collect::<Vec<_>>(),
         "candidates": g.candidates.keys().collect::<Vec<_>>(),
     });
@@ -564,7 +604,18 @@ fn plan(c: &Connection, cfg: &Config, w: &Watchlist, items: &[Item]) -> Result<P
         let row = Row {
             name: match account {
                 Some(x) => clip(&x.name, NAME),
-                None => clip(item.name.trim(), NAME),
+                None => {
+                    let trimmed = item.name.trim();
+                    if trimmed.is_empty() {
+                        graph
+                            .deleted_names
+                            .get(&a)
+                            .map(|s| clip(s, NAME))
+                            .unwrap_or_default()
+                    } else {
+                        clip(trimmed, NAME)
+                    }
+                }
             },
             group: account.map(|x| clip(&x.group, NAME)),
             state,
@@ -582,15 +633,22 @@ fn plan(c: &Connection, cfg: &Config, w: &Watchlist, items: &[Item]) -> Result<P
             }
             if row.state != State::Account {
                 let a = row.address.clone();
+                graph.deleted_names.remove(&a);
                 if let Some(candidate) = graph.candidates.remove(&a) {
                     graph.paths.insert(a.clone(), candidate.path);
                 }
+                let restored_group = w
+                    .accounts
+                    .iter()
+                    .find(|x| x.address == a)
+                    .map(|x| x.group.clone())
+                    .unwrap_or_else(|| MANUAL.into());
                 graph.accounts.insert(
                     a.clone(),
                     Account {
                         name: row.name.clone(),
                         address: a,
-                        group: MANUAL.into(),
+                        group: restored_group,
                         paper_signal: false,
                     },
                 );
@@ -703,6 +761,20 @@ fn apply_change(
     }
     // The list first: saving the graph names each account's part in its alert context.
     db::put(c, IN_FORCE, &p.list)?;
+    let mut del_map = deleted(c)?;
+    let mut del_changed = false;
+    for r in &changed {
+        if r.state != State::Account && del_map.remove(&r.address).is_some() {
+            del_changed = true;
+        }
+    }
+    if del_changed {
+        if del_map.is_empty() {
+            c.execute("DELETE FROM kv WHERE key=?", [DELETED])?;
+        } else {
+            db::put(c, DELETED, &del_map)?;
+        }
+    }
     crate::risk::bump_risk_version(c)?;
     p.graph.save(c)?;
     for r in &changed {
@@ -854,6 +926,271 @@ pub fn set_muted_checked(
         text.push_str("\n取消屏蔽后默认恢复为“仅观察”，如需跟单请在控制台手动开启");
     }
     db::emit(c, &alert_id(c), MUTED_ALERT, time, &text)?;
+    Ok(lines)
+}
+
+/// Removes one or more accounts from the active watch/follow graph with optimistic concurrency
+/// checks and P0 position/order safety guards. Refuses to delete any wallet that currently has
+/// an open strategy position, an unresolved order, or a queued pending exit. Historical orders,
+/// decisions, reviews, and archived display names are preserved intact; deleted wallets can be
+/// restored anytime via `restore_deleted_checked` or by re-importing the address.
+#[allow(clippy::too_many_arguments)]
+pub fn delete_accounts_checked(
+    c: &Connection,
+    cfg: &Config,
+    w: &Watchlist,
+    addresses: &[String],
+    by: By,
+    time: i64,
+    expected_revision: &str,
+) -> Result<Vec<String>> {
+    if !editable(c)? {
+        bail!(Refused(OLD.into()));
+    }
+    if addresses.is_empty() || addresses.len() > MOST {
+        bail!(Refused(format!("一次最多删除 1 到 {MOST} 个地址")));
+    }
+    let mut g = Graph::load(c, w)?;
+    let before_follow = list(c, cfg, w)?;
+    let before_muted = muted(c)?;
+    let rev = fingerprint(&before_follow, &before_muted, &g);
+    if expected_revision.trim().is_empty() {
+        bail!(Refused(
+            "请求缺少跟单名单版本号（可能是旧版页面），请刷新页面核对后再删除".into()
+        ));
+    }
+    if expected_revision != rev {
+        bail!(Refused(
+            "跟单名单刚才已在其他窗口或设备修改，请刷新核对后再删除".into()
+        ));
+    }
+    let mut normalized = Vec::with_capacity(addresses.len());
+    let mut seen = BTreeSet::new();
+    for raw in addresses {
+        let Ok(a) = address(raw.trim()) else {
+            bail!(Refused(format!(
+                "地址格式不对：{}（应为 0x 加 40 位十六进制字符）",
+                clip(raw.trim(), 64)
+            )));
+        };
+        if !g.accounts.contains_key(&a) {
+            bail!(Refused(format!("不在观察账号列表中：{a}")));
+        }
+        if seen.insert(a.clone()) {
+            normalized.push(a);
+        }
+    }
+    // P0 safety guards: NEVER delete a wallet that still owns an open strategy position,
+    // an unresolved order, or a queued pending exit.
+    let pf = crate::orders::Portfolio::load(c, cfg, time)?;
+    let open_pos_leaders: BTreeSet<String> = pf
+        .positions
+        .values()
+        .filter(|p| p.qty > crate::units::ZERO)
+        .map(|p| p.leader.clone())
+        .collect();
+    let mut open_intent_leaders = BTreeSet::new();
+    {
+        let mut q =
+            c.prepare_cached("SELECT data FROM intents WHERE status IN ('UNKNOWN','PENDING')")?;
+        for row in q.query_map([], |r| r.get::<_, String>(0))? {
+            if let Ok(intent) = serde_json::from_str::<crate::orders::Intent>(&row?) {
+                open_intent_leaders.insert(intent.leader);
+            }
+        }
+    }
+    let pending_exit_leaders: BTreeSet<String> = crate::engine::load_pending_exits(c)?
+        .into_iter()
+        .map(|e| e.fill.wallet)
+        .collect();
+    for a in &normalized {
+        let who = label(&g, a);
+        if open_pos_leaders.contains(a) {
+            bail!(Refused(format!(
+                "{who} 当前仍有未平仓策略持仓，请等待平仓或结算后再删除"
+            )));
+        }
+        if open_intent_leaders.contains(a) {
+            bail!(Refused(format!(
+                "{who} 当前有未完成订单，请等订单确认完结后再删除"
+            )));
+        }
+        if pending_exit_leaders.contains(a) {
+            bail!(Refused(format!(
+                "{who} 当前有排队待执行的退出单，请等退出完成后再删除"
+            )));
+        }
+    }
+    let mut after_follow = before_follow.clone();
+    let mut after_muted = before_muted.clone();
+    let mut after_deleted = deleted(c)?;
+    let mut rules = crate::risk::wallet_rules(c)?;
+    let mut rules_changed = false;
+    let mut removed_lines = Vec::with_capacity(normalized.len());
+    let mut unfollowed = Vec::new();
+    for a in &normalized {
+        let who = label(&g, a);
+        let acc = g.accounts.remove(a).expect("checked above");
+        g.balances.remove(a);
+        g.paths.remove(a);
+        g.candidates.remove(a);
+        let clean_name = crate::units::clean(&acc.name);
+        g.deleted_names.insert(a.clone(), clean_name.clone());
+        after_deleted.insert(
+            a.clone(),
+            DeletedAccount {
+                name: clean_name,
+                group: acc.group,
+                deleted_ms: time,
+            },
+        );
+        let dropped = after_follow.remove(a);
+        if dropped {
+            unfollowed.push(a.clone());
+        }
+        after_muted.remove(a);
+        if rules.remove(a).is_some() {
+            rules_changed = true;
+        }
+        c.execute("DELETE FROM kv WHERE key=?", [format!("wallet_mon:{a}")])?;
+        if dropped {
+            removed_lines.push(format!("已删除并取消跟单：{who}"));
+        } else {
+            removed_lines.push(format!("已删除观察账号：{who}"));
+        }
+    }
+    db::put(c, DELETED, &after_deleted)?;
+    if after_follow != before_follow {
+        db::put(c, IN_FORCE, &after_follow)?;
+    }
+    if after_muted != before_muted {
+        db::put(c, MUTED, &after_muted)?;
+    }
+    if rules_changed {
+        db::put(c, "wallet_rules", &rules)?;
+    }
+    crate::risk::bump_risk_version(c)?;
+    g.save(c)?;
+    let mut audit = json!({
+        "by": "web",
+        "addresses": normalized,
+        "unfollowed": unfollowed,
+        "deleted_count": after_deleted.len(),
+        "follow_count": after_follow.len(),
+    });
+    if let By::Telegram(user) = by {
+        audit["by"] = json!("telegram");
+        audit["user"] = json!(user);
+    }
+    db::audit(c, "delete_account", audit)?;
+    let mut text = format!("{}，立即生效\n{}", by.text(), removed_lines.join("\n"));
+    if !unfollowed.is_empty() {
+        text.push_str(&format!("\n现在跟单 {} 个账号", after_follow.len()));
+    }
+    text.push_str("\n历史订单、复盘与盈亏记录均保留不受影响；如需重新跟踪，可在控制台“已删除”列表一键恢复或重新导入地址");
+    db::emit(c, &alert_id(c), DELETED_ALERT, time, &text)?;
+    Ok(removed_lines)
+}
+
+/// Restores one or more previously deleted accounts back into `Graph.accounts` as watch-only
+/// (never auto-following). Requires a matching `expected_revision`.
+#[allow(clippy::too_many_arguments)]
+pub fn restore_deleted_checked(
+    c: &Connection,
+    cfg: &Config,
+    w: &Watchlist,
+    addresses: &[String],
+    by: By,
+    time: i64,
+    expected_revision: &str,
+) -> Result<Vec<String>> {
+    if !editable(c)? {
+        bail!(Refused(OLD.into()));
+    }
+    if addresses.is_empty() || addresses.len() > MOST {
+        bail!(Refused(format!("一次最多恢复 1 到 {MOST} 个地址")));
+    }
+    let mut g = Graph::load(c, w)?;
+    let before_follow = list(c, cfg, w)?;
+    let before_muted = muted(c)?;
+    let rev = fingerprint(&before_follow, &before_muted, &g);
+    if expected_revision.trim().is_empty() {
+        bail!(Refused(
+            "请求缺少跟单名单版本号（可能是旧版页面），请刷新页面核对后再恢复".into()
+        ));
+    }
+    if expected_revision != rev {
+        bail!(Refused(
+            "跟单名单刚才已在其他窗口或设备修改，请刷新核对后再恢复".into()
+        ));
+    }
+    let mut del_map = deleted(c)?;
+    let mut normalized = Vec::with_capacity(addresses.len());
+    let mut seen = BTreeSet::new();
+    for raw in addresses {
+        let Ok(a) = address(raw.trim()) else {
+            bail!(Refused(format!(
+                "地址格式不对：{}（应为 0x 加 40 位十六进制字符）",
+                clip(raw.trim(), 64)
+            )));
+        };
+        if !del_map.contains_key(&a) {
+            bail!(Refused(format!("不在已删除列表中：{a}")));
+        }
+        if seen.insert(a.clone()) {
+            normalized.push(a);
+        }
+    }
+    let mut lines = Vec::with_capacity(normalized.len());
+    for a in &normalized {
+        let meta = del_map.remove(a).expect("checked above");
+        g.deleted_names.remove(a);
+        let restored = w
+            .accounts
+            .iter()
+            .find(|x| x.address == *a)
+            .cloned()
+            .unwrap_or_else(|| Account {
+                name: meta.name.clone(),
+                address: a.clone(),
+                group: if meta.group.trim().is_empty() {
+                    MANUAL.into()
+                } else {
+                    meta.group.clone()
+                },
+                paper_signal: false,
+            });
+        let who = if restored.name.trim().is_empty() {
+            a.clone()
+        } else {
+            format!("{} ({a})", clip(&restored.name, NAME))
+        };
+        g.accounts.insert(a.clone(), restored);
+        lines.push(format!("已恢复为仅观察：{who}"));
+    }
+    if del_map.is_empty() {
+        c.execute("DELETE FROM kv WHERE key=?", [DELETED])?;
+    } else {
+        db::put(c, DELETED, &del_map)?;
+    }
+    crate::risk::bump_risk_version(c)?;
+    g.save(c)?;
+    let mut audit = json!({
+        "by": "web",
+        "addresses": normalized,
+        "deleted_count": del_map.len(),
+    });
+    if let By::Telegram(user) = by {
+        audit["by"] = json!("telegram");
+        audit["user"] = json!(user);
+    }
+    db::audit(c, "restore_account", audit)?;
+    let text = format!(
+        "{}，立即生效\n{}\n恢复后默认为“仅观察”，不会自动开启跟单；如需跟单请在控制台手动开启",
+        by.text(),
+        lines.join("\n")
+    );
+    db::emit(c, &alert_id(c), RESTORED_ALERT, time, &text)?;
     Ok(lines)
 }
 

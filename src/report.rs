@@ -531,10 +531,16 @@ fn display(text: &str) -> String {
         .collect()
 }
 fn names(g: &Graph) -> BTreeMap<&str, String> {
-    g.accounts
+    let mut out: BTreeMap<&str, String> = g
+        .deleted_names
         .iter()
-        .map(|(a, account)| (a.as_str(), clean(&account.name)))
-        .collect()
+        .filter(|(_, name)| !name.trim().is_empty())
+        .map(|(a, name)| (a.as_str(), clean(name)))
+        .collect();
+    for (a, account) in &g.accounts {
+        out.insert(a.as_str(), clean(&account.name));
+    }
+    out
 }
 /// The money limits are those in force, which the console can change. `risk` holds them as
 /// the console sends them back, `configured` as the config or risk file set them.
@@ -841,6 +847,7 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
     let g = Graph::load(c, w)?;
     let followed = follow::list(c, cfg, w)?;
     let muted = follow::muted(c)?;
+    let deleted_map = follow::deleted(c)?;
     let predict_statuses = follow::predict_statuses(c)?;
     let bets = follow::last_bets_at(c, t)?;
     let activity_statuses = follow::activity_statuses(c)?;
@@ -852,13 +859,30 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
     let streaks = risk::StreakState::load(c, t)?;
     let pf = Portfolio::load(c, cfg, t)?;
     let (_, _, pending_by_wallet) = crate::orders::pending_buy_exposure_all(c)?;
+    let mut open_pos_leaders = std::collections::BTreeSet::new();
     let mut open_risk_by_wallet: BTreeMap<&str, crate::units::Amount> = BTreeMap::new();
     for pos in pf.positions.values().filter(|p| p.qty > ZERO) {
+        open_pos_leaders.insert(pos.leader.as_str());
         let e = open_risk_by_wallet
             .entry(pos.leader.as_str())
             .or_insert(ZERO);
         *e = e.plus(pos.worst_round_loss())?;
     }
+    let mut open_intent_leaders = std::collections::BTreeSet::new();
+    {
+        let mut q =
+            c.prepare_cached("SELECT data FROM intents WHERE status IN ('UNKNOWN','PENDING')")?;
+        for row in q.query_map([], |r| r.get::<_, String>(0))? {
+            if let Ok(intent) = serde_json::from_str::<crate::orders::Intent>(&row?) {
+                open_intent_leaders.insert(intent.leader);
+            }
+        }
+    }
+    let pending_exit_leaders: std::collections::BTreeSet<String> =
+        crate::engine::load_pending_exits(c)?
+            .into_iter()
+            .map(|e| e.fill.wallet)
+            .collect();
     let perf_map = crate::review::wallet_perf_map(c, t)?;
     let mut muted_count = 0usize;
     let mut missing_predict_count = 0usize;
@@ -922,9 +946,21 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
                 .and_then(|r| r.allow_reversal)
                 .unwrap_or(cfg.reversals > 0);
             let eff_max_adds = rule.and_then(|r| r.max_adds).unwrap_or(risk.max_adds);
+            let delete_block_reason: Option<&'static str> = if open_pos_leaders.contains(a.as_str())
+            {
+                Some("当前有未平仓策略持仓，请等待平仓或结算后再删除")
+            } else if open_intent_leaders.contains(a) {
+                Some("当前有未完成订单，请等订单确认完结后再删除")
+            } else if pending_exit_leaders.contains(a) {
+                Some("当前有排队待执行的退出单，请等退出完成后再删除")
+            } else {
+                None
+            };
             let mut row = json!({
                 "address":a,"name":clean(&x.name),"group":clean(&x.group),"follow":followed.contains(a),
                 "muted":is_muted,"predict_exists":predict_exists,
+                "can_delete":delete_block_reason.is_none(),
+                "delete_block_reason":delete_block_reason,
                 "cash":g.balances.get(a),"hops":g.paths.get(a).map(Vec::len),
                 "last_bet_ms":last.map(|(ms, _, _)| ms),
                 "last_bet_tracked":last.and_then(|(_, _, tracked)| tracked),
@@ -973,6 +1009,29 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
             row
         })
         .collect::<Vec<_>>();
+    let mut deleted_accounts: Vec<Value> = deleted_map
+        .iter()
+        .map(|(a, meta)| {
+            json!({
+                "address": a,
+                "name": clean(&meta.name),
+                "group": clean(&meta.group),
+                "deleted_ms": meta.deleted_ms,
+            })
+        })
+        .collect();
+    deleted_accounts.sort_by(|a, b| {
+        b["deleted_ms"]
+            .as_i64()
+            .unwrap_or(0)
+            .cmp(&a["deleted_ms"].as_i64().unwrap_or(0))
+            .then_with(|| {
+                a["address"]
+                    .as_str()
+                    .unwrap_or("")
+                    .cmp(b["address"].as_str().unwrap_or(""))
+            })
+    });
     let mut candidates = g.candidates.iter().collect::<Vec<_>>();
     candidates.sort_by_key(|(_, x)| x.next_ms);
     let candidates = candidates
@@ -993,6 +1052,7 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
     Ok(json!({
         "live":live,"follow_count":followed.len(),"follow_limit":follow::MOST,
         "muted_count":muted_count,"missing_predict_count":missing_predict_count,
+        "deleted_count":deleted_accounts.len(),"deleted_accounts":deleted_accounts,
         "follow_editable":follow::editable(c)?,"follow_auto":follow::auto(c)?,"follow_revision":follow::revision(c, cfg, w)?,"wallet_rules_revision":rules_rev,"most_items":follow::MOST_ITEMS,"name_chars":follow::NAME,
         "monitor_summary":mon.summary,"tier_config":mon.config,"historical_trimmed":historical_trimmed,
         "today_bjt":beijing_day(t),

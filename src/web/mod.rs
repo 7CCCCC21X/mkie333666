@@ -314,6 +314,15 @@ struct MuteChange {
     revision: Option<String>,
 }
 
+/// Deletes or restores watched accounts with optimistic concurrency verification.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccountAddressesChange {
+    addresses: Vec<String>,
+    #[serde(default)]
+    revision: Option<String>,
+}
+
 /// Manually wakes or refreshes a watched wallet into Priority verification without touching
 /// follow permissions or risk limits.
 #[derive(Deserialize)]
@@ -567,6 +576,18 @@ impl App {
                     return Ok(not_allowed("POST"));
                 }
                 return self.mute(req).await;
+            }
+            "/api/delete-accounts" => {
+                if get {
+                    return Ok(not_allowed("POST"));
+                }
+                return self.delete_accounts(req).await;
+            }
+            "/api/restore-accounts" => {
+                if get {
+                    return Ok(not_allowed("POST"));
+                }
+                return self.restore_accounts(req).await;
             }
             "/api/wake" => {
                 if get {
@@ -913,6 +934,100 @@ impl App {
             },
         }
     }
+    /// Removes one or more watched accounts after verifying optimistic revision and open-position guards.
+    async fn delete_accounts(self: Arc<Self>, req: Request<Incoming>) -> Result<Reply> {
+        let body = match body(req, limit("/api/delete-accounts")).await {
+            Ok(body) => body,
+            Err(reply) => return Ok(reply),
+        };
+        let Ok(change) = serde_json::from_slice::<AccountAddressesChange>(&body) else {
+            return Ok(error(StatusCode::BAD_REQUEST, "删除请求的格式不对"));
+        };
+        if change.addresses.is_empty() || change.addresses.len() > follow::MOST {
+            return Ok(error(
+                StatusCode::BAD_REQUEST,
+                &format!("一次最多删除 1 到 {} 个地址", follow::MOST),
+            ));
+        }
+        let app = self.clone();
+        let saved = tokio::task::spawn_blocking(move || {
+            let lines = {
+                let mut c = app.writer.lock().unwrap_or_else(PoisonError::into_inner);
+                let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let lines = follow::delete_accounts_checked(
+                    &tx,
+                    &app.cfg,
+                    &app.w,
+                    &change.addresses,
+                    follow::By::Web,
+                    now(),
+                    change.revision.as_deref().unwrap_or(""),
+                )?;
+                tx.commit()?;
+                lines
+            };
+            app.clear_caches();
+            let mut r = app.reader.lock().unwrap_or_else(PoisonError::into_inner);
+            let tx = r.transaction_with_behavior(TransactionBehavior::Deferred)?;
+            let mut view = report::watch(&tx, &app.cfg, &app.w)?;
+            view["changes"] = json!(lines);
+            Ok::<_, anyhow::Error>(view)
+        });
+        match saved.await? {
+            Ok(view) => Ok(json_reply(StatusCode::OK, &view)),
+            Err(e) => match e.downcast_ref::<Refused>() {
+                Some(refused) => Ok(error(StatusCode::CONFLICT, &refused.0)),
+                None => Err(e),
+            },
+        }
+    }
+    /// Restores one or more previously deleted accounts back as watch-only.
+    async fn restore_accounts(self: Arc<Self>, req: Request<Incoming>) -> Result<Reply> {
+        let body = match body(req, limit("/api/restore-accounts")).await {
+            Ok(body) => body,
+            Err(reply) => return Ok(reply),
+        };
+        let Ok(change) = serde_json::from_slice::<AccountAddressesChange>(&body) else {
+            return Ok(error(StatusCode::BAD_REQUEST, "恢复请求的格式不对"));
+        };
+        if change.addresses.is_empty() || change.addresses.len() > follow::MOST {
+            return Ok(error(
+                StatusCode::BAD_REQUEST,
+                &format!("一次最多恢复 1 到 {} 个地址", follow::MOST),
+            ));
+        }
+        let app = self.clone();
+        let saved = tokio::task::spawn_blocking(move || {
+            let lines = {
+                let mut c = app.writer.lock().unwrap_or_else(PoisonError::into_inner);
+                let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let lines = follow::restore_deleted_checked(
+                    &tx,
+                    &app.cfg,
+                    &app.w,
+                    &change.addresses,
+                    follow::By::Web,
+                    now(),
+                    change.revision.as_deref().unwrap_or(""),
+                )?;
+                tx.commit()?;
+                lines
+            };
+            app.clear_caches();
+            let mut r = app.reader.lock().unwrap_or_else(PoisonError::into_inner);
+            let tx = r.transaction_with_behavior(TransactionBehavior::Deferred)?;
+            let mut view = report::watch(&tx, &app.cfg, &app.w)?;
+            view["changes"] = json!(lines);
+            Ok::<_, anyhow::Error>(view)
+        });
+        match saved.await? {
+            Ok(view) => Ok(json_reply(StatusCode::OK, &view)),
+            Err(e) => match e.downcast_ref::<Refused>() {
+                Some(refused) => Ok(error(StatusCode::CONFLICT, &refused.0)),
+                None => Err(e),
+            },
+        }
+    }
     /// Manually wakes or refreshes a watched wallet into Priority verification without changing
     /// follow permissions or risk limits.
     async fn wake(self: Arc<Self>, req: Request<Incoming>) -> Result<Reply> {
@@ -1178,7 +1293,10 @@ impl App {
 
 /// The largest body a path takes.
 fn limit(path: &str) -> usize {
-    if path == "/api/follow" || path == "/api/mute" {
+    if matches!(
+        path,
+        "/api/follow" | "/api/mute" | "/api/delete-accounts" | "/api/restore-accounts"
+    ) {
         FOLLOW_LIMIT
     } else if path == "/api/limits" || path == "/api/wallet-rule" {
         LIMITS_BODY_LIMIT

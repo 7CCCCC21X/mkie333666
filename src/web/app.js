@@ -18,6 +18,11 @@
   let ruleDialogGen = 0;
   let editWindowMs = null;
   const inFlight = new Set();
+  const WATCH_SORT_KEY = 'predict-console-watch-sort';
+  let watchSelected = new Set();
+  let overviewRankSort = { key: 'pnl', dir: 'desc' };
+  let leaderDaySort = { key: 'pnl', dir: 'desc' };
+  let leaderAllSort = { key: 'pnl', dir: 'desc' };
   let decisionRows = [];
   let signalRows = [];
   let alertRows = [];
@@ -346,12 +351,74 @@
     }
     return h('span', { title: addr || '' }, name || '—');
   }
-  // cols: { label, num, wrap, cell(row) }
+  function parseDecToBigInt(v) {
+    if (v === null || v === undefined || v === '') return null;
+    const s = String(v).trim();
+    const m = /^([+-]?)(\d+)(?:\.(\d+))?$/.exec(s);
+    if (!m) return null;
+    const sign = m[1] === '-' ? -1n : 1n;
+    const whole = m[2];
+    const frac = (m[3] || '').slice(0, 18).padEnd(18, '0');
+    return sign * (BigInt(whole) * 1000000000000000000n + BigInt(frac));
+  }
+  function cmpOptDec(aVal, bVal, dir) {
+    const ba = parseDecToBigInt(aVal);
+    const bb = parseDecToBigInt(bVal);
+    if (ba === null && bb === null) return 0;
+    if (ba === null) return 1;
+    if (bb === null) return -1;
+    if (ba === bb) return 0;
+    const d = ba < bb ? -1 : 1;
+    return dir === 'asc' ? d : -d;
+  }
+  function cmpOptNum(aVal, bVal, dir) {
+    const na = (aVal === null || aVal === undefined || aVal === '') ? NaN : Number(aVal);
+    const nb = (bVal === null || bVal === undefined || bVal === '') ? NaN : Number(bVal);
+    const ha = Number.isFinite(na);
+    const hb = Number.isFinite(nb);
+    if (!ha && !hb) return 0;
+    if (!ha) return 1;
+    if (!hb) return -1;
+    if (na === nb) return 0;
+    return dir === 'asc' ? (na - nb) : (nb - na);
+  }
+  function toggleSortState(state, key, defaultDir = 'desc') {
+    if (state.key === key) {
+      state.dir = state.dir === 'desc' ? 'asc' : 'desc';
+    } else {
+      state.key = key;
+      state.dir = defaultDir;
+    }
+  }
+  // cols: { label, head, cls, num, wrap, sortKey, sortTitle, cell(row) }
   function table(cols, rows, opts = {}) {
     if (!rows.length) return h('p', { class: 'empty', text: opts.empty || '暂无数据' });
-    const cls = (c) => [c.num ? 'num' : '', c.wrap ? 'wrap' : ''].join(' ').trim() || null;
+    const cls = (c) => [c.num ? 'num' : '', c.wrap ? 'wrap' : '', c.cls || ''].join(' ').trim() || null;
+    const sort = opts.sort || null;
+    const thCell = (c) => {
+      if (c.head) {
+        return h('th', { class: [c.num ? 'num' : '', c.cls || ''].join(' ').trim() || null, scope: 'col' }, c.head);
+      }
+      if (sort && c.sortKey) {
+        const active = sort.key === c.sortKey;
+        const ariaSort = active ? (sort.dir === 'asc' ? 'ascending' : 'descending') : 'none';
+        const ind = active ? (sort.dir === 'asc' ? '↑' : '↓') : '↕';
+        const btn = h('button', {
+          type: 'button',
+          class: 'th-sort',
+          title: c.sortTitle || ('点击按「' + c.label + '」切换升/降序'),
+        }, h('span', { text: c.label }), h('span', { class: 'sort-ind', 'aria-hidden': 'true', text: ind }));
+        btn.addEventListener('click', () => sort.onSort(c.sortKey));
+        return h('th', {
+          class: [c.num ? 'num' : '', 'sortable', c.cls || ''].join(' ').trim(),
+          scope: 'col',
+          'aria-sort': ariaSort,
+        }, btn);
+      }
+      return h('th', { class: [c.num ? 'num' : '', c.cls || ''].join(' ').trim() || null, scope: 'col', text: c.label });
+    };
     return h('table', null,
-      h('thead', null, h('tr', null, cols.map((c) => h('th', { class: c.num ? 'num' : null, scope: 'col', text: c.label })))),
+      h('thead', null, h('tr', null, cols.map(thCell))),
       h('tbody', null, rows.map((r) => h('tr', { class: opts.rowClass ? opts.rowClass(r) : null },
         cols.map((c) => h('td', { class: cls(c) }, c.cell(r)))))));
   }
@@ -536,9 +603,31 @@
     const cls = String(r.pnl).startsWith('+') ? 'pnl-pos' : String(r.pnl).startsWith('-') ? 'pnl-neg' : null;
     return h('strong', { class: cls, text: signed(r.pnl) });
   }
+  function sortPerfRows(rows, st) {
+    const dir = st.dir;
+    const key = st.key;
+    const mul = dir === 'asc' ? 1 : -1;
+    return [...rows].sort((a, b) => {
+      if (key === 'name') {
+        const na = String(a.name || a.leader || '');
+        const nb = String(b.name || b.leader || '');
+        return mul * na.localeCompare(nb);
+      }
+      if (key === 'follow') return mul * (Number(!!a.follow) - Number(!!b.follow));
+      if (key === 'rounds') return cmpOptNum(a.rounds, b.rounds, dir);
+      if (key === 'wins') return cmpOptNum(a.wins, b.wins, dir);
+      if (key === 'losses') return cmpOptNum(a.losses, b.losses, dir);
+      if (key === 'rate') return cmpOptNum(a.win_rate, b.win_rate, dir) || cmpOptNum(a.rounds, b.rounds, 'desc');
+      if (key === 'pnl') return cmpOptDec(a.settled ? a.pnl : null, b.settled ? b.pnl : null, dir);
+      if (key === 'roi') return cmpOptNum(a.roi, b.roi, dir);
+      if (key === 'cost') return cmpOptDec(a.cost, b.cost, dir);
+      if (key === 'bet') return cmpOptNum(a.last_bet_ms || null, b.last_bet_ms || null, dir);
+      return 0;
+    });
+  }
   function drawOverviewRank() {
     if (!lastPerf || !lastPerf.rankings) return;
-    const rows = lastPerf.rankings[rankWindow] || [];
+    const rows = sortPerfRows(lastPerf.rankings[rankWindow] || [], overviewRankSort);
     for (const b of document.querySelectorAll('[data-rank]')) {
       const on = b.dataset.rank === rankWindow;
       b.className = 'mini' + (on ? ' primary' : '');
@@ -546,15 +635,25 @@
     }
     const followLbl = live ? '实盘跟单' : '模拟跟单';
     put('o-rank', table([
-      { label: '钱包', cell: (r) => who(r.leader, r.name) },
-      { label: '状态', cell: (r) => (r.follow ? chip('good', followLbl) : h('span', { class: 'muted', text: '已停跟' })) },
-      { label: '场次（赢/输）', num: true, cell: (r) => (r.settled ? num(r.rounds, 0) + '（' + num(r.wins, 0) + '/' + num(r.losses, 0) + '）' : num(r.rounds, 0)) },
-      { label: '我的胜率', num: true, cell: rate },
-      { label: '我的盈亏', num: true, cell: pnlBadge },
-      { label: 'ROI', num: true, cell: roiText },
-      { label: '买入花费', num: true, cell: (r) => usd(r.cost) },
-      { label: '最近投注', cell: lastBetCell },
-    ], rows, { empty: '该时段暂无跟单记录' }));
+      { label: '钱包', sortKey: 'name', cell: (r) => who(r.leader, r.name) },
+      { label: '状态', sortKey: 'follow', cell: (r) => (r.follow ? chip('good', followLbl) : h('span', { class: 'muted', text: '已停跟' })) },
+      { label: '场次（赢/输）', num: true, sortKey: 'rounds', cell: (r) => (r.settled ? num(r.rounds, 0) + '（' + num(r.wins, 0) + '/' + num(r.losses, 0) + '）' : num(r.rounds, 0)) },
+      { label: '我的胜率', num: true, sortKey: 'rate', cell: rate },
+      { label: '我的盈亏', num: true, sortKey: 'pnl', cell: pnlBadge },
+      { label: 'ROI', num: true, sortKey: 'roi', cell: roiText },
+      { label: '买入花费', num: true, sortKey: 'cost', cell: (r) => usd(r.cost) },
+      { label: '最近投注', sortKey: 'bet', cell: lastBetCell },
+    ], rows, {
+      empty: '该时段暂无跟单记录',
+      sort: {
+        key: overviewRankSort.key,
+        dir: overviewRankSort.dir,
+        onSort: (k) => {
+          toggleSortState(overviewRankSort, k, k === 'name' ? 'asc' : 'desc');
+          drawOverviewRank();
+        },
+      },
+    }));
   }
   function renderOverview(o) {
     live = !!o.live;
@@ -1848,18 +1947,34 @@
     return String(v).replace(/^-/, '\u2212') + ' U';
   }
   const rate = (t) => (t.win_rate === null || t.win_rate === undefined ? '—' : t.win_rate + '%');
-  function tallyTable(rows, empty) {
+  function tallyTable(rows, empty, sortState, onRedraw) {
+    const sorted = sortState ? sortPerfRows(rows || [], sortState) : (rows || []);
     return table([
-      { label: '跟单对象', cell: (r) => who(r.leader, r.name) },
-      { label: '状态', cell: (r) => (r.follow ? chip('good', '跟单中') : chip('warn', '已停跟')) },
-      { label: '场次', num: true, cell: (r) => num(r.rounds, 0) },
-      { label: '赢', num: true, cell: (r) => num(r.wins, 0) },
-      { label: '输', num: true, cell: (r) => num(r.losses, 0) },
-      { label: '我的胜率', num: true, cell: rate },
-      { label: '我的盈亏', num: true, cell: pnlBadge },
-      { label: 'ROI', num: true, cell: roiText },
-      { label: '买入花费', num: true, cell: (r) => usd(r.cost) },
-    ], rows, { empty });
+      { label: '跟单对象', sortKey: 'name', cell: (r) => who(r.leader, r.name) },
+      { label: '状态', sortKey: 'follow', cell: (r) => (r.follow ? chip('good', '跟单中') : chip('neutral', '已停跟')) },
+      { label: '场次', num: true, sortKey: 'rounds', cell: (r) => num(r.rounds, 0) },
+      { label: '赢', num: true, sortKey: 'wins', cell: (r) => num(r.wins, 0) },
+      { label: '输', num: true, sortKey: 'losses', cell: (r) => num(r.losses, 0) },
+      { label: '我的胜率', num: true, sortKey: 'rate', cell: rate },
+      { label: '我的盈亏', num: true, sortKey: 'pnl', cell: pnlBadge },
+      { label: 'ROI', num: true, sortKey: 'roi', cell: roiText },
+      { label: '买入花费', num: true, sortKey: 'cost', cell: (r) => usd(r.cost) },
+    ], sorted, {
+      empty,
+      sort: sortState && onRedraw ? {
+        key: sortState.key,
+        dir: sortState.dir,
+        onSort: (k) => {
+          toggleSortState(sortState, k, k === 'name' ? 'asc' : 'desc');
+          onRedraw();
+        },
+      } : null,
+    });
+  }
+  function drawReviewLeaders() {
+    if (!reviewData) return;
+    put('v-leaders', tallyTable(reviewData.leaders, '这一天没有下单', leaderDaySort, drawReviewLeaders));
+    put('v-overall', tallyTable(reviewData.overall_leaders, '还没有下单的场次', leaderAllSort, drawReviewLeaders));
   }
   function renderReview(v) {
     reviewData = v;
@@ -1934,8 +2049,7 @@
       ], gr) : null);
     }
     drawReviewTables();
-    put('v-leaders', tallyTable(v.leaders, '这一天没有下单'));
-    put('v-overall', tallyTable(v.overall_leaders, '还没有下单的场次'));
+    drawReviewLeaders();
     put('v-bands', table([
       { label: '买入价格区间', cell: (b) => b.band },
       { label: '场次', num: true, cell: (b) => num(b.rounds, 0) },
@@ -2243,6 +2357,112 @@
     if (a.cash === null || a.cash === undefined || a.cash === '') return false;
     return !isZeroRawCash(a) && Number(a.cash) > 0;
   }
+  function isWhaleRawCash(a) {
+    if (!isPositiveRawCash(a)) return false;
+    const bi = parseDecToBigInt(a.cash);
+    if (bi !== null) return bi >= 1000000000000000000000n; // >= 1000 U
+    return Number(a.cash) >= 1000;
+  }
+  function cashCell(a) {
+    const tips = [];
+    if (a.balance_checked_ms) {
+      tips.push('确认时间：' + formatActivityTime(a.balance_checked_ms));
+    }
+    if (a.balance_block) tips.push('区块：' + a.balance_block);
+    const title = tips.length ? tips.join(' · ') : '';
+    if (a.cash === null || a.cash === undefined || a.cash === '') {
+      return h('span', { class: 'cash-unknown', title: title || '尚未完成首次链上余额快照' }, '未知');
+    }
+    const cls = isWhaleRawCash(a) ? 'cash-whale' : (isPositiveRawCash(a) ? 'cash-pos' : 'cash-zero');
+    return h('span', { class: cls, title: title || String(a.cash) + ' U' }, usd(a.cash));
+  }
+  const TIER_RANK = { priority: 0, normal: 1, low: 2, dormant: 3 };
+  const WATCH_SORT_DEFAULT_DIR = {
+    name: 'asc',
+    group: 'asc',
+    follow: 'desc',
+    tier: 'asc',
+    rate: 'desc',
+    rounds: 'desc',
+    pnl: 'desc',
+    bet: 'desc',
+    cash: 'desc',
+    hops: 'desc',
+  };
+  function parseWatchSort(val) {
+    if (!val || val === 'default') return { key: 'default', dir: 'desc' };
+    const idx = val.lastIndexOf('_');
+    if (idx <= 0) return { key: 'default', dir: 'desc' };
+    const key = val.slice(0, idx);
+    const dir = val.slice(idx + 1) === 'asc' ? 'asc' : 'desc';
+    return { key, dir };
+  }
+  function setWatchSortValue(val) {
+    const sel = $('w-sort');
+    if (sel) {
+      const exists = [...sel.options].some((o) => o.value === val);
+      sel.value = exists ? val : 'default';
+    }
+    try { sessionStorage.setItem(WATCH_SORT_KEY, val || 'default'); } catch (_) {}
+  }
+  function toggleWatchSort(key) {
+    const cur = parseWatchSort($('w-sort') ? $('w-sort').value : 'default');
+    const nextDir = cur.key === key
+      ? (cur.dir === 'desc' ? 'asc' : 'desc')
+      : (WATCH_SORT_DEFAULT_DIR[key] || 'desc');
+    setWatchSortValue(key + '_' + nextDir);
+    drawWatchAccounts();
+  }
+  function matchesWatchFilter(a, filterKey, todayBjt) {
+    if (filterKey === 'follow') return !!a.follow && !a.muted;
+    if (filterKey === 'watch_only') return !a.follow && !a.muted;
+    if (filterKey === 'has_bal') return isPositiveRawCash(a);
+    if (filterKey === 'whale') return isWhaleRawCash(a);
+    if (filterKey === 'zero_bal') return isZeroRawCash(a);
+    if (filterKey === 'zero_no_bet') return isZeroRawCash(a) && !(a.last_bet_ms && Number(a.last_bet_ms) > 0);
+    if (filterKey === 'has_bet') return !!(a.last_bet_ms && Number(a.last_bet_ms) > 0);
+    if (filterKey === 'has_perf') return !!(a.my_perf && a.my_perf.rounds > 0);
+    if (filterKey === 'loss_or_cool') return Number(a.wallet_losses || 0) > 0 || !!(a.cooldown_until && a.cooldown_until > Date.now());
+    if (filterKey === 'active') return ['priority', 'normal'].includes(a.tier || 'normal');
+    if (filterKey === 'sleeping') return ['low', 'dormant'].includes(a.tier || 'normal');
+    if (filterKey === 'error') return ['fail', 'partial_fail'].includes(a.activity_state || '');
+    if (filterKey === 'position') return !!(a.has_open_position || a.has_target_position || a.has_pending_order);
+    if (filterKey === 'woken') return !!(a.last_wake_ms && todayBjt > 0 && Number(a.last_wake_day || 0) === todayBjt);
+    return true;
+  }
+  function updateBatchBar(filteredAccounts) {
+    const bar = $('w-batch-bar');
+    if (!bar) return;
+    const edit = editable();
+    if (!edit || !watchView) {
+      bar.hidden = true;
+      return;
+    }
+    const visibleSet = new Set(filteredAccounts.map((a) => a.address));
+    const selectedRows = filteredAccounts.filter((a) => watchSelected.has(a.address));
+    if (!selectedRows.length) {
+      bar.hidden = true;
+      return;
+    }
+    bar.hidden = false;
+    const canFollow = selectedRows.filter((a) => !a.follow && !a.muted).length;
+    const canUnfollow = selectedRows.filter((a) => a.follow).length;
+    const canMute = selectedRows.filter((a) => !a.muted).length;
+    const canDel = selectedRows.filter((a) => a.can_delete !== false).length;
+    const blockedDel = selectedRows.length - canDel;
+    const hiddenSelected = [...watchSelected].filter((addr) => !visibleSet.has(addr)).length;
+    $('w-batch-count').textContent = '已选 ' + selectedRows.length + ' 个'
+      + (hiddenSelected ? '（另有 ' + hiddenSelected + ' 个不在当前筛选）' : '')
+      + (blockedDel ? ' · 其中 ' + blockedDel + ' 个有持仓/未结订单不可删除' : '');
+    $('w-batch-follow').disabled = canFollow === 0;
+    $('w-batch-follow').textContent = '批量跟单' + (canFollow ? ' (' + canFollow + ')' : '');
+    $('w-batch-unfollow').disabled = canUnfollow === 0;
+    $('w-batch-unfollow').textContent = '批量取消跟单' + (canUnfollow ? ' (' + canUnfollow + ')' : '');
+    $('w-batch-mute').disabled = canMute === 0;
+    $('w-batch-mute').textContent = '批量屏蔽' + (canMute ? ' (' + canMute + ')' : '');
+    $('w-batch-delete').disabled = canDel === 0;
+    $('w-batch-delete').textContent = '批量删除' + (canDel ? ' (' + canDel + ')' : '');
+  }
   function drawWatchAccounts() {
     const w = watchView;
     if (!w) return;
@@ -2254,31 +2474,67 @@
     const onlyFollow = $('w-only-follow').checked;
     const showMuted = $('w-show-muted') ? $('w-show-muted').checked : false;
     const sortBy = $('w-sort') ? $('w-sort').value : 'default';
+    const sortState = parseWatchSort(sortBy);
     const mutedCount = Number(w.muted_count || 0);
     const missingCount = Number(w.missing_predict_count || 0);
+    const deletedCount = Number(w.deleted_count || 0);
     const todayBjt = Number(w.today_bjt || 0);
+    // Prune stale selections for accounts removed elsewhere.
+    const validAddrSet = new Set((w.accounts || []).map((a) => a.address));
+    for (const addr of [...watchSelected]) {
+      if (!validAddrSet.has(addr)) watchSelected.delete(addr);
+    }
     if ($('w-muted-count')) $('w-muted-count').textContent = mutedCount > 0 ? ' (' + mutedCount + ')' : '';
     const muteBtn = $('w-mute-missing');
     if (muteBtn) {
       muteBtn.hidden = !(edit && missingCount > 0);
       muteBtn.textContent = '屏蔽未在 Predict 查到 (' + missingCount + ')';
     }
+    const delBtn = $('w-deleted-btn');
+    if (delBtn) {
+      delBtn.hidden = deletedCount <= 0;
+      delBtn.textContent = '已删除 (' + deletedCount + ')';
+    }
+    const pool = (w.accounts || []).filter((a) => showMuted || !a.muted);
+    // Quick filter pills with live counts
+    const quickWrap = $('w-quick-filters');
+    if (quickWrap) {
+      const defs = [
+        ['all', '全部'],
+        ['follow', '跟单中'],
+        ['watch_only', '仅观察'],
+        ['has_bal', '有余额'],
+        ['whale', '大额 ≥1000 U'],
+        ['has_bet', '有投注'],
+        ['has_perf', '有盈亏'],
+        ['loss_or_cool', '连亏/冷却'],
+        ['zero_no_bet', '0 U 无投注'],
+      ];
+      const activeKey = onlyFollow && filterBy === 'all' ? 'follow' : filterBy;
+      quickWrap.replaceChildren(...defs.map(([k, label]) => {
+        const cnt = k === 'all' ? pool.length : pool.filter((a) => matchesWatchFilter(a, k, todayBjt)).length;
+        const btn = h('button', {
+          type: 'button',
+          class: 'qchip' + (activeKey === k ? ' active' : ''),
+          'aria-pressed': String(activeKey === k),
+        }, label, h('span', { class: 'qcount', text: num(cnt, 0) }));
+        btn.addEventListener('click', () => {
+          if ($('w-filter')) $('w-filter').value = k;
+          if ($('w-only-follow')) $('w-only-follow').checked = false;
+          drawWatchAccounts();
+        });
+        return btn;
+      }));
+    }
     const cmpDefault = (a, b) => Number(!!a.muted) - Number(!!b.muted)
       || Number(b.follow) - Number(a.follow)
       || Number(!a.name) - Number(!b.name)
       || String(a.name || '').localeCompare(String(b.name || ''))
       || String(a.address).localeCompare(String(b.address));
-    const accounts = [...w.accounts]
+    const accounts = pool
       .filter((a) => {
-        if (!showMuted && a.muted) return false;
         if (onlyFollow && !a.follow) return false;
-        if (filterBy === 'has_bal' && !isPositiveRawCash(a)) return false;
-        if (filterBy === 'zero_bal' && !isZeroRawCash(a)) return false;
-        if (filterBy === 'active' && !['priority', 'normal'].includes(a.tier || 'normal')) return false;
-        if (filterBy === 'sleeping' && !['low', 'dormant'].includes(a.tier || 'normal')) return false;
-        if (filterBy === 'error' && !['fail', 'partial_fail'].includes(a.activity_state || '')) return false;
-        if (filterBy === 'position' && !(a.has_open_position || a.has_target_position || a.has_pending_order)) return false;
-        if (filterBy === 'woken' && !(a.last_wake_ms && todayBjt > 0 && Number(a.last_wake_day || 0) === todayBjt)) return false;
+        if (!matchesWatchFilter(a, filterBy, todayBjt)) return false;
         if (q) {
           const hit = String(a.address || '').toLowerCase().includes(q)
             || String(a.name || '').toLowerCase().includes(q)
@@ -2289,84 +2545,187 @@
         return true;
       })
       .sort((a, b) => {
+        const mutedCmp = Number(!!a.muted) - Number(!!b.muted);
+        if (mutedCmp !== 0) return mutedCmp;
         const pa = a.my_perf;
         const pb = b.my_perf;
-        if (sortBy === 'pnl_desc') {
-          return Number(!!a.muted) - Number(!!b.muted)
-            || Number(!!(pb && pb.settled)) - Number(!!(pa && pa.settled))
-            || ((pb ? pb.pnl_num : 0) - (pa ? pa.pnl_num : 0))
+        const k = sortState.key;
+        const dir = sortState.dir;
+        const mul = dir === 'asc' ? 1 : -1;
+        if (k === 'cash') {
+          return cmpOptDec(a.cash, b.cash, dir) || cmpDefault(a, b);
+        }
+        if (k === 'bet') {
+          return cmpOptNum(a.last_bet_ms || null, b.last_bet_ms || null, dir) || cmpDefault(a, b);
+        }
+        if (k === 'pnl') {
+          return cmpOptNum(pa && pa.settled ? pa.pnl_num : null, pb && pb.settled ? pb.pnl_num : null, dir)
             || cmpDefault(a, b);
         }
-        if (sortBy === 'pnl_asc') {
-          return Number(!!a.muted) - Number(!!b.muted)
-            || Number(!!(pb && pb.settled)) - Number(!!(pa && pa.settled))
-            || ((pa ? pa.pnl_num : 0) - (pb ? pb.pnl_num : 0))
+        if (k === 'rate') {
+          return cmpOptNum(pa ? pa.win_rate : null, pb ? pb.win_rate : null, dir)
+            || cmpOptNum(pa ? pa.rounds : 0, pb ? pb.rounds : 0, 'desc')
             || cmpDefault(a, b);
         }
-        if (sortBy === 'rate_desc') {
-          const ha = pa && pa.win_rate !== null && pa.win_rate !== undefined;
-          const hb = pb && pb.win_rate !== null && pb.win_rate !== undefined;
-          return Number(!!a.muted) - Number(!!b.muted)
-            || Number(!!hb) - Number(!!ha)
-            || ((hb ? pb.win_rate : -1) - (ha ? pa.win_rate : -1))
-            || ((pb ? pb.rounds : 0) - (pa ? pa.rounds : 0))
-            || cmpDefault(a, b);
+        if (k === 'rounds') {
+          return cmpOptNum(pa ? pa.rounds : 0, pb ? pb.rounds : 0, dir) || cmpDefault(a, b);
         }
-        if (sortBy === 'rounds_desc') {
-          return Number(!!a.muted) - Number(!!b.muted)
-            || ((pb ? pb.rounds : 0) - (pa ? pa.rounds : 0))
-            || cmpDefault(a, b);
+        if (k === 'name') {
+          const na = String(a.name || '').trim();
+          const nb = String(b.name || '').trim();
+          if (!na && !nb) return mul * String(a.address).localeCompare(String(b.address));
+          if (!na) return 1;
+          if (!nb) return -1;
+          return mul * na.localeCompare(nb) || cmpDefault(a, b);
         }
-        if (sortBy === 'bet_desc') {
-          return Number(!!a.muted) - Number(!!b.muted)
-            || (Number(b.last_bet_ms || 0) - Number(a.last_bet_ms || 0))
-            || cmpDefault(a, b);
+        if (k === 'group') {
+          const ga = String(GROUP[a.group] || a.group || '');
+          const gb = String(GROUP[b.group] || b.group || '');
+          return mul * ga.localeCompare(gb) || cmpDefault(a, b);
+        }
+        if (k === 'follow') {
+          return mul * (Number(!!a.follow) - Number(!!b.follow)) || cmpDefault(a, b);
+        }
+        if (k === 'tier') {
+          const ra = TIER_RANK[a.tier || 'normal'] ?? 9;
+          const rb = TIER_RANK[b.tier || 'normal'] ?? 9;
+          return mul * (ra - rb) || cmpDefault(a, b);
+        }
+        if (k === 'hops') {
+          return cmpOptNum(a.hops || null, b.hops || null, dir) || cmpDefault(a, b);
         }
         return cmpDefault(a, b);
       });
-    const visibleTotal = showMuted ? w.accounts.length : Math.max(0, w.accounts.length - mutedCount);
+    const visibleTotal = pool.length;
     const mutedPart = mutedCount > 0 && !showMuted ? ' · 已隐藏屏蔽 ' + mutedCount + ' 个' : '';
     const limitPart = w.follow_limit ? ' / ' + w.follow_limit : '';
     $('w-follow').textContent = (q || onlyFollow || filterBy !== 'all')
       ? '显示 ' + accounts.length + ' / ' + visibleTotal + ' 个（跟单 ' + w.follow_count + limitPart + ' 个' + mutedPart + '）'
       : '跟单 ' + w.follow_count + limitPart + ' 个' + mutedPart;
+    const summaryBar = $('w-summary-bar');
+    if (summaryBar) {
+      let followCnt = 0;
+      let posCashCnt = 0;
+      let betCnt = 0;
+      let sumCash = 0;
+      for (const a of accounts) {
+        if (a.follow && !a.muted) followCnt += 1;
+        if (isPositiveRawCash(a)) {
+          posCashCnt += 1;
+          const c = Number(a.cash);
+          if (Number.isFinite(c)) sumCash += c;
+        }
+        if (a.last_bet_ms && Number(a.last_bet_ms) > 0) betCnt += 1;
+      }
+      summaryBar.replaceChildren(
+        h('span', null, '当前显示 ', h('strong', { text: num(accounts.length, 0) }), ' / ', num(visibleTotal, 0), ' 个'),
+        h('span', null, '跟单中 ', h('strong', { text: num(followCnt, 0) })),
+        h('span', null, '有余额 ', h('strong', { text: num(posCashCnt, 0) }), '（合计 ', h('strong', { text: usd(sumCash) }), '）'),
+        h('span', null, '有投注 ', h('strong', { text: num(betCnt, 0) })),
+        h('span', { class: 'muted', text: '提示：点击「最近确认现金」「最近投注」「我的盈亏」等列标题可一键切换升/降序' }),
+      );
+    }
+    updateBatchBar(accounts);
+    const allChecked = accounts.length > 0 && accounts.every((a) => watchSelected.has(a.address));
+    const someChecked = accounts.some((a) => watchSelected.has(a.address));
+    const selectAllCb = edit ? h('input', {
+      type: 'checkbox',
+      'aria-label': '全选当前显示的账号',
+      title: '全选 / 取消全选当前显示的账号',
+    }) : null;
+    if (selectAllCb) {
+      selectAllCb.checked = allChecked;
+      selectAllCb.indeterminate = !allChecked && someChecked;
+      selectAllCb.addEventListener('change', () => {
+        if (selectAllCb.checked) {
+          for (const a of accounts) watchSelected.add(a.address);
+        } else {
+          for (const a of accounts) watchSelected.delete(a.address);
+        }
+        drawWatchAccounts();
+      });
+    }
+    const delMini = (a) => {
+      const can = a.can_delete !== false;
+      const btn = h('button', {
+        type: 'button',
+        class: 'mini danger',
+        'data-delete-address': a.address,
+        title: can ? '从观察名单删除（不删历史订单与复盘，随时可恢复）' : (a.delete_block_reason || '当前有持仓或未结订单，暂不能删除'),
+        text: '删除',
+      });
+      if (!can) btn.disabled = true;
+      return btn;
+    };
     put('w-accounts', table([
-      { label: '名称', cell: accountNameCell },
-      { label: '分组', cell: (a) => h('span', { title: a.group || '' }, GROUP[a.group] || a.group || '—') },
+      edit && {
+        cls: 'chk-col',
+        head: selectAllCb,
+        cell: (a) => {
+          const cb = h('input', {
+            type: 'checkbox',
+            'data-select-addr': a.address,
+            'aria-label': '选择 ' + (a.name || short(a.address)),
+          });
+          cb.checked = watchSelected.has(a.address);
+          cb.addEventListener('change', () => {
+            if (cb.checked) watchSelected.add(a.address);
+            else watchSelected.delete(a.address);
+            const allNow = accounts.length > 0 && accounts.every((x) => watchSelected.has(x.address));
+            const someNow = accounts.some((x) => watchSelected.has(x.address));
+            if (selectAllCb) {
+              selectAllCb.checked = allNow;
+              selectAllCb.indeterminate = !allNow && someNow;
+            }
+            updateBatchBar(accounts);
+          });
+          return cb;
+        },
+      },
+      { label: '名称', sortKey: 'name', cell: accountNameCell },
+      { label: '分组', sortKey: 'group', cell: (a) => h('span', { title: a.group || '' }, GROUP[a.group] || a.group || '—') },
       { label: '地址', cell: (a) => address(a.address) },
       {
         label: '跟单权限',
+        sortKey: 'follow',
         cell: (a) => (a.muted
           ? chip('neutral', '已屏蔽')
           : (a.follow ? chip('good', followed) : '仅观察')),
       },
-      { label: '监控分层', cell: tierCell },
-      { label: '我的跟单（胜率）', cell: myPerfRateCell },
-      { label: '我的盈亏', num: true, cell: myPerfPnlCell },
+      { label: '监控分层', sortKey: 'tier', cell: tierCell },
+      { label: '我的跟单（胜率）', sortKey: 'rate', cell: myPerfRateCell },
+      { label: '我的盈亏', num: true, sortKey: 'pnl', cell: myPerfPnlCell },
       { label: '独立风控', wrap: true, cell: walletRuleCell },
-      { label: '最近投注', cell: lastBetCell },
-      { label: '最近确认现金', num: true, cell: (a) => (a.cash === null || a.cash === undefined ? '未知' : usd(a.cash)) },
-      { label: '资金路径', num: true, cell: (a) => (a.hops ? a.hops + ' 跳' : '—') },
+      { label: '最近投注', sortKey: 'bet', cell: lastBetCell },
+      { label: '最近确认现金', num: true, sortKey: 'cash', sortTitle: '点击按「最近确认现金」切换升/降序（未知金额自动排在末尾）', cell: cashCell },
+      { label: '资金路径', num: true, sortKey: 'hops', cell: (a) => (a.hops ? a.hops + ' 跳' : '—') },
       edit && {
         label: '操作',
         cell: (a) => {
-          if (a.muted) return mini('取消屏蔽', { 'data-mute-address': a.address, 'data-mute': 'false' });
+          if (a.muted) {
+            return h('span', { class: 'act-group' },
+              mini('取消屏蔽', { 'data-mute-address': a.address, 'data-mute': 'false' }),
+              delMini(a));
+          }
           const sleeping = a.tier === 'low' || a.tier === 'dormant';
-          return h('span', null,
+          return h('span', { class: 'act-group' },
             mini(a.follow ? '取消跟单' : '跟单', { 'data-address': a.address, 'data-follow': String(!a.follow) }),
-            ' ',
             sleeping
               ? mini('唤醒', { 'data-wake-address': a.address, 'data-refresh': 'false' })
               : mini('刷新', { 'data-wake-address': a.address, 'data-refresh': 'true' }),
-            ' ',
             mini('风控', { 'data-rule-address': a.address }),
-            ' ',
-            mini('屏蔽', { 'data-mute-address': a.address, 'data-mute': 'true' }));
+            mini('屏蔽', { 'data-mute-address': a.address, 'data-mute': 'true' }),
+            delMini(a));
         },
       },
     ].filter(Boolean), accounts, {
-      rowClass: (a) => (a.muted ? 'dim' : null),
+      rowClass: (a) => (a.muted ? 'dim' : (a.follow ? 'row-follow' : null)),
       empty: (q || onlyFollow || filterBy !== 'all') ? '没有符合条件的账号' : '没有观察账号',
+      sort: {
+        key: sortState.key,
+        dir: sortState.dir,
+        onSort: toggleWatchSort,
+      },
     }));
   }
   function renderWatch(w) {
@@ -2374,10 +2733,11 @@
     const block = blockText(w.head);
     const head = block ? '，截至区块 ' + block : '';
     const mutedPart = Number(w.muted_count || 0) > 0 ? '，已屏蔽 ' + w.muted_count + ' 个' : '';
-    $('w-sub').textContent = '图谱账号 ' + w.accounts.length + ' 个' + mutedPart + '，待复核 ' + w.candidates.length + ' 个，公共路径地址 ' + w.public + ' 个，合约 ' + w.contracts + ' 个，外部大额阈值 ' + usd(w.threshold) + head;
+    const deletedPart = Number(w.deleted_count || 0) > 0 ? '，已删除 ' + w.deleted_count + ' 个' : '';
+    $('w-sub').textContent = '图谱账号 ' + w.accounts.length + ' 个' + mutedPart + deletedPart + '，待复核 ' + w.candidates.length + ' 个，公共路径地址 ' + w.public + ' 个，合约 ' + w.contracts + ' 个，外部大额阈值 ' + usd(w.threshold) + head;
     const edit = editable();
     $('w-note').textContent = edit
-      ? '跟单权限、监控分层和交易风控彼此独立：进入“低频监控”绝不代表取消跟单，实时成交与 USDT 转入监听始终保持开启；收到转账或链上成交会自动唤醒。已屏蔽的账号默认隐藏、不跟单且不发提醒，但自动关联地址仍正常查询。'
+      ? '跟单权限、监控分层和交易风控彼此独立：进入“低频监控”绝不代表取消跟单，实时成交与 USDT 转入监听始终保持开启；已屏蔽账号默认隐藏但不影响自动关联查询；已删除账号将彻底停止监控与自动发现（保留历史订单与复盘，随时可恢复或重新导入）。'
       : '机器人换上新版本后，才能在这里修改跟单名单和导入地址（' + (w.live ? '实盘：sudo bash live.sh start' : '重启模拟盘') + '）。';
     const trimmed = Array.isArray(w.historical_trimmed) ? w.historical_trimmed : [];
     const trimEl = $('w-trimmed-note');
@@ -2776,10 +3136,273 @@
       return false;
     }
   }
+  async function saveDelete(addresses) {
+    if (!watchView || !editable() || !addresses.length) return false;
+    const baseRevision = watchView.follow_revision || '';
+    if (!baseRevision) {
+      flash('缺少跟单名单版本号，请刷新页面核对后再删除', 'bad');
+      refresh();
+      return false;
+    }
+    const session = token;
+    const sGen = sessionGen;
+    const aGen = ++actionGen;
+    const valid = () => !!token && token === session && sGen === sessionGen && aGen === actionGen;
+    const byAddr = new Map((watchView.accounts || []).map((a) => [a.address, a]));
+    const rows = addresses.map((addr) => byAddr.get(addr)).filter(Boolean);
+    const blocked = rows.filter((a) => a.can_delete === false);
+    const deletable = rows.filter((a) => a.can_delete !== false);
+    if (!deletable.length) {
+      flash(blocked[0] ? (blocked[0].delete_block_reason || '所选地址当前有持仓或未结订单，暂不能删除') : '没有可删除的地址', 'bad');
+      return false;
+    }
+    const preview = deletable.slice(0, 8).map((a) => (a.name ? a.name + ' ' : '') + short(a.address) + (a.follow ? '（当前跟单中）' : ''));
+    if (deletable.length > 8) preview.push('… 等共 ' + deletable.length + ' 个地址');
+    const dropping = deletable.filter((a) => a.follow).length;
+    const lines = ['将从观察名单中删除以下 ' + deletable.length + ' 个地址：', ...preview, ''];
+    if (blocked.length) {
+      lines.push('已自动跳过 ' + blocked.length + ' 个有未平仓持仓或未完成订单的地址。');
+    }
+    if (dropping) {
+      lines.push('注意：其中 ' + dropping + ' 个当前正在跟单，删除后会同时取消跟单并停止一切监控。');
+    }
+    lines.push('删除后将停止该地址的轮询、跟单与自动关联发现，不再出现在“观察账号”表中。');
+    lines.push('历史订单、复盘与盈亏记录完整保留；随时可在“已删除”列表一键恢复或重新导入地址。');
+    const ok = await confirmed({
+      title: deletable.length > 1 ? '批量删除观察账号？' : '删除该观察账号？',
+      text: lines.join('\n'),
+      ok: '确认删除',
+      danger: true,
+    });
+    if (!ok || !valid()) return false;
+    const targetAddrs = deletable.map((a) => a.address);
+    try {
+      const view = await api('/api/delete-accounts', 'POST', { addresses: targetAddrs, revision: baseRevision });
+      if (!token || token !== session || sGen !== sessionGen) return false;
+      for (const addr of targetAddrs) watchSelected.delete(addr);
+      controlGen += 1;
+      drawn.delete('watch');
+      if (tab === 'watch') renderWatch(view);
+      if ($('deleted-dialog') && $('deleted-dialog').open) drawDeletedDialog();
+      const done = view.changes || [];
+      flash(done.length > 3 ? '已删除 ' + done.length + ' 个观察账号' : done.join('；'), 'ok');
+      refresh();
+      return true;
+    } catch (err) {
+      if (err instanceof AuthError) {
+        logout('令牌已失效，请重新输入');
+        return false;
+      }
+      if (valid()) {
+        flash(err.message, 'bad');
+        if (err.message && err.message.includes('其他窗口或设备修改')) refresh();
+      }
+      return false;
+    }
+  }
+  async function saveRestore(addresses) {
+    if (!watchView || !editable() || !addresses.length) return false;
+    const baseRevision = watchView.follow_revision || '';
+    if (!baseRevision) {
+      flash('缺少跟单名单版本号，请刷新页面核对后再恢复', 'bad');
+      refresh();
+      return false;
+    }
+    const session = token;
+    const sGen = sessionGen;
+    const aGen = ++actionGen;
+    const valid = () => !!token && token === session && sGen === sessionGen && aGen === actionGen;
+    try {
+      const view = await api('/api/restore-accounts', 'POST', { addresses, revision: baseRevision });
+      if (!token || token !== session || sGen !== sessionGen) return false;
+      controlGen += 1;
+      drawn.delete('watch');
+      if (tab === 'watch') renderWatch(view);
+      drawDeletedDialog();
+      if (!(view.deleted_accounts || []).length && $('deleted-dialog') && $('deleted-dialog').open) {
+        $('deleted-dialog').close();
+      }
+      const done = view.changes || [];
+      flash(done.length > 3 ? '已恢复 ' + done.length + ' 个账号为仅观察' : done.join('；'), 'ok');
+      refresh();
+      return true;
+    } catch (err) {
+      if (err instanceof AuthError) {
+        logout('令牌已失效，请重新输入');
+        return false;
+      }
+      if (valid()) {
+        flash(err.message, 'bad');
+        if (err.message && err.message.includes('其他窗口或设备修改')) refresh();
+      }
+      return false;
+    }
+  }
+  function drawDeletedDialog() {
+    const rows = (watchView && watchView.deleted_accounts) || [];
+    const edit = editable();
+    const allBtn = $('del-restore-all');
+    if (allBtn) {
+      allBtn.hidden = !(edit && rows.length > 0);
+      allBtn.textContent = '全部恢复为仅观察 (' + rows.length + ')';
+    }
+    put('del-table', table([
+      { label: '名称', cell: (d) => who(d.address, d.name) },
+      { label: '分组', cell: (d) => GROUP[d.group] || d.group || '—' },
+      { label: '地址', cell: (d) => address(d.address) },
+      { label: '删除时间', cell: (d) => (d.deleted_ms ? formatActivityTime(d.deleted_ms) : '—') },
+      edit && {
+        label: '操作',
+        cell: (d) => mini('恢复为仅观察', { 'data-restore-address': d.address }),
+      },
+    ].filter(Boolean), rows, { empty: '没有已删除的账号' }));
+  }
+  function openDeletedDialog() {
+    drawDeletedDialog();
+    const dlg = $('deleted-dialog');
+    if (!dlg) return;
+    if (typeof dlg.showModal === 'function') dlg.showModal();
+    else dlg.setAttribute('open', '');
+  }
+  if ($('w-deleted-btn')) {
+    $('w-deleted-btn').addEventListener('click', openDeletedDialog);
+  }
+  if ($('del-close')) {
+    $('del-close').addEventListener('click', () => $('deleted-dialog').close());
+  }
+  if ($('del-restore-all')) {
+    $('del-restore-all').addEventListener('click', async () => {
+      const rows = (watchView && watchView.deleted_accounts) || [];
+      if (!rows.length) return;
+      const btn = $('del-restore-all');
+      btn.disabled = true;
+      try {
+        await saveRestore(rows.map((d) => d.address));
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+  if ($('del-table')) {
+    $('del-table').addEventListener('click', async (e) => {
+      const b = e.target.closest('button[data-restore-address]');
+      if (!b || !editable()) return;
+      b.disabled = true;
+      try {
+        await saveRestore([b.dataset.restoreAddress]);
+      } finally {
+        b.disabled = false;
+      }
+    });
+  }
+  function currentSelectedWatchRows() {
+    if (!watchView) return [];
+    const showMuted = $('w-show-muted') ? $('w-show-muted').checked : false;
+    const onlyFollow = $('w-only-follow') ? $('w-only-follow').checked : false;
+    const filterBy = $('w-filter') ? $('w-filter').value : 'all';
+    const rawQ = $('w-search') ? $('w-search').value.trim() : '';
+    const q = (extractWalletAddress(rawQ) || rawQ).toLowerCase();
+    const todayBjt = Number(watchView.today_bjt || 0);
+    return (watchView.accounts || []).filter((a) => {
+      if (!watchSelected.has(a.address)) return false;
+      if (!showMuted && a.muted) return false;
+      if (onlyFollow && !a.follow) return false;
+      if (!matchesWatchFilter(a, filterBy, todayBjt)) return false;
+      if (q) {
+        const hit = String(a.address || '').toLowerCase().includes(q)
+          || String(a.name || '').toLowerCase().includes(q)
+          || String(GROUP[a.group] || a.group || '').toLowerCase().includes(q)
+          || String(a.tier_label || '').toLowerCase().includes(q);
+        if (!hit) return false;
+      }
+      return true;
+    });
+  }
+  if ($('w-batch-clear')) {
+    $('w-batch-clear').addEventListener('click', () => {
+      watchSelected.clear();
+      drawWatchAccounts();
+    });
+  }
+  if ($('w-batch-follow')) {
+    $('w-batch-follow').addEventListener('click', async () => {
+      const targets = currentSelectedWatchRows().filter((a) => !a.follow && !a.muted);
+      if (!targets.length || !editable()) return;
+      const baseRevision = watchView && watchView.follow_revision ? watchView.follow_revision : null;
+      const btn = $('w-batch-follow');
+      btn.disabled = true;
+      try {
+        const saved = await saveFollow(
+          targets.map((a) => ({ address: a.address, follow: true })),
+          (text) => flash(text, 'bad'),
+          { baseRevision },
+        );
+        if (saved) {
+          watchSelected.clear();
+          drawWatchAccounts();
+        }
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+  if ($('w-batch-unfollow')) {
+    $('w-batch-unfollow').addEventListener('click', async () => {
+      const targets = currentSelectedWatchRows().filter((a) => a.follow);
+      if (!targets.length || !editable()) return;
+      const baseRevision = watchView && watchView.follow_revision ? watchView.follow_revision : null;
+      const btn = $('w-batch-unfollow');
+      btn.disabled = true;
+      try {
+        const saved = await saveFollow(
+          targets.map((a) => ({ address: a.address, follow: false })),
+          (text) => flash(text, 'bad'),
+          { baseRevision },
+        );
+        if (saved) {
+          watchSelected.clear();
+          drawWatchAccounts();
+        }
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+  if ($('w-batch-mute')) {
+    $('w-batch-mute').addEventListener('click', async () => {
+      const targets = currentSelectedWatchRows().filter((a) => !a.muted).map((a) => a.address);
+      if (!targets.length || !editable()) return;
+      const btn = $('w-batch-mute');
+      btn.disabled = true;
+      try {
+        const saved = await saveMute(targets, true);
+        if (saved) {
+          watchSelected.clear();
+          drawWatchAccounts();
+        }
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+  if ($('w-batch-delete')) {
+    $('w-batch-delete').addEventListener('click', async () => {
+      const targets = currentSelectedWatchRows().map((a) => a.address);
+      if (!targets.length || !editable()) return;
+      const btn = $('w-batch-delete');
+      btn.disabled = true;
+      try {
+        await saveDelete(targets);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
   for (const id of ['w-accounts', 'w-candidates', 'w-external']) {
     $(id).addEventListener('click', async (e) => {
       const b = e.target.closest('button');
       if (!b || !$(id).contains(b)) return;
+      if (b.classList.contains('th-sort')) return;
       if (b.dataset.import) {
         prefillImport(b.dataset.import);
         return;
@@ -2811,6 +3434,16 @@
         b.disabled = true;
         try {
           await saveMute([b.dataset.muteAddress], b.dataset.mute === 'true');
+        } finally {
+          b.disabled = false;
+        }
+        return;
+      }
+      if (b.dataset.deleteAddress) {
+        if (!editable()) return;
+        b.disabled = true;
+        try {
+          await saveDelete([b.dataset.deleteAddress]);
         } finally {
           b.disabled = false;
         }
@@ -3431,7 +4064,14 @@
   $('w-search').addEventListener('input', drawWatchAccounts);
   $('w-only-follow').addEventListener('change', drawWatchAccounts);
   $('w-show-muted').addEventListener('change', drawWatchAccounts);
-  $('w-sort').addEventListener('change', drawWatchAccounts);
+  try {
+    const savedSort = sessionStorage.getItem(WATCH_SORT_KEY);
+    if (savedSort) setWatchSortValue(savedSort);
+  } catch (_) {}
+  $('w-sort').addEventListener('change', () => {
+    setWatchSortValue($('w-sort').value);
+    drawWatchAccounts();
+  });
   $('s-orders').addEventListener('change', drawSignals);
   for (const b of document.querySelectorAll('[data-rank]')) {
     b.addEventListener('click', () => {
@@ -3548,12 +4188,14 @@
     inFlight.clear();
     token = null;
     sessionStorage.removeItem(KEY);
+    try { sessionStorage.removeItem(WATCH_SORT_KEY); } catch (_) {}
     clearTimeout(timer);
     clearTimeout(notice);
     busy = false;
     again = false;
     failStreak = 0;
     drawn.clear();
+    watchSelected.clear();
     closeImport(true);
     editBase = null;
     editWindowMs = null;
@@ -3566,6 +4208,7 @@
     ruleRevision = null;
     if ($('rule-dialog').open) $('rule-dialog').close();
     if ($('decision-dialog') && $('decision-dialog').open) $('decision-dialog').close();
+    if ($('deleted-dialog') && $('deleted-dialog').open) $('deleted-dialog').close();
     watchView = null;
     decisionRows = [];
     signalRows = [];
@@ -3573,6 +4216,9 @@
     reviewData = null;
     lastPerf = null;
     rankWindow = 'all';
+    overviewRankSort = { key: 'pnl', dir: 'desc' };
+    leaderDaySort = { key: 'pnl', dir: 'desc' };
+    leaderAllSort = { key: 'pnl', dir: 'desc' };
     reviewDay = '';
     $('d-reason').value = '';
     if ($('d-cause')) $('d-cause').value = '';
@@ -3582,9 +4228,11 @@
     $('v-leader').value = '';
     $('a-filter').value = '';
     $('w-search').value = '';
+    if ($('w-filter')) $('w-filter').value = 'all';
     $('w-only-follow').checked = false;
     $('w-show-muted').checked = false;
     $('w-sort').value = 'default';
+    if ($('w-batch-bar')) $('w-batch-bar').hidden = true;
     $('s-orders').checked = false;
     banner('');
     hideTip();

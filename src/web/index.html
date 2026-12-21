@@ -461,8 +461,15 @@
             <input id="w-search" type="search" placeholder="搜名称 / 地址 / 钱包链接" spellcheck="false" aria-label="搜名称、地址或钱包链接">
             <select id="w-filter" aria-label="筛选账号">
               <option value="all">筛选：全部</option>
-              <option value="has_bal">仅看有余额</option>
+              <option value="follow">仅看跟单中</option>
+              <option value="watch_only">仅看未跟单（仅观察）</option>
+              <option value="has_bal">仅看有余额 (&gt; 0 U)</option>
+              <option value="whale">仅看大额 (≥ 1,000 U)</option>
               <option value="zero_bal">仅看零余额</option>
+              <option value="zero_no_bet">仅看零余额且无投注</option>
+              <option value="has_bet">仅看有投注记录</option>
+              <option value="has_perf">仅看有跟单盈亏</option>
+              <option value="loss_or_cool">仅看连亏或冷却中</option>
               <option value="active">仅看活跃（重点+正常）</option>
               <option value="sleeping">仅看低频与休眠</option>
               <option value="error">仅看查询异常</option>
@@ -471,19 +478,47 @@
             </select>
             <select id="w-sort" aria-label="排序方式">
               <option value="default">排序：默认（跟单优先）</option>
+              <option value="cash_desc">排序：最近确认现金（高 → 低）</option>
+              <option value="cash_asc">排序：最近确认现金（低 → 高）</option>
+              <option value="bet_desc">排序：最近投注（新 → 旧）</option>
+              <option value="bet_asc">排序：最近投注（旧 → 新）</option>
               <option value="pnl_desc">排序：我的盈亏（高 → 低）</option>
               <option value="pnl_asc">排序：我的盈亏（低 → 高）</option>
               <option value="rate_desc">排序：我的胜率（高 → 低）</option>
+              <option value="rate_asc">排序：我的胜率（低 → 高）</option>
               <option value="rounds_desc">排序：跟单场次（多 → 少）</option>
-              <option value="bet_desc">排序：最近投注（新 → 旧）</option>
+              <option value="rounds_asc">排序：跟单场次（少 → 多）</option>
+              <option value="name_asc">排序：名称（A → Z）</option>
+              <option value="name_desc">排序：名称（Z → A）</option>
+              <option value="group_asc">排序：分组（A → Z）</option>
+              <option value="group_desc">排序：分组（Z → A）</option>
+              <option value="follow_desc">排序：跟单权限（跟单优先）</option>
+              <option value="follow_asc">排序：跟单权限（仅观察优先）</option>
+              <option value="tier_asc">排序：监控分层（高 → 低）</option>
+              <option value="tier_desc">排序：监控分层（低 → 高）</option>
+              <option value="hops_desc">排序：资金路径（多 → 少）</option>
+              <option value="hops_asc">排序：资金路径（少 → 多）</option>
             </select>
             <label class="check"><input id="w-only-follow" type="checkbox"> 仅看跟单中</label>
             <label class="check"><input id="w-show-muted" type="checkbox"> 显示已屏蔽<span id="w-muted-count"></span></label>
             <button id="w-mute-missing" type="button" class="mini" hidden>屏蔽未在 Predict 查到</button>
+            <button id="w-deleted-btn" type="button" class="mini" hidden>已删除 (0)</button>
             <span id="w-follow" class="muted small"></span>
           </div>
         </div>
-        <div id="w-accounts" class="scroll"></div>
+        <div id="w-quick-filters" class="quick-chips" role="group" aria-label="快捷筛选"></div>
+        <div id="w-summary-bar" class="watch-summary muted small"></div>
+        <div id="w-batch-bar" class="batch-bar" hidden>
+          <span id="w-batch-count" class="small"></span>
+          <div class="batch-actions">
+            <button id="w-batch-follow" type="button" class="mini">批量跟单</button>
+            <button id="w-batch-unfollow" type="button" class="mini">批量取消跟单</button>
+            <button id="w-batch-mute" type="button" class="mini">批量屏蔽</button>
+            <button id="w-batch-delete" type="button" class="mini danger">批量删除</button>
+            <button id="w-batch-clear" type="button" class="mini ghost">清空选择</button>
+          </div>
+        </div>
+        <div id="w-accounts" class="scroll watch-scroll"></div>
       </div>
       <div class="card flush">
         <div class="card-head pad"><h2>待复核地址</h2></div>
@@ -640,6 +675,17 @@
     <button id="dd-close" type="button" class="ghost mini">关闭</button>
   </div>
   <div id="dd-body"></div>
+</dialog>
+<dialog id="deleted-dialog" aria-labelledby="del-title">
+  <div class="card-head">
+    <h2 id="del-title">已删除的观察账号</h2>
+    <div class="actions">
+      <button id="del-restore-all" type="button" class="mini" hidden>全部恢复为仅观察</button>
+      <button id="del-close" type="button" class="ghost mini">关闭</button>
+    </div>
+  </div>
+  <p class="muted small">已删除的账号不会参与跟单、轮询或自动关联发现，历史订单与复盘盈亏仍完整保留。随时可点击“恢复”重新加入为仅观察，或在“导入地址”中重新粘贴地址。</p>
+  <div id="del-table" class="scroll"></div>
 </dialog>
 <div id="tooltip" class="tooltip" role="tooltip" hidden></div>
 </body>

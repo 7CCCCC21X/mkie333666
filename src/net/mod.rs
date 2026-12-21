@@ -442,6 +442,7 @@ struct Archive {
     full_history: AtomicBool,
     rows: Mutex<Vec<BookRow>>,
     compact_rows: Mutex<BTreeMap<String, BookRow>>,
+    compact_pending: Mutex<BTreeMap<String, (Book, i64)>>,
     last_sampled: Mutex<BTreeMap<String, i64>>,
     gaps: Mutex<Vec<BookGap>>,
     ready: Notify,
@@ -452,6 +453,7 @@ impl Default for Archive {
             full_history: AtomicBool::new(true),
             rows: Mutex::default(),
             compact_rows: Mutex::default(),
+            compact_pending: Mutex::default(),
             last_sampled: Mutex::default(),
             gaps: Mutex::default(),
             ready: Notify::new(),
@@ -483,6 +485,61 @@ impl Archive {
         seen.insert(market.to_owned(), observed);
         true
     }
+    /// Buffers the newest compact book snapshot arriving inside the 2s throttle window so
+    /// trailing price drops (e.g. `0.49 -> 0.05` with no later ticks) always flush on edge expiry (B15).
+    fn defer_compact(&self, market: &str, book: Book, observed: i64) {
+        let mut pending = self
+            .compact_pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if pending.len() >= 64 && !pending.contains_key(market) {
+            let cutoff = observed.saturating_sub(600_000);
+            pending.retain(|_, (_, ts)| *ts >= cutoff);
+        }
+        pending.insert(market.to_owned(), (book, observed));
+    }
+    /// Promotes any trailing-edge deferred compact books whose 2s window has elapsed (or all when
+    /// `force_all == true`) into `compact_rows`, returning the earliest remaining wait duration in ms.
+    fn promote_due_compact(&self, now_ms: i64, force_all: bool) -> Option<u64> {
+        let mut ready_items = Vec::<(String, Book, i64)>::new();
+        let mut min_wait_ms: Option<u64> = None;
+        {
+            let mut pending = self
+                .compact_pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if pending.is_empty() {
+                return None;
+            }
+            let mut seen = self
+                .last_sampled
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut due_keys = Vec::new();
+            for (market, (_, obs)) in pending.iter() {
+                let prev = seen.get(market).copied().unwrap_or(0);
+                let elapsed = now_ms.saturating_sub(prev);
+                if force_all || elapsed >= COMPACT_BOOK_SAVE_MS || *obs < prev {
+                    due_keys.push(market.clone());
+                } else {
+                    let wait = (COMPACT_BOOK_SAVE_MS - elapsed).max(1) as u64;
+                    min_wait_ms = Some(min_wait_ms.map_or(wait, |cur| cur.min(wait)));
+                }
+            }
+            for k in due_keys {
+                if let Some((book, obs)) = pending.remove(&k) {
+                    seen.insert(k.clone(), now_ms.max(obs));
+                    ready_items.push((k, book, obs));
+                }
+            }
+        }
+        for (market, book, obs) in ready_items {
+            if let Ok(json) = serde_json::to_string(&book) {
+                self.push_compact((market, book.time, obs, json));
+            }
+        }
+        min_wait_ms
+    }
     /// Queues one full-history row and returns how many are waiting.
     fn push(&self, row: BookRow) -> usize {
         let mut rows = self.rows.lock().unwrap_or_else(PoisonError::into_inner);
@@ -491,6 +548,10 @@ impl Archive {
     }
     /// Queues/replaces the latest compact row for a market and returns pending market count.
     fn push_compact(&self, row: BookRow) -> usize {
+        self.compact_pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&row.0);
         let mut map = self
             .compact_rows
             .lock()

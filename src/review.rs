@@ -16,7 +16,7 @@ use crate::{
     units::{Amount, ONE, ZERO, beijing_day, bjt, clean, clip},
 };
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::{
     cmp::Ordering,
@@ -1661,6 +1661,7 @@ fn now_lines(c: &Connection, cfg: &Config, t: i64) -> Result<Vec<String>> {
     let ids = q
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut active_locks = Vec::<(String, i64, i64)>::new();
     for id in ids {
         let Some(meta) = db::get::<Value>(c, &format!("market_meta:{id}"))? else {
             continue;
@@ -1668,24 +1669,34 @@ fn now_lines(c: &Connection, cfg: &Config, t: i64) -> Result<Vec<String>> {
         let (Some(start), Some(end)) = (meta["start"].as_i64(), meta["end"].as_i64()) else {
             continue;
         };
-        if end <= t {
-            continue;
+        if end > t {
+            active_locks.push((id, start, end));
         }
-        let why: Option<String> = c
-            .prepare_cached(
-                "SELECT body FROM alerts WHERE kind='市场已冻结' AND id>? AND id<?
-                 ORDER BY created_ms DESC LIMIT 1",
-            )?
-            .query_row([format!("lock:{id}:"), format!("lock:{id};")], |r| r.get(0))
-            .optional()?;
-        let why = why
-            .and_then(|b| b.lines().nth(2).map(str::to_owned))
-            .unwrap_or_else(|| "原因未记录".into());
-        lines.push(format!(
-            "市场 {id}（{}–{}）已冻结：{why}",
-            clock(start),
-            clock(end)
-        ));
+    }
+    if !active_locks.is_empty() {
+        let mut lock_bodies = HashMap::<String, String>::new();
+        let mut aq = c.prepare_cached(
+            "SELECT id, body FROM alerts WHERE kind='市场已冻结' ORDER BY created_ms ASC, rowid ASC",
+        )?;
+        for row in aq.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (aid, body) = row?;
+            if let Some(rest) = aid.strip_prefix("lock:")
+                && let Some((mid, _)) = rest.split_once(':')
+            {
+                lock_bodies.insert(mid.to_owned(), body);
+            }
+        }
+        for (id, start, end) in active_locks {
+            let why = lock_bodies
+                .get(&id)
+                .and_then(|b| b.lines().nth(2).map(str::to_owned))
+                .unwrap_or_else(|| "原因未记录".into());
+            lines.push(format!(
+                "市场 {id}（{}–{}）已冻结：{why}",
+                clock(start),
+                clock(end)
+            ));
+        }
     }
     if lines.is_empty() {
         lines.push("开仓正常".into());
@@ -2975,22 +2986,32 @@ impl StatsStamp {
         let metas_count =
             one("SELECT count(*) FROM kv WHERE key>'market_meta:' AND key<'market_meta;'")?;
         let mut h = DefaultHasher::new();
+        // Use UNION ALL so SQLite executes every branch via PRIMARY KEY seek/range instead of
+        // falling back to a full `SCAN kv` across a multi-gigabyte database.
         let mut q = c.prepare_cached(
-            "SELECT key,value FROM kv
-             WHERE key IN ('pause','emergency','reorg','live','risk','follow',
-                           'muted_accounts','deleted_accounts','watch_graph','execution_cash','cash_dirty','funds_ready',
-                           'wallet_ready','streak_state','wallet_rules','unredeemed_pending',
-                           'unredeemed_ref_cash','live_cash_baseline','monitor_tier_cfg',
-                           'pending_waits')
-                OR (key>='last_bet_' AND key<'last_bet`')
-                OR (key>'activity_status:' AND key<'activity_status;')
-                OR (key>'wallet_mon:' AND key<'wallet_mon;')
-                OR (key>'other_day:' AND key<'other_day;')
-                OR (key>'predict_exists:' AND key<'predict_exists;')
-                OR (key>'unredeemed:' AND key<'unredeemed;')
-                OR (key>'rebate:' AND key<'rebate;')
-                OR (key>'health:' AND key<'health;')
-             ORDER BY key",
+            "SELECT key, value FROM (
+                SELECT key, value FROM kv WHERE key IN (
+                    'pause','emergency','reorg','live','risk','follow',
+                    'muted_accounts','deleted_accounts','watch_graph','execution_cash',
+                    'cash_dirty','funds_ready','wallet_ready','streak_state','wallet_rules',
+                    'unredeemed_pending','unredeemed_ref_cash','live_cash_baseline',
+                    'monitor_tier_cfg','pending_waits'
+                )
+                UNION ALL
+                SELECT key, value FROM kv WHERE key>='last_bet_' AND key<'last_bet`'
+                UNION ALL
+                SELECT key, value FROM kv WHERE key>'activity_status:' AND key<'activity_status;'
+                UNION ALL
+                SELECT key, value FROM kv WHERE key>'other_day:' AND key<'other_day;'
+                UNION ALL
+                SELECT key, value FROM kv WHERE key>'predict_exists:' AND key<'predict_exists;'
+                UNION ALL
+                SELECT key, value FROM kv WHERE key>'unredeemed:' AND key<'unredeemed;'
+                UNION ALL
+                SELECT key, value FROM kv WHERE key>'rebate:' AND key<'rebate;'
+                UNION ALL
+                SELECT key, value FROM kv WHERE key>'health:' AND key<'health;'
+             ) ORDER BY key",
         )?;
         for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
             let (k, v) = row?;
@@ -3007,6 +3028,52 @@ impl StatsStamp {
             winners_count,
             locks_count,
             metas_count,
+            kv_hash: h.finish(),
+        })
+    }
+}
+
+/// Dedicated lightweight stamp for `/api/quality` so volatile telemetry (`health:*`,
+/// `execution_cash`, `last_bet_*`, `pending_waits`) never triggers expensive quality recomputation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QualityStamp {
+    pub intents_max_rowid: i64,
+    pub intents_terminal: i64,
+    pub decisions_max_rowid: i64,
+    pub winners_count: i64,
+    pub raw_chain_max_ms: i64,
+    pub kv_hash: u64,
+}
+impl QualityStamp {
+    pub fn load(c: &Connection) -> Result<Self> {
+        let one =
+            |sql: &str| -> Result<i64> { Ok(c.prepare_cached(sql)?.query_row([], |r| r.get(0))?) };
+        let intents_max_rowid = one("SELECT coalesce(max(rowid),0) FROM intents")?;
+        let intents_terminal = one(
+            "SELECT count(*) FROM intents WHERE status IN ('FILLED','PARTIAL_CANCELLED','CANCELLED','FAILED')",
+        )?;
+        let decisions_max_rowid = one("SELECT coalesce(max(rowid),0) FROM decisions")?;
+        let winners_count = one("SELECT count(*) FROM kv WHERE key>'winner:' AND key<'winner;'")?;
+        // Uses `raw_source_observed` index in O(log N).
+        let raw_chain_max_ms =
+            one("SELECT coalesce(max(observed_ms),0) FROM raw WHERE source='chain'")?;
+        let mut h = DefaultHasher::new();
+        let mut q = c.prepare_cached(
+            "SELECT key, value FROM kv
+             WHERE key IN ('live','risk','follow','muted_accounts','deleted_accounts','watch_graph')
+             ORDER BY key",
+        )?;
+        for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (k, v) = row?;
+            k.hash(&mut h);
+            v.hash(&mut h);
+        }
+        Ok(Self {
+            intents_max_rowid,
+            intents_terminal,
+            decisions_max_rowid,
+            winners_count,
+            raw_chain_max_ms,
             kv_hash: h.finish(),
         })
     }
@@ -3381,13 +3448,16 @@ pub fn wallet_page(
     let today_loss = streaks.wallet_daily_loss.get(addr).copied().unwrap_or(ZERO);
     let pf_now = crate::orders::Portfolio::load(c, cfg, t)?;
     let (_, _, pending_by_wallet) = crate::orders::pending_buy_exposure_all(c)?;
+    let today_day = crate::units::beijing_day(t);
     let mut wallet_open_risk = pending_by_wallet.get(addr).copied().unwrap_or(ZERO);
-    for pos in pf_now
+    for (pk, pos) in pf_now
         .positions
-        .values()
-        .filter(|p| p.qty > ZERO && p.leader == *addr)
+        .iter()
+        .filter(|(_, p)| p.qty > ZERO && p.leader == *addr)
     {
-        wallet_open_risk = wallet_open_risk.plus(pos.worst_round_loss())?;
+        wallet_open_risk = wallet_open_risk.plus(crate::orders::wallet_open_risk_for_day(
+            c, pk, pos, today_day,
+        )?)?;
     }
     let loss_line = match rule.and_then(|r| r.daily_loss) {
         Some(cap) => {
@@ -4120,7 +4190,7 @@ struct TargetMarketAcc {
     incomplete_cost: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct TargetWalletAcc {
     rounds: usize,
     incomplete_rounds: usize,
@@ -4129,6 +4199,16 @@ struct TargetWalletAcc {
     pnl_wei: i128,
     cost: Amount,
     per_market: HashMap<String, i128>,
+}
+
+/// Process-local memoized target-wallet raw PnL built from settled `raw WHERE source='chain'`
+/// rows, keyed by `(winners_count, raw_chain_max_ms)` so repeated quality refreshes never
+/// re-scan and re-decode the entire `raw` table on multi-gigabyte databases.
+#[derive(Clone, Default)]
+pub struct RawTargetPnlCache {
+    winners_count: usize,
+    raw_chain_max_ms: i64,
+    target_wallets: HashMap<String, TargetWalletAcc>,
 }
 
 fn fill_canonical_order(f: &crate::protocol::Fill) -> (u64, u64, usize, &str) {
@@ -4298,137 +4378,179 @@ fn load_full_markets(c: &Connection) -> Result<HashMap<String, crate::protocol::
 /// compares target raw performance against our copied execution across wallets, markets,
 /// directions, Beijing time windows, latency buckets, and slippage/chase buckets, and
 /// explicitly diagnoses cases where the target profited while our copy lost.
-pub fn quality_report(c: &Connection, cfg: &Config, w: &Watchlist, _t: i64) -> Result<Value> {
+pub fn quality_report(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Value> {
+    quality_report_cached(c, cfg, w, t, None)
+}
+
+/// Like [`quality_report`], reusing a caller-owned [`RawTargetPnlCache`] when settled markets
+/// and `raw(source='chain')` have not changed, and computing `wallet_baselines` in the same
+/// single `decisions` pass without reloading `Graph`, `follow`, or `rounds`.
+pub fn quality_report_cached(
+    c: &Connection,
+    cfg: &Config,
+    w: &Watchlist,
+    t: i64,
+    raw_cache: Option<&mut Option<RawTargetPnlCache>>,
+) -> Result<Value> {
     let cfg = &crate::risk::Risk::config(c, cfg)?;
     let names = Names::new(&Graph::load(c, w)?);
     let followed = crate::follow::list(c, cfg, w)?;
     let all_rounds = rounds(c, None)?;
     let winners = load_winners(c)?;
-    let markets = load_full_markets(c)?;
+    let raw_chain_max_ms: i64 = c
+        .prepare_cached("SELECT coalesce(max(observed_ms),0) FROM raw WHERE source='chain'")?
+        .query_row([], |r| r.get(0))?;
 
     // 1. Reconstruct each target wallet's raw settled PnL from recorded `raw` chain fills.
-    // Collect fills per `(wallet, market)` first and sort strictly in canonical on-chain
-    // order `(block, log_index, sub_index)` before folding inventory so tx-hash ordering can
-    // never reorder a SELL ahead of its BUY (R24/A2).
-    let mut fills_by_wm: HashMap<(String, String), Vec<crate::protocol::Fill>> = HashMap::new();
-    if !markets.is_empty() && !winners.is_empty() {
-        let mut by_exchange_token: HashMap<(String, String), &crate::protocol::Market> =
-            HashMap::new();
-        for (id, m) in &markets {
-            if winners.contains_key(id) {
-                let ex = m.exchange.to_ascii_lowercase();
-                for tok in m.tokens.keys() {
-                    by_exchange_token.insert((ex.clone(), tok.clone()), m);
-                }
-            }
-        }
-        let mut q = c.prepare_cached("SELECT id, payload FROM raw WHERE source='chain'")?;
-        let mut rows = q.query([])?;
-        while let Some(r) = rows.next()? {
-            let raw_id = r.get_ref(0)?.as_str()?;
-            let Ok(log) = serde_json::from_str::<crate::protocol::Log>(r.get_ref(1)?.as_str()?)
-            else {
-                continue;
-            };
-            let ex = log.address.to_ascii_lowercase();
-            let matched_fill = if log.is_orders_matched() {
-                let Ok(base_id) = log.id() else { continue };
-                let Ok(raw_fills) = log.raw_orders_matched() else {
-                    continue;
-                };
-                // Find the exact sub-fill index corresponding to `raw_id`.
-                let sub_idx = if raw_id == base_id {
-                    Some(0usize)
-                } else {
-                    raw_id
-                        .strip_prefix(&base_id)
-                        .and_then(|s| s.strip_prefix(":m"))
-                        .and_then(|n| n.parse::<usize>().ok())
-                        .map(|k| k + 1)
-                };
-                let Some(idx) = sub_idx else { continue };
-                let Some(rf) = raw_fills.get(idx) else {
-                    continue;
-                };
-                let Some(&m) = by_exchange_token.get(&(ex, rf.2.clone())) else {
-                    continue;
-                };
-                log.decode_all(m)
-                    .ok()
-                    .and_then(|list| list.into_iter().find(|f| f.id == raw_id))
-                    .map(|f| (m, f))
-            } else {
-                let Ok((tok, _)) = log.asset() else { continue };
-                let Some(&m) = by_exchange_token.get(&(ex, tok)) else {
-                    continue;
-                };
-                log.decode(m)
-                    .ok()
-                    .filter(|f| f.id == raw_id)
-                    .map(|f| (m, f))
-            };
-            let Some((m, f)) = matched_fill else {
-                continue;
-            };
-            fills_by_wm
-                .entry((f.wallet.clone(), m.id.clone()))
-                .or_default()
-                .push(f);
-        }
-    }
-    let mut target_wallets: HashMap<String, TargetWalletAcc> = HashMap::new();
-    for ((wallet, market), mut fills) in fills_by_wm {
-        let Some(&winner) = winners.get(&market) else {
-            continue;
-        };
-        fills.sort_by(|a, b| fill_canonical_order(a).cmp(&fill_canonical_order(b)));
-        let mut acc = TargetMarketAcc::default();
-        for f in fills {
-            acc.fills += 1;
-            match f.side {
-                Side::Buy => {
-                    let cash_cost = if f.fee_in_cash {
-                        f.cash.plus(f.fee).unwrap_or(f.cash)
-                    } else {
-                        f.cash
-                    };
-                    acc.cost = acc.cost.plus(cash_cost).unwrap_or(acc.cost);
-                    let idx = side(f.dir);
-                    let net_shares = f.net_buy_shares().unwrap_or(f.qty);
-                    acc.held[idx] = acc.held[idx].plus(net_shares).unwrap_or(acc.held[idx]);
-                }
-                Side::Sell => {
-                    let net = f.cash.saturating_sub(f.fee);
-                    acc.proceeds = acc.proceeds.plus(net).unwrap_or(acc.proceeds);
-                    let idx = side(f.dir);
-                    if f.qty > acc.held[idx] {
-                        // Missing opening cost basis (e.g., split/transfer or pre-recording fill).
-                        acc.incomplete_cost = true;
+    // Reuse memoized settled PnL when `(winners.len(), raw_chain_max_ms)` is unchanged.
+    let cached_target_wallets = raw_cache.as_ref().and_then(|slot| {
+        slot.as_ref()
+            .filter(|hit| {
+                hit.winners_count == winners.len() && hit.raw_chain_max_ms == raw_chain_max_ms
+            })
+            .map(|hit| hit.target_wallets.clone())
+    });
+    let target_wallets: HashMap<String, TargetWalletAcc> = match cached_target_wallets {
+        Some(hit) => hit,
+        None => {
+            let markets = load_full_markets(c)?;
+            // Collect fills per `(wallet, market)` first and sort strictly in canonical on-chain
+            // order `(block, log_index, sub_index)` before folding inventory so tx-hash ordering can
+            // never reorder a SELL ahead of its BUY (R24/A2).
+            let mut fills_by_wm: HashMap<(String, String), Vec<crate::protocol::Fill>> =
+                HashMap::new();
+            if !markets.is_empty() && !winners.is_empty() {
+                let mut by_exchange_token: HashMap<(String, String), &crate::protocol::Market> =
+                    HashMap::new();
+                for (id, m) in &markets {
+                    if winners.contains_key(id) {
+                        let ex = m.exchange.to_ascii_lowercase();
+                        for tok in m.tokens.keys() {
+                            by_exchange_token.insert((ex.clone(), tok.clone()), m);
+                        }
                     }
-                    acc.held[idx] = acc.held[idx].saturating_sub(f.qty);
+                }
+                if !by_exchange_token.is_empty() {
+                    let mut q =
+                        c.prepare_cached("SELECT id, payload FROM raw WHERE source='chain'")?;
+                    let mut rows = q.query([])?;
+                    while let Some(r) = rows.next()? {
+                        let raw_id = r.get_ref(0)?.as_str()?;
+                        let Ok(log) =
+                            serde_json::from_str::<crate::protocol::Log>(r.get_ref(1)?.as_str()?)
+                        else {
+                            continue;
+                        };
+                        let ex = log.address.to_ascii_lowercase();
+                        let matched_fill = if log.is_orders_matched() {
+                            let Ok(base_id) = log.id() else { continue };
+                            let Ok(raw_fills) = log.raw_orders_matched() else {
+                                continue;
+                            };
+                            // Find the exact sub-fill index corresponding to `raw_id`.
+                            let sub_idx = if raw_id == base_id {
+                                Some(0usize)
+                            } else {
+                                raw_id
+                                    .strip_prefix(&base_id)
+                                    .and_then(|s| s.strip_prefix(":m"))
+                                    .and_then(|n| n.parse::<usize>().ok())
+                                    .map(|k| k + 1)
+                            };
+                            let Some(idx) = sub_idx else { continue };
+                            let Some(rf) = raw_fills.get(idx) else {
+                                continue;
+                            };
+                            let Some(&m) = by_exchange_token.get(&(ex, rf.2.clone())) else {
+                                continue;
+                            };
+                            log.decode_all(m)
+                                .ok()
+                                .and_then(|list| list.into_iter().find(|f| f.id == raw_id))
+                                .map(|f| (m, f))
+                        } else {
+                            let Ok((tok, _)) = log.asset() else { continue };
+                            let Some(&m) = by_exchange_token.get(&(ex, tok)) else {
+                                continue;
+                            };
+                            log.decode(m)
+                                .ok()
+                                .filter(|f| f.id == raw_id)
+                                .map(|f| (m, f))
+                        };
+                        let Some((m, f)) = matched_fill else {
+                            continue;
+                        };
+                        fills_by_wm
+                            .entry((f.wallet.clone(), m.id.clone()))
+                            .or_default()
+                            .push(f);
+                    }
                 }
             }
+            let mut computed: HashMap<String, TargetWalletAcc> = HashMap::new();
+            for ((wallet, market), mut fills) in fills_by_wm {
+                let Some(&winner) = winners.get(&market) else {
+                    continue;
+                };
+                fills.sort_by(|a, b| fill_canonical_order(a).cmp(&fill_canonical_order(b)));
+                let mut acc = TargetMarketAcc::default();
+                for f in fills {
+                    acc.fills += 1;
+                    match f.side {
+                        Side::Buy => {
+                            let cash_cost = if f.fee_in_cash {
+                                f.cash.plus(f.fee).unwrap_or(f.cash)
+                            } else {
+                                f.cash
+                            };
+                            acc.cost = acc.cost.plus(cash_cost).unwrap_or(acc.cost);
+                            let idx = side(f.dir);
+                            let net_shares = f.net_buy_shares().unwrap_or(f.qty);
+                            acc.held[idx] = acc.held[idx].plus(net_shares).unwrap_or(acc.held[idx]);
+                        }
+                        Side::Sell => {
+                            let net = f.cash.saturating_sub(f.fee);
+                            acc.proceeds = acc.proceeds.plus(net).unwrap_or(acc.proceeds);
+                            let idx = side(f.dir);
+                            if f.qty > acc.held[idx] {
+                                // Missing opening cost basis (e.g., split/transfer or pre-recording fill).
+                                acc.incomplete_cost = true;
+                            }
+                            acc.held[idx] = acc.held[idx].saturating_sub(f.qty);
+                        }
+                    }
+                }
+                if acc.cost == ZERO && acc.proceeds == ZERO {
+                    continue;
+                }
+                let tw = computed.entry(wallet).or_default();
+                if acc.incomplete_cost {
+                    tw.incomplete_rounds += 1;
+                    continue;
+                }
+                let payout = acc.held[side(winner)];
+                let pnl = wei(acc.proceeds) + wei(payout) - wei(acc.cost);
+                tw.rounds += 1;
+                tw.pnl_wei += pnl;
+                tw.cost = tw.cost.plus(acc.cost).unwrap_or(tw.cost);
+                if pnl > 0 {
+                    tw.wins += 1;
+                } else if pnl < 0 {
+                    tw.losses += 1;
+                }
+                tw.per_market.insert(market, pnl);
+            }
+            if let Some(slot) = raw_cache {
+                *slot = Some(RawTargetPnlCache {
+                    winners_count: winners.len(),
+                    raw_chain_max_ms,
+                    target_wallets: computed.clone(),
+                });
+            }
+            computed
         }
-        if acc.cost == ZERO && acc.proceeds == ZERO {
-            continue;
-        }
-        let tw = target_wallets.entry(wallet).or_default();
-        if acc.incomplete_cost {
-            tw.incomplete_rounds += 1;
-            continue;
-        }
-        let payout = acc.held[side(winner)];
-        let pnl = wei(acc.proceeds) + wei(payout) - wei(acc.cost);
-        tw.rounds += 1;
-        tw.pnl_wei += pnl;
-        tw.cost = tw.cost.plus(acc.cost).unwrap_or(tw.cost);
-        if pnl > 0 {
-            tw.wins += 1;
-        } else if pnl < 0 {
-            tw.losses += 1;
-        }
-        tw.per_market.insert(market, pnl);
-    }
+    };
 
     // 2. Scan all intents for BUY/SELL execution quality, slippage, and fee drag.
     let mut buy_exec = SideExecAcc::default();
@@ -4486,7 +4608,7 @@ pub fn quality_report(c: &Connection, cfg: &Config, w: &Watchlist, _t: i64) -> R
         }
     }
 
-    // 3. Scan realtime decisions for signal funnel (copied, actionable missed, active skipped, reasons).
+    // 3. Single-pass scan over realtime decisions for BOTH signal funnel AND 7d/30d wallet baselines.
     // Keep BUY and SELL denominators strictly separate so SELL exits never dilute BUY miss rate (R25/A3).
     #[derive(Default)]
     struct FunnelAcc {
@@ -4500,6 +4622,9 @@ pub fn quality_report(c: &Connection, cfg: &Config, w: &Watchlist, _t: i64) -> R
     }
     let mut global_funnel = FunnelAcc::default();
     let mut wallet_funnel: HashMap<String, FunnelAcc> = HashMap::new();
+    let mut baseline_map: BTreeMap<String, BaselineAcc> = BTreeMap::new();
+    let from_7d = t.saturating_sub(7 * 86_400_000);
+    let from_30d = t.saturating_sub(30 * 86_400_000);
     let is_benign_skip = |r: &str| {
         matches!(
             r,
@@ -4517,14 +4642,38 @@ pub fn quality_report(c: &Connection, cfg: &Config, w: &Watchlist, _t: i64) -> R
         )
     };
     {
-        let mut q =
-            c.prepare_cached("SELECT wallet,side,reason,intent FROM decisions WHERE history=0")?;
+        let mut q = c.prepare_cached(
+            "SELECT wallet,market,side,reason,intent,decided_ms FROM decisions WHERE history=0",
+        )?;
         let mut rows = q.query([])?;
         while let Some(r) = rows.next()? {
             let wallet: String = r.get(0)?;
-            let side_s: String = r.get(1)?;
-            let reason: String = r.get(2)?;
-            let intent: Option<String> = r.get(3)?;
+            let market: String = r.get(1)?;
+            let side_s: String = r.get(2)?;
+            let reason: String = r.get(3)?;
+            let intent: Option<String> = r.get(4)?;
+            let ms: i64 = r.get(5)?;
+            if ms >= from_30d {
+                let b = baseline_map.entry(wallet.clone()).or_default();
+                b.d30_signals += 1;
+                if side_s == "BUY" {
+                    b.d30_buys += 1;
+                }
+                if intent.is_some() {
+                    b.d30_copied += 1;
+                }
+                b.d30_markets.insert(market.clone());
+                if ms >= from_7d {
+                    b.d7_signals += 1;
+                    if side_s == "BUY" {
+                        b.d7_buys += 1;
+                    }
+                    if intent.is_some() {
+                        b.d7_copied += 1;
+                    }
+                    b.d7_markets.insert(market);
+                }
+            }
             for f in [&mut global_funnel, wallet_funnel.entry(wallet).or_default()] {
                 f.realtime += 1;
                 if intent.is_some() {
@@ -4563,6 +4712,14 @@ pub fn quality_report(c: &Connection, cfg: &Config, w: &Watchlist, _t: i64) -> R
     for r in &all_rounds {
         overall_my.add(r);
         my_by_wallet.entry(r.leader.clone()).or_default().add(r);
+        let rt = round_time(r);
+        if rt >= from_30d {
+            let b = baseline_map.entry(r.leader.clone()).or_default();
+            b.d30_tally.add(r);
+            if rt >= from_7d {
+                b.d7_tally.add(r);
+            }
+        }
         let slip_c = r
             .price
             .map(|p| signed_slippage_cents(Side::Buy, r.leader_price, p));
@@ -4750,7 +4907,7 @@ pub fn quality_report(c: &Connection, cfg: &Config, w: &Watchlist, _t: i64) -> R
             .filter_map(|k| map.get(k).map(|acc| acc.json(k)))
             .collect::<Vec<_>>()
     };
-    let wallet_baselines = wallet_behavior_baselines(c, cfg, w, _t)?;
+    let wallet_baselines = render_wallet_baselines(baseline_map, &names, &followed);
     Ok(json!({
         "summary": {
             "my_rounds": overall_my.rounds,
@@ -4782,76 +4939,25 @@ pub fn quality_report(c: &Connection, cfg: &Config, w: &Watchlist, _t: i64) -> R
     }))
 }
 
-/// Computes per-wallet 7-day vs 30-day behavioral baselines (realtime signal frequency,
-/// copied rounds, win rate, PnL, and activity drift) for review & daily summary.
-pub fn wallet_behavior_baselines(
-    c: &Connection,
-    cfg: &Config,
-    w: &Watchlist,
-    t: i64,
-) -> Result<Vec<Value>> {
-    let cfg = &crate::risk::Risk::config(c, cfg)?;
-    let names = Names::new(&Graph::load(c, w)?);
-    let followed = crate::follow::list(c, cfg, w)?;
-    let from_7d = t.saturating_sub(7 * 86_400_000);
-    let from_30d = t.saturating_sub(30 * 86_400_000);
+#[derive(Default)]
+struct BaselineAcc {
+    d7_signals: u64,
+    d30_signals: u64,
+    d7_buys: u64,
+    d30_buys: u64,
+    d7_copied: u64,
+    d30_copied: u64,
+    d7_markets: std::collections::BTreeSet<String>,
+    d30_markets: std::collections::BTreeSet<String>,
+    d7_tally: Tally,
+    d30_tally: Tally,
+}
 
-    #[derive(Default)]
-    struct BaseAcc {
-        d7_signals: u64,
-        d30_signals: u64,
-        d7_buys: u64,
-        d30_buys: u64,
-        d7_copied: u64,
-        d30_copied: u64,
-        d7_markets: std::collections::BTreeSet<String>,
-        d30_markets: std::collections::BTreeSet<String>,
-        d7_tally: Tally,
-        d30_tally: Tally,
-    }
-    let mut map: BTreeMap<String, BaseAcc> = BTreeMap::new();
-    {
-        let mut q = c.prepare_cached(
-            "SELECT wallet,market,side,decided_ms,intent FROM decisions WHERE history=0 AND decided_ms>=?",
-        )?;
-        let mut rows = q.query([from_30d])?;
-        while let Some(r) = rows.next()? {
-            let wallet: String = r.get(0)?;
-            let market: String = r.get(1)?;
-            let side_s: String = r.get(2)?;
-            let ms: i64 = r.get(3)?;
-            let intent: Option<String> = r.get(4)?;
-            let e = map.entry(wallet).or_default();
-            e.d30_signals += 1;
-            if side_s == "BUY" {
-                e.d30_buys += 1;
-            }
-            if intent.is_some() {
-                e.d30_copied += 1;
-            }
-            e.d30_markets.insert(market.clone());
-            if ms >= from_7d {
-                e.d7_signals += 1;
-                if side_s == "BUY" {
-                    e.d7_buys += 1;
-                }
-                if intent.is_some() {
-                    e.d7_copied += 1;
-                }
-                e.d7_markets.insert(market);
-            }
-        }
-    }
-    for x in &rounds(c, None)? {
-        let rt = round_time(x);
-        if rt >= from_30d {
-            let e = map.entry(x.leader.clone()).or_default();
-            e.d30_tally.add(x);
-            if rt >= from_7d {
-                e.d7_tally.add(x);
-            }
-        }
-    }
+fn render_wallet_baselines(
+    map: BTreeMap<String, BaselineAcc>,
+    names: &Names,
+    followed: &std::collections::BTreeSet<String>,
+) -> Vec<Value> {
     let mut out = Vec::new();
     for (addr, acc) in map {
         let d7_daily = (acc.d7_signals as f64 / 7.0 * 100.0).round() / 100.0;
@@ -4894,7 +5000,70 @@ pub fn wallet_behavior_baselines(
             .cmp(&a["d7_signals"].as_u64())
             .then_with(|| b["d30_signals"].as_u64().cmp(&a["d30_signals"].as_u64()))
     });
-    Ok(out)
+    out
+}
+
+/// Computes per-wallet 7-day vs 30-day behavioral baselines (realtime signal frequency,
+/// copied rounds, win rate, PnL, and activity drift) for review & daily summary.
+pub fn wallet_behavior_baselines(
+    c: &Connection,
+    cfg: &Config,
+    w: &Watchlist,
+    t: i64,
+) -> Result<Vec<Value>> {
+    let cfg = &crate::risk::Risk::config(c, cfg)?;
+    let names = Names::new(&Graph::load(c, w)?);
+    let followed = crate::follow::list(c, cfg, w)?;
+    let from_7d = t.saturating_sub(7 * 86_400_000);
+    let from_30d = t.saturating_sub(30 * 86_400_000);
+    // Use indexed `observed_ms` range (`decision_time` index) with a small 60s slack so SQLite
+    // never performs a full table scan on `decisions`, then filter precisely on `decided_ms`.
+    let scan_from = from_30d.saturating_sub(60_000);
+    let mut map: BTreeMap<String, BaselineAcc> = BTreeMap::new();
+    {
+        let mut q = c.prepare_cached(
+            "SELECT wallet,market,side,decided_ms,intent FROM decisions \
+             WHERE observed_ms>=? AND history=0 AND decided_ms>=?",
+        )?;
+        let mut rows = q.query(params![scan_from, from_30d])?;
+        while let Some(r) = rows.next()? {
+            let wallet: String = r.get(0)?;
+            let market: String = r.get(1)?;
+            let side_s: String = r.get(2)?;
+            let ms: i64 = r.get(3)?;
+            let intent: Option<String> = r.get(4)?;
+            let e = map.entry(wallet).or_default();
+            e.d30_signals += 1;
+            if side_s == "BUY" {
+                e.d30_buys += 1;
+            }
+            if intent.is_some() {
+                e.d30_copied += 1;
+            }
+            e.d30_markets.insert(market.clone());
+            if ms >= from_7d {
+                e.d7_signals += 1;
+                if side_s == "BUY" {
+                    e.d7_buys += 1;
+                }
+                if intent.is_some() {
+                    e.d7_copied += 1;
+                }
+                e.d7_markets.insert(market);
+            }
+        }
+    }
+    for x in &rounds(c, None)? {
+        let rt = round_time(x);
+        if rt >= from_30d {
+            let e = map.entry(x.leader.clone()).or_default();
+            e.d30_tally.add(x);
+            if rt >= from_7d {
+                e.d7_tally.add(x);
+            }
+        }
+    }
+    Ok(render_wallet_baselines(map, &names, &followed))
 }
 
 /// Concise automatic daily review & 7d/30d wallet behavior baseline summary appended to `check::daily`.

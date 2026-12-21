@@ -61,7 +61,6 @@ fn hedges_json(p: &Portfolio, names: &BTreeMap<&str, String>) -> Vec<Value> {
 }
 
 pub fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
-    use rusqlite::OptionalExtension;
     let t = now();
     let g = Graph::load(c, w)?;
     let live = db::flag(c, "live")?;
@@ -116,11 +115,22 @@ pub fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
     let mut bucket_pending = Vec::<Value>::new();
     let mut bucket_ended = Vec::<(i64, String, Value)>::new();
     {
+        let mut lock_alerts = std::collections::HashMap::<String, (String, i64)>::new();
+        {
+            let mut aq = c.prepare_cached(
+                "SELECT id, created_ms FROM alerts WHERE kind='市场已冻结' ORDER BY rowid ASC",
+            )?;
+            for row in aq.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+                let (aid, ms) = row?;
+                if let Some(rest) = aid.strip_prefix("lock:")
+                    && let Some((mid, _)) = rest.split_once(':')
+                {
+                    lock_alerts.insert(mid.to_owned(), (aid, ms));
+                }
+            }
+        }
         let mut q =
             c.prepare_cached("SELECT key,value FROM kv WHERE key>'lock:' AND key<'lock;'")?;
-        let mut alert_q = c.prepare_cached(
-            "SELECT id,created_ms FROM alerts WHERE id>?1 AND id<?2 ORDER BY rowid DESC LIMIT 1",
-        )?;
         for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
             let (key, raw) = row?;
             let val: Value = serde_json::from_str(&raw)?;
@@ -140,18 +150,13 @@ pub fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
             let is_active = active_meta.contains(id) || (!has_any_meta && !has_winner);
             let still_matters = has_open || has_pending || is_active;
             let prefix = format!("lock:{id}:");
-            let alert: Option<(String, i64)> = alert_q
-                .query_row([prefix.clone(), format!("lock:{id};")], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })
-                .optional()?;
+            let alert = lock_alerts.get(id);
             let reason = alert
-                .as_ref()
                 .and_then(|(aid, _)| aid.strip_prefix(&prefix))
                 .filter(|w| !w.is_empty())
                 .unwrap_or("原因未记录")
                 .to_owned();
-            let locked_ms = alert.as_ref().map(|(_, ms)| *ms);
+            let locked_ms = alert.map(|(_, ms)| *ms);
             let (category, advice) = if has_pending {
                 ("pending_orders", "存在未决订单，等待核对终态后再评估解锁")
             } else if has_open {
@@ -332,13 +337,12 @@ pub fn capital_breakdown_for(
     let partial_realized_total_wei = open.iter().fold(0i128, |acc, (_, x)| {
         acc.saturating_add(x.partial_realized_wei())
     });
-    let partial_realized_today_wei = open.iter().fold(0i128, |acc, (_, x)| {
-        if x.last_buy_ms == 0 || crate::units::beijing_day(x.last_buy_ms) == today_day {
-            acc.saturating_add(x.partial_realized_wei())
-        } else {
-            acc
-        }
-    });
+    let mut partial_realized_today_wei = 0i128;
+    for (k, x) in &open {
+        partial_realized_today_wei = partial_realized_today_wei.saturating_add(
+            crate::orders::partial_realized_for_day_wei(c, k, x, today_day)?,
+        );
+    }
     let unredeemed = if live {
         crate::orders::live_unredeemed(c, confirmed_cash)?
     } else {
@@ -943,49 +947,66 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
     let mon = crate::tier::evaluate_all(c, cfg, w, t)?;
     let historical_trimmed = follow::historical_trimmed_audit(c)?;
     let risk = Risk::load(c, cfg)?;
+    let global_risk_rev = risk::global_risk_hash(&risk)?;
     let rules = risk::wallet_rules(c)?;
     let rules_rev = risk::wallet_rules_hash(&rules)?;
     let streaks = risk::StreakState::load(c, t)?;
     let pf = Portfolio::load(c, cfg, t)?;
+    let today_day = beijing_day(t);
     let (_, _, pending_by_wallet) = crate::orders::pending_buy_exposure_all(c)?;
     let mut open_pos_leaders = std::collections::BTreeSet::new();
     let mut open_risk_by_wallet: BTreeMap<&str, crate::units::Amount> = BTreeMap::new();
     let mut open_cost_by_wallet: BTreeMap<&str, crate::units::Amount> = BTreeMap::new();
-    for pos in pf.positions.values().filter(|p| p.qty > ZERO) {
+    for (pk, pos) in pf.positions.iter().filter(|(_, p)| p.qty > ZERO) {
         open_pos_leaders.insert(pos.leader.as_str());
         let e = open_risk_by_wallet
             .entry(pos.leader.as_str())
             .or_insert(ZERO);
-        *e = e.plus(pos.worst_round_loss())?;
+        *e = e.plus(crate::orders::wallet_open_risk_for_day(
+            c, pk, pos, today_day,
+        )?)?;
         let cb = open_cost_by_wallet
             .entry(pos.leader.as_str())
             .or_insert(ZERO);
         *cb = cb.plus(pos.basis)?;
     }
-    // Aggregate live active target vs our shares per wallet for actual position ratio & deviation.
+    // Aggregate live active target vs our shares per wallet using the same `evaluate_live`
+    // calculation as Positions (`net_tracking`) and Telegram `/tracking` (`B05`, `C02`, `C04`).
+    // Rows in `waiting_new_round` are excluded from actual-ratio / deviation totals so pre-existing
+    // uncopied positions never distort live sync ratios.
     let mut net_track_totals: BTreeMap<
         String,
-        (crate::units::Amount, crate::units::Amount, usize, i64),
+        (
+            crate::units::Amount,
+            crate::units::Amount,
+            usize,
+            Option<i64>,
+            bool,
+        ),
     > = BTreeMap::new();
-    for st in crate::net_pos::list_all(c)? {
+    for st in crate::net_pos::list_active(c)? {
         if db::get::<crate::protocol::Direction>(c, &format!("winner:{}", st.market))?.is_some() {
             continue;
         }
-        let t_live = crate::engine::Engine::target_qty(c, &st.market, &st.wallet, st.dir)?
-            .unwrap_or(st.last_target_qty);
-        let h_live = pf
-            .find_open_for(&st.market, &st.wallet)
-            .filter(|(_, p)| p.dir == st.dir)
-            .map_or(ZERO, |(_, p)| p.qty);
-        let eff_t = st.effective_target_qty(t_live);
+        let live_row = st.evaluate_live(c, &risk, &rules, &pf, t)?;
         let entry = net_track_totals
             .entry(st.wallet.clone())
-            .or_insert((ZERO, ZERO, 0, 0));
-        entry.0 = entry.0.plus(eff_t)?;
-        entry.1 = entry.1.plus(h_live)?;
+            .or_insert((ZERO, ZERO, 0, None, false));
         entry.2 += 1;
-        if st.deviation_bps.unsigned_abs() > entry.3.unsigned_abs() {
-            entry.3 = st.deviation_bps;
+        if !st.waiting_new_round {
+            if live_row.eff_target_qty > ZERO {
+                entry.0 = entry.0.plus(live_row.eff_target_qty)?;
+                entry.1 = entry.1.plus(live_row.our_qty)?;
+            }
+            if entry
+                .3
+                .is_none_or(|prev| live_row.deviation_bps.unsigned_abs() > prev.unsigned_abs())
+            {
+                entry.3 = Some(live_row.deviation_bps);
+            }
+            if live_row.price_improved_overbuy {
+                entry.4 = true;
+            }
         }
     }
     let mut open_intent_leaders = std::collections::BTreeSet::new();
@@ -1070,25 +1091,22 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
                 .and_then(|r| r.allow_reversal)
                 .unwrap_or(cfg.reversals > 0);
             let eff_max_adds = risk.effective_max_adds_for(rule);
-            let (actual_ratio_pct, net_dev_bps, net_tracking_count) =
+            let net_mode_active =
+                crate::net_pos::is_net_position_mode(&risk, rule).is_some();
+            let add_limit_text = match risk.effective_add_limit(net_mode_active, rule) {
+                risk::AddLimit::Disabled => "禁加仓".to_owned(),
+                risk::AddLimit::Max(n) => format!("最多加仓 {n} 次"),
+                risk::AddLimit::Unlimited => "连续加仓（不限次，受单场/单笔/余额上限约束）".to_owned(),
+            };
+            let (actual_ratio_pct, net_dev_bps, net_tracking_count, has_overbuy) =
                 match net_track_totals.get(a.as_str()) {
-                    Some(&(t_sum, h_sum, cnt, worst_dev)) if t_sum > ZERO => {
-                        let bps = ethnum::U256::from(h_sum.0) * ethnum::U256::from(10_000u64)
-                            / ethnum::U256::from(t_sum.0);
-                        let bps_u = u64::try_from(bps).unwrap_or(0);
-                        let whole = bps_u / 100;
-                        let frac = bps_u % 100;
-                        let pct_str = if frac == 0 {
-                            format!("{whole}%")
-                        } else if frac.is_multiple_of(10) {
-                            format!("{whole}.{}%", frac / 10)
-                        } else {
-                            format!("{whole}.{frac:02}%")
-                        };
-                        (Some(pct_str), Some(worst_dev), cnt)
-                    }
-                    Some(&(_, _, cnt, worst_dev)) => (None, Some(worst_dev), cnt),
-                    None => (None, None, 0),
+                    Some(&(t_sum, h_sum, cnt, worst_dev, overbuy)) => (
+                        crate::net_pos::format_actual_ratio_pct(h_sum, t_sum),
+                        worst_dev,
+                        cnt,
+                        overbuy,
+                    ),
+                    None => (None, None, 0, false),
                 };
             let delete_block_reason: Option<&'static str> = if open_pos_leaders.contains(a.as_str())
             {
@@ -1127,6 +1145,7 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
                     "follow_sell":eff_follow_sell,
                     "allow_reversal":eff_allow_reversal,
                     "max_adds":eff_max_adds,
+                    "add_limit_text":add_limit_text,
                     "add_max_order":(eff_add_max_order > ZERO).then_some(eff_add_max_order),
                     "add_min_interval_ms":(eff_add_min_interval_ms > 0).then_some(eff_add_min_interval_ms),
                     "catchup_enabled":crate::net_pos::effective_catchup(&risk, rule),
@@ -1161,6 +1180,7 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
                     "net_deviation_bps":net_dev_bps,
                     "net_deviation_pct":net_dev_bps.map(crate::net_pos::format_signed_bps),
                     "net_tracking_count":net_tracking_count,
+                    "price_improved_overbuy":has_overbuy,
                     "ratio_info":ratio_info.json(),
                     "rule":rule,
                     "rule_text":rule.map(risk::WalletRule::describe),
@@ -1236,7 +1256,7 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
         "live":live,"follow_count":followed.len(),"follow_limit":follow::MOST,
         "muted_count":muted_count,"missing_predict_count":missing_predict_count,
         "deleted_count":deleted_accounts.len(),"deleted_accounts":deleted_accounts,
-        "follow_editable":follow::editable(c)?,"follow_auto":follow::auto(c)?,"follow_revision":follow::revision(c, cfg, w)?,"wallet_rules_revision":rules_rev,"most_items":follow::MOST_ITEMS,"name_chars":follow::NAME,
+        "follow_editable":follow::editable(c)?,"follow_auto":follow::auto(c)?,"follow_revision":follow::revision(c, cfg, w)?,"wallet_rules_revision":rules_rev,"global_risk_revision":global_risk_rev,"most_items":follow::MOST_ITEMS,"name_chars":follow::NAME,
         "global_risk":{
             "ratio":risk.ratio,
             "ratio_pct":(risk.ratio > ZERO).then(|| crate::risk::format_pct(risk.ratio)),
@@ -1250,7 +1270,7 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
             "loss":risk.loss,
         },
         "monitor_summary":mon.summary,"tier_config":mon.config,"historical_trimmed":historical_trimmed,
-        "today_bjt":beijing_day(t),
+        "today_bjt":today_day,
         "accounts":accounts,"candidates":candidates,"external_above":external,
         "public":g.public.len(),"contracts":g.contracts.len(),"paths":g.paths.len(),
         "threshold":cfg.threshold,"head":db::get::<Value>(c,"head")?,

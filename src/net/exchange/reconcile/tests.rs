@@ -157,6 +157,8 @@ impl TestRun {
             api: Venue::local(signer, srv.url.join("v1/")?)?,
             wake: Notify::new(),
             recheck: Notify::new(),
+            lease_id: None,
+            reconcile_only: false,
         });
         let (mut cfg, mut w) = settings()?;
         cfg.book_age = 15000;
@@ -551,6 +553,8 @@ async fn wallet_owner_collateral_and_manual_orders_are_checked_read_only() -> Re
         api: Venue::local(signer, t._server.url.join("v1/")?)?,
         wake: Notify::new(),
         recheck: Notify::new(),
+        lease_id: None,
+        reconcile_only: false,
     };
     smart.verify_owner(&t.net.http).await?;
     *t.calls.owner.lock().unwrap() = Some(t.x.api.signer.owner.clone());
@@ -993,6 +997,8 @@ async fn claim_all_prioritizes_unsent_protective_sell_ahead_of_stale_unknown_ord
         net_target_after: None,
         net_our_before: None,
         net_limit_reason: None,
+        net_round_id: None,
+        signal_time_ms: 0,
     };
     let sell_sub = Submission {
         plan: sell_plan,
@@ -1004,6 +1010,8 @@ async fn claim_all_prioritizes_unsent_protective_sell_ahead_of_stale_unknown_ord
         cancel_requested: false,
         locked_until: None,
         requote: None,
+        lease_id: None,
+        target_qty_at_reserve: None,
     };
     c.execute(
         "INSERT INTO intents VALUES(?,?,?,?,?,?)",
@@ -1160,6 +1168,8 @@ async fn predict_v2_malformed_evidence_log_errors_without_advancing_checkpoint()
         api: Venue::local(signer, mock.url.join("v1/")?)?,
         wake: Notify::new(),
         recheck: Notify::new(),
+        lease_id: None,
+        reconcile_only: false,
     });
     let rpc_clients = ReadClients::local(mock.url.clone(), Url::parse("ws://127.0.0.1:1/")?)?;
     let net = Network::new(&path, cfg, w, rpc_clients, vec![])?;
@@ -1244,6 +1254,8 @@ async fn predict_v2_malformed_evidence_log_errors_without_advancing_checkpoint()
             net_target_after: None,
             net_our_before: None,
             net_limit_reason: None,
+            net_round_id: None,
+            signal_time_ms: 0,
         },
         submission: Submission {
             plan,
@@ -1255,6 +1267,8 @@ async fn predict_v2_malformed_evidence_log_errors_without_advancing_checkpoint()
             cancel_requested: false,
             locked_until: None,
             requote: None,
+            lease_id: None,
+            target_qty_at_reserve: None,
         },
         send: false,
     };
@@ -1541,6 +1555,8 @@ async fn bug10_independent_sell_funds_check_requires_combined_subposition_balanc
         cancel_requested: false,
         locked_until: None,
         requote: None,
+        lease_id: None,
+        target_qty_at_reserve: None,
     };
     // Second-pass Finding 3: When a confirmed fill exists at a newer block (`proof_height > state.height`),
     // `funds_ok_for` MUST still return `false` (wait for fresher snapshot) WITHOUT locking the market.
@@ -1657,6 +1673,153 @@ async fn bug20_live_addon_buy_applies_add_cutoff_ms_to_expiration() -> Result<()
         "BUG 20: add-on BUY sub.expires ({}) must respect add_cutoff_ms cap ({})",
         sub.expires,
         max_allowed_expires
+    );
+    Ok(())
+}
+
+/// A03 & C03: Pre-send `allowed_with_cfg` aborts when leader is muted, target sells/reduces
+/// balance, or `exec_lease` is lost; `reconcile_only` blocks dispatch and skips venue cancels.
+#[tokio::test]
+async fn a03_c03_pre_send_recheck_reconcile_only_and_exec_lease_guards() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    let mut c = db::open(&t.path)?;
+    let now_ms = now();
+    let wa = t.net.watch.accounts[0].address.clone();
+    let configured = crate::follow::configured(&t.net.cfg, &t.net.watch, true);
+    db::write(&mut c, |tx| {
+        crate::follow::adopt(tx, &t.net.cfg, &t.net.watch, &configured, now_ms)?;
+        db::acquire_exec_lease(tx, "inst-owner", "live", false, now_ms)?;
+        Ok(())
+    })?;
+    let _hash = t.plan(amount("50"))?.expect("reserved live BUY intent");
+    let mut j = t.take()?.expect("claimed live BUY job");
+    let check_ms = j.submission.created;
+    j.submission.lease_id = Some("inst-owner".into());
+    j.submission.target_qty_at_reserve = Some(amount("1000"));
+
+    // Baseline: allowed when unmuted, target still >= 1000, and lease held.
+    assert!(allowed_with_cfg(
+        &c,
+        Some(&t.net.cfg),
+        &j.intent,
+        &j.submission,
+        check_ms
+    )?);
+
+    // A03 (1): Target sells down below `target_qty_at_reserve` -> abort pre-send!
+    db::write(&mut c, |tx| {
+        db::put(
+            tx,
+            &format!("target:77:{wa}"),
+            &json!({"up": amount("500"), "down": ZERO, "last": [52u64, 1u64], "last_sub": 0u64}),
+        )
+    })?;
+    assert!(
+        !allowed_with_cfg(
+            &c,
+            Some(&t.net.cfg),
+            &j.intent,
+            &j.submission,
+            check_ms + 10
+        )?,
+        "A03: decreased target balance must abort pre-send"
+    );
+
+    // Restore target balance; check A03 (2): muted leader -> abort pre-send!
+    db::write(&mut c, |tx| {
+        db::put(
+            tx,
+            &format!("target:77:{wa}"),
+            &json!({"up": amount("1000"), "down": ZERO, "last": [53u64, 1u64], "last_sub": 0u64}),
+        )?;
+        let rev = crate::follow::revision(tx, &t.net.cfg, &t.net.watch)?;
+        crate::follow::set_muted_checked(
+            tx,
+            &t.net.cfg,
+            &t.net.watch,
+            std::slice::from_ref(&wa),
+            true,
+            crate::follow::By::Web,
+            check_ms + 20,
+            &rev,
+        )?;
+        Ok(())
+    })?;
+    assert!(
+        !allowed_with_cfg(
+            &c,
+            Some(&t.net.cfg),
+            &j.intent,
+            &j.submission,
+            check_ms + 20
+        )?,
+        "A03: muted leader must abort pre-send"
+    );
+
+    // C03 (1): Lost `exec_lease` (taken by inst-other) -> abort pre-send!
+    db::write(&mut c, |tx| {
+        let rev = crate::follow::revision(tx, &t.net.cfg, &t.net.watch)?;
+        crate::follow::set_muted_checked(
+            tx,
+            &t.net.cfg,
+            &t.net.watch,
+            std::slice::from_ref(&wa),
+            false,
+            crate::follow::By::Web,
+            check_ms + 30,
+            &rev,
+        )?;
+        db::release_exec_lease(tx, "inst-owner")?;
+        db::acquire_exec_lease(tx, "inst-other", "live", false, check_ms + 30)?;
+        Ok(())
+    })?;
+    assert!(
+        !allowed_with_cfg(
+            &c,
+            Some(&t.net.cfg),
+            &j.intent,
+            &j.submission,
+            check_ms + 30
+        )?,
+        "C03: lost exec_lease must abort pre-send"
+    );
+
+    // C03 (2): `reconcile_only = true` blocks pre-send `allowed_with_cfg` and `dispatch`
+    // without calling venue submit or cancel endpoints.
+    db::write(&mut c, |tx| {
+        db::release_exec_lease(tx, "inst-other")?;
+        db::acquire_exec_lease(tx, "inst-owner", "live", true, check_ms + 40)?;
+        db::put(tx, "reconcile_only", &true)?;
+        Ok(())
+    })?;
+    assert!(
+        !allowed_with_cfg(
+            &c,
+            Some(&t.net.cfg),
+            &j.intent,
+            &j.submission,
+            check_ms + 40
+        )?,
+        "C03: reconcile_only flag must block pre-send"
+    );
+    let ro_x = Exchange {
+        api: Venue::local(Signer::ephemeral(false)?, t._server.url.join("v1/")?)?,
+        wake: Notify::new(),
+        recheck: Notify::new(),
+        lease_id: Some("inst-owner".into()),
+        reconcile_only: true,
+    };
+    j.send = true;
+    ro_x.dispatch(&t.net, &j).await?;
+    assert_eq!(
+        t.calls.submits.load(SeqCst),
+        0,
+        "C03: reconcile_only dispatch must never submit orders"
+    );
+    assert_eq!(
+        t.calls.cancels.load(SeqCst),
+        0,
+        "C03: reconcile_only must never cancel orders on venue"
     );
     Ok(())
 }

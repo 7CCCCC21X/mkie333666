@@ -9,6 +9,9 @@
   let timer = 0;
   let busy = false;
   let again = false;
+  let qualityBusy = false;
+  let qualityStampKey = '';
+  let qualityLastAt = 0;
   let live = false;
   let sessionGen = 0;
   let actionGen = 0;
@@ -398,6 +401,20 @@
     }
     return { ok: true, value: dec };
   }
+  function parseOptPctInput(raw, label, minPct = 0, maxPct = 100) {
+    let t = String(raw ?? '').trim();
+    if (!t) return { ok: true, value: '0' };
+    if (t.endsWith('%') || t.endsWith('％')) t = t.slice(0, -1).trim();
+    if (!/^\d+(?:\.\d{1,16})?$/.test(t)) {
+      return { ok: false, error: label + '格式不正确（统一填百分比，如 5 或 10）' };
+    }
+    const n = Number(t);
+    if (!Number.isFinite(n) || n < minPct || n > maxPct) {
+      return { ok: false, error: label + '需在 ' + minPct + '% 到 ' + maxPct + '% 之间' };
+    }
+    if (n === 0) return { ok: true, value: '0' };
+    return { ok: true, value: shiftDecLeft(t, 2) };
+  }
   function decimalToPctInput(decStr) {
     if (decStr === null || decStr === undefined || decStr === '') return '';
     const s = String(decStr).trim();
@@ -476,10 +493,10 @@
       }
       return h('th', { class: [c.num ? 'num' : '', c.cls || ''].join(' ').trim() || null, scope: 'col', text: c.label });
     };
-    return h('table', null,
+    return h('table', { class: opts.tableClass || null },
       h('thead', null, h('tr', null, cols.map(thCell))),
       h('tbody', null, rows.map((r) => h('tr', { class: opts.rowClass ? opts.rowClass(r) : null },
-        cols.map((c) => h('td', { class: cls(c) }, c.cell(r)))))));
+        cols.map((c) => h('td', { class: cls(c), 'data-label': c.label || '' }, c.cell(r)))))));
   }
   function kv(id, pairs) {
     put(id, ...pairs.flatMap(([k, v]) => [h('dt', { text: k }), h('dd', null, v)]));
@@ -534,14 +551,14 @@
   if ($('version-reload')) {
     $('version-reload').addEventListener('click', () => window.location.reload());
   }
-  async function api(path, method = 'GET', body = {}) {
+  async function api(path, method = 'GET', body = {}, timeoutMs = FETCH_TIMEOUT_MS) {
     // Same-origin cookies are only ever a proxy's own login, such as Cloud Shell's web
     // preview, which redirects to Google sign-in when its session cookie expires.
     // `redirect: 'manual'` lets us distinguish proxy session expiry (`opaqueredirect`)
     // from SSH tunnel drops (`502/503/504`) and console token rejections (`401`).
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     if (controller) inFlight.add(controller);
-    const timeoutId = controller ? setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS) : 0;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), timeoutMs) : 0;
     const headers = { 'X-Console-Token': token };
     if (pageConsoleVersion) headers['X-Console-Version'] = pageConsoleVersion;
     const init = {
@@ -559,7 +576,8 @@
         res = await fetch(path, init);
       } catch (err) {
         if (err && err.name === 'AbortError') {
-          throw new TunnelError('请求超时（10 秒），网络或 SSH/IAP 隧道响应缓慢');
+          const secs = Math.round(timeoutMs / 1000);
+          throw new TunnelError('请求超时（' + secs + ' 秒），网络或 SSH/IAP 隧道响应缓慢');
         }
         if (typeof navigator !== 'undefined' && navigator.onLine === false) {
           throw new TunnelError('本机网络已断开，恢复后将自动重连');
@@ -1309,9 +1327,9 @@
     const isNet = mode === 'target_net_position';
     $('row-fixed').hidden = ratio;
     $('row-ratio').hidden = !ratio;
-    if (isNet && !(Number($('f-ratio').value) > 0)) {
-      $('f-ratio').value = '0.05';
-    } else if (ratio && Number($('f-ratio').value) === 0) {
+    if (isNet && !(Number($('f-ratio').value.replace(/[%％]+$/, '')) > 0)) {
+      $('f-ratio').value = '5';
+    } else if (ratio && Number($('f-ratio').value.replace(/[%％]+$/, '')) === 0) {
       $('f-ratio').value = '';
     }
     for (const id of [
@@ -1354,14 +1372,18 @@
     $('f-copy-mode').value = v.R.copyMode || v.L.copy_mode || 'single_leader';
     $('f-confirmations').value = String(v.R.confirmations || Math.max(2, Number(v.L.confirmations || 2)));
     for (const f of FIELDS) {
-      $(f.id).value = String(v.R[f.key]);
+      if (f.key === 'ratio') {
+        $(f.id).value = Number(v.R.ratio) > 0 ? decimalToPctInput(v.R.ratio) : '';
+      } else {
+        $(f.id).value = String(v.R[f.key]);
+      }
       $(f.id).removeAttribute('aria-invalid');
     }
-    $('f-max-balance-pct').value = String(v.R.maxBalancePct !== undefined ? v.R.maxBalancePct : '0');
-    $('f-max-chase-pct').value = String(v.R.maxChasePct !== undefined ? v.R.maxChasePct : '0');
+    $('f-max-balance-pct').value = Number(v.R.maxBalancePct || 0) > 0 ? decimalToPctInput(v.R.maxBalancePct) : '0';
+    $('f-max-chase-pct').value = Number(v.R.maxChasePct || 0) > 0 ? decimalToPctInput(v.R.maxChasePct) : '0';
     $('f-exact-tick').value = v.R.exactTickRecovery ? 'on' : 'off';
     $('f-dynamic-shrink').value = v.R.dynamicShrink ? 'on' : 'off';
-    $('f-min-fill-ratio').value = String(v.R.minFillRatio !== undefined ? v.R.minFillRatio : (v.L.min_fill_ratio || '0.95'));
+    $('f-min-fill-ratio').value = decimalToPctInput(v.R.minFillRatio !== undefined ? v.R.minFillRatio : (v.L.min_fill_ratio || '0.95')) || '95';
     $('f-limit-wait-ms').value = String(v.R.limitWaitMs || 0);
     $('f-requote-zero').value = v.R.requoteOnZeroFill ? 'on' : 'off';
     $('f-max-adds').value = String(v.R.maxAdds || 0);
@@ -1471,19 +1493,28 @@
       }
       const input = $(f.id);
       let text = input.value.trim();
-      // Of the fixed amount and the ratio, the one not in use keeps its value or is zero.
-      if (f.key === 'ratio' && !ratio) text = '0';
+      if (f.key === 'ratio') {
+        if (!ratio) {
+          input.removeAttribute('aria-invalid');
+          out.ratio = '0';
+          continue;
+        }
+        const p = parseRatioInput(text, true, '跟单比例');
+        if (!p.ok) {
+          input.setAttribute('aria-invalid', 'true');
+          limitsError(p.error);
+          return null;
+        }
+        input.removeAttribute('aria-invalid');
+        out.ratio = p.value;
+        continue;
+      }
       if (f.key === 'fixed' && ratio) text = String(editBase.fixed);
       const ok = (f.count ? COUNT : AMOUNT).test(text);
       if (ok) input.removeAttribute('aria-invalid');
       else input.setAttribute('aria-invalid', 'true');
       if (!ok) bad.push(f.name);
       else out[f.key] = f.count ? Number(text) : norm(text);
-    }
-    if (ratio && out.ratio !== undefined && !(Number(out.ratio) > 0)) {
-      $('f-ratio').setAttribute('aria-invalid', 'true');
-      limitsError('按比例跟单时，比例必须大于 0（若要切回固定金额，请改选“每单固定金额”）');
-      return null;
     }
     // BUG 02: when saving global fixed mode, preserve non-TargetNetPosition sizingMode
     // so per-wallet ratio rules inheriting TargetShares/Balance never drift;
@@ -1556,32 +1587,30 @@
       if (Number(editBase.netDeviationAlertBps || 0) > 0) out.netDeviationAlertBps = Number(editBase.netDeviationAlertBps);
     }
     if (instant) out.instantFollow = true;
-    const readDecZeroOpt = (id, label, key) => {
+    const readPctZeroOpt = (id, label, key) => {
       const inp = $(id);
-      const t = inp.value.trim() || '0';
-      if (!AMOUNT.test(t) || Number(t) > 1) {
+      const p = parseOptPctInput(inp.value, label, 0, 100);
+      if (!p.ok) {
         inp.setAttribute('aria-invalid', 'true');
         bad.push(label);
         return;
       }
       inp.removeAttribute('aria-invalid');
-      const v = norm(t);
-      if (Number(v) > 0) out[key] = v;
+      if (Number(p.value) > 0) out[key] = p.value;
     };
-    readDecZeroOpt('f-max-balance-pct', '单笔余额占比上限', 'maxBalancePct');
-    readDecZeroOpt('f-max-chase-pct', '相对追价上限', 'maxChasePct');
+    readPctZeroOpt('f-max-balance-pct', '单笔余额占比上限', 'maxBalancePct');
+    readPctZeroOpt('f-max-chase-pct', '相对追价上限', 'maxChasePct');
     if (exactTickOn) out.exactTickRecovery = true;
     if (shrinkOn) {
       out.dynamicShrink = true;
       const mfr = $('f-min-fill-ratio');
-      const mt = mfr.value.trim() || '0.95';
-      if (!AMOUNT.test(mt) || Number(mt) < 0.1 || Number(mt) > 1) {
+      const p = parseOptPctInput(mfr.value.trim() || '95', '缩单最低比例', 10, 100);
+      if (!p.ok) {
         mfr.setAttribute('aria-invalid', 'true');
         bad.push('缩单最低比例');
       } else {
         mfr.removeAttribute('aria-invalid');
-        const mv = norm(mt);
-        if (mv !== '0.95') out.minFillRatio = mv;
+        if (p.value !== '0.95') out.minFillRatio = p.value;
       }
     }
     {
@@ -2222,9 +2251,13 @@
         check: true,
       });
       if (sGen !== sessionGen || aGen !== actionGen) return;
+      if (!preview.snapshot_token) {
+        flash('缺少接管快照令牌，请刷新页面后重试', 'bad');
+        return;
+      }
       const lines = [
         '市场：' + preview.market + ' · ' + (preview.name || short(preview.wallet)) + '（' + (DIR[preview.dir] || preview.dir) + '）',
-        '接管方式：' + preview.mode_cn,
+        '接管方式：' + preview.mode_cn + '（轮次 #' + (preview.round_id ?? 0) + '）',
         '当前目标净持仓：' + num(preview.target_qty, 4) + ' 份 · 我方策略持仓：' + num(preview.our_qty, 4) + ' 份 · 理想目标（' + preview.ratio_pct + '）：' + num(preview.desired_qty, 4) + ' 份',
       ];
       for (const w of (preview.warnings || [])) lines.push('注意：' + w);
@@ -2234,7 +2267,7 @@
       }
       const ok = await confirmed({
         title: '确认手动接管已有旧持仓？',
-        text: lines.join('\n') + '\n\n确认后仅解除「等待新轮」隔离，不会立即盲目发单，也不会认领执行钱包手工持仓。',
+        text: lines.join('\n') + '\n\n确认后仅解除「等待新轮」隔离，不会立即盲目发单，也不会认领执行钱包手工持仓。快照 30 秒内有效。',
         ok: '确认接管',
         danger: live,
       });
@@ -2245,6 +2278,14 @@
         dir: row.dir,
         mode,
         check: false,
+        snapshot_token: preview.snapshot_token,
+        round_id: preview.round_id,
+        preview_ms: preview.preview_ms,
+        expires_ms: preview.expires_ms,
+        target_qty: preview.target_qty,
+        our_qty: preview.our_qty,
+        ratio: preview.ratio,
+        risk_version: preview.risk_version,
       });
       if (sGen !== sessionGen) return;
       controlGen += 1;
@@ -2279,27 +2320,42 @@
         cell: (r) => {
           const tone = NET_TRACK_TONE[r.status_tag] || 'neutral';
           const nodes = [chip(tone, r.status_cn || r.status_tag)];
-          if (r.price_improved_overbuy) nodes.push(' ', chip('neutral', '撮合改善多得份额'));
+          if (r.price_improved_overbuy) {
+            const b = chip('neutral', '价格改善略超');
+            b.title = r.overbuy_note || '价格优于目标均价致份额略超目标比例，不补买且不自动卖出';
+            nodes.push(' ', b);
+          }
           return nodes.length === 1 ? nodes[0] : h('span', null, ...nodes);
         },
       },
       { label: '目标净仓', num: true, cell: (r) => num(r.target_qty, 4) },
       { label: '我方策略仓', num: true, cell: (r) => num(r.our_qty, 4) },
-      { label: '理想目标', num: true, cell: (r) => num(r.desired_qty, 4) + '（' + (r.ratio_pct || '—') + '）' },
-      { label: '偏离', num: true, cell: (r) => r.deviation_pct || '0%' },
+      { label: '理想目标', num: true, cell: (r) => num(r.desired_qty, 4) + '（目标 ' + (r.ratio_pct || '—') + '）' },
       {
-        label: '漏单 / 小额暂存',
+        label: '实际比例 / 偏离',
+        num: true,
+        cell: (r) => {
+          const act = r.actual_ratio_pct || '—';
+          const dev = r.waiting_new_round ? '等待新轮' : (r.deviation_pct || '0%');
+          const el = h('span', { text: act + '（' + dev + '）' });
+          if (r.overbuy_note) el.title = r.overbuy_note;
+          return el;
+        },
+      },
+      {
+        label: '漏单 / 说明',
         wrap: true,
         cell: (r) => {
           const parts = [];
           if (Number(r.pending_gaps_count || 0) > 0) {
             parts.push('待补 ' + num(r.pending_gaps_shares, 4) + ' 份（' + r.pending_gaps_count + ' 笔）');
-          } else if (Number(r.pending_gaps_total || 0) > 0) {
-            parts.push('历史漏单 ' + r.pending_gaps_total + ' 笔（已过补齐期）');
+          } else if (Number(r.expired_gaps_count || r.pending_gaps_total || 0) > 0) {
+            parts.push('历史漏单 ' + (r.expired_gaps_count || r.pending_gaps_total) + ' 笔（已过补齐期）');
           }
           if (Number(r.small_accum_count || 0) > 0) {
             parts.push('小额暂存 ' + num(r.small_accum_shares, 4) + ' 份（' + r.small_accum_count + ' 笔）');
           }
+          if (r.overbuy_note) parts.push(r.overbuy_note);
           if (!parts.length && r.last_action) return h('span', { class: 'muted small', text: r.last_action });
           return parts.length ? parts.join('；') : '—';
         },
@@ -2859,8 +2915,13 @@
       const tone = devAbs >= 1500 ? 'warning' : 'neutral';
       parts.push(chip(tone, '偏 ' + a.net_deviation_pct));
     }
-    if (!parts.length) return h('span', { class: 'muted', text: '—' });
-    return h('span', { title: '当前活跃净持仓跟踪 ' + a.net_tracking_count + ' 条' }, ...parts.flatMap((x, i) => (i ? [' ', x] : [x])));
+    if (a.price_improved_overbuy) {
+      parts.push(chip('neutral', '价格改善略超'));
+    }
+    if (!parts.length) return h('span', { class: 'muted', text: '等待新轮' });
+    const tipText = '当前活跃净持仓跟踪 ' + a.net_tracking_count + ' 条'
+      + (a.price_improved_overbuy ? ' · 价格优于目标均价致份额略超，不补买且不自动卖出' : '');
+    return h('span', { title: tipText }, ...parts.flatMap((x, i) => (i ? [' ', x] : [x])));
   }
   function capCell(a) {
     const er = a.effective_rule || {};
@@ -3265,6 +3326,7 @@
         },
       },
     ].filter(Boolean), accounts, {
+      tableClass: 'watch-table',
       rowClass: (a) => (a.muted ? 'dim' : (a.follow ? 'row-follow' : null)),
       empty: (q || onlyFollow || filterBy !== 'all') ? '没有符合条件的账号' : '没有观察账号',
       sort: {
@@ -3525,8 +3587,15 @@
     const ri = acc.ratio_info || {};
     const cs = checksumAddress(addr) || addr;
     const hasIndep = !!(acc.rule && acc.rule.ratio !== undefined && acc.rule.ratio !== null);
+    const curEff = ri.display_cn || ri.display || (
+      hasIndep
+        ? formatRatioPct(acc.rule.ratio) + '（独立比例）'
+        : (gr.ratio && Number(gr.ratio) > 0
+          ? formatRatioPct(gr.ratio) + '（继承全局默认）'
+          : '固定 ' + usd(gr.fixed || 0) + '（全局默认）')
+    );
     $('ratio-title').textContent = '修改跟单比例 · ' + (acc.name || short(cs));
-    $('ratio-sub').textContent = cs + ' · 当前生效：' + (ri.display_cn || '—') + '（仅改比例，保留该钱包其余独立风控参数）';
+    $('ratio-sub').textContent = cs + ' · 当前生效：' + curEff + '（仅改比例，保留该钱包其余独立风控参数）';
     const globalLbl = gr.ratio && Number(gr.ratio) > 0
       ? '继承全局默认比例（当前全局 ' + formatRatioPct(gr.ratio) + '）'
       : '继承全局默认（当前全局固定 ' + usd(gr.fixed || 0) + '）';
@@ -3564,6 +3633,10 @@
         onErr('比例未发生变化，无需保存');
         return false;
       }
+      if (!pv.revision) {
+        onErr('缺少服务端风控版本号，请刷新页面后重试');
+        return false;
+      }
       const lines = [
         '钱包：' + (pv.name || short(pv.wallet)) + '（' + (pv.eip55 || pv.wallet) + '）',
         '跟单比例：' + pv.old_ratio_cn + ' → ' + pv.new_ratio_cn,
@@ -3571,8 +3644,12 @@
         '生效时机：' + (pv.effective_mode_cn || '下一笔合格交易'),
       ];
       if (Array.isArray(pv.positions) && pv.positions.length > 0) {
+        const effTargetText = (pv.total_effective_target_qty !== undefined
+          && String(pv.total_effective_target_qty) !== String(pv.total_target_qty))
+          ? '（计入比例有效基数 ' + num(pv.total_effective_target_qty, 4) + ' 份，已扣除旧仓基线）'
+          : '';
         lines.push(
-          '当前活跃仓位：目标净持仓 ' + num(pv.total_target_qty, 4) + ' 份 · 我方当前 ' + num(pv.total_our_qty, 4) + ' 份',
+          '当前活跃仓位：目标净持仓 ' + num(pv.total_target_qty, 4) + ' 份' + effTargetText + ' · 我方当前 ' + num(pv.total_our_qty, 4) + ' 份',
           '理论理想持仓：' + num(pv.total_old_desired_qty, 4) + ' → ' + num(pv.total_new_desired_qty, 4) + ' 份（差额 ' + num(pv.total_possible_delta_shares, 4) + ' 份，估算新增资金 ' + usd(pv.est_added_cash) + '）',
         );
       } else {
@@ -3598,7 +3675,8 @@
         clear_ratio: !!clearRatio,
         effective_mode: effectiveMode || 'next_trade',
         check: false,
-        revision: pv.revision || ratioRevision || (watchView && watchView.wallet_rules_revision) || '',
+        revision: pv.revision,
+        global_risk_revision: pv.global_risk_revision || (watchView && watchView.global_risk_revision) || '',
       };
       if (!clearRatio && nextRatio !== null && nextRatio !== undefined) commitPayload.ratio = nextRatio;
       const view = await api('/api/wallet-ratio', 'POST', commitPayload);
@@ -3719,8 +3797,8 @@
     ruleRevision = watchView.wallet_rules_revision || null;
     const r = acc.rule || {};
     $('rule-title').textContent = '单钱包风控 · ' + (acc.name || short(addr));
-    $('rule-sub').textContent = (checksumAddress(addr) || addr) + '（留空项沿用全局风控；立即从下一笔决策生效）';
-    $('wr-ratio').value = r.ratio !== undefined && r.ratio !== null ? String(r.ratio) : '';
+    $('rule-sub').textContent = (checksumAddress(addr) || addr) + '（留空项沿用全局风控；比例统一填百分比，如 5 表示 5%；立即从下一笔决策生效）';
+    $('wr-ratio').value = r.ratio !== undefined && r.ratio !== null ? decimalToPctInput(r.ratio) : '';
     if ($('wr-sizing-mode')) $('wr-sizing-mode').value = r.sizingMode || '';
     if ($('wr-catchup-enabled')) {
       $('wr-catchup-enabled').value = r.catchupEnabled === true ? 'true' : (r.catchupEnabled === false ? 'false' : '');
@@ -3730,11 +3808,11 @@
     }
     $('wr-fixed').value = r.fixed !== undefined && r.fixed !== null ? String(r.fixed) : '';
     $('wr-max-order').value = r.maxOrder !== undefined && r.maxOrder !== null ? String(r.maxOrder) : '';
-    if ($('wr-max-balance-pct')) $('wr-max-balance-pct').value = r.maxBalancePct !== undefined && r.maxBalancePct !== null ? String(r.maxBalancePct) : '';
+    if ($('wr-max-balance-pct')) $('wr-max-balance-pct').value = r.maxBalancePct !== undefined && r.maxBalancePct !== null ? decimalToPctInput(r.maxBalancePct) : '';
     $('wr-max-market').value = r.maxMarket !== undefined && r.maxMarket !== null ? String(r.maxMarket) : '';
     if ($('wr-max-open-cost')) $('wr-max-open-cost').value = r.maxOpenCost !== undefined && r.maxOpenCost !== null ? String(r.maxOpenCost) : '';
     $('wr-chase').value = r.chase !== undefined && r.chase !== null ? String(r.chase) : '';
-    if ($('wr-max-chase-pct')) $('wr-max-chase-pct').value = r.maxChasePct !== undefined && r.maxChasePct !== null ? String(r.maxChasePct) : '';
+    if ($('wr-max-chase-pct')) $('wr-max-chase-pct').value = r.maxChasePct !== undefined && r.maxChasePct !== null ? decimalToPctInput(r.maxChasePct) : '';
     $('wr-max-price').value = r.maxPrice !== undefined && r.maxPrice !== null ? String(r.maxPrice) : '';
     $('wr-daily-loss').value = r.dailyLoss !== undefined && r.dailyLoss !== null ? String(r.dailyLoss) : '';
     $('wr-loss-streak').value = r.lossStreak !== undefined && r.lossStreak !== null ? String(r.lossStreak) : '';
@@ -3820,7 +3898,7 @@
       if (!el) continue;
       const t = el.value.trim();
       if (!t) continue;
-      const p = parseRatioInput(t, false, label);
+      const p = parseRatioInput(t, true, label);
       if (!p.ok) return ruleError(p.error);
       rule[key] = p.value;
     }
@@ -3879,12 +3957,16 @@
       return ruleError('单钱包不能同时设置固定金额和跟单比例，请二选一');
     }
     if (rule.fixed !== undefined && rule.sizingMode === 'target_net_position') {
-      return ruleError('单钱包设置为「按目标实时净持仓比例」时不能同时填固定金额，请改填跟单比例（如 5% 或 0.05）');
+      return ruleError('单钱包设置为「按目标实时净持仓比例」时不能同时填固定金额，请改填跟单比例（如 5 表示 5%）');
+    }
+    const gr = (watchView && watchView.global_risk) || {};
+    const globalHasRatio = !!(gr.ratio && Number(gr.ratio) > 0);
+    if (rule.sizingMode === 'target_net_position' && rule.ratio === undefined && !globalHasRatio) {
+      return ruleError('当前全局为固定金额模式，单钱包启用「按目标实时净持仓比例」时必须填写独立跟单比例（如 5 表示 5%），否则无法生效');
     }
     const nextRule = Object.keys(rule).length ? rule : null;
-    // BUG 26: Require explicit confirmation before saving high-risk per-wallet rule changes
-    // (disabling follow-sell, enabling add-ons/reversals, or loosening budgets/limits),
-    // showing current open-position state for this wallet.
+    // BUG 26 & B07: Require explicit confirmation before saving high-risk per-wallet rule changes
+    // (including setting a first independent ratio above global or switching from fixed to ratio).
     const acc = watchView && (watchView.accounts || []).find((a) => a.address === ruleWallet);
     const prev = (acc && acc.rule) || {};
     const risks = [];
@@ -3904,26 +3986,44 @@
       risks.push('开启单钱包小额合并累计：低于起订量的目标买入将暂存并在下次买入累计达标后合并下单');
     }
     if (rule.allowReversal === true && prev.allowReversal !== true) {
-      risks.push('允许同场平仓后反手开仓');
+      risks.push('允许同场平仓后反手 / 重开');
     }
-    const raisedNum = (k, label, unit = '') => {
+    const globalRatioNum = Number(gr.ratio || 0);
+    if (rule.ratio !== undefined) {
+      if (prev.ratio === undefined) {
+        if (globalRatioNum <= 0) {
+          risks.push('首次启用独立按比例跟单：' + formatRatioPct(rule.ratio) + '（全局当前为固定金额模式）');
+        } else if (Number(rule.ratio) > globalRatioNum) {
+          risks.push('首次设定高于全局默认的独立跟单比例：' + formatRatioPct(gr.ratio) + ' → ' + formatRatioPct(rule.ratio));
+        }
+      } else if (Number(rule.ratio) > Number(prev.ratio)) {
+        risks.push('调高跟单比例：' + formatRatioPct(prev.ratio) + ' → ' + formatRatioPct(rule.ratio));
+      }
+    } else if (prev.ratio !== undefined) {
+      if (globalRatioNum > Number(prev.ratio)) {
+        risks.push('移除独立跟单比例（原 ' + formatRatioPct(prev.ratio) + '），恢复全局更高比例 ' + formatRatioPct(gr.ratio));
+      } else {
+        risks.push('移除独立跟单比例（原 ' + formatRatioPct(prev.ratio) + '），恢复沿用全局');
+      }
+    }
+    const raisedNum = (k, label, unit = '', isPct = false) => {
+      const fmtVal = (v) => (isPct ? formatRatioPct(v) : (String(v) + unit));
       if (rule[k] !== undefined && prev[k] !== undefined && Number(rule[k]) > Number(prev[k])) {
-        risks.push('调高' + label + '：' + prev[k] + unit + ' → ' + rule[k] + unit);
+        risks.push('调高' + label + '：' + fmtVal(prev[k]) + ' → ' + fmtVal(rule[k]));
       } else if (rule[k] === undefined && prev[k] !== undefined) {
-        risks.push('移除独立' + label + '限制（原 ' + prev[k] + unit + '），恢复沿用全局');
+        risks.push('移除独立' + label + '限制（原 ' + fmtVal(prev[k]) + '），恢复沿用全局');
       }
     };
     raisedNum('fixed', '每单固定金额', ' U');
-    raisedNum('ratio', '跟单比例', '');
     raisedNum('maxOrder', '单笔上限', ' U');
-    raisedNum('maxBalancePct', '单笔余额占比上限', '');
+    raisedNum('maxBalancePct', '单笔余额占比上限', '', true);
     raisedNum('maxMarket', '单场累计上限', ' U');
     raisedNum('maxOpenCost', '最大持仓成本', ' U');
     raisedNum('addMaxOrder', '单次加仓上限', ' U');
     raisedNum('dailyLoss', '单钱包日亏损上限', ' U');
     raisedNum('maxPrice', '最高买价', '');
     raisedNum('chase', '允许追价', '');
-    raisedNum('maxChasePct', '相对追价上限', '');
+    raisedNum('maxChasePct', '相对追价上限', '', true);
     if (risks.length) {
       const gen = ruleDialogGen;
       const sGen = sessionGen;
@@ -4029,12 +4129,20 @@
     const preview = deletable.slice(0, 8).map((a) => (a.name ? a.name + ' ' : '') + short(a.address) + (a.follow ? '（当前跟单中）' : ''));
     if (deletable.length > 8) preview.push('… 等共 ' + deletable.length + ' 个地址');
     const dropping = deletable.filter((a) => a.follow).length;
+    const withRules = deletable.filter((a) => a.rule && Object.keys(a.rule).length > 0);
     const lines = ['将从观察名单中删除以下 ' + deletable.length + ' 个地址：', ...preview, ''];
     if (blocked.length) {
       lines.push('已自动跳过 ' + blocked.length + ' 个有未平仓持仓或未完成订单的地址。');
     }
     if (dropping) {
       lines.push('注意：其中 ' + dropping + ' 个当前正在跟单，删除后会同时取消跟单并停止一切监控。');
+    }
+    if (withRules.length) {
+      const rulePreview = withRules
+        .slice(0, 5)
+        .map((a) => '· ' + (a.name || short(a.address)) + '：' + (a.rule_text || '独立风控 / 独立比例'));
+      if (withRules.length > 5) rulePreview.push('· … 等共 ' + withRules.length + ' 个带独立规则的账号');
+      lines.push('注意：以下 ' + withRules.length + ' 个账号的独立风控/独立比例及未补齐漏单将被同步清除：', ...rulePreview);
     }
     lines.push('删除后将停止该地址的轮询、跟单与自动关联发现，不再出现在“观察账号”表中。');
     lines.push('历史订单、复盘与盈亏记录完整保留；随时可在“已删除”列表一键恢复或重新导入地址。');
@@ -4046,8 +4154,13 @@
     });
     if (!ok || !valid()) return false;
     const targetAddrs = deletable.map((a) => a.address);
+    const rulesRevision = watchView.wallet_rules_revision || '';
     try {
-      const view = await api('/api/delete-accounts', 'POST', { addresses: targetAddrs, revision: baseRevision });
+      const view = await api('/api/delete-accounts', 'POST', {
+        addresses: targetAddrs,
+        revision: baseRevision,
+        wallet_rules_revision: rulesRevision,
+      });
       if (!token || token !== session || sGen !== sessionGen) return false;
       for (const addr of targetAddrs) watchSelected.delete(addr);
       controlGen += 1;
@@ -4860,6 +4973,30 @@
     if (failStreak <= 0) return POLL_MS;
     return Math.min(30000, POLL_MS * Math.pow(2, Math.min(failStreak, 4)));
   }
+  async function refreshQuality(stampKey, force = false) {
+    if (!token || document.hidden || tab !== 'review' || qualityBusy) return;
+    if (!force && qualityStampKey === stampKey && (Date.now() - qualityLastAt) < 60000) return;
+    qualityBusy = true;
+    const sGen = sessionGen;
+    try {
+      const quality = await api('/api/quality', 'GET', {}, 30000);
+      if (sGen !== sessionGen) {
+        qualityBusy = false;
+        return;
+      }
+      qualityStampKey = stampKey;
+      qualityLastAt = Date.now();
+      if (tab === 'review' && quality && changed('quality', quality)) renderQuality(quality);
+    } catch (e) {
+      if (sGen === sessionGen && e instanceof AuthError) {
+        qualityBusy = false;
+        logout('令牌已失效，请重新输入');
+        return;
+      }
+      // Keep Review tab responsive even if heavy quality attribution times out transiently.
+    }
+    qualityBusy = false;
+  }
   async function refresh() {
     clearTimeout(timer);
     if (!token || document.hidden) return;
@@ -4875,8 +5012,7 @@
       const view = VIEWS[current];
       const path = view && (typeof view[0] === 'function' ? view[0]() : view[0]);
       const reqs = [api('/api/overview'), view ? api(path) : null];
-      if (current === 'review') reqs.push(api('/api/quality'));
-      const [o, data, quality] = await Promise.all(reqs);
+      const [o, data] = await Promise.all(reqs);
       if (sGen !== sessionGen) {
         busy = false;
         return;
@@ -4891,7 +5027,16 @@
       failStreak = 0;
       renderOverview(o);
       if (view && current === tab && changed(current, data)) view[1](data);
-      if (current === 'review' && quality && changed('quality', quality)) renderQuality(quality);
+      if (current === 'review' && tab === 'review') {
+        const qKey = [
+          o?.orders?.total ?? '',
+          data?.overall?.rounds ?? '',
+          data?.overall?.settled ?? '',
+          data?.missed_total ?? '',
+          data?.day ?? '',
+        ].join(':');
+        void refreshQuality(qKey, !drawn.has('quality'));
+      }
       setStale(null);
       $('updated').textContent = '更新于 ' + clockFmt.format(new Date());
     } catch (e) {
@@ -5094,6 +5239,9 @@
     clearTimeout(notice);
     busy = false;
     again = false;
+    qualityBusy = false;
+    qualityStampKey = '';
+    qualityLastAt = 0;
     failStreak = 0;
     drawn.clear();
     watchSelected.clear();

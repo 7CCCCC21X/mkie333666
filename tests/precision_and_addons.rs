@@ -852,6 +852,8 @@ fn zero_fill_requote_enforces_strict_safety_guards_and_at_most_once() -> Result<
             net_target_after: None,
             net_our_before: None,
             net_limit_reason: None,
+            net_round_id: None,
+            signal_time_ms: 0,
         };
         c.execute(
             "INSERT INTO intents VALUES(?,?,?,?,?,?)",
@@ -1147,6 +1149,8 @@ fn decisions_linkage_and_per_market_missed_summary_distinguish_terminal_reasons(
             net_target_after: None,
             net_our_before: None,
             net_limit_reason: None,
+            net_round_id: None,
+            signal_time_ms: 0,
         };
         c.execute(
             "INSERT INTO intents VALUES(?,?,?,?,?,?)",

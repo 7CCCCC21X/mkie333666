@@ -539,7 +539,7 @@ enum Ask {
     /// Net-position tracking dashboard (`/tracking [wallet]`).
     Tracking(String),
     /// Pending missed-fill catch-up queue (`/gaps`).
-    Gaps,
+    Gaps(String),
     /// Today & overall PnL, win rate, payoff ratio, and top wallets (`/pnl`).
     Pnl,
     /// Active risk limits, guardrails, and cooldowns (`/risk`).
@@ -675,6 +675,9 @@ fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
         if name == "/catchup" {
             return Some(Ask::Catchup(addresses(text).trim().to_owned()));
         }
+        if name == "/gaps" {
+            return Some(Ask::Gaps(addresses(text).trim().to_owned()));
+        }
         if let Some(mode) = Mode::ALL.into_iter().find(|m| m.command() == name) {
             return Some(if addresses(text).trim().is_empty() {
                 Ask::Prompt(mode)
@@ -692,7 +695,6 @@ fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
         Some("/sleeping") => Ask::Sleeping,
         Some("/balance") => Ask::Balance,
         Some("/positions") => Ask::Positions,
-        Some("/gaps") => Ask::Gaps,
         Some("/pnl") => Ask::Pnl,
         Some("/risk") => Ask::RiskView,
         Some("/latency") => Ask::Latency,
@@ -3050,7 +3052,7 @@ impl Bot {
             Ask::Balance => Some(self.balance_view(db)),
             Ask::Positions => Some(self.positions_view(db)),
             Ask::Tracking(arg) => Some(self.tracking_view(db, arg)),
-            Ask::Gaps => Some(self.gaps_view(db)),
+            Ask::Gaps(arg) => Some(self.gaps_view(db, arg)),
             Ask::Pnl => Some(self.pnl_view(db)),
             Ask::RiskView => Some(self.risk_view(db)),
             Ask::Latency => Some(self.latency_view(db)),
@@ -3099,7 +3101,7 @@ impl Bot {
                 | Ask::Balance
                 | Ask::Positions
                 | Ask::Tracking(_)
-                | Ask::Gaps
+                | Ask::Gaps(_)
                 | Ask::Pnl
                 | Ask::RiskView
                 | Ask::Latency => page.take().unwrap_or_default(),
@@ -3527,14 +3529,16 @@ impl Bot {
         })
         .unwrap_or_else(|e| format!("净持仓跟踪查询没有完成：{e:#}"))
     }
-    /// Pending missed-fill catch-up queue for `/gaps`.
-    fn gaps_view(&self, db: &mut Connection) -> String {
+    /// Pending missed-fill catch-up queue for `/gaps [页码]`.
+    fn gaps_view(&self, db: &mut Connection, arg: &str) -> String {
         let Some(settings) = &self.settings else {
             return "漏单待补队列只能在常驻进程里使用".to_owned();
         };
         let (cfg, _) = settings.as_ref();
-        crate::check::snapshot(db, |c| crate::net_pos::format_gaps_page(c, cfg, now()))
-            .unwrap_or_else(|e| format!("漏单待补队列查询没有完成：{e:#}"))
+        crate::check::snapshot(db, |c| {
+            crate::net_pos::format_gaps_page_paged(c, cfg, arg, now())
+        })
+        .unwrap_or_else(|e| format!("漏单待补队列查询没有完成：{e:#}"))
     }
     fn monitor_view(&self, db: &mut Connection) -> String {
         let Some(settings) = &self.settings else {

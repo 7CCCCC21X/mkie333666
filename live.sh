@@ -369,20 +369,25 @@ compact() {
   fi
   say "2. 正在安全压缩实盘数据库（只读重建不含历史盘口的新库，完整保留所有订单/决策/复盘/风控/余额）……"
   compose run --rm -T live compact "$@" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    say "警告：数据库压缩失败（退出码 $rc），为保障资金与账本安全，不会自动重启实盘容器！"
+    say "请先检查上面的错误信息及数据目录中的数据库/备份文件，确认账本完整后再手动执行："
+    say "  sudo bash live.sh status"
+    say "  sudo bash live.sh start"
+    if [ "$was_web" -eq 1 ]; then
+      say "  sudo bash live.sh web"
+    fi
+    die "数据库压缩失败，实盘已保持停止状态"
+  fi
   if [ "$was_web" -eq 1 ]; then
     compose up -d --wait --wait-timeout 120 live-web ||
       say "提示：网页控制台未能自动恢复，稍后可执行 sudo bash live.sh web"
   fi
   if [ "$was_live" -eq 1 ]; then
-    if [ "$rc" -eq 0 ]; then
-      say "3. 重新启动实盘容器……"
-      compose up -d --wait --wait-timeout 120 live ||
-        die "数据库已压缩完成，但重启实盘失败，请执行 sudo bash live.sh logs 查看原因"
-    else
-      compose up -d live || true
-    fi
+    say "3. 重新启动实盘容器……"
+    compose up -d --wait --wait-timeout 120 live ||
+      die "数据库已压缩完成，但重启实盘失败，请执行 sudo bash live.sh logs 查看原因"
   fi
-  [ "$rc" -eq 0 ] || die "数据库压缩失败（原数据库保持完好未改动）"
   say "实盘数据库压缩完成。执行 df -h 可查看释放后的磁盘空间。"
 }
 

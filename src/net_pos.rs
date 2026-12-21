@@ -21,8 +21,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-/// SQLite `kv` prefix for per-`(market, wallet, dir)` net-position tracking state.
+/// SQLite `kv` prefix for active per-`(market, wallet, dir)` net-position tracking state.
 pub const NET_TRACK_PREFIX: &str = "net_track:";
+/// SQLite `kv` prefix for archived settled-market `NetTrackState` rows so `list_active`/`list_all`
+/// stays O(active) instead of scanning tens of thousands of settled history rows (C05).
+pub const NET_TRACK_CLOSED_PREFIX: &str = "net_track_closed:";
 /// SQLite `kv` prefix for per-`(market, wallet, dir)` incremental `OrderFillTracker` map.
 pub const ORDER_TRACK_PREFIX: &str = "ord_track:";
 /// Suggested default ratio (5%) when a user first enables `TargetNetPosition` in the UI.
@@ -150,6 +153,9 @@ impl NetTrackState {
     pub fn key(market: &str, wallet: &str, dir: Direction) -> String {
         format!("{NET_TRACK_PREFIX}{market}:{wallet}:{dir}")
     }
+    pub fn closed_key(market: &str, wallet: &str, dir: Direction) -> String {
+        format!("{NET_TRACK_CLOSED_PREFIX}{market}:{wallet}:{dir}")
+    }
     pub fn new(market: &str, wallet: &str, dir: Direction, time: i64) -> Self {
         Self {
             market: market.to_owned(),
@@ -182,7 +188,10 @@ impl NetTrackState {
         wallet: &str,
         dir: Direction,
     ) -> Result<Option<Self>> {
-        db::get(c, &Self::key(market, wallet, dir))
+        if let Some(st) = db::get(c, &Self::key(market, wallet, dir))? {
+            return Ok(Some(st));
+        }
+        db::get(c, &Self::closed_key(market, wallet, dir))
     }
     pub fn save(&self, c: &Connection) -> Result<()> {
         db::put(c, &Self::key(&self.market, &self.wallet, self.dir), self)
@@ -344,15 +353,15 @@ impl NetTrackState {
             target_qty
         }
     }
-    /// Short machine-readable status tag for Web Console & Telegram badges.
-    pub fn status_tag(&self) -> &'static str {
+    /// Short machine-readable status tag using live valid-gap count and live overbuy flag (`B05`).
+    pub fn status_tag_with(&self, valid_gaps: usize, overbuy: bool) -> &'static str {
         if self.waiting_new_round {
             "WAITING_NEW_ROUND"
-        } else if !self.pending_gaps.is_empty() {
+        } else if valid_gaps > 0 {
             "HAS_GAP"
         } else if !self.small_accum.is_empty() {
             "SMALL_ACCUM"
-        } else if self.price_improved_overbuy {
+        } else if overbuy {
             "OVERBUY_NO_ADD"
         } else if self.taken_over {
             "TAKEN_OVER"
@@ -360,9 +369,9 @@ impl NetTrackState {
             "SYNCED"
         }
     }
-    /// Human-readable Chinese status badge.
-    pub fn status_cn(&self) -> &'static str {
-        match self.status_tag() {
+    /// Human-readable Chinese status badge using live valid-gap count and live overbuy flag (`B05`).
+    pub fn status_cn_with(&self, valid_gaps: usize, overbuy: bool) -> &'static str {
+        match self.status_tag_with(valid_gaps, overbuy) {
             "WAITING_NEW_ROUND" => "等待新轮（已有旧仓）",
             "HAS_GAP" => "有漏单待补齐",
             "SMALL_ACCUM" => "小额暂存待合并",
@@ -370,6 +379,122 @@ impl NetTrackState {
             "TAKEN_OVER" => "已手动接管",
             _ => "比例同步中",
         }
+    }
+    /// Short machine-readable status tag for persisted state snapshots.
+    pub fn status_tag(&self) -> &'static str {
+        self.status_tag_with(self.pending_gaps.len(), self.price_improved_overbuy)
+    }
+    /// Human-readable Chinese status badge for persisted state snapshots.
+    pub fn status_cn(&self) -> &'static str {
+        self.status_cn_with(self.pending_gaps.len(), self.price_improved_overbuy)
+    }
+    /// Computes the unified live tracking view used by Watch, Positions (`net_tracking`),
+    /// and Telegram `/tracking` so actual ratio, deviation, expired gaps, and overbuy reasons
+    /// never drift across surfaces (`B05`, `C02`, `C04`).
+    pub fn evaluate_live(
+        &self,
+        c: &Connection,
+        risk: &Risk,
+        rules: &BTreeMap<String, WalletRule>,
+        portfolio: &Portfolio,
+        time: i64,
+    ) -> Result<LiveTrackRow> {
+        let max_age_ms = i64::from(effective_catchup_age_ms(risk));
+        let target_qty =
+            crate::engine::Engine::target_qty(c, &self.market, &self.wallet, self.dir)?
+                .unwrap_or(self.last_target_qty);
+        let our_qty = portfolio
+            .find_open_for(&self.market, &self.wallet)
+            .filter(|(_, p)| p.dir == self.dir)
+            .map_or(ZERO, |(_, p)| p.qty);
+        let ratio = is_net_position_mode(risk, rules.get(&self.wallet)).unwrap_or(self.last_ratio);
+        let eff_target_qty = self.effective_target_qty(target_qty);
+        let desired_qty = desired_net_shares(eff_target_qty, ratio)?;
+        let deviation_bps = if self.waiting_new_round {
+            0
+        } else {
+            compute_deviation_bps(our_qty, desired_qty)
+        };
+        let actual_ratio_pct = if self.waiting_new_round {
+            None
+        } else {
+            format_actual_ratio_pct(our_qty, eff_target_qty)
+        };
+        let mut valid_gaps_count = 0usize;
+        let mut valid_gap_shares = ZERO;
+        for g in &self.pending_gaps {
+            if g.round_id == self.round_id
+                && g.remaining_shares >= MIN_SHARES
+                && time.saturating_sub(g.created_ms) <= max_age_ms
+            {
+                valid_gaps_count += 1;
+                valid_gap_shares = valid_gap_shares.plus(g.remaining_shares)?;
+            }
+        }
+        let expired_gaps_count = self.pending_gaps.len().saturating_sub(valid_gaps_count);
+        let overbuy = !self.waiting_new_round && desired_qty > ZERO && our_qty > desired_qty;
+        let price_improved_overbuy = self.price_improved_overbuy && overbuy;
+        let overbuy_note = if price_improved_overbuy {
+            Some("价格优于目标均价致份额略超目标比例，不补买且不自动卖出")
+        } else if overbuy {
+            Some("当前持仓已高于目标比例（如比例下调或撮合改善），不补买且不自动卖出")
+        } else {
+            None
+        };
+        let status_tag = self.status_tag_with(valid_gaps_count, overbuy);
+        let status_cn = self.status_cn_with(valid_gaps_count, overbuy);
+        Ok(LiveTrackRow {
+            target_qty,
+            eff_target_qty,
+            our_qty,
+            ratio,
+            desired_qty,
+            actual_ratio_pct,
+            deviation_bps,
+            valid_gaps_count,
+            expired_gaps_count,
+            valid_gap_shares,
+            price_improved_overbuy,
+            overbuy_note,
+            status_tag,
+            status_cn,
+        })
+    }
+}
+
+/// Unified live tracking projection shared across Watch, Positions, and Telegram `/tracking` (`B05`).
+#[derive(Clone, Debug)]
+pub struct LiveTrackRow {
+    pub target_qty: Amount,
+    pub eff_target_qty: Amount,
+    pub our_qty: Amount,
+    pub ratio: Amount,
+    pub desired_qty: Amount,
+    pub actual_ratio_pct: Option<String>,
+    pub deviation_bps: i64,
+    pub valid_gaps_count: usize,
+    pub expired_gaps_count: usize,
+    pub valid_gap_shares: Amount,
+    pub price_improved_overbuy: bool,
+    pub overbuy_note: Option<&'static str>,
+    pub status_tag: &'static str,
+    pub status_cn: &'static str,
+}
+
+/// Formats exact actual share ratio `our / eff_target` as a percentage string without floats
+/// or premature truncation (`B05`, `C04`). Never prints `"0%"` for a non-zero holding.
+pub fn format_actual_ratio_pct(our: Amount, eff_target: Amount) -> Option<String> {
+    if eff_target == ZERO {
+        return None;
+    }
+    if our == ZERO {
+        return Some("0%".to_owned());
+    }
+    let ratio = our.ratio(ONE, eff_target).ok()?;
+    if ratio == ZERO {
+        Some("<0.0001%".to_owned())
+    } else {
+        Some(format_pct(ratio))
     }
 }
 
@@ -704,10 +829,18 @@ pub fn clear_order_trackers(
     Ok(())
 }
 
-/// Loads all persisted `NetTrackState` rows across active or recent markets.
-pub fn list_all(c: &Connection) -> Result<Vec<NetTrackState>> {
-    let mut q =
-        c.prepare("SELECT value FROM kv WHERE key>'net_track:' AND key<'net_track;' ORDER BY key")?;
+/// Loads active (unsettled) `NetTrackState` rows using SQL anti-join against `winner:*`
+/// so settled history rows never bloat dashboard, Telegram, or engine reads (C05).
+pub fn list_active(c: &Connection) -> Result<Vec<NetTrackState>> {
+    let mut q = c.prepare_cached(
+        "SELECT value FROM kv
+         WHERE key>'net_track:' AND key<'net_track;'
+           AND NOT EXISTS(
+               SELECT 1 FROM kv w
+               WHERE w.key = 'winner:' || substr(kv.key, 11, instr(substr(kv.key, 11), ':') - 1)
+           )
+         ORDER BY key",
+    )?;
     let mut out = Vec::new();
     for row in q.query_map([], |r| r.get::<_, String>(0))? {
         if let Ok(st) = serde_json::from_str::<NetTrackState>(&row?) {
@@ -716,6 +849,12 @@ pub fn list_all(c: &Connection) -> Result<Vec<NetTrackState>> {
     }
     out.sort_by(|a, b| b.last_updated_ms.cmp(&a.last_updated_ms));
     Ok(out)
+}
+
+/// Loads persisted active `NetTrackState` rows (delegates to SQL-filtered `list_active` so
+/// settled markets archived to `net_track_closed:*` or carrying `winner:*` are never scanned).
+pub fn list_all(c: &Connection) -> Result<Vec<NetTrackState>> {
+    list_active(c)
 }
 
 /// Proactively snapshots any pre-existing non-zero target holdings (`T >= MIN_SHARES`, our `H == 0`)
@@ -793,8 +932,13 @@ pub fn seed_waiting_for_existing_targets_opts(
             let existing = NetTrackState::load(c, market, wallet, dir)?;
             let mut st = match existing {
                 None => NetTrackState::new(market, wallet, dir, time),
-                Some(old) if force_reseed && !old.waiting_new_round && !old.taken_over => {
+                // A07: Genuine mode transition / re-follow (`force_reseed`) must ALSO revoke any
+                // unused prior `taken_over` (since `our_qty < MIN_SHARES` was already verified).
+                Some(old) if force_reseed && !old.waiting_new_round => {
                     let mut next = old;
+                    next.taken_over = false;
+                    next.taken_over_ms = None;
+                    next.takeover_mode = None;
                     next.pending_gaps.clear();
                     next.small_accum.clear();
                     next.price_improved_overbuy = false;
@@ -876,8 +1020,12 @@ pub fn seed_waiting_for_wallet(
             }
             let mut st = match NetTrackState::load(c, market, w_addr, dir)? {
                 None => NetTrackState::new(market, w_addr, dir, time),
-                Some(old) if !old.waiting_new_round && !old.taken_over => {
+                // A07: Always revoke unused `taken_over` when newly entering net mode for a wallet.
+                Some(old) if !old.waiting_new_round => {
                     let mut next = old;
+                    next.taken_over = false;
+                    next.taken_over_ms = None;
+                    next.takeover_mode = None;
                     next.pending_gaps.clear();
                     next.small_accum.clear();
                     next.price_improved_overbuy = false;
@@ -904,10 +1052,71 @@ pub fn seed_waiting_for_wallet(
     Ok(seeded)
 }
 
+/// Revokes unused `taken_over` flags (`our_qty < MIN_SHARES`) on active `NetTrackState` rows
+/// when unfollowing, muting, switching away from `TargetNetPosition`, or disabling
+/// `allow_manual_takeover` (A07). Never touches already-opened positions (`our_qty >= MIN_SHARES`).
+pub fn revoke_unused_takeovers(
+    c: &Connection,
+    wallets: Option<&[String]>,
+    reseed_waiting: bool,
+    reason: &str,
+    time: i64,
+) -> Result<usize> {
+    let portfolio = db::get::<Portfolio>(c, "portfolio")?;
+    let all = list_active(c)?;
+    let mut revoked = 0usize;
+    for mut st in all {
+        if !st.taken_over {
+            continue;
+        }
+        if let Some(filter) = wallets
+            && !filter.iter().any(|w| w.eq_ignore_ascii_case(&st.wallet))
+        {
+            continue;
+        }
+        let our_qty = portfolio
+            .as_ref()
+            .and_then(|p| p.find_open_for(&st.market, &st.wallet))
+            .filter(|(_, p)| p.dir == st.dir)
+            .map_or(ZERO, |(_, p)| p.qty);
+        if our_qty >= MIN_SHARES {
+            continue;
+        }
+        st.taken_over = false;
+        st.taken_over_ms = None;
+        st.takeover_mode = None;
+        st.pending_gaps.clear();
+        st.small_accum.clear();
+        st.price_improved_overbuy = false;
+        if reseed_waiting {
+            let t_live = crate::engine::Engine::target_qty(c, &st.market, &st.wallet, st.dir)?
+                .unwrap_or(st.last_target_qty);
+            if t_live >= MIN_SHARES {
+                st.waiting_new_round = true;
+                st.baseline_target_qty = t_live;
+                st.baseline_captured_ms = time;
+                st.baseline_reason = reason.to_owned();
+                st.last_target_qty = t_live;
+                st.last_desired_qty = desired_net_shares(t_live, st.last_ratio)?;
+                st.deviation_bps = compute_deviation_bps(ZERO, st.last_desired_qty);
+            } else {
+                st.baseline_target_qty = ZERO;
+            }
+        } else {
+            st.baseline_target_qty = ZERO;
+        }
+        st.last_action = reason.to_owned();
+        st.last_updated_ms = time;
+        st.save(c)?;
+        revoked += 1;
+    }
+    Ok(revoked)
+}
+
 /// Invalidates all `NetTrackState` gaps & small-fill accumulators for a wallet when unfollowed/muted,
 /// or for a market when settled.
 pub fn clear_wallet_gaps(c: &Connection, wallet: &str, reason: &str, time: i64) -> Result<usize> {
-    let all = list_all(c)?;
+    let all = list_active(c)?;
     let mut cleared = 0usize;
     for mut st in all {
         if !st.wallet.eq_ignore_ascii_case(wallet) {
@@ -925,7 +1134,44 @@ pub fn clear_wallet_gaps(c: &Connection, wallet: &str, reason: &str, time: i64) 
     Ok(cleared)
 }
 
-/// Invalidates all `NetTrackState` gaps & accumulators for a settled market.
+/// Invalidates all active `pending_gaps` & `small_accum` across every active market when a
+/// global control transition (pause, emergency stop, or resume) occurs (B02).
+pub fn clear_all_active_gaps(c: &Connection, reason: &str, time: i64) -> Result<usize> {
+    let all = list_active(c)?;
+    let mut cleared = 0usize;
+    for mut st in all {
+        if !st.pending_gaps.is_empty() || !st.small_accum.is_empty() {
+            st.pending_gaps.clear();
+            st.small_accum.clear();
+            st.last_action = reason.to_owned();
+            st.last_updated_ms = time;
+            st.save(c)?;
+            cleared += 1;
+        }
+    }
+    Ok(cleared)
+}
+
+/// Removes active unsettled `net_track:*` and `ord_track:*` state for a deleted wallet
+/// (only invoked after delete guards verify zero open positions/pending intents/pending exits) (B08).
+pub fn clear_wallet_tracking_on_delete(c: &Connection, wallet: &str) -> Result<usize> {
+    let all = list_active(c)?;
+    let mut removed = 0usize;
+    let mut del_kv = c.prepare_cached("DELETE FROM kv WHERE key=?")?;
+    for st in all {
+        if !st.wallet.eq_ignore_ascii_case(wallet) {
+            continue;
+        }
+        del_kv.execute([NetTrackState::key(&st.market, &st.wallet, st.dir)])?;
+        clear_order_trackers(c, &st.market, &st.wallet, st.dir)?;
+        removed += 1;
+    }
+    Ok(removed)
+}
+
+/// Invalidates and archives all `NetTrackState` rows for a settled market from `net_track:*`
+/// into `net_track_closed:*` so `list_active` stays O(active) forever (C05), while
+/// `NetTrackState::load` still reads archived rows transparently for inspection/tests.
 pub fn on_market_settled(c: &Connection, market: &str, time: i64) -> Result<usize> {
     let prefix = format!("{NET_TRACK_PREFIX}{market}:");
     let end = format!("{NET_TRACK_PREFIX}{market};");
@@ -933,24 +1179,83 @@ pub fn on_market_settled(c: &Connection, market: &str, time: i64) -> Result<usiz
     let mut rows = q.query(params![prefix, end])?;
     let mut updated = Vec::new();
     while let Some(r) = rows.next()? {
+        let key: String = r.get(0)?;
         let val: String = r.get(1)?;
         if let Ok(mut st) = serde_json::from_str::<NetTrackState>(&val) {
             st.pending_gaps.clear();
             st.small_accum.clear();
             st.waiting_new_round = false;
             st.taken_over = false;
+            st.taken_over_ms = None;
+            st.takeover_mode = None;
             st.last_action = "市场已结算，跟踪结束".to_owned();
             st.last_updated_ms = time;
-            updated.push(st);
+            updated.push((key, st));
         }
     }
     drop(rows);
     drop(q);
-    for st in &updated {
-        st.save(c)?;
+    let mut del_kv = c.prepare_cached("DELETE FROM kv WHERE key=?")?;
+    for (active_key, st) in &updated {
+        db::put(
+            c,
+            &NetTrackState::closed_key(&st.market, &st.wallet, st.dir),
+            st,
+        )?;
+        del_kv.execute([active_key])?;
         clear_order_trackers(c, &st.market, &st.wallet, st.dir)?;
     }
+    let win_prefix = format!("win:target:{market}:");
+    let win_end = format!("win:target:{market};");
+    c.prepare_cached("DELETE FROM kv WHERE key>?1 AND key<?2")?
+        .execute(params![win_prefix, win_end])?;
     Ok(updated.len())
+}
+
+/// Maximum validity window (60 seconds) for a manual-takeover preview snapshot (A07).
+pub const TAKEOVER_TTL_MS: i64 = 60_000;
+
+/// Snapshot commitment checked on manual-takeover confirmation (`POST /api/takeover`, A07).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TakeoverSnapshot {
+    pub snapshot_token: String,
+    pub session_hash: String,
+    #[serde(default)]
+    pub round_id: Option<u32>,
+    #[serde(default)]
+    pub preview_ms: Option<i64>,
+    #[serde(default)]
+    pub expires_ms: Option<i64>,
+    #[serde(default)]
+    pub target_qty: Option<Amount>,
+    #[serde(default)]
+    pub our_qty: Option<Amount>,
+    #[serde(default)]
+    pub ratio: Option<Amount>,
+    #[serde(default)]
+    pub risk_version: Option<u64>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_takeover_token(
+    session_hash: &str,
+    market: &str,
+    wallet_norm: &str,
+    dir: Direction,
+    mode_norm: &str,
+    target_qty: Amount,
+    our_qty: Amount,
+    ratio: Amount,
+    round_id: u32,
+    baseline_captured_ms: i64,
+    allow_takeover: bool,
+    risk_ver: u64,
+    preview_ms: i64,
+    expires_ms: i64,
+) -> String {
+    crate::protocol::keccak(format!(
+        "takeover:v1|{session_hash}|{market}|{wallet_norm}|{dir}|{mode_norm}|{target_qty}|{our_qty}|{ratio}|{round_id}|{baseline_captured_ms}|{allow_takeover}|{risk_ver}|{preview_ms}|{expires_ms}"
+    ))
 }
 
 /// Read-only preview or confirmed execution of **手动接管已有持仓** (`POST /api/takeover`).
@@ -974,6 +1279,30 @@ pub fn manual_takeover(
     dir: Direction,
     mode: &str,
     check_only: bool,
+    time: i64,
+) -> Result<Value> {
+    manual_takeover_checked(
+        c, cfg, market, wallet, dir, mode, check_only, "", None, time,
+    )
+}
+
+/// Snapshot-bound variant of [`manual_takeover`] used by the HTTP API (`A07`).
+/// - On `check_only == true`: binds `snapshot_token` to `(session_hash, market, wallet, dir, mode,
+///   target_qty, our_qty, ratio, round_id, baseline_captured_ms, allow_manual_takeover, risk_version,
+///   preview_ms, expires_ms)` with a 60s TTL.
+/// - On `check_only == false`: when `expected_snapshot` is `Some(snap)`, strictly verifies token,
+///   session, TTL, round, risk version, target/our quantities, and ratio before committing!
+#[allow(clippy::too_many_arguments)]
+pub fn manual_takeover_checked(
+    c: &Connection,
+    cfg: &Config,
+    market: &str,
+    wallet: &str,
+    dir: Direction,
+    mode: &str,
+    check_only: bool,
+    session_hash: &str,
+    expected_snapshot: Option<&TakeoverSnapshot>,
     time: i64,
 ) -> Result<Value> {
     let mode_norm = match mode.trim() {
@@ -1025,6 +1354,7 @@ pub fn manual_takeover(
         .find_open_for(market, &wallet_norm)
         .filter(|(_, p)| p.dir == dir)
         .map_or(ZERO, |(_, p)| p.qty);
+    let risk_ver = crate::risk::risk_version(c)?;
     let full_desired = desired_net_shares(target_qty, ratio)?;
     let desired = if mode_norm == "future_only" {
         ZERO
@@ -1038,6 +1368,24 @@ pub fn manual_takeover(
     } else {
         "下次目标合格买入时按完整净持仓差额同步（仍受单笔/单场/价格风控限制）"
     };
+    let preview_ms = time;
+    let expires_ms = time.saturating_add(TAKEOVER_TTL_MS);
+    let snapshot_token = compute_takeover_token(
+        session_hash,
+        market,
+        &wallet_norm,
+        dir,
+        mode_norm,
+        target_qty,
+        our_qty,
+        ratio,
+        st.round_id,
+        st.baseline_captured_ms,
+        risk.allow_manual_takeover,
+        risk_ver,
+        preview_ms,
+        expires_ms,
+    );
     let preview = json!({
         "check": check_only,
         "allow_manual_takeover": risk.allow_manual_takeover,
@@ -1054,11 +1402,17 @@ pub fn manual_takeover(
         "desired_qty": desired,
         "full_target_desired_qty": full_desired,
         "gap_shares": gap,
+        "round_id": st.round_id,
+        "baseline_captured_ms": st.baseline_captured_ms,
+        "risk_version": risk_ver,
+        "preview_ms": preview_ms,
+        "expires_ms": expires_ms,
+        "snapshot_token": snapshot_token,
         "warnings": [
             "手动接管仅解除「等待新轮」隔离，不会立即盲目发单，也不会认领执行钱包中的任何手工持仓。",
             "后续仍须等待目标产生新的合格主动买入信号，并严格执行最高买价、追价、单笔、单场与当日亏损上限。",
             if risk.allow_manual_takeover {
-                "已开启「允许手动接管已有旧持仓」开关，确认后立即生效。"
+                "已开启「允许手动接管已有旧持仓」开关，确认后立即生效（本次预览 60 秒内有效）。"
             } else {
                 "当前未开启「允许手动接管已有旧持仓」开关：请在风控设置中先开启该开关后再确认执行。"
             }
@@ -1071,6 +1425,79 @@ pub fn manual_takeover(
         bail!(crate::risk::Refused(
             "未开启「允许手动接管已有旧持仓」开关，请先在风控设置中开启并保存后再执行接管".into()
         ));
+    }
+    if let Some(snap) = expected_snapshot {
+        if snap.snapshot_token.trim().is_empty() {
+            bail!(crate::risk::Refused(
+                "缺少手动接管预览快照令牌，请先预览最新持仓后再确认接管".into()
+            ));
+        }
+        let Some(p_ms) = snap.preview_ms else {
+            bail!(crate::risk::Refused(
+                "手动接管预览缺少时间戳，请重新预览后再确认".into()
+            ));
+        };
+        let Some(e_ms) = snap.expires_ms else {
+            bail!(crate::risk::Refused(
+                "手动接管预览缺少有效期，请重新预览后再确认".into()
+            ));
+        };
+        if e_ms < p_ms || e_ms.saturating_sub(p_ms) > TAKEOVER_TTL_MS || time > e_ms {
+            bail!(crate::risk::Refused(
+                "手动接管预览已过期（超过 60 秒），请重新预览最新持仓后再确认".into()
+            ));
+        }
+        if snap.round_id.is_some_and(|r| r != st.round_id) {
+            bail!(crate::risk::Refused(
+                "目标轮次在预览后已变化，请重新预览后再确认接管".into()
+            ));
+        }
+        if snap.target_qty.is_some_and(|t| t != target_qty) {
+            bail!(crate::risk::Refused(
+                "目标持仓份额在预览后已变动，请重新预览后再确认接管".into()
+            ));
+        }
+        if snap.our_qty.is_some_and(|h| h != our_qty) {
+            bail!(crate::risk::Refused(
+                "我方持仓份额在预览后已变动，请重新预览后再确认接管".into()
+            ));
+        }
+        if snap.ratio.is_some_and(|r| r != ratio) {
+            bail!(crate::risk::Refused(
+                "跟单比例在预览后已变动，请重新预览后再确认接管".into()
+            ));
+        }
+        if snap.risk_version.is_some_and(|rv| rv != risk_ver) {
+            bail!(crate::risk::Refused(
+                "风控配置在预览后已变动，请重新预览后再确认接管".into()
+            ));
+        }
+        if !snap.session_hash.is_empty() && snap.session_hash != session_hash {
+            bail!(crate::risk::Refused(
+                "手动接管预览快照不属于当前会话，请重新预览后再确认".into()
+            ));
+        }
+        let live_token = compute_takeover_token(
+            session_hash,
+            market,
+            &wallet_norm,
+            dir,
+            mode_norm,
+            target_qty,
+            our_qty,
+            ratio,
+            st.round_id,
+            st.baseline_captured_ms,
+            risk.allow_manual_takeover,
+            risk_ver,
+            p_ms,
+            e_ms,
+        );
+        if snap.snapshot_token != live_token {
+            bail!(crate::risk::Refused(
+                "手动接管预览快照已失效（持仓、轮次、风控或会话已变化），请重新预览后再确认".into()
+            ));
+        }
     }
     st.waiting_new_round = false;
     st.taken_over = true;
@@ -1103,6 +1530,8 @@ pub fn manual_takeover(
             "our_qty": our_qty,
             "desired_qty": desired,
             "ratio": ratio,
+            "round_id": st.round_id,
+            "risk_version": risk_ver,
             "time_ms": time,
         }),
     )?;
@@ -1122,20 +1551,47 @@ pub fn manual_takeover(
     Ok(preview)
 }
 
+fn parse_filter_and_page(raw: &str) -> (String, usize) {
+    let mut parts: Vec<&str> = raw.split_whitespace().collect();
+    let mut page = 1usize;
+    if let Some(&last) = parts.last() {
+        let lower = last.to_ascii_lowercase();
+        let parsed = if let Some(rest) = lower
+            .strip_prefix("page=")
+            .or_else(|| lower.strip_prefix('p'))
+        {
+            rest.parse::<usize>().ok().filter(|&n| n >= 1)
+        } else if last.chars().all(|c| c.is_ascii_digit()) {
+            // Market IDs are multi-thousand/7-digit numbers; 1..=99 unambiguously selects a page.
+            last.parse::<usize>()
+                .ok()
+                .filter(|&n| (1..=99).contains(&n))
+        } else {
+            None
+        };
+        if let Some(p) = parsed {
+            page = p;
+            parts.pop();
+        }
+    }
+    (parts.join(" ").to_ascii_lowercase(), page)
+}
+
 /// Formats a compact Chinese status summary of active `NetTrackState` rows for Telegram `/tracking`.
+/// Supports optional wallet/market filter and pagination (`/tracking [筛选] [页码或 p2]`, `C04`).
 pub fn format_tracking_page(
     c: &Connection,
     cfg: &Config,
     filter: &str,
     time: i64,
 ) -> Result<String> {
+    const PAGE_SIZE: usize = 15;
     let risk = Risk::load(c, cfg)?;
     let rules = crate::risk::wallet_rules(c)?;
     let portfolio = Portfolio::load(c, cfg, time)?;
-    let all = list_all(c)?;
-    let filter_lc = filter.trim().to_ascii_lowercase();
-    let mut lines = Vec::new();
-    let mut shown = 0usize;
+    let all = list_active(c)?;
+    let (filter_lc, req_page) = parse_filter_and_page(filter);
+    let mut entries = Vec::new();
     for st in all {
         if db::get::<Direction>(c, &format!("winner:{}", st.market))?.is_some() {
             continue;
@@ -1148,24 +1604,32 @@ pub fn format_tracking_page(
         {
             continue;
         }
-        let t_live = crate::engine::Engine::target_qty(c, &st.market, &st.wallet, st.dir)?
-            .unwrap_or(st.last_target_qty);
-        let h_live = portfolio
-            .find_open_for(&st.market, &st.wallet)
-            .filter(|(_, p)| p.dir == st.dir)
-            .map_or(ZERO, |(_, p)| p.qty);
-        let ratio = is_net_position_mode(&risk, rules.get(&st.wallet)).unwrap_or(st.last_ratio);
-        let eff_t = st.effective_target_qty(t_live);
-        let d_live = desired_net_shares(eff_t, ratio)?;
-        let dev = compute_deviation_bps(h_live, d_live);
-        let gaps = st.total_gap_shares()?;
+        let live = st.evaluate_live(c, &risk, &rules, &portfolio, time)?;
+        entries.push((st, who, live));
+    }
+    entries.sort_by(|a, b| {
+        b.2.our_qty
+            .cmp(&a.2.our_qty)
+            .then_with(|| b.0.last_updated_ms.cmp(&a.0.last_updated_ms))
+            .then_with(|| a.0.market.cmp(&b.0.market))
+            .then_with(|| a.0.wallet.cmp(&b.0.wallet))
+    });
+    let total = entries.len();
+    let total_pages = total.div_ceil(PAGE_SIZE).max(1);
+    let page = req_page.clamp(1, total_pages);
+    let start = (page - 1) * PAGE_SIZE;
+    let slice = &entries[start.min(total)..(start + PAGE_SIZE).min(total)];
+    let mut lines = Vec::with_capacity(slice.len());
+    for (st, who, live) in slice {
         let mut extra = String::new();
-        if gaps > ZERO {
+        if live.valid_gap_shares > ZERO {
             extra.push_str(&format!(
-                " · 漏单待补 {} 份（{} 笔）",
-                short(gaps),
-                st.pending_gaps.len()
+                " · 漏单待补 {} 份（{} 笔有效）",
+                short(live.valid_gap_shares),
+                live.valid_gaps_count
             ));
+        } else if live.expired_gaps_count > 0 {
+            extra.push_str(&format!(" · 已过期旧漏单 {} 笔", live.expired_gaps_count));
         }
         if !st.small_accum.is_empty() {
             extra.push_str(&format!(
@@ -1174,22 +1638,27 @@ pub fn format_tracking_page(
                 st.small_accum.fill_count
             ));
         }
+        if let Some(note) = live.overbuy_note {
+            extra.push_str(&format!("\n  说明：{note}"));
+        }
+        let actual_part = live
+            .actual_ratio_pct
+            .as_deref()
+            .map(|p| format!("，实际 {p}"))
+            .unwrap_or_default();
         lines.push(format!(
-            "• 市场 {} · {} {}｜[{}]\n  目标 {} 份 · 我方 {} 份 · 理想 {} 份（{}，偏离 {}）{extra}",
+            "• 市场 {} · {} {}｜[{}]\n  目标 {} 份 · 我方 {} 份 · 理想 {} 份（目标 {}{}，偏离 {}）{extra}",
             st.market,
             who,
             st.dir.cn(),
-            st.status_cn(),
-            short(t_live),
-            short(h_live),
-            short(d_live),
-            format_pct(ratio),
-            format_signed_bps(dev),
+            live.status_cn,
+            short(live.target_qty),
+            short(live.our_qty),
+            short(live.desired_qty),
+            format_pct(live.ratio),
+            actual_part,
+            format_signed_bps(live.deviation_bps),
         ));
-        shown += 1;
-        if shown >= 20 {
-            break;
-        }
     }
     let header = if risk.sizing_mode == SizingMode::TargetNetPosition && risk.ratio > ZERO {
         format!(
@@ -1219,15 +1688,35 @@ pub fn format_tracking_page(
     if lines.is_empty() {
         return Ok(format!("{header}\n\n当前没有进行中的净持仓跟踪记录。"));
     }
-    Ok(format!("{header}\n\n{}", lines.join("\n\n")))
+    let mut page_bar = format!("第 {page}/{total_pages} 页 · 共 {total} 条");
+    if page < total_pages {
+        if filter_lc.is_empty() {
+            page_bar.push_str(&format!("（发 /tracking p{} 看下一页）", page + 1));
+        } else {
+            page_bar.push_str(&format!(
+                "（发 /tracking {filter_lc} p{} 看下一页）",
+                page + 1
+            ));
+        }
+    }
+    Ok(format!("{header}\n{page_bar}\n\n{}", lines.join("\n\n")))
 }
 
-/// Formats active missed-fill `GapLot` records for Telegram `/gaps`.
-pub fn format_gaps_page(c: &Connection, cfg: &Config, time: i64) -> Result<String> {
+/// Formats active missed-fill `GapLot` records for Telegram `/gaps [页码或 p2]` (`C04`).
+pub fn format_gaps_page_paged(
+    c: &Connection,
+    cfg: &Config,
+    arg: &str,
+    time: i64,
+) -> Result<String> {
+    const PAGE_SIZE: usize = 20;
     let risk = Risk::load(c, cfg)?;
     let max_age_ms = i64::from(effective_catchup_age_ms(&risk));
-    let all = list_all(c)?;
-    let mut rows = Vec::new();
+    let all = list_active(c)?;
+    let (_, req_page) = parse_filter_and_page(arg);
+    let mut items: Vec<(bool, i64, String)> = Vec::new();
+    let mut valid_total = 0usize;
+    let mut expired_total = 0usize;
     for st in all {
         if st.pending_gaps.is_empty()
             || db::get::<Direction>(c, &format!("winner:{}", st.market))?.is_some()
@@ -1236,10 +1725,18 @@ pub fn format_gaps_page(c: &Connection, cfg: &Config, time: i64) -> Result<Strin
         }
         let who = crate::monitor::display_name(c, &st.wallet)?;
         for lot in &st.pending_gaps {
-            let age_s = time.saturating_sub(lot.created_ms).max(0) / 1000;
-            let expired = time.saturating_sub(lot.created_ms) > max_age_ms;
+            let age_ms = time.saturating_sub(lot.created_ms);
+            let age_s = age_ms.max(0) / 1000;
+            let expired = lot.round_id != st.round_id
+                || lot.remaining_shares < MIN_SHARES
+                || age_ms > max_age_ms;
+            if expired {
+                expired_total += 1;
+            } else {
+                valid_total += 1;
+            }
             let state_tag = if expired { "已过期" } else { "有效" };
-            rows.push(format!(
+            let line = format!(
                 "• 市场 {} · {} {}｜剩余 {} 份｜历史限价 {}｜{}秒前（{}）\n  原因：{}",
                 st.market,
                 who,
@@ -1249,15 +1746,12 @@ pub fn format_gaps_page(c: &Connection, cfg: &Config, time: i64) -> Result<Strin
                 age_s,
                 state_tag,
                 lot.reason,
-            ));
-            if rows.len() >= 25 {
-                break;
-            }
-        }
-        if rows.len() >= 25 {
-            break;
+            );
+            items.push((expired, lot.created_ms, line));
         }
     }
+    // Show active valid lots first, newest first.
+    items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
     let mode_line = if risk.catchup_enabled {
         format!(
             "漏单补齐队列（补齐：已开启，有效期 {} 秒，仅在下次合格买入时触发）",
@@ -1266,10 +1760,29 @@ pub fn format_gaps_page(c: &Connection, cfg: &Config, time: i64) -> Result<Strin
     } else {
         "漏单补齐队列（补齐：已关闭，仅记录诊断；发 /catchup on 可开启）".to_owned()
     };
-    if rows.is_empty() {
+    let total = items.len();
+    if total == 0 {
         return Ok(format!("{mode_line}\n\n当前没有待补齐的漏单记录。"));
     }
-    Ok(format!("{mode_line}\n\n{}", rows.join("\n")))
+    let total_pages = total.div_ceil(PAGE_SIZE).max(1);
+    let page = req_page.clamp(1, total_pages);
+    let start = (page - 1) * PAGE_SIZE;
+    let rows: Vec<&str> = items[start.min(total)..(start + PAGE_SIZE).min(total)]
+        .iter()
+        .map(|(_, _, s)| s.as_str())
+        .collect();
+    let mut page_bar = format!(
+        "第 {page}/{total_pages} 页 · 共 {total} 条（有效 {valid_total} / 已过期 {expired_total}）"
+    );
+    if page < total_pages {
+        page_bar.push_str(&format!("（发 /gaps p{} 看下一页）", page + 1));
+    }
+    Ok(format!("{mode_line}\n{page_bar}\n\n{}", rows.join("\n")))
+}
+
+/// Formats active missed-fill `GapLot` records (page 1) for Telegram `/gaps`.
+pub fn format_gaps_page(c: &Connection, cfg: &Config, time: i64) -> Result<String> {
+    format_gaps_page_paged(c, cfg, "", time)
 }
 
 /// Builds the JSON array for Web Console `report::positions()["net_tracking"]`.
@@ -1282,51 +1795,31 @@ pub fn report_tracking(
     let risk = Risk::load(c, cfg)?;
     let rules = crate::risk::wallet_rules(c)?;
     let portfolio = Portfolio::load(c, cfg, time)?;
-    let max_age_ms = i64::from(effective_catchup_age_ms(&risk));
-    let all = list_all(c)?;
+    let all = list_active(c)?;
     let mut out = Vec::new();
     for st in all {
         let settled = db::get::<Direction>(c, &format!("winner:{}", st.market))?.is_some();
         if settled {
             continue;
         }
-        let t_live = crate::engine::Engine::target_qty(c, &st.market, &st.wallet, st.dir)?
-            .unwrap_or(st.last_target_qty);
-        let h_live = portfolio
-            .find_open_for(&st.market, &st.wallet)
-            .filter(|(_, p)| p.dir == st.dir)
-            .map_or(ZERO, |(_, p)| p.qty);
-        let ratio = is_net_position_mode(&risk, rules.get(&st.wallet)).unwrap_or(st.last_ratio);
-        let eff_t = st.effective_target_qty(t_live);
-        let d_live = desired_net_shares(eff_t, ratio)?;
-        let dev_bps = compute_deviation_bps(h_live, d_live);
-        let valid_gaps: Vec<&GapLot> = st
-            .pending_gaps
-            .iter()
-            .filter(|g| {
-                g.round_id == st.round_id
-                    && g.remaining_shares >= MIN_SHARES
-                    && time.saturating_sub(g.created_ms) <= max_age_ms
-            })
-            .collect();
-        let gap_shares = valid_gaps
-            .iter()
-            .try_fold(ZERO, |acc, g| acc.plus(g.remaining_shares))?;
+        let live = st.evaluate_live(c, &risk, &rules, &portfolio, time)?;
         let locked = db::flag(c, &format!("lock:{}", st.market))?;
-        let can_takeover = st.waiting_new_round && !locked && t_live >= MIN_SHARES;
+        let can_takeover = st.waiting_new_round && !locked && live.target_qty >= MIN_SHARES;
         out.push(json!({
             "market": st.market,
             "wallet": st.wallet,
             "name": names.get(st.wallet.as_str()),
             "dir": st.dir,
             "round_id": st.round_id,
-            "target_qty": t_live,
-            "our_qty": h_live,
-            "desired_qty": d_live,
-            "ratio": ratio,
-            "ratio_pct": format_pct(ratio),
-            "deviation_bps": dev_bps,
-            "deviation_pct": format_signed_bps(dev_bps),
+            "target_qty": live.target_qty,
+            "effective_target_qty": live.eff_target_qty,
+            "our_qty": live.our_qty,
+            "desired_qty": live.desired_qty,
+            "ratio": live.ratio,
+            "ratio_pct": format_pct(live.ratio),
+            "actual_ratio_pct": live.actual_ratio_pct,
+            "deviation_bps": live.deviation_bps,
+            "deviation_pct": format_signed_bps(live.deviation_bps),
             "waiting_new_round": st.waiting_new_round,
             "baseline_target_qty": st.baseline_target_qty,
             "baseline_reason": st.baseline_reason,
@@ -1334,14 +1827,16 @@ pub fn report_tracking(
             "takeover_mode": st.takeover_mode,
             "can_takeover": can_takeover,
             "allow_manual_takeover": risk.allow_manual_takeover,
-            "pending_gaps_count": valid_gaps.len(),
+            "pending_gaps_count": live.valid_gaps_count,
+            "expired_gaps_count": live.expired_gaps_count,
             "pending_gaps_total": st.pending_gaps.len(),
-            "pending_gaps_shares": gap_shares,
+            "pending_gaps_shares": live.valid_gap_shares,
             "small_accum_shares": st.small_accum.pending_shares,
             "small_accum_count": st.small_accum.fill_count,
-            "price_improved_overbuy": st.price_improved_overbuy,
-            "status_tag": st.status_tag(),
-            "status_cn": st.status_cn(),
+            "price_improved_overbuy": live.price_improved_overbuy,
+            "overbuy_note": live.overbuy_note,
+            "status_tag": live.status_tag,
+            "status_cn": live.status_cn,
             "last_action": st.last_action,
             "last_updated_ms": st.last_updated_ms,
             "locked": locked,

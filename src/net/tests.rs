@@ -4139,3 +4139,86 @@ async fn activity_a06_a07_a10_a13_signer_maker_cursor_and_timestamp_guards() -> 
     );
     Ok(())
 }
+
+/// B15: Compact `books` mode flushes trailing-edge price drops inside the 2s throttle window
+/// AND materializes/preserves pinned `kv["book_ev:{market}"]` decision/miss evidence across
+/// compact pruning.
+#[tokio::test]
+async fn b15_compact_trailing_edge_and_pinned_decision_book_evidence() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("compact_b15.sqlite");
+    let mock = Mock::start(|_, _| (200, json!({}))).await?;
+    let net = Network::new(
+        &path,
+        cfg,
+        w,
+        ReadClients::local(mock.url.clone(), local_ws().await?.1)?,
+        vec![],
+    )?;
+    // Enable compact mode (same as live runtime).
+    net.archive.set_full(false);
+    let t0 = now();
+    let pinned_snap = serde_json::to_string(&Book {
+        time: t0 - 5_000,
+        bids: vec![(amount("0.48"), amount("500"))],
+        asks: vec![(amount("0.49"), amount("500"))],
+    })?;
+    // Seed a pinned decision evidence record in `kv["book_ev:77"]`.
+    net.db
+        .atomic(move |c| {
+            db::put(
+                c,
+                "book_ev:77",
+                &json!({
+                    "pinned_times": [t0 - 5_000],
+                    "pinned_rows": [{
+                        "time": t0 - 5_000,
+                        "observed": t0 - 5_000,
+                        "snapshot": pinned_snap,
+                    }],
+                    "updated_ms": t0 - 5_000,
+                }),
+            )
+        })
+        .await?;
+
+    // Leading tick at 0.49 is queued immediately in compact mode.
+    let b1 = Book {
+        time: t0,
+        bids: vec![(amount("0.48"), amount("500"))],
+        asks: vec![(amount("0.49"), amount("500"))],
+    };
+    net.snapshot_book("77", b1).await?;
+    // Sudden price crash 100ms later (inside 2s throttle window) -> buffered in trailing-edge slot!
+    let b_crash = Book {
+        time: t0 + 100,
+        bids: vec![(amount("0.04"), amount("500"))],
+        asks: vec![(amount("0.05"), amount("500"))],
+    };
+    net.snapshot_book("77", b_crash).await?;
+    net.flush_books().await?;
+    // Force trailing-edge flush (as on timer expiry or graceful shutdown).
+    net.flush_books_force().await?;
+
+    let c = db::open_readonly(&path)?;
+    let mut times = Vec::new();
+    let mut asks = Vec::new();
+    let mut q =
+        c.prepare("SELECT time_ms, snapshot FROM books WHERE market='77' ORDER BY time_ms ASC")?;
+    for row in q.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
+        let (ts, snap) = row?;
+        let bk: Book = serde_json::from_str(&snap)?;
+        times.push(ts);
+        asks.push(bk.asks[0].0);
+    }
+    assert!(
+        times.contains(&(t0 - 5_000)),
+        "B15: pinned decision evidence must survive compact pruning: {times:?}"
+    );
+    assert!(
+        asks.contains(&amount("0.05")),
+        "B15: trailing-edge crash price 0.05 inside 2s throttle must not be dropped: {asks:?}"
+    );
+    Ok(())
+}

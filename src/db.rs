@@ -195,9 +195,43 @@ pub fn emit(db: &Connection, id: &str, kind: &str, time: i64, body: &str) -> Res
     }
     Ok(true)
 }
+pub const CONTROL_EPOCH_KEY: &str = "control_epoch";
+
+/// Monotonic epoch bumped on every pause, emergency stop, or resume so in-flight waits and
+/// stale catch-up gaps can never execute across control state transitions (B02).
+pub fn control_epoch(db: &Connection) -> Result<u64> {
+    Ok(get::<u64>(db, CONTROL_EPOCH_KEY)?.unwrap_or(0))
+}
+
+pub fn bump_control_epoch(db: &Connection) -> Result<u64> {
+    let next = control_epoch(db)?.saturating_add(1);
+    put(db, CONTROL_EPOCH_KEY, &next)?;
+    Ok(next)
+}
+
+fn invalidate_waits_on_pause(db: &Connection) -> Result<()> {
+    let _ = bump_control_epoch(db)?;
+    // Clear persisted short-wait book queue and shadow requotes so paused/resumed trading never
+    // replays pre-pause waits or requotes.
+    db.prepare_cached("DELETE FROM kv WHERE key='pending_waits' OR (key>'shadow_requote:' AND key<'shadow_requote;')")?
+        .execute([])?;
+    Ok(())
+}
+
+fn invalidate_pending_on_control(db: &Connection, reason: &str, time: i64) -> Result<()> {
+    invalidate_waits_on_pause(db)?;
+    let _ = crate::net_pos::clear_all_active_gaps(db, reason, time)?;
+    Ok(())
+}
+
 pub fn pause(db: &Connection, id: &str, message: &str) -> Result<()> {
+    let t = now();
     put(db, "pause", &true)?;
-    emit(db, &format!("risk:{id}"), "暂停新开仓", now(), message)?;
+    // Automatic pauses (e.g. PartialCancelled / Unknown) immediately cancel all pending waits
+    // and bump `control_epoch`, while leaving diagnostic `pending_gaps` inspectable until
+    // `Control::Resume` clears all pre-pause gaps before reopening.
+    invalidate_waits_on_pause(db)?;
+    emit(db, &format!("risk:{id}"), "暂停新开仓", t, message)?;
     Ok(())
 }
 pub fn lock(db: &Connection, id: &str, why: &str) -> Result<()> {
@@ -234,6 +268,12 @@ pub fn control(db: &Connection, action: Control) -> Result<()> {
     if action == Control::Emergency {
         put(db, "emergency", &true)?;
     }
+    let why = match action {
+        Control::Pause => "已暂停新开仓，作废此前待补漏单",
+        Control::Emergency => "已触发紧急停止，作废此前待补漏单",
+        Control::Resume => "恢复开仓，清理停机前旧待补漏单",
+    };
+    invalidate_pending_on_control(db, why, now())?;
     audit(db, "control", action)
 }
 /// The status list is spelled exactly like the partial index `unresolved`. SQLite
@@ -418,16 +458,26 @@ pub fn prune(c: &mut Connection, now_ms: i64) -> Result<PruneStats> {
     if cutoff <= 0 {
         return Ok(PruneStats::default());
     }
-    // Pre-scan stale `diag:*` keys outside the IMMEDIATE write lock so JSON parsing never blocks live writers.
+    // Pre-scan stale `diag:*` keys outside the IMMEDIATE write lock using a rolling cursor
+    // (`prune_diag_cursor`) so >20k fresh entries never starve older expired `diag:*` rows (C05).
     let mut stale_diags = Vec::<String>::new();
+    let next_diag_cursor: Option<String>;
     {
+        let start_after = get::<String>(c, "prune_diag_cursor")?
+            .filter(|k| k.starts_with("diag:"))
+            .unwrap_or_else(|| "diag:".to_owned());
+        let scan_limit = PRUNE_BATCH.saturating_mul(4);
         let mut q = c.prepare_cached(
-            "SELECT key,value FROM kv WHERE key>'diag:' AND key<'diag;' LIMIT ?1",
+            "SELECT key,value FROM kv WHERE key>?1 AND key<'diag;' ORDER BY key ASC LIMIT ?2",
         )?;
-        let mut rows = q.query([PRUNE_BATCH.saturating_mul(4)])?;
+        let mut rows = q.query(params![start_after, scan_limit])?;
+        let mut scanned = 0i64;
+        let mut last_key = String::new();
         while let Some(r) = rows.next()? {
+            scanned += 1;
             let k: String = r.get(0)?;
             let raw: String = r.get(1)?;
+            last_key = k.clone();
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
                 && v["recorded_ms"]
                     .as_i64()
@@ -436,6 +486,60 @@ pub fn prune(c: &mut Connection, now_ms: i64) -> Result<PruneStats> {
                 stale_diags.push(k);
                 if stale_diags.len() >= PRUNE_BATCH as usize {
                     break;
+                }
+            }
+        }
+        // If we hit the scan or deletion cap before reaching end-of-range, advance cursor;
+        // otherwise wrap around to `"diag:"` for the next prune cycle.
+        if (scanned >= scan_limit || stale_diags.len() >= PRUNE_BATCH as usize)
+            && !last_key.is_empty()
+        {
+            next_diag_cursor = Some(last_key);
+        } else {
+            next_diag_cursor = Some(String::new());
+        }
+    }
+    // Pre-scan settled legacy `net_track:*` rows and expired `net_track_closed:*` rows (C05).
+    let mut stale_net_closed = Vec::<String>::new();
+    let mut archive_legacy_net = Vec::<(String, String)>::new();
+    {
+        let mut q = c.prepare_cached(
+            "SELECT key,value FROM kv WHERE key>'net_track_closed:' AND key<'net_track_closed;' LIMIT ?1",
+        )?;
+        let mut rows = q.query([PRUNE_BATCH])?;
+        while let Some(r) = rows.next()? {
+            let k: String = r.get(0)?;
+            let raw: String = r.get(1)?;
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+                && v["last_updated_ms"]
+                    .as_i64()
+                    .is_some_and(|ms| ms > 0 && ms < cutoff)
+            {
+                stale_net_closed.push(k);
+            }
+        }
+    }
+    {
+        let mut winners = std::collections::BTreeSet::<String>::new();
+        let mut wq =
+            c.prepare_cached("SELECT substr(key,8) FROM kv WHERE key>'winner:' AND key<'winner;'")?;
+        for row in wq.query_map([], |r| r.get::<_, String>(0))? {
+            winners.insert(row?);
+        }
+        if !winners.is_empty() {
+            let mut q = c.prepare_cached(
+                "SELECT key,value FROM kv WHERE key>'net_track:' AND key<'net_track;' LIMIT ?1",
+            )?;
+            let mut rows = q.query([PRUNE_BATCH])?;
+            while let Some(r) = rows.next()? {
+                let k: String = r.get(0)?;
+                let raw: String = r.get(1)?;
+                let market = k
+                    .strip_prefix("net_track:")
+                    .and_then(|rest| rest.split(':').next())
+                    .unwrap_or("");
+                if winners.contains(market) {
+                    archive_legacy_net.push((k, raw));
                 }
             }
         }
@@ -531,10 +635,52 @@ pub fn prune(c: &mut Connection, now_ms: i64) -> Result<PruneStats> {
         for (source, id) in &raw_keys {
             del_raw.execute(params![source, id])?;
         }
-        // 4. Delete pre-identified stale per-decision diagnostic snapshots (`kv["diag:{id}"]`).
-        let mut del_diag = tx.prepare_cached("DELETE FROM kv WHERE key=?1")?;
+        // 4. Delete pre-identified stale per-decision diagnostic snapshots (`kv["diag:{id}"]`)
+        //    and persist rolling cursor so cleanup scans the full `diag:` range evenly.
+        let mut del_kv = tx.prepare_cached("DELETE FROM kv WHERE key=?1")?;
         for k in &stale_diags {
-            del_diag.execute([k])?;
+            del_kv.execute([k])?;
+        }
+        if let Some(cur) = &next_diag_cursor {
+            if cur.is_empty() {
+                del_kv.execute(["prune_diag_cursor"])?;
+            } else {
+                put(tx, "prune_diag_cursor", cur)?;
+            }
+        }
+        // 5. Migrate settled legacy `net_track:*` rows into `net_track_closed:*` and prune expired closed rows.
+        for (k, raw) in &archive_legacy_net {
+            if let Some(rest) = k.strip_prefix("net_track:") {
+                let closed_key = format!("net_track_closed:{rest}");
+                tx.prepare_cached("INSERT OR REPLACE INTO kv VALUES(?,?)")?
+                    .execute(params![closed_key, raw])?;
+                del_kv.execute([k])?;
+            }
+        }
+        for k in &stale_net_closed {
+            del_kv.execute([k])?;
+        }
+        // 6. Prune old decision/miss book evidence keys (`book_ev:*`) past retention.
+        let mut stale_book_ev = Vec::<String>::new();
+        {
+            let mut q = tx.prepare_cached(
+                "SELECT key,value FROM kv WHERE key>'book_ev:' AND key<'book_ev;' LIMIT ?1",
+            )?;
+            let mut rows = q.query([PRUNE_BATCH])?;
+            while let Some(r) = rows.next()? {
+                let k: String = r.get(0)?;
+                let raw: String = r.get(1)?;
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+                    && v["last_ms"]
+                        .as_i64()
+                        .is_some_and(|ms| ms > 0 && ms < cutoff)
+                {
+                    stale_book_ev.push(k);
+                }
+            }
+        }
+        for k in &stale_book_ev {
+            del_kv.execute([k])?;
         }
         Ok(PruneStats {
             books: book_ids.len(),
@@ -547,8 +693,13 @@ pub fn prune(c: &mut Connection, now_ms: i64) -> Result<PruneStats> {
     Ok(stats)
 }
 
+/// Bounded scan cap for `health_stats` on high-volume snapshot tables so a bloated 20 GB
+/// SQLite file never stalls the web console or evicts the SQLite page cache.
+const HEALTH_SCAN_CAP: i64 = 20_000;
+
 /// Read-only SQLite health & capacity telemetry: page/free bytes, table row counts,
 /// recent 1h/24h/7d growth on high-volume snapshot tables, and the last prune record.
+/// Uses O(log N) rowid bounds and capped index scans so even a 20 GB DB responds in milliseconds.
 pub fn health_stats(c: &Connection, now_ms: i64) -> Result<Value> {
     let page_count: i64 = c.query_row("PRAGMA page_count", [], |r| r.get(0))?;
     let page_size: i64 = c.query_row("PRAGMA page_size", [], |r| r.get(0))?;
@@ -561,16 +712,65 @@ pub fn health_stats(c: &Connection, now_ms: i64) -> Result<Value> {
 
     let count_of =
         |sql: &str| -> Result<i64> { Ok(c.prepare_cached(sql)?.query_row([], |r| r.get(0))?) };
-    let count_since = |sql: &str, since: i64| -> Result<i64> {
-        Ok(c.prepare_cached(sql)?.query_row([since], |r| r.get(0))?)
+    let count_since_capped = |sql: &str, since: i64| -> Result<(i64, bool)> {
+        let n: i64 = c
+            .prepare_cached(sql)?
+            .query_row(params![since, HEALTH_SCAN_CAP + 1], |r| r.get(0))?;
+        Ok((n.min(HEALTH_SCAN_CAP), n > HEALTH_SCAN_CAP))
     };
     let h1 = now_ms.saturating_sub(3_600_000);
     let h24 = now_ms.saturating_sub(86_400_000);
     let d7 = now_ms.saturating_sub(7 * 86_400_000);
 
+    // Fast O(log N) estimate for `books` when rowid span exceeds HEALTH_SCAN_CAP (avoids
+    // multi-second full index scans across millions of snapshots on pre-compaction 20 GB DBs).
+    let (books_min, books_max): (i64, i64) = c
+        .prepare_cached("SELECT coalesce(min(rowid),0), coalesce(max(rowid),0) FROM books")?
+        .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let (books_count, books_approx) = if books_max == 0 {
+        (0, false)
+    } else if books_max.saturating_sub(books_min) <= HEALTH_SCAN_CAP {
+        (count_of("SELECT count(*) FROM books")?, false)
+    } else {
+        (books_max.saturating_sub(books_min).saturating_add(1), true)
+    };
+
+    let (books_1h, books_1h_capped) = count_since_capped(
+        "SELECT count(*) FROM (SELECT 1 FROM books WHERE observed_ms>=?1 LIMIT ?2)",
+        h1,
+    )?;
+    let (books_24h, books_24h_capped) = count_since_capped(
+        "SELECT count(*) FROM (SELECT 1 FROM books WHERE observed_ms>=?1 LIMIT ?2)",
+        h24,
+    )?;
+    let (books_7d, books_7d_capped) = if books_24h_capped {
+        (books_24h, true)
+    } else {
+        count_since_capped(
+            "SELECT count(*) FROM (SELECT 1 FROM books WHERE observed_ms>=?1 LIMIT ?2)",
+            d7,
+        )?
+    };
+    let (raw_count, raw_capped) = {
+        let n: i64 = c
+            .prepare_cached(
+                "SELECT count(*) FROM (SELECT 1 FROM raw WHERE source IN ('chain','rest','unmapped','signer') AND observed_ms>=0 LIMIT ?1)",
+            )?
+            .query_row([HEALTH_SCAN_CAP * 5 + 1], |r| r.get(0))?;
+        (n.min(HEALTH_SCAN_CAP * 5), n > HEALTH_SCAN_CAP * 5)
+    };
+    let (kv_count, kv_capped) = {
+        let n: i64 = c
+            .prepare_cached("SELECT count(*) FROM (SELECT 1 FROM kv LIMIT ?1)")?
+            .query_row([HEALTH_SCAN_CAP + 1], |r| r.get(0))?;
+        (n.min(HEALTH_SCAN_CAP), n > HEALTH_SCAN_CAP)
+    };
     let diag_count: i64 = c
-        .prepare_cached("SELECT count(*) FROM kv WHERE key>'diag:' AND key<'diag;'")?
-        .query_row([], |r| r.get(0))?;
+        .prepare_cached(
+            "SELECT count(*) FROM (SELECT 1 FROM kv WHERE key>'diag:' AND key<'diag;' LIMIT ?1)",
+        )?
+        .query_row([HEALTH_SCAN_CAP + 1], |r| r.get::<_, i64>(0))?
+        .min(HEALTH_SCAN_CAP);
     let last_prune = get::<Value>(c, "last_prune")?;
 
     Ok(json!({
@@ -581,29 +781,86 @@ pub fn health_stats(c: &Connection, now_ms: i64) -> Result<Value> {
         "freelist_count": freelist_count,
         "journal_mode": journal_mode,
         "retention_days": PRUNE_RETENTION_MS / 86_400_000,
+        "books_approx": books_approx,
+        "books_growth_capped": books_1h_capped || books_24h_capped || books_7d_capped,
         "tables": {
             "decisions": count_of("SELECT count(*) FROM decisions")?,
             "intents": count_of("SELECT count(*) FROM intents")?,
-            "books": count_of("SELECT count(*) FROM books")?,
-            "market_frames": count_of("SELECT count(*) FROM market_frames")?,
-            "raw": count_of("SELECT count(*) FROM raw")?,
+            "books": books_count,
+            "market_frames": count_of("SELECT count(*) FROM (SELECT 1 FROM market_frames WHERE observed_ms>=0 LIMIT 50001)")?.min(50_000),
+            "raw": raw_count,
+            "raw_capped": raw_capped,
             "alerts": count_of("SELECT count(*) FROM alerts")?,
             "delivery": count_of("SELECT count(*) FROM delivery")?,
             "audit": count_of("SELECT count(*) FROM audit")?,
-            "kv": count_of("SELECT count(*) FROM kv")?,
+            "kv": kv_count,
+            "kv_capped": kv_capped,
             "diag_kv": diag_count,
         },
         "growth": {
-            "books_1h": count_since("SELECT count(*) FROM books WHERE observed_ms>=?1", h1)?,
-            "books_24h": count_since("SELECT count(*) FROM books WHERE observed_ms>=?1", h24)?,
-            "books_7d": count_since("SELECT count(*) FROM books WHERE observed_ms>=?1", d7)?,
-            "decisions_1h": count_since("SELECT count(*) FROM decisions WHERE observed_ms>=?1", h1)?,
-            "decisions_24h": count_since("SELECT count(*) FROM decisions WHERE observed_ms>=?1", h24)?,
-            "decisions_7d": count_since("SELECT count(*) FROM decisions WHERE observed_ms>=?1", d7)?,
-            "frames_24h": count_since("SELECT count(*) FROM market_frames WHERE observed_ms>=?1", h24)?,
+            "books_1h": books_1h,
+            "books_24h": books_24h,
+            "books_7d": books_7d,
+            "decisions_1h": count_since_capped("SELECT count(*) FROM (SELECT 1 FROM decisions WHERE observed_ms>=?1 LIMIT ?2)", h1)?.0,
+            "decisions_24h": count_since_capped("SELECT count(*) FROM (SELECT 1 FROM decisions WHERE observed_ms>=?1 LIMIT ?2)", h24)?.0,
+            "decisions_7d": count_since_capped("SELECT count(*) FROM (SELECT 1 FROM decisions WHERE observed_ms>=?1 LIMIT ?2)", d7)?.0,
+            "frames_24h": count_since_capped("SELECT count(*) FROM (SELECT 1 FROM market_frames WHERE observed_ms>=?1 LIMIT ?2)", h24)?.0,
         },
         "last_prune": last_prune,
     }))
+}
+
+/// Cryptographically random lowercase hex string (`bytes * 2` chars) for unique lease IDs
+/// and collision-free compaction sidecar files even when container PID is always 1.
+pub fn random_hex(bytes: usize) -> Result<String> {
+    let mut buf = vec![0u8; bytes.max(1)];
+    getrandom::getrandom(&mut buf).map_err(|e| anyhow::anyhow!("随机数生成失败：{e}"))?;
+    let mut out = String::with_capacity(buf.len() * 2);
+    for b in buf {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+/// Canonical ledger lock file path shared by `run`, `web`, and `compact` (A14).
+pub fn lock_path(path: &Path) -> std::path::PathBuf {
+    path.with_extension("lock")
+}
+
+/// Acquires an exclusive non-blocking OS flock on the ledger lock file (`run`, `compact`).
+pub fn lock_exclusive(path: &Path) -> Result<std::fs::File> {
+    let lp = lock_path(path);
+    let mut opts = std::fs::File::options();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let file = opts.open(&lp)?;
+    file.try_lock().map_err(|_| {
+        anyhow::anyhow!(
+            "账本锁 {} 已被其他进程持有（常驻进程或网页控制台仍在运行），请先停止所有访问进程后再操作",
+            lp.display()
+        )
+    })?;
+    Ok(file)
+}
+
+/// Acquires a shared non-blocking OS flock on the ledger lock file (`web` console) so
+/// offline maintenance (`compact`) cannot swap the underlying inode out from under open readers (A14).
+pub fn lock_shared(path: &Path) -> Result<std::fs::File> {
+    let lp = lock_path(path);
+    let mut opts = std::fs::File::options();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let file = opts.open(&lp)?;
+    file.try_lock_shared().map_err(|_| {
+        anyhow::anyhow!(
+            "账本锁 {} 正在被独占维护任务占用（例如数据库压缩），请稍后再试",
+            lp.display()
+        )
+    })?;
+    Ok(file)
 }
 
 /// SQLite `kv` key for the single-active-executor lease (defense-in-depth alongside OS flock
@@ -611,6 +868,13 @@ pub fn health_stats(c: &Connection, now_ms: i64) -> Result<Value> {
 pub const EXEC_LEASE_KEY: &str = "exec_lease";
 /// Default execution lease TTL (ms); renewed every 4 seconds by the heartbeat loop.
 pub const EXEC_LEASE_TTL_MS: i64 = 20_000;
+
+/// Builds a globally unique execution lease identifier with CSPRNG nonce so container PID=1
+/// restarts can never collide with a prior instance's lease ID (C03).
+pub fn new_instance_id() -> String {
+    let nonce = random_hex(8).unwrap_or_else(|_| "0000000000000000".into());
+    format!("inst:{}:{}:{nonce}", std::process::id(), now())
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ExecLease {
@@ -687,6 +951,12 @@ pub fn renew_exec_lease(c: &Connection, instance_id: &str, time: i64) -> Result<
     Ok(lease)
 }
 
+/// Verifies without mutating that `instance_id` currently owns an unexpired execution lease (C03/A03).
+pub fn verify_exec_lease(c: &Connection, instance_id: &str, time: i64) -> Result<bool> {
+    Ok(get::<ExecLease>(c, EXEC_LEASE_KEY)?
+        .is_some_and(|l| l.instance_id == instance_id && l.expires_ms > time))
+}
+
 /// Releases the execution lease cleanly if still owned by `instance_id`.
 pub fn release_exec_lease(c: &Connection, instance_id: &str) -> Result<()> {
     if let Some(lease) = get::<ExecLease>(c, EXEC_LEASE_KEY)?
@@ -720,6 +990,16 @@ fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+fn sync_parent_dir(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Ok(dir) = std::fs::File::open(parent)
+    {
+        dir.sync_all()?;
+    }
+    Ok(())
+}
+
 struct CompactTempGuard {
     path: std::path::PathBuf,
     armed: bool,
@@ -736,19 +1016,26 @@ impl Drop for CompactTempGuard {
 
 /// Safely rebuilds a SQLite ledger into a fresh sibling file omitting historical `books`
 /// snapshots (or keeping only the last `keep_books_hours` hours), preserving every other
-/// table, exact `rowid`s, indexes, foreign keys, `user_version`, and `0600` permissions.
+/// table, exact `rowid`s, custom indexes/views/triggers, foreign keys, `user_version`, and
+/// `0600` permissions.
 ///
-/// Peak extra disk space is proportional only to the non-`books` ledger (~tens of MB) rather
-/// than the bloated `books` table, so a 20 GB database can be compacted safely on a disk with
-/// less than 20 GB free. Refuses to run while a daemon heartbeat or execution lease is active,
-/// verifies `foreign_key_check`, `integrity_check`, and per-table row counts before and after
-/// the atomic swap, and rolls back automatically if final verification fails.
+/// Safety guarantees (A14/A15):
+/// - Acquires an exclusive OS flock on `lock_path(path)` before reading or swapping so neither
+///   the daemon nor the web console can hold an unlinked inode open.
+/// - Uses CSPRNG-unique sibling temp/backup names (never PID-only `.bak.1`) and refuses to
+///   overwrite any pre-existing backup file.
+/// - Flushes `tmp_path` via `sync_all()`, anchors the backup via `hard_link(path, backup_path)`,
+///   and swaps `tmp_path -> path` in ONE atomic `rename()` (zero missing-DB crash window).
+/// - Verifies `integrity_check` and ALL non-`books` table counts before and after swap, and
+///   surfaces explicit recovery diagnostics if rollback ever fails.
 pub fn compact_without_books(path: &Path, keep_books_hours: u32, time: i64) -> Result<Value> {
     ensure!(path.is_file(), "数据库文件不存在：{}", path.display());
+    // A14: Hold exclusive OS maintenance lock across the entire compaction + swap lifecycle.
+    let _maint_lock = lock_exclusive(path)?;
     let before_bytes = sqlite_total_bytes(path);
 
-    // Phase 1: Validate inactive daemon, flush source WAL cleanly, and inventory every table.
-    let (src_version, books_before, tables, expected_counts) = {
+    // Phase 1: Validate inactive daemon, flush source WAL cleanly, and inventory every table & schema object.
+    let (src_version, books_before, tables, extra_objects, expected_counts) = {
         let src = open(path)?;
         ensure!(
             !running(&src, time)?,
@@ -777,6 +1064,25 @@ pub fn compact_without_books(path: &Path, keep_books_hours: u32, time: i64) -> R
                 tables.push(row?);
             }
         }
+        let mut extra_objects = Vec::<(String, String, String)>::new();
+        {
+            let mut q = src.prepare(
+                "SELECT type, name, sql FROM sqlite_master \
+                 WHERE type IN ('index','view','trigger') \
+                   AND sql IS NOT NULL \
+                   AND name NOT LIKE 'sqlite_%' \
+                 ORDER BY CASE type WHEN 'index' THEN 0 WHEN 'view' THEN 1 ELSE 2 END, name",
+            )?;
+            for row in q.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })? {
+                extra_objects.push(row?);
+            }
+        }
         let mut counts = std::collections::BTreeMap::<String, i64>::new();
         for (name, _) in &tables {
             if name == "books" {
@@ -789,15 +1095,20 @@ pub fn compact_without_books(path: &Path, keep_books_hours: u32, time: i64) -> R
             )?;
             counts.insert(name.clone(), cnt);
         }
-        (version, books_cnt, tables, counts)
+        (version, books_cnt, tables, extra_objects, counts)
     };
 
-    // Phase 2: Build the compacted sibling DB cleanly (automatic cleanup on any error).
+    // Phase 2: Build the compacted sibling DB cleanly with CSPRNG-unique names (A15).
     let pid = std::process::id();
-    let tmp_path = sqlite_sidecar(path, &format!(".compact.{pid}.tmp"));
-    let _ = std::fs::remove_file(&tmp_path);
-    let _ = std::fs::remove_file(sqlite_sidecar(&tmp_path, "-wal"));
-    let _ = std::fs::remove_file(sqlite_sidecar(&tmp_path, "-shm"));
+    let nonce = random_hex(8)?;
+    let tmp_path = sqlite_sidecar(path, &format!(".compact.{time}.{pid}.{nonce}.tmp"));
+    let backup_path = sqlite_sidecar(path, &format!(".bak.{time}.{pid}.{nonce}"));
+    ensure!(
+        !tmp_path.exists() && !backup_path.exists(),
+        "临时压缩路径冲突，请重试（{} / {}）",
+        tmp_path.display(),
+        backup_path.display()
+    );
     let mut guard = CompactTempGuard {
         path: tmp_path.clone(),
         armed: true,
@@ -880,6 +1191,17 @@ pub fn compact_without_books(path: &Path, keep_books_hours: u32, time: i64) -> R
                 };
                 tx.execute(&copy_sql, [])?;
             }
+            // Preserve custom/extra indexes, views, and triggers from source DB (A15).
+            for (obj_type, obj_name, obj_sql) in &extra_objects {
+                let exists: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type=?1 AND name=?2)",
+                    params![obj_type, obj_name],
+                    |r| r.get(0),
+                )?;
+                if !exists {
+                    tx.execute_batch(obj_sql)?;
+                }
+            }
             Ok(())
         })?;
 
@@ -924,47 +1246,71 @@ pub fn compact_without_books(path: &Path, keep_books_hours: u32, time: i64) -> R
         b_after
     };
 
-    // Phase 4: Atomic same-filesystem swap + final read-only sanity check before deleting backup.
+    // Phase 4: Crash-safe single-rename swap (ZERO missing-DB window, A15).
+    // 1) Remove empty temp WAL/SHM and fsync the finished compacted file to stable storage.
     let _ = std::fs::remove_file(sqlite_sidecar(&tmp_path, "-wal"));
     let _ = std::fs::remove_file(sqlite_sidecar(&tmp_path, "-shm"));
-    let backup_path = sqlite_sidecar(path, &format!(".bak.{pid}"));
-    let _ = std::fs::remove_file(&backup_path);
-    std::fs::rename(path, &backup_path)?;
+    std::fs::File::open(&tmp_path)?.sync_all()?;
+
+    // 2) Anchor backup via hard link (keeps `path` continuously live!).
+    //    If a filesystem does not support hard_link, copy backup first (never unlink `path`).
+    if let Err(_hl_err) = std::fs::hard_link(path, &backup_path) {
+        std::fs::copy(path, &backup_path)?;
+        std::fs::File::open(&backup_path)?.sync_all()?;
+    }
+    sync_parent_dir(path)?;
+
+    // 3) Remove source sidecars (already truncated cleanly in Phase 1 while holding exclusive flock)
+    //    and replace `path` with `tmp_path` in ONE atomic POSIX rename.
     let _ = std::fs::remove_file(sqlite_sidecar(path, "-wal"));
     let _ = std::fs::remove_file(sqlite_sidecar(path, "-shm"));
     if let Err(e) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::rename(&backup_path, path);
+        let _ = std::fs::remove_file(&backup_path);
         return Err(e.into());
     }
     guard.armed = false;
+    sync_parent_dir(path)?;
 
+    // 4) Final read-only verification across EVERY non-`books` table before releasing backup.
     let final_check: Result<()> = (|| {
         let ro = open_readonly(path)?;
-        let integrity: String = ro.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
-        ensure!(integrity == "ok", "替换后完整性校验失败：{integrity}");
-        for key_table in ["intents", "decisions", "kv"] {
-            if let Some(&expected) = expected_counts.get(key_table) {
-                let actual: i64 = ro.query_row(
-                    &format!("SELECT count(*) FROM {}", quote_ident(key_table)),
-                    [],
-                    |r| r.get(0),
-                )?;
-                ensure!(
-                    actual == expected,
-                    "替换后表 {key_table} 行数不符（预期 {expected}，实际 {actual}）"
-                );
-            }
+        let integrity: Vec<String> = {
+            let mut q = ro.prepare("PRAGMA integrity_check")?;
+            q.query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        ensure!(
+            integrity.len() == 1 && integrity[0] == "ok",
+            "替换后完整性校验失败：{integrity:?}"
+        );
+        for (name, &expected) in &expected_counts {
+            let actual: i64 = ro.query_row(
+                &format!("SELECT count(*) FROM {}", quote_ident(name)),
+                [],
+                |r| r.get(0),
+            )?;
+            ensure!(
+                actual == expected,
+                "替换后表 {name} 行数不符（预期 {expected}，实际 {actual}）"
+            );
         }
         Ok(())
     })();
     if let Err(e) = final_check {
-        let _ = std::fs::remove_file(path);
-        let _ = std::fs::rename(&backup_path, path);
-        return Err(e);
+        // Atomic single-rename rollback (`backup_path -> path`) with explicit error reporting.
+        if let Err(rb_err) = std::fs::rename(&backup_path, path) {
+            anyhow::bail!(
+                "替换后校验失败（{e:#}）且自动回滚失败（{rb_err:#}）！请立即手动检查备份文件：{}",
+                backup_path.display()
+            );
+        }
+        let _ = sync_parent_dir(path);
+        return Err(e.context("替换后校验失败，已自动回滚至原数据库"));
     }
 
     // Reclaim disk space from the old bloated database file only after final verification passed.
-    let _ = std::fs::remove_file(&backup_path);
+    std::fs::remove_file(&backup_path)?;
+    let _ = sync_parent_dir(path);
     let after_bytes = sqlite_total_bytes(path);
     let saved_bytes = before_bytes.saturating_sub(after_bytes);
     Ok(json!({
@@ -980,6 +1326,7 @@ pub fn compact_without_books(path: &Path, keep_books_hours: u32, time: i64) -> R
         "books_removed": books_before.saturating_sub(books_after),
         "keep_books_hours": keep_books_hours,
         "tables_verified": expected_counts,
+        "extra_objects_preserved": extra_objects.len(),
         "integrity_check": "ok",
     }))
 }

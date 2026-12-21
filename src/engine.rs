@@ -24,9 +24,9 @@ const MAX_PENDING_WAITS: usize = 64;
 /// can never diverge across SQLite transaction rollbacks or process restarts (P0-2).
 const PENDING_WAITS_KEY: &str = "pending_waits";
 /// Authoritative SQLite `kv` key storing queued independent follow-sell exits blocked solely
-/// by another wallet's in-flight intent on the same market (BUG 09).
+/// by another wallet's or same wallet's in-flight intent on the same market (A01, A02, A11).
 pub const PENDING_EXITS_KEY: &str = "pending_exits";
-const MAX_PENDING_EXITS: usize = 64;
+const MAX_PENDING_EXITS: usize = follow::MOST * 2;
 /// Monotonic process/Engine instance counter used to invalidate pre-restart limit waits (BUG 05).
 static NEXT_BOOT_ID: AtomicU64 = AtomicU64::new(1);
 /// SQLite `kv` key storing isolated shadow-only zero-fill re-quote experiment records (Item 11).
@@ -64,6 +64,9 @@ pub struct ShadowRequote {
     /// `"WATCHING"` | `"WOULD_FILL"` | `"EXPIRED"` | `"CANCELLED"`
     pub final_status: String,
     pub note: String,
+    /// `NetTrackState.round_id` at original signal time; round rollover cancels shadow watch (A10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_round_id: Option<u32>,
 }
 
 /// Structured per-decision granular diagnostic record persisted at `kv["diag:{decision_id}"]`
@@ -199,6 +202,17 @@ pub fn record_shadow_zero_fill_requote(
     if orig.status != Status::Cancelled || orig.filled.qty > ZERO || orig.requote_attempt > 0 {
         return Ok(false);
     }
+    if db::flag(c, "pause")? || db::flag(c, "emergency")? || db::flag(c, "reorg")? {
+        return Ok(false);
+    }
+    let st_now =
+        crate::net_pos::NetTrackState::load(c, &market.id, &orig_fill.wallet, orig_fill.dir)?;
+    if let Some(ref st) = st_now
+        && (st.waiting_new_round || orig.net_round_id.is_some_and(|r| r != st.round_id))
+    {
+        return Ok(false);
+    }
+    let shadow_round_id = orig.net_round_id.or_else(|| st_now.map(|s| s.round_id));
     let target_now = db::get::<Target>(c, &format!("target:{}:{}", market.id, orig_fill.wallet))?
         .unwrap_or_default();
     if target_now.get(orig_fill.dir) < market.leftover()
@@ -244,6 +258,7 @@ pub fn record_shadow_zero_fill_requote(
             "影子实验观察中（原单零成交 {venue_reason}，最长观察 {}ms，不提交真实订单）",
             deadline - time
         ),
+        net_round_id: shadow_round_id,
     });
     if list.len() > MAX_SHADOW_REQUOTES {
         let drop_n = list.len() - MAX_SHADOW_REQUOTES;
@@ -294,6 +309,21 @@ pub fn evaluate_shadow_requotes(
         if !risk.requote_on_zero_fill || risk.limit_wait_ms == 0 {
             item.final_status = "CANCELLED".to_owned();
             item.note = "已关闭零成交影子重报实验".to_owned();
+            changed += 1;
+            continue;
+        }
+        if db::flag(c, "pause")? || db::flag(c, "emergency")? || db::flag(c, "reorg")? {
+            item.final_status = "CANCELLED".to_owned();
+            item.note = "影子观察期间触发暂停或急停".to_owned();
+            changed += 1;
+            continue;
+        }
+        if let Some(st) =
+            crate::net_pos::NetTrackState::load(c, &market.id, &item.wallet, item.dir)?
+            && (st.waiting_new_round || item.net_round_id.is_some_and(|r| r != st.round_id))
+        {
+            item.final_status = "CANCELLED".to_owned();
+            item.note = "影子观察期间目标已切换新轮或等待新轮".to_owned();
             changed += 1;
             continue;
         }
@@ -468,10 +498,16 @@ struct PendingWait {
     /// Historical price ceiling for GapLot creation if this wait expires without filling.
     #[serde(default)]
     net_limit: Amount,
+    /// `NetTrackState.round_id` at signal time; round rollover invalidates stale waits (A10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    net_round_id: Option<u32>,
+    /// Monotonic `db::control_epoch` at signal time; pause/emergency/resume invalidates waits (B02).
+    #[serde(default)]
+    control_epoch: u64,
 }
 
-/// Queued independent follow-sell obligation blocked solely by another wallet's pending intent
-/// on the same market; automatically drained once the blocking intent finishes (BUG 09).
+/// Queued independent follow-sell obligation blocked by an in-flight intent on the same market;
+/// automatically drained once the blocking intent finishes (A01, A02, A11, BUG 09).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PendingExit {
     pub fill: Fill,
@@ -482,6 +518,10 @@ pub struct PendingExit {
     pub queued_ms: i64,
     #[serde(default)]
     pub attempts: u32,
+    /// True when queued while THIS wallet's own BUY was in flight (`A01`); once the BUY settles,
+    /// `orders::reconcile` scales `goal` and `drain_pending_exits` closes the stranded shares.
+    #[serde(default)]
+    pub deferred_for_pending_buy: bool,
 }
 
 #[derive(Default)]
@@ -494,6 +534,57 @@ struct WaitHint {
 
 fn risk_snapshot_hash(risk: &Risk) -> Result<String> {
     Ok(crate::protocol::keccak(serde_json::to_string(risk)?))
+}
+
+/// Records durable decision/miss orderbook evidence in `kv["book_ev:{market}"]` so
+/// compact-mode `flush_books` materializes and preserves every trade/miss snapshot without
+/// touching the `books` table on the hot decision path (B15).
+fn pin_book_evidence(c: &Connection, market: &str, book: &Book, observed: i64) -> Result<()> {
+    let key = format!("book_ev:{market}");
+    let mut rows: Vec<(i64, i64, String)> = db::get::<serde_json::Value>(c, &key)?
+        .and_then(|v| {
+            v["pinned_rows"].as_array().map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        Some((
+                            item["time"].as_i64()?,
+                            item["observed"].as_i64()?,
+                            item["snapshot"].as_str()?.to_owned(),
+                        ))
+                    })
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+    if !rows.iter().any(|(t, _, _)| *t == book.time) {
+        rows.push((book.time, observed, serde_json::to_string(book)?));
+        rows.sort_by_key(|(t, _, _)| *t);
+        if rows.len() > 16 {
+            let drop_n = rows.len() - 16;
+            rows.drain(0..drop_n);
+        }
+    }
+    let times: Vec<i64> = rows.iter().map(|(t, _, _)| *t).collect();
+    let pinned_rows: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|(t, obs, snap)| {
+            serde_json::json!({
+                "time": t,
+                "observed": obs,
+                "snapshot": snap,
+            })
+        })
+        .collect();
+    db::put(
+        c,
+        &key,
+        &serde_json::json!({
+            "pinned_times": times,
+            "pinned_rows": pinned_rows,
+            "updated_ms": observed,
+        }),
+    )?;
+    Ok(())
 }
 
 fn load_pending_waits(c: &Connection) -> Result<BTreeMap<String, PendingWait>> {
@@ -525,16 +616,24 @@ fn save_pending_exits(c: &Connection, list: &[PendingExit]) -> Result<()> {
 }
 
 /// Marks all rolling-window points up to `up_to_time` as copied so subsequent overlapping
-/// windows never double-count already-copied target fills (BUG 07).
+/// windows never double-count already-copied target fills (BUG 07 / A12).
 fn mark_window_copied(c: &Connection, wk: &str, up_to_time: i64) -> Result<()> {
     let Some(mut win) = db::get::<Vec<Point>>(c, wk)? else {
         return Ok(());
     };
     let mut changed = false;
     for pt in &mut win {
-        if pt.time <= up_to_time && (pt.copied_cash < pt.cash || pt.copied_qty < pt.qty) {
+        let net_q = if pt.net_qty > ZERO {
+            pt.net_qty
+        } else {
+            pt.qty
+        };
+        if pt.time <= up_to_time
+            && (pt.copied_cash < pt.cash || pt.copied_qty < pt.qty || pt.copied_net_qty < net_q)
+        {
             pt.copied_cash = pt.cash;
             pt.copied_qty = pt.qty;
+            pt.copied_net_qty = net_q;
             changed = true;
         }
     }
@@ -597,6 +696,7 @@ pub fn enqueue_zero_fill_requote(
     }
     // Verify original order is strictly terminal CANCELLED with ZERO filled shares and no prior re-quote exists.
     let mut orig_ok = false;
+    let mut orig_round_id: Option<u32> = None;
     {
         let mut q =
             c.prepare_cached("SELECT status,data FROM intents WHERE market=?1 AND source=?2")?;
@@ -609,12 +709,22 @@ pub fn enqueue_zero_fill_requote(
             if st != "CANCELLED" || i.filled.qty > ZERO || i.requote_attempt > 0 {
                 return Ok(false);
             }
+            orig_round_id = i.net_round_id;
             orig_ok = true;
         }
     }
     if !orig_ok {
         return Ok(false);
     }
+    // A10: Reject re-quote if target moved into a new round or `waiting_new_round`.
+    let st_now =
+        crate::net_pos::NetTrackState::load(c, &market.id, &orig_fill.wallet, orig_fill.dir)?;
+    if let Some(ref st) = st_now
+        && (st.waiting_new_round || orig_round_id.is_some_and(|r| r != st.round_id))
+    {
+        return Ok(false);
+    }
+    let wait_round_id = orig_round_id.or_else(|| st_now.map(|s| s.round_id));
     let rq_source = format!("{}#rq1", orig_fill.id);
     let dup_rq: bool = c
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM intents WHERE market=?1 AND source=?2)")?
@@ -679,6 +789,8 @@ pub fn enqueue_zero_fill_requote(
         target_qty_before: held_side.saturating_sub(total_qty),
         net_normal_shares: ZERO,
         net_limit: ZERO,
+        net_round_id: wait_round_id,
+        control_epoch: db::control_epoch(c)?,
     };
     map.insert(rq_source.clone(), wait);
     save_pending_waits(c, &map)?;
@@ -709,15 +821,15 @@ struct Elsewhere {
     wallet: String,
 }
 #[derive(Debug, Default, Serialize, Deserialize)]
-struct Target {
-    up: Amount,
-    down: Amount,
+pub(crate) struct Target {
+    pub(crate) up: Amount,
+    pub(crate) down: Amount,
     last: Option<(u64, u64)>,
     #[serde(default)]
     last_sub: u64,
 }
 impl Target {
-    fn get(&self, d: Direction) -> Amount {
+    pub(crate) fn get(&self, d: Direction) -> Amount {
         if d == Direction::U {
             self.up
         } else {
@@ -775,6 +887,14 @@ struct Point {
     copied_cash: Amount,
     #[serde(default)]
     copied_qty: Amount,
+    /// TargetNetPosition round ID at the time this point arrived; prevents cross-round merging (A12).
+    #[serde(default)]
+    round_id: u32,
+    /// Fee-adjusted net buy shares (`fill.net_buy_shares()`) matching `Target` ledger math (A12).
+    #[serde(default)]
+    net_qty: Amount,
+    #[serde(default)]
+    copied_net_qty: Amount,
 }
 pub struct Engine {
     pub cfg: Config,
@@ -918,7 +1038,7 @@ impl Engine {
             guard.retain(|_, ts| *ts >= cutoff);
         }
     }
-    fn has_recent_target_sell(
+    pub(crate) fn has_recent_target_sell(
         &self,
         market: &str,
         wallet: &str,
@@ -1133,8 +1253,20 @@ impl Engine {
         let vkey = format!("verified:{id}:{wallet}");
         let rkey = format!("real_verified:{id}:{wallet}");
         let skey = format!("target_snapshot:{id}:{wallet}");
+        let hkey = format!("verified_height:{id}:{wallet}");
+        // B03: Reject strictly older confirmed block heights from lagging/out-of-order RPC nodes
+        // so stale snapshots can never roll back an existing `target:*` or `NetTrackState`.
+        let existing_target = db::get::<Target>(c, &key)?;
+        if existing_target.is_some()
+            && let Some(prev_h) = db::get::<u64>(c, &hkey)?
+            && height < prev_h
+        {
+            return Ok(());
+        }
         let mut provisional_block = 0u64;
-        if let Some(mut p) = db::get::<Target>(c, &key)? {
+        let mut old_pair = [ZERO, ZERO];
+        if let Some(mut p) = existing_target {
+            old_pair = [p.up, p.down];
             if let Some((block, _)) = p.last {
                 provisional_block = block;
                 if block > height {
@@ -1220,15 +1352,30 @@ impl Engine {
                 },
             )?;
         }
-        // A wallet whose confirmed on-chain share balance on a side is cleared can no longer
-        // confirm another wallet's entry on that side.
-        for (dir, qty) in [(Direction::U, pair[0]), (Direction::D, pair[1])] {
+        // Synchronize quorum votes, NetTrackState, rolling windows, and stale waits against
+        // the confirmed on-chain balance (A10, A12, B03).
+        for (dir, old_qty, qty) in [
+            (Direction::U, old_pair[0], pair[0]),
+            (Direction::D, old_pair[1], pair[1]),
+        ] {
             if qty < MIN_SHARES {
                 let vote_key = format!("votes:{id}:{dir}");
                 if let Some(mut votes) = db::get::<BTreeMap<String, i64>>(c, &vote_key)?
                     && votes.remove(wallet).is_some()
                 {
                     db::put(c, &vote_key, &votes)?;
+                }
+                // A12: Clear rolling window on verified flat balance so next round starts clean.
+                c.prepare_cached("DELETE FROM kv WHERE key=?")?
+                    .execute([format!("win:target:{id}:{wallet}:{dir}")])?;
+                // A10: Drop any pending waits for this `(market, wallet, dir)` on verified flat.
+                let mut waits = load_pending_waits(c)?;
+                let prev_len = waits.len();
+                waits.retain(|_, w| {
+                    !(w.market_id == id && w.fill.wallet == wallet && w.fill.dir == dir)
+                });
+                if waits.len() != prev_len {
+                    save_pending_waits(c, &waits)?;
                 }
                 if let Some(mut st) = crate::net_pos::NetTrackState::load(c, id, wallet, dir)?
                     && (st.waiting_new_round
@@ -1250,8 +1397,39 @@ impl Engine {
                     st.save(c)?;
                     crate::net_pos::clear_order_trackers(c, id, wallet, dir)?;
                 }
+            } else if let Some(mut st) = crate::net_pos::NetTrackState::load(c, id, wallet, dir)? {
+                // B03: Synchronize NetTrackState on non-zero snapshot rebases too.
+                let base_before = if old_qty > ZERO {
+                    old_qty
+                } else {
+                    st.last_target_qty
+                };
+                if base_before > ZERO && qty < base_before {
+                    let ratio = st.last_ratio;
+                    st.on_target_sell(
+                        base_before,
+                        qty,
+                        MIN_SHARES,
+                        st.last_our_qty,
+                        ratio,
+                        observed,
+                    )?;
+                    st.last_action = "链上持仓快照下修同步".to_owned();
+                    st.save(c)?;
+                } else if qty != st.last_target_qty {
+                    st.last_target_qty = qty;
+                    let eff_t = st.effective_target_qty(qty);
+                    st.last_desired_qty = crate::net_pos::desired_net_shares(eff_t, st.last_ratio)?;
+                    st.deviation_bps =
+                        crate::net_pos::compute_deviation_bps(st.last_our_qty, st.last_desired_qty);
+                    st.price_improved_overbuy =
+                        st.last_our_qty > st.last_desired_qty && st.last_desired_qty > ZERO;
+                    st.last_updated_ms = observed;
+                    st.save(c)?;
+                }
             }
         }
+        db::put(c, &hkey, &height)?;
         db::put(c, &rkey, &observed)?;
         db::put(
             c,
@@ -1690,6 +1868,18 @@ impl Engine {
         if let Some(ref diag) = decision.diag {
             db::put(c, &format!("diag:{}", f.id), diag)?;
         }
+        // B15: Pin exact orderbook snapshot used for executed trades, limit-waits, and
+        // actionable misses so compact-mode pruning never erases decision evidence.
+        if !o.history
+            && let Some(book) = o.book
+            && (decision.intent.is_some()
+                || decision.reason == "等待限价回落"
+                || (f.side == Side::Buy && is_missed_buy_trigger(decision.reason))
+                || (f.side == Side::Sell
+                    && !matches!(decision.reason, "无对应策略仓位" | "仅观察" | "历史补账")))
+        {
+            pin_book_evidence(c, &f.market, book, o.observed)?;
+        }
         let _ = crate::tier::on_chain_activity(
             c,
             &f.wallet,
@@ -1824,6 +2014,33 @@ impl Engine {
         Ok(())
     }
 
+    fn record_wait_miss_gap(c: &Connection, w: &PendingWait, why: &str, time: i64) -> Result<()> {
+        if w.net_normal_shares < MIN_SHARES || w.net_limit == ZERO || w.requote_attempt > 0 {
+            return Ok(());
+        }
+        let t_now = Self::target_qty(c, &w.market_id, &w.fill.wallet, w.fill.dir)?.unwrap_or(ZERO);
+        if t_now >= MIN_SHARES
+            && let Some(mut st) =
+                crate::net_pos::NetTrackState::load(c, &w.market_id, &w.fill.wallet, w.fill.dir)?
+            && !st.waiting_new_round
+            && w.net_round_id.is_none_or(|rid| rid == st.round_id)
+        {
+            st.push_gap(crate::net_pos::GapLot {
+                source_fill_id: w.fill.id.clone(),
+                created_ms: w.fill.time,
+                max_price: w.net_limit,
+                remaining_shares: w.net_normal_shares,
+                round_id: st.round_id,
+                reason: why.to_owned(),
+                target_qty_at_miss: t_now,
+            });
+            st.last_action = format!("{why}，已记入漏单待补齐");
+            st.last_updated_ms = time;
+            st.save(c)?;
+        }
+        Ok(())
+    }
+
     fn finalize_cancelled_waits(
         &self,
         c: &Connection,
@@ -1832,6 +2049,20 @@ impl Engine {
         note_prefix: &str,
         time: i64,
         emit_alert: bool,
+    ) -> Result<()> {
+        self.finalize_cancelled_waits_opt(c, waits, reason, note_prefix, time, emit_alert, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_cancelled_waits_opt(
+        &self,
+        c: &Connection,
+        waits: Vec<PendingWait>,
+        reason: &'static str,
+        note_prefix: &str,
+        time: i64,
+        emit_alert: bool,
+        record_gap: bool,
     ) -> Result<()> {
         #[cfg(feature = "exchange")]
         let live = self.exchange.is_some();
@@ -1859,6 +2090,9 @@ impl Engine {
                 diag.wait_resolved_ms = Some(time);
                 diag.recorded_ms = time;
                 db::put(c, &format!("diag:{}", w.fill.id), &diag)?;
+            }
+            if record_gap {
+                Self::record_wait_miss_gap(c, &w, note_prefix, time)?;
             }
             if emit_alert
                 && !self.cfg.own.contains(&w.fill.wallet)
@@ -1908,32 +2142,7 @@ impl Engine {
                 diag.recorded_ms = time;
                 db::put(c, &format!("diag:{}", w.fill.id), &diag)?;
             }
-            if w.net_normal_shares >= MIN_SHARES && w.net_limit > ZERO {
-                let t_now =
-                    Self::target_qty(c, &w.market_id, &w.fill.wallet, w.fill.dir)?.unwrap_or(ZERO);
-                if t_now >= MIN_SHARES
-                    && let Some(mut st) = crate::net_pos::NetTrackState::load(
-                        c,
-                        &w.market_id,
-                        &w.fill.wallet,
-                        w.fill.dir,
-                    )?
-                    && !st.waiting_new_round
-                {
-                    st.push_gap(crate::net_pos::GapLot {
-                        source_fill_id: w.fill.id.clone(),
-                        created_ms: w.started_ms,
-                        max_price: w.net_limit,
-                        remaining_shares: w.net_normal_shares,
-                        round_id: st.round_id,
-                        reason: format!("等待回落超时（{}）", w.last_cause),
-                        target_qty_at_miss: t_now,
-                    });
-                    st.last_action = "等待回落超时，已记入漏单待补齐".to_owned();
-                    st.last_updated_ms = time;
-                    st.save(c)?;
-                }
-            }
+            Self::record_wait_miss_gap(c, &w, &format!("等待回落超时（{}）", w.last_cause), time)?;
             if !self.cfg.own.contains(&w.fill.wallet) && !self.cfg.blocked.contains(&w.fill.wallet)
             {
                 let dec = Decision::skip_note("深度、限价或起订量", note);
@@ -1954,6 +2163,18 @@ impl Engine {
             return Ok(0);
         }
         let mut map = load_pending_waits(c)?;
+        let cur_ctrl = db::control_epoch(c)?;
+        let ctrl_keys: Vec<String> = map
+            .iter()
+            .filter(|(_, w)| w.control_epoch != cur_ctrl)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut ctrl_cancelled = Vec::with_capacity(ctrl_keys.len());
+        for k in ctrl_keys {
+            if let Some(w) = map.remove(&k) {
+                ctrl_cancelled.push(w);
+            }
+        }
         let expired_keys: Vec<String> = map
             .iter()
             .filter(|(_, w)| time >= w.deadline_ms)
@@ -1965,10 +2186,22 @@ impl Engine {
                 expired.push(w);
             }
         }
-        let n = expired.len();
+        let n = expired.len() + ctrl_cancelled.len();
         if n > 0 {
             save_pending_waits(c, &map)?;
-            self.finalize_expired_waits(c, expired, time)?;
+            if !ctrl_cancelled.is_empty() {
+                self.finalize_cancelled_waits(
+                    c,
+                    ctrl_cancelled,
+                    "已暂停开仓",
+                    "等待期间执行了暂停/急停/恢复操作，自动取消旧限价等待",
+                    time,
+                    true,
+                )?;
+            }
+            if !expired.is_empty() {
+                self.finalize_expired_waits(c, expired, time)?;
+            }
         }
         self.sync_wait_hint(&map);
         Ok(n)
@@ -2139,6 +2372,7 @@ impl Engine {
             )?;
             let mut intent = Intent::plan(&pe.fill, seq, budget, floor, reference, q);
             intent.fee_in_cash = true;
+            intent.signal_time_ms = pe.fill.time;
             intent.submit_book = Some(submit_book);
             intent.exec_timing = Some(orders::ExecTiming {
                 reserved_ms: Some(time),
@@ -2320,6 +2554,7 @@ impl Engine {
         let cur_risk_hash = risk_snapshot_hash(&risk_now)?;
         let cur_rules_rev = crate::risk::wallet_rules_revision(c)?;
         let cur_net_epoch = self.net_epoch.load(Ordering::Acquire);
+        let cur_control_epoch = db::control_epoch(c)?;
         let streaks_now = crate::risk::StreakState::load(c, time)?;
         for id in candidate_ids {
             let Some(w) = map.get(&id).cloned() else {
@@ -2334,6 +2569,21 @@ impl Engine {
             if already_reserved {
                 map.remove(&id);
                 dirty_map = true;
+                continue;
+            }
+            // B02: Cancel immediately if pause/emergency/resume control epoch advanced while waiting.
+            if w.control_epoch != cur_control_epoch {
+                if let Some(removed) = map.remove(&id) {
+                    dirty_map = true;
+                    self.finalize_cancelled_waits(
+                        c,
+                        vec![removed],
+                        "已暂停开仓",
+                        "等待期间执行了暂停/急停/恢复操作，自动取消旧限价等待",
+                        time,
+                        true,
+                    )?;
+                }
                 continue;
             }
             // BUG 05: Cancel immediately on process restart or WS disconnect/reconnect epoch change.
@@ -2426,6 +2676,15 @@ impl Engine {
                     "等待期间目标已减仓",
                     "已检测到目标链上卖出信号（批次汇总中），立即取消本次跟买",
                 ))
+            } else if let Some(rid) = w.net_round_id
+                && crate::net_pos::NetTrackState::load(c, &market.id, &w.fill.wallet, w.fill.dir)?
+                    .is_some_and(|st| st.waiting_new_round || st.round_id != rid)
+            {
+                // A10: Cancel stale wait immediately if target moved to a new round or waiting_new_round.
+                Some((
+                    "等待期间目标已减仓",
+                    "等待回落期间目标已切换新轮，自动取消旧轮限价等待",
+                ))
             } else {
                 let listed = match follow::has(c, &w.fill.wallet)? {
                     Some(v) => v,
@@ -2506,7 +2765,16 @@ impl Engine {
             if let Some((reason, why)) = hard_block {
                 if let Some(removed) = map.remove(&id) {
                     dirty_map = true;
-                    self.finalize_cancelled_waits(c, vec![removed], reason, why, time, true)?;
+                    let record_gap = reason == "有未完成订单";
+                    self.finalize_cancelled_waits_opt(
+                        c,
+                        vec![removed],
+                        reason,
+                        why,
+                        time,
+                        true,
+                        record_gap,
+                    )?;
                 }
                 continue;
             }
@@ -2547,6 +2815,7 @@ impl Engine {
                 BuyAttempt::Done(decision) => {
                     map.remove(&id);
                     dirty_map = true;
+                    pin_book_evidence(c, &market.id, book, time)?;
                     if decision.intent.is_some() {
                         // BUG 07: Mark rolling-window points as copied once the wait actually opens a BUY.
                         if let Some(ref wk) = w.win_key {
@@ -2744,7 +3013,7 @@ impl Engine {
             Some(true) => cfg.reversals.max(1),
             None => cfg.reversals,
         };
-        let eff_max_adds = risk.effective_max_adds_for(rule);
+        let add_limit = risk.effective_add_limit(net_ratio.is_some(), rule);
         if time < m.start {
             if !risk.allow_pre_round {
                 let left_s = m.start.saturating_sub(time) / 1000;
@@ -2784,9 +3053,28 @@ impl Engine {
             }
         }
         let mut same_order_partial = false;
-        let (pos_seq, is_add) = if let Some((_, p)) = &own_pos {
+        let (pos_seq, is_add) = if let Some((pk, p)) = &own_pos {
             if p.dir == f.dir {
                 if p.qty >= MIN_SHARES {
+                    // B09: Never allow same-direction BUYs while an unresolved follow-sell `exit_gap`
+                    // (or unclosed excess above `ideal_goal`) remains on this open position.
+                    let has_exit_gap = db::get::<ExitGap>(c, &format!("exit_gap:{pk}"))?.is_some();
+                    let over_ideal_goal =
+                        db::get::<Amount>(c, &format!("ideal_goal:{pk}:{}", f.dir))?
+                            .is_some_and(|ig| p.qty.saturating_sub(ig) >= MIN_SHARES);
+                    if has_exit_gap || over_ideal_goal {
+                        return Ok(BuyAttempt::Done(
+                            Decision::skip_note(
+                                "旧仓退出差额未核对",
+                                "存在未结清的跟卖余仓差额，禁止同方向继续加买，请先核对实际持仓"
+                                    .to_owned(),
+                            )
+                            .with_diag(base_diag(
+                                "UNRESOLVED_EXIT_GAP",
+                                "存在未结清的跟卖余仓差额",
+                            )),
+                        ));
+                    }
                     let is_same_hash = !f.hash.is_empty()
                         && p.buy_order_hashes
                             .iter()
@@ -2794,38 +3082,44 @@ impl Engine {
                     if net_ratio.is_some() {
                         // In TargetNetPosition mode, partial fills of the SAME economic target
                         // order hash are tracked incrementally via OrderFillTracker without
-                        // burning add-on slots, while distinct orders honor `net_continuous_add`
-                        // and any explicit `max_adds` / per-wallet `max_adds == 0` cap.
+                        // burning add-on slots; distinct orders obey unified `AddLimit` (A04).
                         if is_same_hash {
                             same_order_partial = true;
                         } else {
-                            let wallet_forbids = rule.and_then(|r| r.max_adds) == Some(0);
-                            if wallet_forbids || (!risk.net_continuous_add && eff_max_adds == 0) {
-                                return Ok(BuyAttempt::Done(
-                                    Decision::skip_note(
-                                        "集群去重或反手次数已满",
-                                        "已有同方向持仓，当前已关闭净持仓连续同步加仓".to_owned(),
-                                    )
-                                    .with_diag(base_diag(
-                                        "SAME_DIR_ADDON_DISABLED",
-                                        "已有同方向持仓，已关闭净持仓连续同步加仓",
-                                    )),
-                                ));
-                            }
-                            if eff_max_adds > 0 && p.adds >= eff_max_adds {
-                                return Ok(BuyAttempt::Done(
-                                    Decision::skip_note(
-                                        "集群去重或反手次数已满",
-                                        format!(
-                                            "同方向已加仓 {} / {} 次，达到上限",
-                                            p.adds, eff_max_adds
+                            match add_limit {
+                                crate::risk::AddLimit::Disabled => {
+                                    let why = if !risk.net_continuous_add {
+                                        "已有同方向持仓，当前已关闭净持仓连续同步加仓"
+                                    } else {
+                                        "已有同方向持仓，单钱包风控已禁止同向加仓"
+                                    };
+                                    return Ok(BuyAttempt::Done(
+                                        Decision::skip_note(
+                                            "集群去重或反手次数已满",
+                                            why.to_owned(),
+                                        )
+                                        .with_diag(base_diag("SAME_DIR_ADDON_DISABLED", why)),
+                                    ));
+                                }
+                                crate::risk::AddLimit::Max(cap) if p.adds >= cap => {
+                                    return Ok(BuyAttempt::Done(
+                                        Decision::skip_note(
+                                            "集群去重或反手次数已满",
+                                            format!(
+                                                "同方向已加仓 {} / {} 次，达到上限",
+                                                p.adds, cap
+                                            ),
+                                        )
+                                        .with_diag(
+                                            base_diag(
+                                                "SAME_DIR_ADDON_CAP",
+                                                "同方向加仓次数已达上限",
+                                            ),
                                         ),
-                                    )
-                                    .with_diag(base_diag(
-                                        "SAME_DIR_ADDON_CAP",
-                                        "同方向加仓次数已达上限",
-                                    )),
-                                ));
+                                    ));
+                                }
+                                crate::risk::AddLimit::Max(_)
+                                | crate::risk::AddLimit::Unlimited => {}
                             }
                         }
                         if time < m.start && !risk.pre_round_allow_add {
@@ -2873,18 +3167,22 @@ impl Engine {
                         }
                         (p.seq, true)
                     } else {
-                        if eff_max_adds == 0 {
-                            return Ok(BuyAttempt::Done(
-                                Decision::skip_note(
-                                    "集群去重或反手次数已满",
-                                    "已有同方向持仓，未开启同地址连续加仓".to_owned(),
-                                )
-                                .with_diag(base_diag(
-                                    "SAME_DIR_ADDON_DISABLED",
-                                    "已有同方向持仓，未开启同地址连续加仓",
-                                )),
-                            ));
-                        }
+                        let non_net_cap = match add_limit {
+                            crate::risk::AddLimit::Disabled => {
+                                return Ok(BuyAttempt::Done(
+                                    Decision::skip_note(
+                                        "集群去重或反手次数已满",
+                                        "已有同方向持仓，未开启同地址连续加仓".to_owned(),
+                                    )
+                                    .with_diag(base_diag(
+                                        "SAME_DIR_ADDON_DISABLED",
+                                        "已有同方向持仓，未开启同地址连续加仓",
+                                    )),
+                                ));
+                            }
+                            crate::risk::AddLimit::Max(cap) => cap,
+                            crate::risk::AddLimit::Unlimited => u32::MAX,
+                        };
                         if time < m.start && !risk.pre_round_allow_add {
                             return Ok(BuyAttempt::Done(
                                 Decision::skip_note(
@@ -2909,13 +3207,13 @@ impl Engine {
                                 )),
                             ));
                         }
-                        if p.adds >= eff_max_adds {
+                        if p.adds >= non_net_cap {
                             return Ok(BuyAttempt::Done(
                                 Decision::skip_note(
                                     "集群去重或反手次数已满",
                                     format!(
                                         "同方向已加仓 {} / {} 次，达到上限",
-                                        p.adds, eff_max_adds
+                                        p.adds, non_net_cap
                                     ),
                                 )
                                 .with_diag(base_diag(
@@ -3172,21 +3470,8 @@ impl Engine {
             } else {
                 tracked_copy_inc.min(total_shortfall)
             };
-            let best_ask_now = book
-                .levels(f.dir, Side::Buy)
-                .ok()
-                .and_then(|lv| lv.first().map(|r| r.0));
-            let small_price_ok = st.small_accum.min_limit == ZERO
-                || best_ask_now.is_none_or(|ask| ask <= st.small_accum.min_limit);
-            let small_used = if small_accum_on && !st.small_accum.is_empty() && small_price_ok {
-                st.small_accum
-                    .pending_shares
-                    .min(total_shortfall.saturating_sub(normal_inc))
-            } else {
-                ZERO
-            };
-            let base_net_delta = normal_inc.plus(small_used)?.min(total_shortfall);
-            // Compute per-order USDT cap (single order, balance pct, add cap, pre-round cap).
+            // Compute per-order USDT cap (single order, balance pct, add cap, pre-round cap)
+            // before small_accum merge so historical min_limit trials respect exact cash caps (A08).
             let eff_max_order = rule
                 .and_then(|r| r.max_order)
                 .map_or(risk.max_order, |cap| cap.min(risk.max_order));
@@ -3214,6 +3499,54 @@ impl Engine {
                 max_cash_cap = risk.pre_round_max_order;
                 cap_reason = format!("受盘前单笔上限 {} U 约束", short(risk.pre_round_max_order));
             }
+            let best_ask_now = book
+                .levels(f.dir, Side::Buy)
+                .ok()
+                .and_then(|lv| lv.first().map(|r| r.0));
+            // A08: Strictly require a visible ask inside the older lot's historical `min_limit`,
+            // and clamp `limit` down to `min_limit` when merging so older small lots can never
+            // execute above their original price ceiling (only merging if strictly beneficial).
+            let mut small_used = ZERO;
+            if small_accum_on && !st.small_accum.is_empty() {
+                let small_cap = if st.small_accum.min_limit > ZERO {
+                    limit.min(st.small_accum.min_limit)
+                } else {
+                    limit
+                };
+                if best_ask_now.is_some_and(|ask| ask <= small_cap) {
+                    let cand_small = st
+                        .small_accum
+                        .pending_shares
+                        .min(total_shortfall.saturating_sub(normal_inc));
+                    if cand_small > ZERO {
+                        if small_cap < limit {
+                            let normal_only = crate::net_pos::gross_shares_for_net_buy(
+                                m,
+                                book,
+                                f.dir,
+                                normal_inc,
+                                max_cash_cap,
+                                limit,
+                            )?;
+                            let merged_trial = crate::net_pos::gross_shares_for_net_buy(
+                                m,
+                                book,
+                                f.dir,
+                                normal_inc.plus(cand_small)?.min(total_shortfall),
+                                max_cash_cap,
+                                small_cap,
+                            )?;
+                            if merged_trial.est_net > normal_only.est_net {
+                                small_used = cand_small;
+                                limit = small_cap;
+                            }
+                        } else {
+                            small_used = cand_small;
+                        }
+                    }
+                }
+            }
+            let base_net_delta = normal_inc.plus(small_used)?.min(total_shortfall);
             // Select eligible catch-up shares ONLY when `catchup_on` and on this qualified BUY,
             // measuring exact multi-level cash+fee spend against `catchup_max_order` and
             // tightening `limit` ONLY when catch-up actually adds fillable shares.
@@ -3337,7 +3670,7 @@ impl Engine {
                     planned_net_delta.cost(vwap)?
                 };
                 if small_accum_on {
-                    if waited_ms.is_none() && requote_attempt == 0 && normal_inc > ZERO {
+                    if requote_attempt == 0 && normal_inc > ZERO {
                         st.small_accum.pending_shares =
                             st.small_accum.pending_shares.plus(normal_inc)?;
                         st.small_accum.pending_cash_est = st
@@ -3346,9 +3679,9 @@ impl Engine {
                             .plus(normal_inc.cost(vwap)?)?;
                         st.small_accum.fill_count = st.small_accum.fill_count.saturating_add(1);
                         if st.small_accum.first_ms == 0 {
-                            st.small_accum.first_ms = time;
+                            st.small_accum.first_ms = f.time;
                         }
-                        st.small_accum.last_ms = time;
+                        st.small_accum.last_ms = f.time;
                         st.small_accum.round_id = st.round_id;
                         st.small_accum.min_limit = if st.small_accum.min_limit == ZERO {
                             limit
@@ -3375,10 +3708,10 @@ impl Engine {
                         .with_diag(base_diag("SMALL_FILL_ACCUMULATED", "小额暂存待合并")),
                     ));
                 } else {
-                    if waited_ms.is_none() && requote_attempt == 0 && normal_inc >= MIN_SHARES {
+                    if requote_attempt == 0 && normal_inc >= MIN_SHARES {
                         st.push_gap(crate::net_pos::GapLot {
                             source_fill_id: f.id.clone(),
-                            created_ms: time,
+                            created_ms: f.time,
                             max_price: limit,
                             remaining_shares: normal_inc,
                             round_id: st.round_id,
@@ -3471,8 +3804,7 @@ impl Engine {
         };
         let record_net_miss_gap =
             |c: &Connection, ctx: &mut Option<NetPlanCtx>, why: &str| -> Result<()> {
-                if waited_ms.is_none()
-                    && requote_attempt == 0
+                if requote_attempt == 0
                     && let Some(nc) = ctx.as_mut()
                 {
                     if nc.state.takeover_mode.as_deref() == Some("full_sync") {
@@ -3481,7 +3813,7 @@ impl Engine {
                     if nc.normal_inc >= MIN_SHARES {
                         nc.state.push_gap(crate::net_pos::GapLot {
                             source_fill_id: f.id.clone(),
-                            created_ms: time,
+                            created_ms: f.time,
                             max_price: limit,
                             remaining_shares: nc.normal_inc,
                             round_id: nc.state.round_id,
@@ -3532,6 +3864,7 @@ impl Engine {
             d
         };
 
+        let today_day = beijing_day(time);
         let wallet_daily_cap = rule
             .and_then(|r| r.daily_loss)
             .map(|cap| -> Result<_> {
@@ -3543,9 +3876,11 @@ impl Engine {
                 let pending_w = pending_by_wallet.get(&f.wallet).copied().unwrap_or(ZERO);
                 let wallet_open_risk = portfolio
                     .positions
-                    .values()
-                    .filter(|p| p.qty >= MIN_SHARES && p.leader == f.wallet)
-                    .try_fold(ZERO, |acc, p| acc.plus(p.worst_round_loss()))?
+                    .iter()
+                    .filter(|(_, p)| p.qty >= MIN_SHARES && p.leader == f.wallet)
+                    .try_fold(ZERO, |acc, (pk, p)| {
+                        acc.plus(orders::wallet_open_risk_for_day(c, pk, p, today_day)?)
+                    })?
                     .plus(pending_w)?;
                 Ok((cap, today_loss, wallet_open_risk))
             })
@@ -3820,19 +4155,22 @@ impl Engine {
                         target_qty_before,
                         net_normal_shares: net_ctx.as_ref().map_or(ZERO, |nc| nc.normal_inc),
                         net_limit: if net_ctx.is_some() { limit } else { ZERO },
+                        net_round_id: net_ctx.as_ref().map(|nc| nc.state.round_id),
+                        control_epoch: db::control_epoch(c)?,
                     };
                     map.insert(f.id.clone(), wait);
                     save_pending_waits(c, &map)?;
                     if !evicted.is_empty() {
-                        // P2 #3: Replacing an older wait for the same signal updates its decision
-                        // note quietly without emitting a premature `未买上` alert.
-                        self.finalize_cancelled_waits(
+                        // P2 #3 + B01: Replacing/evicting an older wait updates its decision note
+                        // quietly and preserves its unbought `GapLot` so missed shares are not lost.
+                        self.finalize_cancelled_waits_opt(
                             c,
                             evicted,
                             "深度、限价或起订量",
                             "新信号替代了同市场旧等待",
                             time,
                             false,
+                            true,
                         )?;
                     }
                     *wait_sync = Some(map);
@@ -3847,7 +4185,9 @@ impl Engine {
                     ));
                 }
             }
-            record_net_miss_gap(c, &mut net_ctx, miss.cause)?;
+            if waited_ms.is_none() {
+                record_net_miss_gap(c, &mut net_ctx, miss.cause)?;
+            }
             return Ok(BuyAttempt::BookMiss(miss));
         }
 
@@ -3895,7 +4235,14 @@ impl Engine {
             planned_budget
         };
         let extra_fee = if m.protocol == crate::protocol::Protocol::Predict {
-            q.fee
+            if live_exec {
+                // A09: Account for conservative Predict v2 `predict_max_fee` reserve so live
+                // fee holds can never push wallet open cost / market / daily caps over limit.
+                let worst_fee = crate::protocol::predict_max_fee(m, effective_budget, q.qty)?;
+                q.fee.max(worst_fee)
+            } else {
+                q.fee
+            }
         } else {
             ZERO
         };
@@ -3980,6 +4327,7 @@ impl Engine {
         plan_diag.final_status = Some("SUBMITTED".to_owned());
         let mut intent = Intent::plan(f, seq, effective_budget, limit, vwap, q);
         intent.fee_in_cash = m.protocol == crate::protocol::Protocol::Predict;
+        intent.signal_time_ms = f.time;
         intent.sizing = Some(sizing_label);
         intent.target_cash = Some(total_cash);
         intent.target_qty = total_qty;
@@ -4007,6 +4355,7 @@ impl Engine {
             intent.net_planned_delta = Some(nc.planned_net_delta);
             intent.net_catchup_shares = nc.catchup_shares;
             intent.net_clears_small_accum = nc.clears_small_accum;
+            intent.net_round_id = Some(nc.state.round_id);
         }
 
         #[cfg(feature = "exchange")]
@@ -4143,8 +4492,11 @@ impl Engine {
                 }
             }
         }
-        // A target that has left a side no longer confirms entries on it.
+        // A target that has left a side no longer confirms entries on it or carries rolling window points.
         if !buy && target.get(f.dir) < m.leftover() {
+            // A12: Clear rolling window on full target exit so a new round never merges old-round volume.
+            c.prepare_cached("DELETE FROM kv WHERE key=?")?
+                .execute([format!("win:{key}:{}", f.dir)])?;
             let eff_confirmations = Risk::load(c, cfg)?.effective_confirmations(cfg);
             if eff_confirmations > 1 {
                 let vote_key = format!("votes:{}:{}", f.market, f.dir);
@@ -4310,6 +4662,29 @@ impl Engine {
             }
             Ok(())
         };
+        let record_in_flight_buy_sell = |c: &Connection| -> Result<()> {
+            if pending_entry && !target_missing && before > ZERO {
+                let if_key = orders::in_flight_buy_sell_key(&m.id, &f.wallet, f.dir);
+                let orig_before = db::get::<orders::InFlightBuySell>(c, &if_key)?
+                    .map_or(before, |prev| prev.target_before);
+                let left = if target.get(f.dir) < m.leftover() {
+                    ZERO
+                } else {
+                    target.get(f.dir)
+                };
+                db::put(
+                    c,
+                    &if_key,
+                    &orders::InFlightBuySell {
+                        target_before: orig_before,
+                        target_after: left,
+                        fill_id: f.id.clone(),
+                        time,
+                    },
+                )?;
+            }
+            Ok(())
+        };
         if o.history {
             let cause = history_why.unwrap_or("历史补账");
             let role = if listed { "跟单中" } else { "仅观察" };
@@ -4325,6 +4700,7 @@ impl Engine {
                 ));
             }
             if f.side == Side::Sell && follows {
+                record_in_flight_buy_sell(c)?;
                 save_exit_gap(c, held_qty, cause)?;
                 let gap_note = if let Some(ideal) = sell_ideal
                     && held_qty > ideal
@@ -4362,6 +4738,7 @@ impl Engine {
         }
         if db::flag(c, "reconcile_only")? {
             if exits_ours {
+                record_in_flight_buy_sell(c)?;
                 save_exit_gap(c, held_qty, "仅对账只读模式未自动下单")?;
             }
             return Ok(Decision::skip_note(
@@ -4398,6 +4775,7 @@ impl Engine {
             || db::get::<Direction>(c, &format!("winner:{}", m.id))?.is_some()
         {
             if follows && f.side == Side::Sell {
+                record_in_flight_buy_sell(c)?;
                 save_exit_gap(c, held_qty, "市场不符或不可交易")?;
                 db::pause(c, &f.id, "市场状态未知，退出需人工核对")?;
             }
@@ -4406,6 +4784,50 @@ impl Engine {
         if !buy {
             self.notify_target_sell_seen(&m.id, &f.wallet, f.dir, time);
         }
+        let record_early_net_miss_gap =
+            |c: &Connection, pre_t: Amount, vwap_opt: Option<Amount>, why: &str| -> Result<()> {
+                let risk_g = Risk::load(c, cfg)?;
+                let rules_g = crate::risk::wallet_rules(c)?;
+                let rule_g = rules_g.get(&f.wallet);
+                if let Some(ratio) = crate::net_pos::is_net_position_mode(&risk_g, rule_g)
+                    && let Some(mut st) =
+                        crate::net_pos::NetTrackState::load(c, &m.id, &f.wallet, f.dir)?
+                    && !st.waiting_new_round
+                {
+                    let inc = target.get(f.dir).saturating_sub(pre_t).cost(ratio)?;
+                    if inc >= MIN_SHARES {
+                        let vwap_val = match vwap_opt {
+                            Some(v) => v,
+                            None => {
+                                let (raw, rec) =
+                                    check_exact_tick_recovery(f.cash, f.qty, m.tick(), 1)?;
+                                if risk_g.exact_tick_recovery {
+                                    rec.unwrap_or(raw)
+                                } else {
+                                    raw
+                                }
+                            }
+                        };
+                        let max_p = risk_g.effective_max_price_for(cfg, rule_g);
+                        // A08: Always honor BOTH per-wallet absolute `chase` AND relative `max_chase_pct`.
+                        let ch = risk_g.effective_chase_for_rule(cfg, vwap_val, rule_g)?;
+                        st.push_gap(crate::net_pos::GapLot {
+                            source_fill_id: f.id.clone(),
+                            created_ms: f.time,
+                            max_price: max_p.min(vwap_val.plus(ch)?),
+                            remaining_shares: inc,
+                            round_id: st.round_id,
+                            reason: why.to_owned(),
+                            target_qty_at_miss: target.get(f.dir),
+                        });
+                        st.last_target_qty = target.get(f.dir);
+                        st.last_action = format!("{why}未买上（已记入待补齐）");
+                        st.last_updated_ms = time;
+                        st.save(c)?;
+                    }
+                }
+                Ok(())
+            };
         let hard_freeze = db::flag(c, "emergency")?
             || db::flag(c, "reorg")?
             || db::flag(c, &format!("lock:{}", m.id))?;
@@ -4414,36 +4836,53 @@ impl Engine {
             None => db::pending(c, Some(&m.id))?,
         };
         if hard_freeze || has_pending {
-            // BUG 09: In multi-wallet Independent mode, if Wallet B's SELL is blocked ONLY
-            // because another wallet's intent is currently in flight on `m.id`, queue Wallet B's
-            // exit obligation into `kv["pending_exits"]` (and update `goal:{pk}:{dir}`) so it
-            // drains automatically as soon as the blocking intent finishes instead of being dropped!
+            // A01 + A02 + A11 + BUG 09: Queue follow-sell obligations blocked solely by an in-flight
+            // order on `m.id` (whether another wallet's intent, this same wallet's earlier SELL, OR
+            // this same wallet's in-flight BUY!). Check queue capacity BEFORE mutating `goal` so
+            // saturation always fails closed (`exit_gap` + `pause` + alert + `"冻结"`).
             if !hard_freeze
                 && has_pending
                 && follows
                 && f.side == Side::Sell
-                && !pending_entry
-                && held_qty >= MIN_SHARES
+                && !sell_disabled
                 && !target_missing
                 && before > ZERO
+                && (pending_entry || held_qty >= MIN_SHARES)
             {
-                let mut only_other_wallets = true;
-                let mut q = c.prepare_cached(
-                    "SELECT data FROM intents WHERE market=? AND status IN ('UNKNOWN','PENDING')",
-                )?;
-                for row in q.query_map([&m.id], |r| r.get::<_, String>(0))? {
-                    let i: Intent = serde_json::from_str(&row?)?;
-                    if i.leader == f.wallet {
-                        only_other_wallets = false;
-                        break;
-                    }
+                let left = target.get(f.dir);
+                let mut exits = load_pending_exits(c)?;
+                let existing_idx = exits.iter().position(|x| {
+                    x.market_id == m.id && x.fill.wallet == f.wallet && x.fill.dir == f.dir
+                });
+                if existing_idx.is_none() && exits.len() >= MAX_PENDING_EXITS {
+                    // A11: Queue saturated — fail closed without mutating `goal`.
+                    record_in_flight_buy_sell(c)?;
+                    save_exit_gap(c, held_qty, "退出排队队列已满，需人工核对")?;
+                    let msg = format!(
+                        "市场 {} 退出排队队列已满（上限 {}），已暂停新开仓，请立即核对并手动退出",
+                        m.id, MAX_PENDING_EXITS
+                    );
+                    db::pause(c, &f.id, &msg)?;
+                    db::emit(
+                        c,
+                        &format!("exit_queue_full:{}", f.id),
+                        "退出队列已满",
+                        time,
+                        &msg,
+                    )?;
+                    return Ok(Decision::skip_note("冻结", msg));
                 }
-                if only_other_wallets {
+                if pending_entry {
+                    // A01: Target sold/cleared while our BUY is still in flight. Persist the
+                    // in-flight sell marker so `orders::reconcile` scales `goal` if the BUY fills,
+                    // AND queue a deferred PendingExit so `drain_pending_exits` closes it immediately.
+                    record_in_flight_buy_sell(c)?;
+                }
+                if held_qty >= MIN_SHARES {
                     let goal_key = format!("goal:{pk_ref}:{}", f.dir);
                     let old_goal = db::get::<Amount>(c, &goal_key)?
                         .unwrap_or(held_qty)
                         .min(held_qty);
-                    let left = target.get(f.dir);
                     let desired = if left < m.leftover() {
                         ZERO
                     } else {
@@ -4451,36 +4890,47 @@ impl Engine {
                         if raw < m.min_qty { ZERO } else { raw }
                     };
                     db::put(c, &goal_key, &desired)?;
-                    let mut exits = load_pending_exits(c)?;
-                    if let Some(existing) = exits.iter_mut().find(|x| {
-                        x.market_id == m.id && x.fill.wallet == f.wallet && x.fill.dir == f.dir
-                    }) {
-                        existing.fill = f.clone();
-                        existing.target_after = left;
-                        existing.observed_ms = o.observed;
-                    } else if exits.len() < MAX_PENDING_EXITS {
-                        exits.push(PendingExit {
-                            fill: f.clone(),
-                            market_id: m.id.clone(),
-                            target_before: before,
-                            target_after: left,
-                            observed_ms: o.observed,
-                            queued_ms: time,
-                            attempts: 0,
-                        });
-                    }
-                    save_pending_exits(c, &exits)?;
-                    self.sync_exit_hint(&exits);
-                    return Ok(Decision::skip_note(
-                        "等待退出排队",
-                        format!(
-                            "同市场其他钱包订单在途，已排入独立退出队列（目标剩余 {} 份，待前笔结束后立即执行）",
-                            short(left)
-                        ),
-                    ));
                 }
+                if let Some(idx) = existing_idx {
+                    let existing = &mut exits[idx];
+                    existing.fill = f.clone();
+                    existing.target_after = left;
+                    existing.observed_ms = o.observed;
+                    existing.deferred_for_pending_buy |= pending_entry;
+                } else {
+                    exits.push(PendingExit {
+                        fill: f.clone(),
+                        market_id: m.id.clone(),
+                        target_before: before,
+                        target_after: left,
+                        observed_ms: o.observed,
+                        queued_ms: time,
+                        attempts: 0,
+                        deferred_for_pending_buy: pending_entry,
+                    });
+                }
+                save_pending_exits(c, &exits)?;
+                self.sync_exit_hint(&exits);
+                let note = if pending_entry {
+                    format!(
+                        "本钱包买单在途期间目标已减仓/清仓（目标剩余 {} 份），已登记在途卖出并排入退出队列，待买单落账后立即自动平仓",
+                        short(left)
+                    )
+                } else {
+                    format!(
+                        "同市场订单在途，已排入跟卖退出队列（目标剩余 {} 份，待前笔结束后立即执行）",
+                        short(left)
+                    )
+                };
+                return Ok(Decision::skip_note("等待退出排队", note));
+            }
+            if !hard_freeze && has_pending && buy && f.taker {
+                // B01: Transient in-flight order on this market blocked a qualified BUY signal;
+                // record missed shares into `GapLot` so `catchup_enabled` can recover cleanly.
+                record_early_net_miss_gap(c, before, None, "同市场有在途订单")?;
             }
             if follows && f.side == Side::Sell {
+                record_in_flight_buy_sell(c)?;
                 save_exit_gap(c, held_qty, "市场冻结或订单未决")?;
                 db::pause(c, &f.id, "市场冻结或订单未决，已错过减仓，请核对实际持仓")?;
             }
@@ -4496,24 +4946,43 @@ impl Engine {
             let eff_window_ms = risk.effective_window_ms(cfg);
             let eff_confirmations = risk.effective_confirmations(cfg);
 
-            let (total, total_qty, raw_vwap, recovered_vwap, win_key_opt) = if risk.instant_follow {
+            let (total, total_qty, total_net_qty, raw_vwap, recovered_vwap, win_key_opt) = if risk
+                .instant_follow
+            {
                 // Instant-follow switch enabled: copy immediately on any active buy fill
                 // without waiting to accumulate `eff_trigger` U within `eff_window_ms`.
                 let (raw, rec) = check_exact_tick_recovery(f.cash, f.qty, m.tick(), 1)?;
-                (f.cash, f.qty, raw, rec, None)
+                (f.cash, f.qty, f.net_buy_shares()?, raw, rec, None)
             } else {
                 let wk = format!("win:{key}:{}", f.dir);
+                let cur_round_id = crate::net_pos::NetTrackState::load(c, &m.id, &f.wallet, f.dir)?
+                    .map_or(0, |s| s.round_id);
                 let mut win = db::get::<Vec<Point>>(c, &wk)?.unwrap_or_default();
-                win.retain(|x| x.time > f.time - eff_window_ms && x.time <= f.time);
+                // A12: Retain only same-round points inside the rolling window so fast re-entries
+                // never merge previous-round volume into the new round.
+                win.retain(|x| {
+                    x.time > f.time - eff_window_ms
+                        && x.time <= f.time
+                        && (cur_round_id == 0 || x.round_id == 0 || x.round_id == cur_round_id)
+                });
                 let previous = win.iter().try_fold(ZERO, |n, r| n.plus(r.cash))?;
                 let total = previous.plus(f.cash)?;
+                let f_net = f.net_buy_shares()?;
                 // One order arrives as many logs and block times only have whole seconds.
                 // Points expire by timestamp alone, so adding up equal timestamps keeps
                 // every total while the stored window stays a few points long.
                 if let Some(point) = win.iter_mut().find(|x| x.time == f.time) {
                     point.qty = point.qty.plus(f.qty)?;
+                    point.net_qty = if point.net_qty > ZERO {
+                        point.net_qty.plus(f_net)?
+                    } else {
+                        point.qty.saturating_sub(f.qty).plus(f_net)?
+                    };
                     point.cash = point.cash.plus(f.cash)?;
                     point.fills = point.fills.saturating_add(1);
+                    if cur_round_id > 0 {
+                        point.round_id = cur_round_id;
+                    }
                 } else {
                     win.push(Point {
                         time: f.time,
@@ -4522,6 +4991,9 @@ impl Engine {
                         fills: 1,
                         copied_cash: ZERO,
                         copied_qty: ZERO,
+                        round_id: cur_round_id,
+                        net_qty: f_net,
+                        copied_net_qty: ZERO,
                     });
                 }
                 db::put(c, &wk, &win)?;
@@ -4546,15 +5018,24 @@ impl Engine {
                         ),
                     ));
                 }
-                // BUG 07: Check threshold crossing against full rolling window `total`, while
-                // sizing & VWAP use ONLY uncopied incremental volume so overlapping windows never
-                // double-count already-copied target fills!
+                // BUG 07 + A12: Check threshold crossing against full rolling window `total`, while
+                // sizing & VWAP use ONLY uncopied incremental volume, and `TargetNetPosition` uses
+                // exact fee-adjusted `uncopied_net_qty` matching `Target` ledger shares.
                 let uncopied_cash = win
                     .iter()
                     .try_fold(ZERO, |n, r| n.plus(r.cash.saturating_sub(r.copied_cash)))?;
                 let uncopied_qty = win
                     .iter()
                     .try_fold(ZERO, |n, r| n.plus(r.qty.saturating_sub(r.copied_qty)))?;
+                let uncopied_net_qty = win.iter().try_fold(ZERO, |n, r| {
+                    let nq = if r.net_qty > ZERO { r.net_qty } else { r.qty };
+                    let cq = if r.net_qty > ZERO {
+                        r.copied_net_qty
+                    } else {
+                        r.copied_qty
+                    };
+                    n.plus(nq.saturating_sub(cq))
+                })?;
                 if uncopied_cash == ZERO || uncopied_qty == ZERO {
                     return Ok(Decision::skip_note(
                         "本波已触发过",
@@ -4570,7 +5051,14 @@ impl Engine {
                     .fold(0u32, |acc, r| acc.saturating_add(r.fills.max(1)));
                 let (raw, rec) =
                     check_exact_tick_recovery(uncopied_cash, uncopied_qty, m.tick(), fill_count)?;
-                (uncopied_cash, uncopied_qty, raw, rec, Some(wk))
+                (
+                    uncopied_cash,
+                    uncopied_qty,
+                    uncopied_net_qty,
+                    raw,
+                    rec,
+                    Some(wk),
+                )
             };
             // P0 Item 7: exact tick recovery is strictly opt-in (default OFF); when OFF,
             // raw_vwap is used strictly while recovered_vwap feeds shadow precision diagnostics.
@@ -4579,12 +5067,20 @@ impl Engine {
             } else {
                 raw_vwap
             };
+            let pre_signal_target_qty = if win_key_opt.is_some() {
+                target.get(f.dir).saturating_sub(total_net_qty)
+            } else {
+                before
+            };
             // Each its own reason, so that a review can say which one held an entry back.
             // Rows written before this kept them as one: 暂停、过期或临近结束.
             if db::flag(c, "pause")? {
                 return Ok(Decision::skip("已暂停开仓"));
             }
             if db::pending(c, None)? {
+                // B01: Transient in-flight order on another market blocked this qualified BUY;
+                // preserve its missed shares in `GapLot` (at signal time and wallet chase ceiling).
+                record_early_net_miss_gap(c, pre_signal_target_qty, Some(vwap), "有未完成订单")?;
                 return Ok(Decision::skip("有未完成订单"));
             }
             if f.time > time + CLOCK_SKEW_MS || time - f.time > cfg.expiry {
@@ -4661,50 +5157,9 @@ impl Engine {
                 .book
                 .filter(|b| b.time <= time + CLOCK_SKEW_MS && time - b.time <= cfg.book_age)
             else {
-                // Record GapLot if TargetNetPosition missed on stale book.
-                let rules_b = crate::risk::wallet_rules(c)?;
-                if let Some(ratio) =
-                    crate::net_pos::is_net_position_mode(&risk, rules_b.get(&f.wallet))
-                {
-                    let pre_t = if win_key_opt.is_some() {
-                        target.get(f.dir).saturating_sub(total_qty)
-                    } else {
-                        before
-                    };
-                    if let Some(mut st) =
-                        crate::net_pos::NetTrackState::load(c, &m.id, &f.wallet, f.dir)?
-                        && !st.waiting_new_round
-                    {
-                        let inc = target.get(f.dir).saturating_sub(pre_t).cost(ratio)?;
-                        if inc >= MIN_SHARES {
-                            let max_p = risk.effective_max_price_for(cfg, rules_b.get(&f.wallet));
-                            let ch = risk.effective_chase_for(
-                                cfg,
-                                vwap,
-                                rules_b.get(&f.wallet).and_then(|r| r.chase),
-                            )?;
-                            st.push_gap(crate::net_pos::GapLot {
-                                source_fill_id: f.id.clone(),
-                                created_ms: time,
-                                max_price: max_p.min(vwap.plus(ch)?),
-                                remaining_shares: inc,
-                                round_id: st.round_id,
-                                reason: "盘口过期".to_owned(),
-                                target_qty_at_miss: target.get(f.dir),
-                            });
-                            st.last_target_qty = target.get(f.dir);
-                            st.last_action = "盘口过期未买上（已记入待补齐）".to_owned();
-                            st.last_updated_ms = time;
-                            st.save(c)?;
-                        }
-                    }
-                }
+                // Record GapLot if TargetNetPosition missed on stale book (A08, A12, B02).
+                record_early_net_miss_gap(c, pre_signal_target_qty, Some(vwap), "盘口过期")?;
                 return Ok(Decision::skip("盘口过期"));
-            };
-            let pre_signal_target_qty = if win_key_opt.is_some() {
-                target.get(f.dir).saturating_sub(total_qty)
-            } else {
-                before
             };
             return match self.try_buy_from_book(
                 c,
@@ -4847,6 +5302,7 @@ impl Engine {
             orders::SubmitBook::capture(m, book, f.dir, f.side, limit, q.worst, time)?;
         let mut intent = Intent::plan(f, seq, budget, limit, vwap, q);
         intent.fee_in_cash = true;
+        intent.signal_time_ms = f.time;
         intent.submit_book = Some(submit_book);
         intent.exec_timing = Some(orders::ExecTiming {
             reserved_ms: Some(time),

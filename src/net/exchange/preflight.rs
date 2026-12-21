@@ -13,7 +13,7 @@ use crate::{
         positions::{conditional_tokens, tokens_for},
         predict::{find_rounds, find_series, period},
     },
-    protocol::{Market, Protocol, keccak, scalar, topic_address},
+    protocol::{Market, Protocol, TRANSFER, keccak, scalar, topic_address},
     units::*,
 };
 use anyhow::{Context, Result, ensure};
@@ -31,23 +31,33 @@ const KINDS: [&str; 4] = [
     "收益型 NegRisk 市场",
 ];
 
+/// Local ledger context passed into preflight (`B14`) so low-cash startup still allows
+/// recovery/exit/proportional trading when open positions, unresolved orders, or per-wallet
+/// ratio rules exist.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PreflightContext {
+    pub has_open_positions: bool,
+    pub has_unresolved_orders: bool,
+    pub has_wallet_ratio_rule: bool,
+}
+
 /// `live-check`: the checks made before trading, run once and reported together.
 /// View calls, one market list and a venue login only. Nothing is signed for the
 /// chain, no allowance is changed and no order is sent.
-pub(super) async fn check_with(
+pub(super) async fn check_with_context(
     cfg: &Config,
     signer: Signer,
-    has_open_positions: bool,
+    ctx: PreflightContext,
 ) -> Result<Value> {
     let http = ReadClients::load()?;
     ensure!(http.has_api(), "缺少 PREDICT_API_KEY");
-    inspect(cfg, &http, Venue::new(signer)?, has_open_positions).await
+    inspect(cfg, &http, Venue::new(signer)?, ctx).await
 }
 async fn inspect(
     cfg: &Config,
     http: &ReadClients,
     venue: Venue,
-    has_open_positions: bool,
+    ctx: PreflightContext,
 ) -> Result<Value> {
     let signer = &venue.signer;
     let wallet = signer.wallet.as_str();
@@ -86,10 +96,28 @@ async fn inspect(
     }
     let cash = http.balance(wallet, h).await?;
     if cash < cfg.max_order {
-        if cfg.ratio > ZERO || has_open_positions {
+        if cfg.ratio > ZERO
+            || ctx.has_open_positions
+            || ctx.has_unresolved_orders
+            || ctx.has_wallet_ratio_rule
+        {
+            let mut why = Vec::new();
+            if cfg.ratio > ZERO {
+                why.push("全局按比例跟单");
+            }
+            if ctx.has_wallet_ratio_rule {
+                why.push("存在单钱包按比例规则");
+            }
+            if ctx.has_open_positions {
+                why.push("存在未平仓位");
+            }
+            if ctx.has_unresolved_orders {
+                why.push("存在未完结订单");
+            }
             notes.push(format!(
-                "USDT 余额 {cash} 低于单笔上限 {}：当前为按比例跟单或存在未平仓位，允许启动以继续监控和跟随减仓，开新仓仍严格受实际可用余额约束",
-                cfg.max_order
+                "USDT 余额 {cash} 低于单笔上限 {}：当前{}，允许启动以继续核对订单、监控和跟随减仓，开新仓仍严格受实际可用余额约束",
+                cfg.max_order,
+                why.join("、")
             ));
         } else {
             problems.push(format!("USDT 余额 {cash} 低于单笔上限 {}", cfg.max_order));
@@ -261,6 +289,35 @@ async fn view(
     ensure!(hex(&text, 32), "链上查询返回错误");
     Ok(U256::from_str_radix(&text[2..], 16)?)
 }
+async fn erc1155_balance_of(
+    http: &ReadClients,
+    contract: &str,
+    owner: &str,
+    token_id: &str,
+    height: u64,
+) -> Result<U256> {
+    let tid = if let Some(h) = token_id
+        .strip_prefix("0x")
+        .or_else(|| token_id.strip_prefix("0X"))
+    {
+        U256::from_str_radix(h, 16)?
+    } else {
+        token_id.parse::<U256>()?
+    };
+    let mut calldata = keccak("balanceOf(address,uint256)")[..10].to_owned();
+    calldata.push_str(&topic_address(&address(owner)?)[2..]);
+    calldata.push_str(&format!("{tid:064x}"));
+    let res = http
+        .rpc(
+            "eth_call",
+            json!([{"to":contract,"data":calldata},format!("0x{height:x}")]),
+        )
+        .await?;
+    let text = scalar(&res)?;
+    ensure!(hex(&text, 32), "链上 ERC-1155 持仓查询返回错误");
+    Ok(U256::from_str_radix(&text[2..], 16)?)
+}
+
 impl Exchange {
     pub(super) async fn verify_owner(&self, http: &ReadClients) -> Result<()> {
         http.check_chain().await?;
@@ -351,6 +408,64 @@ impl Exchange {
             }
         }))
         .await?;
+        // B12: When pending settled winning lots exist, verify on-chain ERC-1155 winning token
+        // burn AND check incoming USDT Transfer provenance so an exact-amount external deposit
+        // can never falsely retire an unredeemed winning lot.
+        let (prev_cash_height, unredeemed_meta, has_unredeemed_lots) = net
+            .db
+            .run(|c| {
+                let live = db::flag(c, "live")?;
+                if !live {
+                    return Ok((None, Vec::new(), false));
+                }
+                let prev_h = db::get::<u64>(c, "execution_cash_height")?;
+                let meta = crate::orders::read_unredeemed_lot_meta(c)?;
+                let has_lots = !meta.is_empty()
+                    || db::get::<Vec<Amount>>(c, "unredeemed_lots")?.is_some_and(|v| !v.is_empty());
+                Ok((prev_h, meta, has_lots))
+            })
+            .await?;
+        let mut unburned_markets = BTreeSet::new();
+        for lot in &unredeemed_meta {
+            match erc1155_balance_of(&net.http, &lot.token_contract, account, &lot.token_id, h)
+                .await
+            {
+                Ok(bal) if bal < U256::from(crate::protocol::MIN_SHARES.0) => {}
+                // Still holding winning shares (or RPC read failed -> fail-closed):
+                // refuse to treat any cash inflow as redemption of this market.
+                _ => {
+                    unburned_markets.insert(lot.market.clone());
+                }
+            }
+        }
+        let mut external_inflow_wei: i128 = 0;
+        if has_unredeemed_lots
+            && let Some(prev_h) = prev_cash_height
+            && h > prev_h
+        {
+            let from_h = (prev_h + 1).max(h.saturating_sub(200));
+            if let Ok(logs) = net
+                .http
+                .logs(
+                    from_h,
+                    h,
+                    json!(USDT),
+                    json!([*TRANSFER, Value::Null, topic_address(account)]),
+                )
+                .await
+            {
+                for raw in logs {
+                    if let Ok(tr) = raw.transfer()
+                        && tr.to == *account
+                        && tr.from != *account
+                        && matches!(net.http.contract(&tr.from, h).await, Ok(false))
+                    {
+                        external_inflow_wei = external_inflow_wei
+                            .saturating_add(i128::try_from(tr.amount.0).unwrap_or(i128::MAX));
+                    }
+                }
+            }
+        }
         if net.http.header(h).await?.hash != head.hash {
             net.reorg().await?;
             anyhow::bail!("钱包核对时出现重组")
@@ -358,7 +473,19 @@ impl Exchange {
         let refreshed_ids: Vec<String> = states.iter().map(|(id, _)| id.clone()).collect();
         let cfg = net.cfg.clone();
         net.db
-            .atomic(move |c| store_snapshot(c, &cfg, t, h, cash, orders_clear, states))
+            .atomic(move |c| {
+                store_snapshot_checked(
+                    c,
+                    &cfg,
+                    t,
+                    h,
+                    cash,
+                    orders_clear,
+                    states,
+                    &unburned_markets,
+                    external_inflow_wei,
+                )
+            })
             .await?;
         for mid in refreshed_ids {
             self.try_drain_exits(net, &mid).await;
@@ -387,9 +514,8 @@ impl Exchange {
     }
 }
 
-/// Stores one wallet check. A position the wallet's shares do not cover locks its market,
-/// unless the ledger already holds a fill of ours confirmed after the block the shares
-/// were read at. Opening then waits for the next check, which reads a later block.
+/// Stores one wallet check (default wrapper without external-inflow / burn-check overrides).
+#[cfg(test)]
 fn store_snapshot(
     c: &rusqlite::Connection,
     cfg: &crate::config::Config,
@@ -398,6 +524,34 @@ fn store_snapshot(
     cash: Amount,
     orders_clear: bool,
     states: Vec<(String, State)>,
+) -> Result<()> {
+    store_snapshot_checked(
+        c,
+        cfg,
+        t,
+        height,
+        cash,
+        orders_clear,
+        states,
+        &BTreeSet::new(),
+        0,
+    )
+}
+
+/// Stores one wallet check. A position the wallet's shares do not cover locks its market,
+/// unless the ledger already holds a fill of ours confirmed after the block the shares
+/// were read at. Opening then waits for the next check, which reads a later block.
+#[allow(clippy::too_many_arguments)]
+fn store_snapshot_checked(
+    c: &rusqlite::Connection,
+    cfg: &crate::config::Config,
+    t: i64,
+    height: u64,
+    cash: Amount,
+    orders_clear: bool,
+    states: Vec<(String, State)>,
+    unburned_markets: &BTreeSet<String>,
+    external_inflow_wei: i128,
 ) -> Result<()> {
     ensure!(!db::flag(c, "reorg")?, "链重组停机中");
     let mut p = crate::orders::Portfolio::load(c, cfg, t)?;
@@ -458,11 +612,14 @@ fn store_snapshot(
         db::put(c, "execution_cash_height", &height)?;
         db::put(c, "cash_dirty", &false)?;
         if db::flag(c, "live")? {
+            if external_inflow_wei > 0 {
+                crate::orders::record_external_cash_flow(c, external_inflow_wei)?;
+            }
             let has_open = p
                 .positions
                 .values()
                 .any(|pos| pos.qty >= crate::protocol::MIN_SHARES);
-            crate::orders::reconcile_unredeemed(c, cash, has_open)?;
+            crate::orders::reconcile_unredeemed_checked(c, cash, has_open, unburned_markets)?;
             p.cash = cash;
             p.save(c)?;
         }
@@ -560,14 +717,25 @@ mod tests {
         signer: Signer,
         has_open_positions: bool,
     ) -> Result<Value> {
-        let http = ReadClients::local(srv.url.clone(), Url::parse("ws://127.0.0.1:1/")?)?;
-        inspect(
+        run_with_ctx(
             cfg,
-            &http,
-            Venue::local(signer, srv.url.join("v1/")?)?,
-            has_open_positions,
+            srv,
+            signer,
+            PreflightContext {
+                has_open_positions,
+                ..Default::default()
+            },
         )
         .await
+    }
+    async fn run_with_ctx(
+        cfg: &Config,
+        srv: &Mock,
+        signer: Signer,
+        ctx: PreflightContext,
+    ) -> Result<Value> {
+        let http = ReadClients::local(srv.url.clone(), Url::parse("ws://127.0.0.1:1/")?)?;
+        inspect(cfg, &http, Venue::local(signer, srv.url.join("v1/")?)?, ctx).await
     }
 
     #[test]
@@ -943,6 +1111,48 @@ mod tests {
                 .iter()
                 .any(|v| v.as_str().unwrap_or("").contains("低于单笔上限")),
             "{r_open}"
+        );
+
+        // B14: Fixed global mode with per-wallet ratio rule: allowed to start with explicit note.
+        let r_wratio = run_with_ctx(
+            &cfg,
+            &srv,
+            Signer::ephemeral(false)?,
+            PreflightContext {
+                has_wallet_ratio_rule: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+        assert_eq!(r_wratio["ready"], true, "{r_wratio}");
+        assert!(
+            r_wratio["notes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str().unwrap_or("").contains("单钱包按比例规则")),
+            "{r_wratio}"
+        );
+
+        // B14: Fixed global mode with unresolved orders: allowed to start so recovery can finish.
+        let r_pend = run_with_ctx(
+            &cfg,
+            &srv,
+            Signer::ephemeral(false)?,
+            PreflightContext {
+                has_unresolved_orders: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+        assert_eq!(r_pend["ready"], true, "{r_pend}");
+        assert!(
+            r_pend["notes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str().unwrap_or("").contains("未完结订单")),
+            "{r_pend}"
         );
         Ok(())
     }

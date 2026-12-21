@@ -1091,6 +1091,9 @@ pub(crate) fn explain(reason: &str, cfg: &Config) -> String {
         "冻结" => "没跟：紧急停止、链重组、市场冻结或这一场有未完成订单",
         "目标双边持仓" => "没跟：目标同时持有涨和跌",
         "等待期间目标已减仓" => "没跟：等待限价回落期间目标已卖出减仓",
+        "等待退出排队" => {
+            "已排队跟卖：当前市场有在途订单，待其完结后立即按目标减仓或清仓比例退出"
+        }
         "等待限价回落" => "等待中：盘口卖价略高或深度略少，短暂等待回落至限价内",
         "等待零成交重报" => "等待中：原单确认零成交，等待新盘口评估安全重报",
         "实盘禁止自动零成交重发" => {
@@ -2682,6 +2685,8 @@ mod tests {
             net_target_after: None,
             net_our_before: None,
             net_limit_reason: None,
+            net_round_id: None,
+            signal_time_ms: 0,
             status,
             filled: Receipt {
                 cash: a(cash),

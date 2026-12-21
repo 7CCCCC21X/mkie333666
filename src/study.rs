@@ -356,6 +356,8 @@ struct SweepSpec {
     limit_wait_ms: u32,
     max_adds: u32,
     add_min_interval_ms: u32,
+    add_max_order: crate::units::Amount,
+    add_cutoff_ms: u32,
     add_no_raise_avg_cost: bool,
     copy_mode: crate::risk::CopyMode,
     sizing_mode: crate::risk::SizingMode,
@@ -371,12 +373,21 @@ struct SweepSpec {
     catchup_max_order: crate::units::Amount,
     net_continuous_add: bool,
     small_fill_accumulate: bool,
+    allow_manual_takeover: bool,
+    net_deviation_alert_bps: u32,
+    wallet_rules: BTreeMap<String, crate::risk::WalletRule>,
 }
 
 impl SweepSpec {
-    /// Builds a strict baseline spec directly from `risk` and `cfg`, with all experimental
-    /// strategy toggles off and ZERO silent override of `instant_follow`, `ratio`, or `fixed` (BUG 31).
-    fn from_risk(label: String, cfg: &Config, risk: &crate::risk::Risk) -> Self {
+    /// Builds a strict baseline spec directly from `risk`, `cfg`, and `wallet_rules`, faithfully
+    /// preserving EVERY configured field (`copy_mode`, `sizing_mode`, `max_balance_pct`,
+    /// `max_chase_pct`, `add_max_order`, `add_cutoff_ms`, switches, and per-wallet rules — B11).
+    fn from_risk_with_rules(
+        label: String,
+        cfg: &Config,
+        risk: &crate::risk::Risk,
+        wallet_rules: &BTreeMap<String, crate::risk::WalletRule>,
+    ) -> Self {
         Self {
             label,
             delay_ms: 0,
@@ -398,27 +409,32 @@ impl SweepSpec {
             instant_follow: risk.instant_follow,
             expiry_ms: cfg.expiry,
             sell_batch_ms: cfg.sell_batch_ms,
-            exact_tick_recovery: false,
-            dynamic_shrink: false,
-            min_fill_ratio: ZERO,
-            limit_wait_ms: 0,
-            max_adds: 0,
-            add_min_interval_ms: 0,
-            add_no_raise_avg_cost: false,
-            copy_mode: crate::risk::CopyMode::SingleLeader,
-            sizing_mode: crate::risk::SizingMode::TargetCash,
-            max_balance_pct: ZERO,
-            max_chase_pct: ZERO,
-            requote_on_zero_fill: false,
+            exact_tick_recovery: risk.exact_tick_recovery,
+            dynamic_shrink: risk.dynamic_shrink,
+            min_fill_ratio: risk.min_fill_ratio,
+            limit_wait_ms: risk.limit_wait_ms,
+            max_adds: risk.max_adds,
+            add_min_interval_ms: risk.add_min_interval_ms,
+            add_max_order: risk.add_max_order,
+            add_cutoff_ms: risk.add_cutoff_ms,
+            add_no_raise_avg_cost: risk.add_no_raise_avg_cost,
+            copy_mode: risk.copy_mode,
+            sizing_mode: risk.sizing_mode,
+            max_balance_pct: risk.max_balance_pct,
+            max_chase_pct: risk.max_chase_pct,
+            requote_on_zero_fill: risk.requote_on_zero_fill,
             allow_pre_round: risk.allow_pre_round,
             pre_round_secs: risk.pre_round_secs,
             pre_round_max_order: risk.pre_round_max_order,
             pre_round_allow_add: risk.pre_round_allow_add,
-            catchup_enabled: false,
-            catchup_max_age_ms: 0,
-            catchup_max_order: ZERO,
-            net_continuous_add: true,
-            small_fill_accumulate: false,
+            catchup_enabled: risk.catchup_enabled,
+            catchup_max_age_ms: risk.catchup_max_age_ms,
+            catchup_max_order: risk.catchup_max_order,
+            net_continuous_add: risk.net_continuous_add,
+            small_fill_accumulate: risk.small_fill_accumulate,
+            allow_manual_takeover: risk.allow_manual_takeover,
+            net_deviation_alert_bps: risk.net_deviation_alert_bps,
+            wallet_rules: wallet_rules.clone(),
         }
     }
 }
@@ -627,6 +643,8 @@ fn init_spec_context(
     r.limit_wait_ms = spec.limit_wait_ms;
     r.max_adds = spec.max_adds;
     r.add_min_interval_ms = spec.add_min_interval_ms;
+    r.add_max_order = spec.add_max_order;
+    r.add_cutoff_ms = spec.add_cutoff_ms;
     r.add_no_raise_avg_cost = spec.add_no_raise_avg_cost;
     r.copy_mode = spec.copy_mode;
     r.sizing_mode = spec.sizing_mode;
@@ -642,10 +660,15 @@ fn init_spec_context(
     r.catchup_max_order = spec.catchup_max_order;
     r.net_continuous_add = spec.net_continuous_add;
     r.small_fill_accumulate = spec.small_fill_accumulate;
+    r.allow_manual_takeover = spec.allow_manual_takeover;
+    r.net_deviation_alert_bps = spec.net_deviation_alert_bps;
     if spec.copy_mode == crate::risk::CopyMode::Quorum {
         r.confirmations = Some(spec.confirmations.max(2));
     }
     db::put(&db, "risk", &r)?;
+    if !spec.wallet_rules.is_empty() {
+        db::put(&db, "wallet_rules", &spec.wallet_rules)?;
+    }
     Ok((cfg, engine, db))
 }
 
@@ -950,9 +973,10 @@ fn eval_market_spec(
 fn default_sweep_specs(
     cfg: &Config,
     base_risk: &crate::risk::Risk,
+    wallet_rules: &BTreeMap<String, crate::risk::WalletRule>,
     include_sell_batch: bool,
 ) -> Vec<(&'static str, Vec<SweepSpec>)> {
-    let base = |label: String| SweepSpec::from_risk(label, cfg, base_risk);
+    let base = |label: String| SweepSpec::from_risk_with_rules(label, cfg, base_risk, wallet_rules);
     let delays = SWEEP_DELAYS_MS
         .into_iter()
         .map(|d| {
@@ -1068,12 +1092,19 @@ fn default_sweep_specs(
 }
 
 /// Builds the 14-group (A–N) strictly causal comparative strategy matrix (Item 42).
-/// BUG 31: Group A uses the exact unmodified `base_risk` & `cfg` with all experimental switches off,
-/// NEVER silently forcing `instant_follow = true` or mutating `ratio`.
-fn matrix_a_to_n_specs(cfg: &Config, base_risk: &crate::risk::Risk) -> Vec<SweepSpec> {
-    let base = |label: &str| SweepSpec::from_risk(label.to_owned(), cfg, base_risk);
+/// B11: Group A faithfully replays the exact unmodified `base_risk`, `cfg`, and `wallet_rules`
+/// without zeroing `copy_mode`, `sizing_mode`, `max_balance_pct`, `max_chase_pct`,
+/// `add_max_order`, `add_cutoff_ms`, or per-wallet rules.
+fn matrix_a_to_n_specs(
+    cfg: &Config,
+    base_risk: &crate::risk::Risk,
+    wallet_rules: &BTreeMap<String, crate::risk::WalletRule>,
+) -> Vec<SweepSpec> {
+    let base = |label: &str| {
+        SweepSpec::from_risk_with_rules(label.to_owned(), cfg, base_risk, wallet_rules)
+    };
     vec![
-        base("A · 基准（严格按当前配置，关闭所有实验开关）"),
+        base("A · 基准（严格按当前配置）"),
         {
             let mut s = base("B · 单笔精确跳档还原");
             s.exact_tick_recovery = true;
@@ -1166,9 +1197,13 @@ fn matrix_a_to_n_specs(cfg: &Config, base_risk: &crate::risk::Risk) -> Vec<Sweep
 }
 
 /// Builds the 4-group (O–R) strictly causal `TargetNetPosition` comparison matrix.
-fn matrix_o_to_r_specs(cfg: &Config, base_risk: &crate::risk::Risk) -> Vec<SweepSpec> {
+fn matrix_o_to_r_specs(
+    cfg: &Config,
+    base_risk: &crate::risk::Risk,
+    wallet_rules: &BTreeMap<String, crate::risk::WalletRule>,
+) -> Vec<SweepSpec> {
     let base = |label: &str| {
-        let mut s = SweepSpec::from_risk(label.to_owned(), cfg, base_risk);
+        let mut s = SweepSpec::from_risk_with_rules(label.to_owned(), cfg, base_risk, wallet_rules);
         s.sizing_mode = crate::risk::SizingMode::TargetNetPosition;
         s.ratio = crate::units::Amount(50_000_000_000_000_000); // 5% recommended default
         s.net_continuous_add = true;
@@ -1217,7 +1252,7 @@ pub struct TimelineMarket {
 /// `Risk::of(cfg)` baseline (BUG 31) and a single continuous cross-market portfolio per group (BUG 33).
 pub fn matrix_timeline(markets: &[TimelineMarket], cfg: &Config, w: &Watchlist) -> Result<Value> {
     let base_risk = crate::risk::Risk::of(cfg);
-    matrix_timeline_with_risk(markets, cfg, &base_risk, w)
+    matrix_timeline_with_profile(markets, cfg, &base_risk, &BTreeMap::new(), w)
 }
 
 /// Like `matrix_timeline`, taking an explicit baseline `Risk` (such as an archive's saved risk
@@ -1226,6 +1261,18 @@ pub fn matrix_timeline_with_risk(
     markets: &[TimelineMarket],
     cfg: &Config,
     base_risk: &crate::risk::Risk,
+    w: &Watchlist,
+) -> Result<Value> {
+    matrix_timeline_with_profile(markets, cfg, base_risk, &BTreeMap::new(), w)
+}
+
+/// Like `matrix_timeline_with_risk`, also preserving per-wallet `wallet_rules` in Group A and
+/// derived sweep groups (`B11`).
+pub fn matrix_timeline_with_profile(
+    markets: &[TimelineMarket],
+    cfg: &Config,
+    base_risk: &crate::risk::Risk,
+    wallet_rules: &BTreeMap<String, crate::risk::WalletRule>,
     w: &Watchlist,
 ) -> Result<Value> {
     type PreparedSeries<'a> = (&'a TimelineMarket, Vec<(i64, Book)>, Vec<Input>);
@@ -1276,10 +1323,10 @@ pub fn matrix_timeline_with_risk(
         }
         Ok(out_rows)
     };
-    let rows = eval_specs(matrix_a_to_n_specs(cfg, base_risk))?;
-    let net_rows = eval_specs(matrix_o_to_r_specs(cfg, base_risk))?;
+    let rows = eval_specs(matrix_a_to_n_specs(cfg, base_risk, wallet_rules))?;
+    let net_rows = eval_specs(matrix_o_to_r_specs(cfg, base_risk, wallet_rules))?;
     let ratio_rows = eval_specs(
-        default_sweep_specs(cfg, base_risk, false)
+        default_sweep_specs(cfg, base_risk, wallet_rules, false)
             .into_iter()
             .find(|(k, _)| *k == "net_position_ratio")
             .map(|(_, v)| v)
@@ -1293,6 +1340,15 @@ pub fn matrix_timeline_with_risk(
             "instant_follow": base_risk.instant_follow,
             "ratio": base_risk.ratio,
             "fixed": base_risk.fixed,
+            "copy_mode": base_risk.copy_mode.as_str(),
+            "sizing_mode": base_risk.sizing_mode.as_str(),
+            "max_balance_pct": base_risk.max_balance_pct,
+            "max_chase_pct": base_risk.max_chase_pct,
+            "add_max_order": base_risk.add_max_order,
+            "add_cutoff_ms": base_risk.add_cutoff_ms,
+            "max_adds": base_risk.max_adds,
+            "net_continuous_add": base_risk.net_continuous_add,
+            "wallet_rules_count": wallet_rules.len(),
             "trigger": base_risk.effective_trigger(cfg),
             "capital": base_risk.capital,
             "loss": base_risk.loss,
@@ -1330,6 +1386,7 @@ pub fn sweep_archive(path: &Path, cfg: &Config, w: &Watchlist) -> Result<Value> 
         }));
     }
     let archive_risk = crate::risk::Risk::load(&c, cfg)?;
+    let archive_wallet_rules = crate::risk::wallet_rules(&c)?;
     let head = db::get::<Head>(&c, "head")?;
     let first_snap = db::get::<i64>(&c, "first_snapshot")?;
     let mut ids = Vec::<String>::new();
@@ -1389,9 +1446,15 @@ pub fn sweep_archive(path: &Path, cfg: &Config, w: &Watchlist) -> Result<Value> 
     let run_set = |slice: &[(Market, Direction, Vec<Input>)]| -> Result<(Value, usize)> {
         let mut groups = serde_json::Map::new();
         let mut max_simulated = 0usize;
-        let mut spec_groups = default_sweep_specs(cfg, &archive_risk, false);
-        spec_groups.push(("matrix_a_to_n", matrix_a_to_n_specs(cfg, &archive_risk)));
-        spec_groups.push(("matrix_o_to_r", matrix_o_to_r_specs(cfg, &archive_risk)));
+        let mut spec_groups = default_sweep_specs(cfg, &archive_risk, &archive_wallet_rules, false);
+        spec_groups.push((
+            "matrix_a_to_n",
+            matrix_a_to_n_specs(cfg, &archive_risk, &archive_wallet_rules),
+        ));
+        spec_groups.push((
+            "matrix_o_to_r",
+            matrix_o_to_r_specs(cfg, &archive_risk, &archive_wallet_rules),
+        ));
         for (name, specs) in spec_groups {
             let mut rows = Vec::with_capacity(specs.len());
             for spec in specs {
@@ -1455,6 +1518,18 @@ pub fn sweep_archive(path: &Path, cfg: &Config, w: &Watchlist) -> Result<Value> 
         "status": "ok",
         "markets_count": eligible.len(),
         "continuous_portfolio": true,
+        "baseline": {
+            "instant_follow": archive_risk.instant_follow,
+            "ratio": archive_risk.ratio,
+            "fixed": archive_risk.fixed,
+            "copy_mode": archive_risk.copy_mode.as_str(),
+            "sizing_mode": archive_risk.sizing_mode.as_str(),
+            "max_balance_pct": archive_risk.max_balance_pct,
+            "max_chase_pct": archive_risk.max_chase_pct,
+            "add_max_order": archive_risk.add_max_order,
+            "add_cutoff_ms": archive_risk.add_cutoff_ms,
+            "wallet_rules_count": archive_wallet_rules.len(),
+        },
         "causal_guarantee": "严格因果且连续资金账户：所有盘口、市场费率参数和信号仅取决策时刻 <= t 的历史快照，跨场次连续延续现金、当日亏损与连亏状态，严禁未来数据。",
         "out_of_sample": oos,
         "groups": all_groups,
@@ -1525,10 +1600,17 @@ pub fn sweep_fixture(
         out
     };
     let base_risk = crate::risk::Risk::of(cfg);
+    let empty_rules = BTreeMap::new();
     let mut groups = serde_json::Map::new();
-    let mut spec_groups = default_sweep_specs(cfg, &base_risk, true);
-    spec_groups.push(("matrix_a_to_n", matrix_a_to_n_specs(cfg, &base_risk)));
-    spec_groups.push(("matrix_o_to_r", matrix_o_to_r_specs(cfg, &base_risk)));
+    let mut spec_groups = default_sweep_specs(cfg, &base_risk, &empty_rules, true);
+    spec_groups.push((
+        "matrix_a_to_n",
+        matrix_a_to_n_specs(cfg, &base_risk, &empty_rules),
+    ));
+    spec_groups.push((
+        "matrix_o_to_r",
+        matrix_o_to_r_specs(cfg, &base_risk, &empty_rules),
+    ));
     for (name, specs) in spec_groups {
         let mut rows = Vec::with_capacity(specs.len());
         for spec in specs {

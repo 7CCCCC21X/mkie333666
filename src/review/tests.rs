@@ -89,6 +89,8 @@ fn order(
         net_target_after: None,
         net_our_before: None,
         net_limit_reason: None,
+        net_round_id: None,
+        signal_time_ms: 0,
         status: serde_json::from_value(json!(status))?,
         filled: Receipt {
             cash: a(cash),
@@ -706,6 +708,8 @@ fn missed_buys_appear_in_review_page_and_console_view() -> Result<()> {
         net_target_after: None,
         net_our_before: None,
         net_limit_reason: None,
+        net_round_id: None,
+        signal_time_ms: 0,
         status: crate::orders::Status::Cancelled,
         filled: Receipt::default(),
     };

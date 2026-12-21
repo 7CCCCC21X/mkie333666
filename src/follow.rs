@@ -807,6 +807,13 @@ fn apply_change(
                 "已取消跟单，清空待补齐漏单",
                 time,
             )?;
+            let _ = crate::net_pos::revoke_unused_takeovers(
+                c,
+                Some(std::slice::from_ref(&r.address)),
+                false,
+                "已取消跟单，撤销未开仓手动接管",
+                time,
+            )?;
         }
     }
     if !newly_followed.is_empty() {
@@ -920,6 +927,13 @@ pub fn set_muted_checked(
     if mute {
         for (a, _) in &changed {
             let _ = crate::net_pos::clear_wallet_gaps(c, a, "账号已屏蔽，清空待补齐漏单", time)?;
+            let _ = crate::net_pos::revoke_unused_takeovers(
+                c,
+                Some(std::slice::from_ref(a)),
+                false,
+                "账号已屏蔽，撤销未开仓手动接管",
+                time,
+            )?;
         }
     }
     // Refresh materialized `context:{a}` labels (followed / watch-only / muted).
@@ -985,6 +999,23 @@ pub fn delete_accounts_checked(
     time: i64,
     expected_revision: &str,
 ) -> Result<Vec<String>> {
+    delete_accounts_checked_with_rules(c, cfg, w, addresses, by, time, expected_revision, None)
+}
+
+/// Like [`delete_accounts_checked`], also enforcing `expected_rules_revision` whenever supplied OR
+/// whenever any deleted account has an independent `WalletRule`, clearing stale `net_track:*` /
+/// `ord_track:*` state, and auditing wiped per-wallet rules (A07, B08).
+#[allow(clippy::too_many_arguments)]
+pub fn delete_accounts_checked_with_rules(
+    c: &Connection,
+    cfg: &Config,
+    w: &Watchlist,
+    addresses: &[String],
+    by: By,
+    time: i64,
+    expected_revision: &str,
+    expected_rules_revision: Option<&str>,
+) -> Result<Vec<String>> {
     if !editable(c)? {
         bail!(Refused(OLD.into()));
     }
@@ -1019,6 +1050,27 @@ pub fn delete_accounts_checked(
         }
         if seen.insert(a.clone()) {
             normalized.push(a);
+        }
+    }
+    // B08: Check `wallet_rules_revision` when supplied OR whenever any deleted wallet owns an
+    // independent rule so concurrent per-wallet rule edits are never silently wiped by delete.
+    let mut rules = crate::risk::wallet_rules(c)?;
+    let has_any_rule = normalized.iter().any(|a| rules.contains_key(a));
+    if expected_rules_revision.is_some() || has_any_rule {
+        let current_rules_rev = crate::risk::wallet_rules_hash(&rules)?;
+        match expected_rules_revision.map(str::trim) {
+            None | Some("") => {
+                bail!(Refused(
+                    "待删除账号包含独立风控/跟单比例规则，请求缺少单钱包风控版本号，请刷新页面核对后再删除"
+                        .into()
+                ));
+            }
+            Some(exp_r) if exp_r != current_rules_rev => {
+                bail!(Refused(
+                    "单钱包风控/独立比例刚才已在其他窗口修改，请刷新核对后再删除".into()
+                ));
+            }
+            Some(_) => {}
         }
     }
     // P0 safety guards: NEVER delete a wallet that still owns an open strategy position,
@@ -1065,8 +1117,8 @@ pub fn delete_accounts_checked(
     let mut after_follow = before_follow.clone();
     let mut after_muted = before_muted.clone();
     let mut after_deleted = deleted(c)?;
-    let mut rules = crate::risk::wallet_rules(c)?;
     let mut rules_changed = false;
+    let mut wiped_rules = BTreeMap::<String, String>::new();
     let mut removed_lines = Vec::with_capacity(normalized.len());
     let mut unfollowed = Vec::new();
     for a in &normalized {
@@ -1090,14 +1142,21 @@ pub fn delete_accounts_checked(
             unfollowed.push(a.clone());
         }
         after_muted.remove(a);
-        if rules.remove(a).is_some() {
+        let rule_note = if let Some(old_rule) = rules.remove(a) {
             rules_changed = true;
-        }
+            let desc = old_rule.describe();
+            wiped_rules.insert(a.clone(), desc.clone());
+            format!("（已同步清除独立规则：{desc}）")
+        } else {
+            String::new()
+        };
+        // A07 + B08: Clear active unsettled net_track/ord_track/gaps/takeover state for deleted wallet.
+        let _ = crate::net_pos::clear_wallet_tracking_on_delete(c, a)?;
         c.execute("DELETE FROM kv WHERE key=?", [format!("wallet_mon:{a}")])?;
         if dropped {
-            removed_lines.push(format!("已删除并取消跟单：{who}"));
+            removed_lines.push(format!("已删除并取消跟单：{who}{rule_note}"));
         } else {
-            removed_lines.push(format!("已删除观察账号：{who}"));
+            removed_lines.push(format!("已删除观察账号：{who}{rule_note}"));
         }
     }
     db::put(c, DELETED, &after_deleted)?;
@@ -1116,6 +1175,7 @@ pub fn delete_accounts_checked(
         "by": "web",
         "addresses": normalized,
         "unfollowed": unfollowed,
+        "wiped_rules": wiped_rules,
         "deleted_count": after_deleted.len(),
         "follow_count": after_follow.len(),
     });
@@ -1127,6 +1187,12 @@ pub fn delete_accounts_checked(
     let mut text = format!("{}，立即生效\n{}", by.text(), removed_lines.join("\n"));
     if !unfollowed.is_empty() {
         text.push_str(&format!("\n现在跟单 {} 个账号", after_follow.len()));
+    }
+    if !wiped_rules.is_empty() {
+        text.push_str(&format!(
+            "\n已清除 {} 个账号的独立比例/风控规则（如需恢复请重新配置）",
+            wiped_rules.len()
+        ));
     }
     text.push_str("\n历史订单、复盘与盈亏记录均保留不受影响；如需重新跟踪，可在控制台“已删除”列表一键恢复或重新导入地址");
     db::emit(c, &alert_id(c), DELETED_ALERT, time, &text)?;

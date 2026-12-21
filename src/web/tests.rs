@@ -1139,7 +1139,7 @@ fn views_read_through_a_connection_that_cannot_write() -> Result<()> {
         "127.0.0.1:0".parse()?,
         vec![],
     )?;
-    let reader = app.reader.lock().unwrap_or_else(PoisonError::into_inner);
+    let reader = app.lock_reader();
     assert!(db::put(&reader, "pause", &true).is_err());
     assert!(report::overview(&reader, &app.cfg, &app.w).is_ok());
     Ok(())
@@ -2467,6 +2467,8 @@ async fn web_api_roundtrips_addons_requote_shrink_40pct_and_missed_by_market() -
         net_target_after: None,
         net_our_before: None,
         net_limit_reason: None,
+        net_round_id: None,
+        signal_time_ms: 0,
     };
     db::write(&mut c, |tx| {
         tx.execute(
@@ -3027,7 +3029,8 @@ async fn net_position_web_api_version_guard_takeover_and_decisions_pagination() 
         .await?;
     assert_eq!(refused.status, 409, "{}", refused.body);
 
-    // Enable allowManualTakeover then confirm takeover.
+    // Enable allowManualTakeover; stale pre-enable preview & missing snapshot token MUST be refused (A07),
+    // then a fresh preview + snapshot-bound commit succeeds!
     let base2 = saved.body["limits"]["risk"].clone();
     let mut next2 = base2.clone();
     next2["allowManualTakeover"] = json!(true);
@@ -3038,10 +3041,59 @@ async fn net_position_web_api_version_guard_takeover_and_decisions_pagination() 
         )
         .await?;
     assert_eq!(en.status, 200, "{}", en.body);
-    let taken = s
+    let no_tok = s
         .post_json(
             "/api/takeover",
             &json!({"market": "5399100", "wallet": wa, "dir": "U", "mode": "future_only", "check": false}),
+        )
+        .await?;
+    assert_eq!(no_tok.status, 409, "{}", no_tok.body);
+    let stale_tok = s
+        .post_json(
+            "/api/takeover",
+            &json!({
+                "market": "5399100",
+                "wallet": wa,
+                "dir": "U",
+                "mode": "future_only",
+                "check": false,
+                "snapshot_token": prev.body["snapshot_token"],
+                "round_id": prev.body["round_id"],
+                "preview_ms": prev.body["preview_ms"],
+                "expires_ms": prev.body["expires_ms"],
+                "target_qty": prev.body["target_qty"],
+                "our_qty": prev.body["our_qty"],
+                "ratio": prev.body["ratio"],
+                "risk_version": prev.body["risk_version"],
+            }),
+        )
+        .await?;
+    assert_eq!(stale_tok.status, 409, "{}", stale_tok.body);
+    let prev2 = s
+        .post_json(
+            "/api/takeover",
+            &json!({"market": "5399100", "wallet": wa, "dir": "U", "mode": "future_only", "check": true}),
+        )
+        .await?;
+    assert_eq!(prev2.status, 200, "{}", prev2.body);
+    let taken = s
+        .post_json(
+            "/api/takeover",
+            &json!({
+                "market": "5399100",
+                "wallet": wa,
+                "dir": "U",
+                "mode": "future_only",
+                "check": false,
+                "snapshot_token": prev2.body["snapshot_token"],
+                "round_id": prev2.body["round_id"],
+                "preview_ms": prev2.body["preview_ms"],
+                "expires_ms": prev2.body["expires_ms"],
+                "target_qty": prev2.body["target_qty"],
+                "our_qty": prev2.body["our_qty"],
+                "ratio": prev2.body["ratio"],
+                "risk_version": prev2.body["risk_version"],
+            }),
         )
         .await?;
     assert_eq!(taken.status, 200, "{}", taken.body);

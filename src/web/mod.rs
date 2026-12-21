@@ -41,7 +41,10 @@ use std::{
     io::{ErrorKind, Read, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -382,6 +385,8 @@ struct WalletRatioChange {
     check: bool,
     #[serde(default)]
     revision: Option<String>,
+    #[serde(default)]
+    global_risk_revision: Option<String>,
 }
 
 /// Mutes or unmutes watched accounts while keeping automatic cluster discovery active.
@@ -401,6 +406,8 @@ struct AccountAddressesChange {
     addresses: Vec<String>,
     #[serde(default)]
     revision: Option<String>,
+    #[serde(default)]
+    wallet_rules_revision: Option<String>,
 }
 
 /// Manually wakes or refreshes a watched wallet into Priority verification without touching
@@ -422,7 +429,8 @@ struct TierConfigChange {
 }
 
 /// Opt-in manual takeover for a `waiting_new_round` TargetNetPosition entry.
-/// `check: true` returns a read-only preview without mutating DB; `check: false` commits.
+/// `check: true` returns a read-only preview without mutating DB; `check: false` commits
+/// only when the preview snapshot token, session, round, risk version, and TTL match (A07).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TakeoverChange {
@@ -433,6 +441,22 @@ struct TakeoverChange {
     mode: String,
     #[serde(default)]
     check: bool,
+    #[serde(default)]
+    snapshot_token: Option<String>,
+    #[serde(default)]
+    round_id: Option<u32>,
+    #[serde(default)]
+    preview_ms: Option<i64>,
+    #[serde(default)]
+    expires_ms: Option<i64>,
+    #[serde(default)]
+    target_qty: Option<crate::units::Amount>,
+    #[serde(default)]
+    our_qty: Option<crate::units::Amount>,
+    #[serde(default)]
+    ratio: Option<crate::units::Amount>,
+    #[serde(default)]
+    risk_version: Option<u64>,
 }
 
 fn default_takeover_mode() -> String {
@@ -453,10 +477,27 @@ struct PerfCache {
     stamp: review::StatsStamp,
     value: Value,
 }
+struct QualityCache {
+    today: i64,
+    bucket: i64,
+    stamp: review::QualityStamp,
+    value: Value,
+}
 /// Sliding-window metrics (24h/7d rankings and active market-lock expiry) refresh at most once
 /// per minute when no trading/control/settlement data changed, avoiding cache churn on the
 /// daemon's 4-second heartbeat writes.
 const WINDOW_BUCKET_MS: i64 = 60_000;
+/// DB health telemetry & `/api/quality` time-window bucket (5 minutes) so heavy aggregates
+/// stay warm and never stall interactive tabs.
+const HEALTH_BUCKET_MS: i64 = 300_000;
+const READER_POOL_SIZE: usize = 3;
+
+fn open_console_reader(path: &Path) -> Result<Connection> {
+    let reader = db::open(path)?;
+    reader.pragma_update(None, "query_only", true)?;
+    let _ = reader.execute_batch("PRAGMA cache_size=-32768;");
+    Ok(reader)
+}
 
 pub struct App {
     cfg: Config,
@@ -464,12 +505,19 @@ pub struct App {
     live: bool,
     token: Token,
     hosts: Vec<String>,
-    /// Views read through a connection that SQLite refuses to write with.
-    reader: Mutex<Connection>,
+    /// Fast read pool (`query_only=ON`) so concurrent tabs and overview polling never serialize
+    /// behind one mutex.
+    readers: Vec<Mutex<Connection>>,
+    next_reader: AtomicUsize,
+    /// Dedicated read connection for `/api/quality` so heavy historical attribution never blocks
+    /// `/api/overview`, `/api/review`, `/api/positions`, or `/api/watch`.
+    quality_reader: Mutex<Connection>,
     writer: Mutex<Connection>,
     review_cache: Mutex<Option<ReviewCache>>,
+    review_build: Mutex<()>,
     perf_cache: Mutex<Option<PerfCache>>,
-    quality_cache: Mutex<Option<PerfCache>>,
+    quality_cache: Mutex<Option<QualityCache>>,
+    raw_pnl_cache: Mutex<Option<review::RawTargetPnlCache>>,
     db_health_cache: Mutex<Option<(i64, Value)>>,
 }
 impl App {
@@ -483,8 +531,11 @@ impl App {
         extra: Vec<String>,
     ) -> Result<Arc<Self>> {
         check_token(token, "令牌")?;
-        let reader = db::open(path)?;
-        reader.pragma_update(None, "query_only", true)?;
+        let mut readers = Vec::with_capacity(READER_POOL_SIZE);
+        for _ in 0..READER_POOL_SIZE {
+            readers.push(Mutex::new(open_console_reader(path)?));
+        }
+        let quality_reader = open_console_reader(path)?;
         let writer = db::open(path)?;
         let mut hosts = LOOPBACK.map(String::from).to_vec();
         // A bound address typed as an IP is safe to allow. Rebinding needs a domain name.
@@ -502,13 +553,31 @@ impl App {
             live,
             token: Token::new(token),
             hosts,
-            reader: Mutex::new(reader),
+            readers,
+            next_reader: AtomicUsize::new(0),
+            quality_reader: Mutex::new(quality_reader),
             writer: Mutex::new(writer),
             review_cache: Mutex::new(None),
+            review_build: Mutex::new(()),
             perf_cache: Mutex::new(None),
             quality_cache: Mutex::new(None),
+            raw_pnl_cache: Mutex::new(None),
             db_health_cache: Mutex::new(None),
         }))
+    }
+    fn lock_reader(&self) -> std::sync::MutexGuard<'_, Connection> {
+        let start = self.next_reader.fetch_add(1, Ordering::Relaxed) % self.readers.len();
+        for offset in 0..self.readers.len() {
+            let idx = (start + offset) % self.readers.len();
+            match self.readers[idx].try_lock() {
+                Ok(g) => return g,
+                Err(std::sync::TryLockError::Poisoned(p)) => return p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => continue,
+            }
+        }
+        self.readers[start]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
     fn clear_caches(&self) {
         *self
@@ -763,7 +832,13 @@ impl App {
         }
         let app = self.clone();
         let (value, page_meta) = tokio::task::spawn_blocking(move || {
-            let mut conn = app.reader.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut conn = if matches!(view, View::Quality) {
+                app.quality_reader
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+            } else {
+                app.lock_reader()
+            };
             let c = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
             let mut meta: Option<(i64, bool, Option<i64>)> = None;
             let val = match view {
@@ -771,6 +846,7 @@ impl App {
                     let t = now();
                     let today = crate::units::beijing_day(t);
                     let bucket = t.div_euclid(WINDOW_BUCKET_MS);
+                    let health_bucket = t.div_euclid(HEALTH_BUCKET_MS);
                     let stamp = review::StatsStamp::load(&c)?;
                     let cached = {
                         let guard = app
@@ -808,7 +884,7 @@ impl App {
                             .unwrap_or_else(PoisonError::into_inner);
                         guard
                             .as_ref()
-                            .filter(|(b, _)| *b == bucket)
+                            .filter(|(b, _)| *b == health_bucket)
                             .map(|(_, v)| v.clone())
                     };
                     let db_health = match db_health {
@@ -818,7 +894,7 @@ impl App {
                             *app.db_health_cache
                                 .lock()
                                 .unwrap_or_else(PoisonError::into_inner) =
-                                Some((bucket, computed.clone()));
+                                Some((health_bucket, computed.clone()));
                             computed
                         }
                     };
@@ -837,8 +913,8 @@ impl App {
                 View::Quality => {
                     let t = now();
                     let today = crate::units::beijing_day(t);
-                    let bucket = t.div_euclid(WINDOW_BUCKET_MS);
-                    let stamp = review::StatsStamp::load(&c)?;
+                    let bucket = t.div_euclid(HEALTH_BUCKET_MS);
+                    let stamp = review::QualityStamp::load(&c)?;
                     let cached = {
                         let guard = app
                             .quality_cache
@@ -847,21 +923,30 @@ impl App {
                         guard
                             .as_ref()
                             .filter(|hit| {
-                                hit.today == today
-                                    && hit.minute_bucket == bucket
-                                    && hit.stamp == stamp
+                                hit.today == today && hit.bucket == bucket && hit.stamp == stamp
                             })
                             .map(|hit| hit.value.clone())
                     };
                     match cached {
                         Some(v) => v,
                         None => {
-                            let computed = review::quality_report(&c, &app.cfg, &app.w, t)?;
+                            let mut raw_slot = app
+                                .raw_pnl_cache
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner);
+                            let computed = review::quality_report_cached(
+                                &c,
+                                &app.cfg,
+                                &app.w,
+                                t,
+                                Some(&mut *raw_slot),
+                            )?;
+                            drop(raw_slot);
                             *app.quality_cache
                                 .lock()
-                                .unwrap_or_else(PoisonError::into_inner) = Some(PerfCache {
+                                .unwrap_or_else(PoisonError::into_inner) = Some(QualityCache {
                                 today,
-                                minute_bucket: bucket,
+                                bucket,
                                 stamp,
                                 value: computed.clone(),
                             });
@@ -875,7 +960,7 @@ impl App {
                     let running = db::running(&c, t)?;
                     let bucket = t.div_euclid(WINDOW_BUCKET_MS);
                     let stamp = review::StatsStamp::load(&c)?;
-                    let cached = {
+                    let lookup = || {
                         let guard = app
                             .review_cache
                             .lock()
@@ -892,9 +977,16 @@ impl App {
                             })
                             .map(|hit| hit.value.clone())
                     };
-                    match cached {
-                        Some(v) => v,
-                        None => {
+                    if let Some(v) = lookup() {
+                        v
+                    } else {
+                        let _singleflight = app
+                            .review_build
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        if let Some(v) = lookup() {
+                            v
+                        } else {
                             let computed = review::view(&c, &app.cfg, &app.w, day, t)?;
                             *app.review_cache
                                 .lock()
@@ -1015,7 +1107,7 @@ impl App {
                 tx.commit()?;
             }
             app.clear_caches();
-            let mut r = app.reader.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut r = app.lock_reader();
             let tx = r.transaction_with_behavior(TransactionBehavior::Deferred)?;
             report::watch(&tx, &app.cfg, &app.w)
         });
@@ -1044,8 +1136,9 @@ impl App {
             {
                 let mut c = app.writer.lock().unwrap_or_else(PoisonError::into_inner);
                 let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                risk::set_wallet_rule_checked(
+                risk::set_wallet_rule_checked_with_risk(
                     &tx,
+                    &app.cfg,
                     &wallet,
                     change.rule,
                     change.revision.as_deref().unwrap_or(""),
@@ -1054,7 +1147,7 @@ impl App {
                 tx.commit()?;
             }
             app.clear_caches();
-            let mut r = app.reader.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut r = app.lock_reader();
             let tx = r.transaction_with_behavior(TransactionBehavior::Deferred)?;
             report::watch(&tx, &app.cfg, &app.w)
         });
@@ -1096,7 +1189,7 @@ impl App {
         let app = self.clone();
         if change.check {
             let checked = tokio::task::spawn_blocking(move || {
-                let mut r = app.reader.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut r = app.lock_reader();
                 let tx = r.transaction_with_behavior(TransactionBehavior::Deferred)?;
                 risk::preview_wallet_ratio_change(
                     &tx,
@@ -1115,6 +1208,18 @@ impl App {
                 },
             };
         }
+        let expected_rev = match (
+            change.revision.as_deref().map(str::trim),
+            change.global_risk_revision.as_deref().map(str::trim),
+        ) {
+            (Some(rev), Some(g_rev))
+                if !rev.is_empty() && !g_rev.is_empty() && !rev.contains(':') =>
+            {
+                format!("{rev}:{g_rev}")
+            }
+            (Some(rev), _) => rev.to_owned(),
+            (None, _) => String::new(),
+        };
         let saved = tokio::task::spawn_blocking(move || {
             let (summary, preview) = {
                 let mut c = app.writer.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1125,7 +1230,7 @@ impl App {
                     &wallet,
                     next_ratio,
                     &eff_mode,
-                    change.revision.as_deref().unwrap_or(""),
+                    &expected_rev,
                     "网页控制台",
                     now(),
                 )?;
@@ -1133,7 +1238,7 @@ impl App {
                 out
             };
             app.clear_caches();
-            let mut r = app.reader.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut r = app.lock_reader();
             let tx = r.transaction_with_behavior(TransactionBehavior::Deferred)?;
             let mut view = report::watch(&tx, &app.cfg, &app.w)?;
             view["summary"] = json!(summary);
@@ -1182,7 +1287,7 @@ impl App {
                 lines
             };
             app.clear_caches();
-            let mut r = app.reader.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut r = app.lock_reader();
             let tx = r.transaction_with_behavior(TransactionBehavior::Deferred)?;
             let mut view = report::watch(&tx, &app.cfg, &app.w)?;
             view["changes"] = json!(lines);
@@ -1216,7 +1321,7 @@ impl App {
             let lines = {
                 let mut c = app.writer.lock().unwrap_or_else(PoisonError::into_inner);
                 let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let lines = follow::delete_accounts_checked(
+                let lines = follow::delete_accounts_checked_with_rules(
                     &tx,
                     &app.cfg,
                     &app.w,
@@ -1224,12 +1329,13 @@ impl App {
                     follow::By::Web,
                     now(),
                     change.revision.as_deref().unwrap_or(""),
+                    change.wallet_rules_revision.as_deref(),
                 )?;
                 tx.commit()?;
                 lines
             };
             app.clear_caches();
-            let mut r = app.reader.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut r = app.lock_reader();
             let tx = r.transaction_with_behavior(TransactionBehavior::Deferred)?;
             let mut view = report::watch(&tx, &app.cfg, &app.w)?;
             view["changes"] = json!(lines);
@@ -1276,7 +1382,7 @@ impl App {
                 lines
             };
             app.clear_caches();
-            let mut r = app.reader.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut r = app.lock_reader();
             let tx = r.transaction_with_behavior(TransactionBehavior::Deferred)?;
             let mut view = report::watch(&tx, &app.cfg, &app.w)?;
             view["changes"] = json!(lines);
@@ -1327,7 +1433,7 @@ impl App {
                 tx.commit()?;
             }
             app.clear_caches();
-            let mut r = app.reader.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut r = app.lock_reader();
             let tx = r.transaction_with_behavior(TransactionBehavior::Deferred)?;
             report::watch(&tx, &app.cfg, &app.w)
         });
@@ -1357,7 +1463,7 @@ impl App {
                 tx.commit()?;
             }
             app.clear_caches();
-            let mut r = app.reader.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut r = app.lock_reader();
             let tx = r.transaction_with_behavior(TransactionBehavior::Deferred)?;
             report::watch(&tx, &app.cfg, &app.w)
         });
@@ -1370,7 +1476,15 @@ impl App {
         }
     }
     /// Preview or commit opt-in manual takeover for a `waiting_new_round` TargetNetPosition entry.
+    /// Commits strictly require a non-expired, session-bound `snapshot_token` matching live state (A07).
     async fn takeover(self: Arc<Self>, req: Request<Incoming>) -> Result<Reply> {
+        let auth_hdr = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        let session_hash = crate::protocol::keccak(auth_hdr);
         let body = match body(req, limit("/api/takeover")).await {
             Ok(body) => body,
             Err(reply) => return Ok(reply),
@@ -1385,9 +1499,9 @@ impl App {
         let res = tokio::task::spawn_blocking(move || {
             let t = now();
             if change.check {
-                let mut r = app.reader.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut r = app.lock_reader();
                 let tx = r.transaction_with_behavior(TransactionBehavior::Deferred)?;
-                return crate::net_pos::manual_takeover(
+                return crate::net_pos::manual_takeover_checked(
                     &tx,
                     &app.cfg,
                     &change.market,
@@ -1395,13 +1509,26 @@ impl App {
                     change.dir,
                     &change.mode,
                     true,
+                    &session_hash,
+                    None,
                     t,
                 );
             }
+            let snap = crate::net_pos::TakeoverSnapshot {
+                snapshot_token: change.snapshot_token.unwrap_or_default(),
+                session_hash: session_hash.clone(),
+                round_id: change.round_id,
+                preview_ms: change.preview_ms,
+                expires_ms: change.expires_ms,
+                target_qty: change.target_qty,
+                our_qty: change.our_qty,
+                ratio: change.ratio,
+                risk_version: change.risk_version,
+            };
             let preview = {
                 let mut c = app.writer.lock().unwrap_or_else(PoisonError::into_inner);
                 let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let preview = crate::net_pos::manual_takeover(
+                let preview = crate::net_pos::manual_takeover_checked(
                     &tx,
                     &app.cfg,
                     &change.market,
@@ -1409,13 +1536,15 @@ impl App {
                     change.dir,
                     &change.mode,
                     false,
+                    &session_hash,
+                    Some(&snap),
                     t,
                 )?;
                 tx.commit()?;
                 preview
             };
             app.clear_caches();
-            let mut r = app.reader.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut r = app.lock_reader();
             let tx = r.transaction_with_behavior(TransactionBehavior::Deferred)?;
             let mut view = report::positions(&tx, &app.cfg, &app.w)?;
             view["takeover"] = preview;
@@ -1433,7 +1562,7 @@ impl App {
     /// transaction that saves it, and the reply is the cluster page with the change.
     fn change_follow(&self, change: &FollowChange) -> Result<Value> {
         if change.check {
-            let mut c = self.reader.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut c = self.lock_reader();
             let tx = c.transaction()?;
             return follow::check(&tx, &self.cfg, &self.w, &change.items);
         }
@@ -1453,7 +1582,7 @@ impl App {
             lines
         };
         self.clear_caches();
-        let mut r = self.reader.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut r = self.lock_reader();
         let tx = r.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let mut view = report::watch(&tx, &self.cfg, &self.w)?;
         view["changes"] = json!(lines);
@@ -1546,10 +1675,16 @@ impl App {
         if let Some(preview) = committed {
             return Ok(preview);
         }
+        let cached_health = self
+            .db_health_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|(_, v)| v.clone());
         self.clear_caches();
-        let mut r = self.reader.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut r = self.lock_reader();
         let tx = r.transaction_with_behavior(TransactionBehavior::Deferred)?;
-        report::overview(&tx, &self.cfg, &self.w)
+        report::overview_with_cached(&tx, &self.cfg, &self.w, None, cached_health)
     }
     /// The same change and alert as the command line, marked as coming from the web.
     /// Commits first and immediately releases the writer lock so emergency/pause actions
@@ -1596,10 +1731,16 @@ impl App {
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .map(|hit| hit.value.clone());
+        let cached_health = self
+            .db_health_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|(_, v)| v.clone());
         let view = (|| -> Result<Value> {
-            let mut r = self.reader.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut r = self.lock_reader();
             let tx = r.transaction_with_behavior(TransactionBehavior::Deferred)?;
-            report::overview_with(&tx, &self.cfg, &self.w, cached_perf)
+            report::overview_with_cached(&tx, &self.cfg, &self.w, cached_perf, cached_health)
         })();
         Ok(Some(match view {
             Ok(v) => v,

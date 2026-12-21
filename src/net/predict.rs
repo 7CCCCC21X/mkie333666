@@ -606,6 +606,11 @@ impl Network {
                 let row = (id.to_owned(), b.time, observed, serde_json::to_string(&b)?);
                 self.archive.push_compact(row);
                 self.archive.ready.notify_one();
+            } else {
+                // Buffer the latest update for trailing-edge flush so sudden price drops inside
+                // the 2s throttle window are never dropped if no subsequent tick arrives (B15).
+                self.archive.defer_compact(id, b, observed);
+                self.archive.ready.notify_one();
             }
         }
         Ok(())
@@ -625,8 +630,18 @@ impl Network {
     }
     /// Commits every queued book snapshot and book-clear tombstone in one transaction.
     /// The writer thread takes the queue when the job runs, so rows reach the table in
-    /// the order observed.
+    /// the order observed. In compact mode, pinned decision/miss book timestamps stored under
+    /// `kv["book_ev:{market}"]` are preserved so compact pruning never erases trade evidence (B15).
     pub async fn flush_books(&self) -> Result<()> {
+        self.flush_books_inner(false).await
+    }
+    /// Like [`Self::flush_books`], immediately promoting any trailing-edge deferred compact
+    /// snapshots (used on graceful shutdown and tests).
+    pub async fn flush_books_force(&self) -> Result<()> {
+        self.flush_books_inner(true).await
+    }
+    async fn flush_books_inner(&self, force_compact: bool) -> Result<()> {
+        let _ = self.archive.promote_due_compact(now(), force_compact);
         let archive = self.archive.clone();
         self.db
             .run(move |c| {
@@ -643,11 +658,55 @@ impl Network {
                         }
                     }
                     if !compact_rows.is_empty() {
-                        let mut del = c.prepare_cached("DELETE FROM books WHERE market=?1")?;
+                        let mut del_all = c.prepare_cached("DELETE FROM books WHERE market=?1")?;
                         let mut insert =
                             c.prepare_cached("INSERT OR REPLACE INTO books VALUES(?,?,?,?)")?;
+                        let mut insert_ev =
+                            c.prepare_cached("INSERT OR IGNORE INTO books VALUES(?,?,?,?)")?;
                         for (market, time, observed, snapshot) in &compact_rows {
-                            del.execute([market])?;
+                            let ev = db::get::<Value>(c, &format!("book_ev:{market}"))?;
+                            let pinned: Vec<i64> = ev
+                                .as_ref()
+                                .and_then(|v| {
+                                    v["pinned_times"].as_array().map(|arr| {
+                                        arr.iter().filter_map(Value::as_i64).collect::<Vec<_>>()
+                                    })
+                                })
+                                .unwrap_or_default();
+                            if pinned.is_empty() {
+                                del_all.execute([market])?;
+                            } else {
+                                let placeholders = (0..pinned.len())
+                                    .map(|i| format!("?{}", i + 2))
+                                    .collect::<Vec<_>>()
+                                    .join(",");
+                                let sql = format!(
+                                    "DELETE FROM books WHERE market=?1 AND time_ms NOT IN ({placeholders})"
+                                );
+                                let mut params_vec: Vec<rusqlite::types::Value> =
+                                    Vec::with_capacity(1 + pinned.len());
+                                params_vec.push(rusqlite::types::Value::Text(market.clone()));
+                                for ts in pinned {
+                                    params_vec.push(rusqlite::types::Value::Integer(ts));
+                                }
+                                c.prepare(&sql)?
+                                    .execute(rusqlite::params_from_iter(params_vec.iter()))?;
+                                if let Some(arr) =
+                                    ev.as_ref().and_then(|v| v["pinned_rows"].as_array())
+                                {
+                                    for item in arr {
+                                        if let (Some(pt), Some(po), Some(ps)) = (
+                                            item["time"].as_i64(),
+                                            item["observed"].as_i64(),
+                                            item["snapshot"].as_str(),
+                                        ) {
+                                            insert_ev.execute(rusqlite::params![
+                                                market, pt, po, ps
+                                            ])?;
+                                        }
+                                    }
+                                }
+                            }
                             insert.execute(rusqlite::params![market, time, observed, snapshot])?;
                         }
                     }
@@ -676,9 +735,22 @@ impl Network {
     }
     pub(super) async fn archive_loop(&self) -> Result<()> {
         loop {
-            self.archive.ready.notified().await;
-            // Let the updates of the next moment join the same commit.
-            sleep(Duration::from_millis(ARCHIVE_MS)).await;
+            let next_wait = self.archive.promote_due_compact(now(), false);
+            match next_wait {
+                Some(wait_ms) => {
+                    tokio::select! {
+                        _ = self.archive.ready.notified() => {
+                            sleep(Duration::from_millis(ARCHIVE_MS)).await;
+                        }
+                        _ = sleep(Duration::from_millis(wait_ms)) => {}
+                    }
+                }
+                None => {
+                    self.archive.ready.notified().await;
+                    // Let the updates of the next moment join the same commit.
+                    sleep(Duration::from_millis(ARCHIVE_MS)).await;
+                }
+            }
             self.flush_books().await?;
         }
     }

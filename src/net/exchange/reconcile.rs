@@ -1,6 +1,6 @@
 //! Durable dispatch and hash-based reconciliation. A successful POST is never a fill.
 use super::{
-    Exchange, State, Submission,
+    Exchange, Plan, State, Submission,
     signing::size_step,
     venue::{CancelOutcome, NotSent, VenueHttpError},
 };
@@ -9,7 +9,7 @@ use crate::{
     db, follow,
     net::{Network, chain::Head},
     orders::{self, Intent, Portfolio, Receipt, Status},
-    protocol::{FILLED, Log, ORDERS_MATCHED, Protocol, Side, scalar, topic_address},
+    protocol::{FILLED, Log, Market, ORDERS_MATCHED, Protocol, Side, scalar, topic_address},
     units::*,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -66,10 +66,27 @@ fn status_cn(status: Status, buy: bool) -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn allowed(c: &Connection, i: &Intent, sub: &Submission, t: i64) -> Result<bool> {
+    allowed_with_cfg(c, None, i, sub, t)
+}
+
+fn allowed_with_cfg(
+    c: &Connection,
+    cfg: Option<&Config>,
+    i: &Intent,
+    sub: &Submission,
+    t: i64,
+) -> Result<bool> {
+    // Verify execution lease ownership right before sending (C03/A03).
+    if let Some(lid) = sub.lease_id.as_deref()
+        && !db::verify_exec_lease(c, lid, t)?
+    {
+        return Ok(false);
+    }
     // The list in force when the order goes out. Every live start stores one.
     let listed = follow::has(c, &i.leader)?.unwrap_or(false);
-    Ok((sub.created..=sub.expires).contains(&t)
+    let base_ok = (sub.created..=sub.expires).contains(&t)
         && db::flag(c, "live")?
         && !db::flag(c, "reconcile_only")?
         && !db::flag(c, "emergency")?
@@ -78,7 +95,308 @@ fn allowed(c: &Connection, i: &Intent, sub: &Submission, t: i64) -> Result<bool>
         && db::flag(c, "wallet_ready")?
         // An exit only reduces a position the engine opened after an allowed account.
         && (listed || !sub.plan.buy)
-        && (!sub.plan.buy || !db::flag(c, "pause")?))
+        && (!sub.plan.buy || !db::flag(c, "pause")?);
+    if !base_ok {
+        return Ok(false);
+    }
+    if !sub.plan.buy {
+        return Ok(true);
+    }
+    // A03: Re-check live BUY safety invariants right before signing/sending so changes
+    // arriving during JWT auth or scheduling can never send a stale/oversized BUY.
+    if follow::is_muted(c, &i.leader)? {
+        return Ok(false);
+    }
+    let tgt = db::get::<crate::engine::Target>(c, &format!("target:{}:{}", i.market, i.leader))?
+        .unwrap_or_default();
+    if tgt.up >= crate::protocol::MIN_SHARES && tgt.down >= crate::protocol::MIN_SHARES {
+        return Ok(false);
+    }
+    if let Some(prev_t) = sub.target_qty_at_reserve
+        && tgt.get(i.dir) < prev_t
+    {
+        return Ok(false);
+    }
+    let if_key = orders::in_flight_buy_sell_key(&i.market, &i.leader, i.dir);
+    if db::get::<orders::InFlightBuySell>(c, &if_key)?.is_some() {
+        return Ok(false);
+    }
+    let recent_sell: bool = c
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM decisions WHERE market=?1 AND wallet=?2 AND side='SELL' AND outcome=?3 AND decided_ms>=?4)",
+        )?
+        .query_row(
+            params![i.market, i.leader, i.dir.to_string(), sub.created],
+            |r| r.get(0),
+        )?;
+    if recent_sell {
+        return Ok(false);
+    }
+    let live_risk = match cfg {
+        Some(c_cfg) => Some(crate::risk::Risk::load(c, c_cfg)?),
+        None => db::get::<crate::risk::Risk>(c, "risk")?,
+    };
+    if let Some(risk) = live_risk {
+        let rules = crate::risk::wallet_rules(c)?;
+        let rule = rules.get(&i.leader);
+        let eff_max_price = match cfg {
+            Some(c_cfg) => risk.effective_max_price_for(c_cfg, rule),
+            None => {
+                let g = risk.max_price.unwrap_or(ONE);
+                rule.and_then(|r| r.max_price).map_or(g, |w| w.min(g))
+            }
+        };
+        if sub.plan.price > eff_max_price {
+            return Ok(false);
+        }
+        let mut eff_max_order = risk.effective_max_order_for(rule);
+        if i.is_add && risk.add_max_order > ZERO {
+            eff_max_order = eff_max_order.min(risk.add_max_order);
+        }
+        if t < sub.market.start {
+            if !risk.allow_pre_round || (i.is_add && !risk.pre_round_allow_add) {
+                return Ok(false);
+            }
+            if risk.pre_round_max_order > ZERO {
+                eff_max_order = eff_max_order.min(risk.pre_round_max_order);
+            }
+        }
+        if sub.plan.maker > eff_max_order {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Synchronizes `exit_gap:{pk}` after ANY live SELL terminal/abort path (claim void, dispatch
+/// void, not_sent, unanswered, or poll) so a manual resume can never reopen or add on top of
+/// an unclosed sell shortfall (B09).
+fn sync_sell_exit_gap(
+    c: &Connection,
+    cfg: &Config,
+    current: &Intent,
+    status: Status,
+    expected_amount: Amount,
+    t: i64,
+    reason_override: Option<&str>,
+) -> Result<()> {
+    if current.side != Side::Sell {
+        return Ok(());
+    }
+    let pf_after = Portfolio::load(c, cfg, t)?;
+    let (pk, actual_qty) = pf_after
+        .find_open_for(&current.market, &current.leader)
+        .map(|(k, p)| (k, p.qty))
+        .unwrap_or_else(|| {
+            let k = pf_after
+                .find_key(&current.market, &current.leader)
+                .unwrap_or_else(|| current.market.clone());
+            (k, ZERO)
+        });
+    let ideal = db::get::<Amount>(c, &format!("ideal_goal:{pk}:{}", current.dir))?
+        .or(db::get::<Amount>(c, &format!("goal:{pk}:{}", current.dir))?)
+        .unwrap_or(ZERO);
+    let gkey = format!("exit_gap:{pk}");
+    let is_missed = missed_exit(status, current.requested, expected_amount);
+    let gap_dust = size_step(current.requested);
+    if actual_qty > ideal && (is_missed || actual_qty.saturating_sub(ideal).0 >= gap_dust) {
+        let target_after =
+            crate::engine::Engine::target_qty(c, &current.market, &current.leader, current.dir)?
+                .unwrap_or(ZERO);
+        let reason = reason_override.map(str::to_owned).unwrap_or_else(|| {
+            if is_missed {
+                "实盘跟卖未完全成交，存在余仓差额，请核对".to_owned()
+            } else {
+                "历史漏卖后仍有余仓差额，请核对".to_owned()
+            }
+        });
+        db::put(
+            c,
+            &gkey,
+            &crate::engine::ExitGap {
+                market: current.market.clone(),
+                leader: current.leader.clone(),
+                dir: current.dir,
+                actual_qty,
+                ideal_qty: ideal,
+                gap_qty: actual_qty.minus(ideal)?,
+                target_before: ZERO,
+                target_after,
+                reason,
+                fill_id: current.source.clone(),
+                time: t,
+            },
+        )?;
+    } else {
+        c.execute("DELETE FROM kv WHERE key=?", [gkey])?;
+    }
+    Ok(())
+}
+
+/// Checks whether a chain receipt's fee violates the market's fee schedule or `intent.fee_hold`
+/// (B13). Returns `Some((reason, blocks_reconcile))` where `blocks_reconcile == true` means
+/// `orders::reconcile` would reject or corrupt the ledger (`fee >= qty` on Legacy BUY or
+/// `fee >= cash` on SELL / Predict v2 BUY).
+fn abnormal_fee_check(
+    m: &Market,
+    plan: &Plan,
+    current: &Intent,
+    r: &Receipt,
+) -> Result<Option<(String, bool)>> {
+    if r.qty == ZERO || r.fee_asset == ZERO {
+        return Ok(None);
+    }
+    let slack = Amount(1_000_000_000_000);
+    if current.side == Side::Buy && current.fee_in_cash {
+        let max_v2 = crate::protocol::predict_max_fee(m, plan.maker, plan.taker)?
+            .max(current.fee_hold)
+            .plus(slack)?;
+        if r.fee_asset >= r.cash {
+            return Ok(Some((
+                format!(
+                    "Predict v2 买入异常手续费：实扣 {} U >= 成交本金 {} U（最大预占 {} U）",
+                    short(r.fee_asset),
+                    short(r.cash),
+                    short(max_v2)
+                ),
+                true,
+            )));
+        }
+        if r.fee_asset > max_v2 {
+            return Ok(Some((
+                format!(
+                    "Predict v2 买入异常手续费：实扣 {} U 超过最大允许上限 {} U",
+                    short(r.fee_asset),
+                    short(max_v2)
+                ),
+                false,
+            )));
+        }
+    } else if current.side == Side::Buy {
+        let max_shares = r
+            .qty
+            .ceil_ratio(Amount(u128::from(m.fee_rate_bps)), Amount(10_000))?
+            .plus(slack)?;
+        if r.fee_asset >= r.qty {
+            return Ok(Some((
+                format!(
+                    "Legacy 买入异常手续费：扣费份额 {} >= 成交份额 {}",
+                    short(r.fee_asset),
+                    short(r.qty)
+                ),
+                true,
+            )));
+        }
+        if r.fee_asset > max_shares {
+            return Ok(Some((
+                format!(
+                    "Legacy 买入异常手续费：扣费份额 {} 超过费率上限 {}（{} bps）",
+                    short(r.fee_asset),
+                    short(max_shares),
+                    m.fee_rate_bps
+                ),
+                false,
+            )));
+        }
+    } else {
+        let max_sell_fee = if m.protocol == Protocol::Predict {
+            crate::protocol::predict_max_fee(m, r.cash, r.qty)?.plus(slack)?
+        } else {
+            r.cash
+                .ceil_ratio(Amount(u128::from(m.fee_rate_bps)), Amount(10_000))?
+                .max(
+                    r.qty
+                        .ceil_ratio(Amount(u128::from(m.fee_rate_bps)), Amount(10_000))?,
+                )
+                .plus(slack)?
+        };
+        if r.fee_asset >= r.cash {
+            return Ok(Some((
+                format!(
+                    "卖出异常手续费：扣费 {} U >= 成交额 {} U",
+                    short(r.fee_asset),
+                    short(r.cash)
+                ),
+                true,
+            )));
+        }
+        if r.fee_asset > max_sell_fee {
+            return Ok(Some((
+                format!(
+                    "卖出异常手续费：扣费 {} U 超过费率上限 {} U（{} bps）",
+                    short(r.fee_asset),
+                    short(max_sell_fee),
+                    m.fee_rate_bps
+                ),
+                false,
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// Persists market lock, global pause, audit row, and operator alert for an abnormal fee
+/// inside the caller's committed SQLite transaction so the alert is never rolled back (B13).
+/// Returns `true` if `orders::reconcile` must be bypassed (intent marked `Status::Unknown`).
+#[allow(clippy::too_many_arguments)]
+fn record_abnormal_fee_if_any(
+    c: &Connection,
+    cfg: &Config,
+    m: &Market,
+    plan: &Plan,
+    current: &Intent,
+    hash: &str,
+    r: &Receipt,
+    t: i64,
+) -> Result<bool> {
+    let Some((why, blocks_reconcile)) = abnormal_fee_check(m, plan, current, r)? else {
+        return Ok(false);
+    };
+    let detail = format!(
+        "市场 {} · 订单 {hash} · {}{}\n{why}",
+        current.market,
+        current.side.cn(),
+        current.dir.cn()
+    );
+    db::lock_with(c, &current.market, "订单手续费异常，需先核对", &why)?;
+    db::pause(c, &format!("abnormal_fee:{hash}"), &detail)?;
+    db::audit(
+        c,
+        "abnormal_fee",
+        serde_json::json!({
+            "market": current.market,
+            "hash": hash,
+            "side": format!("{:?}", current.side),
+            "fee_in_cash": current.fee_in_cash,
+            "fee_hold": current.fee_hold,
+            "fee_asset": r.fee_asset,
+            "qty": r.qty,
+            "cash": r.cash,
+            "blocks_reconcile": blocks_reconcile,
+            "reason": why,
+        }),
+    )?;
+    db::emit(
+        c,
+        &format!("abnormal_fee:{hash}:{}", r.fee_asset.0),
+        "异常手续费告警",
+        t,
+        &detail,
+    )?;
+    if blocks_reconcile {
+        orders::reconcile(c, cfg, hash, Status::Unknown, current.filled.clone(), t)?;
+        Intent::update_lifecycle(
+            c,
+            hash,
+            None,
+            Some("ABNORMAL_FEE".into()),
+            Some(why),
+            Some("RECONCILE".into()),
+        )?;
+        db::put(c, "funds_ready", &false)?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn funds_ok_for(
@@ -189,10 +507,19 @@ fn claim_all_and_voided(
         let send = sub.attempted.is_none();
         if send
             && (intent.status != Status::Pending
-                || !allowed(c, &intent, &sub, time)?
+                || !allowed_with_cfg(c, Some(cfg), &intent, &sub, time)?
                 || !funds_ok_for(c, cfg, &intent, &sub, time)?)
         {
             orders::reconcile(c, cfg, &hash, Status::Cancelled, Receipt::default(), time)?;
+            sync_sell_exit_gap(
+                c,
+                cfg,
+                &intent,
+                Status::Cancelled,
+                p.amount,
+                time,
+                Some("实盘跟卖提交前作废，存在未平余仓，请核对"),
+            )?;
             Intent::update_meta(c, &hash, Some("VOID_BEFORE_SEND".into()), None, None, None)?;
             Intent::update_lifecycle(
                 c,
@@ -604,6 +931,9 @@ impl Exchange {
     }
     async fn dispatch(&self, net: &Network, j: &Job) -> Result<()> {
         ensure!(j.send, "无发送资格");
+        if self.reconcile_only {
+            return Ok(());
+        }
         // Authentication can involve two network round trips. Recheck controls, book,
         // market terms and the durable reservation *after* authentication and before signing.
         let session = self.api.jwt().await;
@@ -611,6 +941,7 @@ impl Exchange {
         let hash = j.hash.clone();
         let sub = j.submission.clone();
         let cfg = net.cfg.clone();
+        let lease_id = self.lease_id.clone();
         let (transmit, voided) = net
             .db
             .urgent(move |c| {
@@ -620,11 +951,25 @@ impl Exchange {
                 if intent.status != Status::Pending || db::get::<i64>(c, &key)?.is_some() {
                     return Ok((false, false));
                 }
+                let lease_ok = match lease_id.as_deref() {
+                    Some(lid) => db::verify_exec_lease(c, lid, t)?,
+                    None => true,
+                };
                 if !fresh
-                    || !allowed(c, &intent, &sub, t)?
+                    || !lease_ok
+                    || !allowed_with_cfg(c, Some(&cfg), &intent, &sub, t)?
                     || !funds_ok_for(c, &cfg, &intent, &sub, t)?
                 {
                     orders::reconcile(c, &cfg, &hash, Status::Cancelled, Receipt::default(), t)?;
+                    sync_sell_exit_gap(
+                        c,
+                        &cfg,
+                        &intent,
+                        Status::Cancelled,
+                        sub.plan.amount,
+                        t,
+                        Some("实盘跟卖签名前保护检查未通过，存在未平余仓，请核对"),
+                    )?;
                     Intent::update_meta(
                         c,
                         &hash,
@@ -736,6 +1081,15 @@ impl Exchange {
                 if i.status == Status::Pending {
                     let t = now();
                     orders::reconcile(c, &cfg, &key, Status::Cancelled, Receipt::default(), t)?;
+                    sync_sell_exit_gap(
+                        c,
+                        &cfg,
+                        &i,
+                        Status::Cancelled,
+                        i.expected.qty,
+                        t,
+                        Some("实盘跟卖订单未发出，存在未平余仓，请核对"),
+                    )?;
                     Intent::update_meta(
                         c,
                         &key,
@@ -794,6 +1148,7 @@ impl Exchange {
         let hash = job.hash.clone();
         let expiration = job.submission.plan.expiration;
         let expected = job.submission.plan.clone();
+        let market_for_fee = job.submission.market.clone();
         let attempted_at = job.submission.attempted.unwrap_or(job.submission.created);
         let least = if expected.buy {
             expected.taker
@@ -825,6 +1180,18 @@ impl Exchange {
                     Status::PartialCancelled
                 };
                 let t = now();
+                if record_abnormal_fee_if_any(
+                    c,
+                    &cfg,
+                    &market_for_fee,
+                    &expected,
+                    &current,
+                    &hash,
+                    &r,
+                    t,
+                )? {
+                    return Ok(false);
+                }
                 orders::reconcile(c, &cfg, &hash, final_status, r.clone(), t)?;
                 Intent::update_meta(
                     c,
@@ -845,6 +1212,7 @@ impl Exchange {
                     )?;
                 }
                 db::put(c, "funds_ready", &false)?;
+                sync_sell_exit_gap(c, &cfg, &current, final_status, expected.amount, t, None)?;
                 if current.side == Side::Sell
                     && missed_exit(final_status, current.requested, expected.amount)
                 {
@@ -916,17 +1284,30 @@ impl Exchange {
         let attempted = job.submission.attempted.context("未调度订单")?;
         let mut cancel_err = None;
         let mut cancel_requested_now = job.submission.cancel_requested;
-        if state == "OPEN"
+        if !self.reconcile_only
+            && state == "OPEN"
             && !cancel_requested_now
             && rests(attempted, job.submission.locked_until, now())
         {
             // A resting MARKET is unexpected even while running. Never cancel unrelated orders.
             // Pause opening before attempting cancel, and only record cancel_requested once the
             // venue confirms `Removed` or `Noop` (`Pending`/`Rejected` must be retried).
+            // Never mutate/cancel in `--reconcile-only` mode or after losing `exec_lease` (C03).
             let key = format!("job:{hash}");
+            let lease_id = self.lease_id.clone();
             let need_cancel = net
                 .db
                 .atomic(move |c| {
+                    if db::flag(c, "reconcile_only")? {
+                        return Ok(false);
+                    }
+                    if let Some(lid) = lease_id.as_deref()
+                        && !db::verify_exec_lease(c, lid, now())?
+                    {
+                        return Err(anyhow::Error::new(db::ExecLeaseLost(format!(
+                            "执行租约已失效，禁止执行撤单（instance={lid}）"
+                        ))));
+                    }
                     let sub = db::get::<Submission>(c, &key)?.context("无原始意图")?;
                     if sub.cancel_requested {
                         return Ok(false);
@@ -1041,6 +1422,7 @@ impl Exchange {
             None
         };
         let expected = job.submission.plan.clone();
+        let market_for_fee = job.submission.market.clone();
         // `Market.valid_until` is intentionally skipped on serialization; use the live cached
         // market terms (and verify unchanged terms) so a paused/mutated market can never re-quote.
         let market_for_rq = {
@@ -1062,6 +1444,18 @@ impl Exchange {
             let current=Intent::by_hash(c,&hash)?.context("订单丢失")?;
             let status=if current.status==Status::Unknown && result==Status::Pending{Status::Unknown}else{result};
             if status==current.status && r==current.filled{return Ok((false,false))}
+            if record_abnormal_fee_if_any(
+                c,
+                &cfg,
+                &market_for_fee,
+                &expected,
+                &current,
+                &hash,
+                &r,
+                t,
+            )? {
+                return Ok((false, false));
+            }
             let delta=orders::reconcile(c,&cfg,&hash,status,r.clone(),t)?;
             if !matches!(status,Status::Pending|Status::Unknown){
                 let sent = db::get::<i64>(c, &format!("transmit:{hash}"))?.unwrap_or(attempted);
@@ -1079,53 +1473,8 @@ impl Exchange {
                 )?;
                 db::put(c,"funds_ready",&false)?;
                 if current.side == Side::Sell {
-                    let pf_after = Portfolio::load(c, &cfg, t)?;
-                    let (pk, actual_qty) = pf_after
-                        .find_open_for(&current.market, &current.leader)
-                        .map(|(k, p)| (k, p.qty))
-                        .unwrap_or_else(|| {
-                            let k = pf_after
-                                .find_key(&current.market, &current.leader)
-                                .unwrap_or_else(|| current.market.clone());
-                            (k, ZERO)
-                        });
-                    let ideal = db::get::<Amount>(c, &format!("ideal_goal:{pk}:{}", current.dir))?
-                        .or(db::get::<Amount>(c, &format!("goal:{pk}:{}", current.dir))?)
-                        .unwrap_or(ZERO);
-                    let gkey = format!("exit_gap:{pk}");
-                    let is_missed = missed_exit(status, current.requested, expected.amount);
-                    let gap_dust = size_step(current.requested);
-                    if actual_qty > ideal
-                        && (is_missed || actual_qty.saturating_sub(ideal).0 >= gap_dust)
-                    {
-                        let target_after =
-                            crate::engine::Engine::target_qty(c, &current.market, &current.leader, current.dir)?
-                                .unwrap_or(ZERO);
-                        db::put(
-                            c,
-                            &gkey,
-                            &crate::engine::ExitGap {
-                                market: current.market.clone(),
-                                leader: current.leader.clone(),
-                                dir: current.dir,
-                                actual_qty,
-                                ideal_qty: ideal,
-                                gap_qty: actual_qty.minus(ideal)?,
-                                target_before: ZERO,
-                                target_after,
-                                reason: if is_missed {
-                                    "实盘跟卖未完全成交，存在余仓差额，请核对".to_owned()
-                                } else {
-                                    "历史漏卖后仍有余仓差额，请核对".to_owned()
-                                },
-                                fill_id: current.source.clone(),
-                                time: t,
-                            },
-                        )?;
-                    } else {
-                        c.execute("DELETE FROM kv WHERE key=?", [gkey])?;
-                    }
-                    if is_missed {
+                    sync_sell_exit_gap(c, &cfg, &current, status, expected.amount, t, None)?;
+                    if missed_exit(status, current.requested, expected.amount) {
                         db::pause(c,&format!("dust:{hash}"),"退出没有全部成交，已暂停开仓，请核对剩余持仓")?;
                     }
                 }

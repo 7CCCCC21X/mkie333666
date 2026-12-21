@@ -108,9 +108,11 @@ fn signer(wallet: &str) -> Result<Signer> {
     let path = env::var_os("EXECUTION_KEY_FILE").context("仅支持本地受保护的执行密钥文件")?;
     Signer::load(&PathBuf::from(path), wallet, smart)
 }
+pub use preflight::PreflightContext;
+
 /// `live-check`: what the resident process checks before trading, once, as a report.
 pub async fn check(cfg: &Config, w: &Watchlist, wallet: &str) -> Result<serde_json::Value> {
-    check_with(cfg, w, wallet, false).await
+    check_with_context(cfg, w, wallet, PreflightContext::default()).await
 }
 pub async fn check_with(
     cfg: &Config,
@@ -118,12 +120,29 @@ pub async fn check_with(
     wallet: &str,
     has_open_positions: bool,
 ) -> Result<serde_json::Value> {
+    check_with_context(
+        cfg,
+        w,
+        wallet,
+        PreflightContext {
+            has_open_positions,
+            ..Default::default()
+        },
+    )
+    .await
+}
+pub async fn check_with_context(
+    cfg: &Config,
+    w: &Watchlist,
+    wallet: &str,
+    ctx: PreflightContext,
+) -> Result<serde_json::Value> {
     let signer = signer(wallet)?;
     ensure!(
         !w.seeds().contains(&signer.owner),
         "不能使用目标账号作为签名者"
     );
-    preflight::check_with(cfg, signer, has_open_positions).await
+    preflight::check_with_context(cfg, signer, ctx).await
 }
 pub fn configure(c: &mut Config, w: &Watchlist) -> Result<String> {
     ensure!(
@@ -193,12 +212,23 @@ struct Submission {
     /// Original signal context for bounded safe re-quote when a primary BUY ends strictly zero-fill EXPIRED/CANCELLED.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     requote: Option<RequoteContext>,
+    /// Execution lease owner ID at reservation time; re-verified before signing/sending (C03/A03).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lease_id: Option<String>,
+    /// Target wallet's net shares in `(market, leader, dir)` at reservation time so pre-send
+    /// recheck can abort BUY if the target sold or went flat while awaiting JWT/submit (A03).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_qty_at_reserve: Option<Amount>,
 }
 pub(crate) struct Exchange {
     api: Venue,
     wake: Notify,
     /// Asks the wallet check to run now, after an order has settled.
     recheck: Notify,
+    /// Execution lease owner ID for pre-send / pre-cancel verification (C03).
+    lease_id: Option<String>,
+    /// True in `--reconcile-only` mode: skips all order submission AND `cancel_owned` mutations (C03).
+    reconcile_only: bool,
 }
 impl Exchange {
     /// This runs in the same SQLite transaction as consuming the signal.
@@ -215,7 +245,13 @@ impl Exchange {
         let Some(state) = db::get::<State>(c, &format!("funds:{}", i.market))? else {
             return Ok(false);
         };
-        let can_act = db::flag(c, "live")?
+        let lease_ok = match self.lease_id.as_deref() {
+            Some(lid) => db::verify_exec_lease(c, lid, ob.now)?,
+            None => true,
+        };
+        let can_act = !self.reconcile_only
+            && lease_ok
+            && db::flag(c, "live")?
             && !db::flag(c, "reconcile_only")?
             && db::flag(c, "wallet_ready")?
             && !db::flag(c, "reorg")?
@@ -289,9 +325,21 @@ impl Exchange {
             {
                 return Ok(false);
             }
-            // Enforce per-wallet max_market and daily_loss caps with the exact same `max_fee` hold (R07/Q06).
+            // Enforce per-wallet max_market, max_open_cost, and daily_loss caps with the exact
+            // same `max_fee` hold so Predict v2 fee reserves can never push exposure over cap (A09/R07).
             let rules = crate::risk::wallet_rules(c)?;
             if let Some(rule) = rules.get(&i.leader) {
+                let mut cached_pending_w: Option<Amount> = None;
+                let mut get_pending_w = || -> Result<Amount> {
+                    if let Some(v) = cached_pending_w {
+                        return Ok(v);
+                    }
+                    let (_, _, pending_by_wallet) = crate::orders::pending_buy_exposure_all(c)?;
+                    let v = pending_by_wallet.get(&i.leader).copied().unwrap_or(ZERO);
+                    cached_pending_w = Some(v);
+                    Ok(v)
+                };
+                let reserved_cost = required_cash.max(i.requested.plus(max_fee)?);
                 if let Some(cap) = rule.max_market {
                     let spent = portfolio
                         .position_for(c, &i.market, &i.leader)?
@@ -299,7 +347,18 @@ impl Exchange {
                     let pending_mw = crate::orders::pending_buy_exposure_for_market_wallet(
                         c, &i.market, &i.leader,
                     )?;
-                    if spent.plus(pending_mw)?.plus(required_cash)? > cap {
+                    if spent.plus(pending_mw)?.plus(reserved_cost)? > cap {
+                        return Ok(false);
+                    }
+                }
+                if let Some(cap) = rule.max_open_cost {
+                    let open_basis = portfolio
+                        .positions
+                        .values()
+                        .filter(|p| p.qty >= crate::protocol::MIN_SHARES && p.leader == i.leader)
+                        .try_fold(ZERO, |acc, p| acc.plus(p.basis))?;
+                    let pending_w = get_pending_w()?;
+                    if open_basis.plus(pending_w)?.plus(reserved_cost)? > cap {
                         return Ok(false);
                     }
                 }
@@ -310,15 +369,21 @@ impl Exchange {
                         .get(&i.leader)
                         .copied()
                         .unwrap_or(ZERO);
-                    let (_, _, pending_by_wallet) = crate::orders::pending_buy_exposure_all(c)?;
-                    let pending_w = pending_by_wallet.get(&i.leader).copied().unwrap_or(ZERO);
+                    let pending_w = get_pending_w()?;
+                    let today_day = crate::units::beijing_day(ob.now);
                     let wallet_open_risk = portfolio
                         .positions
-                        .values()
-                        .filter(|p| p.qty >= crate::protocol::MIN_SHARES && p.leader == i.leader)
-                        .try_fold(ZERO, |acc, p| acc.plus(p.worst_round_loss()))?
+                        .iter()
+                        .filter(|(_, p)| {
+                            p.qty >= crate::protocol::MIN_SHARES && p.leader == i.leader
+                        })
+                        .try_fold(ZERO, |acc, (pk, p)| {
+                            acc.plus(crate::orders::wallet_open_risk_for_day(
+                                c, pk, p, today_day,
+                            )?)
+                        })?
                         .plus(pending_w)?;
-                    if today_loss.plus(wallet_open_risk)?.plus(required_cash)? > cap {
+                    if today_loss.plus(wallet_open_risk)?.plus(reserved_cost)? > cap {
                         return Ok(false);
                     }
                 }
@@ -380,6 +445,15 @@ impl Exchange {
         if !i.reserve(c)? {
             return Ok(false);
         }
+        let target_qty_at_reserve = if plan.buy {
+            Some(
+                db::get::<crate::engine::Target>(c, &format!("target:{}:{}", i.market, i.leader))?
+                    .unwrap_or_default()
+                    .get(i.dir),
+            )
+        } else {
+            None
+        };
         let requote = (plan.buy && i.requote_attempt == 0).then(|| RequoteContext {
             fill: ob.fill.clone(),
             total_cash: i.target_cash.unwrap_or(ob.fill.cash),
@@ -397,6 +471,8 @@ impl Exchange {
             cancel_requested: false,
             locked_until: None,
             requote,
+            lease_id: self.lease_id.clone(),
+            target_qty_at_reserve,
         };
         db::put(c, &format!("job:{}", i.hash), &job)?;
         self.wake.notify_one();
@@ -496,6 +572,14 @@ impl Exchange {
 
 impl Network {
     pub fn attach_exchange(&mut self, wallet: &str) -> Result<()> {
+        self.attach_exchange_with_lease(wallet, None, false)
+    }
+    pub fn attach_exchange_with_lease(
+        &mut self,
+        wallet: &str,
+        lease_id: Option<String>,
+        reconcile_only: bool,
+    ) -> Result<()> {
         ensure!(
             self.http.has_api() && !self.watch.live_allowlist.is_empty(),
             "未配置认证或实盘白名单"
@@ -512,6 +596,8 @@ impl Network {
             api: Venue::new(signer)?,
             wake: Notify::new(),
             recheck: Notify::new(),
+            lease_id,
+            reconcile_only,
         });
         self.engine = Arc::new(Engine::execution(&self.cfg, &self.watch, exchange));
         Ok(())

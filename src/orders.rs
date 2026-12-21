@@ -138,12 +138,20 @@ pub fn quantize_5sig(qty: Amount) -> Amount {
 }
 
 /// Normalizes cumulative fill updates for one order hash into exact non-overlapping deltas
-/// and tracks proportional copy shares using floor-of-cumulative arithmetic so repeated or
-/// multi-chunk fills (`30, 30, 80, 100` @ `10%` -> exact `10`) never double-count or drift.
+/// and tracks proportional copy shares using segmented floor-of-cumulative arithmetic so
+/// constant-ratio multi-chunk fills (`30, 30, 80, 100` @ `10%` -> exact `10`) never drift,
+/// while a mid-order ratio edit anchors a new segment and NEVER retroactively recalculates
+/// earlier historical fills (A05).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OrderFillTracker {
     pub cumulative_source: Amount,
     pub cumulative_copied: Amount,
+    #[serde(default, skip_serializing_if = "is_zero_amount")]
+    pub segment_ratio: Amount,
+    #[serde(default, skip_serializing_if = "is_zero_amount")]
+    pub segment_base_source: Amount,
+    #[serde(default, skip_serializing_if = "is_zero_amount")]
+    pub segment_base_copied: Amount,
 }
 impl OrderFillTracker {
     /// Applies a cumulative source quantity report and returns `(delta_source, delta_copy)`.
@@ -156,8 +164,21 @@ impl OrderFillTracker {
         if cumulative <= self.cumulative_source {
             return Ok((ZERO, ZERO));
         }
+        if self.cumulative_source == ZERO {
+            self.segment_ratio = ratio;
+            self.segment_base_source = ZERO;
+            self.segment_base_copied = ZERO;
+        } else if self.segment_ratio != ratio {
+            // Ratio changed mid-order (or legacy pre-segment row): lock prior fills into
+            // the closed segment so only the new delta uses `ratio`.
+            self.segment_base_source = self.cumulative_source;
+            self.segment_base_copied = self.cumulative_copied;
+            self.segment_ratio = ratio;
+        }
         let delta_source = cumulative.minus(self.cumulative_source)?;
-        let target_copy = cumulative.cost(ratio)?;
+        let seg_source = cumulative.minus(self.segment_base_source)?;
+        let seg_target_copy = seg_source.cost(ratio)?;
+        let target_copy = self.segment_base_copied.plus(seg_target_copy)?;
         let delta_copy = target_copy.saturating_sub(self.cumulative_copied);
         let next_copied = self.cumulative_copied.plus(delta_copy)?;
         self.cumulative_source = cumulative;
@@ -403,6 +424,163 @@ impl Position {
         let cost_i = i128::try_from(sold_cost.0).unwrap_or(i128::MAX);
         proc_i.saturating_sub(cost_i)
     }
+}
+
+/// Per-position Beijing-day partial sell ledger (`kv["partial_sell_day:{pk}"]`) so cross-midnight
+/// partial sells attribute realized PnL & daily-loss risk to the exact sell day (B10).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PartialSellLedger {
+    pub opens: u32,
+    /// Map of `beijing_day(sell_time_ms) -> (sold_cost, net_proceeds)`.
+    #[serde(default)]
+    pub by_day: BTreeMap<i64, (Amount, Amount)>,
+}
+
+fn partial_sell_key(pk: &str) -> String {
+    format!("partial_sell_day:{pk}")
+}
+
+fn record_partial_sell_day(
+    c: &Connection,
+    pk: &str,
+    opens: u32,
+    day: i64,
+    sold_cost: Amount,
+    net_proceeds: Amount,
+) -> Result<()> {
+    let key = partial_sell_key(pk);
+    let mut ledger = db::get::<PartialSellLedger>(c, &key)?.unwrap_or_default();
+    if ledger.opens != opens {
+        ledger = PartialSellLedger {
+            opens,
+            by_day: BTreeMap::new(),
+        };
+    }
+    let entry = ledger.by_day.entry(day).or_insert((ZERO, ZERO));
+    entry.0 = entry.0.plus(sold_cost)?;
+    entry.1 = entry.1.plus(net_proceeds)?;
+    db::put(c, &key, &ledger)
+}
+
+/// Returns today's partial-sell realized PnL (signed wei) for an open position on Beijing `day` (B10).
+/// Falls back to `Position::partial_realized_wei()` only on legacy/synthetic rows lacking
+/// `partial_sell_day:{pk}` when `last_buy_ms == 0 || beijing_day(last_buy_ms) == day`.
+pub fn partial_realized_for_day_wei(
+    c: &Connection,
+    pk: &str,
+    pos: &Position,
+    day: i64,
+) -> Result<i128> {
+    if pos.qty == ZERO {
+        return Ok(0);
+    }
+    if let Some(ledger) = db::get::<PartialSellLedger>(c, &partial_sell_key(pk))?
+        && ledger.opens == pos.opens
+    {
+        let Some(&(sold_cost, net_proc)) = ledger.by_day.get(&day) else {
+            return Ok(0);
+        };
+        let proc_i = i128::try_from(net_proc.0).unwrap_or(i128::MAX);
+        let cost_i = i128::try_from(sold_cost.0).unwrap_or(i128::MAX);
+        return Ok(proc_i.saturating_sub(cost_i));
+    }
+    if pos.last_buy_ms == 0 || beijing_day(pos.last_buy_ms) == day {
+        Ok(pos.partial_realized_wei())
+    } else {
+        Ok(0)
+    }
+}
+
+/// Day-aware open worst-case round risk for a wallet's open position on Beijing `day` (B10):
+/// includes remaining `pos.basis` PLUS today's partial-sell net loss (or minus today's partial-sell
+/// profit), without letting yesterday's partial sells bleed into or offset today's risk cap.
+pub fn wallet_open_risk_for_day(
+    c: &Connection,
+    pk: &str,
+    pos: &Position,
+    day: i64,
+) -> Result<Amount> {
+    if pos.qty < MIN_SHARES {
+        return Ok(ZERO);
+    }
+    if let Some(ledger) = db::get::<PartialSellLedger>(c, &partial_sell_key(pk))?
+        && ledger.opens == pos.opens
+    {
+        let (today_sold_cost, today_net_proc) =
+            ledger.by_day.get(&day).copied().unwrap_or((ZERO, ZERO));
+        let today_risk = pos
+            .basis
+            .plus(today_sold_cost)?
+            .saturating_sub(today_net_proc);
+        // Prior-day partial profits can never reduce today's open risk below `today_risk`,
+        // while any unbooked prior-day open-round loss stays conservatively reflected until close.
+        return Ok(today_risk.max(pos.worst_round_loss()));
+    }
+    Ok(pos.worst_round_loss())
+}
+
+/// Marker written when a target wallet sells (or goes flat) while our BUY order on
+/// `(market, wallet, dir)` is still `PENDING`/`UNKNOWN` (A01). Consumed when the BUY later fills
+/// so `goal`/`ideal_goal`/`exit_gap` immediately reflect the target's post-sell balance.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InFlightBuySell {
+    pub target_before: Amount,
+    pub target_after: Amount,
+    pub fill_id: String,
+    pub time: i64,
+}
+
+pub fn in_flight_buy_sell_key(market: &str, wallet: &str, dir: Direction) -> String {
+    format!("in_flight_buy_sell:{market}:{wallet}:{dir}")
+}
+
+/// Per-market global-streak accumulator (`kv["market_round:{market}"]`) so multiple Independent
+/// wallets in the same market contribute at most ONCE to `StreakState.global_losses` using the
+/// market's combined net PnL (B04).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+struct MarketRoundAcc {
+    cost: Amount,
+    credit: Amount,
+    global_counted: bool,
+}
+
+/// Order-independent daily global PnL tracker (`kv["portfolio_day_pnl"]`) so winning then losing
+/// vs losing then winning inside the same Beijing day produce identical `Portfolio.loss` (B10).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+struct DayNetPnl {
+    day: i64,
+    net_wei: i128,
+}
+
+fn realize_global_day_loss(
+    c: &Connection,
+    p: &mut Portfolio,
+    cost: Amount,
+    credit: Amount,
+    credit_cash: bool,
+) -> Result<()> {
+    if credit_cash {
+        p.cash = p.cash.plus(credit)?;
+    }
+    let mut rec = db::get::<DayNetPnl>(c, "portfolio_day_pnl")?.unwrap_or(DayNetPnl {
+        day: p.day,
+        net_wei: -(i128::try_from(p.loss.0).unwrap_or(i128::MAX)),
+    });
+    if rec.day != p.day {
+        rec = DayNetPnl {
+            day: p.day,
+            net_wei: -(i128::try_from(p.loss.0).unwrap_or(i128::MAX)),
+        };
+    }
+    let c_i = i128::try_from(cost.0).unwrap_or(i128::MAX);
+    let r_i = i128::try_from(credit.0).unwrap_or(i128::MAX);
+    rec.net_wei = rec.net_wei.saturating_add(r_i).saturating_sub(c_i);
+    p.loss = if rec.net_wei < 0 {
+        Amount(rec.net_wei.unsigned_abs())
+    } else {
+        ZERO
+    };
+    db::put(c, "portfolio_day_pnl", &rec)
 }
 
 /// Allocates a strictly monotonic per-market intent attempt sequence inside the current write
@@ -660,6 +838,24 @@ pub fn live_unredeemed(c: &Connection, current_cash: Amount) -> Result<Amount> {
     Ok(total.saturating_sub(matched))
 }
 
+/// Structured metadata for a pending winning-share redemption lot (`kv["unredeemed_lot_meta"]`)
+/// so live wallet checks can verify on-chain ERC-1155 token burn before retiring a lot (B12).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnredeemedLot {
+    pub market: String,
+    pub token_contract: String,
+    pub token_id: String,
+    pub qty: Amount,
+}
+
+pub fn read_unredeemed_lot_meta(c: &Connection) -> Result<Vec<UnredeemedLot>> {
+    Ok(db::get::<Vec<UnredeemedLot>>(c, "unredeemed_lot_meta")?.unwrap_or_default())
+}
+
+pub fn write_unredeemed_lot_meta(c: &Connection, meta: &[UnredeemedLot]) -> Result<()> {
+    db::put(c, "unredeemed_lot_meta", meta)
+}
+
 /// Folds verified settled redemption lots into `unredeemed_pending` and advances `live_cash_baseline`
 /// by the exact matched redemption portion, preserving pending redemptions across external deposits.
 pub fn reconcile_unredeemed(
@@ -667,34 +863,83 @@ pub fn reconcile_unredeemed(
     current_cash: Amount,
     has_open_positions: bool,
 ) -> Result<()> {
+    let empty = std::collections::BTreeSet::new();
+    reconcile_unredeemed_checked(c, current_cash, has_open_positions, &empty)
+}
+
+/// Like [`reconcile_unredeemed`], additionally disqualifying any lot whose winning outcome
+/// shares are confirmed still unburned on-chain (`unburned_markets`) so an exact-amount external
+/// deposit can never falsely retire a pending redemption lot (B12).
+pub fn reconcile_unredeemed_checked(
+    c: &Connection,
+    current_cash: Amount,
+    has_open_positions: bool,
+    unburned_markets: &std::collections::BTreeSet<String>,
+) -> Result<()> {
     let now_i = i128::try_from(current_cash.0).unwrap_or(i128::MAX);
     let lots = read_unredeemed_lots(c)?;
+    let meta = read_unredeemed_lot_meta(c)?;
     if !lots.is_empty() {
-        let baseline = read_baseline(c)?.unwrap_or(now_i);
-        let gained = Amount(now_i.saturating_sub(baseline).max(0) as u128);
-        let (mut matched, mut remaining) = match_redemption_lots(&lots, gained);
-        let mut exact_cum = matched > ZERO;
-        if matched == ZERO
-            && let Some(prev_s) = db::get::<String>(c, "unredeemed_last_cash")?
-            && let Ok(prev_i) = prev_s.parse::<i128>()
-            && now_i > prev_i
-        {
-            let step_gain = Amount((now_i - prev_i) as u128);
-            let (m2, r2) = match_redemption_lots(&lots, step_gain);
-            if m2 > ZERO {
-                matched = m2;
-                remaining = r2;
-                exact_cum = false;
+        let mut locked_lots: Vec<Amount> = Vec::new();
+        let mut locked_meta: Vec<UnredeemedLot> = Vec::new();
+        let mut eligible_lots: Vec<Amount> = Vec::new();
+        let mut eligible_meta: Vec<UnredeemedLot> = Vec::new();
+        if meta.len() == lots.len() {
+            for (amt, m) in lots.iter().copied().zip(meta.into_iter()) {
+                if unburned_markets.contains(&m.market) {
+                    locked_lots.push(amt);
+                    locked_meta.push(m);
+                } else {
+                    eligible_lots.push(amt);
+                    eligible_meta.push(m);
+                }
             }
+        } else {
+            // Legacy DB without parallel metadata: treat every lot as eligible (backward compatible),
+            // except when all markets in meta are unburned and cover the same count.
+            eligible_lots = lots.clone();
+            eligible_meta = meta;
         }
-        if matched > ZERO {
-            let next_base = if remaining.is_empty() && !has_open_positions && exact_cum {
-                now_i
-            } else {
-                baseline.saturating_add(i128::try_from(matched.0).unwrap_or(i128::MAX))
-            };
-            write_unredeemed_lots(c, &remaining)?;
-            write_baseline(c, next_base)?;
+        if !eligible_lots.is_empty() {
+            let baseline = read_baseline(c)?.unwrap_or(now_i);
+            let gained = Amount(now_i.saturating_sub(baseline).max(0) as u128);
+            let (mut matched, mut remaining_eligible) =
+                match_redemption_lots(&eligible_lots, gained);
+            let mut exact_cum = matched > ZERO;
+            if matched == ZERO
+                && let Some(prev_s) = db::get::<String>(c, "unredeemed_last_cash")?
+                && let Ok(prev_i) = prev_s.parse::<i128>()
+                && now_i > prev_i
+            {
+                let step_gain = Amount((now_i - prev_i) as u128);
+                let (m2, r2) = match_redemption_lots(&eligible_lots, step_gain);
+                if m2 > ZERO {
+                    matched = m2;
+                    remaining_eligible = r2;
+                    exact_cum = false;
+                }
+            }
+            if matched > ZERO {
+                // Prune matched entries from `eligible_meta` in exact multiset correspondence.
+                let mut rem_counts: Vec<Amount> = remaining_eligible.clone();
+                let mut kept_meta = locked_meta;
+                for m in eligible_meta {
+                    if let Some(pos) = rem_counts.iter().position(|&a| a == m.qty) {
+                        rem_counts.remove(pos);
+                        kept_meta.push(m);
+                    }
+                }
+                let mut remaining = locked_lots;
+                remaining.extend(remaining_eligible);
+                let next_base = if remaining.is_empty() && !has_open_positions && exact_cum {
+                    now_i
+                } else {
+                    baseline.saturating_add(i128::try_from(matched.0).unwrap_or(i128::MAX))
+                };
+                write_unredeemed_lots(c, &remaining)?;
+                write_unredeemed_lot_meta(c, &kept_meta)?;
+                write_baseline(c, next_base)?;
+            }
         }
     } else if !has_open_positions {
         write_baseline(c, now_i)?;
@@ -1293,12 +1538,6 @@ impl Portfolio {
         self.loss = self.loss.plus(cost)?.saturating_sub(credit);
         Ok(())
     }
-    /// Live market settlement updates realized loss without adding unredeemed shares to cash;
-    /// actual redeemed USDT becomes spendable as soon as the on-chain wallet check reads it.
-    fn realize_loss_only(&mut self, cost: Amount, credit: Amount) -> Result<()> {
-        self.loss = self.loss.plus(cost)?.saturating_sub(credit);
-        Ok(())
-    }
     /// A live sell keeps five significant digits, so selling a whole position leaves a
     /// rest behind. Under 0.01 share it can never be sold. It is booked as lost, so that
     /// the position closes and a reversal or the next market need not wait for settlement.
@@ -1463,6 +1702,12 @@ pub struct Intent {
     /// Explicit constraint explanation when actual planned/filled ratio was capped below configured ratio.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub net_limit_reason: Option<String>,
+    /// Target net-position round generation active when this BUY intent was planned (A10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_round_id: Option<u32>,
+    /// Originating target signal timestamp (ms) so gap expiry always measures from signal time (B02).
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub signal_time_ms: i64,
 }
 impl Intent {
     pub fn plan(
@@ -1524,6 +1769,8 @@ impl Intent {
             net_target_after: None,
             net_our_before: None,
             net_limit_reason: None,
+            net_round_id: None,
+            signal_time_ms: f.time,
         }
     }
     /// Atomically updates non-accounting telemetry/terminal metadata on an existing intent row.
@@ -1683,7 +1930,7 @@ pub fn reconcile(
     );
     let live = db::flag(c, "live")?;
     let mut portfolio = Portfolio::load(c, cfg, time)?;
-    let mut closed_round: Option<(String, Amount, Amount)> = None;
+    let mut closed_round: Option<(String, Amount, Amount, Amount, Amount)> = None;
     let mut buy_net_added = ZERO;
     if delta > ZERO {
         // Second defense against double-deduction: if the latest on-chain wallet snapshot
@@ -1716,9 +1963,41 @@ pub fn reconcile(
                     // Predict v2 buy: buyer receives full shares and pays fee in USDT on top.
                     ensure!(
                         r.cash <= intent.requested
-                            && r.cash <= r.qty.ceil_ratio(intent.limit, ONE)?,
+                            && r.cash <= r.qty.ceil_ratio(intent.limit, ONE)?
+                            && r.fee_asset < r.cash,
                         "买入超限"
                     );
+                    // Defense-in-depth (B13): alert, lock, and pause if actual Predict v2 fee
+                    // exceeds the pre-computed `fee_hold`.
+                    let fee_slack = Amount(1_000_000_000_000);
+                    if intent.fee_hold > ZERO && r.fee_asset > intent.fee_hold.plus(fee_slack)? {
+                        let why = format!(
+                            "Predict v2 买入异常手续费：实扣 {} U 超过预占上限 {} U",
+                            crate::units::short(r.fee_asset),
+                            crate::units::short(intent.fee_hold)
+                        );
+                        db::lock_with(c, &intent.market, "订单手续费异常，需先核对", &why)?;
+                        db::pause(c, &format!("abnormal_fee:{hash}"), &why)?;
+                        db::audit(
+                            c,
+                            "abnormal_fee",
+                            json!({
+                                "market": intent.market,
+                                "hash": hash,
+                                "fee_hold": intent.fee_hold,
+                                "fee_asset": r.fee_asset,
+                                "cash": r.cash,
+                                "qty": r.qty,
+                            }),
+                        )?;
+                        db::emit(
+                            c,
+                            &format!("abnormal_fee:{hash}:{}", r.fee_asset.0),
+                            "异常手续费告警",
+                            time,
+                            &format!("市场 {} · 订单 {hash}\n{why}", intent.market),
+                        )?;
+                    }
                     (delta, cash.plus(fee)?)
                 } else {
                     // Legacy CTF buy: fee is deducted from received outcome shares.
@@ -1937,13 +2216,15 @@ pub fn reconcile(
                 p.basis = p.basis.minus(cost)?;
                 p.sold = true;
                 p.seq = intent.seq;
+                let sell_opens = p.opens;
+                record_partial_sell_day(c, &pk, sell_opens, beijing_day(time), cost, net)?;
                 if live && already_in_wallet {
-                    portfolio.realize_loss_only(cost, net)?;
+                    realize_global_day_loss(c, &mut portfolio, cost, net, false)?;
                     if let Some(wallet) = live_cash(c)? {
                         portfolio.cash = wallet;
                     }
                 } else {
-                    portfolio.realize(cost, net)?;
+                    realize_global_day_loss(c, &mut portfolio, cost, net, true)?;
                     if live {
                         db::put(c, "cash_dirty", &true)?;
                     }
@@ -1968,13 +2249,44 @@ pub fn reconcile(
         && matches!(status, Status::Filled | Status::PartialCancelled)
         && let Some(ref pk) = active_pk
     {
-        portfolio.write_off_leftover(pk)?;
+        let leftover_basis = portfolio
+            .positions
+            .get(pk)
+            .filter(|p| p.qty > ZERO && p.qty < MIN_SHARES)
+            .map_or(ZERO, |p| p.basis);
+        if leftover_basis > ZERO {
+            if let Some(p) = portfolio.positions.get_mut(pk) {
+                p.qty = ZERO;
+                p.basis = ZERO;
+            }
+            realize_global_day_loss(c, &mut portfolio, leftover_basis, ZERO, false)?;
+        }
         if let Some(pos) = portfolio.positions.get_mut(pk)
             && pos.qty == ZERO
         {
+            let today_day = beijing_day(time);
             let rec_key = format!("risk_rec:{pk}:{}", pos.opens);
             if pos.leg_cost > ZERO && !db::flag(c, &rec_key)? {
-                closed_round = Some((pos.leader.clone(), pos.leg_cost, pos.leg_proceeds));
+                let (day_cost, day_credit) = if let Some(ledger) =
+                    db::get::<PartialSellLedger>(c, &partial_sell_key(pk))?
+                    && ledger.opens == pos.opens
+                {
+                    let (sc, np) = ledger
+                        .by_day
+                        .get(&today_day)
+                        .copied()
+                        .unwrap_or((ZERO, ZERO));
+                    (sc.plus(leftover_basis)?, np)
+                } else {
+                    (pos.leg_cost, pos.leg_proceeds)
+                };
+                closed_round = Some((
+                    pos.leader.clone(),
+                    pos.leg_cost,
+                    pos.leg_proceeds,
+                    day_cost,
+                    day_credit,
+                ));
                 db::put(c, &rec_key, &true)?;
                 pos.leg_cost = ZERO;
                 pos.leg_proceeds = ZERO;
@@ -1988,10 +2300,11 @@ pub fn reconcile(
             pos.last_buy_ms = 0;
             pos.buy_order_hashes.clear();
             c.execute(
-                "DELETE FROM kv WHERE key IN (?1,?2)",
+                "DELETE FROM kv WHERE key IN (?1,?2,?3)",
                 params![
                     format!("exit_gap:{pk}"),
-                    format!("ideal_goal:{pk}:{}", intent.dir)
+                    format!("ideal_goal:{pk}:{}", intent.dir),
+                    partial_sell_key(pk)
                 ],
             )?;
         }
@@ -2015,6 +2328,56 @@ pub fn reconcile(
             db::put(c, &format!("ideal_goal:{pk}:{}", intent.dir), &qty)?;
             c.execute("DELETE FROM kv WHERE key=?", [format!("exit_gap:{pk}")])?;
         }
+        // A01: If the target wallet sold or went flat while this BUY was in flight, scale
+        // `goal`/`ideal_goal` immediately, record `exit_gap:{pk}`, and pause opening so the
+        // queued deferred PendingExit (or operator) closes the stranded position immediately.
+        let if_key = in_flight_buy_sell_key(&intent.market, &intent.leader, intent.dir);
+        if let Some(ev) = db::get::<InFlightBuySell>(c, &if_key)? {
+            let scaled_goal = if ev.target_after == ZERO || ev.target_before == ZERO {
+                ZERO
+            } else {
+                qty.ratio(ev.target_after, ev.target_before)?.min(qty)
+            };
+            db::put(c, &format!("goal:{pk}:{}", intent.dir), &scaled_goal)?;
+            db::put(c, &format!("ideal_goal:{pk}:{}", intent.dir), &scaled_goal)?;
+            if qty > scaled_goal {
+                db::put(
+                    c,
+                    &format!("exit_gap:{pk}"),
+                    &crate::engine::ExitGap {
+                        market: intent.market.clone(),
+                        leader: intent.leader.clone(),
+                        dir: intent.dir,
+                        actual_qty: qty,
+                        ideal_qty: scaled_goal,
+                        gap_qty: qty.minus(scaled_goal)?,
+                        target_before: ev.target_before,
+                        target_after: ev.target_after,
+                        reason: "买入在途期间目标已减仓或清仓，已重算目标仓位并暂停新开仓，等待退出队列平仓"
+                            .to_owned(),
+                        fill_id: ev.fill_id.clone(),
+                        time,
+                    },
+                )?;
+                db::pause(
+                    c,
+                    &format!("in_flight_buy_sell:{pk}:{}", ev.time),
+                    &format!(
+                        "市场 {} 买单成交时目标已减仓/清仓（目标剩余 {} 份，我方 {} 份），已排队退出并暂停新开仓",
+                        intent.market,
+                        crate::units::short(ev.target_after),
+                        crate::units::short(qty)
+                    ),
+                )?;
+            }
+            if matches!(status, Status::Filled | Status::PartialCancelled) {
+                c.execute("DELETE FROM kv WHERE key=?", [if_key])?;
+            }
+        }
+    } else if intent.side == Side::Buy && matches!(status, Status::Cancelled | Status::Failed) {
+        // Zero-fill terminal BUY clears any in-flight sell marker for this `(market, leader, dir)`.
+        let if_key = in_flight_buy_sell_key(&intent.market, &intent.leader, intent.dir);
+        let _ = c.execute("DELETE FROM kv WHERE key=?", [if_key]);
     }
     portfolio.save(c)?;
     // Update TargetNetPosition state on terminal BUY transitions (paper & live identical).
@@ -2048,106 +2411,122 @@ pub fn reconcile(
                         time,
                     )
                 });
-        st.last_our_qty = our_qty;
-        st.last_desired_qty = desired;
-        st.deviation_bps = crate::net_pos::compute_deviation_bps(our_qty, desired);
-        st.price_improved_overbuy = our_qty > desired && desired > ZERO;
-        st.last_updated_ms = time;
-        // P0-1: `full_sync` manual takeover is strictly ONE-SHOT — once the first post-takeover
-        // BUY settles (filled, partial, or zero-fill terminal), transition to `full_sync_done` so
-        // later misses strictly obey `catchup_enabled`, `lot.max_price`, `catchup_max_age_ms`,
-        // and `catchup_max_order`.
-        if st.takeover_mode.as_deref() == Some("full_sync") {
-            st.takeover_mode = Some("full_sync_done".to_owned());
-        }
-        if net_got > ZERO {
-            if intent.net_clears_small_accum {
-                st.small_accum.clear();
-            }
-            if intent.requote_attempt > 0 {
-                // P1-3: A `#rq1` requote filled — clear/decrement any GapLot recorded by the
-                // initial zero-fill attempt for this exact source fill so no orphan remains.
-                let mut rem = net_got;
-                for lot in &mut st.pending_gaps {
-                    if rem == ZERO {
-                        break;
-                    }
-                    if lot.source_fill_id == intent.source && lot.round_id == st.round_id {
-                        let take = lot.remaining_shares.min(rem);
-                        lot.remaining_shares = lot.remaining_shares.saturating_sub(take);
-                        rem = rem.saturating_sub(take);
-                    }
-                }
-                st.pending_gaps.retain(|lot| {
-                    lot.round_id == st.round_id && lot.remaining_shares >= MIN_SHARES
-                });
-            }
-            if intent.net_catchup_shares > ZERO {
-                // Consume catch-up lots ONLY for the filled net shares above normal increment
-                // (or full filled net shares when normal_planned == 0), enforcing worst-case
-                // signed limit (`intent.limit`) rather than blended average fill price.
-                let catchup_filled = net_got
-                    .saturating_sub(normal_planned)
-                    .min(intent.net_catchup_shares);
-                if catchup_filled > ZERO {
-                    let _ = st.consume_gaps(
-                        catchup_filled,
-                        time,
-                        crate::net_pos::effective_catchup_age_ms(&risk_now),
-                        intent.limit,
-                    )?;
-                }
-            }
-            let shortfall = normal_planned.saturating_sub(net_got);
-            if shortfall >= MIN_SHARES {
-                st.push_gap(crate::net_pos::GapLot {
-                    source_fill_id: intent.source.clone(),
-                    created_ms: time,
-                    max_price: intent.limit,
-                    remaining_shares: shortfall,
-                    round_id: st.round_id,
-                    reason: if status == Status::PartialCancelled {
-                        "部分成交余量未满".to_owned()
-                    } else {
-                        "买单成交份额低于计划".to_owned()
-                    },
-                    target_qty_at_miss: st.last_target_qty,
-                });
-            }
-            st.last_action = if st.price_improved_overbuy {
-                "成交（价格改善略超目标比例，不补买也不强卖）".to_owned()
-            } else if intent.net_catchup_shares > ZERO {
-                "同步加仓含漏单补齐".to_owned()
-            } else if intent.is_add {
-                "净持仓同步加仓".to_owned()
-            } else {
-                "净持仓同步开仓".to_owned()
-            };
+        // A10: Never allow a stale BUY from a previous round (or while `waiting_new_round`) to
+        // push/consume gaps, clear `small_accum`, or mutate `takeover_mode` in the new round!
+        let stale_round =
+            intent.net_round_id.is_some_and(|rid| rid != st.round_id) || st.waiting_new_round;
+        if stale_round {
+            st.last_our_qty = our_qty;
+            st.last_updated_ms = time;
+            st.save(c)?;
         } else {
-            // Zero-fill terminal (Cancelled / Failed): NEVER consume existing pending_gaps!
-            // Subtract shares that remain queued inside `st.small_accum` so they are not
-            // double-counted into both `small_accum` and `pending_gaps`.
-            let small_still_queued = if intent.net_clears_small_accum {
-                st.small_accum.pending_shares
+            // B02: Unify gap creation & expiry checks to signal timestamp (not late terminal time).
+            let gap_ts = if intent.signal_time_ms > 0 {
+                intent.signal_time_ms
             } else {
-                ZERO
+                time
             };
-            let normal_for_gap = normal_planned.saturating_sub(small_still_queued);
-            if normal_for_gap >= MIN_SHARES {
-                st.push_gap(crate::net_pos::GapLot {
-                    source_fill_id: intent.source.clone(),
-                    created_ms: time,
-                    max_price: intent.limit,
-                    remaining_shares: normal_for_gap,
-                    round_id: st.round_id,
-                    reason: "下单后零成交作废".to_owned(),
-                    target_qty_at_miss: st.last_target_qty,
-                });
+            st.last_our_qty = our_qty;
+            st.last_desired_qty = desired;
+            st.deviation_bps = crate::net_pos::compute_deviation_bps(our_qty, desired);
+            st.price_improved_overbuy = our_qty > desired && desired > ZERO;
+            st.last_updated_ms = time;
+            // P0-1: `full_sync` manual takeover is strictly ONE-SHOT — once the first post-takeover
+            // BUY settles (filled, partial, or zero-fill terminal), transition to `full_sync_done` so
+            // later misses strictly obey `catchup_enabled`, `lot.max_price`, `catchup_max_age_ms`,
+            // and `catchup_max_order`.
+            if st.takeover_mode.as_deref() == Some("full_sync") {
+                st.takeover_mode = Some("full_sync_done".to_owned());
             }
-            st.last_action = "下单后零成交作废（已记入待补齐）".to_owned();
+            if net_got > ZERO {
+                if intent.net_clears_small_accum {
+                    st.small_accum.clear();
+                }
+                if intent.requote_attempt > 0 {
+                    // P1-3: A `#rq1` requote filled — clear/decrement any GapLot recorded by the
+                    // initial zero-fill attempt for this exact source fill so no orphan remains.
+                    let mut rem = net_got;
+                    for lot in &mut st.pending_gaps {
+                        if rem == ZERO {
+                            break;
+                        }
+                        if lot.source_fill_id == intent.source && lot.round_id == st.round_id {
+                            let take = lot.remaining_shares.min(rem);
+                            lot.remaining_shares = lot.remaining_shares.saturating_sub(take);
+                            rem = rem.saturating_sub(take);
+                        }
+                    }
+                    st.pending_gaps.retain(|lot| {
+                        lot.round_id == st.round_id && lot.remaining_shares >= MIN_SHARES
+                    });
+                }
+                if intent.net_catchup_shares > ZERO {
+                    // Consume catch-up lots ONLY for the filled net shares above normal increment
+                    // (or full filled net shares when normal_planned == 0), enforcing worst-case
+                    // signed limit (`intent.limit`) rather than blended average fill price.
+                    let catchup_filled = net_got
+                        .saturating_sub(normal_planned)
+                        .min(intent.net_catchup_shares);
+                    if catchup_filled > ZERO {
+                        let _ = st.consume_gaps(
+                            catchup_filled,
+                            gap_ts,
+                            crate::net_pos::effective_catchup_age_ms(&risk_now),
+                            intent.limit,
+                        )?;
+                    }
+                }
+                let shortfall = normal_planned.saturating_sub(net_got);
+                if shortfall >= MIN_SHARES {
+                    st.push_gap(crate::net_pos::GapLot {
+                        source_fill_id: intent.source.clone(),
+                        created_ms: gap_ts,
+                        max_price: intent.limit,
+                        remaining_shares: shortfall,
+                        round_id: st.round_id,
+                        reason: if status == Status::PartialCancelled {
+                            "部分成交余量未满".to_owned()
+                        } else {
+                            "买单成交份额低于计划".to_owned()
+                        },
+                        target_qty_at_miss: st.last_target_qty,
+                    });
+                }
+                st.last_action = if st.price_improved_overbuy {
+                    "成交（价格改善略超目标比例，不补买也不强卖）".to_owned()
+                } else if intent.net_catchup_shares > ZERO {
+                    "同步加仓含漏单补齐".to_owned()
+                } else if intent.is_add {
+                    "净持仓同步加仓".to_owned()
+                } else {
+                    "净持仓同步开仓".to_owned()
+                };
+            } else {
+                // Zero-fill terminal (Cancelled / Failed): NEVER consume existing pending_gaps!
+                // Subtract shares that remain queued inside `st.small_accum` so they are not
+                // double-counted into both `small_accum` and `pending_gaps`.
+                let small_still_queued = if intent.net_clears_small_accum {
+                    st.small_accum.pending_shares
+                } else {
+                    ZERO
+                };
+                let normal_for_gap = normal_planned.saturating_sub(small_still_queued);
+                if normal_for_gap >= MIN_SHARES {
+                    st.push_gap(crate::net_pos::GapLot {
+                        source_fill_id: intent.source.clone(),
+                        created_ms: gap_ts,
+                        max_price: intent.limit,
+                        remaining_shares: normal_for_gap,
+                        round_id: st.round_id,
+                        reason: "下单后零成交作废".to_owned(),
+                        target_qty_at_miss: st.last_target_qty,
+                    });
+                }
+                st.last_action = "下单后零成交作废（已记入待补齐）".to_owned();
+            }
+            let _ = crate::net_pos::maybe_emit_deviation_alert(c, &risk_now, &mut st, time)?;
+            st.save(c)?;
         }
-        let _ = crate::net_pos::maybe_emit_deviation_alert(c, &risk_now, &mut st, time)?;
-        st.save(c)?;
     }
     if intent.side == Side::Sell
         && matches!(status, Status::Filled | Status::PartialCancelled)
@@ -2176,8 +2555,30 @@ pub fn reconcile(
             serde_json::to_string(&intent)?,
             hash
         ])?;
-    if let Some((leader, cost, net)) = closed_round {
-        crate::risk::record_round_result(c, cfg, &leader, cost, net, time)?;
+    if let Some((leader, cost, net, day_cost, day_credit)) = closed_round {
+        crate::risk::record_wallet_round_result_with_day(
+            c, cfg, &leader, cost, net, day_cost, day_credit, time,
+        )?;
+        // B04: Accumulate per-market PnL in `market_round:{market}` and only bump the global
+        // streak once all sub-positions in that market have closed (or at settlement).
+        let mr_key = format!("market_round:{}", intent.market);
+        let mut acc = db::get::<MarketRoundAcc>(c, &mr_key)?.unwrap_or_default();
+        acc.cost = acc.cost.plus(cost)?;
+        acc.credit = acc.credit.plus(net)?;
+        let other_open_in_market = portfolio
+            .positions
+            .iter()
+            .any(|(k, x)| pos_market(k) == intent.market && x.qty >= MIN_SHARES);
+        let other_pending_in_market = db::pending(c, Some(&intent.market))?;
+        if !other_open_in_market
+            && !other_pending_in_market
+            && !acc.global_counted
+            && acc.cost > ZERO
+        {
+            crate::risk::record_global_round_result(c, cfg, acc.cost, acc.credit, time)?;
+            acc.global_counted = true;
+        }
+        db::put(c, &mr_key, &acc)?;
     }
     // A sell cut short by no more than a rest that was written off has nothing left to check.
     let exited = intent.side == Side::Sell
@@ -2432,9 +2833,10 @@ pub fn settle(
         .filter(|k| pos_market(k) == m.id)
         .cloned()
         .collect();
-    let mut settled_outcomes: Vec<(String, Amount, Amount)> = Vec::new();
+    let mut settled_outcomes: Vec<(String, Amount, Amount, Amount, Amount)> = Vec::new();
     let mut total_basis = ZERO;
     let mut total_paid = ZERO;
+    let today_day = beijing_day(time);
     if !market_keys.is_empty() {
         for pk in &market_keys {
             if let Some(pos) = p.positions.get_mut(pk) {
@@ -2456,6 +2858,21 @@ pub fn settle(
                     (basis, pos.leg_proceeds)
                 };
                 let round_credit = round_proceeds.plus(paid)?;
+                let (day_cost, day_credit) = if let Some(ledger) =
+                    db::get::<PartialSellLedger>(c, &partial_sell_key(pk))?
+                    && ledger.opens == opens
+                {
+                    let (sc, np) = ledger
+                        .by_day
+                        .get(&today_day)
+                        .copied()
+                        .unwrap_or((ZERO, ZERO));
+                    (basis.plus(sc)?, paid.plus(np)?)
+                } else if pos.last_buy_ms == 0 || beijing_day(pos.last_buy_ms) == today_day {
+                    (round_cost, round_credit)
+                } else {
+                    (basis, paid)
+                };
                 pos.qty = ZERO;
                 pos.basis = ZERO;
                 pos.leg_cost = ZERO;
@@ -2472,13 +2889,13 @@ pub fn settle(
                 total_paid = total_paid.plus(paid)?;
                 if round_cost > ZERO && !already_recorded {
                     db::put(c, &rec_key, &true)?;
-                    settled_outcomes.push((leader, round_cost, round_credit));
+                    settled_outcomes.push((leader, round_cost, round_credit, day_cost, day_credit));
                 }
             }
         }
         let has_other_open = p.positions.values().any(|x| x.qty >= MIN_SHARES);
         if live {
-            p.realize_loss_only(total_basis, total_paid)?;
+            realize_global_day_loss(c, &mut p, total_basis, total_paid, false)?;
             let now_cash = if db::flag(c, "cash_dirty")? {
                 p.cash
             } else {
@@ -2486,8 +2903,31 @@ pub fn settle(
             };
             let now_i = i128::try_from(now_cash.0).unwrap_or(i128::MAX);
             let mut lots = read_unredeemed_lots(c)?;
+            let mut meta = read_unredeemed_lot_meta(c)?;
             if total_paid > ZERO {
                 lots.push(total_paid);
+                let token_contract = if m.protocol == crate::protocol::Protocol::Predict {
+                    crate::config::PREDICT_POSITION.to_owned()
+                } else {
+                    match (m.is_yield_bearing, m.is_neg_risk) {
+                        (false, _) => "0x22da1810b194ca018378464a58f6ac2b10c9d244".to_owned(),
+                        (true, false) => "0x9400f8ad57e9e0f352345935d6d3175975eb1d9f".to_owned(),
+                        (true, true) => "0xf64b0b318aaf83bd9071110af24d24445719a07f".to_owned(),
+                    }
+                };
+                let token_id = m
+                    .tokens
+                    .iter()
+                    .find_map(|(tok, d)| (*d == winner).then(|| tok.clone()))
+                    .unwrap_or_default();
+                if meta.len() + 1 == lots.len() {
+                    meta.push(UnredeemedLot {
+                        market: m.id.clone(),
+                        token_contract,
+                        token_id,
+                        qty: total_paid,
+                    });
+                }
             }
             let baseline = read_baseline(c)?.unwrap_or(now_i);
             let gained = Amount(now_i.saturating_sub(baseline).max(0) as u128);
@@ -2515,11 +2955,22 @@ pub fn settle(
             } else {
                 baseline
             };
+            if meta.len() == lots.len() {
+                let mut rem_counts = remaining.clone();
+                let mut kept_meta = Vec::new();
+                for entry in meta {
+                    if let Some(pos) = rem_counts.iter().position(|&a| a == entry.qty) {
+                        rem_counts.remove(pos);
+                        kept_meta.push(entry);
+                    }
+                }
+                write_unredeemed_lot_meta(c, &kept_meta)?;
+            }
             write_unredeemed_lots(c, &remaining)?;
             write_baseline(c, next_base)?;
             db::put(c, "unredeemed_last_cash", &now_i.to_string())?;
         } else {
-            p.realize(total_basis, total_paid)?;
+            realize_global_day_loss(c, &mut p, total_basis, total_paid, true)?;
         }
         p.save(c)?;
     }
@@ -2529,23 +2980,35 @@ pub fn settle(
         .chain(std::iter::once(m.id.as_str()))
     {
         c.execute(
-            "DELETE FROM kv WHERE key IN (?1,?2,?3)",
+            "DELETE FROM kv WHERE key IN (?1,?2,?3,?4)",
             params![
                 format!("exit_gap:{pk}"),
                 format!("ideal_goal:{pk}:U"),
-                format!("ideal_goal:{pk}:D")
+                format!("ideal_goal:{pk}:D"),
+                partial_sell_key(pk)
             ],
         )?;
     }
     let mut combined_cost = ZERO;
     let mut combined_credit = ZERO;
-    for (leader, cost, credit) in settled_outcomes {
+    for (leader, cost, credit, day_cost, day_credit) in settled_outcomes {
         combined_cost = combined_cost.plus(cost)?;
         combined_credit = combined_credit.plus(credit)?;
-        crate::risk::record_wallet_round_result(c, cfg, &leader, cost, credit, time)?;
+        crate::risk::record_wallet_round_result_with_day(
+            c, cfg, &leader, cost, credit, day_cost, day_credit, time,
+        )?;
     }
-    if combined_cost > ZERO {
-        crate::risk::record_global_round_result(c, cfg, combined_cost, combined_credit, time)?;
+    // B04: Combine with any earlier partial-wallet early exits in this market and count at most ONCE.
+    let mr_key = format!("market_round:{}", m.id);
+    let mut acc = db::get::<MarketRoundAcc>(c, &mr_key)?.unwrap_or_default();
+    acc.cost = acc.cost.plus(combined_cost)?;
+    acc.credit = acc.credit.plus(combined_credit)?;
+    if !acc.global_counted && acc.cost > ZERO {
+        crate::risk::record_global_round_result(c, cfg, acc.cost, acc.credit, time)?;
+        acc.global_counted = true;
+    }
+    if acc.cost > ZERO {
+        db::put(c, &mr_key, &acc)?;
     }
     db::put(c, &key, &winner)?;
     let _ = crate::net_pos::on_market_settled(c, &m.id, time)?;

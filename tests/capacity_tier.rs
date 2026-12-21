@@ -460,6 +460,8 @@ fn zero_balance_safety_guardrails_and_exit_under_unfollow() -> Result<()> {
         net_target_after: None,
         net_our_before: None,
         net_limit_reason: None,
+        net_round_id: None,
+        signal_time_ms: 0,
     };
     c.execute(
         "INSERT INTO intents(id,hash,market,status,source,data) VALUES(?,?,?,?,?,?)",

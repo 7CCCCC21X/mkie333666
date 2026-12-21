@@ -184,19 +184,34 @@ impl CopyMode {
     }
 }
 
-/// Formats a decimal ratio (e.g. `0.1` -> `"10%"`, `0.025` -> `"2.5%"`, `0.149999999999999999` -> `"15%"`).
+/// Formats a decimal ratio (e.g. `0.1` -> `"10%"`, `0.025` -> `"2.5%"`, `0.149999999999999999` -> `"15%"`,
+/// `0.00004` -> `"0.004%"`). Never rounds a non-zero ratio down to `"0%"` (C04).
 pub fn format_pct(ratio: Amount) -> String {
+    if ratio == ZERO {
+        return "0%".to_owned();
+    }
     let step = ONE.0 / 10_000;
     let bps = ratio.0.saturating_add(step / 2) / step;
-    let whole = bps / 100;
-    let frac = bps % 100;
-    if frac == 0 {
-        format!("{whole}%")
-    } else if frac.is_multiple_of(10) {
-        format!("{whole}.{}%", frac / 10)
-    } else {
-        format!("{whole}.{frac:02}%")
+    if bps > 0 {
+        let whole = bps / 100;
+        let frac = bps % 100;
+        return if frac == 0 {
+            format!("{whole}%")
+        } else if frac.is_multiple_of(10) {
+            format!("{whole}.{}%", frac / 10)
+        } else {
+            format!("{whole}.{frac:02}%")
+        };
     }
+    // Tiny positive ratio (< 0.005%): format to 4 decimal places of `%` (10^-6 of ONE) using U256.
+    let fine_step = ONE.0 / 1_000_000;
+    let fine = ratio.0.saturating_add(fine_step / 2) / fine_step;
+    if fine == 0 {
+        return "<0.0001%".to_owned();
+    }
+    let frac_str = format!("{fine:04}");
+    let trimmed = frac_str.trim_end_matches('0');
+    format!("0.{trimmed}%")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -496,6 +511,21 @@ impl WalletRule {
         }
         p
     }
+    /// Like [`Self::problems`], also validating cross-field consistency with global `risk` (A13):
+    /// rejects `sizing_mode == Some(TargetNetPosition)` with `ratio == None` when global `risk.ratio == 0`.
+    pub fn problems_with_risk(&self, risk: &Risk) -> Vec<String> {
+        let mut p = self.problems();
+        if self.sizing_mode == Some(SizingMode::TargetNetPosition)
+            && self.ratio.is_none()
+            && risk.ratio == ZERO
+        {
+            p.push(
+                "当前全局为固定金额模式（未设全局比例），单钱包选择「按目标实时净持仓比例」时必须同时填写大于 0 的独立跟单比例"
+                    .into(),
+            );
+        }
+        p
+    }
     pub fn describe(&self) -> String {
         let mut parts = vec![];
         if let Some(v) = self.ratio {
@@ -623,6 +653,7 @@ impl EffectiveRatioInfo {
             "sizing_mode_cn": self.sizing_mode.cn(),
             "fixed_amount": self.fixed_amount,
             "display": self.display_cn(),
+            "display_cn": self.display_cn(),
         })
     }
 }
@@ -660,6 +691,13 @@ impl fmt::Display for Refused {
     }
 }
 impl std::error::Error for Refused {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddLimit {
+    Disabled,
+    Max(u32),
+    Unlimited,
+}
 
 impl Risk {
     pub fn of(cfg: &Config) -> Self {
@@ -794,6 +832,11 @@ impl Risk {
         rule.and_then(|r| r.max_price)
             .map_or(global, |wp| wp.min(global))
     }
+    /// Effective single-order cap for a wallet; global `max_order` is a hard ceiling.
+    pub fn effective_max_order_for(&self, rule: Option<&WalletRule>) -> Amount {
+        rule.and_then(|r| r.max_order)
+            .map_or(self.max_order, |cap| cap.min(self.max_order))
+    }
     /// Effective max same-direction add-ons for a wallet; global `max_adds == 0` is a hard kill-switch,
     /// and per-wallet `max_adds` can never exceed global `max_adds` (BUG 03).
     pub fn effective_max_adds_for(&self, rule: Option<&WalletRule>) -> u32 {
@@ -802,6 +845,32 @@ impl Risk {
         } else {
             rule.and_then(|r| r.max_adds)
                 .map_or(self.max_adds, |w| w.min(self.max_adds))
+        }
+    }
+    /// Unified effective same-direction add-on policy across both non-net and `TargetNetPosition` modes (A04).
+    ///
+    /// - Non-net (`net_mode == false`): `global.max_adds == 0` or `wallet.max_adds == Some(0)` disables;
+    ///   otherwise bounded by `min(global.max_adds, wallet.max_adds)`.
+    /// - `TargetNetPosition` (`net_mode == true`): `net_continuous_add == false` is a hard kill-switch
+    ///   (even when `global.max_adds > 0` or `wallet.max_adds > 0`); `wallet.max_adds == Some(0)` disables;
+    ///   `(global=0, wallet=None)` is `Unlimited`; `(global=0, wallet=Some(w))` is `Max(w)`;
+    ///   `(global=g, wallet=None)` is `Max(g)`; `(global=g, wallet=Some(w))` is `Max(g.min(w))`.
+    pub fn effective_add_limit(&self, net_mode: bool, rule: Option<&WalletRule>) -> AddLimit {
+        let w = rule.and_then(|r| r.max_adds);
+        if !net_mode {
+            if self.max_adds == 0 || w == Some(0) {
+                return AddLimit::Disabled;
+            }
+            return AddLimit::Max(w.map_or(self.max_adds, |x| self.max_adds.min(x)));
+        }
+        if !self.net_continuous_add || w == Some(0) {
+            return AddLimit::Disabled;
+        }
+        match (self.max_adds, w) {
+            (0, None) => AddLimit::Unlimited,
+            (0, Some(x)) => AddLimit::Max(x),
+            (g, None) => AddLimit::Max(g),
+            (g, Some(x)) => AddLimit::Max(g.min(x)),
         }
     }
     /// Compares two configured snapshots, ignoring deprecated `capital` in live mode
@@ -1115,6 +1184,17 @@ impl Risk {
                         self.sizing_mode.cn(),
                         new.sizing_mode.cn()
                     ),
+                ));
+            }
+            if r.ratio.is_none()
+                && r.sizing_mode == Some(SizingMode::TargetNetPosition)
+                && self.ratio > ZERO
+                && new.ratio == ZERO
+            {
+                impacts.push((
+                    addr.clone(),
+                    "该钱包设置了净持仓口径但未设独立比例；全局切换为固定金额后，其净持仓模式将同步清除并改按全局固定金额跟单"
+                        .to_owned(),
                 ));
             }
             if r.max_order.is_none()
@@ -2130,9 +2210,64 @@ fn change_by(
         bail!(Refused("没有改动".into()));
     }
     let lines = put_in_force(c, cfg, &new, time)?;
-    if new.sizing_mode == SizingMode::TargetNetPosition && new.ratio > ZERO {
-        let entering_net =
-            current.sizing_mode != SizingMode::TargetNetPosition || current.ratio == ZERO;
+    // A13: If global switches to fixed mode (`new.ratio == ZERO`), clean up any orphaned
+    // `WalletRule { sizing_mode: Some(TargetNetPosition), ratio: None }` so no rule silently
+    // claims TargetNetPosition while executing fixed-amount trades.
+    if new.ratio == ZERO {
+        let mut all_rules = wallet_rules(c)?;
+        let mut cleaned = false;
+        let mut to_remove = Vec::new();
+        for (addr, r) in &mut all_rules {
+            if r.ratio.is_none() && r.sizing_mode == Some(SizingMode::TargetNetPosition) {
+                r.sizing_mode = None;
+                cleaned = true;
+                if r.is_empty() {
+                    to_remove.push(addr.clone());
+                }
+            }
+        }
+        for addr in to_remove {
+            all_rules.remove(&addr);
+        }
+        if cleaned {
+            db::put(c, WALLET_RULES, &all_rules)?;
+        }
+    }
+    // A07: Disabling `allow_manual_takeover` revokes all unused takeovers and re-isolates them
+    // into `waiting_new_round = true` so an old takeover cannot linger after disabling the switch.
+    if current.allow_manual_takeover && !new.allow_manual_takeover {
+        let _ = crate::net_pos::revoke_unused_takeovers(
+            c,
+            None,
+            true,
+            "已关闭允许手动接管开关，撤销未开仓接管并恢复等待新轮",
+            time,
+        )?;
+    }
+    // A07: Leaving `TargetNetPosition` revokes unused takeovers for wallets no longer in net mode.
+    let was_global_net =
+        current.sizing_mode == SizingMode::TargetNetPosition && current.ratio > ZERO;
+    let is_global_net = new.sizing_mode == SizingMode::TargetNetPosition && new.ratio > ZERO;
+    if was_global_net && !is_global_net {
+        let rules_after = wallet_rules(c)?;
+        let non_net_wallets: Vec<String> = crate::net_pos::list_active(c)?
+            .into_iter()
+            .filter(|st| st.taken_over)
+            .map(|st| st.wallet)
+            .filter(|w| crate::net_pos::is_net_position_mode(&new, rules_after.get(w)).is_none())
+            .collect();
+        if !non_net_wallets.is_empty() {
+            let _ = crate::net_pos::revoke_unused_takeovers(
+                c,
+                Some(&non_net_wallets),
+                false,
+                "全局已退出净持仓模式，撤销未开仓手动接管",
+                time,
+            )?;
+        }
+    }
+    if is_global_net {
+        let entering_net = !was_global_net;
         let _ = crate::net_pos::seed_waiting_for_existing_targets_opts(
             c,
             cfg,
@@ -2175,10 +2310,46 @@ pub fn wallet_rules_revision(c: &Connection) -> Result<String> {
     wallet_rules_hash(&wallet_rules(c)?)
 }
 
+/// Canonical revision digest of the global `Risk` configuration (A06).
+pub fn global_risk_hash(risk: &Risk) -> Result<String> {
+    Ok(crate::protocol::keccak(serde_json::to_string(risk)?))
+}
+
+/// Composite revision token binding BOTH `wallet_rules` and global `Risk` (A06).
+pub fn wallet_ratio_revision(c: &Connection, cfg: &Config) -> Result<String> {
+    let rules_rev = wallet_rules_revision(c)?;
+    let risk_rev = global_risk_hash(&Risk::load(c, cfg)?)?;
+    Ok(format!("{rules_rev}:{risk_rev}"))
+}
+
 /// Sets or clears one wallet's independent risk rule after checking `expected_revision`
 /// so concurrent edits in separate windows never silently wipe each other.
 pub fn set_wallet_rule_checked(
     c: &Connection,
+    wallet: &str,
+    rule: Option<WalletRule>,
+    expected_revision: &str,
+    time: i64,
+) -> Result<String> {
+    set_wallet_rule_checked_inner(c, None, wallet, rule, expected_revision, time)
+}
+
+/// Like [`set_wallet_rule_checked`], also loading full `Risk::load(c, cfg)` to enforce
+/// cross-field `WalletRule::problems_with_risk` (A13).
+pub fn set_wallet_rule_checked_with_risk(
+    c: &Connection,
+    cfg: &Config,
+    wallet: &str,
+    rule: Option<WalletRule>,
+    expected_revision: &str,
+    time: i64,
+) -> Result<String> {
+    set_wallet_rule_checked_inner(c, Some(cfg), wallet, rule, expected_revision, time)
+}
+
+fn set_wallet_rule_checked_inner(
+    c: &Connection,
+    cfg: Option<&Config>,
     wallet: &str,
     rule: Option<WalletRule>,
     expected_revision: &str,
@@ -2195,7 +2366,7 @@ pub fn set_wallet_rule_checked(
             "单钱包风控刚才已在其他窗口或设备修改，已刷新最新配置，请重新核对后再保存".into()
         ));
     }
-    set_wallet_rule(c, wallet, rule, time)
+    set_wallet_rule_inner(c, cfg, wallet, rule, time)
 }
 
 /// Current monotonic risk/rules configuration version (bumped on every risk or wallet-rule edit).
@@ -2217,16 +2388,32 @@ pub fn set_wallet_rule(
     rule: Option<WalletRule>,
     time: i64,
 ) -> Result<String> {
+    set_wallet_rule_inner(c, None, wallet, rule, time)
+}
+
+fn set_wallet_rule_inner(
+    c: &Connection,
+    cfg: Option<&Config>,
+    wallet: &str,
+    rule: Option<WalletRule>,
+    time: i64,
+) -> Result<String> {
     let addr = crate::units::address(wallet)
         .map_err(|_| anyhow::Error::new(Refused("钱包地址格式不正确".into())))?;
     let mut all = wallet_rules(c)?;
-    let risk_in_force = db::get::<Risk>(c, IN_FORCE)?;
+    let risk_in_force = match cfg {
+        Some(c_cfg) => Some(Risk::load(c, c_cfg)?),
+        None => db::get::<Risk>(c, IN_FORCE)?,
+    };
     let prev_net = risk_in_force
         .as_ref()
         .and_then(|rk| crate::net_pos::is_net_position_mode(rk, all.get(&addr)));
     let desc = match rule {
         Some(r) if !r.is_empty() => {
-            let probs = r.problems();
+            let probs = match &risk_in_force {
+                Some(rk) => r.problems_with_risk(rk),
+                None => r.problems(),
+            };
             if !probs.is_empty() {
                 bail!(Refused(probs.join("；")));
             }
@@ -2254,6 +2441,15 @@ pub fn set_wallet_rule(
         && let Some(ratio) = next_net
     {
         let _ = crate::net_pos::seed_waiting_for_wallet(c, &addr, ratio, time)?;
+    } else if prev_net.is_some() && next_net.is_none() {
+        // A07: Leaving TargetNetPosition on this wallet revokes any unused manual takeovers.
+        let _ = crate::net_pos::revoke_unused_takeovers(
+            c,
+            Some(std::slice::from_ref(&addr)),
+            false,
+            "单钱包已退出净持仓模式，撤销未开仓手动接管",
+            time,
+        )?;
     }
     let who = crate::monitor::display_name(c, &addr)?;
     let msg = format!("单钱包风控已更新：{who}（{addr}）\n规则：{desc}");
@@ -2265,7 +2461,8 @@ pub fn set_wallet_rule(
 fn build_updated_rule_for_ratio(
     existing: Option<&WalletRule>,
     next_ratio: Option<Amount>,
-) -> Result<Option<WalletRule>> {
+    global_ratio_zero: bool,
+) -> Result<(Option<WalletRule>, bool)> {
     let mut r = existing.cloned().unwrap_or_default();
     match next_ratio {
         Some(v) => {
@@ -2286,12 +2483,22 @@ fn build_updated_rule_for_ratio(
             if !probs.is_empty() {
                 bail!(Refused(probs.join("；")));
             }
-            Ok(Some(r))
+            Ok((Some(r), false))
         }
         None => {
             // Clear ONLY the independent ratio field; preserve all other independent risk overrides.
+            // A13: If global is fixed-amount (`global_ratio_zero`), also clear an orphaned
+            // `sizing_mode == Some(TargetNetPosition)` so the saved rule remains valid & truthful.
             r.ratio = None;
-            if r.is_empty() { Ok(None) } else { Ok(Some(r)) }
+            let mut cleared_orphan_mode = false;
+            if global_ratio_zero && r.sizing_mode == Some(SizingMode::TargetNetPosition) {
+                r.sizing_mode = None;
+                cleared_orphan_mode = true;
+            }
+            Ok((
+                if r.is_empty() { None } else { Some(r) },
+                cleared_orphan_mode,
+            ))
         }
     }
 }
@@ -2319,9 +2526,14 @@ pub fn preview_wallet_ratio_change(
         .map_err(|_| anyhow::Error::new(Refused("钱包地址格式不正确".into())))?;
     let risk = Risk::load(c, cfg)?;
     let all = wallet_rules(c)?;
-    let revision = wallet_rules_hash(&all)?;
+    let rules_rev = wallet_rules_hash(&all)?;
+    let risk_rev = global_risk_hash(&risk)?;
+    // A06: Bind preview revision to BOTH `wallet_rules` AND global `Risk` so concurrent global
+    // ratio / mode / cap edits between preview and confirm cannot silently commit a different rule!
+    let revision = format!("{rules_rev}:{risk_rev}");
     let old_rule = all.get(&addr);
-    let next_rule = build_updated_rule_for_ratio(old_rule, next_ratio)?;
+    let (next_rule, cleared_orphan_mode) =
+        build_updated_rule_for_ratio(old_rule, next_ratio, risk.ratio == ZERO)?;
     let old_info = risk.effective_ratio_info(old_rule);
     let new_info = risk.effective_ratio_info(next_rule.as_ref());
     let who = crate::monitor::display_name(c, &addr)?;
@@ -2365,6 +2577,7 @@ pub fn preview_wallet_ratio_change(
 
     let mut positions_out = Vec::new();
     let mut total_target = ZERO;
+    let mut total_effective_target = ZERO;
     let mut total_our = ZERO;
     let mut total_old_desired = ZERO;
     let mut total_new_desired = ZERO;
@@ -2380,12 +2593,25 @@ pub fn preview_wallet_ratio_change(
             if t_qty < crate::protocol::MIN_SHARES && h_qty < crate::protocol::MIN_SHARES {
                 continue;
             }
+            // B06: Honor `future_only` takeover baseline (`effective_target_qty = target - baseline`)
+            // so ratio preview matches the exact runtime `D = effective_T * R` calculation!
+            let st_opt = crate::net_pos::NetTrackState::load(c, mkt, &addr, dir)?;
+            let eff_t = st_opt
+                .as_ref()
+                .map_or(t_qty, |st| st.effective_target_qty(t_qty));
+            let baseline_t = st_opt.as_ref().map_or(ZERO, |st| {
+                if st.taken_over && st.takeover_mode.as_deref() == Some("future_only") {
+                    st.baseline_target_qty
+                } else {
+                    ZERO
+                }
+            });
             let old_des = match old_info.effective_ratio {
-                Some(r) => crate::net_pos::desired_net_shares(t_qty, r)?,
+                Some(r) => crate::net_pos::desired_net_shares(eff_t, r)?,
                 None => ZERO,
             };
             let new_des = match new_info.effective_ratio {
-                Some(r) => crate::net_pos::desired_net_shares(t_qty, r)?,
+                Some(r) => crate::net_pos::desired_net_shares(eff_t, r)?,
                 None => ZERO,
             };
             let delta_vs_our = new_des.saturating_sub(h_qty);
@@ -2397,6 +2623,7 @@ pub fn preview_wallet_ratio_change(
                 .unwrap_or(half_u);
             let est_cash = delta_vs_our.cost(ref_price)?.min(eff_max_order);
             total_target = total_target.plus(t_qty)?;
+            total_effective_target = total_effective_target.plus(eff_t)?;
             total_our = total_our.plus(h_qty)?;
             total_old_desired = total_old_desired.plus(old_des)?;
             total_new_desired = total_new_desired.plus(new_des)?;
@@ -2406,6 +2633,9 @@ pub fn preview_wallet_ratio_change(
                 "market": mkt,
                 "dir": dir,
                 "target_qty": t_qty,
+                "effective_target_qty": eff_t,
+                "baseline_target_qty": baseline_t,
+                "takeover_mode": st_opt.as_ref().and_then(|s| s.takeover_mode.clone()),
                 "our_qty": h_qty,
                 "old_desired_qty": old_des,
                 "new_desired_qty": new_des,
@@ -2441,7 +2671,8 @@ pub fn preview_wallet_ratio_change(
         _ => false,
     };
     let unchanged = old_rule.and_then(|r| r.ratio) == next_rule.as_ref().and_then(|r| r.ratio)
-        && old_rule.and_then(|r| r.fixed) == next_rule.as_ref().and_then(|r| r.fixed);
+        && old_rule.and_then(|r| r.fixed) == next_rule.as_ref().and_then(|r| r.fixed)
+        && !cleared_orphan_mode;
 
     let mut warnings = Vec::new();
     if raised {
@@ -2450,6 +2681,11 @@ pub fn preview_wallet_ratio_change(
             old_info.display_cn(),
             new_info.display_cn()
         ));
+    }
+    if cleared_orphan_mode {
+        warnings.push(
+            "当前全局为固定金额模式，清除独立比例后该钱包的净持仓模式已同步恢复沿用全局。".into(),
+        );
     }
     if unknown_orders > 0 || pending_orders > 0 {
         warnings.push(format!(
@@ -2490,6 +2726,8 @@ pub fn preview_wallet_ratio_change(
         "eip55": eip55,
         "name": who,
         "revision": revision,
+        "wallet_rules_revision": rules_rev,
+        "global_risk_revision": risk_rev,
         "unchanged": unchanged,
         "raised": raised,
         "effective_mode": eff_mode,
@@ -2506,6 +2744,7 @@ pub fn preview_wallet_ratio_change(
         "has_other_overrides": has_other_overrides,
         "positions": positions_out,
         "total_target_qty": total_target,
+        "total_effective_target_qty": total_effective_target,
         "total_our_qty": total_our,
         "total_old_desired_qty": total_old_desired,
         "total_new_desired_qty": total_new_desired,
@@ -2519,9 +2758,9 @@ pub fn preview_wallet_ratio_change(
 }
 
 /// Applies a ratio-only update (or clears ONLY the independent ratio to inherit global) for one
-/// wallet with optimistic revision protection, preserving all other `WalletRule` fields,
-/// NEVER placing any automatic order, recording audit log, and emitting the structured
-/// `【单钱包跟单比例已修改】` notification.
+/// wallet with optimistic revision protection (binding BOTH `wallet_rules` and global `Risk`, A06),
+/// preserving all other `WalletRule` fields, NEVER placing any automatic order, recording audit log,
+/// and emitting the structured `【单钱包跟单比例已修改】` notification.
 #[allow(clippy::too_many_arguments)]
 pub fn set_wallet_ratio_checked(
     c: &Connection,
@@ -2538,8 +2777,22 @@ pub fn set_wallet_ratio_checked(
             "缺少单钱包风控版本号，页面可能来自旧版本，请刷新后再修改比例".into()
         ));
     }
-    let current_rev = wallet_rules_revision(c)?;
-    if expected_revision != current_rev {
+    let risk = Risk::load(c, cfg)?;
+    let current_rules_rev = wallet_rules_revision(c)?;
+    let current_risk_rev = global_risk_hash(&risk)?;
+    if let Some((exp_rules, exp_risk)) = expected_revision.split_once(':') {
+        if exp_rules != current_rules_rev {
+            bail!(Refused(
+                "单钱包风控刚才已在其他窗口或设备修改，已刷新最新配置，请重新核对后再保存".into()
+            ));
+        }
+        if exp_risk != current_risk_rev {
+            bail!(Refused(
+                "全局风控或跟单比例刚才已在其他窗口或设备修改，已刷新最新配置，请重新核对后再保存"
+                    .into()
+            ));
+        }
+    } else if expected_revision != current_rules_rev {
         bail!(Refused(
             "单钱包风控刚才已在其他窗口或设备修改，已刷新最新配置，请重新核对后再保存".into()
         ));
@@ -2554,9 +2807,9 @@ pub fn set_wallet_ratio_checked(
         .unwrap_or("next_trade")
         .to_owned();
     let mut all = wallet_rules(c)?;
-    let risk = Risk::load(c, cfg)?;
     let prev_net = crate::net_pos::is_net_position_mode(&risk, all.get(&addr));
-    let next_rule = build_updated_rule_for_ratio(all.get(&addr), next_ratio)?;
+    let (next_rule, _) =
+        build_updated_rule_for_ratio(all.get(&addr), next_ratio, risk.ratio == ZERO)?;
     match next_rule.clone() {
         Some(r) => {
             all.insert(addr.clone(), r);
@@ -2573,6 +2826,15 @@ pub fn set_wallet_ratio_checked(
         && let Some(r_net) = next_net
     {
         let _ = crate::net_pos::seed_waiting_for_wallet(c, &addr, r_net, time)?;
+    } else if prev_net.is_some() && next_net.is_none() {
+        // A07: Leaving TargetNetPosition after clearing/changing wallet ratio revokes unused takeovers.
+        let _ = crate::net_pos::revoke_unused_takeovers(
+            c,
+            Some(std::slice::from_ref(&addr)),
+            false,
+            "单钱包恢复全局后退出净持仓模式，撤销未开仓手动接管",
+            time,
+        )?;
     }
 
     // If user explicitly chose `reevaluate_now`, refresh tracking snapshots & deviation ONLY —
@@ -2658,59 +2920,81 @@ pub fn record_wallet_round_result(
     credit: Amount,
     time: i64,
 ) -> Result<()> {
-    if cost == ZERO {
+    record_wallet_round_result_with_day(c, cfg, leader, cost, credit, cost, credit, time)
+}
+
+/// Like [`record_wallet_round_result`], separating full-round PnL (`round_cost`, `round_credit`)
+/// used for consecutive-loss streak/cooldown from today's Beijing-day realized PnL (`day_cost`,
+/// `day_credit`) used for `wallet_daily_loss` so cross-midnight partial sells never bleed across
+/// days (B10).
+#[allow(clippy::too_many_arguments)]
+pub fn record_wallet_round_result_with_day(
+    c: &Connection,
+    cfg: &Config,
+    leader: &str,
+    round_cost: Amount,
+    round_credit: Amount,
+    day_cost: Amount,
+    day_credit: Amount,
+    time: i64,
+) -> Result<()> {
+    if round_cost == ZERO && day_cost == ZERO {
         return Ok(());
     }
     let risk = Risk::load(c, cfg)?;
     let rules = wallet_rules(c)?;
     let rule = rules.get(leader);
     let mut state = StreakState::load(c, time)?;
-    if credit >= cost {
-        state.wallet_losses.insert(leader.to_owned(), 0);
-        // Keep an active cooldown deadline intact so a concurrent market settling flat/up
-        // cannot prematurely lift a cooldown just triggered by a losing streak (ORD-08).
-        if state
-            .wallet_cooldown
-            .get(leader)
-            .is_some_and(|&until| until <= time)
-        {
-            state.wallet_cooldown.remove(leader);
-        }
-    } else {
-        let loss_amt = cost.saturating_sub(credit);
-        let ws = state.wallet_losses.entry(leader.to_owned()).or_insert(0);
-        *ws = ws.saturating_add(1);
-        let w_streak = *ws;
+    let today_loss_delta = day_cost.saturating_sub(day_credit);
+    if today_loss_delta > ZERO {
         let prev_loss = state.wallet_daily_loss.get(leader).copied().unwrap_or(ZERO);
         state
             .wallet_daily_loss
-            .insert(leader.to_owned(), prev_loss.plus(loss_amt)?);
+            .insert(leader.to_owned(), prev_loss.plus(today_loss_delta)?);
+    }
+    if round_cost > ZERO {
+        if round_credit >= round_cost {
+            state.wallet_losses.insert(leader.to_owned(), 0);
+            // Keep an active cooldown deadline intact so a concurrent market settling flat/up
+            // cannot prematurely lift a cooldown just triggered by a losing streak (ORD-08).
+            if state
+                .wallet_cooldown
+                .get(leader)
+                .is_some_and(|&until| until <= time)
+            {
+                state.wallet_cooldown.remove(leader);
+            }
+        } else {
+            let ws = state.wallet_losses.entry(leader.to_owned()).or_insert(0);
+            *ws = ws.saturating_add(1);
+            let w_streak = *ws;
 
-        // Per-wallet consecutive-loss cooldown.
-        let w_cap = rule
-            .and_then(|r| r.loss_streak)
-            .unwrap_or(risk.wallet_loss_streak);
-        if w_cap > 0 && w_streak >= w_cap {
-            let mins =
-                rule.and_then(|r| r.cooldown_mins)
-                    .unwrap_or(if risk.wallet_cooldown_mins > 0 {
+            // Per-wallet consecutive-loss cooldown.
+            let w_cap = rule
+                .and_then(|r| r.loss_streak)
+                .unwrap_or(risk.wallet_loss_streak);
+            if w_cap > 0 && w_streak >= w_cap {
+                let mins = rule.and_then(|r| r.cooldown_mins).unwrap_or(
+                    if risk.wallet_cooldown_mins > 0 {
                         risk.wallet_cooldown_mins
                     } else {
                         30
-                    });
-            let until = time.saturating_add(i64::from(mins) * 60_000);
-            state.wallet_cooldown.insert(leader.to_owned(), until);
-            let who = crate::monitor::display_name(c, leader)?;
-            db::emit(
-                c,
-                &format!("cooldown:{leader}:{until}"),
-                "钱包风控冷却",
-                time,
-                &format!(
-                    "{who} 连续亏损 {w_streak} 期，已暂停跟随该钱包开仓 {mins} 分钟（至 {}，已有仓位仍会跟随减仓）",
-                    clock(until)
-                ),
-            )?;
+                    },
+                );
+                let until = time.saturating_add(i64::from(mins) * 60_000);
+                state.wallet_cooldown.insert(leader.to_owned(), until);
+                let who = crate::monitor::display_name(c, leader)?;
+                db::emit(
+                    c,
+                    &format!("cooldown:{leader}:{until}"),
+                    "钱包风控冷却",
+                    time,
+                    &format!(
+                        "{who} 连续亏损 {w_streak} 期，已暂停跟随该钱包开仓 {mins} 分钟（至 {}，已有仓位仍会跟随减仓）",
+                        clock(until)
+                    ),
+                )?;
+            }
         }
     }
     state.save(c)

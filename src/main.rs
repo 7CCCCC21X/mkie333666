@@ -17,8 +17,7 @@ use predict_cluster::{
 };
 use serde_json::{Value, json};
 use std::{
-    env,
-    fs::{self, File},
+    env, fs,
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
@@ -249,13 +248,8 @@ async fn serve(
     } else {
         "PAPER"
     };
-    let mut lock = File::options();
-    lock.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut lock, 0o600);
-    let instance = lock.open(path.with_extension("lock"))?;
-    instance.try_lock().context("数据目录已有运行实例")?;
-    let lease_id = format!("inst:{}:{}", std::process::id(), now());
+    let _instance = db::lock_exclusive(path).context("数据目录已有运行实例或维护任务")?;
+    let lease_id = db::new_instance_id();
     let bot = {
         let (cfg, w) = (cfg.clone(), w.clone());
         Bot::load(&cfg)?
@@ -292,7 +286,7 @@ async fn serve(
     #[cfg(feature = "exchange")]
     let service = match (service, executor.as_deref()) {
         (Some(mut net), Some(wallet)) => {
-            net.attach_exchange(wallet)?;
+            net.attach_exchange_with_lease(wallet, Some(lease_id.clone()), reconcile_only)?;
             Some(net)
         }
         (None, Some(_)) => anyhow::bail!("实盘需要只读行情和持仓核对"),
@@ -380,7 +374,7 @@ async fn serve(
     };
     // Book snapshots wait a moment to share a commit. Keep the last ones on the way out.
     let archived = match &service {
-        Some(net) => net.flush_books().await,
+        Some(net) => net.flush_books_force().await,
         None => Ok(()),
     };
     let _ = db::write(&mut c, |tx| {
@@ -538,7 +532,7 @@ async fn main() -> Result<()> {
             let configured = follow::configured(&cfg, &w, true);
             let mut follows = configured.clone();
             let mut refused_follows = Vec::new();
-            let mut has_open_positions = false;
+            let mut preflight_ctx = net::exchange::PreflightContext::default();
             if ledger.is_file() {
                 let c = db::open_readonly(&ledger)?;
                 ensure!(db::flag(&c, "live")?, "实盘账本模式不符");
@@ -549,16 +543,20 @@ async fn main() -> Result<()> {
                 let next = risk::next_start(&c, &cfg)?;
                 console = next != risk::Risk::of(&cfg);
                 next.apply(&mut cfg);
-                has_open_positions = Portfolio::load(&c, &cfg, now())?
+                preflight_ctx.has_open_positions = Portfolio::load(&c, &cfg, now())?
                     .positions
                     .values()
                     .any(|p| p.qty >= predict_cluster::protocol::MIN_SHARES);
+                preflight_ctx.has_unresolved_orders = db::pending(&c, None)?;
+                preflight_ctx.has_wallet_ratio_rule = risk::wallet_rules(&c)?
+                    .values()
+                    .any(|r| r.ratio.is_some_and(|v| v > predict_cluster::units::ZERO));
                 let merge = follow::next_start_detail(&c, &cfg, &configured)?;
                 follows = merge.list;
                 refused_follows = merge.refused;
             }
             let mut report =
-                net::exchange::check_with(&cfg, &w, wallet, has_open_positions).await?;
+                net::exchange::check_with_context(&cfg, &w, wallet, preflight_ctx).await?;
             let settings = Bot::load(&cfg).and_then(|_| check::daily_at(&cfg));
             check::refuse_settings(&mut report, settings.map(drop));
             // The accounts the start will follow, the console's changes included.
@@ -748,6 +746,9 @@ async fn main() -> Result<()> {
                 println!("{token}");
                 return Ok(());
             }
+            // A14: Hold shared flock for the full web-console lifetime so `compact` cannot swap
+            // the underlying SQLite inode while web readers/writers still hold open handles.
+            let _web_lock = db::lock_shared(&path)?;
             let hosts = web::extra_hosts(&env::var("WEB_HOSTS").unwrap_or_default())?;
             let app = web::App::new(&path, cfg, w, live, &token, bind, hosts)?;
             drop(c);

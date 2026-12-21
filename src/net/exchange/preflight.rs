@@ -421,7 +421,10 @@ fn store_snapshot(
             db::lock(c, &id, "本人可卖份额低于策略净持仓")?;
         }
         for (dir, actual) in check_rebates {
-            crate::orders::reconcile_fee_rebate_in(c, &mut p, &id, dir, actual, s.height, t)?;
+            let has_proof = db::flag(c, &format!("rebate_proof:{id}:{dir}:{}", s.height))?;
+            crate::orders::reconcile_fee_rebate_verified(
+                c, &mut p, &id, dir, actual, s.height, t, has_proof,
+            )?;
         }
         db::put(c, &format!("funds:{id}"), &s)?;
     }

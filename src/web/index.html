@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
+<meta name="console-version" content="__CONSOLE_VERSION__">
 <title>Predict 网页控制台</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/app.css">
@@ -38,6 +39,10 @@
     </div>
   </header>
   <div id="banner" class="banner" role="status" hidden></div>
+  <div id="version-banner" class="banner bad" role="alert" hidden>
+    <span>控制台已更新，请刷新页面后再保存配置或执行控制操作。</span>
+    <button id="version-reload" type="button" class="mini primary">立即刷新</button>
+  </div>
   <nav class="tabs" role="tablist" aria-label="视图">
     <button type="button" role="tab" id="t-overview" data-tab="overview" aria-controls="tab-overview" aria-selected="true">总览</button>
     <button type="button" role="tab" id="t-decisions" data-tab="decisions" aria-controls="tab-decisions" aria-selected="false">决策</button>
@@ -169,6 +174,7 @@
                 <option value="target_cash">按目标买入金额比例</option>
                 <option value="target_shares">按目标成交份额比例（FOK 按预算报价）</option>
                 <option value="balance">按自身可用余额比例</option>
+                <option value="target_net_position">按目标实时净持仓比例（净持仓差额同步）</option>
               </select></span>
             </div>
             <div class="field-row" id="row-fixed">
@@ -178,7 +184,54 @@
             <div class="field-row" id="row-ratio" hidden>
               <label for="f-ratio">比例</label>
               <span class="field"><input id="f-ratio" inputmode="decimal" spellcheck="false" aria-describedby="h-ratio"></span>
-              <span class="hint" id="h-ratio">例如 0.1（10%）：按目标金额/目标份额/可用余额计算预算，且不超过单笔上限（份额模式按可见盘口计算资金上限，实盘 FOK 成交价更优时可能成交更多份额，金额绝不超限）</span>
+              <span class="hint" id="h-ratio">例如 0.05（5%）或 0.1（10%）：按所选口径计算预算，且不超过单笔上限（实盘 FOK 成交价更优时可能成交更多份额，金额绝不超限）</span>
+            </div>
+            <div id="net-pos-note" class="net-disclaimer" hidden>
+              <strong>按目标实时净持仓比例说明：</strong>推荐先在模拟盘按 5%（0.05）验证。机器人以目标钱包实时净持仓 <code>T × R</code> 为目标，支持连续加仓与等比例跟卖；开启时若目标已有旧持仓，默认等待其清仓后从新轮开始，绝不盲目追买旧仓或认领执行钱包手工持仓。实盘 FOK 买单若撮合瞬间出现价格改善，实际成交份额可能略高于目标比例，后续不会自动卖出多余份额。
+            </div>
+            <div class="field-row" id="row-net-continuous-add" hidden>
+              <label for="f-net-continuous-add">净持仓连续加仓</label>
+              <span class="field"><select id="f-net-continuous-add">
+                <option value="on">开启（目标加仓时按净持仓差额同步追加，受单笔/单场/日亏上限约束）</option>
+                <option value="off">关闭（仅跟随首次开仓，后续目标加仓不追加）</option>
+              </select></span>
+            </div>
+            <div class="field-row" id="row-catchup-enabled" hidden>
+              <label for="f-catchup-enabled">漏单补齐（默认关闭）</label>
+              <span class="field"><select id="f-catchup-enabled">
+                <option value="off">关闭（漏买仅记入待补队列，不在下次买入时追加）</option>
+                <option value="on">开启（仅在下次目标合格主动买入时，按历史原限价与有效期补齐）</option>
+              </select></span>
+              <span class="hint">绝不因盘口漂移、定时器、重启或对账自动追买；目标减仓时按比例缩减待补额度，清仓或结算时自动作废</span>
+            </div>
+            <div class="field-row" id="row-catchup-max-age" hidden>
+              <label for="f-catchup-max-age">漏单补齐有效期</label>
+              <span class="field"><input id="f-catchup-max-age" inputmode="numeric" spellcheck="false"><span class="unit">秒</span></span>
+              <span class="hint">1 到 300 秒（默认 30 秒），超过有效期的历史漏单自动作废</span>
+            </div>
+            <div class="field-row" id="row-catchup-max-order" hidden>
+              <label for="f-catchup-max-order">单次补齐上限</label>
+              <span class="field"><input id="f-catchup-max-order" inputmode="decimal" spellcheck="false"><span class="unit">U</span></span>
+              <span class="hint">0 为沿用单笔上限；填正数可额外限制单次合并补齐的金额</span>
+            </div>
+            <div class="field-row" id="row-small-fill-accum" hidden>
+              <label for="f-small-fill-accum">小额合并累计（默认关闭）</label>
+              <span class="field"><select id="f-small-fill-accum">
+                <option value="off">关闭（低于交易所起订量直接跳过，绝不强行放大金额）</option>
+                <option value="on">开启（低于起订量时暂存，待下次买入累计满起订量后合并下单）</option>
+              </select></span>
+            </div>
+            <div class="field-row" id="row-allow-takeover" hidden>
+              <label for="f-allow-takeover">允许手动接管已有旧仓</label>
+              <span class="field"><select id="f-allow-takeover">
+                <option value="off">关闭（默认禁止，目标已有旧仓时必须等待清仓后从新轮开始）</option>
+                <option value="on">开启（允许在“持仓与订单”页二次确认后解除等待状态，绝不立即盲目发单）</option>
+              </select></span>
+            </div>
+            <div class="field-row" id="row-net-dev-alert" hidden>
+              <label for="f-net-dev-alert">持仓偏离提醒阈值</label>
+              <span class="field"><input id="f-net-dev-alert" inputmode="decimal" spellcheck="false"><span class="unit">%</span></span>
+              <span class="hint">0 为关闭；例如填 20 表示实际持仓与理想持仓偏离 ≥ 20% 时推送提醒（最多 60 秒一次）</span>
             </div>
             <div class="field-row">
               <label for="f-max-order">单笔上限</label>
@@ -330,11 +383,24 @@
         <label class="check"><input id="d-history" type="checkbox"> 隐藏历史补账</label>
         <span id="d-count" class="muted small"></span>
       </div>
-      <div class="card flush"><div id="d-table" class="scroll"></div></div>
+      <div class="card flush">
+        <div id="d-table" class="scroll"></div>
+        <div id="d-more-bar" class="pad-bar" hidden>
+          <span id="d-more-info" class="muted small"></span>
+          <button id="d-load-more" type="button" class="mini">加载更多历史决策</button>
+        </div>
+      </div>
     </section>
 
     <section id="tab-positions" class="tab" role="tabpanel" aria-labelledby="t-positions" hidden>
       <div id="p-hedges" class="card hedge-card" hidden></div>
+      <div id="p-net-track-card" class="card flush" hidden>
+        <div class="card-head pad">
+          <h2>持仓比例跟踪（按目标实时净持仓）</h2>
+          <span id="p-net-track-sub" class="muted small"></span>
+        </div>
+        <div id="p-net-track-table" class="scroll"></div>
+      </div>
       <div class="card flush">
         <div class="card-head pad"><h2>策略持仓</h2><span id="p-sub" class="muted small"></span></div>
         <div id="p-table" class="scroll"></div>
@@ -607,6 +673,23 @@
         <option value="target_cash">按目标买入金额比例</option>
         <option value="target_shares">按目标成交份额比例（FOK 按预算报价）</option>
         <option value="balance">按自身可用余额比例</option>
+        <option value="target_net_position">按目标实时净持仓比例</option>
+      </select></span>
+    </div>
+    <div class="field-row">
+      <label for="wr-catchup-enabled">漏单补齐</label>
+      <span class="field"><select id="wr-catchup-enabled">
+        <option value="">沿用全局</option>
+        <option value="true">开启（仅下次合格买入触发）</option>
+        <option value="false">关闭</option>
+      </select></span>
+    </div>
+    <div class="field-row">
+      <label for="wr-small-fill-accum">小额合并累计</label>
+      <span class="field"><select id="wr-small-fill-accum">
+        <option value="">沿用全局</option>
+        <option value="true">开启</option>
+        <option value="false">关闭</option>
       </select></span>
     </div>
     <div class="field-row">

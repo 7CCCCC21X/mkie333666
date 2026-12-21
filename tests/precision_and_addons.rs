@@ -838,6 +838,11 @@ fn zero_fill_requote_enforces_strict_safety_guards_and_at_most_once() -> Result<
             error_code: None,
             error_message: None,
             cancel_source: None,
+            same_order_partial: false,
+            net_desired_qty: None,
+            net_planned_delta: None,
+            net_catchup_shares: ZERO,
+            net_clears_small_accum: false,
         };
         c.execute(
             "INSERT INTO intents VALUES(?,?,?,?,?,?)",
@@ -1119,6 +1124,11 @@ fn decisions_linkage_and_per_market_missed_summary_distinguish_terminal_reasons(
             error_code: None,
             error_message: None,
             cancel_source: None,
+            same_order_partial: false,
+            net_desired_qty: None,
+            net_planned_delta: None,
+            net_catchup_shares: ZERO,
+            net_clears_small_accum: false,
         };
         c.execute(
             "INSERT INTO intents VALUES(?,?,?,?,?,?)",

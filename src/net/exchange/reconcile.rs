@@ -71,6 +71,7 @@ fn allowed(c: &Connection, i: &Intent, sub: &Submission, t: i64) -> Result<bool>
     let listed = follow::has(c, &i.leader)?.unwrap_or(false);
     Ok((sub.created..=sub.expires).contains(&t)
         && db::flag(c, "live")?
+        && !db::flag(c, "reconcile_only")?
         && !db::flag(c, "emergency")?
         && !db::flag(c, "reorg")?
         && !db::flag(c, &format!("lock:{}", i.market))?

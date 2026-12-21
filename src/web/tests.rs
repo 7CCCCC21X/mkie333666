@@ -2453,6 +2453,11 @@ async fn web_api_roundtrips_addons_requote_shrink_40pct_and_missed_by_market() -
         error_code: None,
         error_message: None,
         cancel_source: Some("EXCHANGE".into()),
+        same_order_partial: false,
+        net_desired_qty: None,
+        net_planned_delta: None,
+        net_catchup_shares: crate::units::ZERO,
+        net_clears_small_accum: false,
     };
     db::write(&mut c, |tx| {
         tx.execute(
@@ -2849,5 +2854,232 @@ async fn delete_and_restore_accounts_with_position_guards_and_reimport() -> Resu
         .find(|x| x["address"] == manual_addr)
         .expect("manual_addr re-imported");
     assert_eq!(m_row["name"], json!("TempTrader99"));
+    Ok(())
+}
+
+/// E84–E89: `X-Console-Version` header & 409 mismatch guard, `TargetNetPosition` limits roundtrip
+/// + pre-existing target seeding, `POST /api/takeover` preview/refusal/confirm, `GET /api/positions`
+/// `net_tracking`, and `GET /api/decisions?before=<rowid>&limit=...` pagination >200 rows.
+#[tokio::test]
+async fn net_position_web_api_version_guard_takeover_and_decisions_pagination() -> Result<()> {
+    let s = Console::start(false).await?;
+    let cfg = Config::load("config.json")?;
+    let w = Watchlist::load("watchlist.json")?;
+    let wa = w.accounts[0].address.clone();
+    let t = now();
+
+    let hdr = |a: &Answer, k: &str| -> Option<String> {
+        a.headers
+            .iter()
+            .find(|(hk, _)| hk.eq_ignore_ascii_case(k))
+            .map(|(_, v)| v.clone())
+    };
+
+    // E84: `GET /` injects `<meta name="console-version">` and carries `X-Console-Version` header.
+    let home = s.get("/", None).await?;
+    assert_eq!(home.status, 200);
+    let ver = console_version();
+    assert_eq!(hdr(&home, "x-console-version").as_deref(), Some(ver));
+    let html = home.body.as_str().unwrap_or("");
+    assert!(
+        html.contains(&format!("name=\"console-version\" content=\"{ver}\"")),
+        "missing injected console-version meta tag"
+    );
+
+    // E85: POST with mismatched `X-Console-Version` is rejected with 409 Conflict;
+    // POST with matching `X-Console-Version` succeeds.
+    let stale_post = s
+        .post("/api/control/pause", "X-Console-Version: deadbeef0000\r\n")
+        .await?;
+    assert_eq!(stale_post.status, 409, "{}", stale_post.body);
+    assert!(
+        stale_post.body["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("刷新页面"),
+        "{}",
+        stale_post.body
+    );
+    // P2-1: Duplicate X-Console-Version header on POST is rejected with 400 Bad Request.
+    let dup_ver = s
+        .post(
+            "/api/control/pause",
+            &format!("X-Console-Version: {ver}\r\nX-Console-Version: {ver}\r\n"),
+        )
+        .await?;
+    assert_eq!(dup_ver.status, 400, "{}", dup_ver.body);
+
+    let ok_post = s
+        .post(
+            "/api/control/pause",
+            &format!("X-Console-Version: {ver}\r\n"),
+        )
+        .await?;
+    assert_eq!(ok_post.status, 200, "{}", ok_post.body);
+    let _ = s.post("/api/control/resume", "").await?;
+
+    // Seed pre-existing target balance + >220 decision rows + reconcile_only & exec_lease.
+    let mut c = db::open(&s.path)?;
+    db::write(&mut c, |tx| {
+        risk::adopt(tx, &cfg, t)?;
+        db::put(
+            tx,
+            &format!("target:5399100:{wa}"),
+            &json!({"up": "1000", "down": "0"}),
+        )?;
+        db::put(tx, "reconcile_only", &true)?;
+        let _ = db::acquire_exec_lease(tx, "web-test-lease", "paper", true, t)?;
+        for i in 0..225i64 {
+            let ts = t - (225 - i) * 100;
+            tx.execute(
+                "INSERT INTO decisions(id,market,wallet,side,outcome,source_ms,observed_ms,decided_ms,history,reason,decision_us,submit_us,fill_us,intent)
+                 VALUES(?1,'5399100',?2,'BUY','U',?3,?3,?3,0,'未首次跨线',50,NULL,NULL,NULL)",
+                rusqlite::params![format!("pg-dec-{i}"), wa, ts],
+            )?;
+        }
+        Ok(())
+    })?;
+
+    // E86: `/api/limits` round-trips `target_net_position` + all 7 new fields and seeds `waiting_new_round`.
+    let ov = s.get("/api/overview", Some(TOKEN)).await?.body;
+    assert_eq!(ov["reconcile_only"], json!(true));
+    assert_eq!(ov["exec_lease"]["instance_id"], json!("web-test-lease"));
+    let base = ov["limits"]["risk"].clone();
+    let mut next = base.clone();
+    next["sizingMode"] = json!("target_net_position");
+    next["ratio"] = json!("0.05");
+    next["netContinuousAdd"] = json!(true);
+    next["catchupEnabled"] = json!(true);
+    next["catchupMaxAgeMs"] = json!(45000);
+    next["catchupMaxOrder"] = json!("20");
+    let bad_cu = s
+        .post_json(
+            "/api/limits",
+            &json!({"check": true, "base": base, "limits": next}),
+        )
+        .await?;
+    assert_eq!(
+        bad_cu.status, 409,
+        "catchupMaxOrder > maxOrder must be rejected"
+    );
+    next["catchupMaxOrder"] = json!("4");
+    next["smallFillAccumulate"] = json!(true);
+    next["allowManualTakeover"] = json!(false);
+    next["netDeviationAlertBps"] = json!(500);
+    let chk = s
+        .post_json(
+            "/api/limits",
+            &json!({"check": true, "base": base, "limits": next}),
+        )
+        .await?;
+    assert_eq!(chk.status, 200, "{}", chk.body);
+    let saved = s
+        .post_json(
+            "/api/limits",
+            &json!({"check": false, "base": base, "limits": next}),
+        )
+        .await?;
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    assert_eq!(
+        saved.body["limits"]["sizing_mode"],
+        json!("target_net_position")
+    );
+    assert_eq!(saved.body["limits"]["catchup_enabled"], json!(true));
+    assert_eq!(saved.body["limits"]["catchup_max_age_ms"], json!(45000));
+    assert_eq!(saved.body["limits"]["small_fill_accumulate"], json!(true));
+    assert_eq!(saved.body["limits"]["allow_manual_takeover"], json!(false));
+
+    // E89: `/api/positions` exposes seeded `net_tracking` row in `WAITING_NEW_ROUND`.
+    let pos = s.get("/api/positions", Some(TOKEN)).await?.body;
+    let nt = pos["net_tracking"].as_array().unwrap();
+    assert_eq!(nt.len(), 1, "{pos}");
+    assert_eq!(nt[0]["market"], json!("5399100"));
+    assert_eq!(nt[0]["status_tag"], json!("WAITING_NEW_ROUND"));
+    assert_eq!(nt[0]["can_takeover"], json!(true));
+    assert_eq!(nt[0]["allow_manual_takeover"], json!(false));
+
+    // E87: `POST /api/takeover` preview succeeds, commit refuses while allow_manual_takeover=false,
+    // then succeeds after enabling allow_manual_takeover!
+    let prev = s
+        .post_json(
+            "/api/takeover",
+            &json!({"market": "5399100", "wallet": wa, "dir": "U", "mode": "future_only", "check": true}),
+        )
+        .await?;
+    assert_eq!(prev.status, 200, "{}", prev.body);
+    assert_eq!(prev.body["allow_manual_takeover"], json!(false));
+    assert_eq!(prev.body["desired_qty"], json!("0"));
+    assert_eq!(prev.body["full_target_desired_qty"], json!("50"));
+    let refused = s
+        .post_json(
+            "/api/takeover",
+            &json!({"market": "5399100", "wallet": wa, "dir": "U", "mode": "future_only", "check": false}),
+        )
+        .await?;
+    assert_eq!(refused.status, 409, "{}", refused.body);
+
+    // Enable allowManualTakeover then confirm takeover.
+    let base2 = saved.body["limits"]["risk"].clone();
+    let mut next2 = base2.clone();
+    next2["allowManualTakeover"] = json!(true);
+    let en = s
+        .post_json(
+            "/api/limits",
+            &json!({"check": false, "base": base2, "limits": next2}),
+        )
+        .await?;
+    assert_eq!(en.status, 200, "{}", en.body);
+    let taken = s
+        .post_json(
+            "/api/takeover",
+            &json!({"market": "5399100", "wallet": wa, "dir": "U", "mode": "future_only", "check": false}),
+        )
+        .await?;
+    assert_eq!(taken.status, 200, "{}", taken.body);
+    let pos2 = s.get("/api/positions", Some(TOKEN)).await?.body;
+    assert_eq!(pos2["net_tracking"][0]["status_tag"], json!("TAKEN_OVER"));
+
+    // P0-2: Rolling back from target_net_position to fixed sizing (ratio=0, sizingMode reset) succeeds cleanly.
+    let base3 = en.body["limits"]["risk"].clone();
+    let mut back_fixed = base3.clone();
+    back_fixed["ratio"] = json!("0");
+    back_fixed.as_object_mut().unwrap().remove("sizingMode");
+    let rb = s
+        .post_json(
+            "/api/limits",
+            &json!({"check": false, "base": base3, "limits": back_fixed}),
+        )
+        .await?;
+    assert_eq!(rb.status, 200, "{}", rb.body);
+    assert_eq!(rb.body["limits"]["sizing_mode"], json!("target_cash"));
+    assert_eq!(rb.body["limits"]["risk"]["ratio"], json!("0"));
+
+    // E88: `GET /api/decisions?before=<rowid>&limit=100` paginates >220 rows cleanly with headers.
+    let p1 = s.get("/api/decisions?limit=100", Some(TOKEN)).await?;
+    assert_eq!(p1.status, 200);
+    assert_eq!(p1.body.as_array().unwrap().len(), 100);
+    assert_eq!(hdr(&p1, "x-decisions-total").as_deref(), Some("225"));
+    assert_eq!(hdr(&p1, "x-decisions-has-more").as_deref(), Some("true"));
+    let next_before = hdr(&p1, "x-decisions-next-before").unwrap();
+    let p2 = s
+        .get(
+            &format!("/api/decisions?before={next_before}&limit=100"),
+            Some(TOKEN),
+        )
+        .await?;
+    assert_eq!(p2.status, 200);
+    assert_eq!(p2.body.as_array().unwrap().len(), 100);
+    assert_eq!(hdr(&p2, "x-decisions-has-more").as_deref(), Some("true"));
+    let next_before2 = hdr(&p2, "x-decisions-next-before").unwrap();
+    let p3 = s
+        .get(
+            &format!("/api/decisions?before={next_before2}&limit=100"),
+            Some(TOKEN),
+        )
+        .await?;
+    assert_eq!(p3.status, 200);
+    assert_eq!(p3.body.as_array().unwrap().len(), 25);
+    assert_eq!(hdr(&p3, "x-decisions-has-more").as_deref(), Some("false"));
+
     Ok(())
 }

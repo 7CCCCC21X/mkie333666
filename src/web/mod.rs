@@ -68,7 +68,7 @@ const HEADER_TIMEOUT: Duration = Duration::from_secs(20);
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 const BODY_LIMIT: usize = 1024;
 /// Risk updates send both `base` and `limits` snapshots with optional execution settings.
-const LIMITS_BODY_LIMIT: usize = 4096;
+const LIMITS_BODY_LIMIT: usize = 8192;
 /// A follow change lists up to `follow::MOST_ITEMS` addresses, each with a name.
 const FOLLOW_LIMIT: usize = 16 * 1024;
 /// A connection is asked to close after this long. Longer than 2m avoids churn under Cloud Shell's proxy.
@@ -86,6 +86,26 @@ const LOOPBACK: [&str; 3] = ["127.0.0.1", "localhost", "[::1]"];
 /// assigns those names, so allowing the whole domain cannot open the door to DNS rebinding.
 /// It is the one domain `WEB_HOSTS` accepts as a whole, written with its leading dot.
 pub const CLOUD_SHELL: &str = ".cloudshell.dev";
+
+/// Deterministic build + frontend asset version used to detect stale open browser tabs.
+pub fn console_version() -> &'static str {
+    static VER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VER.get_or_init(|| {
+        let mut hasher = Sha3_256::new();
+        hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
+        hasher.update(b":");
+        hasher.update(crate::check::version().as_bytes());
+        hasher.update(b":");
+        hasher.update(INDEX.as_bytes());
+        hasher.update(b":");
+        hasher.update(SCRIPT.as_bytes());
+        hasher.update(b":");
+        hasher.update(STYLE.as_bytes());
+        let sum = hasher.finalize();
+        let hex: String = sum.iter().take(6).map(|b| format!("{b:02x}")).collect();
+        format!("{}-{hex}", env!("CARGO_PKG_VERSION"))
+    })
+}
 
 /// The access token, from WEB_TOKEN or WEB_TOKEN_FILE when either is set. Otherwise a random
 /// token kept in the data directory, readable by the bot's account only. The path is returned
@@ -241,7 +261,10 @@ impl Token {
 enum View {
     Overview,
     Positions,
-    Decisions,
+    Decisions {
+        limit: usize,
+        before: Option<i64>,
+    },
     Alerts,
     Watch,
     Latency,
@@ -250,6 +273,45 @@ enum View {
     Review(Option<i64>),
 }
 type Reply = Response<Full<Bytes>>;
+
+/// Parses `/api/decisions?before=<rowid>&limit=<1..=500>`.
+fn decisions_query(query: Option<&str>) -> Result<(usize, Option<i64>), Reply> {
+    let mut limit = DECISIONS;
+    let mut before = None;
+    let Some(query) = query.filter(|q| !q.is_empty()) else {
+        return Ok((limit, before));
+    };
+    for part in query.split('&') {
+        if part.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = part.split_once('=') else {
+            return Err(error(StatusCode::BAD_REQUEST, "决策分页查询参数无效"));
+        };
+        match k {
+            "before" => {
+                let id = v
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| error(StatusCode::BAD_REQUEST, "before 参数须为正整数"))?;
+                before = Some(id);
+            }
+            "limit" => {
+                let n = v
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| (1..=500).contains(&n))
+                    .ok_or_else(|| {
+                        error(StatusCode::BAD_REQUEST, "limit 参数须在 1 到 500 之间")
+                    })?;
+                limit = n;
+            }
+            _ => return Err(error(StatusCode::BAD_REQUEST, "不支持的分页查询参数")),
+        }
+    }
+    Ok((limit, before))
+}
 
 /// The day `/api/review?day=2026-12-18` asks for. No query means today.
 fn review_day(query: Option<&str>) -> Result<Option<i64>, Reply> {
@@ -339,6 +401,24 @@ struct WakeChange {
 #[serde(deny_unknown_fields)]
 struct TierConfigChange {
     config: crate::tier::TierConfig,
+}
+
+/// Opt-in manual takeover for a `waiting_new_round` TargetNetPosition entry.
+/// `check: true` returns a read-only preview without mutating DB; `check: false` commits.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TakeoverChange {
+    market: String,
+    wallet: String,
+    dir: crate::protocol::Direction,
+    #[serde(default = "default_takeover_mode")]
+    mode: String,
+    #[serde(default)]
+    check: bool,
+}
+
+fn default_takeover_mode() -> String {
+    "future_only".to_owned()
 }
 
 struct ReviewCache {
@@ -508,6 +588,9 @@ impl App {
                 HeaderValue::from_static(value),
             );
         }
+        if let Ok(v) = HeaderValue::from_str(console_version()) {
+            h.insert(HeaderName::from_static("x-console-version"), v);
+        }
         Ok(reply)
     }
     async fn route(self: Arc<Self>, req: Request<Incoming>) -> Result<Reply> {
@@ -517,28 +600,59 @@ impl App {
         let get = req.method() == Method::GET;
         let path = req.uri().path().to_owned();
         if !path.starts_with("/api/") {
-            let asset = match path.as_str() {
-                "/" => Some((INDEX, "text/html; charset=utf-8")),
-                "/app.js" => Some((SCRIPT, "text/javascript; charset=utf-8")),
-                "/app.css" => Some((STYLE, "text/css; charset=utf-8")),
-                _ => None,
-            };
-            return Ok(match asset {
-                Some(_) if !get => not_allowed("GET"),
-                Some((body, kind)) => {
-                    reply(StatusCode::OK, kind, Bytes::from_static(body.as_bytes()))
+            return Ok(match path.as_str() {
+                "/" if !get => not_allowed("GET"),
+                "/" => {
+                    let rendered = INDEX.replace("__CONSOLE_VERSION__", console_version());
+                    reply(StatusCode::OK, "text/html; charset=utf-8", rendered.into())
                 }
-                None => error(StatusCode::NOT_FOUND, "页面不存在"),
+                "/app.js" if !get => not_allowed("GET"),
+                "/app.js" => reply(
+                    StatusCode::OK,
+                    "text/javascript; charset=utf-8",
+                    Bytes::from_static(SCRIPT.as_bytes()),
+                ),
+                "/app.css" if !get => not_allowed("GET"),
+                "/app.css" => reply(
+                    StatusCode::OK,
+                    "text/css; charset=utf-8",
+                    Bytes::from_static(STYLE.as_bytes()),
+                ),
+                _ => error(StatusCode::NOT_FOUND, "页面不存在"),
             });
         }
         if !self.authorized(req.headers()) {
             sleep(DENIED).await;
             return Ok(error(StatusCode::UNAUTHORIZED, "令牌无效或缺失"));
         }
+        // Reject stale browser tabs on write endpoints if they declare an older X-Console-Version,
+        // and reject duplicate X-Console-Version headers (400) so proxies cannot smuggle mismatches.
+        if !get {
+            match single(req.headers(), &HeaderName::from_static("x-console-version")) {
+                Ok(Some(client_ver))
+                    if !client_ver.is_empty() && client_ver != console_version() =>
+                {
+                    return Ok(error(
+                        StatusCode::CONFLICT,
+                        "控制台已更新，请刷新页面后再保存（当前页面版本已过期）",
+                    ));
+                }
+                Err(()) => {
+                    return Ok(error(
+                        StatusCode::BAD_REQUEST,
+                        "请求包含重复的 X-Console-Version 头",
+                    ));
+                }
+                _ => {}
+            }
+        }
         let view = match path.as_str() {
             "/api/overview" => View::Overview,
             "/api/positions" => View::Positions,
-            "/api/decisions" => View::Decisions,
+            "/api/decisions" => match decisions_query(req.uri().query()) {
+                Ok((limit, before)) => View::Decisions { limit, before },
+                Err(reply) => return Ok(reply),
+            },
             "/api/alerts" => View::Alerts,
             "/api/watch" => View::Watch,
             "/api/latency" => View::Latency,
@@ -601,6 +715,12 @@ impl App {
                 }
                 return self.monitor_tier(req).await;
             }
+            "/api/takeover" => {
+                if get {
+                    return Ok(not_allowed("POST"));
+                }
+                return self.takeover(req).await;
+            }
             _ => {
                 let action = match path.as_str() {
                     "/api/control/pause" => Control::Pause,
@@ -618,10 +738,11 @@ impl App {
             return Ok(not_allowed("GET"));
         }
         let app = self.clone();
-        let value = tokio::task::spawn_blocking(move || {
+        let (value, page_meta) = tokio::task::spawn_blocking(move || {
             let mut conn = app.reader.lock().unwrap_or_else(PoisonError::into_inner);
             let c = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
-            match view {
+            let mut meta: Option<(i64, bool, Option<i64>)> = None;
+            let val = match view {
                 View::Overview => {
                     let t = now();
                     let today = crate::units::beijing_day(t);
@@ -677,41 +798,52 @@ impl App {
                             computed
                         }
                     };
-                    report::overview_with_cached(&c, &app.cfg, &app.w, Some(perf), Some(db_health))
+                    report::overview_with_cached(&c, &app.cfg, &app.w, Some(perf), Some(db_health))?
                 }
-                View::Positions => report::positions(&c, &app.cfg, &app.w),
-                View::Decisions => report::decisions(&c, &app.w, DECISIONS),
-                View::Alerts => report::alerts(&c, ALERTS),
-                View::Watch => report::watch(&c, &app.cfg, &app.w),
-                View::Latency => report::latency(&c, &app.w, LATENCY_RUNS, DECISIONS),
+                View::Positions => report::positions(&c, &app.cfg, &app.w)?,
+                View::Decisions { limit, before } => {
+                    let (rows, total, has_more, next_before) =
+                        report::decisions_page(&c, &app.w, limit, before)?;
+                    meta = Some((total, has_more, next_before));
+                    rows
+                }
+                View::Alerts => report::alerts(&c, ALERTS)?,
+                View::Watch => report::watch(&c, &app.cfg, &app.w)?,
+                View::Latency => report::latency(&c, &app.w, LATENCY_RUNS, DECISIONS)?,
                 View::Quality => {
                     let t = now();
                     let today = crate::units::beijing_day(t);
                     let bucket = t.div_euclid(WINDOW_BUCKET_MS);
                     let stamp = review::StatsStamp::load(&c)?;
-                    {
+                    let cached = {
                         let guard = app
                             .quality_cache
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner);
-                        if let Some(hit) = guard.as_ref()
-                            && hit.today == today
-                            && hit.minute_bucket == bucket
-                            && hit.stamp == stamp
-                        {
-                            return Ok(hit.value.clone());
+                        guard
+                            .as_ref()
+                            .filter(|hit| {
+                                hit.today == today
+                                    && hit.minute_bucket == bucket
+                                    && hit.stamp == stamp
+                            })
+                            .map(|hit| hit.value.clone())
+                    };
+                    match cached {
+                        Some(v) => v,
+                        None => {
+                            let computed = review::quality_report(&c, &app.cfg, &app.w, t)?;
+                            *app.quality_cache
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner) = Some(PerfCache {
+                                today,
+                                minute_bucket: bucket,
+                                stamp,
+                                value: computed.clone(),
+                            });
+                            computed
                         }
                     }
-                    let computed = review::quality_report(&c, &app.cfg, &app.w, t)?;
-                    *app.quality_cache
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner) = Some(PerfCache {
-                        today,
-                        minute_bucket: bucket,
-                        stamp,
-                        value: computed.clone(),
-                    });
-                    Ok(computed)
                 }
                 View::Review(day) => {
                     let t = now();
@@ -719,38 +851,62 @@ impl App {
                     let running = db::running(&c, t)?;
                     let bucket = t.div_euclid(WINDOW_BUCKET_MS);
                     let stamp = review::StatsStamp::load(&c)?;
-                    {
+                    let cached = {
                         let guard = app
                             .review_cache
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner);
-                        if let Some(hit) = guard.as_ref()
-                            && hit.day == day
-                            && hit.today == today
-                            && hit.running == running
-                            && hit.stamp == stamp
-                            && (day.is_some_and(|d| d != today) || hit.minute_bucket == bucket)
-                        {
-                            return Ok(hit.value.clone());
+                        guard
+                            .as_ref()
+                            .filter(|hit| {
+                                hit.day == day
+                                    && hit.today == today
+                                    && hit.running == running
+                                    && hit.stamp == stamp
+                                    && (day.is_some_and(|d| d != today)
+                                        || hit.minute_bucket == bucket)
+                            })
+                            .map(|hit| hit.value.clone())
+                    };
+                    match cached {
+                        Some(v) => v,
+                        None => {
+                            let computed = review::view(&c, &app.cfg, &app.w, day, t)?;
+                            *app.review_cache
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner) = Some(ReviewCache {
+                                day,
+                                today,
+                                running,
+                                minute_bucket: bucket,
+                                stamp,
+                                value: computed.clone(),
+                            });
+                            computed
                         }
                     }
-                    let computed = review::view(&c, &app.cfg, &app.w, day, t)?;
-                    *app.review_cache
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner) = Some(ReviewCache {
-                        day,
-                        today,
-                        running,
-                        minute_bucket: bucket,
-                        stamp,
-                        value: computed.clone(),
-                    });
-                    Ok(computed)
                 }
-            }
+            };
+            Ok::<_, anyhow::Error>((val, meta))
         })
         .await??;
-        Ok(json_reply(StatusCode::OK, &value))
+        let mut resp = json_reply(StatusCode::OK, &value);
+        if let Some((total, has_more, next_before)) = page_meta {
+            let h = resp.headers_mut();
+            if let Ok(v) = HeaderValue::from_str(&total.to_string()) {
+                h.insert(HeaderName::from_static("x-decisions-total"), v);
+            }
+            h.insert(
+                HeaderName::from_static("x-decisions-has-more"),
+                HeaderValue::from_static(if has_more { "true" } else { "false" }),
+            );
+            if let Some(nb) = next_before
+                && let Ok(v) = HeaderValue::from_str(&nb.to_string())
+            {
+                h.insert(HeaderName::from_static("x-decisions-next-before"), v);
+            }
+        }
+        Ok(resp)
     }
     async fn control(self: Arc<Self>, req: Request<Incoming>, action: Control) -> Result<Reply> {
         let body = match body(req, BODY_LIMIT).await {
@@ -1100,6 +1256,66 @@ impl App {
             report::watch(&tx, &app.cfg, &app.w)
         });
         match saved.await? {
+            Ok(view) => Ok(json_reply(StatusCode::OK, &view)),
+            Err(e) => match e.downcast_ref::<Refused>() {
+                Some(refused) => Ok(error(StatusCode::CONFLICT, &refused.0)),
+                None => Err(e),
+            },
+        }
+    }
+    /// Preview or commit opt-in manual takeover for a `waiting_new_round` TargetNetPosition entry.
+    async fn takeover(self: Arc<Self>, req: Request<Incoming>) -> Result<Reply> {
+        let body = match body(req, limit("/api/takeover")).await {
+            Ok(body) => body,
+            Err(reply) => return Ok(reply),
+        };
+        let Ok(change) = serde_json::from_slice::<TakeoverChange>(&body) else {
+            return Ok(error(StatusCode::BAD_REQUEST, "手动接管请求的格式不对"));
+        };
+        if change.market.trim().is_empty() {
+            return Ok(error(StatusCode::BAD_REQUEST, "缺少市场 ID"));
+        }
+        let app = self.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let t = now();
+            if change.check {
+                let mut r = app.reader.lock().unwrap_or_else(PoisonError::into_inner);
+                let tx = r.transaction_with_behavior(TransactionBehavior::Deferred)?;
+                return crate::net_pos::manual_takeover(
+                    &tx,
+                    &app.cfg,
+                    &change.market,
+                    &change.wallet,
+                    change.dir,
+                    &change.mode,
+                    true,
+                    t,
+                );
+            }
+            let preview = {
+                let mut c = app.writer.lock().unwrap_or_else(PoisonError::into_inner);
+                let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let preview = crate::net_pos::manual_takeover(
+                    &tx,
+                    &app.cfg,
+                    &change.market,
+                    &change.wallet,
+                    change.dir,
+                    &change.mode,
+                    false,
+                    t,
+                )?;
+                tx.commit()?;
+                preview
+            };
+            app.clear_caches();
+            let mut r = app.reader.lock().unwrap_or_else(PoisonError::into_inner);
+            let tx = r.transaction_with_behavior(TransactionBehavior::Deferred)?;
+            let mut view = report::positions(&tx, &app.cfg, &app.w)?;
+            view["takeover"] = preview;
+            Ok::<_, anyhow::Error>(view)
+        });
+        match res.await? {
             Ok(view) => Ok(json_reply(StatusCode::OK, &view)),
             Err(e) => match e.downcast_ref::<Refused>() {
                 Some(refused) => Ok(error(StatusCode::CONFLICT, &refused.0)),

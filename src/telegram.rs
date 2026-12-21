@@ -216,7 +216,7 @@ const RISK_CONFIRM_TAG: &str = "confirm_risk";
 /// A confirmation counts only this soon after the tap that asked for it.
 const CONFIRM_MS: i64 = 60_000;
 /// The list behind Telegram's menu button. Picking one sends it at once, like typing it.
-const MENU: [(&str, &str); 33] = [
+const MENU: [(&str, &str); 36] = [
     ("status", "查看数据源、暂停状态和持仓"),
     (
         "check",
@@ -283,9 +283,18 @@ const MENU: [(&str, &str); 33] = [
     ),
     (
         "ratio",
-        "设置跟单比例：如 /ratio 10% 50（目标买入额 10%，上限 50 U）",
+        "设置跟单比例：如 /ratio 5% 50 net（按目标实时净持仓 5%，上限 50 U；也支持 cash|shares|balance）",
     ),
     ("fixed", "设置每单固定金额：如 /fixed 20（或 /fixed 20 50）"),
+    (
+        "tracking",
+        "净持仓跟踪：查看目标净持仓、我方持仓、偏离与等待新轮状态（/tracking [钱包]）",
+    ),
+    ("gaps", "漏单待补队列：查看历史漏买记录、限价与剩余有效期"),
+    (
+        "catchup",
+        "漏单补齐开关：/catchup on|off [秒数] [上限U]（默认关闭，仅在下次合格买入时触发）",
+    ),
     (
         "instant",
         "即时跟单开关：/instant on|off（开启后一有主动买入就自动跟）",
@@ -312,13 +321,13 @@ const MENU_TEXT: &str = "按钮在输入框下方：
 最近决策：目标钱包最近 10 笔实时成交，跟了没有，没跟的原因
 订单持仓：现金、当前持仓和最近 8 笔订单的结果
 复盘（/review、/daily）：顶部问题速览 + 每一期盈亏胜率 + 未跟原因（支持 /review 昨天 或 /review 2026-12-18）
-资金与快捷查询：/balance（资金余额明细）、/positions（当前持仓与浮盈）、/pnl（收益与盈亏比）、/risk（风控开关与冷却）、/latency（延迟分布）
+资金与快捷查询：/balance（资金余额明细）、/positions（当前持仓与浮盈）、/tracking（净持仓比例跟踪）、/gaps（漏单待补队列）、/pnl（收益与盈亏比）、/risk（风控开关与冷却）、/latency（延迟分布）
 钱包排行：按近 24 小时、7 天、全部统计我跟各钱包的胜率、ROI 与净盈亏（/wallet 用户名或地址 看单钱包详情）
 跟单质量（/quality）：对比目标原始盈亏与我方实盘盈亏、滑点、手续费及“目标赢但我方亏”归因
 跟单名单：现在跟单的账号、我的跟单盈亏胜率、最近投注时间和修改方法
 监控分层（/monitor、/active、/sleeping）：查看四级监控统计、活跃/低频/休眠钱包与今日唤醒
 添加跟单：弹出回复框，直接回复要跟单的地址
-跟单设置：查看当前的跟单模式、下单方式（固定金额/按比例）、单笔上限和即时跟单开关
+跟单设置：查看当前的跟单模式、下单方式（固定金额/按比例/按目标净持仓）、单笔上限和即时跟单开关
 即时跟单：一键核对并切换“一有主动买入就自动跟”（开启后不再要求 3 秒内买满 500 U）
 暂停开仓：不再开新仓，仍会跟随减仓
 紧急停止：冻结全部自动交易，包括减仓
@@ -328,8 +337,8 @@ const MENU_TEXT: &str = "按钮在输入框下方：
 • 改跟单名单：点“添加跟单”或发 /follow、/watch、/unfollow，核对后 60 秒内点确认保存。
 • 唤醒与刷新：发 /wake 地址或名称 手动唤醒，/refresh 地址或名称 立即核验（不改跟单授权）。
 • 切跟单模式：发 /mode independent（多地址独立跟单）、/mode single（单地址先到先跟）或 /mode quorum 2（多钱包同向确认）。
-• 设跟单比例/固定金额：发 /ratio 10% 50（按目标 10%，上限 50 U）或 /fixed 20（每单固定 20 U）。
-• 切换实验开关：发 /instant on|off、/tickfix on|off、/shrink on 40%、/wait 250、/add 2 或 /requote on|off（实盘零成交重报仅影子记录）。";
+• 设跟单比例/固定金额：发 /ratio 5% 50 net（按目标实时净持仓 5%，上限 50 U）、/ratio 10% 50 或 /fixed 20。
+• 切换实验开关：发 /catchup on 30（漏单补齐，默认关）、/instant on|off、/tickfix on|off、/shrink on 40%、/wait 250、/add 2 或 /requote on|off（实盘零成交重报仅影子记录）。";
 
 /// The two risk-reducing actions a chat can take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -477,6 +486,8 @@ enum Ask {
     Requote(String),
     /// `/tickfix <on|off>`: toggle provable single-fill 1-wei tick recovery (default OFF).
     TickFix(String),
+    /// `/catchup <on|off> [secs] [max_order]`: toggle missed-fill catch-up in TargetNetPosition mode.
+    Catchup(String),
     /// Confirmation button for a checked risk/sizing/trigger change.
     ApplyRisk(Option<i64>),
     Menu,
@@ -507,6 +518,10 @@ enum Ask {
     Balance,
     /// Open positions, hedges, and mark-to-market (`/positions`).
     Positions,
+    /// Net-position tracking dashboard (`/tracking [wallet]`).
+    Tracking(String),
+    /// Pending missed-fill catch-up queue (`/gaps`).
+    Gaps,
     /// Today & overall PnL, win rate, payoff ratio, and top wallets (`/pnl`).
     Pnl,
     /// Active risk limits, guardrails, and cooldowns (`/risk`).
@@ -572,6 +587,9 @@ fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
         if name == "/refresh" {
             return Some(Ask::Refresh(addresses(text).trim().to_owned()));
         }
+        if name == "/tracking" {
+            return Some(Ask::Tracking(addresses(text).trim().to_owned()));
+        }
         if name == "/review" || name == "/daily" {
             let arg = addresses(text).trim();
             if !arg.is_empty() {
@@ -620,6 +638,9 @@ fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
         if name == "/tickfix" {
             return Some(Ask::TickFix(addresses(text).trim().to_owned()));
         }
+        if name == "/catchup" {
+            return Some(Ask::Catchup(addresses(text).trim().to_owned()));
+        }
         if let Some(mode) = Mode::ALL.into_iter().find(|m| m.command() == name) {
             return Some(if addresses(text).trim().is_empty() {
                 Ask::Prompt(mode)
@@ -636,6 +657,7 @@ fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
         Some("/sleeping") => Ask::Sleeping,
         Some("/balance") => Ask::Balance,
         Some("/positions") => Ask::Positions,
+        Some("/gaps") => Ask::Gaps,
         Some("/pnl") => Ask::Pnl,
         Some("/risk") => Ask::RiskView,
         Some("/latency") => Ask::Latency,
@@ -750,6 +772,7 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
             risk::SizingMode::TargetCash => "目标买入额",
             risk::SizingMode::TargetShares => "目标买入份额",
             risk::SizingMode::Balance => "可用余额",
+            risk::SizingMode::TargetNetPosition => "目标实时净持仓",
         };
         format!(
             "按比例：{mode_basis} × {}，单笔上限 {} U{bal_cap}",
@@ -819,6 +842,19 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
         } else {
             parts.push("同向加仓关闭".into());
         }
+        if risk.sizing_mode == risk::SizingMode::TargetNetPosition || risk.catchup_enabled {
+            parts.push(if risk.catchup_enabled {
+                format!(
+                    "漏单补齐开（{}秒）",
+                    crate::net_pos::effective_catchup_age_ms(&risk) / 1000
+                )
+            } else {
+                "漏单补齐关".into()
+            });
+        }
+        if risk.small_fill_accumulate {
+            parts.push("小额合并开".into());
+        }
         if risk.requote_on_zero_fill {
             if live {
                 parts.push("零成交安全重报开（实盘仅只读影子）".into());
@@ -869,7 +905,10 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
 买价与连亏：最高买价 {} · 连亏保护：{streak}\n\n\
 快捷修改（私信机器人发送，核对后点确认保存）：\n\
 • /mode independent — 切为多地址独立跟单（single 单地址 / quorum 2 多钱包同向确认）\n\
-• /ratio 10% 50 — 按目标买入额 10% 跟单，单笔上限 50 U（可加 shares 或 balance 切换按份额/按余额）\n\
+• /ratio 10% 50 — 按目标买入金额 10% 跟单，单笔上限 50 U（也支持 shares / balance）\n\
+• /ratio 5% 50 net — 按目标实时净持仓 5% 跟单，单笔上限 50 U\n\
+• /tracking [钱包] — 查看净持仓比例跟踪与偏离；/gaps 查看待补漏单\n\
+• /catchup on 30 — 开启净持仓漏单补齐（30 秒内，仅下次合格买入触发；/catchup off 关闭）\n\
 • /fixed 20 — 切回每单固定 20 U（也可 /fixed 20 50 同时设单笔上限）\n\
 • /cap 10% — 单笔不超过可用余额 10%（/cap off 关闭）\n\
 • /tickfix on — 开启单笔精确 1-wei 跳档还原（默认关闭，仅还原可证明的取整截断）\n\
@@ -975,6 +1014,7 @@ fn preview_ratio(
         return Ok((
             format!(
                 "设置跟单比例\n{now_mode}\n\n用法：\n\
+• /ratio 5% 50 net — 按目标实时净持仓 5% 同步跟单，单笔上限 50 U（支持连续加仓与等比例跟卖；开启时目标已有旧仓默认等待新轮）\n\
 • /ratio 10% 50 — 按目标买入额 10% 跟单，单笔上限 50 U\n\
 • /ratio 10% 50 shares — 按目标成交份额 10% 计算盘口预算（我方盘口更便宜时少花 U；注：实盘 FOK 按预算成交，撮合瞬间价格改善时成交份额可能略高于该比例）\n\
 • /ratio 5% 50 balance — 按自身可用余额 5% 跟单\n\
@@ -987,7 +1027,7 @@ fn preview_ratio(
     }
     if parts.len() > 3 {
         return Ok((
-            "参数太多。用法：/ratio 10% [单笔上限U] [cash|shares|balance]".into(),
+            "参数太多。用法：/ratio 5% 50 net（或 cash|shares|balance）".into(),
             None,
         ));
     }
@@ -995,6 +1035,9 @@ fn preview_ratio(
     if matches!(first.as_str(), "0" | "0%" | "0％" | "off" | "关" | "关闭") {
         let mut next = current.clone();
         next.ratio = ZERO;
+        if next.sizing_mode == risk::SizingMode::TargetNetPosition {
+            next.sizing_mode = risk::SizingMode::TargetCash;
+        }
         if let Some(cap_str) = parts.get(1) {
             let Some(cap) = parse_usdt(cap_str) else {
                 return Ok((
@@ -1037,7 +1080,7 @@ fn preview_ratio(
         } else {
             return Ok((
                 format!(
-                    "无法识别参数：{extra_arg}。单笔上限请填正数（如 50），模式可填 cash / shares / balance"
+                    "无法识别参数：{extra_arg}。单笔上限请填正数（如 50），模式可填 net / cash / shares / balance"
                 ),
                 None,
             ));
@@ -1067,6 +1110,11 @@ fn preview_ratio(
         ),
         risk::SizingMode::Balance => format!(
             "按可用余额 ×{}、单笔上限 {} U：每单按自身可用余额比例计算，与对方单笔体量解耦",
+            format_ratio(next.ratio),
+            short(next.max_order),
+        ),
+        risk::SizingMode::TargetNetPosition => format!(
+            "按目标实时净持仓 ×{}、单笔上限 {} U：仅跟踪目标主动买入后的净持仓差额，支持连续加仓与等比例跟卖；开启时目标已有旧仓默认等待其清仓后从新轮开始（注：实盘 FOK 若撮合价格改善，实际成交份额可能略高于该比例，后续不会自动卖出多余份额）",
             format_ratio(next.ratio),
             short(next.max_order),
         ),
@@ -1112,6 +1160,9 @@ fn preview_fixed(
     };
     let mut next = current.clone();
     next.ratio = ZERO;
+    if next.sizing_mode == risk::SizingMode::TargetNetPosition {
+        next.sizing_mode = risk::SizingMode::TargetCash;
+    }
     next.fixed = fixed;
     if let Some(cap_str) = parts.get(1) {
         let Some(cap) = parse_usdt(cap_str) else {
@@ -1582,6 +1633,104 @@ fn preview_tickfix(
         "说明：仅当目标单笔成交满足 cash == floor(qty * tick_price)（误差 ≤ 1 wei）时才还原，绝不放宽真实限价或对多笔混合成交向上取整".to_owned()
     });
     preview_risk_change(c, cfg, "修改单笔精确跳档还原", next, note, code)
+}
+
+fn preview_catchup(
+    c: &Connection,
+    cfg: &Config,
+    arg: &str,
+    code: i64,
+) -> Result<(String, Option<(Risk, Risk)>)> {
+    let current = Risk::load(c, cfg)?;
+    let parts: Vec<&str> = arg.split_whitespace().collect();
+    if parts.is_empty() {
+        let cur = if current.catchup_enabled {
+            format!(
+                "当前：开启（有效期 {} 秒，单次补齐上限 {}）",
+                crate::net_pos::effective_catchup_age_ms(&current) / 1000,
+                if current.catchup_max_order > ZERO {
+                    format!("{} U", short(current.catchup_max_order))
+                } else {
+                    "沿用单笔上限".to_owned()
+                }
+            )
+        } else {
+            "当前：关闭（漏买仅记录待补队列，不在下次买入时追加补齐）".to_owned()
+        };
+        return Ok((
+            format!(
+                "{cur}\n用法：\n\
+• /catchup on — 开启漏单补齐（默认 30 秒，仅在下次合格买入信号时触发，绝不因盘口漂移或重启自动追买）\n\
+• /catchup on 45 20 — 开启并设有效期 45 秒、单次补齐上限 20 U\n\
+• /catchup off — 关闭漏单补齐"
+            ),
+            None,
+        ));
+    }
+    if parts.len() > 3 {
+        return Ok((
+            "参数太多。用法：/catchup on|off [秒数] [上限U]".into(),
+            None,
+        ));
+    }
+    let mut next = current.clone();
+    let lower = parts[0].to_ascii_lowercase();
+    match lower.as_str() {
+        "on" | "1" | "true" | "开" | "开启" => {
+            next.catchup_enabled = true;
+            if let Some(sec_raw) = parts.get(1) {
+                let digits = sec_raw
+                    .to_ascii_lowercase()
+                    .trim_end_matches('s')
+                    .trim_end_matches('秒')
+                    .to_owned();
+                let Ok(secs) = digits.parse::<u32>() else {
+                    return Ok((
+                        format!("有效期格式不对：{sec_raw}，请填 1–300 之间的秒数"),
+                        None,
+                    ));
+                };
+                if !(1..=300).contains(&secs) {
+                    return Ok(("补齐有效期须在 1 至 300 秒之间".into(), None));
+                }
+                next.catchup_max_age_ms = secs.saturating_mul(1000);
+            } else if next.catchup_max_age_ms == 0 {
+                next.catchup_max_age_ms = crate::net_pos::DEFAULT_CATCHUP_MAX_AGE_MS;
+            }
+            if let Some(cap_raw) = parts.get(2) {
+                let cap_lc = cap_raw.to_ascii_lowercase();
+                if matches!(cap_lc.as_str(), "0" | "off" | "none") {
+                    next.catchup_max_order = ZERO;
+                } else {
+                    let Some(cap) = parse_usdt(cap_raw) else {
+                        return Ok((
+                            format!("补齐上限格式不对：{cap_raw}，请填正数（如 20）或 0"),
+                            None,
+                        ));
+                    };
+                    next.catchup_max_order = cap;
+                }
+            }
+        }
+        "off" | "0" | "false" | "关" | "关闭" => {
+            next.catchup_enabled = false;
+        }
+        other => {
+            return Ok((
+                format!("无法识别：{other}\n用法：/catchup on [秒数] [上限U] 或 /catchup off"),
+                None,
+            ));
+        }
+    }
+    let note = if next.catchup_enabled {
+        Some(
+            "说明：补齐仅在目标产生下一次合格主动买入信号时触发，严格受各历史漏单原限价、有效期、单笔/单场/余额/日亏上限约束；目标减仓时按比例缩减待补额度，目标清仓或市场结算时自动清空"
+                .to_owned(),
+        )
+    } else {
+        None
+    };
+    preview_risk_change(c, cfg, "修改净持仓漏单补齐", next, note, code)
 }
 /// The reply to addresses sent after /follow, /watch or /unfollow, and what its button saves:
 /// nothing when there is nothing to save or when the confirmation text would be truncated.
@@ -2154,18 +2303,25 @@ impl Bot {
         }))
     }
     pub async fn send(&self, job: &Delivery) -> SendResult {
-        self.send_with_ids(job).await.0
+        self.send_with_ids_from(job, 0).await.0
     }
-    async fn send_with_ids(&self, job: &Delivery) -> (SendResult, Vec<i64>) {
+    fn page_cursor_key(alert: &str, chat: i64) -> String {
+        format!("tg_page_cursor:{alert}:{chat}")
+    }
+    async fn send_with_ids_from(
+        &self,
+        job: &Delivery,
+        start_page: usize,
+    ) -> (SendResult, Vec<i64>, usize) {
         // Normalize legacy `/profile/` links before pagination, truncation, and UTF-16 entity
         // offset computation without modifying historical rows or delivery IDs in SQLite.
         let body = crate::units::normalize_legacy_predict_links(&job.text);
         if job.chat == 0 {
             println!("Telegram 预览\n{body}");
-            return (SendResult::Sent, vec![]);
+            return (SendResult::Sent, vec![], 1);
         }
         if !self.chats.contains(&job.chat) {
-            return (SendResult::Rejected(403), vec![]);
+            return (SendResult::Rejected(403), vec![], start_page);
         }
         // Long read-only pages (/list, /review, /rank) and long /unfollow prompts are split
         // cleanly on newline boundaries instead of dropping trailing lines.
@@ -2187,7 +2343,8 @@ impl Bot {
         let keyboard = self.keyboard(&job.id);
         let total = pages.len();
         let mut sent_ids = vec![];
-        for (idx, chunk) in pages.into_iter().enumerate() {
+        let mut next_cursor = start_page.min(total);
+        for (idx, chunk) in pages.into_iter().enumerate().skip(next_cursor) {
             let text = fit(&chunk);
             let mut message = json!({
                 "chat_id": job.chat,
@@ -2218,11 +2375,14 @@ impl Bot {
                 result => result,
             };
             match res {
-                Ok(id) => sent_ids.push(id),
-                Err(err) => return (err, sent_ids),
+                Ok(id) => {
+                    sent_ids.push(id);
+                    next_cursor = idx + 1;
+                }
+                Err(err) => return (err, sent_ids, next_cursor),
             }
         }
-        (SendResult::Sent, sent_ids)
+        (SendResult::Sent, sent_ids, total)
     }
     async fn post(&self, message: &Value) -> std::result::Result<i64, SendResult> {
         match self.call("sendMessage", message.clone()).await {
@@ -2253,6 +2413,16 @@ impl Bot {
         result: SendResult,
         time: i64,
     ) -> Result<()> {
+        self.finish_with_cursor(db, job, result, None, time)
+    }
+    fn finish_with_cursor(
+        &self,
+        db: &Connection,
+        job: &Delivery,
+        result: SendResult,
+        next_cursor: Option<usize>,
+        time: i64,
+    ) -> Result<()> {
         let (state, code, wait) = match result {
             SendResult::Sent => (if job.chat == 0 { "preview" } else { "sent" }, 200, 0),
             SendResult::Retry(sec, code) if job.attempts + 1 < self.max_attempts => {
@@ -2264,6 +2434,14 @@ impl Bot {
         db.execute("UPDATE delivery SET state=?,attempts=attempts+1,due_ms=?,lease_until=0,last_status=?,sent_ms=?
             WHERE alert=? AND chat=? AND lease_until=? AND state='queued'",
             params![state,time+(wait*1000) as i64,code,(state=="sent"||state=="preview").then_some(time),job.id,job.chat,job.lease])?;
+        let cursor_key = Self::page_cursor_key(&job.id, job.chat);
+        if state == "queued" {
+            if let Some(cur) = next_cursor.filter(|&c| c > 0) {
+                db::put(db, &cursor_key, &cur)?;
+            }
+        } else {
+            db.execute("DELETE FROM kv WHERE key=?", [&cursor_key])?;
+        }
         if state == "failed" {
             eprintln!("Telegram 投递失败，状态码 {code}，请检查收件人和本地配置")
         }
@@ -2273,14 +2451,16 @@ impl Bot {
         let Some(job) = self.claim(db, now())? else {
             return Ok(false);
         };
-        let (result, sent_ids) = self.send_with_ids(&job).await;
+        let start_page =
+            db::get::<usize>(db, &Self::page_cursor_key(&job.id, job.chat))?.unwrap_or(0);
+        let (result, sent_ids, next_cursor) = self.send_with_ids_from(&job, start_page).await;
         let prompt = self.prompt_mode(&job.id);
         let t = now();
         db::write(db, |c| {
             if let Some(mode) = prompt {
                 self.remember_prompts(c, job.chat, mode, &sent_ids)?;
             }
-            self.finish(c, &job, result, t)
+            self.finish_with_cursor(c, &job, result, Some(next_cursor), t)
         })?;
         Ok(true)
     }
@@ -2291,15 +2471,20 @@ impl Bot {
                 let mut c = db
                     .lock()
                     .map_err(|_| anyhow::anyhow!("Telegram 发送数据库连接锁异常"))?;
-                bot.claim(&mut c, now())
+                let Some(job) = bot.claim(&mut c, now())? else {
+                    return Ok::<_, anyhow::Error>(None);
+                };
+                let start_page =
+                    db::get::<usize>(&c, &Self::page_cursor_key(&job.id, job.chat))?.unwrap_or(0);
+                Ok(Some((job, start_page)))
             })
             .await
             .context("Telegram 发送取件任务异常退出")??
         };
-        let Some(job) = claimed else {
+        let Some((job, start_page)) = claimed else {
             return Ok(false);
         };
-        let (result, sent_ids) = self.send_with_ids(&job).await;
+        let (result, sent_ids, next_cursor) = self.send_with_ids_from(&job, start_page).await;
         let prompt = self.prompt_mode(&job.id);
         let t = now();
         let (bot, db) = (self.clone(), db.clone());
@@ -2311,7 +2496,7 @@ impl Bot {
                 if let Some(mode) = prompt {
                     bot.remember_prompts(c, job.chat, mode, &sent_ids)?;
                 }
-                bot.finish(c, &job, result, t)
+                bot.finish_with_cursor(c, &job, result, Some(next_cursor), t)
             })
         })
         .await
@@ -2404,6 +2589,8 @@ impl Bot {
             Ask::Sleeping => Some(self.sleeping_view(db)),
             Ask::Balance => Some(self.balance_view(db)),
             Ask::Positions => Some(self.positions_view(db)),
+            Ask::Tracking(arg) => Some(self.tracking_view(db, arg)),
+            Ask::Gaps => Some(self.gaps_view(db)),
             Ask::Pnl => Some(self.pnl_view(db)),
             Ask::RiskView => Some(self.risk_view(db)),
             Ask::Latency => Some(self.latency_view(db)),
@@ -2450,6 +2637,8 @@ impl Bot {
                 | Ask::Sleeping
                 | Ask::Balance
                 | Ask::Positions
+                | Ask::Tracking(_)
+                | Ask::Gaps
                 | Ask::Pnl
                 | Ask::RiskView
                 | Ask::Latency => page.take().unwrap_or_default(),
@@ -2535,6 +2724,7 @@ impl Bot {
                 | Ask::Add(_)
                 | Ask::Requote(_)
                 | Ask::TickFix(_)
+                | Ask::Catchup(_)
                 | Ask::ApplyRisk(_)
                     if !private =>
                 {
@@ -2551,6 +2741,7 @@ impl Bot {
                 | Ask::Add(_)
                 | Ask::Requote(_)
                 | Ask::TickFix(_)
+                | Ask::Catchup(_)
                 | Ask::ApplyRisk(_)
                     if self.settings.is_none() =>
                 {
@@ -2566,7 +2757,8 @@ impl Bot {
                 | Ask::Mode(_)
                 | Ask::Add(_)
                 | Ask::Requote(_)
-                | Ask::TickFix(_) => {
+                | Ask::TickFix(_)
+                | Ask::Catchup(_) => {
                     let (cfg, _) = self.settings.as_deref().context("缺少设置")?;
                     let (reply, plan) = match &asked {
                         Ask::Ratio(arg) => preview_ratio(c, cfg, arg, message)?,
@@ -2580,6 +2772,7 @@ impl Bot {
                         Ask::Add(arg) => preview_add(c, cfg, arg, message)?,
                         Ask::Requote(arg) => preview_requote(c, cfg, arg, message)?,
                         Ask::TickFix(arg) => preview_tickfix(c, cfg, arg, message)?,
+                        Ask::Catchup(arg) => preview_catchup(c, cfg, arg, message)?,
                         _ => unreachable!(),
                     };
                     if let Some((base, next)) = plan {
@@ -2769,6 +2962,26 @@ impl Bot {
         let (cfg, _) = settings.as_ref();
         crate::check::snapshot(db, |c| settings_page(c, cfg))
             .unwrap_or_else(|e| format!("跟单设置没有完成：{e:#}"))
+    }
+    /// Active TargetNetPosition tracking summary for `/tracking [wallet]`.
+    fn tracking_view(&self, db: &mut Connection, filter: &str) -> String {
+        let Some(settings) = &self.settings else {
+            return "净持仓跟踪只能在常驻进程里使用".to_owned();
+        };
+        let (cfg, _) = settings.as_ref();
+        crate::check::snapshot(db, |c| {
+            crate::net_pos::format_tracking_page(c, cfg, filter, now())
+        })
+        .unwrap_or_else(|e| format!("净持仓跟踪查询没有完成：{e:#}"))
+    }
+    /// Pending missed-fill catch-up queue for `/gaps`.
+    fn gaps_view(&self, db: &mut Connection) -> String {
+        let Some(settings) = &self.settings else {
+            return "漏单待补队列只能在常驻进程里使用".to_owned();
+        };
+        let (cfg, _) = settings.as_ref();
+        crate::check::snapshot(db, |c| crate::net_pos::format_gaps_page(c, cfg, now()))
+            .unwrap_or_else(|e| format!("漏单待补队列查询没有完成：{e:#}"))
     }
     fn monitor_view(&self, db: &mut Connection) -> String {
         let Some(settings) = &self.settings else {
@@ -3579,6 +3792,9 @@ mod tests {
                     "settings",
                     "ratio",
                     "fixed",
+                    "tracking",
+                    "gaps",
+                    "catchup",
                     "instant",
                     "mode",
                     "tickfix",
@@ -5237,6 +5453,185 @@ mod tests {
         // In live mode, `/requote on` clearly warns it runs in read-only shadow mode only.
         let (p_rq, _) = dm(&bot, &mut c, 10, 7, "/requote on")?.unwrap();
         assert!(p_rq.contains("影子"), "{p_rq}");
+        Ok(())
+    }
+
+    /// E90–E93 & E95: `/ratio 5% 50 net`, `/tracking`, `/gaps`, `/catchup on|off`, and group guards.
+    #[test]
+    fn telegram_net_position_commands_and_group_guards() -> Result<()> {
+        let mut c = db::memory()?;
+        let (mut bot, cfg, w) = follow_bot(&c)?;
+        risk::adopt(&c, &cfg, now())?;
+        bot.chats.push(42);
+        bot.install(&c)?;
+        let wa = w.accounts[0].address.clone();
+
+        // Seed a pre-existing target position so switching via `/ratio 5% 50 net` auto-seeds `waiting_new_round`.
+        db::put(
+            &c,
+            &format!("target:5399200:{wa}"),
+            &json!({"up": "1000", "down": "0"}),
+        )?;
+
+        // E95: Group chat must refuse write commands `/ratio 5% 50 net` & `/catchup on`,
+        // while allowing read-only `/tracking` and `/gaps`.
+        let (grp_r, _) = tap(&bot, &mut c, 1, 7, "/ratio 5% 50 net")?.unwrap();
+        assert!(grp_r.contains("私信"), "{grp_r}");
+        let (grp_c, _) = tap(&bot, &mut c, 2, 7, "/catchup on 45 20")?.unwrap();
+        assert!(grp_c.contains("私信"), "{grp_c}");
+        let (grp_tr, _) = tap(&bot, &mut c, 3, 7, "/tracking")?.unwrap();
+        assert!(grp_tr.contains("净持仓比例跟踪"), "{grp_tr}");
+        let (grp_gp, _) = tap(&bot, &mut c, 4, 7, "/gaps")?.unwrap();
+        assert!(grp_gp.contains("漏单补齐队列"), "{grp_gp}");
+
+        // E90: `/ratio 5% 8 net` in DM previews & confirms via bound button, switching to TargetNetPosition!
+        let (p_net, k_net) = dm(&bot, &mut c, 5, 7, "/ratio 5% 8 net")?.unwrap();
+        assert!(
+            p_net.contains("按目标实时净持仓") && p_net.contains("5%"),
+            "{p_net}"
+        );
+        assert_eq!(k_net, ["确认修改风控 #5", "取消"]);
+        dm(&bot, &mut c, 6, 7, "确认修改风控 #5")?.unwrap();
+        let r1 = Risk::load(&c, &cfg)?;
+        assert_eq!(r1.sizing_mode, risk::SizingMode::TargetNetPosition);
+        assert_eq!(r1.ratio, "0.05".parse()?);
+        assert_eq!(r1.max_order, "8".parse()?);
+
+        // Pre-existing target was proactively isolated into `waiting_new_round`!
+        let st_seeded =
+            crate::net_pos::NetTrackState::load(&c, "5399200", &wa, crate::protocol::Direction::U)?
+                .expect("waiting_new_round seeded on /ratio net confirm");
+        assert!(st_seeded.waiting_new_round);
+
+        // E91: `/tracking` and `/tracking 5399200` surface live waiting state cleanly.
+        let (tr_all, _) = dm(&bot, &mut c, 7, 7, "/tracking")?.unwrap();
+        assert!(
+            tr_all.contains("5399200") && tr_all.contains("等待新轮"),
+            "{tr_all}"
+        );
+        let (tr_filt, _) = dm(&bot, &mut c, 8, 7, "/tracking 5399200")?.unwrap();
+        assert!(tr_filt.contains("5399200"), "{tr_filt}");
+
+        // E92: `/gaps` renders pending GapLots with historical limit & remaining shares.
+        let mut st_gap = st_seeded;
+        st_gap.waiting_new_round = false;
+        st_gap.push_gap(crate::net_pos::GapLot {
+            source_fill_id: "tg-gap-1".into(),
+            created_ms: now(),
+            max_price: "0.51".parse()?,
+            remaining_shares: "25".parse()?,
+            round_id: 1,
+            reason: "盘口高于限价".into(),
+            target_qty_at_miss: "1000".parse()?,
+        });
+        st_gap.save(&c)?;
+        let (gp_txt, _) = dm(&bot, &mut c, 9, 7, "/gaps")?.unwrap();
+        assert!(
+            gp_txt.contains("5399200") && gp_txt.contains("25") && gp_txt.contains("0.51"),
+            "{gp_txt}"
+        );
+
+        // E93: `/catchup on 45 5` and `/catchup off` preview + confirm via bound buttons!
+        let (p_cu, k_cu) = dm(&bot, &mut c, 10, 7, "/catchup on 45 5")?.unwrap();
+        assert!(p_cu.contains("45") && p_cu.contains("5"), "{p_cu}");
+        assert_eq!(k_cu, ["确认修改风控 #10", "取消"]);
+        dm(&bot, &mut c, 11, 7, "确认修改风控 #10")?.unwrap();
+        let r2 = Risk::load(&c, &cfg)?;
+        assert!(r2.catchup_enabled);
+        assert_eq!(r2.catchup_max_age_ms, 45_000);
+        assert_eq!(r2.catchup_max_order, "5".parse()?);
+
+        let (p_off, k_off) = dm(&bot, &mut c, 12, 7, "/catchup off")?.unwrap();
+        assert!(p_off.contains("关闭"), "{p_off}");
+        assert_eq!(k_off, ["确认修改风控 #12", "取消"]);
+        dm(&bot, &mut c, 13, 7, "确认修改风控 #12")?.unwrap();
+        assert!(!Risk::load(&c, &cfg)?.catchup_enabled);
+
+        // P1-5: `/catchup on 400` (> 300s) must be refused cleanly without a confirm button.
+        let (bad_cu, bad_k) = dm(&bot, &mut c, 14, 7, "/catchup on 400")?.unwrap();
+        assert!(bad_cu.contains("300"), "{bad_cu}");
+        assert!(!bad_k.iter().any(|b| b.contains("确认")), "{bad_k:?}");
+
+        // P0-2: Rolling back from TargetNetPosition via `/ratio off` and `/fixed 5` both succeed!
+        let (p_roff, k_roff) = dm(&bot, &mut c, 15, 7, "/ratio off")?.unwrap();
+        assert!(p_roff.contains("关闭按比例跟单"), "{p_roff}");
+        assert_eq!(k_roff, ["确认修改风控 #15", "取消"]);
+        dm(&bot, &mut c, 16, 7, "确认修改风控 #15")?.unwrap();
+        let r3 = Risk::load(&c, &cfg)?;
+        assert_eq!(r3.ratio, ZERO);
+        assert_eq!(r3.sizing_mode, risk::SizingMode::TargetCash);
+
+        // Re-enable TargetNetPosition and verify `/fixed 5` also rolls back cleanly.
+        let (_, k_re) = dm(&bot, &mut c, 17, 7, "/ratio 5% 8 net")?.unwrap();
+        assert_eq!(k_re, ["确认修改风控 #17", "取消"]);
+        dm(&bot, &mut c, 18, 7, "确认修改风控 #17")?.unwrap();
+        assert_eq!(
+            Risk::load(&c, &cfg)?.sizing_mode,
+            risk::SizingMode::TargetNetPosition
+        );
+        let (_, k_fx) = dm(&bot, &mut c, 19, 7, "/fixed 5")?.unwrap();
+        assert_eq!(k_fx, ["确认修改风控 #19", "取消"]);
+        dm(&bot, &mut c, 20, 7, "确认修改风控 #19")?.unwrap();
+        let r4 = Risk::load(&c, &cfg)?;
+        assert_eq!(r4.ratio, ZERO);
+        assert_eq!(r4.fixed, "5".parse()?);
+        assert_eq!(r4.sizing_mode, risk::SizingMode::TargetCash);
+
+        Ok(())
+    }
+
+    /// E94: Multi-page partial-delivery retry cursor (`tg_page_cursor:{alert}:{chat}`)
+    /// resumes cleanly from Page 2 when Page 1 succeeded and Page 2 failed with HTTP 500,
+    /// NEVER sending Page 1 a second time!
+    #[tokio::test]
+    async fn telegram_multipage_partial_delivery_resumes_without_duplicating_page_one() -> Result<()>
+    {
+        let mut c = db::memory()?;
+        let mut bot = test_bot()?;
+        bot.chats = vec![42];
+        let lines = (1..=90_u32)
+            .map(|n| format!("账户{n:02} 0x{n:040x} · 最近投注 09:00"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let pages = split_pages(&lines);
+        assert_eq!(pages.len(), 2);
+
+        let ok = (200, json!({"ok":true,"result":{"message_id":101}}));
+        let fail500 = (
+            500,
+            json!({"ok":false,"description":"temporary gateway error"}),
+        );
+        let ok2 = (200, json!({"ok":true,"result":{"message_id":102}}));
+        // Attempt 1: Page 1 -> 200 OK, Page 2 -> 500 Fail.
+        // Attempt 2: Resumes directly at Page 2 -> 200 OK (ONLY 3 total HTTP requests, NOT 4!).
+        let (base, task) = server(vec![ok, fail500, ok2]).await?;
+        bot.base = base;
+        bot.install(&c)?;
+        let alert_id = format!("{}:42:99", bot.scope);
+        db::emit(&c, &alert_id, "机器人状态", 0, &lines)?;
+
+        // First deliver attempt catches the transient 500 on Page 2, schedules retry, and persists cursor = 1.
+        assert!(bot.deliver(&mut c).await?);
+        let cursor_key = format!("tg_page_cursor:{alert_id}:42");
+        assert_eq!(db::get::<usize>(&c, &cursor_key)?, Some(1));
+
+        // Reset due_ms to 0 so retry runs immediately.
+        c.execute(
+            "UPDATE delivery SET due_ms=0 WHERE alert=? AND chat=42",
+            params![alert_id],
+        )?;
+        assert!(bot.deliver(&mut c).await?);
+        assert_eq!(db::get::<usize>(&c, &cursor_key)?, None);
+
+        let sent = task.await?;
+        assert_eq!(
+            sent.len(),
+            3,
+            "must send Page1(ok), Page2(500), Page2(ok) — NEVER duplicate Page1!"
+        );
+        assert!(sent[0]["text"].as_str().unwrap().contains("（第 1/2 页）"));
+        assert!(sent[1]["text"].as_str().unwrap().contains("（第 2/2 页）"));
+        assert!(sent[2]["text"].as_str().unwrap().contains("（第 2/2 页）"));
         Ok(())
     }
 }

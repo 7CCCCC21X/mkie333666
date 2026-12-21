@@ -777,10 +777,28 @@ fn apply_change(
     }
     crate::risk::bump_risk_version(c)?;
     p.graph.save(c)?;
+    let mut newly_followed = Vec::new();
     for r in &changed {
         if r.follow && !r.followed {
             let _ = crate::tier::wake_wallet(c, &r.address, "新增跟单授权", "follow", time, false)?;
+            newly_followed.push(r.address.clone());
+        } else if r.followed && !r.follow {
+            let _ = crate::net_pos::clear_wallet_gaps(
+                c,
+                &r.address,
+                "已取消跟单，清空待补齐漏单",
+                time,
+            )?;
         }
+    }
+    if !newly_followed.is_empty() {
+        let _ = crate::net_pos::seed_waiting_for_existing_targets_opts(
+            c,
+            cfg,
+            Some(&newly_followed),
+            true,
+            time,
+        )?;
     }
     let lines = changed.iter().map(|r| r.line()).collect::<Vec<_>>();
     let mut audit = json!({"by": "web", "items": items, "from": p.before, "to": p.list});
@@ -881,6 +899,11 @@ pub fn set_muted_checked(
         db::put(c, IN_FORCE, &after_follow)?;
     }
     crate::risk::bump_risk_version(c)?;
+    if mute {
+        for (a, _) in &changed {
+            let _ = crate::net_pos::clear_wallet_gaps(c, a, "账号已屏蔽，清空待补齐漏单", time)?;
+        }
+    }
     // Refresh materialized `context:{a}` labels (followed / watch-only / muted).
     g.save(c)?;
     let lines: Vec<String> = changed

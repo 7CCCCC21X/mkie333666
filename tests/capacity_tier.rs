@@ -446,6 +446,11 @@ fn zero_balance_safety_guardrails_and_exit_under_unfollow() -> Result<()> {
         error_code: None,
         error_message: None,
         cancel_source: None,
+        same_order_partial: false,
+        net_desired_qty: None,
+        net_planned_delta: None,
+        net_catchup_shares: ZERO,
+        net_clears_small_accum: false,
     };
     c.execute(
         "INSERT INTO intents(id,hash,market,status,source,data) VALUES(?,?,?,?,?,?)",

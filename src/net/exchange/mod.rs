@@ -208,6 +208,7 @@ impl Exchange {
             return Ok(false);
         };
         let can_act = db::flag(c, "live")?
+            && !db::flag(c, "reconcile_only")?
             && db::flag(c, "wallet_ready")?
             && !db::flag(c, "reorg")?
             && (-CLOCK_SKEW_MS..=cfg.reconcile_ms.min(10000)).contains(&(ob.now - state.time))
@@ -252,8 +253,9 @@ impl Exchange {
                 if ob.now < market.start && risk.pre_round_max_order > ZERO {
                     orig_budget = orig_budget.min(risk.pre_round_max_order);
                 }
+                let eff_share_cap = i.net_planned_delta.or(share_cap);
                 let min_cash = orig_budget.cost(min_fill)?;
-                let ratio_ok = match share_cap {
+                let ratio_ok = match eff_share_cap {
                     Some(cap) if cap > ZERO => {
                         plan.amount >= cap.cost(min_fill)? || plan.maker >= min_cash
                     }

@@ -4750,6 +4750,7 @@ pub fn quality_report(c: &Connection, cfg: &Config, w: &Watchlist, _t: i64) -> R
             .filter_map(|k| map.get(k).map(|acc| acc.json(k)))
             .collect::<Vec<_>>()
     };
+    let wallet_baselines = wallet_behavior_baselines(c, cfg, w, _t)?;
     Ok(json!({
         "summary": {
             "my_rounds": overall_my.rounds,
@@ -4771,6 +4772,7 @@ pub fn quality_report(c: &Connection, cfg: &Config, w: &Watchlist, _t: i64) -> R
             "top_skips": top_skips.into_iter().map(|(r, n)| json!({"reason": r, "count": n})).collect::<Vec<_>>(),
         },
         "by_wallet": by_wallet,
+        "wallet_baselines": wallet_baselines,
         "by_market": trade_rows,
         "by_direction": ordered_buckets(&by_dir, &["涨", "跌"]),
         "by_time_bucket": ordered_buckets(&by_time, &["00:00–06:00", "06:00–12:00", "12:00–18:00", "18:00–24:00", "未知"]),
@@ -4778,6 +4780,189 @@ pub fn quality_report(c: &Connection, cfg: &Config, w: &Watchlist, _t: i64) -> R
         "by_chase_bucket": ordered_buckets(&by_chase, &["≤0¢（更优/持平）", "0–0.5¢", "0.5–1¢", "1–2¢", ">2¢", "未知"]),
         "divergences": divergences,
     }))
+}
+
+/// Computes per-wallet 7-day vs 30-day behavioral baselines (realtime signal frequency,
+/// copied rounds, win rate, PnL, and activity drift) for review & daily summary.
+pub fn wallet_behavior_baselines(
+    c: &Connection,
+    cfg: &Config,
+    w: &Watchlist,
+    t: i64,
+) -> Result<Vec<Value>> {
+    let cfg = &crate::risk::Risk::config(c, cfg)?;
+    let names = Names::new(&Graph::load(c, w)?);
+    let followed = crate::follow::list(c, cfg, w)?;
+    let from_7d = t.saturating_sub(7 * 86_400_000);
+    let from_30d = t.saturating_sub(30 * 86_400_000);
+
+    #[derive(Default)]
+    struct BaseAcc {
+        d7_signals: u64,
+        d30_signals: u64,
+        d7_buys: u64,
+        d30_buys: u64,
+        d7_copied: u64,
+        d30_copied: u64,
+        d7_markets: std::collections::BTreeSet<String>,
+        d30_markets: std::collections::BTreeSet<String>,
+        d7_tally: Tally,
+        d30_tally: Tally,
+    }
+    let mut map: BTreeMap<String, BaseAcc> = BTreeMap::new();
+    {
+        let mut q = c.prepare_cached(
+            "SELECT wallet,market,side,decided_ms,intent FROM decisions WHERE history=0 AND decided_ms>=?",
+        )?;
+        let mut rows = q.query([from_30d])?;
+        while let Some(r) = rows.next()? {
+            let wallet: String = r.get(0)?;
+            let market: String = r.get(1)?;
+            let side_s: String = r.get(2)?;
+            let ms: i64 = r.get(3)?;
+            let intent: Option<String> = r.get(4)?;
+            let e = map.entry(wallet).or_default();
+            e.d30_signals += 1;
+            if side_s == "BUY" {
+                e.d30_buys += 1;
+            }
+            if intent.is_some() {
+                e.d30_copied += 1;
+            }
+            e.d30_markets.insert(market.clone());
+            if ms >= from_7d {
+                e.d7_signals += 1;
+                if side_s == "BUY" {
+                    e.d7_buys += 1;
+                }
+                if intent.is_some() {
+                    e.d7_copied += 1;
+                }
+                e.d7_markets.insert(market);
+            }
+        }
+    }
+    for x in &rounds(c, None)? {
+        let rt = round_time(x);
+        if rt >= from_30d {
+            let e = map.entry(x.leader.clone()).or_default();
+            e.d30_tally.add(x);
+            if rt >= from_7d {
+                e.d7_tally.add(x);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (addr, acc) in map {
+        let d7_daily = (acc.d7_signals as f64 / 7.0 * 100.0).round() / 100.0;
+        let d30_daily = (acc.d30_signals as f64 / 30.0 * 100.0).round() / 100.0;
+        let drift = if acc.d30_signals < 5 {
+            "样本不足"
+        } else if d30_daily > 0.0 && d7_daily >= d30_daily * 1.5 {
+            "活跃度上升"
+        } else if d30_daily > 0.0 && d7_daily <= d30_daily * 0.5 {
+            "活跃度下降"
+        } else {
+            "基本稳定"
+        };
+        out.push(json!({
+            "wallet": addr,
+            "name": names.of(&addr),
+            "follow": followed.contains(&addr),
+            "d7_signals": acc.d7_signals,
+            "d30_signals": acc.d30_signals,
+            "d7_buys": acc.d7_buys,
+            "d30_buys": acc.d30_buys,
+            "d7_copied": acc.d7_copied,
+            "d30_copied": acc.d30_copied,
+            "d7_markets": acc.d7_markets.len(),
+            "d30_markets": acc.d30_markets.len(),
+            "d7_daily_signals": d7_daily,
+            "d30_daily_signals": d30_daily,
+            "activity_drift": drift,
+            "d7_rounds": acc.d7_tally.rounds,
+            "d7_win_rate": acc.d7_tally.rate(),
+            "d7_pnl_u": money(acc.d7_tally.pnl),
+            "d30_rounds": acc.d30_tally.rounds,
+            "d30_win_rate": acc.d30_tally.rate(),
+            "d30_pnl_u": money(acc.d30_tally.pnl),
+        }));
+    }
+    out.sort_by(|a, b| {
+        b["d7_signals"]
+            .as_u64()
+            .cmp(&a["d7_signals"].as_u64())
+            .then_with(|| b["d30_signals"].as_u64().cmp(&a["d30_signals"].as_u64()))
+    });
+    Ok(out)
+}
+
+/// Concise automatic daily review & 7d/30d wallet behavior baseline summary appended to `check::daily`.
+pub fn daily_auto_summary(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<String> {
+    let today = beijing_day(t);
+    let all = rounds(c, None)?;
+    let mut today_tally = Tally::default();
+    for x in &all {
+        if x.day() == Some(today) {
+            today_tally.add(x);
+        }
+    }
+    let baselines = wallet_behavior_baselines(c, cfg, w, t)?;
+    let drifted: Vec<&Value> = baselines
+        .iter()
+        .filter(|b| {
+            matches!(
+                b["activity_drift"].as_str(),
+                Some("活跃度上升" | "活跃度下降")
+            )
+        })
+        .take(5)
+        .collect();
+    let tracking = crate::net_pos::list_all(c)?
+        .into_iter()
+        .filter(|st| {
+            db::get::<Direction>(c, &format!("winner:{}", st.market))
+                .ok()
+                .flatten()
+                .is_none()
+        })
+        .collect::<Vec<_>>();
+    if today_tally.rounds == 0 && drifted.is_empty() && tracking.is_empty() {
+        return Ok(String::new());
+    }
+    let mut out = String::from("\n\n【每日自动复盘与行为基线】");
+    if today_tally.rounds > 0 {
+        writeln!(out, "\n今日结算：{}", today_tally.line()).ok();
+    }
+    if !tracking.is_empty() {
+        let gaps_total: usize = tracking.iter().map(|s| s.pending_gaps.len()).sum();
+        let waiting_cnt = tracking.iter().filter(|s| s.waiting_new_round).count();
+        writeln!(
+            out,
+            "净持仓比例跟踪：进行中 {} 条（等待新轮 {}，待补漏单 {} 笔）",
+            tracking.len(),
+            waiting_cnt,
+            gaps_total
+        )
+        .ok();
+    }
+    if !drifted.is_empty() {
+        out.push_str("7日/30日钱包行为变化：");
+        let parts: Vec<String> = drifted
+            .into_iter()
+            .map(|b| {
+                format!(
+                    "{}（{}，7日{}笔/30日{}笔）",
+                    b["name"].as_str().unwrap_or("—"),
+                    b["activity_drift"].as_str().unwrap_or("—"),
+                    b["d7_signals"].as_u64().unwrap_or(0),
+                    b["d30_signals"].as_u64().unwrap_or(0),
+                )
+            })
+            .collect();
+        out.push_str(&parts.join("；"));
+    }
+    Ok(out)
 }
 
 /// Concise Chinese copy-quality & profitability attribution summary for CLI and Telegram `/quality`.

@@ -1420,6 +1420,22 @@ pub struct Intent {
     /// Cancellation/void originator (`EXCHANGE`, `BOT`, `PREFLIGHT`, `TIMEOUT`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancel_source: Option<String>,
+    /// True when this BUY is a subsequent partial fill of the SAME target `order_hash` in
+    /// `TargetNetPosition` mode (tracked via `OrderFillTracker`; does not increment `p.adds`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub same_order_partial: bool,
+    /// Target ideal net shares `D = T × R` at plan time in `TargetNetPosition` mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_desired_qty: Option<Amount>,
+    /// Planned net shares delta requested in `TargetNetPosition` mode (normal + catch-up + small-accum).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_planned_delta: Option<Amount>,
+    /// Portion of `net_planned_delta` sourced from `pending_gaps` (consumed ONLY on confirmed fill).
+    #[serde(default, skip_serializing_if = "is_zero_amount")]
+    pub net_catchup_shares: Amount,
+    /// True when this BUY intent includes buffered `small_accum` shares (cleared ONLY on confirmed fill).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub net_clears_small_accum: bool,
 }
 impl Intent {
     pub fn plan(
@@ -1467,6 +1483,11 @@ impl Intent {
             error_code: None,
             error_message: None,
             cancel_source: None,
+            same_order_partial: false,
+            net_desired_qty: None,
+            net_planned_delta: None,
+            net_catchup_shares: ZERO,
+            net_clears_small_accum: false,
         }
     }
     /// Atomically updates non-accounting telemetry/terminal metadata on an existing intent row.
@@ -1756,7 +1777,9 @@ pub fn reconcile(
                 if prev.qty == ZERO {
                     if intent.is_add && p.qty >= MIN_SHARES {
                         ensure!(p.dir == intent.dir, "不能混合不同方向的持仓");
-                        p.adds = p.adds.saturating_add(1);
+                        if !intent.same_order_partial {
+                            p.adds = p.adds.saturating_add(1);
+                        }
                         // Permanently close snapshot rebate window once multiple buys stack on the
                         // same leg so post-add snapshots can never mix pre-add and post-add shares.
                         p.rebate_checked_height = u64::MAX;
@@ -1958,6 +1981,154 @@ pub fn reconcile(
         }
     }
     portfolio.save(c)?;
+    // Update TargetNetPosition state on terminal BUY transitions (paper & live identical).
+    if intent.side == Side::Buy
+        && let Some(desired) = intent.net_desired_qty
+        && matches!(
+            status,
+            Status::Filled | Status::PartialCancelled | Status::Cancelled | Status::Failed
+        )
+    {
+        let risk_now = Risk::load(c, cfg)?;
+        let our_qty = active_pk
+            .as_deref()
+            .and_then(|pk| portfolio.positions.get(pk))
+            .filter(|p| p.dir == intent.dir)
+            .map_or(ZERO, |p| p.qty);
+        let net_got = if intent.fee_in_cash {
+            r.qty
+        } else {
+            r.qty.saturating_sub(r.fee_asset)
+        };
+        let planned = intent.net_planned_delta.unwrap_or(ZERO);
+        let normal_planned = planned.saturating_sub(intent.net_catchup_shares);
+        let mut st =
+            crate::net_pos::NetTrackState::load(c, &intent.market, &intent.leader, intent.dir)?
+                .unwrap_or_else(|| {
+                    crate::net_pos::NetTrackState::new(
+                        &intent.market,
+                        &intent.leader,
+                        intent.dir,
+                        time,
+                    )
+                });
+        st.last_our_qty = our_qty;
+        st.last_desired_qty = desired;
+        st.deviation_bps = crate::net_pos::compute_deviation_bps(our_qty, desired);
+        st.price_improved_overbuy = our_qty > desired && desired > ZERO;
+        st.last_updated_ms = time;
+        // P0-1: `full_sync` manual takeover is strictly ONE-SHOT — once the first post-takeover
+        // BUY settles (filled, partial, or zero-fill terminal), transition to `full_sync_done` so
+        // later misses strictly obey `catchup_enabled`, `lot.max_price`, `catchup_max_age_ms`,
+        // and `catchup_max_order`.
+        if st.takeover_mode.as_deref() == Some("full_sync") {
+            st.takeover_mode = Some("full_sync_done".to_owned());
+        }
+        if net_got > ZERO {
+            if intent.net_clears_small_accum {
+                st.small_accum.clear();
+            }
+            if intent.requote_attempt > 0 {
+                // P1-3: A `#rq1` requote filled — clear/decrement any GapLot recorded by the
+                // initial zero-fill attempt for this exact source fill so no orphan remains.
+                let mut rem = net_got;
+                for lot in &mut st.pending_gaps {
+                    if rem == ZERO {
+                        break;
+                    }
+                    if lot.source_fill_id == intent.source && lot.round_id == st.round_id {
+                        let take = lot.remaining_shares.min(rem);
+                        lot.remaining_shares = lot.remaining_shares.saturating_sub(take);
+                        rem = rem.saturating_sub(take);
+                    }
+                }
+                st.pending_gaps.retain(|lot| {
+                    lot.round_id == st.round_id && lot.remaining_shares >= MIN_SHARES
+                });
+            }
+            if intent.net_catchup_shares > ZERO {
+                // Consume catch-up lots ONLY for the filled net shares above normal increment
+                // (or full filled net shares when normal_planned == 0), enforcing worst-case
+                // signed limit (`intent.limit`) rather than blended average fill price.
+                let catchup_filled = net_got
+                    .saturating_sub(normal_planned)
+                    .min(intent.net_catchup_shares);
+                if catchup_filled > ZERO {
+                    let _ = st.consume_gaps(
+                        catchup_filled,
+                        time,
+                        crate::net_pos::effective_catchup_age_ms(&risk_now),
+                        intent.limit,
+                    )?;
+                }
+            }
+            let shortfall = normal_planned.saturating_sub(net_got);
+            if shortfall >= MIN_SHARES {
+                st.push_gap(crate::net_pos::GapLot {
+                    source_fill_id: intent.source.clone(),
+                    created_ms: time,
+                    max_price: intent.limit,
+                    remaining_shares: shortfall,
+                    round_id: st.round_id,
+                    reason: if status == Status::PartialCancelled {
+                        "部分成交余量未满".to_owned()
+                    } else {
+                        "买单成交份额低于计划".to_owned()
+                    },
+                    target_qty_at_miss: st.last_target_qty,
+                });
+            }
+            st.last_action = if st.price_improved_overbuy {
+                "成交（价格改善略超目标比例，不补买也不强卖）".to_owned()
+            } else if intent.net_catchup_shares > ZERO {
+                "同步加仓含漏单补齐".to_owned()
+            } else if intent.is_add {
+                "净持仓同步加仓".to_owned()
+            } else {
+                "净持仓同步开仓".to_owned()
+            };
+        } else {
+            // Zero-fill terminal (Cancelled / Failed): NEVER consume existing pending_gaps!
+            // Subtract shares that remain queued inside `st.small_accum` so they are not
+            // double-counted into both `small_accum` and `pending_gaps`.
+            let small_still_queued = if intent.net_clears_small_accum {
+                st.small_accum.pending_shares
+            } else {
+                ZERO
+            };
+            let normal_for_gap = normal_planned.saturating_sub(small_still_queued);
+            if normal_for_gap >= MIN_SHARES {
+                st.push_gap(crate::net_pos::GapLot {
+                    source_fill_id: intent.source.clone(),
+                    created_ms: time,
+                    max_price: intent.limit,
+                    remaining_shares: normal_for_gap,
+                    round_id: st.round_id,
+                    reason: "下单后零成交作废".to_owned(),
+                    target_qty_at_miss: st.last_target_qty,
+                });
+            }
+            st.last_action = "下单后零成交作废（已记入待补齐）".to_owned();
+        }
+        let _ = crate::net_pos::maybe_emit_deviation_alert(c, &risk_now, &mut st, time)?;
+        st.save(c)?;
+    }
+    if intent.side == Side::Sell
+        && matches!(status, Status::Filled | Status::PartialCancelled)
+        && let Some(mut st) =
+            crate::net_pos::NetTrackState::load(c, &intent.market, &intent.leader, intent.dir)?
+    {
+        let our_qty = active_pk
+            .as_deref()
+            .and_then(|pk| portfolio.positions.get(pk))
+            .filter(|p| p.dir == intent.dir)
+            .map_or(ZERO, |p| p.qty);
+        st.last_our_qty = our_qty;
+        st.deviation_bps = crate::net_pos::compute_deviation_bps(our_qty, st.last_desired_qty);
+        st.price_improved_overbuy = our_qty > st.last_desired_qty && st.last_desired_qty > ZERO;
+        st.last_updated_ms = time;
+        st.save(c)?;
+    }
     if r.qty > ZERO {
         intent.slippage = r.cash.ratio(ONE, r.qty)?.diff(intent.vwap);
     }
@@ -2020,6 +2191,24 @@ pub fn reconcile_fee_rebate_in(
     snapshot_height: u64,
     time: i64,
 ) -> Result<Amount> {
+    reconcile_fee_rebate_verified(c, p, market, dir, actual, snapshot_height, time, true)
+}
+
+/// Like `reconcile_fee_rebate_in`, requiring `has_explicit_rebate_proof == true` (verified
+/// on-chain rebate transfer event in the same tx/block) before crediting `extra` shares into
+/// strategy `pos.qty`. When `has_explicit_rebate_proof == false`, even a same-block balance
+/// snapshot delta is NEVER absorbed into strategy `qty` and is recorded as `unattributed_shares`.
+#[allow(clippy::too_many_arguments)]
+pub fn reconcile_fee_rebate_verified(
+    c: &Connection,
+    p: &mut Portfolio,
+    market: &str,
+    dir: Direction,
+    actual: Amount,
+    snapshot_height: u64,
+    time: i64,
+    has_explicit_rebate_proof: bool,
+) -> Result<Amount> {
     if db::pending(c, Some(market))? {
         return Ok(ZERO);
     }
@@ -2069,15 +2258,23 @@ pub fn reconcile_fee_rebate_in(
         p.save(c)?;
         return Ok(ZERO);
     }
-    // BUG 01 P0 guard: Predict fee rebates settle atomically in `buy_height`. A later-block
-    // snapshot (`snapshot_height > buy_height`) could reflect a user manual transfer/buy in
-    // block `buy_height + 1..snapshot_height` and MUST NEVER be absorbed into strategy `qty`!
+    // BUG 01 / Section 13 P0 guard: Predict fee rebates settle atomically in `buy_height` AND
+    // require explicit on-chain rebate transfer provenance. A balance snapshot delta alone (even
+    // in the same block!) or any later-block snapshot could reflect a user manual buy/transfer
+    // and MUST NEVER be absorbed into strategy `qty`!
     let later_block = snapshot_height > buy_height;
-    if later_block || max_rebate == ZERO || extra > max_rebate {
+    if !has_explicit_rebate_proof || later_block || max_rebate == ZERO || extra > max_rebate {
         let ledger_qty = pos.qty;
         let pre_buy = pos.pre_buy_shares;
         pos.rebate_checked_height = buy_height;
         p.save(c)?;
+        let reason = if !has_explicit_rebate_proof {
+            "unverified_balance_delta"
+        } else if later_block {
+            "later_block_snapshot"
+        } else {
+            "exceeds_fee_cap"
+        };
         db::put(
             c,
             &format!("unattributed_shares:{market}:{dir}"),
@@ -2091,7 +2288,8 @@ pub fn reconcile_fee_rebate_in(
                 "actual": actual,
                 "buy_height": buy_height,
                 "snapshot_height": snapshot_height,
-                "reason": if later_block { "later_block_snapshot" } else { "exceeds_fee_cap" },
+                "has_explicit_rebate_proof": has_explicit_rebate_proof,
+                "reason": reason,
                 "time_ms": time,
             }),
         )?;
@@ -2110,6 +2308,7 @@ pub fn reconcile_fee_rebate_in(
                 "buy_height": buy_height,
                 "height": snapshot_height,
                 "later_block": later_block,
+                "has_explicit_rebate_proof": has_explicit_rebate_proof,
             }),
         )?;
         return Ok(ZERO);
@@ -2313,6 +2512,7 @@ pub fn settle(
         crate::risk::record_global_round_result(c, cfg, combined_cost, combined_credit, time)?;
     }
     db::put(c, &key, &winner)?;
+    let _ = crate::net_pos::on_market_settled(c, &m.id, time)?;
     // Every market the bot traded gets its review, also one it left before the end.
     if let Some(body) = review::settled(c, cfg, &m.id)? {
         db::emit(c, &key, REVIEW, time, &body)?;

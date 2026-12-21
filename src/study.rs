@@ -366,6 +366,11 @@ struct SweepSpec {
     pre_round_secs: u32,
     pre_round_max_order: crate::units::Amount,
     pre_round_allow_add: bool,
+    catchup_enabled: bool,
+    catchup_max_age_ms: u32,
+    catchup_max_order: crate::units::Amount,
+    net_continuous_add: bool,
+    small_fill_accumulate: bool,
 }
 
 impl SweepSpec {
@@ -409,6 +414,11 @@ impl SweepSpec {
             pre_round_secs: risk.pre_round_secs,
             pre_round_max_order: risk.pre_round_max_order,
             pre_round_allow_add: risk.pre_round_allow_add,
+            catchup_enabled: false,
+            catchup_max_age_ms: 0,
+            catchup_max_order: ZERO,
+            net_continuous_add: true,
+            small_fill_accumulate: false,
         }
     }
 }
@@ -627,6 +637,11 @@ fn init_spec_context(
     r.pre_round_secs = spec.pre_round_secs;
     r.pre_round_max_order = spec.pre_round_max_order;
     r.pre_round_allow_add = spec.pre_round_allow_add;
+    r.catchup_enabled = spec.catchup_enabled;
+    r.catchup_max_age_ms = spec.catchup_max_age_ms;
+    r.catchup_max_order = spec.catchup_max_order;
+    r.net_continuous_add = spec.net_continuous_add;
+    r.small_fill_accumulate = spec.small_fill_accumulate;
     if spec.copy_mode == crate::risk::CopyMode::Quorum {
         r.confirmations = Some(spec.confirmations.max(2));
     }
@@ -1026,11 +1041,29 @@ fn default_sweep_specs(
             },
         ]);
     }
+    let net_ratios: Vec<SweepSpec> = [
+        ("净持仓 1%", 10_000_000_000_000_000u128),
+        ("净持仓 2%", 20_000_000_000_000_000u128),
+        ("净持仓 3%", 30_000_000_000_000_000u128),
+        ("净持仓 5%", 50_000_000_000_000_000u128),
+        ("净持仓 10%", 100_000_000_000_000_000u128),
+    ]
+    .into_iter()
+    .map(|(lbl, wei)| {
+        let mut s = base(lbl.into());
+        s.sizing_mode = crate::risk::SizingMode::TargetNetPosition;
+        s.ratio = crate::units::Amount(wei);
+        s.net_continuous_add = true;
+        s.confirmations = 1;
+        s
+    })
+    .collect();
     vec![
         ("delay_ms", delays),
         ("chase_cents", chases),
         ("mode", modes),
         ("timing", timing),
+        ("net_position_ratio", net_ratios),
     ]
 }
 
@@ -1132,10 +1165,46 @@ fn matrix_a_to_n_specs(cfg: &Config, base_risk: &crate::risk::Risk) -> Vec<Sweep
     ]
 }
 
+/// Builds the 4-group (O–R) strictly causal `TargetNetPosition` comparison matrix.
+fn matrix_o_to_r_specs(cfg: &Config, base_risk: &crate::risk::Risk) -> Vec<SweepSpec> {
+    let base = |label: &str| {
+        let mut s = SweepSpec::from_risk(label.to_owned(), cfg, base_risk);
+        s.sizing_mode = crate::risk::SizingMode::TargetNetPosition;
+        s.ratio = crate::units::Amount(50_000_000_000_000_000); // 5% recommended default
+        s.net_continuous_add = true;
+        s
+    };
+    vec![
+        base("O · 按目标实时净持仓 5%（连续加仓，不补旧漏单）"),
+        {
+            let mut s = base("P · 净持仓 5% + 漏单补齐（30秒，下次买入触发）");
+            s.catchup_enabled = true;
+            s.catchup_max_age_ms = 30_000;
+            s
+        },
+        {
+            let mut s = base("Q · 净持仓 5% + 漏单补齐 + 小额合并 + 动态缩单 ≥ 40%");
+            s.catchup_enabled = true;
+            s.catchup_max_age_ms = 30_000;
+            s.small_fill_accumulate = true;
+            s.dynamic_shrink = true;
+            s.min_fill_ratio = crate::units::Amount(400_000_000_000_000_000);
+            s
+        },
+        {
+            let mut s = base("R · 净持仓 5% + 多地址独立跟单 (Independent) + 漏单补齐");
+            s.copy_mode = crate::risk::CopyMode::Independent;
+            s.catchup_enabled = true;
+            s.catchup_max_age_ms = 30_000;
+            s
+        },
+    ]
+}
+
 /// Timestamped fill burst `(observed_ms, [(fill, log, seen_ms)])` for causal timeline replay.
 pub type TimelineSignal = (i64, Vec<(Fill, Log, i64)>);
 
-/// Timeline market input for strictly causal Matrix A–N evaluation across chronological book series.
+/// Timeline market input for strictly causal Matrix A–N & O–R evaluation across chronological book series.
 pub struct TimelineMarket {
     pub market: Market,
     pub winner: Direction,
@@ -1143,9 +1212,9 @@ pub struct TimelineMarket {
     pub signals: Vec<TimelineSignal>,
 }
 
-/// Runs the 14-group (A–N) strictly causal strategy matrix against one or more chronological
-/// `(market, books, signals)` series using the exact unmodified `Risk::of(cfg)` baseline (BUG 31)
-/// and a single continuous cross-market portfolio per strategy group (BUG 33).
+/// Runs the 14-group (A–N) + 4-group TargetNetPosition (O–R) strictly causal strategy matrix against
+/// one or more chronological `(market, books, signals)` series using the exact unmodified
+/// `Risk::of(cfg)` baseline (BUG 31) and a single continuous cross-market portfolio per group (BUG 33).
 pub fn matrix_timeline(markets: &[TimelineMarket], cfg: &Config, w: &Watchlist) -> Result<Value> {
     let base_risk = crate::risk::Risk::of(cfg);
     matrix_timeline_with_risk(markets, cfg, &base_risk, w)
@@ -1180,31 +1249,42 @@ pub fn matrix_timeline_with_risk(
         })
         .collect();
 
-    let specs = matrix_a_to_n_specs(cfg, base_risk);
-    let mut rows = Vec::with_capacity(specs.len());
-    for spec in specs {
-        let (spec_cfg, engine, mut db) = init_spec_context(cfg, w, &spec, false)?;
-        let mut seen_intents = BTreeSet::new();
-        let mut seen_diags = BTreeSet::new();
-        let mut agg = SweepAgg::default();
-        for (tm, sorted_books, trades) in &prepared {
-            agg.markets += 1;
-            let out = eval_market_spec_in(
-                &mut db,
-                &engine,
-                &spec_cfg,
-                EvalSource::Timeline(sorted_books),
-                &tm.market,
-                tm.winner,
-                trades,
-                &spec,
-                &mut seen_intents,
-                &mut seen_diags,
-            )?;
-            agg.record_outcome(out)?;
+    let eval_specs = |specs: Vec<SweepSpec>| -> Result<Vec<Value>> {
+        let mut out_rows = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let (spec_cfg, engine, mut db) = init_spec_context(cfg, w, &spec, false)?;
+            let mut seen_intents = BTreeSet::new();
+            let mut seen_diags = BTreeSet::new();
+            let mut agg = SweepAgg::default();
+            for (tm, sorted_books, trades) in &prepared {
+                agg.markets += 1;
+                let out = eval_market_spec_in(
+                    &mut db,
+                    &engine,
+                    &spec_cfg,
+                    EvalSource::Timeline(sorted_books),
+                    &tm.market,
+                    tm.winner,
+                    trades,
+                    &spec,
+                    &mut seen_intents,
+                    &mut seen_diags,
+                )?;
+                agg.record_outcome(out)?;
+            }
+            out_rows.push(agg.json(&spec.label));
         }
-        rows.push(agg.json(&spec.label));
-    }
+        Ok(out_rows)
+    };
+    let rows = eval_specs(matrix_a_to_n_specs(cfg, base_risk))?;
+    let net_rows = eval_specs(matrix_o_to_r_specs(cfg, base_risk))?;
+    let ratio_rows = eval_specs(
+        default_sweep_specs(cfg, base_risk, false)
+            .into_iter()
+            .find(|(k, _)| *k == "net_position_ratio")
+            .map(|(_, v)| v)
+            .unwrap_or_default(),
+    )?;
     Ok(json!({
         "status": "ok",
         "markets_count": markets.len(),
@@ -1219,6 +1299,8 @@ pub fn matrix_timeline_with_risk(
         },
         "causal_guarantee": "严格因果且连续资金账户：所有盘口、限价短等与信号回放均只使用 observed_ms <= t 的历史快照，跨场次连续延续现金、当日亏损与连亏状态，严禁未来数据。",
         "matrix": rows,
+        "matrix_o_to_r": net_rows,
+        "net_position_ratio_sweep": ratio_rows,
     }))
 }
 
@@ -1309,6 +1391,7 @@ pub fn sweep_archive(path: &Path, cfg: &Config, w: &Watchlist) -> Result<Value> 
         let mut max_simulated = 0usize;
         let mut spec_groups = default_sweep_specs(cfg, &archive_risk, false);
         spec_groups.push(("matrix_a_to_n", matrix_a_to_n_specs(cfg, &archive_risk)));
+        spec_groups.push(("matrix_o_to_r", matrix_o_to_r_specs(cfg, &archive_risk)));
         for (name, specs) in spec_groups {
             let mut rows = Vec::with_capacity(specs.len());
             for spec in specs {
@@ -1445,6 +1528,7 @@ pub fn sweep_fixture(
     let mut groups = serde_json::Map::new();
     let mut spec_groups = default_sweep_specs(cfg, &base_risk, true);
     spec_groups.push(("matrix_a_to_n", matrix_a_to_n_specs(cfg, &base_risk)));
+    spec_groups.push(("matrix_o_to_r", matrix_o_to_r_specs(cfg, &base_risk)));
     for (name, specs) in spec_groups {
         let mut rows = Vec::with_capacity(specs.len());
         for spec in specs {

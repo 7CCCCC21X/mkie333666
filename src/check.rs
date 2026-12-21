@@ -214,6 +214,10 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
         p.push("检测到链重组，自动交易已冻结，需要人工复核".into());
         blocked.push("链重组冻结中".to_owned());
     }
+    if db::flag(c, "reconcile_only")? {
+        s.push_str("运行模式：仅对账只读（不发实盘或模拟买单/卖单）\n");
+        blocked.push("仅对账只读模式".to_owned());
+    }
 
     // Data sources, short outages today, the chain head and the nodes in use.
     let mut up = 0;
@@ -539,6 +543,7 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
                 crate::risk::SizingMode::TargetCash => "目标买入额",
                 crate::risk::SizingMode::TargetShares => "目标买入份额",
                 crate::risk::SizingMode::Balance => "可用余额",
+                crate::risk::SizingMode::TargetNetPosition => "目标实时净持仓",
             };
             write!(
                 s,
@@ -563,6 +568,40 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
     )?;
     if !risk.copy_mode.is_default() {
         writeln!(s, "跟单模式：{}", risk.copy_mode.cn())?;
+    }
+    if risk.sizing_mode == crate::risk::SizingMode::TargetNetPosition {
+        writeln!(
+            s,
+            "净持仓跟单：连续加仓 {} · 漏单补齐 {} · 小额合并 {} · 允许手动接管 {}",
+            if risk.net_continuous_add {
+                "开"
+            } else {
+                "关"
+            },
+            if risk.catchup_enabled {
+                format!(
+                    "开（有效期 {} 秒{}）",
+                    crate::net_pos::effective_catchup_age_ms(&risk) / 1000,
+                    if risk.catchup_max_order > ZERO {
+                        format!("，上限 {} U", short(risk.catchup_max_order))
+                    } else {
+                        String::new()
+                    }
+                )
+            } else {
+                "关".to_owned()
+            },
+            if risk.small_fill_accumulate {
+                "开"
+            } else {
+                "关"
+            },
+            if risk.allow_manual_takeover {
+                "开"
+            } else {
+                "关"
+            },
+        )?;
     }
     if risk.instant_follow {
         write!(
@@ -1081,6 +1120,16 @@ pub(crate) fn explain(reason: &str, cfg: &Config) -> String {
         "意图已被占用" => "没跟：同一笔已经记录过",
         "历史补账" => "补账：不是实时收到的成交，只记账不跟单",
         "仓位未知" => "目标仓位或成交顺序对不上，市场已冻结待核对",
+        "等待目标新轮开仓" => {
+            "没跟：目标此前已有旧持仓，默认等待其清仓后从新轮开始（可在控制台确认手动接管）"
+        }
+        "已达目标净持仓比例" => {
+            "没跟：我方策略净持仓已达到或超过目标比例（不会自动反向卖出）"
+        }
+        "小额暂存待合并" => {
+            "暂存：按净持仓比例计算低于起订额，已暂存等待后续同向小额成交合并（不强行凑单）"
+        }
+        "仅对账模式" => "没跟：当前处于 --reconcile-only 只读对账模式，只核对不下单",
         // Not recorded today, as a repeat leaves no row. Named in case one ever is.
         "重复" | "空批次" => "没跟：同一笔成交已经处理过",
         other => return clip(other, 30),
@@ -1585,6 +1634,9 @@ pub fn risk_page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<
                 "目标买入份额（按盘口预算；撮合改善时份额可能略高）"
             }
             crate::risk::SizingMode::Balance => "可用余额",
+            crate::risk::SizingMode::TargetNetPosition => {
+                "目标实时净持仓（净持仓差额同步，FOK 价格改善时实际份额可能略高）"
+            }
         };
         format!(
             "按{basis} × {}（单笔上限 {} U）",
@@ -1725,6 +1777,38 @@ pub fn risk_page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<
         } else {
             "关"
         }
+    )?;
+    writeln!(
+        s,
+        "净持仓跟单选项：连续加仓 {} · 漏单补齐 {} · 小额合并 {} · 手动接管 {} · 偏离提醒 {}",
+        if risk.net_continuous_add {
+            "开"
+        } else {
+            "关"
+        },
+        if risk.catchup_enabled {
+            format!(
+                "开（{}秒）",
+                crate::net_pos::effective_catchup_age_ms(&risk) / 1000
+            )
+        } else {
+            "关（/catchup on 可开）".to_owned()
+        },
+        if risk.small_fill_accumulate {
+            "开"
+        } else {
+            "关"
+        },
+        if risk.allow_manual_takeover {
+            "开"
+        } else {
+            "关"
+        },
+        if risk.net_deviation_alert_bps > 0 {
+            crate::net_pos::format_signed_bps(i64::from(risk.net_deviation_alert_bps))
+        } else {
+            "关".to_owned()
+        },
     )?;
     let cooling: Vec<String> = streaks
         .wallet_cooldown
@@ -1876,8 +1960,10 @@ pub fn daily(
     // Like a chat command, the report itself cannot fail: an error becomes its text.
     let report =
         snapshot(db, |c| text(c, cfg, w, t)).unwrap_or_else(|e| format!("全面检查没有完成：{e:#}"));
+    let extra_summary =
+        snapshot(db, |c| crate::review::daily_auto_summary(c, cfg, w, t)).unwrap_or_default();
     let body = format!(
-        "{report}\n\n（每天 {:02}:{:02} 自动发送，可在 .env 用 TELEGRAM_DAILY_REPORT 改时间或关闭）",
+        "{report}{extra_summary}\n\n（每天 {:02}:{:02} 自动发送，可在 .env 用 TELEGRAM_DAILY_REPORT 改时间或关闭）",
         at / 60,
         at % 60
     );
@@ -2582,6 +2668,11 @@ mod tests {
             error_code: None,
             error_message: None,
             cancel_source: None,
+            same_order_partial: false,
+            net_desired_qty: None,
+            net_planned_delta: None,
+            net_catchup_shares: ZERO,
+            net_clears_small_accum: false,
             status,
             filled: Receipt {
                 cash: a(cash),

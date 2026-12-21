@@ -606,6 +606,103 @@ pub fn health_stats(c: &Connection, now_ms: i64) -> Result<Value> {
     }))
 }
 
+/// SQLite `kv` key for the single-active-executor lease (defense-in-depth alongside OS flock
+/// so two containers or hosts sharing one volume can never execute concurrent orders).
+pub const EXEC_LEASE_KEY: &str = "exec_lease";
+/// Default execution lease TTL (ms); renewed every 4 seconds by the heartbeat loop.
+pub const EXEC_LEASE_TTL_MS: i64 = 20_000;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExecLease {
+    pub instance_id: String,
+    pub pid: u32,
+    pub mode: String,
+    pub reconcile_only: bool,
+    pub acquired_ms: i64,
+    pub renewed_ms: i64,
+    pub expires_ms: i64,
+}
+
+/// Acquires the single-executor lease inside the caller's write transaction.
+/// Refuses startup if another live instance holds an unexpired lease.
+pub fn acquire_exec_lease(
+    c: &Connection,
+    instance_id: &str,
+    mode: &str,
+    reconcile_only: bool,
+    time: i64,
+) -> Result<ExecLease> {
+    if let Some(existing) = get::<ExecLease>(c, EXEC_LEASE_KEY)?
+        && existing.instance_id != instance_id
+        && existing.expires_ms > time
+    {
+        anyhow::bail!(
+            "账本已被另一运行中的执行实例持有（instance={}，pid={}，模式={}，租约剩余 {} 秒），拒绝双实例并发运行",
+            existing.instance_id,
+            existing.pid,
+            existing.mode,
+            (existing.expires_ms.saturating_sub(time).saturating_add(999)) / 1000
+        );
+    }
+    let lease = ExecLease {
+        instance_id: instance_id.to_owned(),
+        pid: std::process::id(),
+        mode: mode.to_owned(),
+        reconcile_only,
+        acquired_ms: time,
+        renewed_ms: time,
+        expires_ms: time.saturating_add(EXEC_LEASE_TTL_MS),
+    };
+    put(c, EXEC_LEASE_KEY, &lease)?;
+    Ok(lease)
+}
+
+/// Typed fatal error emitted when this instance loses ownership of `exec_lease`.
+/// Must NEVER be swallowed by `db::Retry` — the resident process must stop immediately.
+#[derive(Debug, Clone)]
+pub struct ExecLeaseLost(pub String);
+impl std::fmt::Display for ExecLeaseLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for ExecLeaseLost {}
+
+/// Renews an already-held execution lease; returns `Err(ExecLeaseLost)` if another instance stole or cleared it.
+pub fn renew_exec_lease(c: &Connection, instance_id: &str, time: i64) -> Result<ExecLease> {
+    let Some(mut lease) = get::<ExecLease>(c, EXEC_LEASE_KEY)? else {
+        return Err(anyhow::Error::new(ExecLeaseLost(
+            "执行租约已丢失，拒绝继续持锁运行".to_owned(),
+        )));
+    };
+    if lease.instance_id != instance_id {
+        return Err(anyhow::Error::new(ExecLeaseLost(format!(
+            "执行租约归属已变更（当前归属 {}，本实例 {}）",
+            lease.instance_id, instance_id
+        ))));
+    }
+    lease.renewed_ms = time;
+    lease.expires_ms = time.saturating_add(EXEC_LEASE_TTL_MS);
+    put(c, EXEC_LEASE_KEY, &lease)?;
+    Ok(lease)
+}
+
+/// Releases the execution lease cleanly if still owned by `instance_id`.
+pub fn release_exec_lease(c: &Connection, instance_id: &str) -> Result<()> {
+    if let Some(lease) = get::<ExecLease>(c, EXEC_LEASE_KEY)?
+        && lease.instance_id == instance_id
+    {
+        c.prepare_cached("DELETE FROM kv WHERE key=?")?
+            .execute([EXEC_LEASE_KEY])?;
+    }
+    Ok(())
+}
+
+/// Returns the currently active unexpired execution lease, if any.
+pub fn active_exec_lease(c: &Connection, time: i64) -> Result<Option<ExecLease>> {
+    Ok(get::<ExecLease>(c, EXEC_LEASE_KEY)?.filter(|l| l.expires_ms > time))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

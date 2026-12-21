@@ -46,7 +46,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// 启动常驻进程，默认离线
-    Run,
+    Run {
+        /// 只读对账模式：仅同步链上成交、更新目标持仓与核对未决订单，严禁提交任何新买单或卖单
+        #[arg(long, default_value_t = false)]
+        reconcile_only: bool,
+    },
     /// 验证样本、三遍回放并报告模拟结果，无需密钥
     Replay {
         #[arg(long, default_value = "fixtures")]
@@ -139,7 +143,7 @@ async fn shutdown() -> Result<()> {
 }
 /// What the daily report needs: the settings it reports against and its minute.
 type Daily = (Config, Watchlist, i64);
-async fn heartbeat(path: &Path, daily: Option<Daily>) -> Result<()> {
+async fn heartbeat(path: &Path, daily: Option<Daily>, lease_id: String) -> Result<()> {
     let con = Arc::new(std::sync::Mutex::new(db::open(path)?));
     let mut retry = db::Retry::new("运行心跳");
     let mut failing = false;
@@ -147,15 +151,26 @@ async fn heartbeat(path: &Path, daily: Option<Daily>) -> Result<()> {
     loop {
         let beat_res = {
             let con = con.clone();
+            let lid = lease_id.clone();
             tokio::task::spawn_blocking(move || {
-                let c = con
+                let mut c = con
                     .lock()
                     .map_err(|_| anyhow::anyhow!("心跳数据库连接锁异常"))?;
-                db::put(&c, "heartbeat", &now())
+                let t = now();
+                db::write(&mut c, |tx| {
+                    db::put(tx, "heartbeat", &t)?;
+                    db::renew_exec_lease(tx, &lid, t)?;
+                    Ok(())
+                })
             })
             .await
             .context("心跳任务异常退出")?
         };
+        if let Err(ref e) = beat_res
+            && e.downcast_ref::<db::ExecLeaseLost>().is_some()
+        {
+            return beat_res;
+        }
         retry.step(beat_res)?;
         // A report that could not be queued waits for the next beat. It never stops
         // the bot, and says so once per run of failures.
@@ -214,15 +229,27 @@ async fn serve(
     w: Watchlist,
     markets: &Path,
     executor: Option<String>,
+    reconcile_only: bool,
 ) -> Result<()> {
     let live = executor.is_some();
-    let label = if live { "LIVE" } else { "PAPER" };
+    let label = if live {
+        if reconcile_only {
+            "LIVE-RECONCILE-ONLY"
+        } else {
+            "LIVE"
+        }
+    } else if reconcile_only {
+        "PAPER-RECONCILE-ONLY"
+    } else {
+        "PAPER"
+    };
     let mut lock = File::options();
     lock.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut lock, 0o600);
     let instance = lock.open(path.with_extension("lock"))?;
     instance.try_lock().context("数据目录已有运行实例")?;
+    let lease_id = format!("inst:{}:{}", std::process::id(), now());
     let bot = {
         let (cfg, w) = (cfg.clone(), w.clone());
         Bot::load(&cfg)?
@@ -269,7 +296,10 @@ async fn serve(
             db::get::<bool>(c, "live")?.is_none_or(|v| v == live),
             "拒绝混用实盘与模拟账本"
         );
+        let t0 = now();
+        db::acquire_exec_lease(c, &lease_id, label, reconcile_only, t0)?;
         db::put(c, "live", &live)?;
+        db::put(c, "reconcile_only", &reconcile_only)?;
         db::put(c, "wallet_ready", &false)?;
         db::put(c, "funds_ready", &false)?;
         if let Some(wallet) = executor.as_ref() {
@@ -280,14 +310,14 @@ async fn serve(
             db::put(c, "executor", wallet)?;
         }
         bot.install(c)?;
-        risk::adopt(c, &cfg, now())?;
+        risk::adopt(c, &cfg, t0)?;
         if live && orders::live_cash(c)?.is_some() && !db::pending(c, None)? {
-            orders::Portfolio::load(c, &cfg, now())?.save(c)?;
+            orders::Portfolio::load(c, &cfg, t0)?.save(c)?;
         }
-        follow::adopt(c, &cfg, &w, &follow::configured(&cfg, &w, live), now())?;
+        follow::adopt(c, &cfg, &w, &follow::configured(&cfg, &w, live), t0)?;
         let signals = follow::list(c, &cfg, &w)?.len();
-        db::put(c, "heartbeat", &now())?;
-        db::put(c, "started", &now())?;
+        db::put(c, "heartbeat", &t0)?;
+        db::put(c, "started", &t0)?;
         db::put(c, "feed", &feed)?;
         match &nodes {
             Some(n) => db::put(c, "nodes", n)?,
@@ -310,7 +340,12 @@ async fn serve(
                 "机器人启动",
                 t,
                 &format!(
-                    "模式 {label}，数据源 {feed}，{} 个初始钱包，跟单 {signals} 个账号，版本 {}。",
+                    "模式 {label}{}，数据源 {feed}，{} 个初始钱包，跟单 {signals} 个账号，版本 {}。",
+                    if reconcile_only {
+                        "（仅对账只读模式，不自动下单）"
+                    } else {
+                        ""
+                    },
                     w.seeds().len(),
                     check::version()
                 ),
@@ -330,7 +365,7 @@ async fn serve(
     );
     let result = tokio::select! {
         res=shutdown()=>res,
-        res=heartbeat(path,daily)=>res,
+        res=heartbeat(path,daily,lease_id.clone())=>res,
         res=bot.run_sender(path)=>res,
         res=bot.run_commands(path),if bot.polls()=>res,
         res=async{match &service{Some(net)=>net.run().await,None=>std::future::pending().await}}=>res
@@ -340,7 +375,11 @@ async fn serve(
         Some(net) => net.flush_books().await,
         None => Ok(()),
     };
-    db::put(&c, "heartbeat", &0)?;
+    let _ = db::write(&mut c, |tx| {
+        db::put(tx, "heartbeat", &0)?;
+        db::put(tx, "reconcile_only", &false)?;
+        db::release_exec_lease(tx, &lease_id)
+    });
     result.and(archived)
 }
 
@@ -417,7 +456,9 @@ async fn main() -> Result<()> {
         Ok("live") if cfg!(feature = "exchange") => true,
         _ => anyhow::bail!("当前构建或参数不支持该运行模式。默认仅允许 MODE=paper"),
     };
-    let command = cli.command.unwrap_or(Command::Run);
+    let command = cli.command.unwrap_or(Command::Run {
+        reconcile_only: false,
+    });
     ensure!(
         !live
             || !matches!(
@@ -581,8 +622,19 @@ async fn main() -> Result<()> {
     }
     private_dir(&dir)?;
     let path = dir.join(if live { LIVE_DATABASE } else { db::DATABASE });
-    if matches!(command, Command::Run) {
-        return serve(&path, cfg, w, &cli.markets, executor).await;
+    if let Command::Run { reconcile_only } = command {
+        let env_reconcile = env::var("RECONCILE_ONLY").ok().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "yes" | "true")
+        });
+        return serve(
+            &path,
+            cfg,
+            w,
+            &cli.markets,
+            executor,
+            reconcile_only || env_reconcile,
+        )
+        .await;
     }
     if matches!(command, Command::Health) {
         ensure!(path.is_file(), "运行心跳失效");

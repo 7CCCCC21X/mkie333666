@@ -979,6 +979,11 @@ async fn claim_all_prioritizes_unsent_protective_sell_ahead_of_stale_unknown_ord
         error_code: None,
         error_message: None,
         cancel_source: None,
+        same_order_partial: false,
+        net_desired_qty: None,
+        net_planned_delta: None,
+        net_catchup_shares: ZERO,
+        net_clears_small_accum: false,
     };
     let sell_sub = Submission {
         plan: sell_plan,
@@ -1216,6 +1221,11 @@ async fn predict_v2_malformed_evidence_log_errors_without_advancing_checkpoint()
             error_code: None,
             error_message: None,
             cancel_source: None,
+            same_order_partial: false,
+            net_desired_qty: None,
+            net_planned_delta: None,
+            net_catchup_shares: ZERO,
+            net_clears_small_accum: false,
         },
         submission: Submission {
             plan,

@@ -7,6 +7,7 @@ pub mod follow;
 pub mod matches;
 pub mod monitor;
 pub mod net;
+pub mod net_pos;
 pub mod orders;
 pub mod protocol;
 pub mod replay;

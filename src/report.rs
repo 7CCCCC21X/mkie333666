@@ -263,6 +263,8 @@ pub fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
         "locked_markets":locked_markets,
         "shadow_requotes":shadow_requotes,
         "ws_degraded":db::get::<Value>(c,"ws_degraded")?,
+        "reconcile_only":db::flag(c,"reconcile_only")?,
+        "exec_lease":db::active_exec_lease(c, t)?,
     }))
 }
 
@@ -547,7 +549,7 @@ fn names(g: &Graph) -> BTreeMap<&str, String> {
 fn limits(c: &Connection, cfg: &Config) -> Result<Value> {
     let risk = Risk::load(c, cfg)?;
     let streaks = risk::StreakState::load(c, now())?;
-    Ok(json!({
+    let mut obj = json!({
         "cash":risk.capital,"fixed":risk.fixed,"ratio":risk.ratio,"max_order":risk.max_order,
         "max_market":risk.max_market,"max_markets":risk.max_markets,"loss":risk.loss,
         "copy_mode":risk.copy_mode.as_str(),
@@ -577,7 +579,29 @@ fn limits(c: &Connection, cfg: &Config) -> Result<Value> {
         "wallet_cooldown_mins":risk.wallet_cooldown_mins,
         "streaks":streaks,
         "risk":risk,"configured":risk::configured(c,cfg)?,"editable":risk::editable(c)?,
-    }))
+    });
+    if let Value::Object(map) = &mut obj {
+        map.insert("catchup_enabled".into(), json!(risk.catchup_enabled));
+        map.insert(
+            "catchup_max_age_ms".into(),
+            json!(crate::net_pos::effective_catchup_age_ms(&risk)),
+        );
+        map.insert("catchup_max_order".into(), json!(risk.catchup_max_order));
+        map.insert("net_continuous_add".into(), json!(risk.net_continuous_add));
+        map.insert(
+            "small_fill_accumulate".into(),
+            json!(risk.small_fill_accumulate),
+        );
+        map.insert(
+            "allow_manual_takeover".into(),
+            json!(risk.allow_manual_takeover),
+        );
+        map.insert(
+            "net_deviation_alert_bps".into(),
+            json!(risk.net_deviation_alert_bps),
+        );
+    }
+    Ok(obj)
 }
 
 /// The console header and overview in one read. The position list is summarized here:
@@ -706,36 +730,78 @@ pub fn positions(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
         }
         orders.push(order);
     }
+    let t_now = now();
+    let names_owned: BTreeMap<String, String> = names
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), v.clone()))
+        .collect();
+    let net_tracking = crate::net_pos::report_tracking(c, cfg, &names_owned, t_now)?;
     Ok(json!({
         "cash":p.cash,"loss":p.loss,"day":p.day,"positions":rows,"exit_gaps":exit_gaps,"hedges":hedges,
         "closed_total":total_closed,"closed_shown":closed_shown,"orders":orders,
+        "net_tracking":net_tracking,
     }))
 }
 
 /// The newest fill decisions, with the account name for known wallets, linked order terminal status,
 /// raw venue error details, and granular `DecisionDiag` diagnostics.
 pub fn decisions(c: &Connection, w: &Watchlist, limit: usize) -> Result<Value> {
+    let (rows, _, _, _) = decisions_page(c, w, limit, None)?;
+    Ok(rows)
+}
+
+/// Paginated decisions query supporting cursor (`before_rowid`) for viewing history beyond 200 rows.
+/// Returns `(rows_json_array, total_count, has_more, next_before_rowid)`.
+pub fn decisions_page(
+    c: &Connection,
+    w: &Watchlist,
+    limit: usize,
+    before_rowid: Option<i64>,
+) -> Result<(Value, i64, bool, Option<i64>)> {
     use rusqlite::OptionalExtension;
+    let limit = limit.clamp(1, 500);
+    let fetch = (limit + 1) as i64;
+    let total: i64 = c.query_row("SELECT count(*) FROM decisions", [], |r| r.get(0))?;
     let live = db::flag(c, "live")?;
     let g = Graph::load(c, w)?;
     let names = names(&g);
-    let mut q = c.prepare(
-        "SELECT d.id,d.market,d.wallet,d.side,d.outcome,d.source_ms,d.observed_ms,d.decided_ms,
+    let mut diag_q = c.prepare_cached("SELECT value FROM kv WHERE key=?1")?;
+    let mut q_all = c.prepare(
+        "SELECT d.rowid,d.id,d.market,d.wallet,d.side,d.outcome,d.source_ms,d.observed_ms,d.decided_ms,
                 d.history,d.reason,d.decision_us,d.submit_us,d.fill_us,d.intent,n.detail,i.status,i.data
          FROM decisions d
          LEFT JOIN decision_notes n ON n.id=d.id
          LEFT JOIN intents i ON i.hash=d.intent
          ORDER BY d.rowid DESC LIMIT ?",
     )?;
-    let mut diag_q = c.prepare_cached("SELECT value FROM kv WHERE key=?1")?;
-    let mut rows = q.query([limit as i64])?;
+    let mut q_before = c.prepare(
+        "SELECT d.rowid,d.id,d.market,d.wallet,d.side,d.outcome,d.source_ms,d.observed_ms,d.decided_ms,
+                d.history,d.reason,d.decision_us,d.submit_us,d.fill_us,d.intent,n.detail,i.status,i.data
+         FROM decisions d
+         LEFT JOIN decision_notes n ON n.id=d.id
+         LEFT JOIN intents i ON i.hash=d.intent
+         WHERE d.rowid < ?1
+         ORDER BY d.rowid DESC LIMIT ?2",
+    )?;
+    let mut rows = match before_rowid {
+        Some(before) => q_before.query(rusqlite::params![before, fetch])?,
+        None => q_all.query([fetch])?,
+    };
     let mut list = vec![];
+    let mut has_more = false;
+    let mut last_rowid: Option<i64> = None;
     while let Some(r) = rows.next()? {
-        let id: String = r.get(0)?;
-        let wallet: String = r.get(2)?;
-        let intent_hash: Option<String> = r.get(13)?;
-        let intent_status: Option<String> = r.get(15)?;
-        let intent_data: Option<String> = r.get(16)?;
+        if list.len() == limit {
+            has_more = true;
+            break;
+        }
+        let rowid: i64 = r.get(0)?;
+        last_rowid = Some(rowid);
+        let id: String = r.get(1)?;
+        let wallet: String = r.get(3)?;
+        let intent_hash: Option<String> = r.get(14)?;
+        let intent_status: Option<String> = r.get(16)?;
+        let intent_data: Option<String> = r.get(17)?;
         let parsed = intent_data
             .as_deref()
             .and_then(|s| serde_json::from_str::<crate::orders::Intent>(s).ok());
@@ -780,12 +846,12 @@ pub fn decisions(c: &Connection, w: &Watchlist, limit: usize) -> Result<Value> {
             )
         });
         list.push(json!({
-            "id":id,"market":r.get::<_,String>(1)?,"name":names.get(wallet.as_str()),
-            "wallet":wallet,"side":r.get::<_,String>(3)?,"dir":r.get::<_,String>(4)?,
-            "source_ms":r.get::<_,i64>(5)?,"observed_ms":r.get::<_,i64>(6)?,"decided_ms":r.get::<_,i64>(7)?,
-            "history":r.get::<_,bool>(8)?,"reason":r.get::<_,String>(9)?,"decision_us":r.get::<_,i64>(10)?,
-            "submit_us":r.get::<_,Option<i64>>(11)?,"fill_us":r.get::<_,Option<i64>>(12)?,
-            "intent":intent_hash,"detail":r.get::<_,Option<String>>(14)?,
+            "rowid":rowid,"id":id,"market":r.get::<_,String>(2)?,"name":names.get(wallet.as_str()),
+            "wallet":wallet,"side":r.get::<_,String>(4)?,"dir":r.get::<_,String>(5)?,
+            "source_ms":r.get::<_,i64>(6)?,"observed_ms":r.get::<_,i64>(7)?,"decided_ms":r.get::<_,i64>(8)?,
+            "history":r.get::<_,bool>(9)?,"reason":r.get::<_,String>(10)?,"decision_us":r.get::<_,i64>(11)?,
+            "submit_us":r.get::<_,Option<i64>>(12)?,"fill_us":r.get::<_,Option<i64>>(13)?,
+            "intent":intent_hash,"detail":r.get::<_,Option<String>>(15)?,
             "submitted_to_venue":submitted_to_venue,
             "intent_status":intent_status,
             "terminal_reason":parsed.as_ref().and_then(|i| i.terminal_reason.as_deref()),
@@ -806,7 +872,8 @@ pub fn decisions(c: &Connection, w: &Watchlist, limit: usize) -> Result<Value> {
             "diag":diag,
         }));
     }
-    Ok(json!(list))
+    let next_before = if has_more { last_rowid } else { None };
+    Ok((json!(list), total, has_more, next_before))
 }
 
 /// The newest alerts and how far each one got through Telegram. Chat IDs stay out.
@@ -978,6 +1045,7 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
                 "effective_rule":{
                     "fixed":eff_fixed,
                     "ratio":eff_ratio,
+                    "sizing_mode":rule.and_then(|r| r.sizing_mode).unwrap_or(risk.sizing_mode).as_str(),
                     "ratio_mode":eff_ratio.is_some() || (eff_fixed.is_none() && risk.ratio > ZERO),
                     "global_fixed":risk.fixed.min(eff_max_order),
                     "max_order":eff_max_order,
@@ -990,6 +1058,8 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
                     "follow_sell":eff_follow_sell,
                     "allow_reversal":eff_allow_reversal,
                     "max_adds":eff_max_adds,
+                    "catchup_enabled":crate::net_pos::effective_catchup(&risk, rule),
+                    "small_fill_accumulate":crate::net_pos::effective_small_accum(&risk, rule),
                 },
             });
             row["tier"] = json!(tier_val.code());

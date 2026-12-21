@@ -452,6 +452,29 @@
 
   // ---------- server ----------
   const FETCH_TIMEOUT_MS = 10000;
+  const pageConsoleVersion = (() => {
+    const meta = document.querySelector('meta[name="console-version"]');
+    const v = meta ? meta.getAttribute('content') : '';
+    return v && v !== '__CONSOLE_VERSION__' ? v : '';
+  })();
+  let versionStale = false;
+  let decisionsMeta = { total: 0, hasMore: false, nextBefore: null };
+  let decisionsLoadedExtra = [];
+  function showVersionBanner(serverVer) {
+    if (versionStale) return;
+    versionStale = true;
+    const vb = $('version-banner');
+    if (vb) {
+      const span = vb.querySelector('span');
+      if (span) {
+        span.textContent = '控制台已更新' + (serverVer ? '（服务端 ' + serverVer + '）' : '') + '，请刷新页面后再保存配置或执行控制操作。';
+      }
+      vb.hidden = false;
+    }
+  }
+  if ($('version-reload')) {
+    $('version-reload').addEventListener('click', () => window.location.reload());
+  }
   async function api(path, method = 'GET', body = {}) {
     // Same-origin cookies are only ever a proxy's own login, such as Cloud Shell's web
     // preview, which redirects to Google sign-in when its session cookie expires.
@@ -460,9 +483,11 @@
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     if (controller) inFlight.add(controller);
     const timeoutId = controller ? setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS) : 0;
+    const headers = { 'X-Console-Token': token };
+    if (pageConsoleVersion) headers['X-Console-Version'] = pageConsoleVersion;
     const init = {
       method, cache: 'no-store', credentials: 'same-origin', redirect: 'manual',
-      headers: { 'X-Console-Token': token },
+      headers,
       signal: controller ? controller.signal : undefined,
     };
     if (method === 'POST') {
@@ -489,6 +514,27 @@
       if (res.status === 502 || res.status === 503 || res.status === 504) {
         throw new TunnelError('隧道或后端控制台暂未响应（HTTP ' + res.status + '），请确认 console.sh 与控制台进程正常运行');
       }
+      const serverVer = res.headers && typeof res.headers.get === 'function' ? res.headers.get('X-Console-Version') : null;
+      if (pageConsoleVersion && serverVer && serverVer !== pageConsoleVersion) {
+        showVersionBanner(serverVer);
+      }
+      if (path.startsWith('/api/decisions') && res.headers && typeof res.headers.get === 'function') {
+        const tot = Number(res.headers.get('X-Decisions-Total') || 0);
+        const hm = res.headers.get('X-Decisions-Has-More') === 'true';
+        const nbRaw = res.headers.get('X-Decisions-Next-Before');
+        const nb = nbRaw ? Number(nbRaw) : null;
+        if (!path.includes('before=')) {
+          if (decisionsLoadedExtra.length > 0) {
+            decisionsMeta.total = tot || decisionsMeta.total;
+          } else {
+            decisionsMeta = { total: tot, hasMore: hm, nextBefore: nb };
+          }
+        } else {
+          decisionsMeta.total = tot || decisionsMeta.total;
+          decisionsMeta.hasMore = hm;
+          decisionsMeta.nextBefore = nb;
+        }
+      }
       let data = null;
       try {
         data = await res.json();
@@ -509,6 +555,7 @@
   // ---------- overview ----------
   function renderHeader(o) {
     const pills = [h('span', { class: 'chip plain', text: o.live ? '实盘账本' : '模拟账本' })];
+    if (o.reconcile_only) pills.push(chip('warning', '仅对账只读模式'));
     if (o.running) pills.push(chip('good', '常驻进程运行中'));
     else if (o.heartbeat_ms) pills.push(chip('critical', '常驻进程未运行，心跳 ' + ago(o.now - o.heartbeat_ms)));
     else pills.push(chip('critical', '常驻进程未运行'));
@@ -1047,11 +1094,13 @@
     const rv = Number(r.ratio);
     if (rv > 0) {
       const pct = norm((rv * 100).toFixed(4));
-      const modeLabel = r.sizingMode === 'target_shares'
-        ? '按目标成交份额比例'
-        : r.sizingMode === 'balance'
-          ? '按自身可用余额比例'
-          : '按目标买入额比例';
+      const modeLabel = r.sizingMode === 'target_net_position'
+        ? '按目标实时净持仓比例'
+        : r.sizingMode === 'target_shares'
+          ? '按目标成交份额比例'
+          : r.sizingMode === 'balance'
+            ? '按自身可用余额比例'
+            : '按目标买入额比例';
       return modeLabel + ' ' + r.ratio + '（' + pct + '%），不超过单笔上限';
     }
     return '固定 ' + usd(r.fixed);
@@ -1122,6 +1171,16 @@
       if (L.pre_round_allow_add === false) pr.push('盘前禁加仓');
       preRoundText = pr.length ? '允许（' + pr.join('，') + '）' : '允许（按交易所开盘时间）';
     }
+    const netParts = [];
+    if ((L.sizing_mode || R.sizingMode) === 'target_net_position' || L.catchup_enabled || L.small_fill_accumulate || L.allow_manual_takeover) {
+      netParts.push(L.net_continuous_add === false ? '连续加仓关' : '连续加仓开');
+      netParts.push(L.catchup_enabled
+        ? '漏单补齐开（' + Math.round(Number(L.catchup_max_age_ms || 30000) / 1000) + 's' + (Number(L.catchup_max_order || 0) > 0 ? '，上限 ' + usd(L.catchup_max_order) : '') + '）'
+        : '漏单补齐关');
+      if (L.small_fill_accumulate) netParts.push('小额合并开');
+      if (L.allow_manual_takeover) netParts.push('允许手动接管');
+      if (Number(L.net_deviation_alert_bps || 0) > 0) netParts.push('偏离提醒 ≥ ' + norm((Number(L.net_deviation_alert_bps) / 100).toFixed(2)) + '%');
+    }
     const pairs = [
       ['跟单模式', copyModeCell],
       o.live
@@ -1136,6 +1195,7 @@
       ['同向确认', copyMode === 'independent' ? '独立分仓（单钱包触发）' : L.confirmations + ' 个账号'],
       ['追价与最高买价', '追价 ' + num(L.chase, 4) + chaseExtra + '，最高 ' + num(L.max_price, 4)],
       ['盘口执行保护', execParts.join(' · ')],
+      ...(netParts.length ? [['净持仓同步选项', netParts.join(' · ')]] : []),
       ['盘前开仓', preRoundText],
       ['连亏保护', streakParts.length ? streakParts.join('；') : '未开启（可在下方修改）'],
       ['收盘前停止开仓', num(L.cutoff_ms / 1000, 1) + ' 秒'],
@@ -1143,7 +1203,7 @@
     kv('limits', pairs);
     const restart = o.live ? '改风控文件后执行 sudo bash live.sh start' : '改 config.json 后重启模拟盘';
     $('limits-note').textContent = L.editable
-      ? '跟单模式、金额风控、比例模式、余额占比上限、相对追价上限、单笔精确跳档还原、动态缩单（10%–100%）、限价短等、零成交影子重报实验、同向加仓护栏、盘前开仓开关、即时跟单和连亏保护均可在线调整（也支持 Telegram 私信发 /mode、/ratio、/fixed、/instant、/tickfix、/cap、/shrink、/wait、/requote、/add），保存后从下一笔决策起生效。其余几项' + restart + '。在服务器上改了' + file + '里这些项中的任何一项再重启，全部以文件为准。'
+      ? '跟单模式、按目标实时净持仓比例、漏单补齐、小额合并、金额风控、比例模式、余额占比上限、相对追价上限、单笔精确跳档还原、动态缩单（10%–100%）、限价短等、零成交影子重报实验、同向加仓护栏、盘前开仓开关、即时跟单和连亏保护均可在线调整（也支持 Telegram 私信发 /mode、/ratio 5% 50 net、/tracking、/gaps、/catchup、/fixed、/instant、/tickfix、/cap、/shrink、/wait、/requote、/add），保存后从下一笔决策起生效。其余几项' + restart + '。在服务器上改了' + file + '里这些项中的任何一项再重启，全部以文件为准。'
       : '机器人换上新版本后，才能在这里在线调整风控参数（' + (o.live ? '实盘：sudo bash live.sh start' : '重启模拟盘') + '）。';
     const editing = !$('limits-form').hidden;
     $('limits-edit').hidden = !L.editable || editing;
@@ -1178,12 +1238,30 @@
       $('f-confirmations').value = '2';
     }
   }
+  function showCatchup() {
+    const isNet = $('f-mode').value === 'target_net_position';
+    const on = isNet && $('f-catchup-enabled') && $('f-catchup-enabled').value === 'on';
+    if ($('row-catchup-max-age')) $('row-catchup-max-age').hidden = !on;
+    if ($('row-catchup-max-order')) $('row-catchup-max-order').hidden = !on;
+  }
   function showMode() {
     const mode = $('f-mode').value;
     const ratio = mode !== 'fixed';
+    const isNet = mode === 'target_net_position';
     $('row-fixed').hidden = ratio;
     $('row-ratio').hidden = !ratio;
-    if (ratio && Number($('f-ratio').value) === 0) $('f-ratio').value = '';
+    if (isNet && !(Number($('f-ratio').value) > 0)) {
+      $('f-ratio').value = '0.05';
+    } else if (ratio && Number($('f-ratio').value) === 0) {
+      $('f-ratio').value = '';
+    }
+    for (const id of [
+      'net-pos-note', 'row-net-continuous-add', 'row-catchup-enabled',
+      'row-small-fill-accum', 'row-allow-takeover', 'row-net-dev-alert',
+    ]) {
+      if ($(id)) $(id).hidden = !isNet;
+    }
+    showCatchup();
   }
   function showShrink() {
     $('row-min-fill-ratio').hidden = $('f-dynamic-shrink').value !== 'on';
@@ -1236,6 +1314,19 @@
     $('f-pre-round-secs').value = String(v.R.preRoundSecs || 0);
     $('f-pre-round-max-order').value = String(v.R.preRoundMaxOrder !== undefined ? v.R.preRoundMaxOrder : '0');
     $('f-pre-round-allow-add').value = v.R.preRoundAllowAdd === false ? 'off' : 'on';
+    if ($('f-net-continuous-add')) $('f-net-continuous-add').value = v.R.netContinuousAdd === false ? 'off' : 'on';
+    if ($('f-catchup-enabled')) $('f-catchup-enabled').value = v.R.catchupEnabled ? 'on' : 'off';
+    if ($('f-catchup-max-age')) {
+      const ms = Number(v.R.catchupMaxAgeMs || v.L.catchup_max_age_ms || 30000);
+      $('f-catchup-max-age').value = String(Math.max(1, Math.round(ms / 1000)));
+    }
+    if ($('f-catchup-max-order')) $('f-catchup-max-order').value = String(v.R.catchupMaxOrder !== undefined ? v.R.catchupMaxOrder : '0');
+    if ($('f-small-fill-accum')) $('f-small-fill-accum').value = v.R.smallFillAccumulate ? 'on' : 'off';
+    if ($('f-allow-takeover')) $('f-allow-takeover').value = v.R.allowManualTakeover ? 'on' : 'off';
+    if ($('f-net-dev-alert')) {
+      const bps = Number(v.R.netDeviationAlertBps || 0);
+      $('f-net-dev-alert').value = bps > 0 ? norm((bps / 100).toFixed(2)) : '0';
+    }
     $('f-max-price').value = String(v.R.maxPrice !== undefined ? v.R.maxPrice : v.L.max_price);
     $('f-trigger-mode').value = v.R.instantFollow ? 'instant' : 'threshold';
     $('f-trigger').value = String(v.R.trigger !== undefined ? v.R.trigger : v.L.trigger);
@@ -1248,10 +1339,11 @@
       'f-confirmations', 'f-max-balance-pct', 'f-max-chase-pct', 'f-min-fill-ratio', 'f-limit-wait-ms',
       'f-max-adds', 'f-add-min-interval', 'f-add-max-order', 'f-add-cutoff',
       'f-pre-round-secs', 'f-pre-round-max-order',
+      'f-catchup-max-age', 'f-catchup-max-order', 'f-net-dev-alert',
       'f-max-price', 'f-trigger', 'f-window-sec', 'f-max-loss-streak',
       'f-wallet-loss-streak', 'f-wallet-cooldown-mins',
     ]) {
-      $(id).removeAttribute('aria-invalid');
+      if ($(id)) $(id).removeAttribute('aria-invalid');
     }
     $('row-capital').hidden = v.live;
     $('f-mode').value = Number(v.R.ratio) > 0 ? (v.R.sizingMode || 'target_cash') : 'fixed';
@@ -1285,6 +1377,7 @@
     const copyMode = $('f-copy-mode').value || 'single_leader';
     const mode = $('f-mode').value;
     const ratio = mode !== 'fixed';
+    const isNet = mode === 'target_net_position';
     const instant = $('f-trigger-mode').value === 'instant';
     const exactTickOn = $('f-exact-tick').value === 'on';
     const shrinkOn = $('f-dynamic-shrink').value === 'on';
@@ -1333,12 +1426,75 @@
       limitsError('按比例跟单时，比例必须大于 0（若要切回固定金额，请改选“每单固定金额”）');
       return null;
     }
-    // BUG 02: when saving global fixed mode, NEVER reset sizingMode to target_cash;
-    // preserve editBase.sizingMode so per-wallet ratio rules inheriting global sizingMode never drift.
+    // BUG 02: when saving global fixed mode, preserve non-TargetNetPosition sizingMode
+    // so per-wallet ratio rules inheriting TargetShares/Balance never drift;
+    // reset TargetNetPosition back to target_cash so rollback to fixed mode is never blocked.
     if (ratio) {
       if (mode !== 'target_cash') out.sizingMode = mode;
-    } else if (editBase && editBase.sizingMode && editBase.sizingMode !== 'target_cash') {
+    } else if (
+      editBase &&
+      editBase.sizingMode &&
+      editBase.sizingMode !== 'target_cash' &&
+      editBase.sizingMode !== 'target_net_position'
+    ) {
       out.sizingMode = editBase.sizingMode;
+    }
+    if (isNet) {
+      if ($('f-net-continuous-add') && $('f-net-continuous-add').value === 'off') {
+        out.netContinuousAdd = false;
+      }
+      if ($('f-catchup-enabled') && $('f-catchup-enabled').value === 'on') {
+        out.catchupEnabled = true;
+        const ca = $('f-catchup-max-age');
+        const cat = ca.value.trim() || '30';
+        if (!COUNT.test(cat) || Number(cat) < 1 || Number(cat) > 300) {
+          ca.setAttribute('aria-invalid', 'true');
+          bad.push('漏单补齐有效期');
+        } else {
+          ca.removeAttribute('aria-invalid');
+          out.catchupMaxAgeMs = Number(cat) * 1000;
+        }
+        const co = $('f-catchup-max-order');
+        const cot = co.value.trim() || '0';
+        if (!AMOUNT.test(cot)) {
+          co.setAttribute('aria-invalid', 'true');
+          bad.push('单次补齐上限');
+        } else {
+          co.removeAttribute('aria-invalid');
+          const cv = norm(cot);
+          if (Number(cv) > 0) out.catchupMaxOrder = cv;
+        }
+      } else if (editBase) {
+        if (Number(editBase.catchupMaxAgeMs || 0) > 0) out.catchupMaxAgeMs = Number(editBase.catchupMaxAgeMs);
+        if (editBase.catchupMaxOrder && Number(editBase.catchupMaxOrder) > 0) out.catchupMaxOrder = String(editBase.catchupMaxOrder);
+      }
+      if ($('f-small-fill-accum') && $('f-small-fill-accum').value === 'on') {
+        out.smallFillAccumulate = true;
+      }
+      if ($('f-allow-takeover') && $('f-allow-takeover').value === 'on') {
+        out.allowManualTakeover = true;
+      }
+      const nd = $('f-net-dev-alert');
+      if (nd) {
+        const ndt = nd.value.trim() || '0';
+        if (!AMOUNT.test(ndt) || Number(ndt) > 100) {
+          nd.setAttribute('aria-invalid', 'true');
+          bad.push('持仓偏离提醒阈值');
+        } else {
+          nd.removeAttribute('aria-invalid');
+          const bps = Math.round(Number(ndt) * 100);
+          if (bps > 0) out.netDeviationAlertBps = bps;
+        }
+      }
+    } else if (editBase) {
+      // Preserve net-position settings when editing other sizing modes.
+      if (editBase.catchupEnabled) out.catchupEnabled = true;
+      if (Number(editBase.catchupMaxAgeMs || 0) > 0) out.catchupMaxAgeMs = Number(editBase.catchupMaxAgeMs);
+      if (editBase.catchupMaxOrder && Number(editBase.catchupMaxOrder) > 0) out.catchupMaxOrder = String(editBase.catchupMaxOrder);
+      if (editBase.netContinuousAdd === false) out.netContinuousAdd = false;
+      if (editBase.smallFillAccumulate) out.smallFillAccumulate = true;
+      if (editBase.allowManualTakeover) out.allowManualTakeover = true;
+      if (Number(editBase.netDeviationAlertBps || 0) > 0) out.netDeviationAlertBps = Number(editBase.netDeviationAlertBps);
     }
     if (instant) out.instantFollow = true;
     const readDecZeroOpt = (id, label, key) => {
@@ -1511,7 +1667,7 @@
       }
     }
     if (bad.length) {
-      limitsError(bad.join('、') + '：请填写有效数字（比例/上限 0–1，同向确认 2–10，缩单最低 0.1–1，短等 0–2000 毫秒，加仓 0–10 次，加仓间隔 0–300000 毫秒，窗口 1–299 秒）');
+      limitsError(bad.join('、') + '：请填写有效数字（比例/上限 0–1，同向确认 2–10，缩单最低 0.1–1，短等 0–2000 毫秒，加仓 0–10 次，加仓间隔 0–300000 毫秒，补齐有效期 1–300 秒，偏离 0–100%，窗口 1–299 秒）');
       return null;
     }
     return out;
@@ -1611,6 +1767,7 @@
   $('limits-form').addEventListener('submit', saveLimits);
   $('f-copy-mode').addEventListener('change', showCopyMode);
   $('f-mode').addEventListener('change', showMode);
+  if ($('f-catchup-enabled')) $('f-catchup-enabled').addEventListener('change', showCatchup);
   $('f-dynamic-shrink').addEventListener('change', showShrink);
   $('f-max-adds').addEventListener('input', showAddGuards);
   $('f-allow-pre-round').addEventListener('change', showPreRound);
@@ -1718,11 +1875,36 @@
   }
 
   // ---------- decisions ----------
+  function mergeDecisions(fresh) {
+    if (!decisionsLoadedExtra.length) return fresh;
+    const seen = new Set(fresh.map((d) => d.id));
+    const merged = [...fresh];
+    for (const old of decisionsLoadedExtra) {
+      if (!seen.has(old.id)) {
+        seen.add(old.id);
+        merged.push(old);
+      }
+    }
+    return merged;
+  }
+  function updateDecisionsMoreBar() {
+    const bar = $('d-more-bar');
+    if (!bar) return;
+    const total = Math.max(decisionsMeta.total || 0, decisionRows.length);
+    const hasMore = !!decisionsMeta.hasMore && decisionsMeta.nextBefore != null;
+    bar.hidden = !hasMore && total <= 200;
+    if ($('d-more-info')) {
+      $('d-more-info').textContent = '已加载 ' + decisionRows.length + ' / 共 ' + total + ' 条历史决策';
+    }
+    if ($('d-load-more')) {
+      $('d-load-more').hidden = !hasMore;
+    }
+  }
   function renderDecisions(list) {
-    decisionRows = list;
+    decisionRows = mergeDecisions(list);
     const select = $('d-reason');
     const current = select.value;
-    const reasons = [...new Set(list.map((d) => d.reason))].sort();
+    const reasons = [...new Set(decisionRows.map((d) => d.reason))].sort();
     select.replaceChildren(h('option', { value: '', text: '全部' }), ...reasons.map((r) => h('option', { value: r, text: reasonLabel(r) })));
     select.value = reasons.includes(current) ? current : '';
 
@@ -1730,7 +1912,7 @@
     if (causeSel) {
       const curCause = causeSel.value;
       const causes = new Map();
-      for (const d of list) {
+      for (const d of decisionRows) {
         if (d.cause_code && !causes.has(d.cause_code)) {
           causes.set(d.cause_code, d.cause_cn || d.cause_code);
         }
@@ -1742,8 +1924,44 @@
       );
       causeSel.value = causes.has(curCause) ? curCause : '';
     }
+    updateDecisionsMoreBar();
     drawDecisions();
   }
+  async function loadMoreDecisions() {
+    if (!decisionsMeta.hasMore || decisionsMeta.nextBefore == null) return;
+    const btn = $('d-load-more');
+    const sGen = sessionGen;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '正在加载…';
+    }
+    try {
+      const more = await api('/api/decisions?before=' + encodeURIComponent(String(decisionsMeta.nextBefore)) + '&limit=200');
+      if (sGen !== sessionGen) return;
+      if (Array.isArray(more) && more.length) {
+        const seen = new Set(decisionRows.map((d) => d.id));
+        for (const item of more) {
+          if (!seen.has(item.id)) {
+            seen.add(item.id);
+            decisionsLoadedExtra.push(item);
+          }
+        }
+        renderDecisions(decisionRows.slice(0, 200));
+      } else {
+        decisionsMeta.hasMore = false;
+        updateDecisionsMoreBar();
+      }
+    } catch (err) {
+      if (err instanceof AuthError) return logout('令牌已失效，请重新输入');
+      if (sGen === sessionGen) flash(err.message, 'bad');
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = '加载更多历史决策';
+      }
+    }
+  }
+  if ($('d-load-more')) $('d-load-more').addEventListener('click', loadMoreDecisions);
   const ROUTINE_BUY_SKIP = new Set(['未首次跨线', '本波已触发过', '被动买入', '仅观察', '等待同向确认', '历史补账', '重复', '空批次']);
   function formatExecHint(book, timing, side) {
     const parts = [];
@@ -1796,7 +2014,8 @@
       }
       return true;
     });
-    $('d-count').textContent = '显示 ' + rows.length + ' / ' + decisionRows.length + ' 条（最新 200 条）';
+    const total = Math.max(decisionsMeta.total || 0, decisionRows.length);
+    $('d-count').textContent = '显示 ' + rows.length + ' / 已加载 ' + decisionRows.length + ' 条（总计 ' + total + ' 条）';
     put('d-table', table([
       { label: '观察时间', cell: (d) => when(d.observed_ms) },
       { label: '账号', cell: (d) => who(d.wallet, d.name) },
@@ -1877,8 +2096,126 @@
     if (p.winner) return '已结算，' + (DIR[p.winner] || p.winner) + '方胜';
     return '已平仓';
   }
+  const NET_TRACK_TONE = {
+    SYNCED: 'good',
+    WAITING_NEW_ROUND: 'warning',
+    HAS_GAP: 'warning',
+    SMALL_ACCUM: 'neutral',
+    OVERBUY_NO_ADD: 'serious',
+    TAKEN_OVER: 'neutral',
+  };
+  async function runManualTakeover(row, mode) {
+    const sGen = sessionGen;
+    const aGen = ++actionGen;
+    try {
+      const preview = await api('/api/takeover', 'POST', {
+        market: row.market,
+        wallet: row.wallet,
+        dir: row.dir,
+        mode,
+        check: true,
+      });
+      if (sGen !== sessionGen || aGen !== actionGen) return;
+      const lines = [
+        '市场：' + preview.market + ' · ' + (preview.name || short(preview.wallet)) + '（' + (DIR[preview.dir] || preview.dir) + '）',
+        '接管方式：' + preview.mode_cn,
+        '当前目标净持仓：' + num(preview.target_qty, 4) + ' 份 · 我方策略持仓：' + num(preview.our_qty, 4) + ' 份 · 理想目标（' + preview.ratio_pct + '）：' + num(preview.desired_qty, 4) + ' 份',
+      ];
+      for (const w of (preview.warnings || [])) lines.push('注意：' + w);
+      if (!preview.allow_manual_takeover) {
+        flash('未开启「允许手动接管已有旧持仓」开关，请先在总览页风控参数中开启并保存', 'bad');
+        return;
+      }
+      const ok = await confirmed({
+        title: '确认手动接管已有旧持仓？',
+        text: lines.join('\n') + '\n\n确认后仅解除「等待新轮」隔离，不会立即盲目发单，也不会认领执行钱包手工持仓。',
+        ok: '确认接管',
+        danger: live,
+      });
+      if (!ok || sGen !== sessionGen || aGen !== actionGen) return;
+      const updated = await api('/api/takeover', 'POST', {
+        market: row.market,
+        wallet: row.wallet,
+        dir: row.dir,
+        mode,
+        check: false,
+      });
+      if (sGen !== sessionGen) return;
+      controlGen += 1;
+      drawn.delete('positions');
+      if (updated && updated.positions) renderPositions(updated);
+      flash('已完成手动接管（' + preview.mode_cn + '），等待目标下次合格买入信号', 'ok');
+      refresh();
+    } catch (err) {
+      if (err instanceof AuthError) return logout('令牌已失效，请重新输入');
+      if (sGen === sessionGen) flash(err.message, 'bad');
+    }
+  }
+  function renderNetTracking(list) {
+    const card = $('p-net-track-card');
+    if (!card) return;
+    if (!Array.isArray(list) || !list.length) {
+      card.hidden = true;
+      return;
+    }
+    card.hidden = false;
+    const waiting = list.filter((r) => r.waiting_new_round).length;
+    const gaps = list.reduce((acc, r) => acc + Number(r.pending_gaps_count || 0), 0);
+    if ($('p-net-track-sub')) {
+      $('p-net-track-sub').textContent = '进行中 ' + list.length + ' 条' + (waiting ? ' · 等待新轮 ' + waiting + ' 条' : '') + (gaps ? ' · 有效漏单 ' + gaps + ' 笔' : '');
+    }
+    put('p-net-track-table', table([
+      { label: '市场', cell: (r) => r.market },
+      { label: '跟随账号', cell: (r) => who(r.wallet, r.name) },
+      { label: '方向', cell: (r) => DIR[r.dir] || r.dir },
+      {
+        label: '状态',
+        cell: (r) => {
+          const tone = NET_TRACK_TONE[r.status_tag] || 'neutral';
+          const nodes = [chip(tone, r.status_cn || r.status_tag)];
+          if (r.price_improved_overbuy) nodes.push(' ', chip('neutral', '撮合改善多得份额'));
+          return nodes.length === 1 ? nodes[0] : h('span', null, ...nodes);
+        },
+      },
+      { label: '目标净仓', num: true, cell: (r) => num(r.target_qty, 4) },
+      { label: '我方策略仓', num: true, cell: (r) => num(r.our_qty, 4) },
+      { label: '理想目标', num: true, cell: (r) => num(r.desired_qty, 4) + '（' + (r.ratio_pct || '—') + '）' },
+      { label: '偏离', num: true, cell: (r) => r.deviation_pct || '0%' },
+      {
+        label: '漏单 / 小额暂存',
+        wrap: true,
+        cell: (r) => {
+          const parts = [];
+          if (Number(r.pending_gaps_count || 0) > 0) {
+            parts.push('待补 ' + num(r.pending_gaps_shares, 4) + ' 份（' + r.pending_gaps_count + ' 笔）');
+          } else if (Number(r.pending_gaps_total || 0) > 0) {
+            parts.push('历史漏单 ' + r.pending_gaps_total + ' 笔（已过补齐期）');
+          }
+          if (Number(r.small_accum_count || 0) > 0) {
+            parts.push('小额暂存 ' + num(r.small_accum_shares, 4) + ' 份（' + r.small_accum_count + ' 笔）');
+          }
+          if (!parts.length && r.last_action) return h('span', { class: 'muted small', text: r.last_action });
+          return parts.length ? parts.join('；') : '—';
+        },
+      },
+      {
+        label: '操作',
+        cell: (r) => {
+          if (!r.can_takeover) return '';
+          const btnFuture = h('button', { type: 'button', class: 'mini', text: '仅跟新增' });
+          btnFuture.title = '手动接管：保留当前旧仓基线，只跟踪目标后续新增仓位';
+          btnFuture.addEventListener('click', () => runManualTakeover(r, 'future_only'));
+          const btnFull = h('button', { type: 'button', class: 'mini', text: '全仓接管' });
+          btnFull.title = '手动接管：下次目标合格买入时按完整净持仓差额同步（受风控限制）';
+          btnFull.addEventListener('click', () => runManualTakeover(r, 'full_sync'));
+          return h('span', { class: 'act-group' }, btnFuture, btnFull);
+        },
+      },
+    ], list, { empty: '暂无净持仓比例跟踪记录' }));
+  }
   function renderPositions(d) {
     renderHedges('p-hedges', d.hedges || []);
+    renderNetTracking(d.net_tracking || []);
     const more = d.closed_total > d.closed_shown ? '，显示最新 ' + d.closed_shown + ' 个' : '';
     $('p-sub').textContent = '现金 ' + usd(d.cash) + '，当日已实现亏损 ' + usd(d.loss) + '，已平仓 ' + d.closed_total + ' 个' + more;
     put('p-table', table([
@@ -2911,6 +3248,12 @@
     $('rule-sub').textContent = addr + '（留空项沿用全局风控；立即从下一笔决策生效）';
     $('wr-ratio').value = r.ratio !== undefined && r.ratio !== null ? String(r.ratio) : '';
     if ($('wr-sizing-mode')) $('wr-sizing-mode').value = r.sizingMode || '';
+    if ($('wr-catchup-enabled')) {
+      $('wr-catchup-enabled').value = r.catchupEnabled === true ? 'true' : (r.catchupEnabled === false ? 'false' : '');
+    }
+    if ($('wr-small-fill-accum')) {
+      $('wr-small-fill-accum').value = r.smallFillAccumulate === true ? 'true' : (r.smallFillAccumulate === false ? 'false' : '');
+    }
     $('wr-fixed').value = r.fixed !== undefined && r.fixed !== null ? String(r.fixed) : '';
     $('wr-max-order').value = r.maxOrder !== undefined && r.maxOrder !== null ? String(r.maxOrder) : '';
     $('wr-max-market').value = r.maxMarket !== undefined && r.maxMarket !== null ? String(r.maxMarket) : '';
@@ -3014,6 +3357,12 @@
     }
     const smVal = $('wr-sizing-mode') ? $('wr-sizing-mode').value : '';
     if (smVal) rule.sizingMode = smVal;
+    const ceVal = $('wr-catchup-enabled') ? $('wr-catchup-enabled').value : '';
+    if (ceVal === 'true') rule.catchupEnabled = true;
+    else if (ceVal === 'false') rule.catchupEnabled = false;
+    const sfVal = $('wr-small-fill-accum') ? $('wr-small-fill-accum').value : '';
+    if (sfVal === 'true') rule.smallFillAccumulate = true;
+    else if (sfVal === 'false') rule.smallFillAccumulate = false;
     const fsVal = $('wr-follow-sell').value;
     if (fsVal === 'true') rule.followSell = true;
     else if (fsVal === 'false') rule.followSell = false;
@@ -3023,6 +3372,9 @@
     if (bad.length) return ruleError(bad.join('、') + '：格式不正确');
     if (rule.ratio !== undefined && rule.fixed !== undefined) {
       return ruleError('单钱包不能同时设置固定金额和跟单比例，请二选一');
+    }
+    if (rule.fixed !== undefined && rule.sizingMode === 'target_net_position') {
+      return ruleError('单钱包设置为「按目标实时净持仓比例」时不能同时填固定金额，请改填跟单比例（如 0.05）');
     }
     const nextRule = Object.keys(rule).length ? rule : null;
     // BUG 26: Require explicit confirmation before saving high-risk per-wallet rule changes
@@ -3036,6 +3388,15 @@
     }
     if (rule.maxAdds > 0 && Number(prev.maxAdds || 0) < rule.maxAdds) {
       risks.push('允许同向加仓（最多 ' + rule.maxAdds + ' 次，同时受全局同向加仓上限约束）');
+    }
+    if (rule.sizingMode === 'target_net_position' && prev.sizingMode !== 'target_net_position') {
+      risks.push('启用单钱包「按目标实时净持仓比例」模式：支持目标连续加仓同步与等比例跟卖（已有旧仓默认等待新轮）');
+    }
+    if (rule.catchupEnabled === true && prev.catchupEnabled !== true) {
+      risks.push('开启单钱包漏单补齐：仅在下次目标合格主动买入时，按原限价与有效期补齐');
+    }
+    if (rule.smallFillAccumulate === true && prev.smallFillAccumulate !== true) {
+      risks.push('开启单钱包小额合并累计：低于起订量的目标买入将暂存并在下次买入累计达标后合并下单');
     }
     if (rule.allowReversal === true && prev.allowReversal !== true) {
       risks.push('允许同场平仓后反手开仓');
@@ -4211,6 +4572,12 @@
     if ($('deleted-dialog') && $('deleted-dialog').open) $('deleted-dialog').close();
     watchView = null;
     decisionRows = [];
+    decisionsLoadedExtra = [];
+    decisionsMeta = { total: 0, hasMore: false, nextBefore: null };
+    if ($('d-more-bar')) $('d-more-bar').hidden = true;
+    if ($('p-net-track-table')) $('p-net-track-table').textContent = '';
+    if ($('p-net-track-sub')) $('p-net-track-sub').textContent = '';
+    if ($('p-net-track-card')) $('p-net-track-card').hidden = true;
     signalRows = [];
     alertRows = [];
     reviewData = null;

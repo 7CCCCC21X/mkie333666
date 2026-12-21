@@ -93,6 +93,8 @@ pub enum SizingMode {
     TargetShares,
     /// Our own free available cash × ratio.
     Balance,
+    /// Real-time target net shares × ratio (`D = T × R`): continuous sync on buys, proportional sell on reductions.
+    TargetNetPosition,
 }
 impl SizingMode {
     pub fn is_default(&self) -> bool {
@@ -103,6 +105,7 @@ impl SizingMode {
             Self::TargetCash => "target_cash",
             Self::TargetShares => "target_shares",
             Self::Balance => "balance",
+            Self::TargetNetPosition => "target_net_position",
         }
     }
     pub fn cn(&self) -> &'static str {
@@ -110,6 +113,7 @@ impl SizingMode {
             Self::TargetCash => "按目标金额比例",
             Self::TargetShares => "按目标份额比例",
             Self::Balance => "按可用余额比例",
+            Self::TargetNetPosition => "按目标实时净持仓比例",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -117,6 +121,13 @@ impl SizingMode {
             "target_cash" | "cash" | "amount" | "金额" => Some(Self::TargetCash),
             "target_shares" | "shares" | "qty" | "份额" => Some(Self::TargetShares),
             "balance" | "equity" | "余额" => Some(Self::Balance),
+            "target_net_position"
+            | "net"
+            | "net_position"
+            | "net_pos"
+            | "净持仓"
+            | "实时净持仓"
+            | "按净持仓" => Some(Self::TargetNetPosition),
             _ => None,
         }
     }
@@ -280,6 +291,27 @@ pub struct Risk {
     /// Whether same-direction add-ons are permitted during pre-round trading (default: true).
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub pre_round_allow_add: bool,
+    /// Opt-in missed-fill catch-up on the next qualified BUY in `TargetNetPosition` mode (default: false).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub catchup_enabled: bool,
+    /// Max age (ms) of missed-fill `GapLot` records eligible for catch-up (0 = default 30000 ms; max 300000 ms).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub catchup_max_age_ms: u32,
+    /// Optional tighter single-order cap (USDT) when catching up missed fills (0 = inherit `max_order`).
+    #[serde(default, skip_serializing_if = "is_zero_amount")]
+    pub catchup_max_order: Amount,
+    /// Whether `TargetNetPosition` continuously syncs same-direction target add-ons (default: true; ONLY applies in `TargetNetPosition`).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub net_continuous_add: bool,
+    /// Opt-in small-fill accumulation for consecutive sub-min-order fills in `TargetNetPosition` (default: false; never bumps below min_value).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub small_fill_accumulate: bool,
+    /// Opt-in gate allowing manual takeover of pre-existing `waiting_new_round` target positions after preview + confirmation (default: false).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_manual_takeover: bool,
+    /// Optional net-position deviation warning threshold in basis points (0 = off; 100..=10000, e.g. 1500 = 15%).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub net_deviation_alert_bps: u32,
 }
 
 /// Optional per-wallet independent risk overrides. Unset fields inherit global limits.
@@ -314,6 +346,10 @@ pub struct WalletRule {
     pub allow_reversal: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_adds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catchup_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub small_fill_accumulate: Option<bool>,
 }
 impl WalletRule {
     pub fn is_empty(&self) -> bool {
@@ -330,12 +366,17 @@ impl WalletRule {
             && self.follow_sell.is_none()
             && self.allow_reversal.is_none()
             && self.max_adds.is_none()
+            && self.catchup_enabled.is_none()
+            && self.small_fill_accumulate.is_none()
     }
     pub fn problems(&self) -> Vec<String> {
         let most = Amount(MOST * ONE.0);
         let mut p = vec![];
         if self.fixed.is_some() && self.ratio.is_some() {
             p.push("单钱包不能同时设置固定金额和跟单比例，请二选一".into());
+        }
+        if self.fixed.is_some() && self.sizing_mode == Some(SizingMode::TargetNetPosition) {
+            p.push("单钱包使用按目标实时净持仓比例时不能设置固定金额，请改设跟单比例".into());
         }
         if let Some(v) = self.fixed
             && (v == ZERO || v > most)
@@ -453,6 +494,26 @@ impl WalletRule {
                 format!("最多同向加仓 {v} 次")
             });
         }
+        if let Some(v) = self.catchup_enabled {
+            parts.push(
+                if v {
+                    "允许漏单补齐"
+                } else {
+                    "关闭漏单补齐"
+                }
+                .into(),
+            );
+        }
+        if let Some(v) = self.small_fill_accumulate {
+            parts.push(
+                if v {
+                    "允许小额合并"
+                } else {
+                    "关闭小额合并"
+                }
+                .into(),
+            );
+        }
         if parts.is_empty() {
             "沿用全局风控".into()
         } else {
@@ -531,6 +592,13 @@ impl Risk {
             pre_round_secs: 0,
             pre_round_max_order: ZERO,
             pre_round_allow_add: true,
+            catchup_enabled: false,
+            catchup_max_age_ms: 0,
+            catchup_max_order: ZERO,
+            net_continuous_add: true,
+            small_fill_accumulate: false,
+            allow_manual_takeover: false,
+            net_deviation_alert_bps: 0,
         }
     }
     pub fn apply(&self, cfg: &mut Config) {
@@ -627,6 +695,13 @@ impl Risk {
             } else {
                 r.min_fill_ratio
             },
+            catchup_max_age_ms: if !r.catchup_enabled
+                || r.catchup_max_age_ms == crate::net_pos::DEFAULT_CATCHUP_MAX_AGE_MS
+            {
+                0
+            } else {
+                r.catchup_max_age_ms
+            },
             ..r.clone()
         };
         norm(self) == norm(other)
@@ -651,7 +726,8 @@ impl Risk {
         .min(self.max_order))
     }
     /// Computes `(cash_budget, optional_share_cap, sizing_label)` applying the selected
-    /// sizing mode (`target_cash` / `target_shares` / `balance`) plus triple budget protection:
+    /// sizing mode (`target_cash` / `target_shares` / `balance` / `target_net_position`)
+    /// plus triple budget protection:
     /// `min(mode_budget, available_cash * max_balance_pct [if > 0], max_order)`.
     pub fn budget_for(
         &self,
@@ -711,6 +787,15 @@ impl Risk {
                     None,
                     format!("单钱包按可用余额 {pct}"),
                 ),
+                SizingMode::TargetNetPosition => {
+                    let cap_shares = target_qty.cost(ratio)?;
+                    let max_cash = cap_shares.ceil_ratio(limit, ONE)?;
+                    (
+                        max_cash,
+                        Some(cap_shares),
+                        format!("单钱包按目标实时净持仓 {pct}"),
+                    )
+                }
             }
         } else if let Some(fixed) = wallet_fixed {
             (fixed, None, format!("单钱包固定 {} U", short(fixed)))
@@ -735,6 +820,15 @@ impl Risk {
                     None,
                     format!("按可用余额 {pct}"),
                 ),
+                SizingMode::TargetNetPosition => {
+                    let cap_shares = target_qty.cost(self.ratio)?;
+                    let max_cash = cap_shares.ceil_ratio(limit, ONE)?;
+                    (
+                        max_cash,
+                        Some(cap_shares),
+                        format!("按目标实时净持仓 {pct}"),
+                    )
+                }
             }
         };
         let mut capped = raw_budget.min(eff_max_order);
@@ -765,7 +859,9 @@ impl Risk {
             let mode = rule.and_then(|r| r.sizing_mode).unwrap_or(self.sizing_mode);
             match mode {
                 SizingMode::Balance => available_cash.cost(ratio).unwrap_or(eff_max),
-                SizingMode::TargetCash | SizingMode::TargetShares => eff_max,
+                SizingMode::TargetCash
+                | SizingMode::TargetShares
+                | SizingMode::TargetNetPosition => eff_max,
             }
         } else if let Some(fixed) = rule.and_then(|r| r.fixed) {
             fixed
@@ -773,7 +869,9 @@ impl Risk {
             let mode = rule.and_then(|r| r.sizing_mode).unwrap_or(self.sizing_mode);
             match mode {
                 SizingMode::Balance => available_cash.cost(self.ratio).unwrap_or(eff_max),
-                SizingMode::TargetCash | SizingMode::TargetShares => eff_max,
+                SizingMode::TargetCash
+                | SizingMode::TargetShares
+                | SizingMode::TargetNetPosition => eff_max,
             }
         } else {
             self.fixed
@@ -869,6 +967,9 @@ impl Risk {
             p.push("比例最多 1，即目标买入额的 100%".to_owned());
         }
         if self.ratio == ZERO {
+            if self.sizing_mode == SizingMode::TargetNetPosition {
+                p.push("按目标实时净持仓比例跟单必须设置大于 0 的跟单比例（例如 5%）".to_owned());
+            }
             if self.fixed == ZERO {
                 p.push("每单金额要大于 0".to_owned());
             } else if self.fixed > self.max_order {
@@ -953,6 +1054,28 @@ impl Risk {
         if self.pre_round_max_order > most {
             p.push(format!("盘前单笔上限最多 {MOST} U"));
         }
+        if self.catchup_max_age_ms > crate::net_pos::MAX_CATCHUP_AGE_MS {
+            p.push(format!(
+                "漏单补齐有效时长最多 {} 毫秒（{} 分钟）",
+                crate::net_pos::MAX_CATCHUP_AGE_MS,
+                crate::net_pos::MAX_CATCHUP_AGE_MS / 60_000
+            ));
+        }
+        if self.catchup_max_order > most {
+            p.push(format!("单次漏单补齐上限最多 {MOST} U"));
+        }
+        if self.catchup_max_order > ZERO && self.catchup_max_order > self.max_order {
+            p.push(format!(
+                "单次漏单补齐上限 {} U 不能超过单笔上限 {} U",
+                self.catchup_max_order, self.max_order
+            ));
+        }
+        if self.net_deviation_alert_bps > 0
+            && !(100..=crate::net_pos::MAX_DEVIATION_ALERT_BPS)
+                .contains(&self.net_deviation_alert_bps)
+        {
+            p.push("持仓偏离提醒阈值须为 0（关闭）或在 1% 到 100%（100–10000 bps）之间".into());
+        }
         if let Some(c) = self.confirmations {
             if self.copy_mode == CopyMode::Quorum {
                 if !(2..=MOST_CONFIRMATIONS).contains(&c) {
@@ -974,6 +1097,13 @@ impl Risk {
         let weaker_streak = |old: u32, cur: u32| old > 0 && (cur == 0 || cur > old);
         let weaker_cap = |old: Amount, cur: Amount| old > ZERO && (cur == ZERO || cur > old);
         let eff_cd = |m: u32| if m == 0 { 30 } else { m };
+        let eff_catchup_age = |r: &Self| {
+            if !r.catchup_enabled {
+                0
+            } else {
+                crate::net_pos::effective_catchup_age_ms(r)
+            }
+        };
         let looser_mode = (self.copy_mode != CopyMode::Independent
             && new.copy_mode == CopyMode::Independent)
             || (self.copy_mode == CopyMode::Quorum && new.copy_mode != CopyMode::Quorum)
@@ -990,6 +1120,12 @@ impl Risk {
                 && (new.pre_round_secs == 0 || new.pre_round_secs > self.pre_round_secs))
             || weaker_cap(self.pre_round_max_order, new.pre_round_max_order)
             || (!self.pre_round_allow_add && new.pre_round_allow_add)
+            || (!self.catchup_enabled && new.catchup_enabled)
+            || eff_catchup_age(new) > eff_catchup_age(self)
+            || weaker_cap(self.catchup_max_order, new.catchup_max_order)
+            || (!self.net_continuous_add && new.net_continuous_add)
+            || (!self.small_fill_accumulate && new.small_fill_accumulate)
+            || (!self.allow_manual_takeover && new.allow_manual_takeover)
             || (self.add_min_interval_ms > 0
                 && (new.add_min_interval_ms == 0
                     || new.add_min_interval_ms < self.add_min_interval_ms))
@@ -1048,6 +1184,7 @@ impl Risk {
                     SizingMode::TargetCash => format!("目标买入额 × {}", r.ratio),
                     SizingMode::TargetShares => format!("目标买入份额 × {}", r.ratio),
                     SizingMode::Balance => format!("可用余额 × {}", r.ratio),
+                    SizingMode::TargetNetPosition => format!("目标实时净持仓 × {}", r.ratio),
                 }
             } else {
                 format!("{} U", r.fixed)
@@ -1384,6 +1521,105 @@ impl Risk {
                 }
             ));
         }
+        if self.catchup_enabled != new.catchup_enabled
+            || (new.catchup_enabled
+                && crate::net_pos::effective_catchup_age_ms(self)
+                    != crate::net_pos::effective_catchup_age_ms(new))
+        {
+            let fmt_cu = |on: bool, age_ms: u32| {
+                if on {
+                    format!("开启（仅下次合格买入补齐，有效 {} 秒）", age_ms / 1000)
+                } else {
+                    "关闭（漏单不自动补齐）".to_owned()
+                }
+            };
+            lines.push(format!(
+                "净持仓漏单补齐：{} → {}",
+                fmt_cu(
+                    self.catchup_enabled,
+                    crate::net_pos::effective_catchup_age_ms(self)
+                ),
+                fmt_cu(
+                    new.catchup_enabled,
+                    crate::net_pos::effective_catchup_age_ms(new)
+                ),
+            ));
+        }
+        if self.catchup_max_order != new.catchup_max_order {
+            let fmt_co = |v: Amount| {
+                if v == ZERO {
+                    "沿用单笔上限".to_owned()
+                } else {
+                    format!("{v} U")
+                }
+            };
+            lines.push(format!(
+                "单次漏单补齐上限：{} → {}",
+                fmt_co(self.catchup_max_order),
+                fmt_co(new.catchup_max_order)
+            ));
+        }
+        if self.net_continuous_add != new.net_continuous_add {
+            lines.push(format!(
+                "净持仓连续同步加仓：{} → {}",
+                if self.net_continuous_add {
+                    "开启"
+                } else {
+                    "关闭"
+                },
+                if new.net_continuous_add {
+                    "开启"
+                } else {
+                    "关闭"
+                },
+            ));
+        }
+        if self.small_fill_accumulate != new.small_fill_accumulate {
+            lines.push(format!(
+                "小额成交暂存合并：{} → {}",
+                if self.small_fill_accumulate {
+                    "开启"
+                } else {
+                    "关闭"
+                },
+                if new.small_fill_accumulate {
+                    "开启"
+                } else {
+                    "关闭"
+                },
+            ));
+        }
+        if self.allow_manual_takeover != new.allow_manual_takeover {
+            lines.push(format!(
+                "允许手动接管已有旧持仓：{} → {}",
+                if self.allow_manual_takeover {
+                    "允许"
+                } else {
+                    "关闭"
+                },
+                if new.allow_manual_takeover {
+                    "允许"
+                } else {
+                    "关闭"
+                },
+            ));
+        }
+        if self.net_deviation_alert_bps != new.net_deviation_alert_bps {
+            let fmt_dev = |bps: u32| {
+                if bps == 0 {
+                    "关闭".to_owned()
+                } else {
+                    crate::net_pos::format_signed_bps(i64::from(bps))
+                        .trim_start_matches('+')
+                        .to_owned()
+                }
+            };
+            lines.push(format!(
+                "持仓比例偏离提醒阈值：{} → {}",
+                fmt_dev(self.net_deviation_alert_bps),
+                fmt_dev(new.net_deviation_alert_bps)
+            ));
+        }
         if self.max_loss_streak != new.max_loss_streak {
             let fmt_s = |n: u32| {
                 if n == 0 {
@@ -1459,13 +1695,24 @@ pub fn next_start(c: &Connection, cfg: &Config) -> Result<Risk> {
         return Ok(current);
     }
     let mut next = if !money_same {
+        let next_sizing_mode =
+            if configured.ratio == ZERO && current.sizing_mode == SizingMode::TargetNetPosition {
+                SizingMode::TargetCash
+            } else {
+                current.sizing_mode
+            };
+        let next_catchup_max = if current.catchup_max_order > configured.max_order {
+            configured.max_order
+        } else {
+            current.catchup_max_order
+        };
         Risk {
             // Preserve console streak protections & execution helpers which have no config-file counterpart.
             instant_follow: current.instant_follow,
             max_loss_streak: current.max_loss_streak,
             wallet_loss_streak: current.wallet_loss_streak,
             wallet_cooldown_mins: current.wallet_cooldown_mins,
-            sizing_mode: current.sizing_mode,
+            sizing_mode: next_sizing_mode,
             max_balance_pct: current.max_balance_pct,
             max_chase_pct: current.max_chase_pct,
             dynamic_shrink: current.dynamic_shrink,
@@ -1484,6 +1731,13 @@ pub fn next_start(c: &Connection, cfg: &Config) -> Result<Risk> {
             pre_round_secs: current.pre_round_secs,
             pre_round_max_order: current.pre_round_max_order,
             pre_round_allow_add: current.pre_round_allow_add,
+            catchup_enabled: current.catchup_enabled,
+            catchup_max_age_ms: current.catchup_max_age_ms,
+            catchup_max_order: next_catchup_max,
+            net_continuous_add: current.net_continuous_add,
+            small_fill_accumulate: current.small_fill_accumulate,
+            allow_manual_takeover: current.allow_manual_takeover,
+            net_deviation_alert_bps: current.net_deviation_alert_bps,
             // Preserve unchanged strategy overrides when only money limits changed.
             trigger: current.trigger,
             window_ms: current.window_ms,
@@ -1637,6 +1891,10 @@ fn change_by(
     if !new.dynamic_shrink || new.min_fill_ratio == DEFAULT_MIN_FILL_RATIO {
         new.min_fill_ratio = ZERO;
     }
+    if !new.catchup_enabled || new.catchup_max_age_ms == crate::net_pos::DEFAULT_CATCHUP_MAX_AGE_MS
+    {
+        new.catchup_max_age_ms = 0;
+    }
     match new.copy_mode {
         CopyMode::Independent => new.confirmations = None,
         CopyMode::SingleLeader => {
@@ -1658,6 +1916,17 @@ fn change_by(
         bail!(Refused("没有改动".into()));
     }
     let lines = put_in_force(c, cfg, &new, time)?;
+    if new.sizing_mode == SizingMode::TargetNetPosition && new.ratio > ZERO {
+        let entering_net =
+            current.sizing_mode != SizingMode::TargetNetPosition || current.ratio == ZERO;
+        let _ = crate::net_pos::seed_waiting_for_existing_targets_opts(
+            c,
+            cfg,
+            None,
+            entering_net,
+            time,
+        )?;
+    }
     db::audit(
         c,
         "risk",
@@ -1739,6 +2008,10 @@ pub fn set_wallet_rule(
         bail!(Refused("钱包地址格式不正确".into()));
     }
     let mut all = wallet_rules(c)?;
+    let risk_in_force = db::get::<Risk>(c, IN_FORCE)?;
+    let prev_net = risk_in_force
+        .as_ref()
+        .and_then(|rk| crate::net_pos::is_net_position_mode(rk, all.get(&addr)));
     let desc = match rule {
         Some(r) if !r.is_empty() => {
             let probs = r.problems();
@@ -1756,6 +2029,20 @@ pub fn set_wallet_rule(
     };
     db::put(c, WALLET_RULES, &all)?;
     bump_risk_version(c)?;
+    let next_net = risk_in_force
+        .as_ref()
+        .and_then(|rk| crate::net_pos::is_net_position_mode(rk, all.get(&addr)))
+        .or_else(|| {
+            all.get(&addr)
+                .filter(|r| r.sizing_mode == Some(SizingMode::TargetNetPosition))
+                .and_then(|r| r.ratio)
+                .filter(|&v| v > ZERO)
+        });
+    if prev_net.is_none()
+        && let Some(ratio) = next_net
+    {
+        let _ = crate::net_pos::seed_waiting_for_wallet(c, &addr, ratio, time)?;
+    }
     let who = crate::monitor::display_name(c, &addr)?;
     let msg = format!("单钱包风控已更新：{who}（{addr}）\n规则：{desc}");
     db::audit(c, "wallet_rule", json!({"wallet": addr, "desc": desc}))?;

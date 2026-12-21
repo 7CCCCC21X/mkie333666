@@ -75,6 +75,11 @@ fn order(
         error_code: None,
         error_message: None,
         cancel_source: None,
+        same_order_partial: false,
+        net_desired_qty: None,
+        net_planned_delta: None,
+        net_catchup_shares: ZERO,
+        net_clears_small_accum: false,
         status: serde_json::from_value(json!(status))?,
         filled: Receipt {
             cash: a(cash),
@@ -678,6 +683,11 @@ fn missed_buys_appear_in_review_page_and_console_view() -> Result<()> {
         error_code: None,
         error_message: None,
         cancel_source: None,
+        same_order_partial: false,
+        net_desired_qty: None,
+        net_planned_delta: None,
+        net_catchup_shares: ZERO,
+        net_clears_small_accum: false,
         status: crate::orders::Status::Cancelled,
         filled: Receipt::default(),
     };

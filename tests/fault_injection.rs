@@ -127,6 +127,11 @@ fn mk_intent(
         error_code: None,
         error_message: None,
         cancel_source: None,
+        same_order_partial: false,
+        net_desired_qty: None,
+        net_planned_delta: None,
+        net_catchup_shares: ZERO,
+        net_clears_small_accum: false,
     }
 }
 

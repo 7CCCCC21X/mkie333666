@@ -18,6 +18,7 @@
 #   nodes      BSC 节点改用两个公开节点，一个出错时自动改用另一个
 #   update     拉取新代码并重新编译镜像
 #   build      只用现有代码重新编译镜像并写入版本号，update 会自动执行这一步
+#   compact    安全压缩实盘数据库：清空历史 books 盘口快照并回收磁盘，完整保留所有订单/决策/复盘
 #
 # 私钥只写入 /etc/predict-live/key，仅 root 可读，不进 .env、命令行参数、日志或 Git。
 # 其余设置写入项目的 .env，保持原所有者，权限 600。
@@ -355,6 +356,36 @@ nodes() {
   say "先用第一个，出错时自动改用下一个。执行 sudo bash live.sh start 生效（会先预检）。"
 }
 
+compact() {
+  local was_live=0 was_web=0 rc=0
+  running live && was_live=1
+  running live-web && was_web=1
+  if [ "$was_live" -eq 1 ]; then
+    say "1. 暂停实盘容器以释放数据库锁……"
+    compose stop live
+  fi
+  if [ "$was_web" -eq 1 ]; then
+    compose stop live-web
+  fi
+  say "2. 正在安全压缩实盘数据库（只读重建不含历史盘口的新库，完整保留所有订单/决策/复盘/风控/余额）……"
+  compose run --rm -T live compact "$@" || rc=$?
+  if [ "$was_web" -eq 1 ]; then
+    compose up -d --wait --wait-timeout 120 live-web ||
+      say "提示：网页控制台未能自动恢复，稍后可执行 sudo bash live.sh web"
+  fi
+  if [ "$was_live" -eq 1 ]; then
+    if [ "$rc" -eq 0 ]; then
+      say "3. 重新启动实盘容器……"
+      compose up -d --wait --wait-timeout 120 live ||
+        die "数据库已压缩完成，但重启实盘失败，请执行 sudo bash live.sh logs 查看原因"
+    else
+      compose up -d live || true
+    fi
+  fi
+  [ "$rc" -eq 0 ] || die "数据库压缩失败（原数据库保持完好未改动）"
+  say "实盘数据库压缩完成。执行 df -h 可查看释放后的磁盘空间。"
+}
+
 case ${1:-} in
 setup) setup ;;
 telegram) telegram ;;
@@ -370,8 +401,9 @@ latency) latency ;;
 nodes) nodes ;;
 update) update ;;
 build) build ;;
+compact) shift; compact "$@" ;;
 *)
-  sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
   exit 1
   ;;
 esac

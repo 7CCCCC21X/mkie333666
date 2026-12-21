@@ -20,7 +20,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     path::Path,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::{Notify, RwLock};
@@ -420,18 +423,80 @@ impl Cache {
 type BookRow = (String, i64, i64, String);
 type BookGap = (String, i64);
 
-#[derive(Default)]
+/// Minimum interval between disk writes per market in compact book mode (latest snapshot only).
+const COMPACT_BOOK_SAVE_MS: i64 = 2_000;
+
+/// Opt-in flag (`ARCHIVE_BOOKS=yes|1|true|on`) for full tick-by-tick orderbook archiving used by
+/// offline `compare` research. Default `false` stores only the latest snapshot per market so
+/// 7x24 production databases stay within tens of megabytes instead of growing gigabytes per day.
+pub fn archive_books_enabled() -> bool {
+    std::env::var("ARCHIVE_BOOKS").ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "yes" | "1" | "true" | "on"
+        )
+    })
+}
+
 struct Archive {
+    full_history: AtomicBool,
     rows: Mutex<Vec<BookRow>>,
+    compact_rows: Mutex<BTreeMap<String, BookRow>>,
+    last_sampled: Mutex<BTreeMap<String, i64>>,
     gaps: Mutex<Vec<BookGap>>,
     ready: Notify,
 }
+impl Default for Archive {
+    fn default() -> Self {
+        Self {
+            full_history: AtomicBool::new(true),
+            rows: Mutex::default(),
+            compact_rows: Mutex::default(),
+            last_sampled: Mutex::default(),
+            gaps: Mutex::default(),
+            ready: Notify::new(),
+        }
+    }
+}
 impl Archive {
-    /// Queues one row and returns how many are waiting.
+    fn is_full(&self) -> bool {
+        self.full_history.load(Ordering::Relaxed)
+    }
+    fn set_full(&self, full: bool) {
+        self.full_history.store(full, Ordering::Relaxed);
+    }
+    /// Returns true if compact mode should serialize and queue a latest snapshot for `market` now.
+    fn should_sample_compact(&self, market: &str, observed: i64) -> bool {
+        let mut seen = self
+            .last_sampled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(&prev) = seen.get(market)
+            && observed.saturating_sub(prev) < COMPACT_BOOK_SAVE_MS
+        {
+            return false;
+        }
+        if seen.len() >= 64 && !seen.contains_key(market) {
+            let cutoff = observed.saturating_sub(600_000);
+            seen.retain(|_, &mut ts| ts >= cutoff);
+        }
+        seen.insert(market.to_owned(), observed);
+        true
+    }
+    /// Queues one full-history row and returns how many are waiting.
     fn push(&self, row: BookRow) -> usize {
         let mut rows = self.rows.lock().unwrap_or_else(PoisonError::into_inner);
         rows.push(row);
         rows.len()
+    }
+    /// Queues/replaces the latest compact row for a market and returns pending market count.
+    fn push_compact(&self, row: BookRow) -> usize {
+        let mut map = self
+            .compact_rows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        map.insert(row.0.clone(), row);
+        map.len()
     }
     /// Queues one book-clear gap timestamp and returns how many gap markers are waiting.
     fn push_gap(&self, gap: BookGap) -> usize {
@@ -443,10 +508,18 @@ impl Archive {
     fn take(&self) -> Vec<BookRow> {
         std::mem::take(&mut *self.rows.lock().unwrap_or_else(PoisonError::into_inner))
     }
-    fn take_all(&self) -> (Vec<BookRow>, Vec<BookGap>) {
+    fn take_all(&self) -> (Vec<BookRow>, Vec<BookRow>, Vec<BookGap>) {
         let rows = std::mem::take(&mut *self.rows.lock().unwrap_or_else(PoisonError::into_inner));
+        let compact = std::mem::take(
+            &mut *self
+                .compact_rows
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+        .into_values()
+        .collect();
         let gaps = std::mem::take(&mut *self.gaps.lock().unwrap_or_else(PoisonError::into_inner));
-        (rows, gaps)
+        (rows, compact, gaps)
     }
 }
 #[derive(Clone)]
@@ -462,6 +535,13 @@ pub struct Network {
     signer_wake: Arc<Notify>,
     archive: Arc<Archive>,
     ws_hub: Arc<WsHub>,
+}
+impl Network {
+    /// Controls whether `books` stores every WS tick (`true`, for offline `compare` research)
+    /// or only the latest sampled snapshot per market (`false`, default for production daemons).
+    pub fn set_full_book_archive(&self, full: bool) {
+        self.archive.set_full(full);
+    }
 }
 pub fn load_markets(path: &Path) -> Result<Vec<Market>> {
     let ms: Vec<Market> = read_json(path)?;

@@ -110,12 +110,20 @@ fn signer(wallet: &str) -> Result<Signer> {
 }
 /// `live-check`: what the resident process checks before trading, once, as a report.
 pub async fn check(cfg: &Config, w: &Watchlist, wallet: &str) -> Result<serde_json::Value> {
+    check_with(cfg, w, wallet, false).await
+}
+pub async fn check_with(
+    cfg: &Config,
+    w: &Watchlist,
+    wallet: &str,
+    has_open_positions: bool,
+) -> Result<serde_json::Value> {
     let signer = signer(wallet)?;
     ensure!(
         !w.seeds().contains(&signer.owner),
         "不能使用目标账号作为签名者"
     );
-    preflight::check(cfg, signer).await
+    preflight::check_with(cfg, signer, has_open_positions).await
 }
 pub fn configure(c: &mut Config, w: &Watchlist) -> Result<String> {
     ensure!(

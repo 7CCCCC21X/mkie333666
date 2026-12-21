@@ -703,6 +703,287 @@ pub fn active_exec_lease(c: &Connection, time: i64) -> Result<Option<ExecLease>>
     Ok(get::<ExecLease>(c, EXEC_LEASE_KEY)?.filter(|l| l.expires_ms > time))
 }
 
+fn sqlite_sidecar(path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    std::path::PathBuf::from(os)
+}
+
+fn sqlite_total_bytes(path: &Path) -> u64 {
+    let main = std::fs::metadata(path).map_or(0, |m| m.len());
+    let wal = std::fs::metadata(sqlite_sidecar(path, "-wal")).map_or(0, |m| m.len());
+    let shm = std::fs::metadata(sqlite_sidecar(path, "-shm")).map_or(0, |m| m.len());
+    main.saturating_add(wal).saturating_add(shm)
+}
+
+fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+struct CompactTempGuard {
+    path: std::path::PathBuf,
+    armed: bool,
+}
+impl Drop for CompactTempGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+            let _ = std::fs::remove_file(sqlite_sidecar(&self.path, "-wal"));
+            let _ = std::fs::remove_file(sqlite_sidecar(&self.path, "-shm"));
+        }
+    }
+}
+
+/// Safely rebuilds a SQLite ledger into a fresh sibling file omitting historical `books`
+/// snapshots (or keeping only the last `keep_books_hours` hours), preserving every other
+/// table, exact `rowid`s, indexes, foreign keys, `user_version`, and `0600` permissions.
+///
+/// Peak extra disk space is proportional only to the non-`books` ledger (~tens of MB) rather
+/// than the bloated `books` table, so a 20 GB database can be compacted safely on a disk with
+/// less than 20 GB free. Refuses to run while a daemon heartbeat or execution lease is active,
+/// verifies `foreign_key_check`, `integrity_check`, and per-table row counts before and after
+/// the atomic swap, and rolls back automatically if final verification fails.
+pub fn compact_without_books(path: &Path, keep_books_hours: u32, time: i64) -> Result<Value> {
+    ensure!(path.is_file(), "数据库文件不存在：{}", path.display());
+    let before_bytes = sqlite_total_bytes(path);
+
+    // Phase 1: Validate inactive daemon, flush source WAL cleanly, and inventory every table.
+    let (src_version, books_before, tables, expected_counts) = {
+        let src = open(path)?;
+        ensure!(
+            !running(&src, time)?,
+            "常驻进程仍在运行，请先停止后再压缩（实盘可直接执行 sudo bash live.sh compact）"
+        );
+        ensure!(
+            active_exec_lease(&src, time)?.is_none(),
+            "检测到未过期的执行租约，请先停止常驻进程后再压缩"
+        );
+        let (busy, _, _): (i64, i64, i64) =
+            src.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+        ensure!(
+            busy == 0,
+            "数据库仍有其他活跃连接（例如网页控制台），请先停止 live 与 live-web 后再压缩"
+        );
+        let version: i64 = src.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        let books_cnt: i64 = src.query_row("SELECT count(*) FROM books", [], |r| r.get(0))?;
+        let mut tables = Vec::<(String, String)>::new();
+        {
+            let mut q = src.prepare(
+                "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )?;
+            for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+                tables.push(row?);
+            }
+        }
+        let mut counts = std::collections::BTreeMap::<String, i64>::new();
+        for (name, _) in &tables {
+            if name == "books" {
+                continue;
+            }
+            let cnt: i64 = src.query_row(
+                &format!("SELECT count(*) FROM {}", quote_ident(name)),
+                [],
+                |r| r.get(0),
+            )?;
+            counts.insert(name.clone(), cnt);
+        }
+        (version, books_cnt, tables, counts)
+    };
+
+    // Phase 2: Build the compacted sibling DB cleanly (automatic cleanup on any error).
+    let pid = std::process::id();
+    let tmp_path = sqlite_sidecar(path, &format!(".compact.{pid}.tmp"));
+    let _ = std::fs::remove_file(&tmp_path);
+    let _ = std::fs::remove_file(sqlite_sidecar(&tmp_path, "-wal"));
+    let _ = std::fs::remove_file(sqlite_sidecar(&tmp_path, "-shm"));
+    let mut guard = CompactTempGuard {
+        path: tmp_path.clone(),
+        armed: true,
+    };
+
+    let src_str = path
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("数据库路径包含非 UTF-8 字符"))?;
+    let books_after: i64 = {
+        let mut dst = open(&tmp_path)?;
+        dst.execute("ATTACH DATABASE ?1 AS src_compact", [src_str])?;
+        dst.execute_batch("PRAGMA foreign_keys=OFF;")?;
+
+        write(&mut dst, |tx| {
+            for (name, create_sql) in &tables {
+                if name == "books" {
+                    if keep_books_hours > 0 {
+                        let cutoff = time
+                            .saturating_sub(i64::from(keep_books_hours).saturating_mul(3_600_000));
+                        tx.execute(
+                            "INSERT INTO main.books (market, time_ms, observed_ms, snapshot) \
+                             SELECT market, time_ms, observed_ms, snapshot \
+                             FROM src_compact.books WHERE observed_ms >= ?1 ORDER BY observed_ms ASC",
+                            [cutoff],
+                        )?;
+                    }
+                    continue;
+                }
+                let exists: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=?1)",
+                    [name],
+                    |r| r.get(0),
+                )?;
+                if !exists {
+                    tx.execute_batch(create_sql)?;
+                }
+                let qt = quote_ident(name);
+                let mut cols = Vec::<(String, String, i64)>::new();
+                {
+                    let mut iq = tx.prepare(&format!("PRAGMA src_compact.table_info({qt})"))?;
+                    for row in iq.query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, i64>(5)?,
+                        ))
+                    })? {
+                        cols.push(row?);
+                    }
+                }
+                if cols.is_empty() {
+                    continue;
+                }
+                let col_list = cols
+                    .iter()
+                    .map(|(c, _, _)| quote_ident(c))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let without_rowid = create_sql.to_ascii_uppercase().contains("WITHOUT ROWID");
+                let pk_cols: Vec<&(String, String, i64)> =
+                    cols.iter().filter(|(_, _, pk)| *pk > 0).collect();
+                let single_int_pk =
+                    pk_cols.len() == 1 && pk_cols[0].1.trim().eq_ignore_ascii_case("INTEGER");
+                let has_rowid_col_conflict = cols
+                    .iter()
+                    .any(|(c, _, _)| c.eq_ignore_ascii_case("_rowid_"));
+                let copy_sql = if without_rowid || has_rowid_col_conflict {
+                    format!(
+                        "INSERT INTO main.{qt} ({col_list}) SELECT {col_list} FROM src_compact.{qt}"
+                    )
+                } else if single_int_pk {
+                    let pk_q = quote_ident(&pk_cols[0].0);
+                    format!(
+                        "INSERT INTO main.{qt} ({col_list}) SELECT {col_list} FROM src_compact.{qt} ORDER BY {pk_q} ASC"
+                    )
+                } else {
+                    format!(
+                        "INSERT INTO main.{qt} (_rowid_, {col_list}) SELECT _rowid_, {col_list} FROM src_compact.{qt} ORDER BY _rowid_ ASC"
+                    )
+                };
+                tx.execute(&copy_sql, [])?;
+            }
+            Ok(())
+        })?;
+
+        // Phase 3: Mandatory verification before touching the source file.
+        dst.execute_batch("PRAGMA foreign_keys=ON;")?;
+        let fk_errors: Vec<String> = {
+            let mut q = dst.prepare("PRAGMA foreign_key_check")?;
+            q.query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        ensure!(
+            fk_errors.is_empty(),
+            "压缩库外键校验失败：{fk_errors:?}（原数据库未改动）"
+        );
+        let integrity: Vec<String> = {
+            let mut q = dst.prepare("PRAGMA integrity_check")?;
+            q.query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        ensure!(
+            integrity.len() == 1 && integrity[0] == "ok",
+            "压缩库完整性校验失败：{integrity:?}（原数据库未改动）"
+        );
+        let dst_version: i64 = dst.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        ensure!(
+            dst_version == src_version,
+            "压缩库版本号不匹配（{dst_version} != {src_version}），原数据库未改动"
+        );
+        for (name, expected) in &expected_counts {
+            let actual: i64 = dst.query_row(
+                &format!("SELECT count(*) FROM main.{}", quote_ident(name)),
+                [],
+                |r| r.get(0),
+            )?;
+            ensure!(
+                actual == *expected,
+                "表 {name} 行数校验不匹配（预期 {expected}，实际 {actual}），原数据库未改动"
+            );
+        }
+        let b_after: i64 = dst.query_row("SELECT count(*) FROM main.books", [], |r| r.get(0))?;
+        dst.execute_batch("DETACH DATABASE src_compact; PRAGMA wal_checkpoint(TRUNCATE);")?;
+        b_after
+    };
+
+    // Phase 4: Atomic same-filesystem swap + final read-only sanity check before deleting backup.
+    let _ = std::fs::remove_file(sqlite_sidecar(&tmp_path, "-wal"));
+    let _ = std::fs::remove_file(sqlite_sidecar(&tmp_path, "-shm"));
+    let backup_path = sqlite_sidecar(path, &format!(".bak.{pid}"));
+    let _ = std::fs::remove_file(&backup_path);
+    std::fs::rename(path, &backup_path)?;
+    let _ = std::fs::remove_file(sqlite_sidecar(path, "-wal"));
+    let _ = std::fs::remove_file(sqlite_sidecar(path, "-shm"));
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::rename(&backup_path, path);
+        return Err(e.into());
+    }
+    guard.armed = false;
+
+    let final_check: Result<()> = (|| {
+        let ro = open_readonly(path)?;
+        let integrity: String = ro.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        ensure!(integrity == "ok", "替换后完整性校验失败：{integrity}");
+        for key_table in ["intents", "decisions", "kv"] {
+            if let Some(&expected) = expected_counts.get(key_table) {
+                let actual: i64 = ro.query_row(
+                    &format!("SELECT count(*) FROM {}", quote_ident(key_table)),
+                    [],
+                    |r| r.get(0),
+                )?;
+                ensure!(
+                    actual == expected,
+                    "替换后表 {key_table} 行数不符（预期 {expected}，实际 {actual}）"
+                );
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = final_check {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::rename(&backup_path, path);
+        return Err(e);
+    }
+
+    // Reclaim disk space from the old bloated database file only after final verification passed.
+    let _ = std::fs::remove_file(&backup_path);
+    let after_bytes = sqlite_total_bytes(path);
+    let saved_bytes = before_bytes.saturating_sub(after_bytes);
+    Ok(json!({
+        "path": path.display().to_string(),
+        "before_bytes": before_bytes,
+        "after_bytes": after_bytes,
+        "saved_bytes": saved_bytes,
+        "before_mb": format!("{:.2}", before_bytes as f64 / 1_048_576.0),
+        "after_mb": format!("{:.2}", after_bytes as f64 / 1_048_576.0),
+        "saved_mb": format!("{:.2}", saved_bytes as f64 / 1_048_576.0),
+        "books_before": books_before,
+        "books_after": books_after,
+        "books_removed": books_before.saturating_sub(books_after),
+        "keep_books_hours": keep_books_hours,
+        "tables_verified": expected_counts,
+        "integrity_check": "ok",
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -892,6 +1173,115 @@ mod tests {
         assert_eq!(books_left, 3);
         assert_eq!(frames_left, 3);
         assert_eq!(raw_left, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn compact_without_books_reclaims_space_preserves_all_ledgers_and_guards_running() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("live.sqlite");
+        let t = 1_800_000_000_000i64;
+        {
+            let mut c = open(&path)?;
+            write(&mut c, |tx| {
+                put(tx, "live", &true)?;
+                put(tx, "heartbeat", &t)?;
+                put(tx, "portfolio", &json!({"cash": "162.69", "positions": {}}))?;
+                tx.execute(
+                    "INSERT INTO alerts VALUES('a1','提醒',?1,'hello')",
+                    [t - 10_000],
+                )?;
+                tx.execute(
+                    "INSERT INTO delivery(alert,chat,state,attempts,due_ms,lease_until) VALUES('a1',7,'sent',1,0,0)",
+                    [],
+                )?;
+                // Insert non-contiguous rowids in `decisions` to verify exact rowid preservation.
+                tx.execute(
+                    "INSERT INTO decisions(_rowid_,id,market,wallet,side,outcome,source_ms,observed_ms,decided_ms,history,reason,decision_us,submit_us,fill_us,intent) \
+                     VALUES(42,'d1','5398148','0x1111111111111111111111111111111111111111','BUY','U',?1,?1,?1,0,'BUY',120,500,900,'0xhash1')",
+                    [t - 5_000],
+                )?;
+                tx.execute("INSERT INTO decision_notes VALUES('d1','detail-1')", [])?;
+                tx.execute(
+                    "INSERT INTO intents VALUES('i1','0xhash1','5398148','FILLED','d1','{\"id\":\"i1\"}')",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO audit(id,time_ms,kind,data) VALUES(99,?1,'risk','{\"ok\":true}')",
+                    [t - 4_000],
+                )?;
+                raw(tx, "chain", "r1", t - 3_000, &json!({"ok": 1}))?;
+                // Insert 1,200 large book snapshots (~2.5 MB) spanning old (>2h) and recent (<10m).
+                let big_snap = format!("{{\"pad\":\"{}\"}}", "x".repeat(2_000));
+                let mut ins = tx.prepare("INSERT INTO books VALUES(?1,?2,?3,?4)")?;
+                for i in 0..1_200i64 {
+                    let obs = if i < 1_000 {
+                        t - 3 * 3_600_000 + i
+                    } else {
+                        t - 300_000 + i
+                    };
+                    ins.execute(params!["5398148", obs, obs, &big_snap])?;
+                }
+                Ok(())
+            })?;
+        }
+
+        // Guard 1: active heartbeat refuses compaction without modifying DB.
+        assert!(compact_without_books(&path, 0, t).is_err());
+
+        // Clear heartbeat but hold active execution lease -> still refused.
+        {
+            let mut c = open(&path)?;
+            write(&mut c, |tx| {
+                put(tx, "heartbeat", &0)?;
+                let _ = acquire_exec_lease(tx, "inst-1", "live", false, t)?;
+                Ok(())
+            })?;
+        }
+        assert!(compact_without_books(&path, 0, t).is_err());
+
+        // Release lease -> keep_books_hours=1 keeps strictly the 200 recent books!
+        {
+            let mut c = open(&path)?;
+            write(&mut c, |tx| release_exec_lease(tx, "inst-1"))?;
+        }
+        let r1 = compact_without_books(&path, 1, t)?;
+        assert_eq!(r1["books_before"], 1200);
+        assert_eq!(r1["books_after"], 200);
+        assert_eq!(r1["books_removed"], 1000);
+        assert_eq!(r1["integrity_check"], "ok");
+        assert!(r1["after_bytes"].as_u64().unwrap() < r1["before_bytes"].as_u64().unwrap());
+
+        // Now full compact (`keep_books_hours = 0`): drops all remaining books and shrinks further.
+        let r2 = compact_without_books(&path, 0, t)?;
+        assert_eq!(r2["books_before"], 200);
+        assert_eq!(r2["books_after"], 0);
+        assert_eq!(r2["books_removed"], 200);
+        assert_eq!(r2["integrity_check"], "ok");
+        assert!(r2["after_bytes"].as_u64().unwrap() < r2["before_bytes"].as_u64().unwrap());
+
+        // Verify ALL non-books data, exact rowids, audit IDs, and foreign keys survived bit-for-bit!
+        let ro = open_readonly(&path)?;
+        let dec_rowid: i64 =
+            ro.query_row("SELECT rowid FROM decisions WHERE id='d1'", [], |r| {
+                r.get(0)
+            })?;
+        assert_eq!(dec_rowid, 42);
+        let audit_id: i64 =
+            ro.query_row("SELECT id FROM audit WHERE kind='risk'", [], |r| r.get(0))?;
+        assert_eq!(audit_id, 99);
+        let intent_cnt: i64 = ro.query_row("SELECT count(*) FROM intents", [], |r| r.get(0))?;
+        assert_eq!(intent_cnt, 1);
+        let del_cnt: i64 =
+            ro.query_row("SELECT count(*) FROM delivery WHERE alert='a1'", [], |r| {
+                r.get(0)
+            })?;
+        assert_eq!(del_cnt, 1);
+        assert_eq!(
+            get::<Value>(&ro, "portfolio")?.unwrap()["cash"],
+            json!("162.69")
+        );
         Ok(())
     }
 }

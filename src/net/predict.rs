@@ -594,11 +594,17 @@ impl Network {
             }
             // Books are the busiest feed. One commit per update made the socket wait for
             // the disk and queued fill decisions behind each sync on the one writer thread.
-            let row = (id.to_owned(), b.time, observed, serde_json::to_string(&b)?);
-            if self.archive.push(row) >= ARCHIVE_BACKLOG {
-                // The writer is far behind. Wait for it rather than hold rows without bound.
-                self.flush_books().await?;
-            } else {
+            if self.archive.is_full() {
+                let row = (id.to_owned(), b.time, observed, serde_json::to_string(&b)?);
+                if self.archive.push(row) >= ARCHIVE_BACKLOG {
+                    // The writer is far behind. Wait for it rather than hold rows without bound.
+                    self.flush_books().await?;
+                } else {
+                    self.archive.ready.notify_one();
+                }
+            } else if self.archive.should_sample_compact(id, observed) {
+                let row = (id.to_owned(), b.time, observed, serde_json::to_string(&b)?);
+                self.archive.push_compact(row);
                 self.archive.ready.notify_one();
             }
         }
@@ -624,8 +630,8 @@ impl Network {
         let archive = self.archive.clone();
         self.db
             .run(move |c| {
-                let (rows, gaps) = archive.take_all();
-                if rows.is_empty() && gaps.is_empty() {
+                let (rows, compact_rows, gaps) = archive.take_all();
+                if rows.is_empty() && compact_rows.is_empty() && gaps.is_empty() {
                     return Ok(());
                 }
                 db::write(c, |c| {
@@ -633,6 +639,15 @@ impl Network {
                         let mut insert =
                             c.prepare_cached("INSERT OR IGNORE INTO books VALUES(?,?,?,?)")?;
                         for (market, time, observed, snapshot) in &rows {
+                            insert.execute(rusqlite::params![market, time, observed, snapshot])?;
+                        }
+                    }
+                    if !compact_rows.is_empty() {
+                        let mut del = c.prepare_cached("DELETE FROM books WHERE market=?1")?;
+                        let mut insert =
+                            c.prepare_cached("INSERT OR REPLACE INTO books VALUES(?,?,?,?)")?;
+                        for (market, time, observed, snapshot) in &compact_rows {
+                            del.execute([market])?;
                             insert.execute(rusqlite::params![market, time, observed, snapshot])?;
                         }
                     }

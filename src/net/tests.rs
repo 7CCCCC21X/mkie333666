@@ -600,6 +600,76 @@ async fn book_archive_shares_commits_and_bounds_its_queue() -> Result<()> {
 }
 
 #[tokio::test]
+async fn compact_book_archive_mode_keeps_latest_snapshot_per_market() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("compact_books.sqlite");
+    let net = Network::new(
+        &path,
+        cfg,
+        w,
+        ReadClients::local("http://127.0.0.1/".parse()?, local_ws().await?.1)?,
+        vec![market()?],
+    )?;
+    net.set_full_book_archive(false);
+    let conn = db::open(&path)?;
+    let start = now() - 60_000;
+    let mk_book = |i: usize| -> Result<Book> {
+        Book::parse(&json!({
+            "updateTimestampMs": start + i as i64,
+            "asks": [[0.51, 200]],
+            "bids": [[0.49, 100 + i]]
+        }))
+    };
+
+    // 20 rapid updates within <2s on market "77" + 5 on "78":
+    // Memory cache gets EVERY tick immediately; SQLite keeps at most 1 row per market.
+    for i in 0..20 {
+        net.snapshot_book("77", mk_book(i)?).await?;
+    }
+    for i in 0..5 {
+        net.snapshot_book("78", mk_book(i)?).await?;
+    }
+    assert_eq!(net.cache.read().await.books["77"].time, start + 19);
+    assert_eq!(net.cache.read().await.books["78"].time, start + 4);
+    net.flush_books().await?;
+    let c77: i64 = conn.query_row("SELECT count(*) FROM books WHERE market='77'", [], |r| {
+        r.get(0)
+    })?;
+    let c78: i64 = conn.query_row("SELECT count(*) FROM books WHERE market='78'", [], |r| {
+        r.get(0)
+    })?;
+    assert_eq!(
+        c77, 1,
+        "compact mode must keep only 1 snapshot for market 77"
+    );
+    assert_eq!(
+        c78, 1,
+        "compact mode must keep only 1 snapshot for market 78"
+    );
+
+    // Simulate a later tick after the 2s sample window: replaces market 77's single row cleanly!
+    net.archive
+        .last_sampled
+        .lock()
+        .unwrap()
+        .insert("77".into(), 0);
+    net.snapshot_book("77", mk_book(25)?).await?;
+    net.flush_books().await?;
+    let (cnt_after, latest_ts): (i64, i64) = conn.query_row(
+        "SELECT count(*), max(time_ms) FROM books WHERE market='77'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(
+        cnt_after, 1,
+        "later snapshot must replace rather than append"
+    );
+    assert_eq!(latest_ts, start + 25);
+    Ok(())
+}
+
+#[tokio::test]
 async fn rest_overlap_same_millisecond_late_pages_and_dynamic_market_metadata() -> Result<()> {
     let (cfg, w) = settings()?;
     let m = market()?;

@@ -117,6 +117,12 @@ enum Command {
         #[arg(long)]
         print_token: bool,
     },
+    /// 安全压缩数据库：清空历史 books 盘口快照并回收磁盘空间，完整保留所有订单/决策/复盘/配置
+    Compact {
+        /// 可选保留最近 N 小时的盘口快照（默认 0，清空全部历史 books 以最大程度回收磁盘）
+        #[arg(long, default_value_t = 0)]
+        keep_books_hours: u32,
+    },
 }
 fn print(value: Value) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(&value)?);
@@ -277,7 +283,9 @@ async fn serve(
     let service = if feed == "network" {
         let clients = ReadClients::load()?;
         nodes = Some(clients.hosts());
-        Some(Network::new(path, cfg.clone(), w.clone(), clients, ms)?)
+        let net = Network::new(path, cfg.clone(), w.clone(), clients, ms)?;
+        net.set_full_book_archive(net::archive_books_enabled());
+        Some(net)
     } else {
         None
     };
@@ -475,6 +483,10 @@ async fn main() -> Result<()> {
         .clone()
         .or_else(|| env::var_os("DATA_DIR").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("data"));
+    if let Command::Compact { keep_books_hours } = command {
+        let path = dir.join(if live { LIVE_DATABASE } else { db::DATABASE });
+        return print(db::compact_without_books(&path, keep_books_hours, now())?);
+    }
     if live
         && matches!(
             command,
@@ -526,6 +538,7 @@ async fn main() -> Result<()> {
             let configured = follow::configured(&cfg, &w, true);
             let mut follows = configured.clone();
             let mut refused_follows = Vec::new();
+            let mut has_open_positions = false;
             if ledger.is_file() {
                 let c = db::open_readonly(&ledger)?;
                 ensure!(db::flag(&c, "live")?, "实盘账本模式不符");
@@ -536,11 +549,16 @@ async fn main() -> Result<()> {
                 let next = risk::next_start(&c, &cfg)?;
                 console = next != risk::Risk::of(&cfg);
                 next.apply(&mut cfg);
+                has_open_positions = Portfolio::load(&c, &cfg, now())?
+                    .positions
+                    .values()
+                    .any(|p| p.qty >= predict_cluster::protocol::MIN_SHARES);
                 let merge = follow::next_start_detail(&c, &cfg, &configured)?;
                 follows = merge.list;
                 refused_follows = merge.refused;
             }
-            let mut report = net::exchange::check(&cfg, &w, wallet).await?;
+            let mut report =
+                net::exchange::check_with(&cfg, &w, wallet, has_open_positions).await?;
             let settings = Bot::load(&cfg).and_then(|_| check::daily_at(&cfg));
             check::refuse_settings(&mut report, settings.map(drop));
             // The accounts the start will follow, the console's changes included.

@@ -19,6 +19,7 @@ services:
       # /pause and /emergency. Telegram hands each command to one of the programs polling.
       TELEGRAM_POLL: ${PAPER_TELEGRAM_POLL:-no}
       TELEGRAM_DAILY_REPORT: ${PAPER_TELEGRAM_DAILY_REPORT:-}
+      ARCHIVE_BOOKS: ${ARCHIVE_BOOKS:-no}
     volumes:
       - bot-data:/data
       - ./config.json:/app/config.json:ro
@@ -86,6 +87,7 @@ services:
       TELEGRAM_SEND: ${TELEGRAM_SEND:-no}
       TELEGRAM_POLL: ${TELEGRAM_POLL:-no}
       TELEGRAM_DAILY_REPORT: ${TELEGRAM_DAILY_REPORT:-}
+      ARCHIVE_BOOKS: ${ARCHIVE_BOOKS:-no}
     volumes:
       - live-data:/live
       - /etc/predict-live:/run/predict-live:ro

@@ -34,15 +34,25 @@ const KINDS: [&str; 4] = [
 /// `live-check`: the checks made before trading, run once and reported together.
 /// View calls, one market list and a venue login only. Nothing is signed for the
 /// chain, no allowance is changed and no order is sent.
-pub(super) async fn check(cfg: &Config, signer: Signer) -> Result<Value> {
+pub(super) async fn check_with(
+    cfg: &Config,
+    signer: Signer,
+    has_open_positions: bool,
+) -> Result<Value> {
     let http = ReadClients::load()?;
     ensure!(http.has_api(), "缺少 PREDICT_API_KEY");
-    inspect(cfg, &http, Venue::new(signer)?).await
+    inspect(cfg, &http, Venue::new(signer)?, has_open_positions).await
 }
-async fn inspect(cfg: &Config, http: &ReadClients, venue: Venue) -> Result<Value> {
+async fn inspect(
+    cfg: &Config,
+    http: &ReadClients,
+    venue: Venue,
+    has_open_positions: bool,
+) -> Result<Value> {
     let signer = &venue.signer;
     let wallet = signer.wallet.as_str();
     let mut problems: Vec<String> = vec![];
+    let mut notes: Vec<String> = vec![];
     http.check_chain().await?;
     // The confirmed height the resident process reads balances at.
     let h = http
@@ -76,13 +86,19 @@ async fn inspect(cfg: &Config, http: &ReadClients, venue: Venue) -> Result<Value
     }
     let cash = http.balance(wallet, h).await?;
     if cash < cfg.max_order {
-        problems.push(format!("USDT 余额 {cash} 低于单笔上限 {}", cfg.max_order));
+        if cfg.ratio > ZERO || has_open_positions {
+            notes.push(format!(
+                "USDT 余额 {cash} 低于单笔上限 {}：当前为按比例跟单或存在未平仓位，允许启动以继续监控和跟随减仓，开新仓仍严格受实际可用余额约束",
+                cfg.max_order
+            ));
+        } else {
+            problems.push(format!("USDT 余额 {cash} 低于单笔上限 {}", cfg.max_order));
+        }
     }
     // The rounds the resident process trades: the live one and the next. If none can be
     // read, all four exchanges count. Not finding one is reported, but does not block a
     // start: the process keeps looking, and it must run to manage what it holds.
     let t = now();
-    let mut notes: Vec<String> = vec![];
     let mut listed = BTreeSet::new();
     let mut has_predict = false;
     let mut max_predict_fee_bps: u32 = 0;
@@ -536,8 +552,22 @@ mod tests {
         .await
     }
     async fn run(cfg: &Config, srv: &Mock, signer: Signer) -> Result<Value> {
+        run_with(cfg, srv, signer, false).await
+    }
+    async fn run_with(
+        cfg: &Config,
+        srv: &Mock,
+        signer: Signer,
+        has_open_positions: bool,
+    ) -> Result<Value> {
         let http = ReadClients::local(srv.url.clone(), Url::parse("ws://127.0.0.1:1/")?)?;
-        inspect(cfg, &http, Venue::local(signer, srv.url.join("v1/")?)?).await
+        inspect(
+            cfg,
+            &http,
+            Venue::local(signer, srv.url.join("v1/")?)?,
+            has_open_positions,
+        )
+        .await
     }
 
     #[test]
@@ -860,6 +890,60 @@ mod tests {
                 "{r}"
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_check_allows_low_cash_with_warning_in_ratio_mode_or_open_positions() -> Result<()>
+    {
+        let (mut cfg, _) = settings()?;
+        cfg.max_order = amount("5");
+        let state = Arc::new(Mutex::new(Chain {
+            cash: amount("0.69").0,
+            listed: vec![listing(now())],
+            ..Chain::default()
+        }));
+        let srv = server(state.clone()).await?;
+
+        // Fixed mode (ratio=0) with no open positions: low balance still blocks startup.
+        cfg.ratio = ZERO;
+        let r_fixed = run_with(&cfg, &srv, Signer::ephemeral(false)?, false).await?;
+        assert_eq!(r_fixed["ready"], false);
+        assert!(
+            r_fixed["problems"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str().unwrap_or("").contains("低于单笔上限"))
+        );
+
+        // Ratio mode (ratio=0.05) with low balance: allowed to start with an explicit warning note.
+        cfg.ratio = amount("0.05");
+        let r_ratio = run_with(&cfg, &srv, Signer::ephemeral(false)?, false).await?;
+        assert_eq!(r_ratio["ready"], true, "{r_ratio}");
+        assert_eq!(r_ratio["problems"], json!([]));
+        assert!(
+            r_ratio["notes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str().unwrap_or("").contains("低于单笔上限")),
+            "{r_ratio}"
+        );
+
+        // Fixed mode with open positions: allowed to start to manage & follow-sell open positions.
+        cfg.ratio = ZERO;
+        let r_open = run_with(&cfg, &srv, Signer::ephemeral(false)?, true).await?;
+        assert_eq!(r_open["ready"], true, "{r_open}");
+        assert_eq!(r_open["problems"], json!([]));
+        assert!(
+            r_open["notes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str().unwrap_or("").contains("低于单笔上限")),
+            "{r_open}"
+        );
         Ok(())
     }
 }

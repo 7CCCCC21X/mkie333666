@@ -339,10 +339,15 @@ impl Exchange {
             net.reorg().await?;
             anyhow::bail!("钱包核对时出现重组")
         }
+        let refreshed_ids: Vec<String> = states.iter().map(|(id, _)| id.clone()).collect();
         let cfg = net.cfg.clone();
         net.db
             .atomic(move |c| store_snapshot(c, &cfg, t, h, cash, orders_clear, states))
-            .await
+            .await?;
+        for mid in refreshed_ids {
+            self.try_drain_exits(net, &mid).await;
+        }
+        Ok(())
     }
     pub(super) async fn balances(&self, net: &Network) -> Result<()> {
         loop {

@@ -231,8 +231,38 @@ impl Exchange {
             Ok(v) => v,
             Err(_) => return Ok(false),
         };
+        let risk = Risk::load(c, cfg)?;
         let portfolio = Portfolio::load(c, cfg, ob.now)?;
         if plan.buy {
+            if i.shrunk && risk.dynamic_shrink {
+                let min_fill = risk.effective_min_fill_ratio();
+                let rules_now = crate::risk::wallet_rules(c)?;
+                let (pending_total, _, _) = crate::orders::pending_buy_exposure_all(c)?;
+                let free_cash = portfolio.cash.saturating_sub(pending_total);
+                let (mut orig_budget, share_cap, _) = risk.budget_for_wallet(
+                    i.target_cash.unwrap_or(ob.fill.cash),
+                    i.target_qty,
+                    i.limit,
+                    free_cash,
+                    rules_now.get(&i.leader),
+                )?;
+                if i.is_add && risk.add_max_order > ZERO {
+                    orig_budget = orig_budget.min(risk.add_max_order);
+                }
+                if ob.now < market.start && risk.pre_round_max_order > ZERO {
+                    orig_budget = orig_budget.min(risk.pre_round_max_order);
+                }
+                let min_cash = orig_budget.cost(min_fill)?;
+                let ratio_ok = match share_cap {
+                    Some(cap) if cap > ZERO => {
+                        plan.amount >= cap.cost(min_fill)? || plan.maker >= min_cash
+                    }
+                    _ => plan.maker >= min_cash,
+                };
+                if !ratio_ok || plan.maker < market.min_value || plan.amount < market.min_qty {
+                    return Ok(false);
+                }
+            }
             // Predict v2 holds `makerAmount + getPredictMaxFee(...)` on BUY creation.
             let max_fee = if market.protocol == crate::protocol::Protocol::Predict {
                 crate::protocol::predict_max_fee(market, plan.maker, plan.taker)?
@@ -244,7 +274,7 @@ impl Exchange {
                 || state.allowance < required_cash
                 || !state.can_sell
                 || portfolio
-                    .check_open_with_fee(c, &Risk::load(c, cfg)?, &i.market, i.requested, max_fee)?
+                    .check_open_with_fee(c, &risk, &i.market, i.requested, max_fee)?
                     .is_some()
             {
                 return Ok(false);
@@ -313,9 +343,18 @@ impl Exchange {
                 return Ok(false);
             }
         }
+        let eff_cutoff = if plan.buy {
+            if i.is_add && risk.add_cutoff_ms > 0 {
+                cfg.cutoff.max(i64::from(risk.add_cutoff_ms))
+            } else {
+                cfg.cutoff
+            }
+        } else {
+            0
+        };
         let expiry = (ob.fill.time + cfg.expiry)
             .min(market.valid_until)
-            .min(market.end - 1 - if plan.buy { cfg.cutoff } else { 0 })
+            .min(market.end - 1 - eff_cutoff)
             .min(ob.book.unwrap().time + cfg.book_age);
         if expiry < ob.now {
             return Ok(false);

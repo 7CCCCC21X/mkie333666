@@ -843,8 +843,9 @@ impl Network {
     }
     async fn wait_expiry_loop(&self) -> Result<()> {
         let wake = self.engine.wait_notify();
-        // Reload & expire any orphaned `kv["pending_waits"]` persisted before a restart/crash.
+        // Reload & expire any orphaned `kv["pending_waits"]` and `kv["pending_exits"]` persisted before a restart/crash.
         self.engine.mark_waits_dirty();
+        self.engine.mark_exits_dirty();
         self.engine.mark_shadow_requotes_dirty();
         loop {
             let Some(deadline) = self.engine.next_wait_deadline() else {

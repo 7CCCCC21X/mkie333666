@@ -335,6 +335,17 @@ struct SweepSpec {
     chase: crate::units::Amount,
     ratio: crate::units::Amount,
     fixed: crate::units::Amount,
+    capital: crate::units::Amount,
+    max_order: crate::units::Amount,
+    max_market: crate::units::Amount,
+    max_markets: usize,
+    loss: crate::units::Amount,
+    trigger: Option<crate::units::Amount>,
+    window_ms: Option<i64>,
+    max_price: Option<crate::units::Amount>,
+    max_loss_streak: u32,
+    wallet_loss_streak: u32,
+    wallet_cooldown_mins: u32,
     confirmations: usize,
     instant_follow: bool,
     expiry_ms: i64,
@@ -351,18 +362,35 @@ struct SweepSpec {
     max_balance_pct: crate::units::Amount,
     max_chase_pct: crate::units::Amount,
     requote_on_zero_fill: bool,
+    allow_pre_round: bool,
+    pre_round_secs: u32,
+    pre_round_max_order: crate::units::Amount,
+    pre_round_allow_add: bool,
 }
 
 impl SweepSpec {
-    fn from_cfg(label: String, cfg: &Config) -> Self {
+    /// Builds a strict baseline spec directly from `risk` and `cfg`, with all experimental
+    /// strategy toggles off and ZERO silent override of `instant_follow`, `ratio`, or `fixed` (BUG 31).
+    fn from_risk(label: String, cfg: &Config, risk: &crate::risk::Risk) -> Self {
         Self {
             label,
             delay_ms: 0,
             chase: cfg.chase,
-            ratio: cfg.ratio,
-            fixed: cfg.fixed,
-            confirmations: cfg.confirmations,
-            instant_follow: false,
+            ratio: risk.ratio,
+            fixed: risk.fixed,
+            capital: risk.capital,
+            max_order: risk.max_order,
+            max_market: risk.max_market,
+            max_markets: risk.max_markets,
+            loss: risk.loss,
+            trigger: risk.trigger,
+            window_ms: risk.window_ms,
+            max_price: risk.max_price,
+            max_loss_streak: risk.max_loss_streak,
+            wallet_loss_streak: risk.wallet_loss_streak,
+            wallet_cooldown_mins: risk.wallet_cooldown_mins,
+            confirmations: risk.effective_confirmations(cfg),
+            instant_follow: risk.instant_follow,
             expiry_ms: cfg.expiry,
             sell_batch_ms: cfg.sell_batch_ms,
             exact_tick_recovery: false,
@@ -377,6 +405,10 @@ impl SweepSpec {
             max_balance_pct: ZERO,
             max_chase_pct: ZERO,
             requote_on_zero_fill: false,
+            allow_pre_round: risk.allow_pre_round,
+            pre_round_secs: risk.pre_round_secs,
+            pre_round_max_order: risk.pre_round_max_order,
+            pre_round_allow_add: risk.pre_round_allow_add,
         }
     }
 }
@@ -402,6 +434,7 @@ struct SweepAgg {
     slippage_samples: usize,
     precision_boundary_hits: usize,
     risk_blocks: usize,
+    ending_cash: Option<crate::units::Amount>,
     skipped_reasons: BTreeMap<String, u64>,
 }
 
@@ -420,6 +453,37 @@ impl SweepAgg {
         } else if p < 0 {
             self.losses += 1;
         }
+    }
+    fn record_outcome(&mut self, out: EvalOutcome) -> Result<()> {
+        self.active_buy_signals += out.active_buy_signals;
+        self.precision_boundary_hits += out.precision_boundary_hits;
+        self.risk_blocks += out.risk_blocks;
+        self.slippage_sum_wei = self.slippage_sum_wei.saturating_add(out.slippage_sum_wei);
+        self.slippage_samples += out.slippage_samples;
+        if let Some(ec) = out.ending_cash {
+            self.ending_cash = Some(ec);
+        }
+        match out.status {
+            "simulated" => {
+                self.simulated += 1;
+                if let Some(p) = out.pnl_wei {
+                    self.record_pnl(p);
+                }
+                self.fees = self.fees.plus(out.fees)?;
+                self.buys += out.buys;
+                self.adds += out.adds;
+                self.sells += out.sells;
+                self.orders += out.buys + out.sells;
+            }
+            "no_order" => self.no_order += 1,
+            _ => self.insufficient += 1,
+        }
+        for (k, v) in out.reasons {
+            if k != "BUY" && k != "SELL" {
+                *self.skipped_reasons.entry(k).or_default() += v;
+            }
+        }
+        Ok(())
     }
     fn json(&self, label: &str) -> Value {
         let settled = self.wins + self.losses;
@@ -448,6 +512,7 @@ impl SweepAgg {
             "effective_fill_rate_pct": fill_rate_pct,
             "avg_slippage_cents": avg_slippage_cents,
             "net_pnl_u": crate::review::money(self.net_wei),
+            "ending_cash_u": self.ending_cash.map(crate::units::short),
             "max_drawdown_u": crate::units::short(crate::units::Amount(self.max_drawdown_wei.max(0) as u128)),
             "fees_u": crate::units::short(self.fees),
             "precision_boundary_hits": self.precision_boundary_hits,
@@ -466,6 +531,7 @@ enum EvalSource<'a> {
 struct EvalOutcome {
     status: &'static str,
     pnl_wei: Option<i128>,
+    ending_cash: Option<crate::units::Amount>,
     fees: crate::units::Amount,
     buys: usize,
     adds: usize,
@@ -502,31 +568,48 @@ fn books_between(
     Ok(out)
 }
 
-fn eval_market_spec(
-    source: EvalSource<'_>,
-    market: &Market,
-    winner: Direction,
-    trades: &[Input],
+/// Initializes a single persistent `(Config, Engine, Connection)` simulation context for a
+/// `SweepSpec` so multi-market studies carry cash, daily loss, and loss streaks across rounds (BUG 33).
+fn init_spec_context(
     base_cfg: &Config,
     w: &Watchlist,
     spec: &SweepSpec,
-) -> Result<EvalOutcome> {
+    archive_mode: bool,
+) -> Result<(Config, Engine, Connection)> {
     let mut cfg = base_cfg.clone();
     cfg.chase = spec.chase;
     cfg.ratio = spec.ratio;
     cfg.fixed = spec.fixed;
+    cfg.cash = spec.capital;
+    cfg.max_order = spec.max_order;
+    cfg.max_market = spec.max_market;
+    cfg.max_markets = spec.max_markets;
+    cfg.loss = spec.loss;
     cfg.confirmations = spec.confirmations;
     cfg.expiry = spec.expiry_ms;
     // Archive inputs keep their original sell-burst grouping (up to 250 ms span);
     // do not shrink `sell_batch_ms` below that span when replaying pre-grouped archive inputs.
-    cfg.sell_batch_ms = if matches!(source, EvalSource::Archive(_)) {
+    cfg.sell_batch_ms = if archive_mode {
         250
     } else {
         spec.sell_batch_ms
     };
     let engine = Engine::new(&cfg, w);
-    let mut db = db::memory()?;
+    let db = db::memory()?;
     let mut r = crate::risk::Risk::of(&cfg);
+    r.capital = spec.capital;
+    r.fixed = spec.fixed;
+    r.ratio = spec.ratio;
+    r.max_order = spec.max_order;
+    r.max_market = spec.max_market;
+    r.max_markets = spec.max_markets;
+    r.loss = spec.loss;
+    r.trigger = spec.trigger;
+    r.window_ms = spec.window_ms;
+    r.max_price = spec.max_price;
+    r.max_loss_streak = spec.max_loss_streak;
+    r.wallet_loss_streak = spec.wallet_loss_streak;
+    r.wallet_cooldown_mins = spec.wallet_cooldown_mins;
     r.instant_follow = spec.instant_follow;
     r.exact_tick_recovery = spec.exact_tick_recovery;
     r.dynamic_shrink = spec.dynamic_shrink;
@@ -540,11 +623,32 @@ fn eval_market_spec(
     r.max_balance_pct = spec.max_balance_pct;
     r.max_chase_pct = spec.max_chase_pct;
     r.requote_on_zero_fill = spec.requote_on_zero_fill;
+    r.allow_pre_round = spec.allow_pre_round;
+    r.pre_round_secs = spec.pre_round_secs;
+    r.pre_round_max_order = spec.pre_round_max_order;
+    r.pre_round_allow_add = spec.pre_round_allow_add;
     if spec.copy_mode == crate::risk::CopyMode::Quorum {
         r.confirmations = Some(spec.confirmations.max(2));
     }
     db::put(&db, "risk", &r)?;
+    Ok((cfg, engine, db))
+}
 
+#[allow(clippy::too_many_arguments)]
+fn eval_market_spec_in(
+    db: &mut Connection,
+    engine: &Engine,
+    cfg: &Config,
+    source: EvalSource<'_>,
+    market: &Market,
+    winner: Direction,
+    trades: &[Input],
+    spec: &SweepSpec,
+    seen_intents: &mut BTreeSet<String>,
+    seen_diags: &mut BTreeSet<String>,
+) -> Result<EvalOutcome> {
+    let start_t = trades.first().map_or(market.start, |s| s.time);
+    let cash_before = Portfolio::load(db, cfg, start_t)?.cash;
     let mut fees = ZERO;
     let mut gaps = 0usize;
     let mut buys = 0usize;
@@ -556,7 +660,6 @@ fn eval_market_spec(
     let mut reasons: BTreeMap<String, u64> = BTreeMap::new();
     let mut last = market.end;
     let mut prev_book_cursor = i64::MIN;
-    let mut seen_intents = BTreeSet::<String>::new();
 
     let mut collect_new_intents = |db: &Connection| -> Result<()> {
         let mut q = db.prepare_cached("SELECT hash, data FROM intents ORDER BY rowid ASC")?;
@@ -612,7 +715,7 @@ fn eval_market_spec(
                         if let Some(bm) = terms_at(src, market, obs_ms)?
                             && bm.valid_until >= obs_ms
                         {
-                            db::write(&mut db, |c| {
+                            db::write(db, |c| {
                                 let _ = engine.on_book_update(c, &bm, &b, obs_ms)?;
                                 Ok(())
                             })?;
@@ -622,7 +725,7 @@ fn eval_market_spec(
                 EvalSource::Timeline(tl) => {
                     for (obs_ms, b) in tl {
                         if *obs_ms > prev_book_cursor && *obs_ms <= t && b.time <= *obs_ms {
-                            db::write(&mut db, |c| {
+                            db::write(db, |c| {
                                 let _ = engine.on_book_update(c, market, b, *obs_ms)?;
                                 Ok(())
                             })?;
@@ -631,11 +734,11 @@ fn eval_market_spec(
                 }
                 EvalSource::Flat(_) => {}
             }
-            db::write(&mut db, |c| {
+            db::write(db, |c| {
                 let _ = engine.expire_waits(c, t)?;
                 Ok(())
             })?;
-            collect_new_intents(&db)?;
+            collect_new_intents(db)?;
         }
         prev_book_cursor = t;
 
@@ -671,15 +774,15 @@ fn eval_market_spec(
                 (market.clone(), latest)
             }
         };
-        let d = db::write(&mut db, |c| {
+        let d = db::write(db, |c| {
             engine.ingest_burst(c, &m, book.as_ref(), &signal.rows, t, false)
         })?;
         *reasons.entry(d.reason.to_owned()).or_default() += 1;
-        if d.reason == "盘口过期" || db::flag(&db, &format!("lock:{}", m.id))? {
+        if d.reason == "盘口过期" || db::flag(db, &format!("lock:{}", m.id))? {
             gaps += 1;
             break;
         }
-        collect_new_intents(&db)?;
+        collect_new_intents(db)?;
     }
 
     // Drain any post-last-signal causal book updates within `limit_wait_ms` (never past `market.end`).
@@ -693,7 +796,7 @@ fn eval_market_spec(
                     if let Some(bm) = terms_at(src, market, obs_ms)?
                         && bm.valid_until >= obs_ms
                     {
-                        db::write(&mut db, |c| {
+                        db::write(db, |c| {
                             let _ = engine.on_book_update(c, &bm, &b, obs_ms)?;
                             Ok(())
                         })?;
@@ -703,7 +806,7 @@ fn eval_market_spec(
             EvalSource::Timeline(tl) => {
                 for (obs_ms, b) in tl {
                     if *obs_ms > prev_book_cursor && *obs_ms <= horizon && b.time <= *obs_ms {
-                        db::write(&mut db, |c| {
+                        db::write(db, |c| {
                             let _ = engine.on_book_update(c, market, b, *obs_ms)?;
                             Ok(())
                         })?;
@@ -712,19 +815,29 @@ fn eval_market_spec(
             }
             EvalSource::Flat(_) => {}
         }
-        db::write(&mut db, |c| {
+        db::write(db, |c| {
             let _ = engine.expire_waits(c, horizon.saturating_add(1))?;
             Ok(())
         })?;
-        collect_new_intents(&db)?;
+        collect_new_intents(db)?;
     }
+    // Always expire any remaining waits at market end so waits never leak across markets.
+    db::write(db, |c| {
+        let _ = engine.expire_waits(c, market.end.saturating_add(1))?;
+        Ok(())
+    })?;
 
     let mut precision_boundary_hits = 0usize;
     let mut risk_blocks = 0usize;
     {
-        let mut q = db.prepare_cached("SELECT value FROM kv WHERE key>'diag:' AND key<'diag;'")?;
-        for row in q.query_map([], |r| r.get::<_, String>(0))? {
-            if let Ok(diag) = serde_json::from_str::<crate::engine::DecisionDiag>(&row?) {
+        let mut q =
+            db.prepare_cached("SELECT key, value FROM kv WHERE key>'diag:' AND key<'diag;'")?;
+        for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (k, raw) = row?;
+            if !seen_diags.insert(k) {
+                continue;
+            }
+            if let Ok(diag) = serde_json::from_str::<crate::engine::DecisionDiag>(&raw) {
                 if diag.precision_boundary_hit {
                     precision_boundary_hits += 1;
                 }
@@ -761,13 +874,15 @@ fn eval_market_spec(
     } else {
         "simulated"
     };
+    if buys + sells > 0 {
+        db::write(db, |c| orders::settle(c, cfg, market, winner, last))?;
+    }
+    let end_cash = Portfolio::load(db, cfg, last)?.cash;
     let pnl_wei = if status == "simulated" {
-        db::write(&mut db, |c| orders::settle(c, &cfg, market, winner, last))?;
-        let end_cash = Portfolio::load(&db, &cfg, last)?.cash;
-        let diff = if end_cash >= cfg.cash {
-            i128::try_from(end_cash.0 - cfg.cash.0).unwrap_or(i128::MAX)
+        let diff = if end_cash >= cash_before {
+            i128::try_from(end_cash.0 - cash_before.0).unwrap_or(i128::MAX)
         } else {
-            -i128::try_from(cfg.cash.0 - end_cash.0).unwrap_or(i128::MAX)
+            -i128::try_from(cash_before.0 - end_cash.0).unwrap_or(i128::MAX)
         };
         Some(diff)
     } else {
@@ -776,6 +891,7 @@ fn eval_market_spec(
     Ok(EvalOutcome {
         status,
         pnl_wei,
+        ending_cash: Some(end_cash),
         fees,
         buys,
         adds,
@@ -789,11 +905,39 @@ fn eval_market_spec(
     })
 }
 
+fn eval_market_spec(
+    source: EvalSource<'_>,
+    market: &Market,
+    winner: Direction,
+    trades: &[Input],
+    base_cfg: &Config,
+    w: &Watchlist,
+    spec: &SweepSpec,
+) -> Result<EvalOutcome> {
+    let (cfg, engine, mut db) =
+        init_spec_context(base_cfg, w, spec, matches!(source, EvalSource::Archive(_)))?;
+    let mut seen_intents = BTreeSet::new();
+    let mut seen_diags = BTreeSet::new();
+    eval_market_spec_in(
+        &mut db,
+        &engine,
+        &cfg,
+        source,
+        market,
+        winner,
+        trades,
+        spec,
+        &mut seen_intents,
+        &mut seen_diags,
+    )
+}
+
 fn default_sweep_specs(
     cfg: &Config,
+    base_risk: &crate::risk::Risk,
     include_sell_batch: bool,
 ) -> Vec<(&'static str, Vec<SweepSpec>)> {
-    let base = |label: String| SweepSpec::from_cfg(label, cfg);
+    let base = |label: String| SweepSpec::from_risk(label, cfg, base_risk);
     let delays = SWEEP_DELAYS_MS
         .into_iter()
         .map(|d| {
@@ -891,17 +1035,12 @@ fn default_sweep_specs(
 }
 
 /// Builds the 14-group (A–N) strictly causal comparative strategy matrix (Item 42).
-fn matrix_a_to_n_specs(cfg: &Config) -> Vec<SweepSpec> {
-    let base = |label: &str| {
-        let mut s = SweepSpec::from_cfg(label.to_owned(), cfg);
-        s.instant_follow = true;
-        if s.ratio == ZERO {
-            s.ratio = crate::units::Amount(100_000_000_000_000_000); // 10%
-        }
-        s
-    };
+/// BUG 31: Group A uses the exact unmodified `base_risk` & `cfg` with all experimental switches off,
+/// NEVER silently forcing `instant_follow = true` or mutating `ratio`.
+fn matrix_a_to_n_specs(cfg: &Config, base_risk: &crate::risk::Risk) -> Vec<SweepSpec> {
+    let base = |label: &str| SweepSpec::from_risk(label.to_owned(), cfg, base_risk);
     vec![
-        base("A · 基准（默认严格关闭所有实验开关）"),
+        base("A · 基准（严格按当前配置，关闭所有实验开关）"),
         {
             let mut s = base("B · 单笔精确跳档还原");
             s.exact_tick_recovery = true;
@@ -954,14 +1093,28 @@ fn matrix_a_to_n_specs(cfg: &Config) -> Vec<SweepSpec> {
             s
         },
         {
-            let mut s = base("K · 按目标份额比例 (TargetShares)");
+            let mut s = base(if base_risk.ratio == ZERO {
+                "K · 按目标份额比例 (TargetShares，基线固定故按 10% 演示)"
+            } else {
+                "K · 按目标份额比例 (TargetShares)"
+            });
             s.sizing_mode = crate::risk::SizingMode::TargetShares;
+            if s.ratio == ZERO {
+                s.ratio = crate::units::Amount(100_000_000_000_000_000);
+            }
             s
         },
         {
-            let mut s = base("L · 按余额比例 + 单笔 ≤ 余额 10%");
+            let mut s = base(if base_risk.ratio == ZERO {
+                "L · 按余额比例 + 单笔 ≤ 余额 10%（基线固定故按 10% 演示）"
+            } else {
+                "L · 按余额比例 + 单笔 ≤ 余额 10%"
+            });
             s.sizing_mode = crate::risk::SizingMode::Balance;
             s.max_balance_pct = crate::units::Amount(100_000_000_000_000_000);
+            if s.ratio == ZERO {
+                s.ratio = crate::units::Amount(100_000_000_000_000_000);
+            }
             s
         },
         {
@@ -991,14 +1144,28 @@ pub struct TimelineMarket {
 }
 
 /// Runs the 14-group (A–N) strictly causal strategy matrix against one or more chronological
-/// `(market, books, signals)` series. Never peeks at books observed after the decision timestamp.
+/// `(market, books, signals)` series using the exact unmodified `Risk::of(cfg)` baseline (BUG 31)
+/// and a single continuous cross-market portfolio per strategy group (BUG 33).
 pub fn matrix_timeline(markets: &[TimelineMarket], cfg: &Config, w: &Watchlist) -> Result<Value> {
-    let specs = matrix_a_to_n_specs(cfg);
-    let mut rows = Vec::with_capacity(specs.len());
-    for spec in specs {
-        let mut agg = SweepAgg::default();
-        for tm in markets {
-            agg.markets += 1;
+    let base_risk = crate::risk::Risk::of(cfg);
+    matrix_timeline_with_risk(markets, cfg, &base_risk, w)
+}
+
+/// Like `matrix_timeline`, taking an explicit baseline `Risk` (such as an archive's saved risk
+/// profile or a user's live risk profile) without silently mutating `instant_follow` or `ratio`.
+pub fn matrix_timeline_with_risk(
+    markets: &[TimelineMarket],
+    cfg: &Config,
+    base_risk: &crate::risk::Risk,
+    w: &Watchlist,
+) -> Result<Value> {
+    type PreparedSeries<'a> = (&'a TimelineMarket, Vec<(i64, Book)>, Vec<Input>);
+    let mut order: Vec<usize> = (0..markets.len()).collect();
+    order.sort_by_key(|&i| markets[i].market.start);
+    let prepared: Vec<PreparedSeries<'_>> = order
+        .into_iter()
+        .map(|i| {
+            let tm = &markets[i];
             let mut sorted_books = tm.books.clone();
             sorted_books.sort_by_key(|(obs_ms, b)| (*obs_ms, b.time));
             let trades: Vec<Input> = tm
@@ -1009,53 +1176,55 @@ pub fn matrix_timeline(markets: &[TimelineMarket], cfg: &Config, w: &Watchlist) 
                     rows: rows.clone(),
                 })
                 .collect();
-            let out = eval_market_spec(
-                EvalSource::Timeline(&sorted_books),
+            (tm, sorted_books, trades)
+        })
+        .collect();
+
+    let specs = matrix_a_to_n_specs(cfg, base_risk);
+    let mut rows = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let (spec_cfg, engine, mut db) = init_spec_context(cfg, w, &spec, false)?;
+        let mut seen_intents = BTreeSet::new();
+        let mut seen_diags = BTreeSet::new();
+        let mut agg = SweepAgg::default();
+        for (tm, sorted_books, trades) in &prepared {
+            agg.markets += 1;
+            let out = eval_market_spec_in(
+                &mut db,
+                &engine,
+                &spec_cfg,
+                EvalSource::Timeline(sorted_books),
                 &tm.market,
                 tm.winner,
-                &trades,
-                cfg,
-                w,
+                trades,
                 &spec,
+                &mut seen_intents,
+                &mut seen_diags,
             )?;
-            agg.active_buy_signals += out.active_buy_signals;
-            agg.precision_boundary_hits += out.precision_boundary_hits;
-            agg.risk_blocks += out.risk_blocks;
-            agg.slippage_sum_wei = agg.slippage_sum_wei.saturating_add(out.slippage_sum_wei);
-            agg.slippage_samples += out.slippage_samples;
-            match out.status {
-                "simulated" => {
-                    agg.simulated += 1;
-                    if let Some(p) = out.pnl_wei {
-                        agg.record_pnl(p);
-                    }
-                    agg.fees = agg.fees.plus(out.fees)?;
-                    agg.buys += out.buys;
-                    agg.adds += out.adds;
-                    agg.sells += out.sells;
-                    agg.orders += out.buys + out.sells;
-                }
-                "no_order" => agg.no_order += 1,
-                _ => agg.insufficient += 1,
-            }
-            for (k, v) in out.reasons {
-                if k != "BUY" && k != "SELL" {
-                    *agg.skipped_reasons.entry(k).or_default() += v;
-                }
-            }
+            agg.record_outcome(out)?;
         }
         rows.push(agg.json(&spec.label));
     }
     Ok(json!({
         "status": "ok",
         "markets_count": markets.len(),
-        "causal_guarantee": "严格因果：所有盘口、限价短等与信号回放均只使用 observed_ms <= t 的历史快照，严禁未来数据。",
+        "continuous_portfolio": true,
+        "baseline": {
+            "instant_follow": base_risk.instant_follow,
+            "ratio": base_risk.ratio,
+            "fixed": base_risk.fixed,
+            "trigger": base_risk.effective_trigger(cfg),
+            "capital": base_risk.capital,
+            "loss": base_risk.loss,
+        },
+        "causal_guarantee": "严格因果且连续资金账户：所有盘口、限价短等与信号回放均只使用 observed_ms <= t 的历史快照，跨场次连续延续现金、当日亏损与连亏状态，严禁未来数据。",
         "matrix": rows,
     }))
 }
 
 /// Strictly causal sensitivity sweep over every complete settled market in a read-only
-/// paper archive, with automatic chronological in-sample / out-of-sample split when N >= 4.
+/// paper archive, with continuous cross-market portfolio accounting (BUG 33) and automatic
+/// chronological in-sample / out-of-sample split when N >= 4.
 pub fn sweep_archive(path: &Path, cfg: &Config, w: &Watchlist) -> Result<Value> {
     if !path.is_file() {
         return Ok(json!({
@@ -1078,6 +1247,7 @@ pub fn sweep_archive(path: &Path, cfg: &Config, w: &Watchlist) -> Result<Value> 
             "groups": {}
         }));
     }
+    let archive_risk = crate::risk::Risk::load(&c, cfg)?;
     let head = db::get::<Head>(&c, "head")?;
     let first_snap = db::get::<i64>(&c, "first_snapshot")?;
     let mut ids = Vec::<String>::new();
@@ -1137,49 +1307,30 @@ pub fn sweep_archive(path: &Path, cfg: &Config, w: &Watchlist) -> Result<Value> 
     let run_set = |slice: &[(Market, Direction, Vec<Input>)]| -> Result<(Value, usize)> {
         let mut groups = serde_json::Map::new();
         let mut max_simulated = 0usize;
-        let mut spec_groups = default_sweep_specs(cfg, false);
-        spec_groups.push(("matrix_a_to_n", matrix_a_to_n_specs(cfg)));
+        let mut spec_groups = default_sweep_specs(cfg, &archive_risk, false);
+        spec_groups.push(("matrix_a_to_n", matrix_a_to_n_specs(cfg, &archive_risk)));
         for (name, specs) in spec_groups {
             let mut rows = Vec::with_capacity(specs.len());
             for spec in specs {
+                let (spec_cfg, engine, mut db) = init_spec_context(cfg, w, &spec, true)?;
+                let mut seen_intents = BTreeSet::new();
+                let mut seen_diags = BTreeSet::new();
                 let mut agg = SweepAgg::default();
                 for (m, winner, trades) in slice {
                     agg.markets += 1;
-                    let out = eval_market_spec(
+                    let out = eval_market_spec_in(
+                        &mut db,
+                        &engine,
+                        &spec_cfg,
                         EvalSource::Archive(&c),
                         m,
                         *winner,
                         trades,
-                        cfg,
-                        w,
                         &spec,
+                        &mut seen_intents,
+                        &mut seen_diags,
                     )?;
-                    agg.active_buy_signals += out.active_buy_signals;
-                    agg.precision_boundary_hits += out.precision_boundary_hits;
-                    agg.risk_blocks += out.risk_blocks;
-                    agg.slippage_sum_wei =
-                        agg.slippage_sum_wei.saturating_add(out.slippage_sum_wei);
-                    agg.slippage_samples += out.slippage_samples;
-                    match out.status {
-                        "simulated" => {
-                            agg.simulated += 1;
-                            if let Some(p) = out.pnl_wei {
-                                agg.record_pnl(p);
-                            }
-                            agg.fees = agg.fees.plus(out.fees)?;
-                            agg.buys += out.buys;
-                            agg.adds += out.adds;
-                            agg.sells += out.sells;
-                            agg.orders += out.buys + out.sells;
-                        }
-                        "no_order" => agg.no_order += 1,
-                        _ => agg.insufficient += 1,
-                    }
-                    for (k, v) in out.reasons {
-                        if k != "BUY" && k != "SELL" {
-                            *agg.skipped_reasons.entry(k).or_default() += v;
-                        }
-                    }
+                    agg.record_outcome(out)?;
                 }
                 max_simulated = max_simulated.max(agg.simulated);
                 rows.push(agg.json(&spec.label));
@@ -1220,7 +1371,8 @@ pub fn sweep_archive(path: &Path, cfg: &Config, w: &Watchlist) -> Result<Value> 
     Ok(json!({
         "status": "ok",
         "markets_count": eligible.len(),
-        "causal_guarantee": "严格因果：所有盘口、市场费率参数和信号仅取决策时刻 <= t 的历史快照，严禁未来数据。",
+        "continuous_portfolio": true,
+        "causal_guarantee": "严格因果且连续资金账户：所有盘口、市场费率参数和信号仅取决策时刻 <= t 的历史快照，跨场次连续延续现金、当日亏损与连亏状态，严禁未来数据。",
         "out_of_sample": oos,
         "groups": all_groups,
     }))
@@ -1289,9 +1441,10 @@ pub fn sweep_fixture(
         }
         out
     };
+    let base_risk = crate::risk::Risk::of(cfg);
     let mut groups = serde_json::Map::new();
-    let mut spec_groups = default_sweep_specs(cfg, true);
-    spec_groups.push(("matrix_a_to_n", matrix_a_to_n_specs(cfg)));
+    let mut spec_groups = default_sweep_specs(cfg, &base_risk, true);
+    spec_groups.push(("matrix_a_to_n", matrix_a_to_n_specs(cfg, &base_risk)));
     for (name, specs) in spec_groups {
         let mut rows = Vec::with_capacity(specs.len());
         for spec in specs {
@@ -1309,27 +1462,7 @@ pub fn sweep_fixture(
                 w,
                 &spec,
             )?;
-            agg.active_buy_signals += out.active_buy_signals;
-            agg.precision_boundary_hits += out.precision_boundary_hits;
-            agg.risk_blocks += out.risk_blocks;
-            agg.slippage_sum_wei = agg.slippage_sum_wei.saturating_add(out.slippage_sum_wei);
-            agg.slippage_samples += out.slippage_samples;
-            match out.status {
-                "simulated" => agg.simulated += 1,
-                "no_order" => agg.no_order += 1,
-                _ => agg.insufficient += 1,
-            }
-            if let Some(p) = out.pnl_wei {
-                agg.record_pnl(p);
-            }
-            agg.fees = agg.fees.plus(out.fees)?;
-            agg.buys += out.buys;
-            agg.adds += out.adds;
-            agg.sells += out.sells;
-            agg.orders += out.buys + out.sells;
-            for (k, v) in out.reasons {
-                *agg.skipped_reasons.entry(k).or_default() += v;
-            }
+            agg.record_outcome(out)?;
             rows.push(agg.json(&spec.label));
         }
         groups.insert(name.to_owned(), Value::Array(rows));

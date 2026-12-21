@@ -1578,7 +1578,9 @@ fn causal_matrix_a_to_n_multi_market_timeline_and_zero_future_leak() -> Result<(
         ],
     };
 
-    let res = study::matrix_timeline(&[tm1, tm2, tm3, tm4], &cfg, &w)?;
+    let mut base_risk = Risk::of(&cfg);
+    base_risk.instant_follow = true;
+    let res = study::matrix_timeline_with_risk(&[tm1, tm2, tm3, tm4], &cfg, &base_risk, &w)?;
     let rows = res["matrix"].as_array().expect("14 matrix rows");
     assert_eq!(rows.len(), 14);
 

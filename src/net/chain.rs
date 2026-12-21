@@ -1325,6 +1325,33 @@ impl Network {
             let sale = !log.is_orders_matched()
                 && matches!(log.asset(), Ok((_, Side::Sell)))
                 && self.cfg.sell_batch_ms > 0;
+            // BUG 06: Immediately notify `Engine` BEFORE `sell_batch_ms` aggregation or header
+            // await so no queued `PendingWait` BUY for this wallet/dir can fill during the batch delay.
+            if log.is_orders_matched() {
+                if let Ok(raws) = log.raw_orders_matched() {
+                    let cache = self.cache.read().await;
+                    for (_, maker, pos_id, side, ..) in raws {
+                        if side == Side::Sell
+                            && cache.targets.contains(&maker)
+                            && let Some(m_id) = cache.tokens.get(&pos_id)
+                            && let Some(dir) =
+                                cache.markets.get(m_id).and_then(|m| m.tokens.get(&pos_id))
+                        {
+                            self.engine
+                                .notify_target_sell_seen(m_id, &maker, *dir, seen);
+                        }
+                    }
+                }
+            } else if let (Ok(owner), Ok((token, Side::Sell))) = (log.owner(), log.asset()) {
+                let cache = self.cache.read().await;
+                if cache.targets.contains(&owner)
+                    && let Some(m_id) = cache.tokens.get(&token)
+                    && let Some(dir) = cache.markets.get(m_id).and_then(|m| m.tokens.get(&token))
+                {
+                    self.engine
+                        .notify_target_sell_seen(m_id, &owner, *dir, seen);
+                }
+            }
             let flush = burst.first().is_some_and(|(first, arrival)| {
                 !sale
                     || !log.same_sale(first)
@@ -1556,6 +1583,7 @@ impl Network {
                     })
                     .await;
             } else {
+                self.engine.bump_net_epoch();
                 let summary = if errors.is_empty() {
                     why
                 } else {
@@ -1580,6 +1608,7 @@ impl Network {
                 failures = 0;
                 continue;
             };
+            self.engine.bump_net_epoch();
             // Only a fault of the WebSocket node names it. An HTTPS error names its own.
             let fault = e.downcast_ref::<WsFault>().is_some();
             let why = if nodes > 1 && fault {

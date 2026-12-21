@@ -32,6 +32,8 @@ const CAPITAL: &str = "capital";
 const WALLET_RULES: &str = "wallet_rules";
 /// Runtime consecutive-loss and per-wallet daily loss tracker.
 const STREAK_STATE: &str = "streak_state";
+/// Monotonic counter bumped whenever global risk or any per-wallet rule changes (BUG 05).
+pub const RISK_VERSION: &str = "risk_version";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct FileStrategy {
@@ -72,6 +74,12 @@ fn is_zero_amount(v: &Amount) -> bool {
 }
 fn is_false(v: &bool) -> bool {
     !*v
+}
+fn default_true() -> bool {
+    true
+}
+fn is_true(v: &bool) -> bool {
+    *v
 }
 
 /// How proportional copy sizing computes the order budget when `ratio > 0`.
@@ -260,10 +268,23 @@ pub struct Risk {
     /// Optional earlier cutoff before market close (ms) specifically for same-direction add-ons (0 = inherit `cutoff`).
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub add_cutoff_ms: u32,
+    /// Whether BUY entries are permitted before `market.start` (pre-round window; default: true).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub allow_pre_round: bool,
+    /// Optional earliest window before `market.start` (seconds) when pre-round BUY is allowed (0 = unlimited).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub pre_round_secs: u32,
+    /// Optional tighter single-order cap (USDT) during pre-round trading (`time < market.start`; 0 = inherit `max_order`).
+    #[serde(default, skip_serializing_if = "is_zero_amount")]
+    pub pre_round_max_order: Amount,
+    /// Whether same-direction add-ons are permitted during pre-round trading (default: true).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub pre_round_allow_add: bool,
 }
 
 /// Optional per-wallet independent risk overrides. Unset fields inherit global limits.
-/// Per-wallet monetary caps can only tighten global limits; global wallet/market/daily caps always apply.
+/// Per-wallet monetary caps, max_price, chase, and max_adds can only tighten global limits;
+/// global wallet/market/daily caps always apply.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WalletRule {
@@ -271,6 +292,8 @@ pub struct WalletRule {
     pub fixed: Option<Amount>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ratio: Option<Amount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sizing_mode: Option<SizingMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_order: Option<Amount>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -296,6 +319,7 @@ impl WalletRule {
     pub fn is_empty(&self) -> bool {
         self.fixed.is_none()
             && self.ratio.is_none()
+            && self.sizing_mode.is_none()
             && self.max_order.is_none()
             && self.max_market.is_none()
             && self.chase.is_none()
@@ -380,7 +404,13 @@ impl WalletRule {
     pub fn describe(&self) -> String {
         let mut parts = vec![];
         if let Some(v) = self.ratio {
-            parts.push(format!("比例 {}", format_pct(v)));
+            if let Some(sm) = self.sizing_mode {
+                parts.push(format!("{} {}", sm.cn(), format_pct(v)));
+            } else {
+                parts.push(format!("比例 {}", format_pct(v)));
+            }
+        } else if let Some(sm) = self.sizing_mode {
+            parts.push(format!("比例口径 {}", sm.cn()));
         }
         if let Some(v) = self.fixed {
             parts.push(format!("每单 {} U", short(v)));
@@ -497,6 +527,10 @@ impl Risk {
             add_max_order: ZERO,
             add_no_raise_avg_cost: false,
             add_cutoff_ms: 0,
+            allow_pre_round: true,
+            pre_round_secs: 0,
+            pre_round_max_order: ZERO,
+            pre_round_allow_add: true,
         }
     }
     pub fn apply(&self, cfg: &mut Config) {
@@ -549,17 +583,34 @@ impl Risk {
         self.effective_chase_for(cfg, vwap, None)
     }
     /// Like `effective_chase`, honoring an optional per-wallet absolute chase override.
+    /// Global `cfg.chase` is a hard ceiling: per-wallet `chase` can only tighten (BUG 04).
     pub fn effective_chase_for(
         &self,
         cfg: &Config,
         vwap: Amount,
         wallet_chase: Option<Amount>,
     ) -> Result<Amount> {
-        let base = wallet_chase.unwrap_or(cfg.chase);
+        let base = wallet_chase.map_or(cfg.chase, |wc| wc.min(cfg.chase));
         if self.max_chase_pct > ZERO {
             Ok(base.min(vwap.cost(self.max_chase_pct)?))
         } else {
             Ok(base)
+        }
+    }
+    /// Effective max price for a wallet; global `effective_max_price(cfg)` is a hard ceiling (BUG 04).
+    pub fn effective_max_price_for(&self, cfg: &Config, rule: Option<&WalletRule>) -> Amount {
+        let global = self.effective_max_price(cfg);
+        rule.and_then(|r| r.max_price)
+            .map_or(global, |wp| wp.min(global))
+    }
+    /// Effective max same-direction add-ons for a wallet; global `max_adds == 0` is a hard kill-switch,
+    /// and per-wallet `max_adds` can never exceed global `max_adds` (BUG 03).
+    pub fn effective_max_adds_for(&self, rule: Option<&WalletRule>) -> u32 {
+        if self.max_adds == 0 {
+            0
+        } else {
+            rule.and_then(|r| r.max_adds)
+                .map_or(self.max_adds, |w| w.min(self.max_adds))
         }
     }
     /// Compares two configured snapshots, ignoring deprecated `capital` in live mode
@@ -622,8 +673,8 @@ impl Risk {
             rule.as_ref(),
         )
     }
-    /// Like `budget_for`, honoring full per-wallet `ratio`, `fixed`, and `max_order` overrides
-    /// while always respecting the global `max_order` and `max_balance_pct` caps.
+    /// Like `budget_for`, honoring full per-wallet `ratio`, `sizing_mode`, `fixed`, and `max_order`
+    /// overrides while always respecting the global `max_order` and `max_balance_pct` caps (BUG 02).
     pub fn budget_for_wallet(
         &self,
         target_cash: Amount,
@@ -639,7 +690,8 @@ impl Risk {
             .map_or(self.max_order, |cap| cap.min(self.max_order));
         let (raw_budget, share_cap, label) = if let Some(ratio) = wallet_ratio {
             let pct = format_pct(ratio);
-            match self.sizing_mode {
+            let mode = rule.and_then(|r| r.sizing_mode).unwrap_or(self.sizing_mode);
+            match mode {
                 SizingMode::TargetCash => (
                     target_cash.cost(ratio)?,
                     None,
@@ -666,7 +718,8 @@ impl Risk {
             (self.fixed, None, format!("固定 {} U", short(self.fixed)))
         } else {
             let pct = format_pct(self.ratio);
-            match self.sizing_mode {
+            let mode = rule.and_then(|r| r.sizing_mode).unwrap_or(self.sizing_mode);
+            match mode {
                 SizingMode::TargetCash => (
                     target_cash.cost(self.ratio)?,
                     None,
@@ -691,13 +744,82 @@ impl Risk {
         }
         Ok((capped, share_cap, label))
     }
-    /// The largest entry these limits can make.
+    /// The largest entry these limits can make (global default, without per-wallet rules).
     pub fn largest(&self) -> Amount {
         if self.ratio > ZERO {
             self.max_order
         } else {
             self.fixed.min(self.max_order)
         }
+    }
+    /// Upper bound on a single order's cash budget for one wallet rule given `available_cash` (BUG 15).
+    pub fn max_order_for_wallet(
+        &self,
+        rule: Option<&WalletRule>,
+        available_cash: Amount,
+    ) -> Amount {
+        let eff_max = rule
+            .and_then(|r| r.max_order)
+            .map_or(self.max_order, |cap| cap.min(self.max_order));
+        let raw = if let Some(ratio) = rule.and_then(|r| r.ratio).filter(|&v| v > ZERO) {
+            let mode = rule.and_then(|r| r.sizing_mode).unwrap_or(self.sizing_mode);
+            match mode {
+                SizingMode::Balance => available_cash.cost(ratio).unwrap_or(eff_max),
+                SizingMode::TargetCash | SizingMode::TargetShares => eff_max,
+            }
+        } else if let Some(fixed) = rule.and_then(|r| r.fixed) {
+            fixed
+        } else if self.ratio > ZERO {
+            let mode = rule.and_then(|r| r.sizing_mode).unwrap_or(self.sizing_mode);
+            match mode {
+                SizingMode::Balance => available_cash.cost(self.ratio).unwrap_or(eff_max),
+                SizingMode::TargetCash | SizingMode::TargetShares => eff_max,
+            }
+        } else {
+            self.fixed
+        };
+        let mut out = raw.min(eff_max);
+        if self.max_balance_pct > ZERO
+            && let Ok(bal_cap) = available_cash.cost(self.max_balance_pct)
+        {
+            out = out.min(bal_cap);
+        }
+        out
+    }
+    /// Lists per-wallet rules whose effective sizing or cap behavior changes when updating from `self` to `new` (BUG 02).
+    pub fn wallet_rule_impacts(
+        &self,
+        new: &Self,
+        rules: &BTreeMap<String, WalletRule>,
+    ) -> Vec<(String, String)> {
+        let mut impacts = Vec::new();
+        for (addr, r) in rules {
+            if r.ratio.is_some() && r.sizing_mode.is_none() && self.sizing_mode != new.sizing_mode {
+                impacts.push((
+                    addr.clone(),
+                    format!(
+                        "该钱包独立比例 {} 继承全局比例口径，将从「{}」变为「{}」",
+                        format_pct(r.ratio.unwrap_or(ZERO)),
+                        self.sizing_mode.cn(),
+                        new.sizing_mode.cn()
+                    ),
+                ));
+            }
+            if r.max_order.is_none()
+                && new.max_order > self.max_order
+                && (r.ratio.is_some() || r.fixed.is_some_and(|f| f > self.max_order))
+            {
+                impacts.push((
+                    addr.clone(),
+                    format!(
+                        "该钱包独立规则受全局单笔上限约束，将从 {} U 放宽到 {} U",
+                        short(self.max_order),
+                        short(new.max_order)
+                    ),
+                ));
+            }
+        }
+        impacts
     }
     /// Why the console may not set these limits, one reason each. Limits that could never
     /// open an entry are refused too: they would look like a working setting.
@@ -825,6 +947,12 @@ impl Risk {
         if self.add_cutoff_ms > 300_000 {
             p.push("同向加仓收盘前禁开时长最多 300000 毫秒（5 分钟）".into());
         }
+        if self.pre_round_secs > 3600 {
+            p.push("盘前开仓窗口最多 3600 秒（1 小时）".into());
+        }
+        if self.pre_round_max_order > most {
+            p.push(format!("盘前单笔上限最多 {MOST} U"));
+        }
         if let Some(c) = self.confirmations {
             if self.copy_mode == CopyMode::Quorum {
                 if !(2..=MOST_CONFIRMATIONS).contains(&c) {
@@ -857,6 +985,11 @@ impl Risk {
             || new.max_adds > self.max_adds
             || (!self.requote_on_zero_fill && new.requote_on_zero_fill)
             || (!self.exact_tick_recovery && new.exact_tick_recovery)
+            || (!self.allow_pre_round && new.allow_pre_round)
+            || (self.pre_round_secs > 0
+                && (new.pre_round_secs == 0 || new.pre_round_secs > self.pre_round_secs))
+            || weaker_cap(self.pre_round_max_order, new.pre_round_max_order)
+            || (!self.pre_round_allow_add && new.pre_round_allow_add)
             || (self.add_min_interval_ms > 0
                 && (new.add_min_interval_ms == 0
                     || new.add_min_interval_ms < self.add_min_interval_ms))
@@ -870,7 +1003,7 @@ impl Risk {
             || new.loss > self.loss
             || (new.ratio > ZERO) != (self.ratio > ZERO)
             || new.ratio > self.ratio
-            || (new.ratio > ZERO && new.sizing_mode != self.sizing_mode)
+            || new.sizing_mode != self.sizing_mode
             || weaker_cap(self.max_balance_pct, new.max_balance_pct)
             || weaker_cap(self.max_chase_pct, new.max_chase_pct)
             || (!self.dynamic_shrink && new.dynamic_shrink)
@@ -1193,6 +1326,64 @@ impl Risk {
                 fmt_c(new.add_cutoff_ms)
             ));
         }
+        if self.allow_pre_round != new.allow_pre_round {
+            lines.push(format!(
+                "盘前开仓（未到开盘时间）：{} → {}",
+                if self.allow_pre_round {
+                    "允许"
+                } else {
+                    "禁止"
+                },
+                if new.allow_pre_round {
+                    "允许"
+                } else {
+                    "禁止"
+                }
+            ));
+        }
+        if self.pre_round_secs != new.pre_round_secs {
+            let fmt_p = |s: u32| {
+                if s == 0 {
+                    "不限（按交易所开盘时间）".to_owned()
+                } else {
+                    format!("开盘前 {s} 秒内")
+                }
+            };
+            lines.push(format!(
+                "盘前开仓窗口：{} → {}",
+                fmt_p(self.pre_round_secs),
+                fmt_p(new.pre_round_secs)
+            ));
+        }
+        if self.pre_round_max_order != new.pre_round_max_order {
+            let fmt_pm = |v: Amount| {
+                if v == ZERO {
+                    "沿用单笔上限".to_owned()
+                } else {
+                    format!("{v} U")
+                }
+            };
+            lines.push(format!(
+                "盘前单笔上限：{} → {}",
+                fmt_pm(self.pre_round_max_order),
+                fmt_pm(new.pre_round_max_order)
+            ));
+        }
+        if self.pre_round_allow_add != new.pre_round_allow_add {
+            lines.push(format!(
+                "盘前允许同向加仓：{} → {}",
+                if self.pre_round_allow_add {
+                    "允许"
+                } else {
+                    "禁止"
+                },
+                if new.pre_round_allow_add {
+                    "允许"
+                } else {
+                    "禁止"
+                }
+            ));
+        }
         if self.max_loss_streak != new.max_loss_streak {
             let fmt_s = |n: u32| {
                 if n == 0 {
@@ -1289,6 +1480,10 @@ pub fn next_start(c: &Connection, cfg: &Config) -> Result<Risk> {
             add_max_order: current.add_max_order,
             add_no_raise_avg_cost: current.add_no_raise_avg_cost,
             add_cutoff_ms: current.add_cutoff_ms,
+            allow_pre_round: current.allow_pre_round,
+            pre_round_secs: current.pre_round_secs,
+            pre_round_max_order: current.pre_round_max_order,
+            pre_round_allow_add: current.pre_round_allow_add,
             // Preserve unchanged strategy overrides when only money limits changed.
             trigger: current.trigger,
             window_ms: current.window_ms,
@@ -1520,6 +1715,18 @@ pub fn set_wallet_rule_checked(
     set_wallet_rule(c, wallet, rule, time)
 }
 
+/// Current monotonic risk/rules configuration version (bumped on every risk or wallet-rule edit).
+pub fn risk_version(c: &Connection) -> Result<u64> {
+    Ok(db::get::<u64>(c, RISK_VERSION)?.unwrap_or(0))
+}
+
+/// Bumps and persists the monotonic risk/rules configuration version (invalidates queued limit-waits).
+pub fn bump_risk_version(c: &Connection) -> Result<u64> {
+    let next = risk_version(c)?.saturating_add(1);
+    db::put(c, RISK_VERSION, &next)?;
+    Ok(next)
+}
+
 /// Sets or clears one wallet's independent risk rule from the console.
 pub fn set_wallet_rule(
     c: &Connection,
@@ -1548,6 +1755,7 @@ pub fn set_wallet_rule(
         }
     };
     db::put(c, WALLET_RULES, &all)?;
+    bump_risk_version(c)?;
     let who = crate::monitor::display_name(c, &addr)?;
     let msg = format!("单钱包风控已更新：{who}（{addr}）\n规则：{desc}");
     db::audit(c, "wallet_rule", json!({"wallet": addr, "desc": desc}))?;
@@ -1707,5 +1915,8 @@ fn put_in_force(c: &Connection, cfg: &Config, new: &Risk, time: i64) -> Result<V
     }
     db::put(c, CAPITAL, &new.capital)?;
     db::put(c, IN_FORCE, new)?;
+    if !lines.is_empty() {
+        bump_risk_version(c)?;
+    }
     Ok(lines)
 }

@@ -260,6 +260,33 @@ pub fn record(
                     && x.dir == leg.dir
             })
             .count();
+        // BUG 24: Canonical wallet-independent key for this exact REST fill leg. If this leg was
+        // previously ingested under `signer` and later `maker` is added to `targets` (so `legs()`
+        // now resolves `maker`), never insert a duplicate `raw` row or double-count `totals`.
+        let canon_occ = entries[..i]
+            .iter()
+            .filter(|x| x.order == leg.order && x.side == leg.side && x.dir == leg.dir)
+            .count();
+        let canon_kv = format!(
+            "rest_leg:{}",
+            keccak(format!(
+                "{tx}:{}:{}:{}:{}:{event}:{canon_occ}",
+                leg.order, m.id, leg.dir, leg.side
+            ))
+        );
+        if let Some(prev_wallet) = db::get::<String>(c, &canon_kv)?
+            && prev_wallet != leg.wallet
+        {
+            if let Some(t) = executed {
+                crate::follow::record_activity_ts(
+                    c,
+                    &format!("last_bet_rest:{}", leg.wallet),
+                    t,
+                    ceiling,
+                )?;
+            }
+            continue;
+        }
         let id = keccak(format!("{key}:{event}:{occurrence}"));
         let payload = serde_json::json!({"row":row,"target":leg});
         if !db::raw(c, "rest", &id, observed, &payload)? {
@@ -281,6 +308,7 @@ pub fn record(
             }
             continue;
         }
+        db::put(c, &canon_kv, &leg.wallet)?;
         add(c, &key, &m.id, leg.qty, Source::Rest, observed + grace)?;
         if let Some(t) = executed {
             crate::follow::record_activity_ts(

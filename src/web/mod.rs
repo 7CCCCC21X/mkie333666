@@ -1044,13 +1044,26 @@ impl App {
                 } else {
                     Some(pf.cash)
                 };
+                let rules = risk::wallet_rules(&tx)?;
+                let impacts = old.wallet_rule_impacts(&change.limits, &rules);
+                for (addr, msg) in &impacts {
+                    let who = crate::monitor::display_name(&tx, addr)?;
+                    notes.push(format!("影响单钱包规则（{who}）：{msg}"));
+                }
+                let unit = rules
+                    .values()
+                    .map(|r| {
+                        change
+                            .limits
+                            .max_order_for_wallet(Some(r), available.unwrap_or(crate::units::ZERO))
+                    })
+                    .fold(change.limits.largest(), Amount::max);
                 if self.live
                     && let Some(cash) = available
                 {
-                    if cash < change.limits.largest() {
+                    if cash < unit {
                         notes.push(format!(
-                            "执行钱包现在有 {cash} U 现金，不够一单 {} U。钱包现金不够一单时不会下单",
-                            change.limits.largest()
+                            "执行钱包现在有 {cash} U 现金，不够一单 {unit} U。钱包现金不够一单时不会下单"
                         ));
                     }
                     if change.limits.loss > cash {
@@ -1073,7 +1086,6 @@ impl App {
                         );
                     }
                 }
-                let unit = change.limits.largest();
                 let cash_losses = available
                     .filter(|_| unit > crate::units::ZERO)
                     .map(|c_amt| (c_amt.0 / unit.0) as u64);
@@ -1081,7 +1093,7 @@ impl App {
                     (unit > crate::units::ZERO).then(|| (change.limits.loss.0 / unit.0) as u64);
                 Some(json!({
                     "changes": lines,
-                    "raises": old.raises_with(&change.limits, &self.cfg, self.live),
+                    "raises": old.raises_with(&change.limits, &self.cfg, self.live) || !impacts.is_empty(),
                     "notes": notes,
                     "preview": {
                         "effective_order": crate::units::short(unit),

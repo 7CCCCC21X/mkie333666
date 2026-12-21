@@ -703,6 +703,7 @@ fn apply_change(
     }
     // The list first: saving the graph names each account's part in its alert context.
     db::put(c, IN_FORCE, &p.list)?;
+    crate::risk::bump_risk_version(c)?;
     p.graph.save(c)?;
     for r in &changed {
         if r.follow && !r.followed {
@@ -807,6 +808,7 @@ pub fn set_muted_checked(
     if after_follow != before_follow {
         db::put(c, IN_FORCE, &after_follow)?;
     }
+    crate::risk::bump_risk_version(c)?;
     // Refresh materialized `context:{a}` labels (followed / watch-only / muted).
     g.save(c)?;
     let lines: Vec<String> = changed

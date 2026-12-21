@@ -127,6 +127,16 @@ pub fn quote_capped(
     Ok(q)
 }
 
+/// Rounds a share quantity down to five significant digits (exact match to `signing::size_step`)
+/// so dynamic-shrink coverage checks match the exact quantized order size sent to the venue (BUG 17).
+pub fn quantize_5sig(qty: Amount) -> Amount {
+    if qty == ZERO {
+        return ZERO;
+    }
+    let step = 10u128.pow(qty.0.max(1).ilog10().saturating_sub(4));
+    Amount(qty.0 / step * step)
+}
+
 /// Normalizes cumulative fill updates for one order hash into exact non-overlapping deltas
 /// and tracks proportional copy shares using floor-of-cumulative arithmetic so repeated or
 /// multi-chunk fills (`30, 30, 80, 100` @ `10%` -> exact `10`) never double-count or drift.
@@ -334,6 +344,28 @@ pub fn terminal_reason_cn(reason: Option<&str>, status: Status, buy: bool) -> St
     }
 }
 
+/// Returns `false` when an intent was voided or blocked locally before any request was sent to
+/// the exchange (`cancel_source == "PREFLIGHT"`, `VOID_BEFORE_SEND`, `PRE_SEND_VOID`,
+/// `NOT_SENT:*`), and `true` when an order actually reached the venue or filled in paper mode
+/// (BUG 30).
+pub fn intent_submitted_to_venue(i: &Intent) -> bool {
+    if i.filled.qty > ZERO {
+        return true;
+    }
+    if i.cancel_source.as_deref() == Some("PREFLIGHT") {
+        return false;
+    }
+    if let Some(tr) = i.terminal_reason.as_deref()
+        && (tr == "VOID_BEFORE_SEND"
+            || tr == "PRE_SEND_VOID"
+            || tr == "NOT_SENT"
+            || tr.starts_with("NOT_SENT:"))
+    {
+        return false;
+    }
+    true
+}
+
 /// Persisted per-market verifiable legacy taker fee-rebate shares by direction (`kv["rebate:{market}"]`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FeeRebateSummary {
@@ -359,6 +391,17 @@ impl Position {
             self.basis
         };
         cost.saturating_sub(self.leg_proceeds)
+    }
+    /// Realized PnL (signed wei) already locked in from partial sells on this open leg:
+    /// `leg_proceeds - (leg_cost - basis)`. Returns 0 when no partial sell has occurred yet.
+    pub fn partial_realized_wei(&self) -> i128 {
+        if self.qty == ZERO || self.leg_proceeds == ZERO || self.leg_cost <= self.basis {
+            return 0;
+        }
+        let sold_cost = self.leg_cost.saturating_sub(self.basis);
+        let proc_i = i128::try_from(self.leg_proceeds.0).unwrap_or(i128::MAX);
+        let cost_i = i128::try_from(sold_cost.0).unwrap_or(i128::MAX);
+        proc_i.saturating_sub(cost_i)
     }
 }
 
@@ -447,6 +490,18 @@ fn read_unredeemed_raw(c: &Connection) -> Result<Amount> {
     Ok(total)
 }
 
+fn read_unredeemed_lots(c: &Connection) -> Result<Vec<Amount>> {
+    if let Some(lots) = db::get::<Vec<Amount>>(c, "unredeemed_lots")? {
+        return Ok(lots.into_iter().filter(|a| *a > ZERO).collect());
+    }
+    let total = read_unredeemed_raw(c)?;
+    if total > ZERO {
+        Ok(vec![total])
+    } else {
+        Ok(Vec::new())
+    }
+}
+
 fn read_baseline(c: &Connection) -> Result<Option<i128>> {
     if let Some(s) = db::get::<String>(c, "live_cash_baseline")?
         && let Ok(v) = s.parse::<i128>()
@@ -461,58 +516,190 @@ fn write_baseline(c: &Connection, baseline: i128) -> Result<()> {
     db::put(c, "live_cash_baseline", &baseline.to_string())
 }
 
-fn write_unredeemed_pending(c: &Connection, pending: Amount) -> Result<()> {
-    c.execute(
-        "DELETE FROM kv WHERE key>'unredeemed:' AND key<'unredeemed;'",
-        [],
-    )?;
-    if pending == ZERO {
-        c.execute("DELETE FROM kv WHERE key='unredeemed_pending'", [])?;
-    } else {
-        db::put(c, "unredeemed_pending", &pending)?;
+fn shift_unredeemed_last_cash(c: &Connection, delta: i128) -> Result<()> {
+    if delta == 0 {
+        return Ok(());
+    }
+    if let Some(prev_s) = db::get::<String>(c, "unredeemed_last_cash")?
+        && let Ok(prev_i) = prev_s.parse::<i128>()
+    {
+        db::put(
+            c,
+            "unredeemed_last_cash",
+            &prev_i.saturating_add(delta).to_string(),
+        )?;
     }
     Ok(())
 }
 
+fn write_unredeemed_lots(c: &Connection, lots: &[Amount]) -> Result<()> {
+    c.execute(
+        "DELETE FROM kv WHERE key>'unredeemed:' AND key<'unredeemed;'",
+        [],
+    )?;
+    let clean: Vec<Amount> = lots.iter().copied().filter(|a| *a > ZERO).collect();
+    let total = clean.iter().try_fold(ZERO, |acc, &a| acc.plus(a))?;
+    if total == ZERO {
+        c.execute(
+            "DELETE FROM kv WHERE key IN ('unredeemed_pending','unredeemed_lots')",
+            [],
+        )?;
+    } else {
+        db::put(c, "unredeemed_pending", &total)?;
+        db::put(c, "unredeemed_lots", &clean)?;
+    }
+    Ok(())
+}
+
+/// Matches a wallet cash increase `gained` ONLY against an exact settled winning payout lot
+/// (or subset of lots within `1e-6 U` rounding dust). Unexplained external USDT deposits that do
+/// not match any settled winning payout lot NEVER shrink `unredeemed_pending` (BUG 13).
+fn match_redemption_lots(lots: &[Amount], gained: Amount) -> (Amount, Vec<Amount>) {
+    const TOL: u128 = 1_000_000_000_000; // 1e-6 USDT
+    if gained == ZERO || lots.is_empty() {
+        return (ZERO, lots.to_vec());
+    }
+    let n = lots.len();
+    if n <= 16 {
+        let mut best_mask = 0usize;
+        let mut best_sum = 0u128;
+        let limit = 1usize << n;
+        for mask in 1..limit {
+            let mut sum = 0u128;
+            let mut overflow = false;
+            for (idx, lot) in lots.iter().enumerate() {
+                if (mask & (1 << idx)) != 0 {
+                    match sum.checked_add(lot.0) {
+                        Some(v) => sum = v,
+                        None => {
+                            overflow = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !overflow && gained.0.abs_diff(sum) <= TOL && sum > best_sum {
+                best_sum = sum;
+                best_mask = mask;
+            }
+        }
+        if best_mask != 0 {
+            let remaining: Vec<Amount> = lots
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, &a)| ((best_mask & (1 << idx)) == 0).then_some(a))
+                .collect();
+            return (Amount(best_sum), remaining);
+        }
+    } else {
+        let total = lots.iter().fold(0u128, |acc, a| acc.saturating_add(a.0));
+        if gained.0.abs_diff(total) <= TOL {
+            return (Amount(total), Vec::new());
+        }
+        if let Some(pos) = lots.iter().position(|a| gained.0.abs_diff(a.0) <= TOL) {
+            let mut remaining = lots.to_vec();
+            let matched = remaining.remove(pos);
+            return (matched, remaining);
+        }
+    }
+    (ZERO, lots.to_vec())
+}
+
+/// Records an explicit external USDT deposit (+) or withdrawal (-) on the live execution wallet
+/// so external transfers adjust `live_cash_baseline` directly and never masquerade as redemptions.
+pub fn record_external_cash_flow(c: &Connection, delta_wei: i128) -> Result<()> {
+    if delta_wei == 0 {
+        return Ok(());
+    }
+    if let Some(base) = read_baseline(c)? {
+        write_baseline(c, base.saturating_add(delta_wei))?;
+    }
+    shift_unredeemed_last_cash(c, delta_wei)?;
+    Ok(())
+}
+
+/// Returns any unexplained cash change (`current_cash - baseline` not matched to settled winning
+/// redemption lots), allowing overview/alerts to separate manual deposits/withdrawals from payouts.
+pub fn unexplained_cash_delta(c: &Connection, current_cash: Amount) -> Result<i128> {
+    let Some(baseline) = read_baseline(c)? else {
+        return Ok(0);
+    };
+    let now_i = i128::try_from(current_cash.0).unwrap_or(i128::MAX);
+    let diff = now_i.saturating_sub(baseline);
+    if diff <= 0 {
+        return Ok(diff);
+    }
+    let lots = read_unredeemed_lots(c)?;
+    let (matched, _) = match_redemption_lots(&lots, Amount(diff as u128));
+    let matched_i = i128::try_from(matched.0).unwrap_or(i128::MAX);
+    Ok(diff.saturating_sub(matched_i))
+}
+
 /// Estimates live winning payouts that have settled on Predict.fun but have not yet arrived
-/// as redeemed USDT in `current_cash`. Automatically nets off any wallet cash gain above
-/// `live_cash_baseline` so return % stays stable across any order of trades and redemptions.
+/// as redeemed USDT in `current_cash`. Only consumes exact settled payout lots so external
+/// deposits never falsely zero out pending redemptions (BUG 13).
 pub fn live_unredeemed(c: &Connection, current_cash: Amount) -> Result<Amount> {
-    let total = read_unredeemed_raw(c)?;
+    let lots = read_unredeemed_lots(c)?;
+    let total = lots.iter().try_fold(ZERO, |acc, &a| acc.plus(a))?;
     if total == ZERO {
         return Ok(ZERO);
     }
     let now_i = i128::try_from(current_cash.0).unwrap_or(i128::MAX);
     let baseline = read_baseline(c)?.unwrap_or(now_i);
     let gained = Amount(now_i.saturating_sub(baseline).max(0) as u128);
-    Ok(total.saturating_sub(gained))
+    let (mut matched, _) = match_redemption_lots(&lots, gained);
+    if matched == ZERO
+        && let Some(prev_s) = db::get::<String>(c, "unredeemed_last_cash")?
+        && let Ok(prev_i) = prev_s.parse::<i128>()
+        && now_i > prev_i
+    {
+        let step_gain = Amount((now_i - prev_i) as u128);
+        let (m2, _) = match_redemption_lots(&lots, step_gain);
+        matched = m2;
+    }
+    Ok(total.saturating_sub(matched))
 }
 
-/// Folds any already-received redemption gains up to `current_cash` into `unredeemed_pending`
-/// and advances `live_cash_baseline` by the exact portion consumed, so neither partial
-/// redemptions nor redemptions arriving before `settle()` ever distort live equity.
+/// Folds verified settled redemption lots into `unredeemed_pending` and advances `live_cash_baseline`
+/// by the exact matched redemption portion, preserving pending redemptions across external deposits.
 pub fn reconcile_unredeemed(
     c: &Connection,
     current_cash: Amount,
     has_open_positions: bool,
 ) -> Result<()> {
     let now_i = i128::try_from(current_cash.0).unwrap_or(i128::MAX);
-    let total = read_unredeemed_raw(c)?;
-    if total > ZERO {
+    let lots = read_unredeemed_lots(c)?;
+    if !lots.is_empty() {
         let baseline = read_baseline(c)?.unwrap_or(now_i);
         let gained = Amount(now_i.saturating_sub(baseline).max(0) as u128);
-        let consumed = gained.min(total);
-        let rem = total.saturating_sub(consumed);
-        let next_base = if rem == ZERO && !has_open_positions {
-            now_i
-        } else {
-            baseline.saturating_add(i128::try_from(consumed.0).unwrap_or(i128::MAX))
-        };
-        write_unredeemed_pending(c, rem)?;
-        write_baseline(c, next_base)?;
+        let (mut matched, mut remaining) = match_redemption_lots(&lots, gained);
+        let mut exact_cum = matched > ZERO;
+        if matched == ZERO
+            && let Some(prev_s) = db::get::<String>(c, "unredeemed_last_cash")?
+            && let Ok(prev_i) = prev_s.parse::<i128>()
+            && now_i > prev_i
+        {
+            let step_gain = Amount((now_i - prev_i) as u128);
+            let (m2, r2) = match_redemption_lots(&lots, step_gain);
+            if m2 > ZERO {
+                matched = m2;
+                remaining = r2;
+                exact_cum = false;
+            }
+        }
+        if matched > ZERO {
+            let next_base = if remaining.is_empty() && !has_open_positions && exact_cum {
+                now_i
+            } else {
+                baseline.saturating_add(i128::try_from(matched.0).unwrap_or(i128::MAX))
+            };
+            write_unredeemed_lots(c, &remaining)?;
+            write_baseline(c, next_base)?;
+        }
     } else if !has_open_positions {
         write_baseline(c, now_i)?;
     }
+    db::put(c, "unredeemed_last_cash", &now_i.to_string())?;
     Ok(())
 }
 
@@ -1645,6 +1832,9 @@ pub fn reconcile(
                         pre_i
                     };
                     write_baseline(c, base_before.saturating_sub(cash_i))?;
+                    if !already_in_wallet {
+                        shift_unredeemed_last_cash(c, -cash_i)?;
+                    }
                 } else {
                     portfolio.cash = portfolio.cash.minus(total_cash)?;
                 }
@@ -1704,6 +1894,9 @@ pub fn reconcile(
                     let net_i = i128::try_from(net.0).unwrap_or(i128::MAX);
                     let base_before = read_baseline(c)?.unwrap_or(pre_i);
                     write_baseline(c, base_before.saturating_add(net_i))?;
+                    if !already_in_wallet {
+                        shift_unredeemed_last_cash(c, net_i)?;
+                    }
                 }
             }
         }
@@ -1720,8 +1913,10 @@ pub fn reconcile(
         if let Some(pos) = portfolio.positions.get_mut(pk)
             && pos.qty == ZERO
         {
-            if pos.leg_cost > ZERO {
+            let rec_key = format!("risk_rec:{pk}:{}", pos.opens);
+            if pos.leg_cost > ZERO && !db::flag(c, &rec_key)? {
                 closed_round = Some((pos.leader.clone(), pos.leg_cost, pos.leg_proceeds));
+                db::put(c, &rec_key, &true)?;
                 pos.leg_cost = ZERO;
                 pos.leg_proceeds = ZERO;
             }
@@ -1803,21 +1998,19 @@ pub fn reconcile(
     Ok(delta)
 }
 
-/// Verifies and attributes a same-block legacy taker fee rebate (shares transferred back by the
-/// venue alongside a legacy CTF BUY match, e.g. 10% of the recorded share fee) to the strategy
-/// position, strictly refusing unverified, pre-existing, post-sell, multi-wallet ambiguous, or
-/// later-block manual shares.
+/// Verifies and attributes a STRICT same-block legacy taker fee rebate (shares transferred back
+/// atomically in the exact same block as a legacy CTF BUY match) to the strategy position,
+/// strictly refusing unverified, pre-existing, post-sell, multi-wallet ambiguous, or later-block
+/// manual share transfers (BUG 01).
 ///
 /// Safety invariants:
 /// 1. Only runs when the market has no pending/unknown orders, exactly ONE open strategy position
-///    holds `(market, dir)`, `!pos.sold`, `pos.buy_proof_height > 0`, and `snapshot_height >= pos.buy_proof_height`.
-/// 2. Runs at most once per `pos.buy_proof_height` (`pos.rebate_checked_height < pos.buy_proof_height`):
-///    subsequent SELLs, failed polls, or later-block manual buys never re-open this window.
-/// 3. Subtracts `pos.pre_buy_shares` (captured before BUY submission) so pre-existing manual shares
-///    on the execution wallet are never absorbed into strategy `qty` or sold by the bot.
-/// 4. Strictly bounded by `pos.buy_fee_shares - pos.rebate_shares` (zero for Predict v2 buys or
-///    zero-fee buys): any surplus exceeding the recorded legacy share fee is rejected and audited
-///    as `extra_shares_unattributed` without touching `pos.qty`.
+///    holds `(market, dir)`, `!pos.sold`, `pos.buy_proof_height > 0`, and `snapshot_height == pos.buy_proof_height`.
+/// 2. Any snapshot at `snapshot_height > pos.buy_proof_height` NEVER absorbs surplus into `pos.qty`
+///    (a later-block balance increase could be a user manual transfer/buy!); instead it closes the
+///    rebate window and records any surplus as `unattributed_shares` (excluded from auto-sell).
+/// 3. Runs at most once per `pos.buy_proof_height` (`pos.rebate_checked_height < pos.buy_proof_height`).
+/// 4. Subtracts `pos.pre_buy_shares` and bounds by `pos.buy_fee_shares - pos.rebate_shares`.
 pub fn reconcile_fee_rebate_in(
     c: &Connection,
     p: &mut Portfolio,
@@ -1836,10 +2029,6 @@ pub fn reconcile_fee_rebate_in(
         .filter(|(k, pos)| pos_market(k) == market && pos.dir == dir && pos.qty >= MIN_SHARES)
         .map(|(k, _)| k.clone())
         .collect();
-    // P0 safety: when multiple independent wallets simultaneously hold the same `(market, dir)`,
-    // on-chain balance is aggregated across wallets. Permanently close the rebate window on all
-    // overlapping positions so an earlier exit by one wallet can never expose the remaining
-    // wallet to cross-attributing the exited wallet's rebate or manual shares.
     if matching_keys.len() > 1 {
         let mut changed = false;
         for k in &matching_keys {
@@ -1880,11 +2069,32 @@ pub fn reconcile_fee_rebate_in(
         p.save(c)?;
         return Ok(ZERO);
     }
-    if max_rebate == ZERO || extra > max_rebate {
+    // BUG 01 P0 guard: Predict fee rebates settle atomically in `buy_height`. A later-block
+    // snapshot (`snapshot_height > buy_height`) could reflect a user manual transfer/buy in
+    // block `buy_height + 1..snapshot_height` and MUST NEVER be absorbed into strategy `qty`!
+    let later_block = snapshot_height > buy_height;
+    if later_block || max_rebate == ZERO || extra > max_rebate {
         let ledger_qty = pos.qty;
         let pre_buy = pos.pre_buy_shares;
         pos.rebate_checked_height = buy_height;
         p.save(c)?;
+        db::put(
+            c,
+            &format!("unattributed_shares:{market}:{dir}"),
+            &json!({
+                "market": market,
+                "position_key": pk,
+                "dir": dir,
+                "extra": extra,
+                "ledger": ledger_qty,
+                "pre_buy_shares": pre_buy,
+                "actual": actual,
+                "buy_height": buy_height,
+                "snapshot_height": snapshot_height,
+                "reason": if later_block { "later_block_snapshot" } else { "exceeds_fee_cap" },
+                "time_ms": time,
+            }),
+        )?;
         db::audit(
             c,
             "extra_shares_unattributed",
@@ -1897,7 +2107,9 @@ pub fn reconcile_fee_rebate_in(
                 "actual": actual,
                 "extra": extra,
                 "max_rebate": max_rebate,
+                "buy_height": buy_height,
                 "height": snapshot_height,
+                "later_block": later_block,
             }),
         )?;
         return Ok(ZERO);
@@ -1994,9 +2206,13 @@ pub fn settle(
                 let paid = if pos.dir == winner { pos.qty } else { ZERO };
                 let basis = pos.basis;
                 let leader = pos.leader.clone();
+                let opens = pos.opens;
+                let rec_key = format!("risk_rec:{pk}:{opens}");
+                let already_recorded = db::flag(c, &rec_key)?;
                 let (round_cost, round_proceeds) = if pos.leg_cost > ZERO {
                     (pos.leg_cost, pos.leg_proceeds)
                 } else if pos.sold
+                    && pos.qty > ZERO
                     && let Some((rcost, rproc)) =
                         reconstruct_leg_totals(c, &m.id, &leader, pos.dir)?
                 {
@@ -2019,7 +2235,8 @@ pub fn settle(
                 pos.buy_order_hashes.clear();
                 total_basis = total_basis.plus(basis)?;
                 total_paid = total_paid.plus(paid)?;
-                if round_cost > ZERO {
+                if round_cost > ZERO && !already_recorded {
+                    db::put(c, &rec_key, &true)?;
                     settled_outcomes.push((leader, round_cost, round_credit));
                 }
             }
@@ -2033,18 +2250,39 @@ pub fn settle(
                 live_cash(c)?.unwrap_or(p.cash)
             };
             let now_i = i128::try_from(now_cash.0).unwrap_or(i128::MAX);
-            let total = read_unredeemed_raw(c)?.plus(total_paid)?;
+            let mut lots = read_unredeemed_lots(c)?;
+            if total_paid > ZERO {
+                lots.push(total_paid);
+            }
             let baseline = read_baseline(c)?.unwrap_or(now_i);
             let gained = Amount(now_i.saturating_sub(baseline).max(0) as u128);
-            let consumed = gained.min(total);
-            let rem = total.saturating_sub(consumed);
-            let next_base = if rem == ZERO && !has_other_open {
+            let (mut matched, mut remaining) = match_redemption_lots(&lots, gained);
+            let mut exact_cum = matched > ZERO;
+            if matched == ZERO
+                && let Some(prev_s) = db::get::<String>(c, "unredeemed_last_cash")?
+                && let Ok(prev_i) = prev_s.parse::<i128>()
+                && now_i > prev_i
+            {
+                let step_gain = Amount((now_i - prev_i) as u128);
+                let (m2, r2) = match_redemption_lots(&lots, step_gain);
+                if m2 > ZERO {
+                    matched = m2;
+                    remaining = r2;
+                    exact_cum = false;
+                }
+            }
+            let next_base = if remaining.is_empty() && !has_other_open && exact_cum {
+                now_i
+            } else if matched > ZERO {
+                baseline.saturating_add(i128::try_from(matched.0).unwrap_or(i128::MAX))
+            } else if lots.is_empty() && !has_other_open {
                 now_i
             } else {
-                baseline.saturating_add(i128::try_from(consumed.0).unwrap_or(i128::MAX))
+                baseline
             };
-            write_unredeemed_pending(c, rem)?;
+            write_unredeemed_lots(c, &remaining)?;
             write_baseline(c, next_base)?;
+            db::put(c, "unredeemed_last_cash", &now_i.to_string())?;
         } else {
             p.realize(total_basis, total_paid)?;
         }

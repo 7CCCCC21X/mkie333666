@@ -321,11 +321,26 @@ dialog p { color: var(--ink-2); margin: 10px 0 18px; }
 .dialog-actions .danger-confirm { background: var(--critical); border-color: var(--critical); color: #ffffff; }
 
 @media (max-width: 640px) {
-  .top { padding: 10px 12px; }
-  main { padding: 12px 12px 32px; }
+  html, body { overflow-x: clip; max-width: 100%; }
+  .top { padding: 10px 12px; gap: 8px 10px; }
+  .pills, .actions, .meta { max-width: 100%; min-width: 0; }
+  main { padding: 12px 12px 32px; max-width: 100%; overflow-x: clip; }
+  .tab, .card, .tile, .grid2, .stack, .chart-wrap { min-width: 0; max-width: 100%; }
   .tabs { padding: 12px 12px 0; }
   .banner { margin: 12px 12px 0; }
+  .kpis { grid-template-columns: minmax(0, 1fr); gap: 10px; }
   .tile .value { font-size: 24px; }
+  .kv { grid-template-columns: minmax(0, 1fr); gap: 2px 0; }
+  .kv dt { margin-top: 6px; font-size: 12px; }
+  .kv dt:first-child { margin-top: 0; }
+  .bar-row { grid-template-columns: minmax(72px, 38%) minmax(0, 1fr); gap: 6px; }
+  .filters { gap: 8px 10px; }
+  .filters label { max-width: 100%; flex-wrap: wrap; }
+  .filters input, .filters select { max-width: 100%; min-width: 0; }
+  .scroll { max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  td.wrap { min-width: 140px; }
+  .equity-svg { max-width: 100%; overflow: hidden; }
+  .chip { white-space: normal; max-width: 100%; }
 }
 @media (forced-colors: active) {
   .bar, .meter-fill { background: CanvasText; }
@@ -341,18 +356,25 @@ h3 { font-size: 13px; margin: 6px 0 0; font-weight: 600; color: var(--ink-2); }
 .howto p { margin: 0; }
 
 /* Money limits form */
-.limits-form { display: grid; gap: 10px; border-top: 1px solid var(--grid); padding-top: 12px; }
+.limits-form { display: grid; gap: 10px; border-top: 1px solid var(--grid); padding-top: 12px; min-width: 0; }
 .limits-form p { margin: 0; }
-.field-row { display: grid; grid-template-columns: 7.5em minmax(0, 1fr); align-items: center; gap: 2px 12px; }
+.field-row { display: grid; grid-template-columns: 7.5em minmax(0, 1fr); align-items: center; gap: 2px 12px; min-width: 0; }
 .field-row > label { color: var(--ink-2); }
-.field { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
-.field input, .field select { width: 12em; max-width: 100%; }
-.field .unit { color: var(--ink-2); font-size: 13px; }
-.field-row .hint { grid-column: 2; color: var(--ink-2); font-size: 12px; }
+.field { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
+.field input, .field select { width: 12em; max-width: 100%; min-width: 0; }
+.field .unit { color: var(--ink-2); font-size: 13px; flex: none; }
+.field-row .hint { grid-column: 2; color: var(--ink-2); font-size: 12px; overflow-wrap: anywhere; }
 .field-row input[aria-invalid="true"] { border-color: var(--critical); }
 .form-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 .kv .was { color: var(--ink-2); font-size: 12px; margin-left: 6px; }
 #confirm-text { white-space: pre-line; }
+
+@media (max-width: 640px) {
+  .field-row { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+  .field-row .hint { grid-column: 1; }
+  .field { width: 100%; }
+  .field input, .field select { width: 100%; flex: 1 1 auto; }
+}
 
 /* Follow list and import */
 button.mini { padding: 2px 10px; font-size: 12px; border-radius: 6px; }
@@ -380,6 +402,7 @@ button.mini { padding: 2px 10px; font-size: 12px; border-radius: 6px; }
   border: 1px solid var(--warning);
   background: color-mix(in srgb, var(--warning) 10%, transparent);
   font-size: 13px;
+  overflow-wrap: anywhere;
 }
 .cap-grid { grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); }
 .locks-panel { margin-top: 10px; border-top: 1px solid var(--grid); padding-top: 8px; }
@@ -390,5 +413,5 @@ button.mini { padding: 2px 10px; font-size: 12px; border-radius: 6px; }
 #decision-dialog .diag-section { margin: 10px 0; }
 #decision-dialog h3 { margin: 10px 0 6px; font-size: 13px; color: var(--ink-2); }
 @media (max-width: 768px) {
-  .cap-grid { grid-template-columns: 1fr; }
+  .cap-grid { grid-template-columns: minmax(0, 1fr); }
 }

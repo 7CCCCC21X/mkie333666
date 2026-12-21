@@ -167,7 +167,7 @@
               <span class="field"><select id="f-mode">
                 <option value="fixed">每单固定金额</option>
                 <option value="target_cash">按目标买入金额比例</option>
-                <option value="target_shares">按目标成交份额比例</option>
+                <option value="target_shares">按目标成交份额比例（FOK 按预算报价）</option>
                 <option value="balance">按自身可用余额比例</option>
               </select></span>
             </div>
@@ -178,7 +178,7 @@
             <div class="field-row" id="row-ratio" hidden>
               <label for="f-ratio">比例</label>
               <span class="field"><input id="f-ratio" inputmode="decimal" spellcheck="false" aria-describedby="h-ratio"></span>
-              <span class="hint" id="h-ratio">例如 0.1（10%）：目标金额/目标份额/可用余额 × 比例，且不超过单笔上限</span>
+              <span class="hint" id="h-ratio">例如 0.1（10%）：按目标金额/目标份额/可用余额计算预算，且不超过单笔上限（份额模式按可见盘口计算资金上限，实盘 FOK 成交价更优时可能成交更多份额，金额绝不超限）</span>
             </div>
             <div class="field-row">
               <label for="f-max-order">单笔上限</label>
@@ -241,7 +241,7 @@
             <div class="field-row">
               <label for="f-max-adds">同地址同向加仓上限</label>
               <span class="field"><input id="f-max-adds" inputmode="numeric" spellcheck="false" aria-describedby="h-max-adds"><span class="unit">次</span></span>
-              <span class="hint" id="h-max-adds">0 为禁止加仓（默认）；填 1–10 允许同一钱包同方向新订单按风控上限追加买入（同一拆单哈希自动去重）</span>
+              <span class="hint" id="h-max-adds">0 为全局总开关关闭（同时禁用所有单钱包加仓）；填 1–10 允许同方向新订单按风控上限追加买入（同一拆单哈希自动去重）</span>
             </div>
             <div class="field-row" id="row-add-min-interval" hidden>
               <label for="f-add-min-interval">加仓最小间隔</label>
@@ -255,12 +255,31 @@
             </div>
             <div class="field-row" id="row-add-no-raise" hidden>
               <label for="f-add-no-raise">加仓不抬高持仓均价</label>
-              <span class="field"><select id="f-add-no-raise"><option value="off">关闭</option><option value="on">开启（新买价不得高于当前持仓均价）</option></select></span>
+              <span class="field"><select id="f-add-no-raise"><option value="off">关闭</option><option value="on">开启（下单限价自动锁死在不抬高含费均价的档位）</option></select></span>
             </div>
             <div class="field-row" id="row-add-cutoff" hidden>
               <label for="f-add-cutoff">收盘前禁止加仓</label>
               <span class="field"><input id="f-add-cutoff" inputmode="numeric" spellcheck="false"><span class="unit">秒</span></span>
               <span class="hint">0 为沿用收盘前停开设置；填更大秒数可更早停止加仓（最大 300 秒）</span>
+            </div>
+            <div class="field-row">
+              <label for="f-allow-pre-round">盘前开仓（开盘前买入）</label>
+              <span class="field"><select id="f-allow-pre-round"><option value="on">允许（兼容交易所盘前成交）</option><option value="off">禁止（仅正式开盘后才新开仓，不影响跟卖）</option></select></span>
+              <span class="hint">控制未到市场正式开始时间（start）前是否允许跟随开仓</span>
+            </div>
+            <div class="field-row" id="row-pre-round-secs">
+              <label for="f-pre-round-secs">盘前开仓窗口</label>
+              <span class="field"><input id="f-pre-round-secs" inputmode="numeric" spellcheck="false"><span class="unit">秒</span></span>
+              <span class="hint">0 为不限；例如填 60 表示仅允许在正式开盘前 60 秒内盘前开仓</span>
+            </div>
+            <div class="field-row" id="row-pre-round-max-order">
+              <label for="f-pre-round-max-order">盘前单笔上限</label>
+              <span class="field"><input id="f-pre-round-max-order" inputmode="decimal" spellcheck="false"><span class="unit">U</span></span>
+              <span class="hint">0 为沿用全局单笔上限；填正数可限制盘前试探仓位大小</span>
+            </div>
+            <div class="field-row" id="row-pre-round-allow-add">
+              <label for="f-pre-round-allow-add">盘前允许同向加仓</label>
+              <span class="field"><select id="f-pre-round-allow-add"><option value="on">允许（受全局加仓设置约束）</option><option value="off">禁止（盘前最多开 1 笔）</option></select></span>
             </div>
             <div class="field-row">
               <label for="f-trigger-mode">触发模式</label>
@@ -547,6 +566,15 @@
       <span class="field"><input id="wr-ratio" inputmode="decimal" spellcheck="false" placeholder="如 0.1 表示 10%（与固定金额二选一）"></span>
     </div>
     <div class="field-row">
+      <label for="wr-sizing-mode">比例计算口径</label>
+      <span class="field"><select id="wr-sizing-mode">
+        <option value="">沿用全局比例口径</option>
+        <option value="target_cash">按目标买入金额比例</option>
+        <option value="target_shares">按目标成交份额比例（FOK 按预算报价）</option>
+        <option value="balance">按自身可用余额比例</option>
+      </select></span>
+    </div>
+    <div class="field-row">
       <label for="wr-fixed">每单固定金额</label>
       <span class="field"><input id="wr-fixed" inputmode="decimal" spellcheck="false" placeholder="留空沿用全局（与比例二选一）"><span class="unit">U</span></span>
     </div>
@@ -560,11 +588,11 @@
     </div>
     <div class="field-row">
       <label for="wr-chase">允许追价</label>
-      <span class="field"><input id="wr-chase" inputmode="decimal" spellcheck="false" placeholder="留空沿用全局，如 0.01"></span>
+      <span class="field"><input id="wr-chase" inputmode="decimal" spellcheck="false" placeholder="留空沿用全局，仅可收紧（≤ 全局追价）"></span>
     </div>
     <div class="field-row">
       <label for="wr-max-price">最高买价</label>
-      <span class="field"><input id="wr-max-price" inputmode="decimal" spellcheck="false" placeholder="留空沿用全局"></span>
+      <span class="field"><input id="wr-max-price" inputmode="decimal" spellcheck="false" placeholder="留空沿用全局，仅可收紧（≤ 全局最高买价）"></span>
     </div>
     <div class="field-row">
       <label for="wr-daily-loss">单钱包日亏损上限</label>
@@ -596,7 +624,7 @@
     </div>
     <div class="field-row">
       <label for="wr-max-adds">同向加仓上限</label>
-      <span class="field"><input id="wr-max-adds" inputmode="numeric" spellcheck="false" placeholder="留空沿用全局，0 禁止，最多 10"><span class="unit">次</span></span>
+      <span class="field"><input id="wr-max-adds" inputmode="numeric" spellcheck="false" placeholder="留空沿用全局，仅可收紧（全局为 0 时禁用）"><span class="unit">次</span></span>
     </div>
     <p id="rule-error" class="error" role="alert" hidden></p>
     <div class="dialog-actions">

@@ -567,8 +567,8 @@ impl Network {
         let observed = now();
         ensure!(b.time <= observed + CLOCK_SKEW_MS, "未来盘口");
         if self.cache.write().await.book(id, b.clone()) {
-            // Fast path: single relaxed atomic load when no signal is waiting on limit pullback.
-            if self.engine.has_waits_for(id)
+            // Fast path: single relaxed atomic load when no signal or queued exit is waiting.
+            if (self.engine.has_waits_for(id) || self.engine.has_pending_exits_for(id))
                 && let Some(market) = self.cache.read().await.markets.get(id).cloned()
             {
                 let engine = std::sync::Arc::clone(&self.engine);
@@ -578,8 +578,9 @@ impl Network {
                     .urgent(move |c| engine.on_book_update(c, &market, &book_now, now()))
                     .await
                 {
-                    eprintln!("市场 {id} 限价回落触发检查失败：{e:#}");
+                    eprintln!("市场 {id} 限价回落/排队退出触发检查失败：{e:#}");
                     self.engine.mark_waits_dirty();
+                    self.engine.mark_exits_dirty();
                 }
             } else if self.engine.has_shadow_requotes_for(id)
                 && let Some(market) = self.cache.read().await.markets.get(id).cloned()
@@ -606,7 +607,9 @@ impl Network {
     /// Records a book-clear tombstone timestamp in `kv["book_gaps:{market}"]` whenever live
     /// book state is cleared (crossed/malformed frame or WS disconnect) so counterfactual
     /// replay treats that interval as book-unavailable without polluting `books` (A6).
+    /// Also bumps `engine.net_epoch` so pre-disconnect limit waits cancel immediately (BUG 05).
     async fn archive_book_tombstone(&self, id: &str) {
+        self.engine.bump_net_epoch();
         let t = now();
         if self.archive.push_gap((id.to_owned(), t)) >= ARCHIVE_BACKLOG {
             let _ = self.flush_books().await;

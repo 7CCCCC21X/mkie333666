@@ -610,6 +610,14 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
             s.push_str("，零成交模拟重报开");
         }
     }
+    if !risk.allow_pre_round {
+        s.push_str("，盘前开仓关闭");
+    } else if risk.pre_round_secs > 0
+        || risk.pre_round_max_order > ZERO
+        || !risk.pre_round_allow_add
+    {
+        s.push_str("，盘前开仓有限制");
+    }
     s.push('\n');
     let streaks = crate::risk::StreakState::load(c, t)?;
     let cooling: Vec<String> = streaks
@@ -649,7 +657,9 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
         writeln!(s, "连亏保护：{}", parts.join("；"))?;
     }
     // The part of Portfolio::can_open that does not depend on the market or the signal.
-    let room = cfg.loss.saturating_sub(pf.loss.plus(basis)?);
+    let room = cfg
+        .loss
+        .saturating_sub(pf.loss.plus(basis)?.plus(pending_hold)?);
     if pf.loss >= cfg.loss {
         blocked.push("今日亏损已达上限".into());
         p.push(format!(
@@ -1360,7 +1370,7 @@ pub fn orders(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Str
 pub fn balance_page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<String> {
     let live = db::flag(c, "live")?;
     let perf = review::overview_summary(c, cfg, w, t)?;
-    let cap = report::capital_breakdown(c, cfg, t, Some(&perf))?;
+    let cap = report::capital_breakdown_for(c, cfg, Some(w), t, Some(&perf))?;
     let val = |k: &str| {
         cap[k]
             .as_str()
@@ -1397,6 +1407,16 @@ pub fn balance_page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Resu
     if unred != "0" {
         writeln!(s, "待兑付赢单：约 {unred} U")?;
     }
+    if let Some(delta) = cap["unexplained_cash_delta"].as_str()
+        && delta != "0"
+    {
+        writeln!(s, "未归因余额变动（非赢单兑付）：{delta} U")?;
+    }
+    if let Some(unattr) = cap["unattributed_shares_count"].as_i64()
+        && unattr > 0
+    {
+        writeln!(s, "未归因链上多余份额：{unattr} 个持仓（不计入策略仓位）")?;
+    }
     match cap["unrealized_pnl"].as_str() {
         Some(u) => {
             let stale = if cap["unrealized_stale"].as_bool() == Some(true) {
@@ -1413,6 +1433,11 @@ pub fn balance_page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Resu
             writeln!(s, "未实现盈亏：—（{note}）")?;
         }
     }
+    if let Some(partial) = cap["partial_realized_pnl"].as_str()
+        && partial != "0"
+    {
+        writeln!(s, "其中部分平仓已实现：{partial} U")?;
+    }
     if let Some(today_pnl) = cap["realized_pnl_today"].as_str() {
         writeln!(s, "今日已实现盈亏：{today_pnl} U")?;
     }
@@ -1421,12 +1446,24 @@ pub fn balance_page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Resu
     }
     writeln!(
         s,
-        "今日亏损额度：已用 {} / {} U（剩余 {} U）",
-        val("daily_loss_used"),
+        "今日风险额度：已占 {} / {} U（已实现亏损 {} + 持仓成本 {} + 在途预占 {}，剩余 {} U）",
+        val("daily_risk_used"),
         val("daily_loss_cap"),
+        val("daily_loss_realized"),
+        val("open_position_cost"),
+        hold_str,
         val("daily_loss_room")
     )?;
-    writeln!(s, "下一单最高可执行：{} U", val("next_executable_buy"))?;
+    let next_max = val("next_executable_buy");
+    let next_global = val("global_next_executable_buy");
+    if next_max != next_global {
+        writeln!(
+            s,
+            "下一单最高可执行：{next_max} U（全局默认 {next_global} U，含单钱包规则）"
+        )?;
+    } else {
+        writeln!(s, "下一单最高可执行：{next_max} U")?;
+    }
     if let Some(warns) = cap["risk_warnings"].as_array()
         && !warns.is_empty()
     {
@@ -1533,14 +1570,16 @@ pub fn risk_page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<
     let live = db::flag(c, "live")?;
     let risk = Risk::load(c, cfg)?;
     let eff = Risk::config(c, cfg)?;
-    let cap = report::capital_breakdown(c, cfg, t, None)?;
+    let cap = report::capital_breakdown_for(c, cfg, Some(w), t, None)?;
     let names = Names::new(&Graph::load(c, w)?);
     let streaks = crate::risk::StreakState::load(c, t)?;
     let mut s = String::from("当前风控与策略开关\n");
     let mode_desc = if risk.ratio > ZERO {
         let basis = match risk.sizing_mode {
             crate::risk::SizingMode::TargetCash => "目标买入额",
-            crate::risk::SizingMode::TargetShares => "目标买入份额",
+            crate::risk::SizingMode::TargetShares => {
+                "目标买入份额（按盘口预算；撮合改善时份额可能略高）"
+            }
             crate::risk::SizingMode::Balance => "可用余额",
         };
         format!(
@@ -1583,6 +1622,37 @@ pub fn risk_page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<
         price(eff.chase),
         price(eff.max_price),
         eff.cutoff / 1000
+    )?;
+    writeln!(
+        s,
+        "盘前开仓：{}",
+        if !risk.allow_pre_round {
+            "关闭（禁止盘前买入）".to_owned()
+        } else if risk.pre_round_secs > 0
+            || risk.pre_round_max_order > ZERO
+            || !risk.pre_round_allow_add
+        {
+            format!(
+                "开启（最早提前 {}，盘前上限 {}，盘前加仓 {}）",
+                if risk.pre_round_secs > 0 {
+                    format!("{} 秒", risk.pre_round_secs)
+                } else {
+                    "不限".to_owned()
+                },
+                if risk.pre_round_max_order > ZERO {
+                    format!("{} U", short(risk.pre_round_max_order))
+                } else {
+                    "沿用单笔".to_owned()
+                },
+                if risk.pre_round_allow_add {
+                    "允许"
+                } else {
+                    "禁止"
+                }
+            )
+        } else {
+            "开启（不限制）".to_owned()
+        }
     )?;
     writeln!(s, "\n【执行与实验开关（默认关闭）】")?;
     writeln!(

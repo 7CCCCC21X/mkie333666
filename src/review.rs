@@ -2542,8 +2542,14 @@ pub fn missed_page(
                     let day_refs: Vec<&Round> =
                         day_rounds.iter().filter(|r| r.day() == Some(day)).collect();
                     let by_m = summarize_missed_by_market(&missed_buys, &day_refs);
-                    let (buckets, _) =
-                        compute_missed_buckets_and_diags(c, from, to, &missed_buys, &by_m)?;
+                    let (buckets, _) = compute_missed_buckets_and_diags(
+                        c,
+                        from,
+                        to,
+                        &missed_buys,
+                        &by_m,
+                        &day_refs,
+                    )?;
                     if !by_m.is_empty() {
                         write!(
                             s,
@@ -3628,8 +3634,14 @@ pub fn view(
     let missed_buys = missed(c, cfg, day, day_from, day_to)?;
     let day_refs = of(day).collect::<Vec<_>>();
     let by_market_rows = summarize_missed_by_market(&missed_buys, &day_refs);
-    let (missed_buckets, granular_reasons) =
-        compute_missed_buckets_and_diags(c, day_from, day_to, &missed_buys, &by_market_rows)?;
+    let (missed_buckets, granular_reasons) = compute_missed_buckets_and_diags(
+        c,
+        day_from,
+        day_to,
+        &missed_buys,
+        &by_market_rows,
+        &day_refs,
+    )?;
     let missed_by_market: Vec<Value> = by_market_rows
         .into_iter()
         .take(30)
@@ -3779,31 +3791,82 @@ type GranularReasonRow = (String, String, usize);
 
 /// Computes the 4-bucket missed summary + granular cause-code breakdown from `kv["diag:{id}"]`
 /// and `decisions` for a Beijing day window.
+///
+/// BUG 28: `first_missed_then_filled` counts a market ONLY when at least one `(market, wallet)` had
+/// a genuine non-addon missed BUY strictly BEFORE that same `(market, wallet)`'s earliest filled
+/// BUY (`earliest_miss_ms < earliest_fill_ms`), never misclassifying post-fill add-on blocks or
+/// second-wallet deduplication blocks as "missed first then filled".
 fn compute_missed_buckets_and_diags(
     c: &Connection,
     from: i64,
     to: i64,
     missed_buys: &[Missed],
     by_market: &[MarketMissSummary],
+    day_rounds: &[&Round],
 ) -> Result<(MissedSummaryBuckets, Vec<GranularReasonRow>)> {
     let mut b = MissedSummaryBuckets::default();
-    for m in by_market {
-        if m.missed_total > 0 {
-            if m.filled_rounds == 0 {
-                b.fully_missed_markets += 1;
-            } else {
-                b.first_missed_then_filled += 1;
-            }
-        }
-    }
     for x in missed_buys {
         if x.kind == "order" {
             b.ordered_zero_fill += x.count;
         }
     }
+    let mut first_fill_by_mw: HashMap<(String, String), i64> = HashMap::new();
+    {
+        let mut fq = c.prepare_cached(
+            "SELECT d.market, d.wallet, MIN(d.observed_ms)
+             FROM decisions d
+             JOIN intents i ON i.hash = d.intent
+             WHERE d.side = 'BUY' AND d.observed_ms >= ?1 AND d.observed_ms < ?2
+               AND i.status IN ('FILLED', 'PARTIAL_CANCELLED')
+             GROUP BY d.market, d.wallet",
+        )?;
+        let mut frows = fq.query([from, to])?;
+        while let Some(r) = frows.next()? {
+            let mkt: String = r.get(0)?;
+            let wal: String = r.get(1)?;
+            let ms: i64 = r.get(2)?;
+            first_fill_by_mw
+                .entry((mkt, wal))
+                .and_modify(|cur| *cur = (*cur).min(ms))
+                .or_insert(ms);
+        }
+    }
+    for r in day_rounds {
+        if r.buys > 0
+            && let Some(ms) = r.first_ms
+        {
+            first_fill_by_mw
+                .entry((r.market.clone(), r.leader.clone()))
+                .and_modify(|cur| *cur = (*cur).min(ms))
+                .or_insert(ms);
+        }
+    }
+
+    let mut earliest_miss_by_mw: HashMap<(String, String), i64> = HashMap::new();
+    {
+        let mut oq = c.prepare_cached(
+            "SELECT d.market, d.wallet, MIN(COALESCE(d.observed_ms, d.decided_ms))
+             FROM intents i
+             JOIN decisions d ON d.id = i.source
+             WHERE d.side = 'BUY' AND i.status IN ('CANCELLED', 'FAILED')
+               AND d.observed_ms >= ?1 AND d.observed_ms < ?2
+             GROUP BY d.market, d.wallet",
+        )?;
+        let mut orows = oq.query([from, to])?;
+        while let Some(r) = orows.next()? {
+            let mkt: String = r.get(0)?;
+            let wal: String = r.get(1)?;
+            let ms: i64 = r.get(2)?;
+            earliest_miss_by_mw
+                .entry((mkt, wal))
+                .and_modify(|cur| *cur = (*cur).min(ms))
+                .or_insert(ms);
+        }
+    }
+
     let mut counts: HashMap<(String, String), usize> = HashMap::new();
     let mut q = c.prepare_cached(
-        "SELECT d.reason, n.detail, k.value
+        "SELECT d.market, d.wallet, d.observed_ms, d.reason, n.detail, k.value
          FROM decisions d
          LEFT JOIN decision_notes n ON n.id = d.id
          LEFT JOIN kv k ON k.key = 'diag:' || d.id
@@ -3812,20 +3875,29 @@ fn compute_missed_buckets_and_diags(
     )?;
     let mut rows = q.query([from, to])?;
     while let Some(r) = rows.next()? {
-        let raw_reason: String = r.get(0)?;
-        let detail: Option<String> = r.get(1)?;
-        let diag_json: Option<String> = r.get(2)?;
+        let market: String = r.get(0)?;
+        let wallet: String = r.get(1)?;
+        let obs_ms: i64 = r.get(2)?;
+        let raw_reason: String = r.get(3)?;
+        let detail: Option<String> = r.get(4)?;
+        let diag_json: Option<String> = r.get(5)?;
         let diag = diag_json
             .as_deref()
             .and_then(|s| serde_json::from_str::<crate::engine::DecisionDiag>(s).ok());
+        let mut addon_block = false;
+        let mut record_miss_time = false;
         if let Some(d) = diag {
             if d.precision_boundary_hit {
                 b.precision_boundary_hits += 1;
             }
             if is_addon_cause(&d.cause_code) {
                 b.same_dir_addon_blocked += 1;
+                addon_block = true;
             } else if is_risk_cause(&d.cause_code, &raw_reason) {
                 b.risk_blocked += 1;
+            }
+            if !addon_block && !is_routine_buy_skip(&raw_reason) {
+                record_miss_time = true;
             }
             *counts.entry((d.cause_code, d.cause_cn)).or_default() += 1;
         } else if !is_routine_buy_skip(&raw_reason) {
@@ -3835,8 +3907,35 @@ fn compute_missed_buckets_and_diags(
                 })
             {
                 b.same_dir_addon_blocked += 1;
+                addon_block = true;
             } else if is_risk_cause("", &raw_reason) {
                 b.risk_blocked += 1;
+            }
+            if !addon_block {
+                record_miss_time = true;
+            }
+        }
+        if record_miss_time {
+            earliest_miss_by_mw
+                .entry((market, wallet))
+                .and_modify(|cur| *cur = (*cur).min(obs_ms))
+                .or_insert(obs_ms);
+        }
+    }
+    for m in by_market {
+        if m.missed_total > 0 {
+            if m.filled_rounds == 0 {
+                b.fully_missed_markets += 1;
+            } else {
+                let had_prior_miss = first_fill_by_mw.iter().any(|((mkt, wal), &fill_ms)| {
+                    mkt == &m.market
+                        && earliest_miss_by_mw
+                            .get(&(mkt.clone(), wal.clone()))
+                            .is_some_and(|&miss_ms| miss_ms < fill_ms)
+                });
+                if had_prior_miss {
+                    b.first_missed_then_filled += 1;
+                }
             }
         }
     }
@@ -3863,7 +3962,11 @@ pub fn pnl_page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<S
         }
         let wins = v["wins"].as_u64().unwrap_or(0);
         let losses = v["losses"].as_u64().unwrap_or(0);
-        let open = v["open"].as_u64().unwrap_or(0);
+        // BUG 29: `Tally::json()` serializes `"waiting"` and `"roi"` (not `"open"` / `"roi_pct"`).
+        let open = v["waiting"]
+            .as_u64()
+            .or_else(|| v["open"].as_u64())
+            .unwrap_or(0);
         let pnl = v["pnl"].as_str().unwrap_or("0");
         let cost = v["cost"].as_str().unwrap_or("0");
         let wr = v["win_rate"]
@@ -3877,7 +3980,7 @@ pub fn pnl_page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<S
                 String::new()
             }
         );
-        if let Some(roi) = v["roi_pct"].as_f64() {
+        if let Some(roi) = v["roi"].as_f64().or_else(|| v["roi_pct"].as_f64()) {
             write!(line, "，ROI {}{roi:.1}%", if roi > 0.0 { "+" } else { "" }).ok();
         }
         line.push(')');

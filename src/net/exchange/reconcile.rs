@@ -102,16 +102,42 @@ fn funds_ok_for(
             && state.allowance >= required_cash)
     } else {
         // A protective SELL exit must not be blocked merely because an unrelated manual order
-        // set `orders_clear = false`.
+        // set `orders_clear = false`, YET must verify on-chain balance covers ALL open strategy
+        // sub-positions on `(market, dir)` so one wallet's exit can never consume another wallet's shares (BUG 10).
         let available = match i.dir {
             crate::protocol::Direction::U => state.up,
             crate::protocol::Direction::D => state.down,
         };
-        Ok(available >= sub.plan.amount)
+        let pf = crate::orders::Portfolio::load(c, cfg, t)?;
+        let (tot_u, tot_d) = pf.market_dir_totals(&i.market);
+        let need_all = match i.dir {
+            crate::protocol::Direction::U => tot_u,
+            crate::protocol::Direction::D => tot_d,
+        };
+        let required = need_all.max(sub.plan.amount);
+        if available < required {
+            if available < need_all {
+                let newer = db::get::<u64>(c, &format!("proof_height:{}", i.market))?
+                    .is_some_and(|n| n > state.height);
+                if !newer {
+                    db::lock(
+                        c,
+                        &i.market,
+                        "发单前核对：本人链上可卖份额低于全部策略子仓合计，已暂停该市场",
+                    )?;
+                }
+            }
+            return Ok(false);
+        }
+        Ok(true)
     }
 }
 
-fn claim_all(c: &Connection, cfg: &Config, time: i64) -> Result<Vec<Job>> {
+fn claim_all_and_voided(
+    c: &Connection,
+    cfg: &Config,
+    time: i64,
+) -> Result<(Vec<Job>, Vec<String>)> {
     // Polled every few seconds. A plain `ORDER BY rowid` makes SQLite walk the whole
     // table in that order. The plus sign lets it read the partial index, which holds
     // only the few unresolved orders, and sort those.
@@ -122,6 +148,7 @@ fn claim_all(c: &Connection, cfg: &Config, time: i64) -> Result<Vec<Job>> {
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<_>>()?;
     let mut jobs = Vec::with_capacity(hashes.len());
+    let mut voided_markets = Vec::new();
     for hash in hashes {
         let intent = Intent::by_hash(c, &hash)?.context("订单不存在")?;
         let sub = db::get::<Submission>(c, &format!("job:{hash}"))?.context("缺少订单意图")?;
@@ -186,6 +213,9 @@ fn claim_all(c: &Connection, cfg: &Config, time: i64) -> Result<Vec<Job>> {
                     intent.dir.cn()
                 ),
             )?;
+            if !voided_markets.iter().any(|m| m == &intent.market) {
+                voided_markets.push(intent.market.clone());
+            }
             continue;
         }
         jobs.push(Job {
@@ -202,7 +232,12 @@ fn claim_all(c: &Connection, cfg: &Config, time: i64) -> Result<Vec<Job>> {
         (true, true) => 1u8,
         (false, _) => 2u8,
     });
-    Ok(jobs)
+    Ok((jobs, voided_markets))
+}
+
+#[cfg(test)]
+fn claim_all(c: &Connection, cfg: &Config, time: i64) -> Result<Vec<Job>> {
+    Ok(claim_all_and_voided(c, cfg, time)?.0)
 }
 
 #[cfg(test)]
@@ -575,14 +610,14 @@ impl Exchange {
         let hash = j.hash.clone();
         let sub = j.submission.clone();
         let cfg = net.cfg.clone();
-        let transmit = net
+        let (transmit, voided) = net
             .db
             .urgent(move |c| {
                 let t = now();
                 let intent = Intent::by_hash(c, &hash)?.context("缺少发送记录")?;
                 let key = format!("transmit:{hash}");
                 if intent.status != Status::Pending || db::get::<i64>(c, &key)?.is_some() {
-                    return Ok(false);
+                    return Ok((false, false));
                 }
                 if !fresh
                     || !allowed(c, &intent, &sub, t)?
@@ -606,7 +641,7 @@ impl Exchange {
                         Some("PREFLIGHT".into()),
                     )?;
                     db::pause(c, &hash, "签名前保护检查未通过，未提交订单")?;
-                    return Ok(false);
+                    return Ok((false, true));
                 }
                 // Commit the once-only send marker *before* the request. A crashed
                 // worker leaves an unknown order to investigate, never one to send again.
@@ -616,10 +651,14 @@ impl Exchange {
                 db::put(c, &k, &stored)?;
                 db::put(c, &key, &t)?;
                 db::put(c, "funds_ready", &false)?;
-                Ok(true)
+                Ok((true, false))
             })
             .await?;
         if !transmit {
+            if voided {
+                self.recheck.notify_one();
+                self.try_drain_exits(net, &j.submission.market.id).await;
+            }
             return Ok(());
         }
         let started = Instant::now();
@@ -689,7 +728,8 @@ impl Exchange {
             "PREFLIGHT"
         }
         .to_owned();
-        net.db
+        let cleared_market = net
+            .db
             .atomic(move |c| {
                 let i = Intent::by_hash(c, &key)?.context("缺少未决订单")?;
                 if i.status == Status::Pending {
@@ -733,11 +773,15 @@ impl Exchange {
                             i.dir.cn()
                         ),
                     )?;
+                    return Ok(Some(i.market));
                 }
-                Ok(())
+                Ok(None)
             })
             .await?;
         self.recheck.notify_one();
+        if let Some(mid) = cleared_market {
+            self.try_drain_exits(net, &mid).await;
+        }
         Ok(())
     }
     /// The venue gives no answer for this order: it never received it, dropped it without
@@ -853,6 +897,7 @@ impl Exchange {
             return Err(error);
         }
         self.recheck.notify_one();
+        self.try_drain_exits(net, &job.submission.market.id).await;
         Ok(())
     }
     async fn poll(&self, net: &Network, job: &Job) -> Result<()> {
@@ -1032,8 +1077,56 @@ impl Exchange {
                     cancel_source_for_meta.clone(),
                 )?;
                 db::put(c,"funds_ready",&false)?;
-                if current.side==Side::Sell && missed_exit(status,current.requested,expected.amount){
-                    db::pause(c,&format!("dust:{hash}"),"退出没有全部成交，已暂停开仓，请核对剩余持仓")?;
+                if current.side == Side::Sell {
+                    let pf_after = Portfolio::load(c, &cfg, t)?;
+                    let (pk, actual_qty) = pf_after
+                        .find_open_for(&current.market, &current.leader)
+                        .map(|(k, p)| (k, p.qty))
+                        .unwrap_or_else(|| {
+                            let k = pf_after
+                                .find_key(&current.market, &current.leader)
+                                .unwrap_or_else(|| current.market.clone());
+                            (k, ZERO)
+                        });
+                    let ideal = db::get::<Amount>(c, &format!("ideal_goal:{pk}:{}", current.dir))?
+                        .or(db::get::<Amount>(c, &format!("goal:{pk}:{}", current.dir))?)
+                        .unwrap_or(ZERO);
+                    let gkey = format!("exit_gap:{pk}");
+                    let is_missed = missed_exit(status, current.requested, expected.amount);
+                    let gap_dust = size_step(current.requested);
+                    if actual_qty > ideal
+                        && (is_missed || actual_qty.saturating_sub(ideal).0 >= gap_dust)
+                    {
+                        let target_after =
+                            crate::engine::Engine::target_qty(c, &current.market, &current.leader, current.dir)?
+                                .unwrap_or(ZERO);
+                        db::put(
+                            c,
+                            &gkey,
+                            &crate::engine::ExitGap {
+                                market: current.market.clone(),
+                                leader: current.leader.clone(),
+                                dir: current.dir,
+                                actual_qty,
+                                ideal_qty: ideal,
+                                gap_qty: actual_qty.minus(ideal)?,
+                                target_before: ZERO,
+                                target_after,
+                                reason: if is_missed {
+                                    "实盘跟卖未完全成交，存在余仓差额，请核对".to_owned()
+                                } else {
+                                    "历史漏卖后仍有余仓差额，请核对".to_owned()
+                                },
+                                fill_id: current.source.clone(),
+                                time: t,
+                            },
+                        )?;
+                    } else {
+                        c.execute("DELETE FROM kv WHERE key=?", [gkey])?;
+                    }
+                    if is_missed {
+                        db::pause(c,&format!("dust:{hash}"),"退出没有全部成交，已暂停开仓，请核对剩余持仓")?;
+                    }
                 }
             }
             // P0 Item 11: live mode NEVER auto-resubmits zero-fill orders; opt-in `requote_on_zero_fill`
@@ -1173,17 +1266,42 @@ impl Exchange {
         if terminal {
             // Opening waits for a wallet check after every order. Check now, not in 3 s.
             self.recheck.notify_one();
+            // BUG 09: Drain any queued independent wallet exits on this market immediately.
+            self.try_drain_exits(net, &job.submission.market.id).await;
         } else if let Some(e) = cancel_err {
             return Err(e);
         }
         Ok(())
+    }
+    pub(super) async fn try_drain_exits(&self, net: &Network, market_id: &str) {
+        if !net.engine.has_pending_exits_for(market_id) {
+            return;
+        }
+        let (m_live, b_live) = {
+            let cache = net.cache.read().await;
+            (
+                cache.markets.get(market_id).cloned(),
+                cache.books.get(market_id).cloned(),
+            )
+        };
+        if let Some(m_live) = m_live {
+            let engine = Arc::clone(&net.engine);
+            if let Ok(drained) = net
+                .db
+                .urgent(move |c| engine.drain_pending_exits(c, &m_live, b_live.as_ref(), now()))
+                .await
+                && drained.iter().any(|d| d.intent.is_some())
+            {
+                self.wake.notify_one();
+            }
+        }
     }
     pub(super) async fn orders(&self, net: &Network) -> Result<()> {
         loop {
             let cfg = Arc::clone(&net.cfg);
             // Most 2s ticks find nothing open. Check the partial index read-only before taking
             // an IMMEDIATE write lock on the priority lane.
-            let jobs = net
+            let (jobs, voided) = net
                 .db
                 .urgent_run(move |c| {
                     let has_open: bool = c
@@ -1192,11 +1310,17 @@ impl Exchange {
                         )?
                         .query_row([], |r| r.get(0))?;
                     if !has_open {
-                        return Ok(Vec::new());
+                        return Ok((Vec::new(), Vec::new()));
                     }
-                    db::write(c, |tx| claim_all(tx, &cfg, now()))
+                    db::write(c, |tx| claim_all_and_voided(tx, &cfg, now()))
                 })
                 .await?;
+            if !voided.is_empty() {
+                self.recheck.notify_one();
+                for mid in &voided {
+                    self.try_drain_exits(net, mid).await;
+                }
+            }
             if !jobs.is_empty() {
                 let mut all_ok = true;
                 for j in jobs {

@@ -267,11 +267,38 @@ pub fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
 }
 
 /// Computes unified capital & risk-ratio breakdown shared by Web Overview, `/balance`, and `/check`.
+fn parse_signed_wei(s: &str) -> Option<i128> {
+    let s = s.trim();
+    let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, s)
+    };
+    let amt: crate::units::Amount = rest.parse().ok()?;
+    let v = i128::try_from(amt.0).ok()?;
+    Some(if neg { -v } else { v })
+}
+
 /// Unrealized PnL is computed strictly from latest archived best bids; when any open position lacks
 /// a bid quote, `unrealized_pnl` is `null` (never fabricated).
 pub fn capital_breakdown(
     c: &Connection,
     cfg: &Config,
+    t: i64,
+    performance: Option<&Value>,
+) -> Result<Value> {
+    capital_breakdown_for(c, cfg, None, t, performance)
+}
+
+/// Watchlist-aware capital breakdown reconciling partial-sell realized PnL (BUG 14), per-wallet
+/// rule order ceilings & risk warnings (BUG 15), full daily risk utilization including open basis
+/// and pending buy holds (BUG 16), and unexplained cash/share anomalies (BUG 01 / BUG 13).
+pub fn capital_breakdown_for(
+    c: &Connection,
+    cfg: &Config,
+    w: Option<&Watchlist>,
     t: i64,
     performance: Option<&Value>,
 ) -> Result<Value> {
@@ -298,11 +325,34 @@ pub fn capital_breakdown(
         .filter(|(_, x)| x.qty >= crate::protocol::MIN_SHARES)
         .collect();
     let open_basis = open.iter().try_fold(ZERO, |n, (_, x)| n.plus(x.basis))?;
+    // BUG 14: Include already-realized PnL from partial sells on open legs.
+    let today_day = crate::units::beijing_day(t);
+    let partial_realized_total_wei = open.iter().fold(0i128, |acc, (_, x)| {
+        acc.saturating_add(x.partial_realized_wei())
+    });
+    let partial_realized_today_wei = open.iter().fold(0i128, |acc, (_, x)| {
+        if x.last_buy_ms == 0 || crate::units::beijing_day(x.last_buy_ms) == today_day {
+            acc.saturating_add(x.partial_realized_wei())
+        } else {
+            acc
+        }
+    });
     let unredeemed = if live {
         crate::orders::live_unredeemed(c, confirmed_cash)?
     } else {
         ZERO
     };
+    let unexplained_cash_wei = if live {
+        crate::orders::unexplained_cash_delta(c, confirmed_cash)?
+    } else {
+        0
+    };
+    let unattributed_shares_count: i64 = c.query_row(
+        "SELECT count(*) FROM kv WHERE key>'unattributed_shares:' AND key<'unattributed_shares;'",
+        [],
+        |r| r.get(0),
+    )?;
+
     // Mark-to-market unrealized PnL using latest archived best bid per open position.
     let mut mark_wei: i128 = 0;
     let mut basis_wei: i128 = 0;
@@ -350,18 +400,47 @@ pub fn capital_breakdown(
     };
     let unrealized_stale = oldest_age_ms.is_some_and(|age| age > 60_000);
 
-    // Next executable single-order ceiling considering cash, daily loss room, and max_balance_pct.
-    let loss_room = risk
-        .loss
-        .saturating_sub(p.loss.plus(open_basis)?.plus(pending_buy_hold)?);
-    let mut next_cap = risk.max_order.min(available_cash).min(loss_room);
-    if risk.ratio == ZERO {
-        next_cap = next_cap.min(risk.fixed);
-    }
-    if risk.max_balance_pct > ZERO {
-        let bal_cap = available_cash.cost(risk.max_balance_pct)?;
-        next_cap = next_cap.min(bal_cap);
-    }
+    // BUG 16: Daily risk utilization equals realized loss + open position cost + pending buy hold,
+    // so `daily_risk_used + daily_loss_room == daily_loss_cap` whenever not over the cap.
+    let daily_risk_used = p.loss.plus(open_basis)?.plus(pending_buy_hold)?;
+    let loss_room = risk.loss.saturating_sub(daily_risk_used);
+
+    // BUG 15: Compute both global default ceiling and the effective max across active followed
+    // wallets' per-wallet rules (including Balance sizing mode, per-wallet fixed/ratio/max_order).
+    let rules = crate::risk::wallet_rules(c)?;
+    let global_ref = risk.max_order_for_wallet(None, available_cash);
+    let global_next_cap = global_ref.min(available_cash).min(loss_room);
+    let (max_wallet_ref, next_cap) = if let Some(watchlist) = w {
+        let followed = crate::follow::list(c, cfg, watchlist)?;
+        if followed.is_empty() {
+            (global_ref, global_next_cap)
+        } else {
+            let mut best_ref = ZERO;
+            let mut best_cap = ZERO;
+            for addr in &followed {
+                let rule = rules.get(addr);
+                let mut w_ref = risk.max_order_for_wallet(rule, available_cash);
+                if let Some(wm) = rule.and_then(|r| r.max_market) {
+                    w_ref = w_ref.min(wm);
+                }
+                best_ref = best_ref.max(w_ref);
+                best_cap = best_cap.max(w_ref.min(available_cash).min(loss_room));
+            }
+            (best_ref, best_cap)
+        }
+    } else {
+        let mut best_ref = global_ref;
+        let mut best_cap = global_next_cap;
+        for rule in rules.values() {
+            let mut w_ref = risk.max_order_for_wallet(Some(rule), available_cash);
+            if let Some(wm) = rule.max_market {
+                w_ref = w_ref.min(wm);
+            }
+            best_ref = best_ref.max(w_ref);
+            best_cap = best_cap.max(w_ref.min(available_cash).min(loss_room));
+        }
+        (best_ref, best_cap)
+    };
 
     let daily_loss_to_cash_ratio = if available_cash > ZERO {
         Some(((risk.loss.0 as f64 / available_cash.0 as f64) * 100.0).round() / 100.0)
@@ -379,11 +458,7 @@ pub fn capital_breakdown(
             crate::units::short(available_cash),
         ));
     }
-    let single_order_ref = if risk.ratio == ZERO {
-        risk.fixed.min(risk.max_order)
-    } else {
-        risk.max_order
-    };
+    let single_order_ref = max_wallet_ref;
     if available_cash > ZERO
         && single_order_ref > ZERO
         && single_order_ref.0.saturating_mul(5) > available_cash.0
@@ -396,12 +471,26 @@ pub fn capital_breakdown(
             crate::units::short(available_cash),
         ));
     }
-    let realized_pnl_today = performance
-        .and_then(|v| v["today"]["pnl"].as_str())
-        .map(str::to_owned);
-    let realized_pnl_total = performance
-        .and_then(|v| v["overall"]["pnl"].as_str())
-        .map(str::to_owned);
+    let add_partial = |base: Option<&str>, partial: i128| -> Option<String> {
+        match base {
+            Some(s) if partial == 0 => Some(s.to_owned()),
+            Some(s) => Some(
+                parse_signed_wei(s)
+                    .map(|v| crate::review::money(v.saturating_add(partial)))
+                    .unwrap_or_else(|| s.to_owned()),
+            ),
+            None if partial != 0 => Some(crate::review::money(partial)),
+            None => None,
+        }
+    };
+    let realized_pnl_today = add_partial(
+        performance.and_then(|v| v["today"]["pnl"].as_str()),
+        partial_realized_today_wei,
+    );
+    let realized_pnl_total = add_partial(
+        performance.and_then(|v| v["overall"]["pnl"].as_str()),
+        partial_realized_total_wei,
+    );
 
     Ok(json!({
         "confirmed_cash": confirmed_cash,
@@ -412,6 +501,9 @@ pub fn capital_breakdown(
         "cash_dirty": cash_dirty,
         "open_position_cost": open_basis,
         "unredeemed_payout": unredeemed,
+        "unexplained_cash_delta": crate::review::money(unexplained_cash_wei),
+        "unattributed_shares_count": unattributed_shares_count,
+        "partial_realized_pnl": crate::review::money(partial_realized_total_wei),
         "realized_pnl_today": realized_pnl_today,
         "realized_pnl_total": realized_pnl_total,
         "unrealized_pnl": unrealized_pnl,
@@ -419,7 +511,10 @@ pub fn capital_breakdown(
         "unrealized_stale": unrealized_stale,
         "unrealized_book_age_ms": oldest_age_ms,
         "next_executable_buy": next_cap,
-        "daily_loss_used": p.loss,
+        "global_next_executable_buy": global_next_cap,
+        "daily_loss_realized": p.loss,
+        "daily_risk_used": daily_risk_used,
+        "daily_loss_used": daily_risk_used,
         "daily_loss_cap": risk.loss,
         "daily_loss_room": loss_room,
         "daily_loss_to_cash_ratio": daily_loss_to_cash_ratio,
@@ -462,6 +557,10 @@ fn limits(c: &Connection, cfg: &Config) -> Result<Value> {
         "add_max_order":risk.add_max_order,
         "add_no_raise_avg_cost":risk.add_no_raise_avg_cost,
         "add_cutoff_ms":risk.add_cutoff_ms,
+        "allow_pre_round":risk.allow_pre_round,
+        "pre_round_secs":risk.pre_round_secs,
+        "pre_round_max_order":risk.pre_round_max_order,
+        "pre_round_allow_add":risk.pre_round_allow_add,
         "requote_on_zero_fill":risk.requote_on_zero_fill,
         "instant_follow":risk.instant_follow,
         "trigger":risk.effective_trigger(cfg),"window_ms":risk.effective_window_ms(cfg),
@@ -515,7 +614,7 @@ pub fn overview_with_cached(
         Some(perf) => perf,
         None => crate::review::overview_summary(c, cfg, w, t)?,
     };
-    let cap_breakdown = capital_breakdown(c, cfg, t, Some(&performance))?;
+    let cap_breakdown = capital_breakdown_for(c, cfg, Some(w), t, Some(&performance))?;
     let db_health = match cached_db_health {
         Some(h) => h,
         None => db::health_stats(c, t)?,
@@ -594,6 +693,7 @@ pub fn positions(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
                 intent.status,
                 intent.side == crate::protocol::Side::Buy
             ));
+            order["submitted_to_venue"] = json!(crate::orders::intent_submitted_to_venue(&intent));
         }
         if let Some(leader) = order["leader"].as_str() {
             order["name"] = json!(names.get(leader));
@@ -610,6 +710,7 @@ pub fn positions(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
 /// raw venue error details, and granular `DecisionDiag` diagnostics.
 pub fn decisions(c: &Connection, w: &Watchlist, limit: usize) -> Result<Value> {
     use rusqlite::OptionalExtension;
+    let live = db::flag(c, "live")?;
     let g = Graph::load(c, w)?;
     let names = names(&g);
     let mut q = c.prepare(
@@ -626,6 +727,7 @@ pub fn decisions(c: &Connection, w: &Watchlist, limit: usize) -> Result<Value> {
     while let Some(r) = rows.next()? {
         let id: String = r.get(0)?;
         let wallet: String = r.get(2)?;
+        let intent_hash: Option<String> = r.get(13)?;
         let intent_status: Option<String> = r.get(15)?;
         let intent_data: Option<String> = r.get(16)?;
         let parsed = intent_data
@@ -637,6 +739,33 @@ pub fn decisions(c: &Connection, w: &Watchlist, limit: usize) -> Result<Value> {
         let diag = diag_raw
             .as_deref()
             .and_then(|s| serde_json::from_str::<crate::engine::DecisionDiag>(s).ok());
+        let transmit_recorded = match intent_hash.as_deref() {
+            Some(h) => diag_q
+                .query_row([format!("transmit:{h}")], |dr| dr.get::<_, String>(0))
+                .optional()?
+                .is_some(),
+            None => false,
+        };
+        let submitted_to_venue = parsed.as_ref().is_some_and(|i| {
+            if !crate::orders::intent_submitted_to_venue(i) {
+                return false;
+            }
+            if live
+                && matches!(
+                    i.status,
+                    crate::orders::Status::Failed | crate::orders::Status::Cancelled
+                )
+                && i.filled.qty == ZERO
+                && i.raw_venue_status.is_none()
+                && i.exec_timing
+                    .as_ref()
+                    .is_none_or(|et| et.submit_ms.is_none() && et.venue_terminal_ms.is_none())
+                && !transmit_recorded
+            {
+                return false;
+            }
+            true
+        });
         let term_cn = parsed.as_ref().map(|i| {
             crate::orders::terminal_reason_cn(
                 i.terminal_reason.as_deref(),
@@ -650,7 +779,8 @@ pub fn decisions(c: &Connection, w: &Watchlist, limit: usize) -> Result<Value> {
             "source_ms":r.get::<_,i64>(5)?,"observed_ms":r.get::<_,i64>(6)?,"decided_ms":r.get::<_,i64>(7)?,
             "history":r.get::<_,bool>(8)?,"reason":r.get::<_,String>(9)?,"decision_us":r.get::<_,i64>(10)?,
             "submit_us":r.get::<_,Option<i64>>(11)?,"fill_us":r.get::<_,Option<i64>>(12)?,
-            "intent":r.get::<_,Option<String>>(13)?,"detail":r.get::<_,Option<String>>(14)?,
+            "intent":intent_hash,"detail":r.get::<_,Option<String>>(14)?,
+            "submitted_to_venue":submitted_to_venue,
             "intent_status":intent_status,
             "terminal_reason":parsed.as_ref().and_then(|i| i.terminal_reason.as_deref()),
             "terminal_reason_cn":term_cn,

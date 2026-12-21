@@ -2589,3 +2589,87 @@ async fn master_web_api_exposes_capital_locks_db_health_diags_and_new_risk_guard
     assert!(rev["granular_reasons"].is_array());
     Ok(())
 }
+
+#[tokio::test]
+async fn audit_3f672a9_web_api_wallet_impacts_preround_and_submitted_flag() -> Result<()> {
+    let s = Console::start(false).await?;
+    let cfg = Config::load("config.json")?;
+    let w = Watchlist::load("watchlist.json")?;
+    let wa = w.accounts[0].address.clone();
+    let t = now();
+    let mut c = db::open(&s.path)?;
+    db::write(&mut c, |tx| {
+        risk::adopt(tx, &cfg, t)?;
+        // Set a per-wallet rule inheriting global sizingMode (`ratio = 10%`, `sizing_mode = None`).
+        let mut rules = std::collections::BTreeMap::new();
+        rules.insert(
+            wa.clone(),
+            risk::WalletRule {
+                ratio: Some("0.1".parse()?),
+                ..Default::default()
+            },
+        );
+        db::put(tx, "wallet_rules", &rules)?;
+        Ok(())
+    })?;
+
+    // 1. BUG 02: Global sizingMode switch + pre-round fields check warns about wallet-rule impact
+    //    and flags `raises = true`, then round-trips cleanly.
+    let ov = s.get("/api/overview", Some(TOKEN)).await?.body;
+    let base = ov["limits"]["risk"].clone();
+    let mut next = base.clone();
+    next["ratio"] = json!("0.1");
+    next["sizingMode"] = json!("target_shares");
+    next["allowPreRound"] = json!(false);
+    next["preRoundSecs"] = json!(30);
+    next["preRoundMaxOrder"] = json!("4");
+    next["preRoundAllowAdd"] = json!(false);
+    let chk = s
+        .post_json(
+            "/api/limits",
+            &json!({"base": base, "limits": next, "check": true}),
+        )
+        .await?;
+    assert_eq!(chk.status, 200, "{}", chk.body);
+    assert_eq!(chk.body["raises"], json!(true), "{}", chk.body);
+    assert!(
+        chk.body["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().unwrap_or("").contains("影响单钱包规则")),
+        "BUG 02: /api/limits check must list impacted per-wallet rules: {}",
+        chk.body
+    );
+    let saved = s
+        .post_json("/api/limits", &json!({"base": base, "limits": next}))
+        .await?;
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    assert_eq!(saved.body["limits"]["allow_pre_round"], json!(false));
+    assert_eq!(saved.body["limits"]["pre_round_secs"], json!(30));
+    assert_eq!(saved.body["limits"]["pre_round_max_order"], json!("4"));
+    assert_eq!(saved.body["limits"]["pre_round_allow_add"], json!(false));
+
+    // 2. BUG 02: Per-wallet `sizingMode` saves cleanly through `/api/wallet_rule`.
+    let watch = s.get("/api/watch", Some(TOKEN)).await?.body;
+    let rev = watch["wallet_rules_revision"]
+        .as_str()
+        .expect("wallet_rules_revision");
+    let wr_res = s
+        .post_json(
+            "/api/wallet-rule",
+            &json!({
+                "wallet": wa,
+                "revision": rev,
+                "rule": { "ratio": "0.1", "sizingMode": "target_shares" }
+            }),
+        )
+        .await?;
+    assert_eq!(wr_res.status, 200, "{}", wr_res.body);
+    let rules_after = risk::wallet_rules(&db::open(&s.path)?)?;
+    assert_eq!(
+        rules_after.get(&wa).and_then(|r| r.sizing_mode),
+        Some(risk::SizingMode::TargetShares)
+    );
+    Ok(())
+}

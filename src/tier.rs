@@ -151,6 +151,19 @@ impl TierConfig {
         self.validate()?;
         let old = Self::load(c)?;
         db::put(c, CFG_KEY, self)?;
+        // BUG 23: When disabling smart dormancy (`enabled: true -> false`), immediately clear
+        // stale long-interval `next_poll_ms` / `next_balance_ms` timers so every wallet resumes
+        // full monitoring on the very next cycle instead of staying asleep for hours.
+        if old.enabled && !self.enabled {
+            let states = WalletMonitor::load_all(c)?;
+            for (addr, mut st) in states {
+                if st.next_poll_ms > 0 || st.next_balance_ms > 0 {
+                    st.next_poll_ms = 0;
+                    st.next_balance_ms = 0;
+                    st.save_one(c, &addr)?;
+                }
+            }
+        }
         db::audit(
             c,
             "monitor_tier_cfg",
@@ -1016,28 +1029,63 @@ pub fn pick_due_signers(
         let tier = eval.map_or(Tier::Normal, |e| e.tier);
         let wake_pending = eval.is_some_and(|e| e.state.wake_reason.is_some());
         let st_poll = eval.map_or(0, |e| e.state.next_poll_ms);
-        let last_checked = statuses.get(addr).map_or(0, |s| s.last_checked_ms);
+        let st_status = statuses.get(addr);
+        let last_checked = st_status.map_or(0, |s| s.last_checked_ms);
+        let failing = st_status.is_some_and(|s| s.consecutive_failures > 0);
         let never_checked = last_checked == 0;
+        let interval = snap.config.poll_interval_ms(tier).max(1000);
+        // BUG 23: When smart dormancy is disabled, bypass stale long-interval dormant `st_poll`
+        // (unless actively in error backoff) and schedule by standard `normal_poll_secs`.
+        let eff_poll = if snap.config.enabled || failing {
+            st_poll
+        } else {
+            last_checked.saturating_add(interval).min(st_poll)
+        };
         // Freshly woken wallets set `next_poll_ms = 0` so they are immediately due at rank #1,
-        // while failed woken wallets obey exponential backoff (`st_poll > now_ms`) without starving peers.
-        let is_due = never_checked || st_poll <= now_ms;
+        // while failed woken wallets obey exponential backoff (`eff_poll > now_ms`) without starving peers.
+        let is_due = never_checked || eff_poll <= now_ms;
         if is_due {
-            // Strict priority order:
+            let overdue_ms = if never_checked {
+                0
+            } else {
+                now_ms.saturating_sub(eff_poll)
+            };
+            // BUG 22: Anti-starvation fairness — any wallet overdue by >= 2× its own tier
+            // poll interval is promoted ahead of fresh normal-cadence picks (sorted by highest
+            // overdue multiple descending) so watch-only / lower-tier wallets can NEVER starve
+            // indefinitely behind large numbers of followed wallets. Woken and never-checked
+            // wallets always retain top priority.
+            let starved =
+                !wake_pending && !never_checked && overdue_ms >= interval.saturating_mul(2);
+            let overdue_rank = if starved {
+                // Higher overdue multiple -> smaller sort key -> picked first.
+                let permille = overdue_ms
+                    .saturating_mul(1000)
+                    .checked_div(interval)
+                    .unwrap_or(i64::MAX);
+                i64::MAX.saturating_sub(permille)
+            } else {
+                0
+            };
+            // Priority order:
             // 1. Woken wallets
             // 2. Never-checked wallets (rapid first backfill)
-            // 3. Tier rank (Priority < Normal < Low < Dormant)
-            // 4. Followed before watch-only
-            // 5. Oldest next_poll_ms / last_checked_ms
+            // 3. Starved wallets (overdue >= 2× tier interval, highest overdue multiple first)
+            // 4. Tier rank (Priority < Normal < Low < Dormant)
+            // 5. Followed before watch-only
+            // 6. Oldest effective due timestamp
             due.push((
                 !wake_pending,
                 !never_checked,
+                !starved,
+                overdue_rank,
                 tier as u8,
                 !followed.contains(addr),
-                st_poll.min(last_checked),
+                eff_poll.min(last_checked),
                 addr.clone(),
             ));
         } else {
-            earliest_future = Some(earliest_future.map_or(st_poll, |old| old.min(st_poll)));
+            earliest_future = Some(earliest_future.map_or(eff_poll, |old| old.min(eff_poll)));
         }
     }
     due.sort();
@@ -1045,7 +1093,7 @@ pub fn pick_due_signers(
     let picked: Vec<String> = due
         .into_iter()
         .take(batch_size)
-        .map(|(_, _, _, _, _, a)| a)
+        .map(|(_, _, _, _, _, _, _, a)| a)
         .collect();
     if !picked.is_empty() {
         // Short pacing when urgent/never-checked work remains, otherwise gentle cadence.
@@ -1063,8 +1111,11 @@ pub fn pick_due_signers(
         };
         return Ok((picked, pace));
     }
+    // BUG 21: Guard `clamp(min, max)` when `cfg.review_ms < 500` so small review intervals never panic.
+    let max_ms = (cfg.review_ms as i64).max(1);
+    let min_ms = 500i64.min(max_ms);
     let sleep_ms = earliest_future
-        .map(|next| next.saturating_sub(now_ms).clamp(500, cfg.review_ms as i64) as u64)
+        .map(|next| next.saturating_sub(now_ms).clamp(min_ms, max_ms) as u64)
         .unwrap_or(cfg.review_ms);
     Ok((Vec::new(), sleep_ms))
 }

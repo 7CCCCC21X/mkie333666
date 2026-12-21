@@ -621,8 +621,10 @@
       drawOverviewRank();
     }
 
-    // can_open: today's realized loss plus the cost of open positions stays under the limit.
-    const used = Number(p.loss) + Number(p.open_basis);
+    // can_open: today's realized loss + open position cost + pending buy hold stays under the limit (BUG 16).
+    const cbOverview = o.capital_breakdown || {};
+    const pendingHold = Number(cbOverview.pending_buy_hold || 0);
+    const used = Number(p.loss) + Number(p.open_basis) + pendingHold;
     const limit = Number(L.loss);
     const share = limit > 0 ? used / limit : 0;
     // A new order also has to fit: once less than one order is left, warn early.
@@ -633,7 +635,8 @@
     meter.setAttribute('aria-valuemax', String(limit));
     meter.setAttribute('aria-valuenow', String(Math.min(used, limit)));
     $('risk-fill').style.width = Math.min(100, share * 100) + '%';
-    put('risk-text', '已用 ', h('strong', { text: usd(used) }), ' / 上限 ' + usd(L.loss) + '（' + num(share * 100, 1) + '%）。当日已实现亏损 ' + usd(p.loss) + '，持仓成本 ' + usd(p.open_basis) + '。剩余 ' + usd(Math.max(0, limit - used)) + '。');
+    const holdPart = pendingHold > 0 ? '，在途买入预占 ' + usd(pendingHold) : '';
+    put('risk-text', '已用 ', h('strong', { text: usd(used) }), ' / 上限 ' + usd(L.loss) + '（' + num(share * 100, 1) + '%）。当日已实现亏损 ' + usd(p.loss) + '，持仓成本 ' + usd(p.open_basis) + holdPart + '。剩余 ' + usd(Math.max(0, limit - used)) + '。');
     put('risk-state', level === 'critical' ? chip('critical', '已到上限，新开仓会被拒绝')
       : level === 'warning' ? chip('warning', '接近上限') : chip('good', '额度充足'));
 
@@ -677,7 +680,10 @@
     const holdText = Number(cb.pending_buy_hold || 0) > 0
       ? usd(cb.pending_buy_hold) + '（本金 ' + usd(cb.pending_buy_principal) + ' + 费率预占 ' + usd(cb.max_fee_hold) + '）'
       : '0 U';
-    kv('o-capital-detail', [
+    const nextText = (cb.global_next_executable_buy != null && cb.global_next_executable_buy !== cb.next_executable_buy)
+      ? usd(cb.next_executable_buy) + '（全局默认 ' + usd(cb.global_next_executable_buy) + '，含单钱包规则）'
+      : usd(cb.next_executable_buy);
+    const rows = [
       ['确认余额', usd(cb.confirmed_cash)],
       ['在途买入预占', holdText],
       ['真实可用余额', h('strong', { text: usd(cb.available_cash) })],
@@ -685,8 +691,18 @@
       ['待兑付赢单', Number(cb.unredeemed_payout || 0) > 0 ? usd(cb.unredeemed_payout) : '0 U'],
       ['未实现盈亏', unreal],
       ['今日 / 累计已实现', (cb.realized_pnl_today != null ? signed(cb.realized_pnl_today) : '—') + ' / ' + (cb.realized_pnl_total != null ? signed(cb.realized_pnl_total) : '—')],
-      ['下一单最高可执行', h('strong', { text: usd(cb.next_executable_buy) })],
-    ]);
+      ['下一单最高可执行', h('strong', { text: nextText })],
+    ];
+    if (cb.partial_realized_pnl && cb.partial_realized_pnl !== '0') {
+      rows.push(['部分平仓已实现', signed(cb.partial_realized_pnl)]);
+    }
+    if (cb.unexplained_cash_delta && cb.unexplained_cash_delta !== '0') {
+      rows.push(['未归因现金变动', signed(cb.unexplained_cash_delta) + '（非赢单兑付）']);
+    }
+    if (Number(cb.unattributed_shares_count || 0) > 0) {
+      rows.push(['未归因链上份额', num(cb.unattributed_shares_count, 0) + ' 个持仓（不计入策略仓位）']);
+    }
+    kv('o-capital-detail', rows);
   }
 
   function renderShadowRequotes(o) {
@@ -997,6 +1013,16 @@
     } else {
       execParts.push('同向加仓关闭');
     }
+    let preRoundText;
+    if (L.allow_pre_round === false) {
+      preRoundText = '禁止盘前开仓（仅正式开盘后买入，不影响跟卖）';
+    } else {
+      const pr = [];
+      if (Number(L.pre_round_secs || 0) > 0) pr.push('开盘前 ' + L.pre_round_secs + ' 秒内');
+      if (Number(L.pre_round_max_order || 0) > 0) pr.push('单笔 ≤ ' + usd(L.pre_round_max_order));
+      if (L.pre_round_allow_add === false) pr.push('盘前禁加仓');
+      preRoundText = pr.length ? '允许（' + pr.join('，') + '）' : '允许（按交易所开盘时间）';
+    }
     const pairs = [
       ['跟单模式', copyModeCell],
       o.live
@@ -1011,13 +1037,14 @@
       ['同向确认', copyMode === 'independent' ? '独立分仓（单钱包触发）' : L.confirmations + ' 个账号'],
       ['追价与最高买价', '追价 ' + num(L.chase, 4) + chaseExtra + '，最高 ' + num(L.max_price, 4)],
       ['盘口执行保护', execParts.join(' · ')],
+      ['盘前开仓', preRoundText],
       ['连亏保护', streakParts.length ? streakParts.join('；') : '未开启（可在下方修改）'],
       ['收盘前停止开仓', num(L.cutoff_ms / 1000, 1) + ' 秒'],
     ];
     kv('limits', pairs);
     const restart = o.live ? '改风控文件后执行 sudo bash live.sh start' : '改 config.json 后重启模拟盘';
     $('limits-note').textContent = L.editable
-      ? '跟单模式、金额风控、比例模式、余额占比上限、相对追价上限、单笔精确跳档还原、动态缩单（10%–100%）、限价短等、零成交影子重报实验、同向加仓护栏、即时跟单和连亏保护均可在线调整（也支持 Telegram 私信发 /mode、/ratio、/fixed、/instant、/tickfix、/cap、/shrink、/wait、/requote、/add），保存后从下一笔决策起生效。其余几项' + restart + '。在服务器上改了' + file + '里这些项中的任何一项再重启，全部以文件为准。'
+      ? '跟单模式、金额风控、比例模式、余额占比上限、相对追价上限、单笔精确跳档还原、动态缩单（10%–100%）、限价短等、零成交影子重报实验、同向加仓护栏、盘前开仓开关、即时跟单和连亏保护均可在线调整（也支持 Telegram 私信发 /mode、/ratio、/fixed、/instant、/tickfix、/cap、/shrink、/wait、/requote、/add），保存后从下一笔决策起生效。其余几项' + restart + '。在服务器上改了' + file + '里这些项中的任何一项再重启，全部以文件为准。'
       : '机器人换上新版本后，才能在这里在线调整风控参数（' + (o.live ? '实盘：sudo bash live.sh start' : '重启模拟盘') + '）。';
     const editing = !$('limits-form').hidden;
     $('limits-edit').hidden = !L.editable || editing;
@@ -1069,6 +1096,12 @@
     $('row-add-no-raise').hidden = !on;
     $('row-add-cutoff').hidden = !on;
   }
+  function showPreRound() {
+    const on = $('f-allow-pre-round').value !== 'off';
+    $('row-pre-round-secs').hidden = !on;
+    $('row-pre-round-max-order').hidden = !on;
+    $('row-pre-round-allow-add').hidden = !on;
+  }
   function showTriggerMode() {
     const instant = $('f-trigger-mode').value === 'instant';
     $('row-trigger').hidden = instant;
@@ -1100,6 +1133,10 @@
     $('f-add-max-order').value = String(v.R.addMaxOrder !== undefined ? v.R.addMaxOrder : '0');
     $('f-add-no-raise').value = v.R.addNoRaiseAvgCost ? 'on' : 'off';
     $('f-add-cutoff').value = String(Math.round(Number(v.R.addCutoffMs || 0) / 1000));
+    $('f-allow-pre-round').value = v.R.allowPreRound === false ? 'off' : 'on';
+    $('f-pre-round-secs').value = String(v.R.preRoundSecs || 0);
+    $('f-pre-round-max-order').value = String(v.R.preRoundMaxOrder !== undefined ? v.R.preRoundMaxOrder : '0');
+    $('f-pre-round-allow-add').value = v.R.preRoundAllowAdd === false ? 'off' : 'on';
     $('f-max-price').value = String(v.R.maxPrice !== undefined ? v.R.maxPrice : v.L.max_price);
     $('f-trigger-mode').value = v.R.instantFollow ? 'instant' : 'threshold';
     $('f-trigger').value = String(v.R.trigger !== undefined ? v.R.trigger : v.L.trigger);
@@ -1111,6 +1148,7 @@
     for (const id of [
       'f-confirmations', 'f-max-balance-pct', 'f-max-chase-pct', 'f-min-fill-ratio', 'f-limit-wait-ms',
       'f-max-adds', 'f-add-min-interval', 'f-add-max-order', 'f-add-cutoff',
+      'f-pre-round-secs', 'f-pre-round-max-order',
       'f-max-price', 'f-trigger', 'f-window-sec', 'f-max-loss-streak',
       'f-wallet-loss-streak', 'f-wallet-cooldown-mins',
     ]) {
@@ -1122,6 +1160,7 @@
     showMode();
     showShrink();
     showAddGuards();
+    showPreRound();
     showTriggerMode();
     limitsError('');
     $('limits-form-sub').textContent = v.live
@@ -1195,7 +1234,13 @@
       limitsError('按比例跟单时，比例必须大于 0（若要切回固定金额，请改选“每单固定金额”）');
       return null;
     }
-    if (ratio && mode !== 'target_cash') out.sizingMode = mode;
+    // BUG 02: when saving global fixed mode, NEVER reset sizingMode to target_cash;
+    // preserve editBase.sizingMode so per-wallet ratio rules inheriting global sizingMode never drift.
+    if (ratio) {
+      if (mode !== 'target_cash') out.sizingMode = mode;
+    } else if (editBase && editBase.sizingMode && editBase.sizingMode !== 'target_cash') {
+      out.sizingMode = editBase.sizingMode;
+    }
     if (instant) out.instantFollow = true;
     const readDecZeroOpt = (id, label, key) => {
       const inp = $(id);
@@ -1278,7 +1323,46 @@
             ac.removeAttribute('aria-invalid');
             if (Number(act) > 0) out.addCutoffMs = Number(act) * 1000;
           }
+        } else if (editBase) {
+          // BUG 03: when maxAdds is 0 (rows hidden), preserve prior add-on guardrail settings
+          // instead of silently clearing them.
+          if (Number(editBase.addMinIntervalMs || 0) > 0) out.addMinIntervalMs = Number(editBase.addMinIntervalMs);
+          if (editBase.addMaxOrder && Number(editBase.addMaxOrder) > 0) out.addMaxOrder = String(editBase.addMaxOrder);
+          if (editBase.addNoRaiseAvgCost) out.addNoRaiseAvgCost = true;
+          if (Number(editBase.addCutoffMs || 0) > 0) out.addCutoffMs = Number(editBase.addCutoffMs);
         }
+      }
+    }
+    {
+      const allowPre = $('f-allow-pre-round').value !== 'off';
+      if (!allowPre) {
+        out.allowPreRound = false;
+        if (editBase) {
+          if (Number(editBase.preRoundSecs || 0) > 0) out.preRoundSecs = Number(editBase.preRoundSecs);
+          if (editBase.preRoundMaxOrder && Number(editBase.preRoundMaxOrder) > 0) out.preRoundMaxOrder = String(editBase.preRoundMaxOrder);
+          if (editBase.preRoundAllowAdd === false) out.preRoundAllowAdd = false;
+        }
+      } else {
+        const ps = $('f-pre-round-secs');
+        const pst = ps.value.trim() || '0';
+        if (!COUNT.test(pst) || Number(pst) > 3600) {
+          ps.setAttribute('aria-invalid', 'true');
+          bad.push('盘前开仓窗口');
+        } else {
+          ps.removeAttribute('aria-invalid');
+          if (Number(pst) > 0) out.preRoundSecs = Number(pst);
+        }
+        const pm = $('f-pre-round-max-order');
+        const pmt = pm.value.trim() || '0';
+        if (!AMOUNT.test(pmt)) {
+          pm.setAttribute('aria-invalid', 'true');
+          bad.push('盘前单笔上限');
+        } else {
+          pm.removeAttribute('aria-invalid');
+          const pv = norm(pmt);
+          if (Number(pv) > 0) out.preRoundMaxOrder = pv;
+        }
+        if ($('f-pre-round-allow-add').value === 'off') out.preRoundAllowAdd = false;
       }
     }
     const readDecOpt = (id, label, key, defVal) => {
@@ -1430,6 +1514,7 @@
   $('f-mode').addEventListener('change', showMode);
   $('f-dynamic-shrink').addEventListener('change', showShrink);
   $('f-max-adds').addEventListener('input', showAddGuards);
+  $('f-allow-pre-round').addEventListener('change', showPreRound);
   $('f-trigger-mode').addEventListener('change', showTriggerMode);
   if ($('d-cause')) $('d-cause').addEventListener('change', drawDecisions);
   if ($('dd-close')) $('dd-close').addEventListener('click', () => $('decision-dialog').close());
@@ -1440,12 +1525,23 @@
     if (!dlg || !body) return;
     $('dd-title').textContent = '决策诊断 · 市场 ' + d.market + ' · ' + (SIDE[d.side] || d.side) + (DIR[d.dir] || d.dir);
     const sections = [];
+    let timelineText = '出块 ' + when(d.source_ms) + ' → 观察 ' + when(d.observed_ms) + ' → 决策 ' + when(d.decided_ms) + '（本地 ' + num(d.decision_us, 0) + ' μs）';
+    if (d.diag && d.diag.waited_ms !== null && d.diag.waited_ms !== undefined) {
+      timelineText += ' → 限价短等 ' + num(d.diag.waited_ms, 0) + ' ms';
+      if (d.diag.wait_resolved_ms !== null && d.diag.wait_resolved_ms !== undefined) {
+        timelineText += '（完结 ' + when(d.diag.wait_resolved_ms) + '）';
+      }
+    }
+    const submitted = d.submitted_to_venue !== undefined ? Boolean(d.submitted_to_venue) : Boolean(d.intent);
+    const submitLabel = submitted
+      ? '是（' + d.intent + '）'
+      : (d.intent ? '否（提交前保护拦截/作废，未发往交易所 · ' + d.intent + '）' : '否');
     const basePairs = [
       ['目标钱包', who(d.wallet, d.name)],
       ['原始结论', reasonLabel(d.reason)],
       ['细分原因', d.cause_cn ? d.cause_cn + (d.cause_code ? ' (' + d.cause_code + ')' : '') : '—'],
-      ['时间线', '出块 ' + when(d.source_ms) + ' → 观察 ' + when(d.observed_ms) + ' → 决策 ' + when(d.decided_ms) + '（本地 ' + num(d.decision_us, 0) + ' μs）'],
-      ['是否提交订单', d.intent ? '是（' + d.intent + '）' : '否'],
+      ['时间线', timelineText],
+      ['是否提交订单', submitLabel],
     ];
     if (d.detail) basePairs.push(['详细说明', d.detail]);
     if (d.intent_status) {
@@ -2418,6 +2514,7 @@
       }
       const view = await api('/api/follow', 'POST', { items, revision: plan.revision });
       if (!token || token !== session || sGen !== sessionGen) return false;
+      controlGen += 1;
       drawn.delete('watch');
       if (tab === 'watch') renderWatch(view);
       const done = view.changes || [];
@@ -2453,6 +2550,7 @@
     $('rule-title').textContent = '单钱包风控 · ' + (acc.name || short(addr));
     $('rule-sub').textContent = addr + '（留空项沿用全局风控；立即从下一笔决策生效）';
     $('wr-ratio').value = r.ratio !== undefined && r.ratio !== null ? String(r.ratio) : '';
+    if ($('wr-sizing-mode')) $('wr-sizing-mode').value = r.sizingMode || '';
     $('wr-fixed').value = r.fixed !== undefined && r.fixed !== null ? String(r.fixed) : '';
     $('wr-max-order').value = r.maxOrder !== undefined && r.maxOrder !== null ? String(r.maxOrder) : '';
     $('wr-max-market').value = r.maxMarket !== undefined && r.maxMarket !== null ? String(r.maxMarket) : '';
@@ -2482,6 +2580,7 @@
     try {
       const view = await api('/api/wallet-rule', 'POST', { wallet, rule, revision });
       if (sGen !== sessionGen) return;
+      controlGen += 1;
       drawn.delete('watch');
       if (tab === 'watch') renderWatch(view);
       if (gen === ruleDialogGen) {
@@ -2526,7 +2625,7 @@
     }
     submitWalletRule(null);
   });
-  $('rule-form').addEventListener('submit', (e) => {
+  $('rule-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const rule = {};
     const bad = [];
@@ -2553,6 +2652,8 @@
     if (rule.maxAdds !== undefined && rule.maxAdds > 10) {
       bad.push('同向加仓上限（0–10）');
     }
+    const smVal = $('wr-sizing-mode') ? $('wr-sizing-mode').value : '';
+    if (smVal) rule.sizingMode = smVal;
     const fsVal = $('wr-follow-sell').value;
     if (fsVal === 'true') rule.followSell = true;
     else if (fsVal === 'false') rule.followSell = false;
@@ -2563,7 +2664,58 @@
     if (rule.ratio !== undefined && rule.fixed !== undefined) {
       return ruleError('单钱包不能同时设置固定金额和跟单比例，请二选一');
     }
-    submitWalletRule(Object.keys(rule).length ? rule : null);
+    const nextRule = Object.keys(rule).length ? rule : null;
+    // BUG 26: Require explicit confirmation before saving high-risk per-wallet rule changes
+    // (disabling follow-sell, enabling add-ons/reversals, or loosening budgets/limits),
+    // showing current open-position state for this wallet.
+    const acc = watchView && (watchView.accounts || []).find((a) => a.address === ruleWallet);
+    const prev = (acc && acc.rule) || {};
+    const risks = [];
+    if (rule.followSell === false && prev.followSell !== false) {
+      risks.push('关闭跟随卖出：目标减仓或清仓时机器人将不再跟随卖出，仓位持有至结算');
+    }
+    if (rule.maxAdds > 0 && Number(prev.maxAdds || 0) < rule.maxAdds) {
+      risks.push('允许同向加仓（最多 ' + rule.maxAdds + ' 次，同时受全局同向加仓上限约束）');
+    }
+    if (rule.allowReversal === true && prev.allowReversal !== true) {
+      risks.push('允许同场平仓后反手开仓');
+    }
+    const raisedNum = (k, label, unit = '') => {
+      if (rule[k] !== undefined && prev[k] !== undefined && Number(rule[k]) > Number(prev[k])) {
+        risks.push('调高' + label + '：' + prev[k] + unit + ' → ' + rule[k] + unit);
+      } else if (rule[k] === undefined && prev[k] !== undefined) {
+        risks.push('移除独立' + label + '限制（原 ' + prev[k] + unit + '），恢复沿用全局');
+      }
+    };
+    raisedNum('fixed', '每单固定金额', ' U');
+    raisedNum('ratio', '跟单比例', '');
+    raisedNum('maxOrder', '单笔上限', ' U');
+    raisedNum('maxMarket', '单场累计上限', ' U');
+    raisedNum('dailyLoss', '单钱包日亏损上限', ' U');
+    raisedNum('maxPrice', '最高买价', '');
+    raisedNum('chase', '允许追价', '');
+    if (risks.length) {
+      const gen = ruleDialogGen;
+      const sGen = sessionGen;
+      const whoLabel = acc ? (acc.name || short(ruleWallet)) : short(ruleWallet);
+      const posLine = acc && acc.has_position
+        ? '注意：该钱包当前存在未平仓策略持仓，规则保存后将立即影响后续决策！'
+        : '该钱包当前无未平仓策略持仓。';
+      const ok = await confirmed({
+        title: (watchView && watchView.live ? '确认实盘单钱包高风险修改？' : '确认单钱包风控修改？'),
+        text: [
+          '目标账号：' + whoLabel + '（' + ruleWallet + '）',
+          posLine,
+          '',
+          '本次将生效的风险改动：',
+          ...risks.map((x) => '· ' + x),
+        ].join('\n'),
+        ok: '确认保存',
+        danger: !!(watchView && watchView.live) || rule.followSell === false,
+      });
+      if (!ok || sGen !== sessionGen || gen !== ruleDialogGen) return;
+    }
+    submitWalletRule(nextRule);
   });
   async function saveMute(addresses, mute) {
     if (!watchView || !editable() || !addresses.length) return false;
@@ -2605,6 +2757,7 @@
     try {
       const view = await api('/api/mute', 'POST', { addresses, mute, revision: baseRevision });
       if (!token || token !== session || sGen !== sessionGen) return false;
+      controlGen += 1;
       drawn.delete('watch');
       if (tab === 'watch') renderWatch(view);
       const done = view.changes || [];
@@ -2640,6 +2793,7 @@
         try {
           const isRefresh = b.dataset.refresh === 'true';
           const view = await api('/api/wake', 'POST', { address: b.dataset.wakeAddress, refresh: isRefresh });
+          controlGen += 1;
           drawn.delete('watch');
           if (tab === 'watch') renderWatch(view);
           flash(isRefresh ? '已加入优先刷新队列（不改跟单权限）' : '已唤醒并加入优先核验队列（不改跟单权限）', 'ok');
@@ -2696,6 +2850,7 @@
       $('tier-toggle').disabled = true;
       try {
         const view = await api('/api/monitor-tier', 'POST', { config: tc });
+        controlGen += 1;
         drawn.delete('watch');
         if (tab === 'watch') renderWatch(view);
         flash(nextOn ? '智能降频监控已开启' : '已关闭智能降频，恢复完整监控模式', 'ok');
@@ -2746,6 +2901,7 @@
     button.disabled = true;
     try {
       const view = await api('/api/follow-auto', 'POST', { on });
+      controlGen += 1;
       drawn.delete('watch');
       if (tab === 'watch') renderWatch(view);
       flash(on ? '已打开新关联账号自动跟单' : '已关闭新关联账号自动跟单', 'ok');

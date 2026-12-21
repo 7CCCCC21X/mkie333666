@@ -1398,3 +1398,237 @@ async fn zero_fill_expired_records_terminal_reason_timing_and_enqueues_bounded_r
     assert_eq!(shadows[0].final_status, "WATCHING");
     Ok(())
 }
+
+/// BUG 10: Pre-submit SELL balance verification checks combined on-chain shares across ALL open
+/// Independent sub-positions on `(market, dir)`, rejecting & locking if `available < total_open`
+/// even when `available >= single_wallet_sell_qty`.
+#[tokio::test]
+async fn bug10_independent_sell_funds_check_requires_combined_subposition_balance() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    let c = db::open(&t.path)?;
+    let now_ms = now();
+    let wa = t.net.watch.accounts[0].address.clone();
+    let wb = t.net.watch.accounts[1].address.clone();
+
+    // Two Independent sub-positions on market "77" Direction::U: 10 shares each = 20 shares total.
+    let mut pf = Portfolio::load(&c, &t.net.cfg, now_ms)?;
+    for wal in [&wa, &wb] {
+        pf.positions.insert(
+            format!("77#{wal}"),
+            crate::orders::Position {
+                leader: wal.clone(),
+                dir: Direction::U,
+                qty: amount("10"),
+                basis: amount("5"),
+                spent: amount("5"),
+                opens: 1,
+                sold: false,
+                seq: 1,
+                leg_cost: amount("5"),
+                leg_proceeds: ZERO,
+                buy_fee_shares: ZERO,
+                rebate_shares: ZERO,
+                buy_proof_height: 50,
+                rebate_checked_height: 0,
+                pre_buy_shares: ZERO,
+                adds: 0,
+                last_buy_ms: now_ms - 5_000,
+                buy_order_hashes: vec![],
+            },
+        );
+    }
+    pf.save(&c)?;
+
+    // On-chain snapshot reports only 15 Up shares (>= Wallet A's 10, < combined 20)!
+    db::put(
+        &c,
+        "funds:77",
+        &State {
+            time: now_ms,
+            height: 51,
+            cash: amount("100"),
+            allowance: amount("100"),
+            can_sell: true,
+            up: amount("15"),
+            down: ZERO,
+            nonce: "55".into(),
+            orders_clear: true,
+        },
+    )?;
+
+    let m = market()?;
+    let fill = Fill {
+        id: "bug10:sell".into(),
+        wallet: wa,
+        market: "77".into(),
+        dir: Direction::U,
+        side: Side::Sell,
+        taker: true,
+        qty: amount("10"),
+        cash: amount("5"),
+        fee: ZERO,
+        fee_in_cash: false,
+        tx: keccak("bug10:tx"),
+        block: 52,
+        index: 1,
+        time: now_ms,
+        hash: keccak("bug10:ord"),
+    };
+    let intent = Intent::plan(
+        &fill,
+        1,
+        amount("10"),
+        amount("0.48"),
+        amount("0.50"),
+        crate::orders::Quote {
+            qty: amount("10"),
+            cash: amount("5"),
+            fee: ZERO,
+            avg: amount("0.50"),
+            worst: amount("0.50"),
+            full: true,
+            ..Default::default()
+        },
+    );
+    let b_sell = Book {
+        time: now_ms,
+        bids: vec![(amount("0.50"), amount("100"))],
+        asks: vec![(amount("0.51"), amount("100"))],
+    };
+    let plan = super::super::signing::Plan::create(
+        &intent,
+        &m,
+        &b_sell,
+        &t.x.api.signer.wallet,
+        "55",
+        now_ms,
+    )?;
+    let sub = Submission {
+        plan,
+        market: m,
+        from: 51,
+        created: now_ms,
+        expires: now_ms + 10_000,
+        attempted: None,
+        cancel_requested: false,
+        locked_until: None,
+        requote: None,
+    };
+    // Second-pass Finding 3: When a confirmed fill exists at a newer block (`proof_height > state.height`),
+    // `funds_ok_for` MUST still return `false` (wait for fresher snapshot) WITHOUT locking the market.
+    db::put(&c, "proof_height:77", &52u64)?;
+    assert!(
+        !funds_ok_for(&c, &t.net.cfg, &intent, &sub, now_ms)?,
+        "stale pre-fill snapshot must defer SELL"
+    );
+    assert!(
+        !db::flag(&c, "lock:77")?,
+        "stale pre-fill snapshot (proof_height > state.height) must NOT lock market 77"
+    );
+
+    // Once snapshot height catches up (`state.height >= proof_height`), a real shortfall locks market 77.
+    db::put(&c, "proof_height:77", &51u64)?;
+    assert!(
+        !funds_ok_for(&c, &t.net.cfg, &intent, &sub, now_ms)?,
+        "BUG 10: SELL must be refused when on-chain shares (15) < combined open sub-positions (20)"
+    );
+    assert!(
+        db::flag(&c, "lock:77")?,
+        "BUG 10: market 77 must be locked when combined open strategy shares exceed on-chain balance"
+    );
+    Ok(())
+}
+
+/// BUG 20: Live add-on BUY (`intent.is_add == true`) enforces `risk.add_cutoff_ms` on `sub.expires`
+/// when `add_cutoff_ms > cfg.cutoff`.
+#[tokio::test]
+async fn bug20_live_addon_buy_applies_add_cutoff_ms_to_expiration() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    let mut c = db::open(&t.path)?;
+    let mut m = market()?;
+    let now_ms = now();
+    m.start = now_ms - 230_000;
+    m.end = now_ms + 70_000; // 300s duration; cfg.cutoff = 20s, add_cutoff_ms = 65s -> only 5s left!
+    m.valid_until = m.end + 60_000;
+
+    let mut r = crate::risk::Risk::load(&c, &t.net.cfg)?;
+    r.max_adds = 1;
+    r.add_cutoff_ms = 65_000; // > cfg.cutoff (20_000) -> expires must clamp to m.end - 65_000 = now_ms + 5_000!
+    db::put(&c, "risk", &r)?;
+    db::put(&c, "execution_cash", &"100")?;
+    db::put(
+        &c,
+        "funds:77",
+        &State {
+            time: now_ms,
+            height: 51,
+            cash: amount("100"),
+            allowance: amount("100"),
+            can_sell: true,
+            up: ZERO,
+            down: ZERO,
+            nonce: "55".into(),
+            orders_clear: true,
+        },
+    )?;
+
+    let wa = t.net.watch.accounts[0].address.clone();
+    let fill = Fill {
+        id: "bug20:add".into(),
+        wallet: wa,
+        market: "77".into(),
+        dir: Direction::U,
+        side: Side::Buy,
+        taker: true,
+        qty: amount("100"),
+        cash: amount("50"),
+        fee: ZERO,
+        fee_in_cash: false,
+        tx: keccak("bug20:tx"),
+        block: 52,
+        index: 1,
+        time: now_ms,
+        hash: keccak("bug20:ord"),
+    };
+    let mut intent = Intent::plan(
+        &fill,
+        2,
+        amount("5"),
+        amount("0.51"),
+        amount("0.50"),
+        crate::orders::Quote {
+            qty: amount("10"),
+            cash: amount("5"),
+            fee: ZERO,
+            avg: amount("0.50"),
+            worst: amount("0.50"),
+            full: true,
+            ..Default::default()
+        },
+    );
+    intent.is_add = true;
+    let b = Book {
+        time: now_ms,
+        bids: vec![(amount("0.49"), amount("100"))],
+        asks: vec![(amount("0.50"), amount("100"))],
+    };
+    let ob = Observation {
+        fill: &fill,
+        market: &m,
+        book: Some(&b),
+        observed: now_ms,
+        now: now_ms,
+        history: false,
+    };
+    let reserved = db::write(&mut c, |tx| t.x.reserve(tx, &t.net.cfg, &ob, &mut intent))?;
+    assert!(reserved, "add-on BUY should reserve cleanly before cutoff");
+    let sub: Submission = db::get(&c, &format!("job:{}", intent.hash))?.expect("job saved");
+    let max_allowed_expires = m.end - 65_000;
+    assert!(
+        sub.expires <= max_allowed_expires,
+        "BUG 20: add-on BUY sub.expires ({}) must respect add_cutoff_ms cap ({})",
+        sub.expires,
+        max_allowed_expires
+    );
+    Ok(())
+}

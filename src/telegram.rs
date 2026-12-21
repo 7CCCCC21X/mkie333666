@@ -826,6 +826,14 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
                 parts.push("零成交安全重报开（模拟重报）".into());
             }
         }
+        if !risk.allow_pre_round {
+            parts.push("盘前开仓关闭".into());
+        } else if risk.pre_round_secs > 0
+            || risk.pre_round_max_order > ZERO
+            || !risk.pre_round_allow_add
+        {
+            parts.push("盘前开仓限流".into());
+        }
         parts.join(" · ")
     };
     let streak = {
@@ -918,8 +926,22 @@ fn preview_risk_change(
         reply.push('\n');
         reply.push_str(&note);
     }
-    if live && current.raises_with(&next, cfg, live) {
-        reply.push_str("\n⚠️ 实盘提醒：本次修改会提高下单敞口或触发频率，请仔细核对。");
+    let rules = risk::wallet_rules(c)?;
+    let impacts = current.wallet_rule_impacts(&next, &rules);
+    if !impacts.is_empty() {
+        reply.push_str("\n⚠️ 影响单钱包独立规则：\n");
+        for (wallet, desc) in &impacts {
+            let short_w = wallet.get(..10).unwrap_or(wallet.as_str());
+            reply.push_str("• ");
+            reply.push_str(short_w);
+            reply.push_str("…：");
+            reply.push_str(desc);
+            reply.push('\n');
+        }
+        reply.pop();
+    }
+    if live && (current.raises_with(&next, cfg, live) || !impacts.is_empty()) {
+        reply.push_str("\n⚠️ 实盘提醒：本次修改会提高下单敞口、改变按份额/金额口径或影响单钱包规则，请仔细核对。");
     }
     reply.push_str(&format!(
         "\n60 秒内点“{RISK_CONFIRM_BUTTON} #{code}”保存，点“{CANCEL_BUTTON}”放弃。"
@@ -954,7 +976,7 @@ fn preview_ratio(
             format!(
                 "设置跟单比例\n{now_mode}\n\n用法：\n\
 • /ratio 10% 50 — 按目标买入额 10% 跟单，单笔上限 50 U\n\
-• /ratio 10% 50 shares — 按目标成交份额 10% 跟单（低价不超买份额）\n\
+• /ratio 10% 50 shares — 按目标成交份额 10% 计算盘口预算（我方盘口更便宜时少花 U；注：实盘 FOK 按预算成交，撮合瞬间价格改善时成交份额可能略高于该比例）\n\
 • /ratio 5% 50 balance — 按自身可用余额 5% 跟单\n\
 • /ratio 10% — 按 10% 跟单，保持当前模式与单笔上限 {} U\n\
 • /fixed 20 — 切回每单固定 20 U",
@@ -1038,7 +1060,7 @@ fn preview_ratio(
             )
         }
         risk::SizingMode::TargetShares => format!(
-            "按目标份额 ×{}、单笔上限 {} U：买入份额不超过对方份额的 {}（我方价格更便宜时按实际低价少花 U，不超买份额）",
+            "按目标份额 ×{}、单笔上限 {} U：按当前盘口报价将下单预算控制在对方份额的 {} 以内（我方盘口更便宜时少花 U；注：实盘 FOK 按预算成交，若撮合瞬间出现更优价格改善，实际成交份额可能略高于该比例）",
             format_ratio(next.ratio),
             short(next.max_order),
             format_ratio(next.ratio),

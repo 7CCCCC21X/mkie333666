@@ -823,12 +823,28 @@ pub fn random_hex(bytes: usize) -> Result<String> {
     Ok(out)
 }
 
-/// Canonical ledger lock file path shared by `run`, `web`, and `compact` (A14).
+/// Canonical maintenance/inode lock file path shared by `run`, `web`, and `compact` (A14).
+/// - `run` and `web` hold a SHARED lock here so they can run side-by-side.
+/// - `compact` holds an EXCLUSIVE lock here so it can never swap the SQLite inode while
+///   either `run` or `web` has open file handles.
 pub fn lock_path(path: &Path) -> std::path::PathBuf {
     path.with_extension("lock")
 }
 
-/// Acquires an exclusive non-blocking OS flock on the ledger lock file (`run`, `compact`).
+/// Exclusive daemon lock file path held only by `run` so two bot daemons can never
+/// run concurrently on the same ledger while still allowing `web` consoles to attach.
+pub fn runner_lock_path(path: &Path) -> std::path::PathBuf {
+    path.with_extension("run.lock")
+}
+
+/// Guard holding both the shared maintenance lock (`.lock`) and the exclusive daemon lock
+/// (`.run.lock`) for the lifetime of `predict-cluster run`.
+pub struct RunnerLocks {
+    _maint: std::fs::File,
+    _runner: std::fs::File,
+}
+
+/// Acquires an exclusive non-blocking OS flock on the ledger maintenance lock file (`compact`).
 pub fn lock_exclusive(path: &Path) -> Result<std::fs::File> {
     let lp = lock_path(path);
     let mut opts = std::fs::File::options();
@@ -845,7 +861,7 @@ pub fn lock_exclusive(path: &Path) -> Result<std::fs::File> {
     Ok(file)
 }
 
-/// Acquires a shared non-blocking OS flock on the ledger lock file (`web` console) so
+/// Acquires a shared non-blocking OS flock on the ledger maintenance lock file (`web` console) so
 /// offline maintenance (`compact`) cannot swap the underlying inode out from under open readers (A14).
 pub fn lock_shared(path: &Path) -> Result<std::fs::File> {
     let lp = lock_path(path);
@@ -861,6 +877,29 @@ pub fn lock_shared(path: &Path) -> Result<std::fs::File> {
         )
     })?;
     Ok(file)
+}
+
+/// Acquires the two-tier OS flock for `predict-cluster run`:
+/// 1. Shared lock on `.lock` (coexists with `web`, blocks/blocked by `compact`).
+/// 2. Exclusive lock on `.run.lock` (blocks any second `run` daemon on the same ledger).
+pub fn lock_runner(path: &Path) -> Result<RunnerLocks> {
+    let maint = lock_shared(path)?;
+    let rp = runner_lock_path(path);
+    let mut opts = std::fs::File::options();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let runner = opts.open(&rp)?;
+    runner.try_lock().map_err(|_| {
+        anyhow::anyhow!(
+            "运行实例锁 {} 已被另一常驻进程持有，拒绝双实例并发运行",
+            rp.display()
+        )
+    })?;
+    Ok(RunnerLocks {
+        _maint: maint,
+        _runner: runner,
+    })
 }
 
 /// SQLite `kv` key for the single-active-executor lease (defense-in-depth alongside OS flock
@@ -1205,10 +1244,14 @@ pub fn compact_without_books(path: &Path, keep_books_hours: u32, time: i64) -> R
             Ok(())
         })?;
 
+        // Detach the (potentially multi-GB) source DB BEFORE running integrity/FK checks so
+        // SQLite verifies ONLY the freshly compacted `main` file (seconds instead of ~1 hour).
+        dst.execute_batch("DETACH DATABASE src_compact;")?;
+
         // Phase 3: Mandatory verification before touching the source file.
         dst.execute_batch("PRAGMA foreign_keys=ON;")?;
         let fk_errors: Vec<String> = {
-            let mut q = dst.prepare("PRAGMA foreign_key_check")?;
+            let mut q = dst.prepare("PRAGMA main.foreign_key_check")?;
             q.query_map([], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<_>>()?
         };
@@ -1217,7 +1260,7 @@ pub fn compact_without_books(path: &Path, keep_books_hours: u32, time: i64) -> R
             "压缩库外键校验失败：{fk_errors:?}（原数据库未改动）"
         );
         let integrity: Vec<String> = {
-            let mut q = dst.prepare("PRAGMA integrity_check")?;
+            let mut q = dst.prepare("PRAGMA main.integrity_check")?;
             q.query_map([], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<_>>()?
         };
@@ -1242,7 +1285,7 @@ pub fn compact_without_books(path: &Path, keep_books_hours: u32, time: i64) -> R
             );
         }
         let b_after: i64 = dst.query_row("SELECT count(*) FROM main.books", [], |r| r.get(0))?;
-        dst.execute_batch("DETACH DATABASE src_compact; PRAGMA wal_checkpoint(TRUNCATE);")?;
+        dst.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         b_after
     };
 
@@ -1629,6 +1672,46 @@ mod tests {
             get::<Value>(&ro, "portfolio")?.unwrap()["cash"],
             json!("162.69")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn lock_matrix_allows_run_and_web_together_while_blocking_duplicate_run_and_compact()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("live.sqlite");
+        let _ = open(&path)?;
+
+        // 1. web starts first, then run starts -> MUST coexist; 2nd run and compact MUST fail.
+        {
+            let _web = lock_shared(&path)?;
+            let _run = lock_runner(&path)?;
+            assert!(lock_runner(&path).is_err(), "second run daemon must fail");
+            assert!(
+                lock_exclusive(&path).is_err(),
+                "compact must fail while run+web hold shared maintenance lock"
+            );
+            // A second web reader also coexists cleanly.
+            let _web2 = lock_shared(&path)?;
+        }
+
+        // 2. run starts first, then web starts -> MUST coexist; compact MUST fail.
+        {
+            let _run = lock_runner(&path)?;
+            let _web = lock_shared(&path)?;
+            assert!(lock_exclusive(&path).is_err());
+        }
+
+        // 3. compact holds exclusive lock -> BOTH run and web MUST fail until released.
+        {
+            let _compact = lock_exclusive(&path)?;
+            assert!(lock_runner(&path).is_err());
+            assert!(lock_shared(&path).is_err());
+        }
+
+        // 4. After compact releases, run + web succeed again.
+        let _run = lock_runner(&path)?;
+        let _web = lock_shared(&path)?;
         Ok(())
     }
 }

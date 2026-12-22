@@ -248,7 +248,7 @@ async fn serve(
     } else {
         "PAPER"
     };
-    let _instance = db::lock_exclusive(path).context("数据目录已有运行实例或维护任务")?;
+    let _instance = db::lock_runner(path).context("数据目录已有运行实例或维护任务")?;
     let lease_id = db::new_instance_id();
     let bot = {
         let (cfg, w) = (cfg.clone(), w.clone());

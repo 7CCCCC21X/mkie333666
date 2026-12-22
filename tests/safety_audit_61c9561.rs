@@ -2112,6 +2112,127 @@ fn a_newer_sale_gives_a_queued_exit_its_own_time_limit() -> Result<()> {
     Ok(())
 }
 
+/// The sweep that gives up queued exits by the clock leaves one that waits behind an order
+/// alone, however long that order takes: its end drains the exit. Once the order has
+/// ended and nothing drained the exit, the sweep gives it up, with the unsold shares on
+/// record and opening paused.
+#[test]
+fn an_exit_queued_behind_an_order_outlives_its_time_limit_until_that_order_ends() -> Result<()> {
+    let mut cfg = Config::load("config.json")?;
+    cfg.expiry = 3_000;
+    cfg.book_age = 1_000;
+    cfg.cash = a("500");
+    cfg.fixed = a("10");
+    cfg.ratio = ZERO;
+    cfg.max_order = a("50");
+    cfg.max_market = a("100");
+    cfg.max_markets = 3;
+    cfg.loss = a("500");
+    let w = Watchlist::load("watchlist.json")?;
+    let wa = w.accounts[0].address.clone();
+    let t = now();
+    let m = fixture_market("5436541", t - 30_000)?;
+    let b0 = book_with(t, &[("0.50", "500")], &[("0.49", "500")]);
+    let mut c = db::memory()?;
+    let configured = follow::configured(&cfg, &w, false);
+    db::write(&mut c, |tx| {
+        follow::adopt(tx, &cfg, &w, &configured, t)?;
+        let mut r = Risk::of(&cfg);
+        r.instant_follow = true;
+        db::put(tx, "risk", &r)?;
+        Engine::verify_target(tx, &m.id, &wa, 999, [ZERO, ZERO], t)?;
+        Ok(())
+    })?;
+    let e = Engine::new(&cfg, &w);
+    let play = |c: &mut rusqlite::Connection, f: &Fill, book: &Book, at: i64| {
+        db::write(c, |tx| {
+            e.ingest(
+                tx,
+                Observation {
+                    fill: f,
+                    market: &m,
+                    book: Some(book),
+                    observed: at,
+                    now: at,
+                    history: false,
+                },
+                &encode_log(&m, f),
+            )
+        })
+    };
+    let f_buy = mk_fill(&m, &wa, 1, Direction::U, Side::Buy, a("500"), a("1000"), t);
+    assert_eq!(play(&mut c, &f_buy, &b0, t)?.reason, "BUY");
+    let held = Portfolio::load(&c, &cfg, t)?
+        .positions
+        .get(&m.id)
+        .map(|p| p.qty)
+        .expect("position");
+    let f_blocker = mk_fill(
+        &m,
+        &wa,
+        2,
+        Direction::U,
+        Side::Buy,
+        a("100"),
+        a("200"),
+        t + 100,
+    );
+    let q_blk = orders::quote(&m, &b0, Direction::U, Side::Buy, a("5"), a("0.51"))?;
+    let i_blk = Intent::plan(&f_blocker, 2, a("5"), a("0.51"), a("0.50"), q_blk);
+    let blk_hash = i_blk.hash.clone();
+    db::write(&mut c, |tx| {
+        assert!(i_blk.reserve(tx)?);
+        Ok(())
+    })?;
+    // The target sells everything while that order is in flight.
+    let f_all = mk_fill(
+        &m,
+        &wa,
+        3,
+        Direction::U,
+        Side::Sell,
+        a("490"),
+        a("1000"),
+        t + 200,
+    );
+    assert_eq!(play(&mut c, &f_all, &b0, t + 400)?.reason, "等待退出排队");
+    let queued = |c: &rusqlite::Connection| -> Result<usize> {
+        Ok(db::get::<Vec<PendingExit>>(c, "pending_exits")?
+            .unwrap_or_default()
+            .len())
+    };
+
+    // Long past the limit, with the order still unresolved: untouched.
+    let late = t + 400 + engine::QUEUED_EXIT_TTL_MS + 30_000;
+    assert_eq!(db::write(&mut c, |tx| e.expire_pending_exits(tx, late))?, 0);
+    assert_eq!(queued(&c)?, 1);
+    assert!(!db::flag(&c, "pause")?);
+
+    // The order ends and nothing drains the exit, as when its market has left the cache.
+    db::write(&mut c, |tx| {
+        orders::reconcile(
+            tx,
+            &cfg,
+            &blk_hash,
+            Status::Cancelled,
+            Receipt::default(),
+            late,
+        )
+    })?;
+    assert_eq!(
+        db::write(&mut c, |tx| e.expire_pending_exits(tx, late + 1))?,
+        1
+    );
+    assert_eq!(queued(&c)?, 0);
+    assert!(db::flag(&c, "pause")?);
+    let gap = db::get::<ExitGap>(&c, &format!("exit_gap:{}", m.id))?.expect("gap on record");
+    assert_eq!(
+        (gap.actual_qty, gap.ideal_qty, gap.gap_qty),
+        (held, ZERO, held)
+    );
+    Ok(())
+}
+
 /// Real-world live regression (market 5448742): contiguous taker BUY fills from one whale sweep
 /// arriving within `buy_batch_ms` MUST coalesce into ONE full-size order (preserving exact VWAP),
 /// while mixing maker + taker BUY fills in a burst MUST be rejected.

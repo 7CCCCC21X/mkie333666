@@ -2125,3 +2125,286 @@ async fn net_position_buy_receipt_shows_cumulative_ratio_and_sell_receipt_shows_
     );
     Ok(())
 }
+
+/// A trader's sale of the whole position, as the realtime feed hands it to the engine.
+fn leader_sale(leader: &str, at: i64) -> Fill {
+    Fill {
+        id: "sale:77:1".into(),
+        block: 46,
+        index: 1,
+        tx: keccak("sale-tx"),
+        time: at,
+        market: "77".into(),
+        wallet: leader.to_owned(),
+        hash: keccak("sale-order"),
+        dir: Direction::U,
+        side: Side::Sell,
+        taker: true,
+        fee: ZERO,
+        fee_in_cash: true,
+        qty: amount("1000"),
+        cash: amount("480"),
+    }
+}
+
+/// The wallet check on file is the one taken for `shares` of the rising side, at `at`.
+fn wallet_check(c: &Connection, shares: Amount, at: i64) -> Result<()> {
+    let state = State {
+        time: at,
+        height: 50,
+        cash: amount("50"),
+        allowance: amount("50"),
+        can_sell: true,
+        up: shares,
+        down: ZERO,
+        nonce: "0".into(),
+        orders_clear: true,
+    };
+    db::put(c, "funds:77", &state)
+}
+
+/// Our buy has filled and is in the ledger. The wallet check on file was taken before it
+/// and shows no shares yet; the next one is a moment away. A sale the trader makes in
+/// between must wait for that check and then go out, not be dropped with a pause.
+#[tokio::test]
+async fn a_follow_sell_ahead_of_the_wallet_check_waits_for_it_and_then_sells() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    let mut c = db::open(&t.path)?;
+    let leader = t.net.watch.accounts[0].address.clone();
+    let buy = t.plan(amount("50"))?.expect("buy intent");
+    t.x.dispatch(&t.net, &t.take()?.unwrap()).await?;
+    t.x.poll(&t.net, &t.take()?.unwrap()).await?;
+    assert_eq!(Intent::by_hash(&c, &buy)?.unwrap().status, Status::Filled);
+    let at = now();
+    let held = Portfolio::load(&c, &t.net.cfg, at)?
+        .find_open_for("77", &leader)
+        .map(|(_, p)| p.qty)
+        .expect("position");
+    assert!(held > ZERO);
+
+    let m = t.net.cache.read().await.markets.get("77").cloned().unwrap();
+    let b = Book {
+        time: at,
+        asks: vec![(amount("0.50"), amount("50"))],
+        bids: vec![(amount("0.48"), amount("50"))],
+    };
+    t.net.cache.write().await.book(&m.id, b.clone());
+    db::put(&c, "wallet_ready", &true)?;
+    // Still the check from before the buy.
+    wallet_check(&c, ZERO, at)?;
+    let sale = leader_sale(&leader, at);
+    let ob = Observation {
+        fill: &sale,
+        market: &m,
+        book: Some(&b),
+        observed: at,
+        now: at,
+        history: false,
+    };
+    let decided = db::write(&mut c, |tx| t.net.engine.ingest(tx, ob, &sale))?;
+    assert_eq!(decided.reason, "等待退出排队", "{:?}", decided.note);
+    assert!(decided.intent.is_none());
+    assert!(
+        !db::flag(&c, "pause")?,
+        "a sale that only has to wait must not pause"
+    );
+    assert_eq!(crate::engine::load_pending_exits(&c)?.len(), 1);
+    assert!(t.take()?.is_none(), "nothing may be sent before the check");
+
+    // A book update before the check has caught up changes nothing.
+    let early = db::write(&mut c, |tx| {
+        t.net.engine.drain_pending_exits(tx, &m, Some(&b), now())
+    })?;
+    assert!(early.is_empty());
+    assert_eq!(crate::engine::load_pending_exits(&c)?.len(), 1);
+    assert!(!db::flag(&c, "pause")?);
+
+    // The next check sees the shares. The sale goes out and closes the position.
+    wallet_check(&c, held, now())?;
+    let sold = db::write(&mut c, |tx| {
+        t.net.engine.drain_pending_exits(tx, &m, Some(&b), now())
+    })?;
+    assert_eq!(sold.len(), 1);
+    assert_eq!(sold[0].reason, "SELL");
+    assert!(crate::engine::load_pending_exits(&c)?.is_empty());
+    t.x.dispatch(&t.net, &t.take()?.unwrap()).await?;
+    t.x.poll(&t.net, &t.take()?.unwrap()).await?;
+    let left = Portfolio::load(&c, &t.net.cfg, now())?;
+    assert!(left.find_open_for("77", &leader).is_none());
+    assert!(!db::flag(&c, "pause")?);
+    Ok(())
+}
+
+/// Our filled buy, then the trader's sale while the wallet check on file still shows no
+/// shares: the sale waits in the exit queue. Returns the ledger, the trader and when.
+async fn a_sale_waiting_for_the_wallet_check(t: &TestRun) -> Result<(Connection, String, i64)> {
+    let (c, leader, at, reason) = a_sale_ahead_of_the_wallet_check(t, 0).await?;
+    assert_eq!(reason, "等待退出排队");
+    assert_eq!(crate::engine::load_pending_exits(&c)?.len(), 1);
+    // It asked for a wallet check now, not at the next turn of the loop.
+    assert!(wallet_check_asked_for(t).await);
+    Ok((c, leader, at))
+}
+
+/// Whether a wallet check has been asked for and not yet taken.
+async fn wallet_check_asked_for(t: &TestRun) -> bool {
+    tokio::time::timeout(Duration::from_millis(1), t.x.recheck.notified())
+        .await
+        .is_ok()
+}
+
+/// The same, with `waiting` exits of other markets already in the queue. Returns what
+/// the engine decided for the sale as well.
+async fn a_sale_ahead_of_the_wallet_check(
+    t: &TestRun,
+    waiting: usize,
+) -> Result<(Connection, String, i64, &'static str)> {
+    let mut c = db::open(&t.path)?;
+    let leader = t.net.watch.accounts[0].address.clone();
+    t.plan(amount("50"))?.expect("buy intent");
+    t.x.dispatch(&t.net, &t.take()?.unwrap()).await?;
+    t.x.poll(&t.net, &t.take()?.unwrap()).await?;
+    let at = now();
+    let others = (0..waiting)
+        .map(|n| crate::engine::PendingExit {
+            fill: Fill {
+                market: format!("other{n}"),
+                ..leader_sale(&leader, at)
+            },
+            market_id: format!("other{n}"),
+            target_before: amount("1000"),
+            target_after: ZERO,
+            observed_ms: at,
+            queued_ms: at,
+            attempts: 0,
+            deferred_for_pending_buy: false,
+        })
+        .collect::<Vec<_>>();
+    if !others.is_empty() {
+        db::put(&c, crate::engine::PENDING_EXITS_KEY, &others)?;
+    }
+    let m = t.net.cache.read().await.markets.get("77").cloned().unwrap();
+    let b = Book {
+        time: at,
+        asks: vec![(amount("0.50"), amount("50"))],
+        bids: vec![(amount("0.48"), amount("50"))],
+    };
+    db::put(&c, "wallet_ready", &true)?;
+    wallet_check(&c, ZERO, at)?;
+    // The settled buy asked for a wallet check of its own. Take it, so that one asked
+    // for by the sale can be told apart.
+    wallet_check_asked_for(t).await;
+    let sale = leader_sale(&leader, at);
+    let ob = Observation {
+        fill: &sale,
+        market: &m,
+        book: Some(&b),
+        observed: at,
+        now: at,
+        history: false,
+    };
+    let decided = db::write(&mut c, |tx| t.net.engine.ingest(tx, ob, &sale))?;
+    Ok((c, leader, at, decided.reason))
+}
+
+/// With no room left in the queue the sale cannot wait. It is reported at once, as
+/// before: the unsold shares on record and opening paused.
+#[tokio::test]
+async fn a_follow_sell_that_cannot_wait_because_the_queue_is_full_is_reported_at_once() -> Result<()>
+{
+    let t = TestRun::init(false).await?;
+    let full = crate::follow::MOST * 2;
+    let (c, leader, at, reason) = a_sale_ahead_of_the_wallet_check(&t, full).await?;
+    assert_eq!(reason, "执行钱包未就绪或签名保护不满足");
+    assert_eq!(crate::engine::load_pending_exits(&c)?.len(), full);
+    assert!(db::flag(&c, "pause")?);
+    // Nothing waits for a wallet check, so none is asked for.
+    assert!(!wallet_check_asked_for(&t).await);
+    let held = Portfolio::load(&c, &t.net.cfg, at)?
+        .find_open_for("77", &leader)
+        .map(|(_, p)| p.qty)
+        .expect("position");
+    let gap = db::get::<crate::engine::ExitGap>(&c, "exit_gap:77")?.expect("gap on record");
+    assert_eq!((gap.actual_qty, gap.gap_qty), (held, held));
+    // One place less taken and the same sale waits.
+    let t = TestRun::init(false).await?;
+    let (c, _, _, reason) = a_sale_ahead_of_the_wallet_check(&t, full - 1).await?;
+    assert_eq!(reason, "等待退出排队");
+    assert_eq!(crate::engine::load_pending_exits(&c)?.len(), full);
+    assert!(!db::flag(&c, "pause")?);
+    Ok(())
+}
+
+/// A queued sale nothing ever sends is given up when its time is over, with the unsold
+/// shares on record and opening paused. No book update and no order of its market has
+/// to come for that: after the market has closed neither does.
+#[tokio::test]
+async fn a_queued_follow_sell_is_given_up_when_its_time_is_over_whatever_its_market() -> Result<()>
+{
+    let t = TestRun::init(false).await?;
+    let (mut c, leader, at) = a_sale_waiting_for_the_wallet_check(&t).await?;
+    let held = Portfolio::load(&c, &t.net.cfg, at)?
+        .find_open_for("77", &leader)
+        .map(|(_, p)| p.qty)
+        .expect("position");
+    let limit = crate::engine::QUEUED_EXIT_TTL_MS.max(t.net.cfg.expiry);
+
+    // Within its time it stays, however often the queue is looked at.
+    for wait in [0, 1_000, limit] {
+        let gone = db::write(&mut c, |tx| {
+            t.net.engine.expire_pending_exits(tx, at + wait)
+        })?;
+        assert_eq!(gone, 0, "after {wait} ms");
+    }
+    assert_eq!(crate::engine::load_pending_exits(&c)?.len(), 1);
+    assert!(!db::flag(&c, "pause")?);
+
+    let gone = db::write(&mut c, |tx| {
+        t.net.engine.expire_pending_exits(tx, at + limit + 1)
+    })?;
+    assert_eq!(gone, 1);
+    assert!(crate::engine::load_pending_exits(&c)?.is_empty());
+    assert!(!t.net.engine.has_pending_exits());
+    assert!(db::flag(&c, "pause")?);
+    let gap = db::get::<crate::engine::ExitGap>(&c, "exit_gap:77")?.expect("gap on record");
+    assert_eq!(
+        (gap.actual_qty, gap.ideal_qty, gap.gap_qty),
+        (held, ZERO, held)
+    );
+    assert_eq!(gap.leader, leader);
+    let (reason, note): (String, String) = c.query_row(
+        "SELECT d.reason,n.detail FROM decisions d JOIN decision_notes n ON n.id=d.id WHERE d.id='sale:77:1'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(reason, "卖出信号过期");
+    assert!(note.contains("到期"), "{note}");
+    // Nothing is given up twice.
+    let again = db::write(&mut c, |tx| {
+        t.net.engine.expire_pending_exits(tx, at + limit + 5_000)
+    })?;
+    assert_eq!(again, 0);
+    Ok(())
+}
+
+/// Once the position is settled or closed there is nothing left to report: the entry
+/// just leaves the queue, and with it the bar on deleting its trader.
+#[tokio::test]
+async fn a_queued_follow_sell_whose_position_is_gone_leaves_the_queue_quietly() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    let (mut c, leader, at) = a_sale_waiting_for_the_wallet_check(&t).await?;
+    let limit = crate::engine::QUEUED_EXIT_TTL_MS.max(t.net.cfg.expiry);
+    let mut portfolio = Portfolio::load(&c, &t.net.cfg, at)?;
+    let (key, _) = portfolio.find_open_for("77", &leader).expect("position");
+    portfolio.positions.remove(&key);
+    portfolio.save(&c)?;
+
+    let gone = db::write(&mut c, |tx| {
+        t.net.engine.expire_pending_exits(tx, at + limit + 1)
+    })?;
+    assert_eq!(gone, 1);
+    assert!(crate::engine::load_pending_exits(&c)?.is_empty());
+    assert!(!db::flag(&c, "pause")?);
+    assert!(db::get::<crate::engine::ExitGap>(&c, "exit_gap:77")?.is_none());
+    Ok(())
+}

@@ -240,6 +240,28 @@ impl Exchange {
         ob: &Observation<'_>,
         i: &mut Intent,
     ) -> Result<bool> {
+        self.reserve_inner(c, cfg, ob, i, None)
+    }
+
+    pub(crate) fn reserve_queued_exit(
+        &self,
+        c: &Connection,
+        cfg: &Config,
+        ob: &Observation<'_>,
+        i: &mut Intent,
+        queued_deadline: i64,
+    ) -> Result<bool> {
+        self.reserve_inner(c, cfg, ob, i, Some(queued_deadline))
+    }
+
+    fn reserve_inner(
+        &self,
+        c: &Connection,
+        cfg: &Config,
+        ob: &Observation<'_>,
+        i: &mut Intent,
+        queued_exit_deadline: Option<i64>,
+    ) -> Result<bool> {
         let market = ob.market;
         let buy = i.side == crate::protocol::Side::Buy;
         let Some(state) = db::get::<State>(c, &format!("funds:{}", i.market))? else {
@@ -427,7 +449,11 @@ impl Exchange {
         } else {
             0
         };
-        let expiry = (ob.fill.time + cfg.expiry)
+        let signal_expiry = match queued_exit_deadline {
+            Some(deadline) if !plan.buy => ob.now.saturating_add(cfg.expiry).min(deadline),
+            _ => ob.fill.time.saturating_add(cfg.expiry),
+        };
+        let expiry = signal_expiry
             .min(market.valid_until)
             .min(market.end - 1 - eff_cutoff)
             .min(ob.book.unwrap().time + cfg.book_age);

@@ -1680,3 +1680,206 @@ fn b05_b11_b12_c02_c04_unified_tracking_study_unredeemed_and_pagination() -> Res
 
     Ok(())
 }
+
+/// Real-world live regression (market 5436536): when a blocking live order takes 4.5s to confirm
+/// on Predict+BSC (> `cfg.expiry = 3s`), a queued protective exit that arrived fresh MUST still
+/// drain and sell cleanly without falsely pausing opening — while exits queued longer than
+/// `QUEUED_EXIT_TTL_MS` (20s) or stale on arrival STILL expire and pause safely.
+#[test]
+fn queued_exit_survives_live_confirmation_window_past_3s_expiry() -> Result<()> {
+    let mut cfg = Config::load("config.json")?;
+    cfg.expiry = 3_000;
+    cfg.book_age = 1_000;
+    cfg.cash = a("500");
+    cfg.fixed = a("10");
+    cfg.ratio = ZERO;
+    cfg.max_order = a("50");
+    cfg.max_market = a("100");
+    cfg.max_markets = 3;
+    cfg.loss = a("500");
+    let w = Watchlist::load("watchlist.json")?;
+    let wa = w.accounts[0].address.clone();
+    let t = now();
+    let m = fixture_market("5436536", t - 30_000)?;
+    let b0 = book_with(t, &[("0.50", "500")], &[("0.49", "500")]);
+    let mut c = db::memory()?;
+    let configured = follow::configured(&cfg, &w, false);
+    db::write(&mut c, |tx| {
+        follow::adopt(tx, &cfg, &w, &configured, t)?;
+        let mut r = Risk::of(&cfg);
+        r.instant_follow = true;
+        db::put(tx, "risk", &r)?;
+        Engine::verify_target(tx, &m.id, &wa, 999, [ZERO, ZERO], t)?;
+        Ok(())
+    })?;
+    let e = Engine::new(&cfg, &w);
+    // 1. Open 20 shares (10 U @ 0.50) and then simulate a subsequent order still PENDING on `m`.
+    let f_buy = mk_fill(&m, &wa, 1, Direction::U, Side::Buy, a("500"), a("1000"), t);
+    let d_buy = db::write(&mut c, |tx| {
+        e.ingest(
+            tx,
+            Observation {
+                fill: &f_buy,
+                market: &m,
+                book: Some(&b0),
+                observed: t,
+                now: t,
+                history: false,
+            },
+            &encode_log(&m, &f_buy),
+        )
+    })?;
+    assert_eq!(d_buy.reason, "BUY");
+    let f_blocker = mk_fill(
+        &m,
+        &wa,
+        2,
+        Direction::U,
+        Side::Buy,
+        a("100"),
+        a("200"),
+        t + 100,
+    );
+    let q_blk = orders::quote(&m, &b0, Direction::U, Side::Buy, a("5"), a("0.51"))?;
+    let i_blk = Intent::plan(&f_blocker, 2, a("5"), a("0.51"), a("0.50"), q_blk);
+    let blk_hash = i_blk.hash.clone();
+    db::write(&mut c, |tx| {
+        assert!(i_blk.reserve(tx)?);
+        Ok(())
+    })?;
+
+    // 2. Target sells all 1000 shares cleanly 200ms after block -> queued into `pending_exits`.
+    let f_sell = mk_fill(
+        &m,
+        &wa,
+        3,
+        Direction::U,
+        Side::Sell,
+        a("490"),
+        a("1000"),
+        t + 200,
+    );
+    let d_sell = db::write(&mut c, |tx| {
+        e.ingest(
+            tx,
+            Observation {
+                fill: &f_sell,
+                market: &m,
+                book: Some(&b0),
+                observed: t + 400,
+                now: t + 400,
+                history: false,
+            },
+            &encode_log(&m, &f_sell),
+        )
+    })?;
+    assert_eq!(d_sell.reason, "等待退出排队");
+
+    // 3. Blocking order takes 4.5s (> 3.0s cfg.expiry!) to resolve on-chain as Cancelled/0-fill.
+    let t_drain = t + 4_700;
+    db::write(&mut c, |tx| {
+        orders::reconcile(
+            tx,
+            &cfg,
+            &blk_hash,
+            Status::Cancelled,
+            Receipt::default(),
+            t_drain,
+        )
+    })?;
+    let b_fresh = book_with(t_drain, &[("0.50", "500")], &[("0.49", "500")]);
+    let drained = db::write(&mut c, |tx| {
+        e.drain_pending_exits(tx, &m, Some(&b_fresh), t_drain)
+    })?;
+    assert_eq!(
+        drained.len(),
+        1,
+        "queued exit must drain cleanly after 4.5s confirmation wait"
+    );
+    assert_eq!(drained[0].reason, "SELL");
+    assert!(
+        !db::flag(&c, "pause")?,
+        "clean queued exit must NOT falsely pause opening"
+    );
+    let pf_after = Portfolio::load(&c, &cfg, t_drain)?;
+    assert!(
+        pf_after.positions.get(&m.id).is_none_or(|p| p.qty == ZERO),
+        "position must be fully closed by queued exit"
+    );
+
+    // 4. Conversely, an exit stuck past QUEUED_EXIT_TTL_MS (20s) MUST expire and pause safely.
+    let m2 = fixture_market("5436537", t - 30_000)?;
+    db::write(&mut c, |tx| {
+        Engine::verify_target(tx, &m2.id, &wa, 999, [ZERO, ZERO], t)?;
+        Ok(())
+    })?;
+    let f_b2 = mk_fill(
+        &m2,
+        &wa,
+        10,
+        Direction::U,
+        Side::Buy,
+        a("500"),
+        a("1000"),
+        t,
+    );
+    db::write(&mut c, |tx| {
+        e.ingest(
+            tx,
+            Observation {
+                fill: &f_b2,
+                market: &m2,
+                book: Some(&b0),
+                observed: t,
+                now: t,
+                history: false,
+            },
+            &encode_log(&m2, &f_b2),
+        )
+    })?;
+    let f_s2 = mk_fill(
+        &m2,
+        &wa,
+        11,
+        Direction::U,
+        Side::Sell,
+        a("490"),
+        a("1000"),
+        t + 200,
+    );
+    db::write(&mut c, |tx| {
+        tx.execute(
+            "INSERT INTO decisions(id,market,wallet,side,outcome,source_ms,observed_ms,decided_ms,history,reason,decision_us,submit_us,fill_us,intent) VALUES(?1,?2,?3,'SELL','U',?4,?5,?5,0,'等待退出排队',10,NULL,NULL,NULL)",
+            params![f_s2.id, m2.id, wa, f_s2.time, t + 400],
+        )?;
+        db::put(tx, &format!("goal:{}:U", m2.id), &ZERO)?;
+        db::put(tx, &format!("ideal_goal:{}:U", m2.id), &ZERO)?;
+        db::put(
+            tx,
+            "pending_exits",
+            &vec![PendingExit {
+                fill: f_s2.clone(),
+                market_id: m2.id.clone(),
+                target_before: a("1000"),
+                target_after: ZERO,
+                observed_ms: t + 400,
+                queued_ms: t + 400,
+                attempts: 0,
+                deferred_for_pending_buy: false,
+            }],
+        )?;
+        Ok(())
+    })?;
+    let t_expired = t + 400 + engine::QUEUED_EXIT_TTL_MS + 1;
+    let b_late = book_with(t_expired, &[("0.50", "500")], &[("0.49", "500")]);
+    let drained_late = db::write(&mut c, |tx| {
+        e.drain_pending_exits(tx, &m2, Some(&b_late), t_expired)
+    })?;
+    assert!(drained_late.is_empty());
+    assert!(
+        db::flag(&c, "pause")?,
+        "queued exit past 20s QUEUED_EXIT_TTL_MS must still pause safely"
+    );
+    assert!(db::get::<ExitGap>(&c, &format!("exit_gap:{}", m2.id))?.is_some());
+    Ok(())
+}

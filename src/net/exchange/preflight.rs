@@ -503,11 +503,18 @@ impl Exchange {
                 .into_iter()
                 .filter(|m| m.end > t)
                 .collect::<Vec<_>>();
+            let market_ids: Vec<String> = ms.iter().map(|m| m.id.clone()).collect();
             let state = self.snapshot(net, ms).await.map_err(|e| format!("{e:#}"));
-            if state.is_err() {
+            let ok = state.is_ok();
+            if !ok {
                 net.db.atomic(|c| db::put(c, "funds_ready", &false)).await?
             }
             net.health_of("执行钱包核对", state).await?;
+            if ok {
+                for id in market_ids {
+                    self.try_drain_exits(net, &id).await;
+                }
+            }
             let wait = Duration::from_millis(net.cfg.review_ms.min(3000));
             tokio::select! {_=self.recheck.notified()=>{},_=sleep(wait)=>{}}
         }

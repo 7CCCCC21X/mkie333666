@@ -506,6 +506,10 @@ struct PendingWait {
     control_epoch: u64,
 }
 
+/// Maximum wait time for a queued protective exit waiting on a blocking live order confirmation
+/// (Predict+BSC on-chain confirmation typically takes 3.0–4.2s, exceeding `cfg.expiry = 3s`).
+pub const QUEUED_EXIT_TTL_MS: i64 = 20_000;
+
 /// Queued independent follow-sell obligation blocked by an in-flight intent on the same market;
 /// automatically drained once the blocking intent finishes (A01, A02, A11, BUG 09).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2317,7 +2321,16 @@ impl Engine {
                     ])?;
                 continue;
             }
-            if pe.fill.time > time + CLOCK_SKEW_MS || time - pe.fill.time > cfg.expiry {
+            // Live Predict+BSC order confirmation takes ~3.0–4.2s (P50 ~3.5s), which exceeds
+            // `cfg.expiry` (3s). Once a sell signal was validated fresh on arrival (`observed_ms`),
+            // allow up to `QUEUED_EXIT_TTL_MS` (20s) while waiting for the prior order + wallet
+            // share snapshot to finish, while still requiring live market, fresh book, and price floor.
+            let queued_ttl = cfg.expiry.max(QUEUED_EXIT_TTL_MS);
+            let queued_deadline = pe.queued_ms.saturating_add(queued_ttl);
+            if pe.fill.time > time + CLOCK_SKEW_MS
+                || pe.observed_ms.saturating_sub(pe.fill.time) > cfg.expiry
+                || time > queued_deadline
+            {
                 write_gap(c, p.qty, "排队退出时卖出信号已过期")?;
                 db::pause(c, &pe.fill.id, "排队退出时卖出信号过期，先核对实际仓位")?;
                 c.prepare_cached("UPDATE decisions SET reason=? WHERE id=?")?
@@ -2332,7 +2345,7 @@ impl Engine {
             let Some(fresh_book) =
                 book.filter(|b| b.time <= time + CLOCK_SKEW_MS && time - b.time <= cfg.book_age)
             else {
-                // Keep queued until a fresh book tick arrives (up to `cfg.expiry`).
+                // Keep queued until a fresh book tick arrives (up to `queued_deadline`).
                 let mut requeued = pe;
                 requeued.attempts = requeued.attempts.saturating_add(1);
                 list.insert(pos_idx, requeued);
@@ -2389,10 +2402,10 @@ impl Engine {
                     history: false,
                 };
                 let mut i = intent;
-                if !exchange.reserve(c, cfg, &ob, &mut i)? {
-                    if pe.fill.time.saturating_add(cfg.expiry) > time {
+                if !exchange.reserve_queued_exit(c, cfg, &ob, &mut i, queued_deadline)? {
+                    if queued_deadline > time {
                         // Awaiting fresh `funds:{market}` snapshot (e.g. after a peer wallet's
-                        // order just settled) or transient guard — keep queued until expiry.
+                        // order just settled) or transient guard — keep queued until deadline.
                         list.insert(pos_idx, pe);
                         break;
                     }

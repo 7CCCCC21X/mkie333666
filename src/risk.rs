@@ -329,6 +329,18 @@ pub struct Risk {
     /// Optional net-position deviation warning threshold in basis points (0 = off; 100..=10000, e.g. 1500 = 15%).
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub net_deviation_alert_bps: u32,
+    /// Opt-in catch-up using current signal's chase ceiling instead of each missed lot's older historical
+    /// `max_price` (default: false; still strictly bounded by `max_price`, chase/max_chase_pct, and `add_no_raise_avg_cost`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub catchup_use_current_limit: bool,
+    /// Whether in-flight confirmation buy gaps in `TargetNetPosition` auto-sync once the blocking order
+    /// settles (default: true).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub auto_sync_in_flight: bool,
+    /// Opt-in copying of passive maker BUY fills (`!fill.taker`, resting limit orders filled by counterparty;
+    /// default: false — only active taker buys are copied).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub follow_maker_buys: bool,
 }
 
 /// Optional per-wallet independent risk overrides. Unset fields inherit global limits.
@@ -742,6 +754,9 @@ impl Risk {
             small_fill_accumulate: false,
             allow_manual_takeover: false,
             net_deviation_alert_bps: 0,
+            catchup_use_current_limit: false,
+            auto_sync_in_flight: true,
+            follow_maker_buys: false,
         }
     }
     pub fn apply(&self, cfg: &mut Config) {
@@ -1415,6 +1430,9 @@ impl Risk {
             || weaker_cap(self.pre_round_max_order, new.pre_round_max_order)
             || (!self.pre_round_allow_add && new.pre_round_allow_add)
             || (!self.catchup_enabled && new.catchup_enabled)
+            || (!self.catchup_use_current_limit && new.catchup_use_current_limit)
+            || (!self.auto_sync_in_flight && new.auto_sync_in_flight)
+            || (!self.follow_maker_buys && new.follow_maker_buys)
             || eff_catchup_age(new) > eff_catchup_age(self)
             || weaker_cap(self.catchup_max_order, new.catchup_max_order)
             || (!self.net_continuous_add && new.net_continuous_add)
@@ -1839,6 +1857,51 @@ impl Risk {
                 ),
             ));
         }
+        if self.catchup_use_current_limit != new.catchup_use_current_limit {
+            lines.push(format!(
+                "漏单补齐按当前价上限：{} → {}",
+                if self.catchup_use_current_limit {
+                    "开启（按当前波次追价上限，仍受最高买价/追价/不拉高均价约束）"
+                } else {
+                    "关闭（严格受旧碎片历史限价约束）"
+                },
+                if new.catchup_use_current_limit {
+                    "开启（按当前波次追价上限，仍受最高买价/追价/不拉高均价约束）"
+                } else {
+                    "关闭（严格受旧碎片历史限价约束）"
+                },
+            ));
+        }
+        if self.auto_sync_in_flight != new.auto_sync_in_flight {
+            lines.push(format!(
+                "确认后自动补在途漏单：{} → {}",
+                if self.auto_sync_in_flight {
+                    "开启（前笔确认后自动补齐在途期间差额）"
+                } else {
+                    "关闭（前笔确认后不自动补单）"
+                },
+                if new.auto_sync_in_flight {
+                    "开启（前笔确认后自动补齐在途期间差额）"
+                } else {
+                    "关闭（前笔确认后不自动补单）"
+                },
+            ));
+        }
+        if self.follow_maker_buys != new.follow_maker_buys {
+            lines.push(format!(
+                "跟随被动挂单买入（maker）：{} → {}",
+                if self.follow_maker_buys {
+                    "开启（主动买入与被动挂单成交均跟）"
+                } else {
+                    "关闭（仅跟主动买入）"
+                },
+                if new.follow_maker_buys {
+                    "开启（主动买入与被动挂单成交均跟）"
+                } else {
+                    "关闭（仅跟主动买入）"
+                },
+            ));
+        }
         if self.catchup_max_order != new.catchup_max_order {
             let fmt_co = |v: Amount| {
                 if v == ZERO {
@@ -2032,6 +2095,9 @@ pub fn next_start(c: &Connection, cfg: &Config) -> Result<Risk> {
             small_fill_accumulate: current.small_fill_accumulate,
             allow_manual_takeover: current.allow_manual_takeover,
             net_deviation_alert_bps: current.net_deviation_alert_bps,
+            catchup_use_current_limit: current.catchup_use_current_limit,
+            auto_sync_in_flight: current.auto_sync_in_flight,
+            follow_maker_buys: current.follow_maker_buys,
             // Preserve unchanged strategy overrides when only money limits changed.
             trigger: current.trigger,
             window_ms: current.window_ms,

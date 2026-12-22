@@ -2624,7 +2624,7 @@ impl Engine {
             return Ok(None);
         };
         let risk = Risk::load(c, &self.cfg)?;
-        if !risk.net_continuous_add {
+        if !risk.net_continuous_add || !risk.auto_sync_in_flight {
             self.clear_in_flight_gap_market(&market.id);
             return Ok(None);
         }
@@ -3770,8 +3770,9 @@ impl Engine {
                 ));
             }
             let catchup_on = crate::net_pos::effective_catchup(&risk, rule);
-            let allow_in_flight_catchup =
-                risk.net_continuous_add && rule.and_then(|r| r.catchup_enabled) != Some(false);
+            let allow_in_flight_catchup = risk.net_continuous_add
+                && risk.auto_sync_in_flight
+                && rule.and_then(|r| r.catchup_enabled) != Some(false);
             let small_accum_on = crate::net_pos::effective_small_accum(&risk, rule);
             let catchup_age_ms = crate::net_pos::effective_catchup_age_ms(&risk);
             st.prune_gaps(time, catchup_age_ms);
@@ -3822,16 +3823,17 @@ impl Engine {
                 .levels(f.dir, Side::Buy)
                 .ok()
                 .and_then(|lv| lv.first().map(|r| r.0));
-            // A08: Strictly require a visible ask inside the older lot's historical `min_limit`,
-            // and clamp `limit` down to `min_limit` when merging so older small lots can never
-            // execute above their original price ceiling (only merging if strictly beneficial).
+            // A08: Strictly require a visible ask inside the older lot's historical `min_limit`
+            // (unless `catchup_use_current_limit` is explicitly enabled), and clamp `limit` down
+            // to `min_limit` when merging so older small lots never exceed their price ceiling.
             let mut small_used = ZERO;
             if !in_flight_sync && small_accum_on && !st.small_accum.is_empty() {
-                let small_cap = if st.small_accum.min_limit > ZERO {
-                    limit.min(st.small_accum.min_limit)
-                } else {
-                    limit
-                };
+                let small_cap =
+                    if !risk.catchup_use_current_limit && st.small_accum.min_limit > ZERO {
+                        limit.min(st.small_accum.min_limit)
+                    } else {
+                        limit
+                    };
                 if best_ask_now.is_some_and(|ask| ask <= small_cap) {
                     let cand_small = st
                         .small_accum
@@ -3867,8 +3869,8 @@ impl Engine {
             }
             let base_net_delta = normal_inc.plus(small_used)?.min(total_shortfall);
             // Select eligible catch-up shares when `catchup_on` OR for fresh in-flight confirmation
-            // blocks (`is_in_flight_gap_reason`) when `net_continuous_add` is enabled, measuring exact
-            // multi-level cash+fee spend against `catchup_max_order` and strictly honoring `lot.max_price`.
+            // blocks (`is_in_flight_gap_reason`) when `auto_sync_in_flight` & `net_continuous_add` are
+            // enabled, measuring exact multi-level cash+fee spend against `catchup_max_order`.
             let plan_spend = |p: &crate::net_pos::NetBookPlan| -> Result<Amount> {
                 if m.protocol == crate::protocol::Protocol::Predict {
                     p.cash_needed.plus(p.est_fee_usdt)
@@ -3923,9 +3925,25 @@ impl Engine {
                     {
                         continue;
                     }
-                    // Historical price ceiling guard: NEVER catch up a missed lot above its own
-                    // original `lot.max_price`!
-                    if best_ask_now.is_some_and(|ask| ask > lot.max_price) {
+                    // Historical price ceiling guard: by default NEVER catch up a missed lot above
+                    // its original `lot.max_price`. When `catchup_use_current_limit` is enabled,
+                    // allow using the current wave's chase ceiling (still strictly capped by
+                    // `wallet_max_price`, `eff_chase` / `max_chase_pct`, and `add_no_raise_avg_cost`).
+                    let lot_cap = if risk.catchup_use_current_limit {
+                        if in_flight_sync {
+                            let ref_cap = if st.last_in_flight_vwap > ZERO {
+                                wallet_max_price.min(st.last_in_flight_vwap.plus(eff_chase)?)
+                            } else {
+                                lot.max_price
+                            };
+                            limit.min(ref_cap)
+                        } else {
+                            limit
+                        }
+                    } else {
+                        lot.max_price
+                    };
+                    if best_ask_now.is_some_and(|ask| ask > lot_cap) {
                         continue;
                     }
                     let want_take = lot.remaining_shares.min(headroom);
@@ -3933,7 +3951,7 @@ impl Engine {
                         continue;
                     }
                     let next_cap = catchup_limit_cap
-                        .map_or(lot.max_price, |prev| prev.min(lot.max_price))
+                        .map_or(lot_cap, |prev| prev.min(lot_cap))
                         .min(limit);
                     let trial_net = base_net_delta.plus(catchup_shares)?.plus(want_take)?;
                     let trial_plan = crate::net_pos::gross_shares_for_net_buy(
@@ -5302,10 +5320,13 @@ impl Engine {
                 };
                 return Ok(Decision::skip_note("等待退出排队", note));
             }
-            if !hard_freeze && has_pending && buy && f.taker {
-                // B01: Transient in-flight order on this market blocked a qualified BUY signal;
-                // record missed shares into `GapLot` so `catchup_enabled` can recover cleanly.
-                record_early_net_miss_gap(c, before, None, "同市场有在途订单")?;
+            if !hard_freeze && has_pending && buy {
+                let risk_pending = Risk::load(c, cfg)?;
+                if f.taker || risk_pending.follow_maker_buys {
+                    // B01: Transient in-flight order on this market blocked a qualified BUY signal;
+                    // record missed shares into `GapLot` so `catchup_enabled` / `auto_sync_in_flight` can recover cleanly.
+                    record_early_net_miss_gap(c, before, None, "同市场有在途订单")?;
+                }
             }
             if follows && f.side == Side::Sell {
                 record_in_flight_buy_sell(c)?;
@@ -5315,11 +5336,11 @@ impl Engine {
             return Ok(Decision::skip("冻结"));
         }
         if buy {
-            if !f.taker {
+            // Live-editable risk parameters (including instant_follow, follow_maker_buys, trigger, window, maxPrice, streaks).
+            let risk = Risk::load(c, cfg)?;
+            if !f.taker && !risk.follow_maker_buys {
                 return Ok(Decision::skip("被动买入"));
             }
-            // Live-editable risk parameters (including instant_follow, trigger, window, maxPrice, streaks).
-            let risk = Risk::load(c, cfg)?;
             let eff_trigger = risk.effective_trigger(cfg);
             let eff_window_ms = risk.effective_window_ms(cfg);
             let eff_confirmations = risk.effective_confirmations(cfg);

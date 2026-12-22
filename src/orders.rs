@@ -2473,11 +2473,16 @@ pub fn reconcile(
                             &risk_now,
                             rules_now.get(&intent.leader),
                         );
+                        let consume_price = if risk_now.catchup_use_current_limit {
+                            ZERO
+                        } else {
+                            intent.limit
+                        };
                         let _ = st.consume_gaps_filtered(
                             catchup_filled,
                             gap_ts,
                             crate::net_pos::effective_catchup_age_ms(&risk_now),
-                            intent.limit,
+                            consume_price,
                             in_flight_only,
                         )?;
                     }

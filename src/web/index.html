@@ -214,6 +214,22 @@
               <span class="field"><input id="f-catchup-max-order" inputmode="decimal" spellcheck="false"><span class="unit">U</span></span>
               <span class="hint">0 为沿用单笔上限；填正数可额外限制单次合并补齐的金额</span>
             </div>
+            <div class="field-row" id="row-catchup-cur-limit" hidden>
+              <label for="f-catchup-cur-limit">补齐按当前价上限（默认关闭）</label>
+              <span class="field"><select id="f-catchup-cur-limit">
+                <option value="off">关闭（默认，严格受旧碎片历史限价约束）</option>
+                <option value="on">开启（按当前波次追价上限补齐，仍受最高买价/追价/不拉高均价约束）</option>
+              </select></span>
+              <span class="hint">大户拉盘涨价时，开启后不再被旧碎片记录的历史限价卡死</span>
+            </div>
+            <div class="field-row" id="row-auto-sync-in-flight" hidden>
+              <label for="f-auto-sync-in-flight">确认后自动补在途漏单</label>
+              <span class="field"><select id="f-auto-sync-in-flight">
+                <option value="on">开启（默认，前笔确认后自动补齐在途期间新增净持仓差额）</option>
+                <option value="off">关闭（前笔确认后不自动补单）</option>
+              </select></span>
+              <span class="hint">无需等待目标下一波新买单，单笔一次性补齐不循环，若目标已卖出自动取消</span>
+            </div>
             <div class="field-row" id="row-small-fill-accum" hidden>
               <label for="f-small-fill-accum">小额合并累计（默认关闭）</label>
               <span class="field"><select id="f-small-fill-accum">
@@ -339,6 +355,11 @@
               <label for="f-trigger-mode">触发模式</label>
               <span class="field"><select id="f-trigger-mode"><option value="threshold">按窗口金额门槛触发</option><option value="instant">即时跟单（一有主动买入就自动跟）</option></select></span>
               <span class="hint">开启即时跟单后不再要求窗口内买满门槛，出块即跟</span>
+            </div>
+            <div class="field-row">
+              <label for="f-follow-maker-buys">跟被动挂单买入（maker）</label>
+              <span class="field"><select id="f-follow-maker-buys"><option value="off">关闭（默认，仅跟主动买入）</option><option value="on">开启（目标挂单被吃也触发跟单买入）</option></select></span>
+              <span class="hint">默认仅跟目标主动吃单买入；开启后被动挂单成交也参与跟单（仍受最高买价、追价和资金风控约束）</span>
             </div>
             <div class="field-row" id="row-trigger">
               <label for="f-trigger">触发门槛</label>

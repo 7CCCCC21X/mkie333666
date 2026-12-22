@@ -2236,3 +2236,551 @@ fn missed_report_excludes_small_accum_and_target_reached_skips() -> Result<()> {
     );
     Ok(())
 }
+
+/// Regression: `catchup_use_current_limit` allows catching up older missed lots when the target
+/// pushes price up (while still enforcing `wallet_max_price` and current chase ceiling) AND retires
+/// the caught-up GapLots cleanly in `orders::reconcile`. Also tests post-confirm `drain_in_flight_buy_gaps`.
+#[test]
+fn catchup_use_current_limit_unblocks_rising_price_and_retires_lots() -> Result<()> {
+    let mut cfg = Config::load("config.json")?;
+    cfg.cash = a("1000");
+    cfg.max_order = a("200");
+    cfg.max_market = a("500");
+    cfg.loss = a("500");
+    cfg.chase = a("0.01");
+    cfg.max_price = a("0.95");
+    let w = Watchlist::load("watchlist.json")?;
+    let wa = w.accounts[0].address.clone();
+    let t0 = now();
+    let m = fixture_market("5448801", t0 - 30_000)?;
+    let configured = follow::configured(&cfg, &w, false);
+
+    // Part A: Normal triggering BUY with catchup_enabled=true.
+    let run_case = |use_cur: bool, ask_str: &str| -> Result<(Amount, usize)> {
+        let mut c = db::memory()?;
+        db::write(&mut c, |tx| {
+            follow::adopt(tx, &cfg, &w, &configured, t0)?;
+            let mut r = Risk::of(&cfg);
+            r.ratio = a("0.01");
+            r.sizing_mode = SizingMode::TargetNetPosition;
+            r.instant_follow = true;
+            r.net_continuous_add = true;
+            r.catchup_enabled = true;
+            r.catchup_use_current_limit = use_cur;
+            r.auto_sync_in_flight = true;
+            r.max_order = a("200");
+            r.max_market = a("500");
+            r.loss = a("500");
+            db::put(tx, "risk", &r)?;
+            Engine::verify_target(tx, &m.id, &wa, 999, [ZERO, ZERO], t0)?;
+            Ok(())
+        })?;
+        let e = Engine::new(&cfg, &w);
+        // 1st BUY: target buys 200 @ 0.50 -> we buy 2 shares.
+        let b0 = book_with(t0, &[("0.50", "5000")], &[("0.49", "5000")]);
+        let f0 = mk_fill(&m, &wa, 1, Direction::U, Side::Buy, a("100"), a("200"), t0);
+        let d0 = db::write(&mut c, |tx| {
+            e.ingest(
+                tx,
+                Observation {
+                    fill: &f0,
+                    market: &m,
+                    book: Some(&b0),
+                    observed: t0,
+                    now: t0,
+                    history: false,
+                },
+                &encode_log(&m, &f0),
+            )
+        })?;
+        assert_eq!(d0.reason, "BUY");
+
+        // 2nd BUY: target buys 1,000 @ 0.51 while ask is 0.60 -> missed, recorded as GapLot(max_price=0.52, 10 shares).
+        let t1 = t0 + 1_000;
+        let b_miss = book_with(t1, &[("0.60", "5000")], &[("0.59", "5000")]);
+        let f1 = mk_fill(&m, &wa, 2, Direction::U, Side::Buy, a("510"), a("1000"), t1);
+        let d1 = db::write(&mut c, |tx| {
+            e.ingest(
+                tx,
+                Observation {
+                    fill: &f1,
+                    market: &m,
+                    book: Some(&b_miss),
+                    observed: t1,
+                    now: t1,
+                    history: false,
+                },
+                &encode_log(&m, &f1),
+            )
+        })?;
+        assert_ne!(d1.reason, "BUY");
+        let st_mid = NetTrackState::load(&c, &m.id, &wa, Direction::U)?.unwrap();
+        assert_eq!(st_mid.pending_gaps.len(), 1);
+        assert_eq!(st_mid.pending_gaps[0].max_price, a("0.52"));
+
+        // 3rd BUY: target sweeps 200 @ 0.53 (new chase limit = 0.54); book ask is `ask_str`.
+        let t2 = t0 + 2_000;
+        let b2 = book_with(t2, &[(ask_str, "5000")], &[("0.52", "5000")]);
+        let f2 = mk_fill(&m, &wa, 3, Direction::U, Side::Buy, a("106"), a("200"), t2);
+        let _d2 = db::write(&mut c, |tx| {
+            e.ingest(
+                tx,
+                Observation {
+                    fill: &f2,
+                    market: &m,
+                    book: Some(&b2),
+                    observed: t2,
+                    now: t2,
+                    history: false,
+                },
+                &encode_log(&m, &f2),
+            )
+        })?;
+        let pf = Portfolio::load(&c, &cfg, t2)?;
+        let (_, pos) = pf.find_open_for(&m.id, &wa).unwrap();
+        let st_after = NetTrackState::load(&c, &m.id, &wa, Direction::U)?.unwrap();
+        Ok((pos.qty, st_after.pending_gaps.len()))
+    };
+
+    // Default OFF: ask=0.54 > old lot.max_price=0.52 -> buys ONLY 2 current shares (~4 total), 1 gap remains!
+    let (qty_off, gaps_off) = run_case(false, "0.54")?;
+    assert!(
+        qty_off >= a("3.8") && qty_off <= a("4.2"),
+        "with catchup_use_current_limit=false expected ~4 shares, got {qty_off}"
+    );
+    assert_eq!(gaps_off, 1, "old 0.52 gap must remain untouched when OFF");
+
+    // Enabled ON: ask=0.54 <= current chase limit 0.54 -> catches up all 10 missed shares (~14 total) AND retires GapLot!
+    let (qty_on, gaps_on) = run_case(true, "0.54")?;
+    assert!(
+        qty_on >= a("13.5") && qty_on <= a("14.5"),
+        "with catchup_use_current_limit=true expected ~14 shares (2+10+2), got {qty_on}"
+    );
+    assert_eq!(
+        gaps_on, 0,
+        "caught-up GapLot must be retired cleanly in orders::reconcile when filled at 0.54"
+    );
+
+    // Guard: Enabled ON MUST still refuse ask=0.56 > current chase limit 0.54 (never infinite chasing)!
+    let (qty_cap, gaps_cap) = run_case(true, "0.56")?;
+    assert!(
+        qty_cap <= a("2.2"),
+        "ask 0.56 > current limit 0.54 must NOT buy, got {qty_cap}"
+    );
+    assert!(gaps_cap >= 1);
+
+    // Part B: Post-confirm `drain_in_flight_buy_gaps` with `catchup_use_current_limit = true`
+    // uses `last_in_flight_vwap + chase` (NOT raw `wallet_max_price = 0.95`)!
+    let mut c = db::memory()?;
+    db::write(&mut c, |tx| {
+        follow::adopt(tx, &cfg, &w, &configured, t0)?;
+        let mut r = Risk::of(&cfg);
+        r.ratio = a("0.01");
+        r.sizing_mode = SizingMode::TargetNetPosition;
+        r.instant_follow = true;
+        r.net_continuous_add = true;
+        r.catchup_enabled = false;
+        r.catchup_use_current_limit = true;
+        r.auto_sync_in_flight = true;
+        r.max_order = a("200");
+        r.max_market = a("500");
+        r.loss = a("500");
+        db::put(tx, "risk", &r)?;
+        Engine::verify_target(tx, &m.id, &wa, 999, [ZERO, ZERO], t0)?;
+        Ok(())
+    })?;
+    let e = Engine::new(&cfg, &w);
+    let b0 = book_with(t0, &[("0.51", "5000")], &[("0.50", "5000")]);
+    let f0 = mk_fill(&m, &wa, 1, Direction::U, Side::Buy, a("102"), a("200"), t0);
+    assert_eq!(
+        db::write(&mut c, |tx| {
+            e.ingest(
+                tx,
+                Observation {
+                    fill: &f0,
+                    market: &m,
+                    book: Some(&b0),
+                    observed: t0,
+                    now: t0,
+                    history: false,
+                },
+                &encode_log(&m, &f0),
+            )
+        })?
+        .reason,
+        "BUY"
+    );
+    // Simulate in-flight pending order while whale buys 1,000 @ 0.51 (lot.max_price=0.52),
+    // then 1,000 @ 0.53 (last_in_flight_vwap=0.53 -> ref chase ceiling = 0.54).
+    let f_blk = mk_fill(
+        &m,
+        &wa,
+        2,
+        Direction::U,
+        Side::Buy,
+        a("10"),
+        a("20"),
+        t0 + 50,
+    );
+    let q_blk = orders::quote(&m, &b0, Direction::U, Side::Buy, a("2"), a("0.52"))?;
+    let i_blk = Intent::plan(&f_blk, 2, a("2"), a("0.52"), a("0.51"), q_blk);
+    let blk_hash = i_blk.hash.clone();
+    db::write(&mut c, |tx| {
+        assert!(i_blk.reserve(tx)?);
+        Ok(())
+    })?;
+    let f_a = mk_fill(
+        &m,
+        &wa,
+        3,
+        Direction::U,
+        Side::Buy,
+        a("510"),
+        a("1000"),
+        t0 + 500,
+    );
+    let f_b = mk_fill(
+        &m,
+        &wa,
+        4,
+        Direction::U,
+        Side::Buy,
+        a("530"),
+        a("1000"),
+        t0 + 1_000,
+    );
+    db::write(&mut c, |tx| {
+        e.ingest(
+            tx,
+            Observation {
+                fill: &f_a,
+                market: &m,
+                book: Some(&b0),
+                observed: t0 + 500,
+                now: t0 + 500,
+                history: false,
+            },
+            &encode_log(&m, &f_a),
+        )
+    })?;
+    db::write(&mut c, |tx| {
+        e.ingest(
+            tx,
+            Observation {
+                fill: &f_b,
+                market: &m,
+                book: Some(&b0),
+                observed: t0 + 1_000,
+                now: t0 + 1_000,
+                history: false,
+            },
+            &encode_log(&m, &f_b),
+        )
+    })?;
+    db::write(&mut c, |tx| {
+        orders::reconcile(
+            tx,
+            &cfg,
+            &blk_hash,
+            Status::Cancelled,
+            Receipt::default(),
+            t0 + 2_000,
+        )
+    })?;
+    // Ask = 0.56 > 0.53 + 0.01 = 0.54 MUST still be refused (proves wallet_max_price 0.95 is NOT used unboundedly!).
+    let b_too_high = book_with(t0 + 2_000, &[("0.56", "5000")], &[("0.54", "5000")]);
+    assert!(
+        db::write(&mut c, |tx| {
+            e.drain_in_flight_buy_gaps(tx, &m, Some(&b_too_high), t0 + 2_000)
+        })?
+        .is_none(),
+        "in-flight sync with catchup_use_current_limit=true must stay bounded by last_in_flight_vwap + chase"
+    );
+    // Ask = 0.54 <= 0.54 MUST catch up BOTH the 0.51 lot (10 shares) and 0.53 lot (10 shares) -> ~22 total!
+    let b_ok = book_with(t0 + 2_100, &[("0.54", "5000")], &[("0.52", "5000")]);
+    let d_sync = db::write(&mut c, |tx| {
+        e.drain_in_flight_buy_gaps(tx, &m, Some(&b_ok), t0 + 2_100)
+    })?
+    .expect("in-flight sync at 0.54 must succeed");
+    assert_eq!(d_sync.reason, "BUY");
+    let pf_end = Portfolio::load(&c, &cfg, t0 + 2_100)?;
+    let (_, pos_end) = pf_end.find_open_for(&m.id, &wa).unwrap();
+    assert!(
+        pos_end.qty >= a("21.5") && pos_end.qty <= a("22.5"),
+        "expected ~22 net shares (1% of 2200), got {}",
+        pos_end.qty
+    );
+    Ok(())
+}
+
+/// Regression: turning `auto_sync_in_flight = false` disables post-confirmation automatic gap draining.
+#[test]
+fn auto_sync_in_flight_toggle_disables_post_confirm_drain() -> Result<()> {
+    let mut cfg = Config::load("config.json")?;
+    cfg.cash = a("1000");
+    cfg.max_order = a("200");
+    cfg.max_market = a("500");
+    cfg.loss = a("500");
+    cfg.chase = a("0.01");
+    let w = Watchlist::load("watchlist.json")?;
+    let wa = w.accounts[0].address.clone();
+    let t0 = now();
+    let m = fixture_market("5448802", t0 - 30_000)?;
+    let configured = follow::configured(&cfg, &w, false);
+    let mut c = db::memory()?;
+    db::write(&mut c, |tx| {
+        follow::adopt(tx, &cfg, &w, &configured, t0)?;
+        let mut r = Risk::of(&cfg);
+        r.ratio = a("0.01");
+        r.sizing_mode = SizingMode::TargetNetPosition;
+        r.instant_follow = true;
+        r.net_continuous_add = true;
+        r.auto_sync_in_flight = false;
+        r.max_order = a("200");
+        r.max_market = a("500");
+        r.loss = a("500");
+        db::put(tx, "risk", &r)?;
+        Engine::verify_target(tx, &m.id, &wa, 999, [ZERO, ZERO], t0)?;
+        Ok(())
+    })?;
+    let e = Engine::new(&cfg, &w);
+    let b0 = book_with(t0, &[("0.50", "5000")], &[("0.49", "5000")]);
+    let f0 = mk_fill(&m, &wa, 1, Direction::U, Side::Buy, a("100"), a("200"), t0);
+    assert_eq!(
+        db::write(&mut c, |tx| {
+            e.ingest(
+                tx,
+                Observation {
+                    fill: &f0,
+                    market: &m,
+                    book: Some(&b0),
+                    observed: t0,
+                    now: t0,
+                    history: false,
+                },
+                &encode_log(&m, &f0),
+            )
+        })?
+        .reason,
+        "BUY"
+    );
+    let f_blk = mk_fill(
+        &m,
+        &wa,
+        2,
+        Direction::U,
+        Side::Buy,
+        a("10"),
+        a("20"),
+        t0 + 50,
+    );
+    let q_blk = orders::quote(&m, &b0, Direction::U, Side::Buy, a("2"), a("0.51"))?;
+    let i_blk = Intent::plan(&f_blk, 2, a("2"), a("0.51"), a("0.50"), q_blk);
+    let blk_hash = i_blk.hash.clone();
+    db::write(&mut c, |tx| {
+        assert!(i_blk.reserve(tx)?);
+        Ok(())
+    })?;
+    let f1 = mk_fill(
+        &m,
+        &wa,
+        3,
+        Direction::U,
+        Side::Buy,
+        a("500"),
+        a("1000"),
+        t0 + 500,
+    );
+    db::write(&mut c, |tx| {
+        e.ingest(
+            tx,
+            Observation {
+                fill: &f1,
+                market: &m,
+                book: Some(&b0),
+                observed: t0 + 500,
+                now: t0 + 500,
+                history: false,
+            },
+            &encode_log(&m, &f1),
+        )
+    })?;
+    db::write(&mut c, |tx| {
+        orders::reconcile(
+            tx,
+            &cfg,
+            &blk_hash,
+            Status::Cancelled,
+            Receipt::default(),
+            t0 + 1_000,
+        )
+    })?;
+
+    // With auto_sync_in_flight=false, drain MUST return None even though ask=0.50 <= 0.51!
+    let d_off = db::write(&mut c, |tx| {
+        e.drain_in_flight_buy_gaps(tx, &m, Some(&b0), t0 + 1_000)
+    })?;
+    assert!(
+        d_off.is_none(),
+        "auto_sync_in_flight=false must disable post-confirm auto-sync"
+    );
+
+    // Re-enabling auto_sync_in_flight=true allows draining immediately!
+    db::write(&mut c, |tx| {
+        let mut r = Risk::load(tx, &cfg)?;
+        r.auto_sync_in_flight = true;
+        db::put(tx, "risk", &r)?;
+        Ok(())
+    })?;
+    e.mark_in_flight_gap_market(&m.id);
+    let b_on = book_with(t0 + 1_100, &[("0.50", "5000")], &[("0.49", "5000")]);
+    let d_on = db::write(&mut c, |tx| {
+        e.drain_in_flight_buy_gaps(tx, &m, Some(&b_on), t0 + 1_100)
+    })?;
+    assert_eq!(d_on.expect("drain must fire once enabled").reason, "BUY");
+    Ok(())
+}
+
+/// Regression: `follow_maker_buys` controls whether passive maker BUY fills (`taker=false`)
+/// trigger copy buys and record in-flight gaps when blocked by pending orders.
+#[test]
+fn follow_maker_buys_toggle_controls_passive_maker_copies_and_in_flight_gaps() -> Result<()> {
+    let mut cfg = Config::load("config.json")?;
+    cfg.cash = a("1000");
+    cfg.max_order = a("200");
+    cfg.max_market = a("500");
+    cfg.loss = a("500");
+    cfg.chase = a("0.01");
+    let w = Watchlist::load("watchlist.json")?;
+    let wa = w.accounts[0].address.clone();
+    let t0 = now();
+    let m = fixture_market("5448803", t0 - 30_000)?;
+    let configured = follow::configured(&cfg, &w, false);
+    let mut c = db::memory()?;
+    db::write(&mut c, |tx| {
+        follow::adopt(tx, &cfg, &w, &configured, t0)?;
+        let mut r = Risk::of(&cfg);
+        r.ratio = a("0.05");
+        r.sizing_mode = SizingMode::TargetNetPosition;
+        r.instant_follow = true;
+        r.follow_maker_buys = false;
+        r.max_order = a("200");
+        r.max_market = a("500");
+        r.loss = a("500");
+        db::put(tx, "risk", &r)?;
+        Engine::verify_target(tx, &m.id, &wa, 999, [ZERO, ZERO], t0)?;
+        Ok(())
+    })?;
+    let e = Engine::new(&cfg, &w);
+    let b0 = book_with(t0, &[("0.50", "5000")], &[("0.49", "5000")]);
+
+    // Default OFF: passive maker buy MUST skip with "被动买入".
+    let mut f_maker1 = mk_fill(&m, &wa, 1, Direction::U, Side::Buy, a("100"), a("200"), t0);
+    f_maker1.taker = false;
+    let d1 = db::write(&mut c, |tx| {
+        e.ingest(
+            tx,
+            Observation {
+                fill: &f_maker1,
+                market: &m,
+                book: Some(&b0),
+                observed: t0,
+                now: t0,
+                history: false,
+            },
+            &encode_log(&m, &f_maker1),
+        )
+    })?;
+    assert_eq!(d1.reason, "被动买入");
+    assert!(d1.intent.is_none());
+
+    // Turn ON follow_maker_buys: passive maker buy now triggers BUY cleanly!
+    db::write(&mut c, |tx| {
+        let mut r = Risk::load(tx, &cfg)?;
+        r.follow_maker_buys = true;
+        db::put(tx, "risk", &r)?;
+        Ok(())
+    })?;
+    let mut f_maker2 = mk_fill(
+        &m,
+        &wa,
+        2,
+        Direction::U,
+        Side::Buy,
+        a("100"),
+        a("200"),
+        t0 + 500,
+    );
+    f_maker2.taker = false;
+    let d2 = db::write(&mut c, |tx| {
+        e.ingest(
+            tx,
+            Observation {
+                fill: &f_maker2,
+                market: &m,
+                book: Some(&b0),
+                observed: t0 + 500,
+                now: t0 + 500,
+                history: false,
+            },
+            &encode_log(&m, &f_maker2),
+        )
+    })?;
+    assert_eq!(
+        d2.reason, "BUY",
+        "follow_maker_buys=true must copy maker BUY"
+    );
+    assert!(d2.intent.is_some());
+
+    // While a pending order is in flight and follow_maker_buys=true, a blocked maker BUY records an in-flight GapLot!
+    let f_blk = mk_fill(
+        &m,
+        &wa,
+        3,
+        Direction::U,
+        Side::Buy,
+        a("10"),
+        a("20"),
+        t0 + 600,
+    );
+    let q_blk = orders::quote(&m, &b0, Direction::U, Side::Buy, a("2"), a("0.51"))?;
+    let i_blk = Intent::plan(&f_blk, 2, a("2"), a("0.51"), a("0.50"), q_blk);
+    db::write(&mut c, |tx| {
+        assert!(i_blk.reserve(tx)?);
+        Ok(())
+    })?;
+    let mut f_maker3 = mk_fill(
+        &m,
+        &wa,
+        4,
+        Direction::U,
+        Side::Buy,
+        a("200"),
+        a("400"),
+        t0 + 1_000,
+    );
+    f_maker3.taker = false;
+    let d3 = db::write(&mut c, |tx| {
+        e.ingest(
+            tx,
+            Observation {
+                fill: &f_maker3,
+                market: &m,
+                book: Some(&b0),
+                observed: t0 + 1_000,
+                now: t0 + 1_000,
+                history: false,
+            },
+            &encode_log(&m, &f_maker3),
+        )
+    })?;
+    assert_eq!(d3.reason, "冻结");
+    let st = NetTrackState::load(&c, &m.id, &wa, Direction::U)?.unwrap();
+    assert!(
+        st.pending_gaps
+            .iter()
+            .any(|g| g.reason == "同市场有在途订单"),
+        "in-flight maker buy must record GapLot when follow_maker_buys=true"
+    );
+    Ok(())
+}

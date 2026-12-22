@@ -2974,6 +2974,9 @@ async fn net_position_web_api_version_guard_takeover_and_decisions_pagination() 
         "catchupMaxOrder > maxOrder must be rejected"
     );
     next["catchupMaxOrder"] = json!("4");
+    next["catchupUseCurrentLimit"] = json!(true);
+    next["autoSyncInFlight"] = json!(false);
+    next["followMakerBuys"] = json!(true);
     next["smallFillAccumulate"] = json!(true);
     next["allowManualTakeover"] = json!(false);
     next["netDeviationAlertBps"] = json!(500);
@@ -2997,6 +3000,12 @@ async fn net_position_web_api_version_guard_takeover_and_decisions_pagination() 
     );
     assert_eq!(saved.body["limits"]["catchup_enabled"], json!(true));
     assert_eq!(saved.body["limits"]["catchup_max_age_ms"], json!(45000));
+    assert_eq!(
+        saved.body["limits"]["catchup_use_current_limit"],
+        json!(true)
+    );
+    assert_eq!(saved.body["limits"]["auto_sync_in_flight"], json!(false));
+    assert_eq!(saved.body["limits"]["follow_maker_buys"], json!(true));
     assert_eq!(saved.body["limits"]["small_fill_accumulate"], json!(true));
     assert_eq!(saved.body["limits"]["allow_manual_takeover"], json!(false));
 

@@ -604,6 +604,15 @@ fn limits(c: &Connection, cfg: &Config) -> Result<Value> {
             "net_deviation_alert_bps".into(),
             json!(risk.net_deviation_alert_bps),
         );
+        map.insert(
+            "catchup_use_current_limit".into(),
+            json!(risk.catchup_use_current_limit),
+        );
+        map.insert(
+            "auto_sync_in_flight".into(),
+            json!(risk.auto_sync_in_flight),
+        );
+        map.insert("follow_maker_buys".into(), json!(risk.follow_maker_buys));
     }
     Ok(obj)
 }

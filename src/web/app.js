@@ -1285,6 +1285,11 @@
     } else {
       execParts.push('同向加仓关闭');
     }
+    if (L.follow_maker_buys) {
+      execParts.push('跟被动挂单开');
+    } else {
+      execParts.push('仅跟主动买入');
+    }
     let preRoundText;
     if (L.allow_pre_round === false) {
       preRoundText = '禁止盘前开仓（仅正式开盘后买入，不影响跟卖）';
@@ -1296,11 +1301,13 @@
       preRoundText = pr.length ? '允许（' + pr.join('，') + '）' : '允许（按交易所开盘时间）';
     }
     const netParts = [];
-    if ((L.sizing_mode || R.sizingMode) === 'target_net_position' || L.catchup_enabled || L.small_fill_accumulate || L.allow_manual_takeover) {
+    if ((L.sizing_mode || R.sizingMode) === 'target_net_position' || L.catchup_enabled || L.catchup_use_current_limit || L.auto_sync_in_flight === false || L.small_fill_accumulate || L.allow_manual_takeover) {
       netParts.push(L.net_continuous_add === false ? '连续加仓关' : '连续加仓开');
       netParts.push(L.catchup_enabled
         ? '漏单补齐开（' + Math.round(Number(L.catchup_max_age_ms || 30000) / 1000) + 's' + (Number(L.catchup_max_order || 0) > 0 ? '，上限 ' + usd(L.catchup_max_order) : '') + '）'
         : '漏单补齐关');
+      netParts.push(L.catchup_use_current_limit ? '补齐按当前价开' : '补齐按旧限价');
+      netParts.push(L.auto_sync_in_flight === false ? '确认后自动补单关' : '确认后自动补单开');
       if (L.small_fill_accumulate) netParts.push('小额合并开');
       if (L.allow_manual_takeover) netParts.push('允许手动接管');
       if (Number(L.net_deviation_alert_bps || 0) > 0) netParts.push('偏离提醒 ≥ ' + norm((Number(L.net_deviation_alert_bps) / 100).toFixed(2)) + '%');
@@ -1327,7 +1334,7 @@
     kv('limits', pairs);
     const restart = o.live ? '改风控文件后执行 sudo bash live.sh start' : '改 config.json 后重启模拟盘';
     $('limits-note').textContent = L.editable
-      ? '跟单模式、按目标实时净持仓比例、漏单补齐、小额合并、金额风控、比例模式、余额占比上限、相对追价上限、单笔精确跳档还原、动态缩单（10%–100%）、限价短等、零成交影子重报实验、同向加仓护栏、盘前开仓开关、即时跟单和连亏保护均可在线调整（也支持 Telegram 私信发 /mode、/ratio 5% 50 net、/tracking、/gaps、/catchup、/fixed、/instant、/tickfix、/cap、/shrink、/wait、/requote、/add），保存后从下一笔决策起生效。其余几项' + restart + '。在服务器上改了' + file + '里这些项中的任何一项再重启，全部以文件为准。'
+      ? '跟单模式、按目标实时净持仓比例、漏单补齐、补齐按当前价、确认后自动补单、跟被动挂单、小额合并、金额风控、比例模式、余额占比上限、相对追价上限、单笔精确跳档还原、动态缩单（10%–100%）、限价短等、零成交影子重报实验、同向加仓护栏、盘前开仓开关、即时跟单和连亏保护均可在线调整（也支持 Telegram 私信点“跟单开关”或发 /switches、/catchup、/catchup_price、/autosync、/maker、/mode、/ratio 5% 50 net、/tracking、/gaps、/fixed、/instant），保存后从下一笔决策起生效。其余几项' + restart + '。在服务器上改了' + file + '里这些项中的任何一项再重启，全部以文件为准。'
       : '机器人换上新版本后，才能在这里在线调整风控参数（' + (o.live ? '实盘：sudo bash live.sh start' : '重启模拟盘') + '）。';
     const editing = !$('limits-form').hidden;
     $('limits-edit').hidden = !L.editable || editing;
@@ -1381,6 +1388,7 @@
     }
     for (const id of [
       'net-pos-note', 'row-net-continuous-add', 'row-catchup-enabled',
+      'row-catchup-cur-limit', 'row-auto-sync-in-flight',
       'row-small-fill-accum', 'row-allow-takeover', 'row-net-dev-alert',
     ]) {
       if ($(id)) $(id).hidden = !isNet;
@@ -1449,6 +1457,8 @@
       $('f-catchup-max-age').value = String(Math.max(1, Math.round(ms / 1000)));
     }
     if ($('f-catchup-max-order')) $('f-catchup-max-order').value = String(v.R.catchupMaxOrder !== undefined ? v.R.catchupMaxOrder : '0');
+    if ($('f-catchup-cur-limit')) $('f-catchup-cur-limit').value = v.R.catchupUseCurrentLimit ? 'on' : 'off';
+    if ($('f-auto-sync-in-flight')) $('f-auto-sync-in-flight').value = v.R.autoSyncInFlight === false ? 'off' : 'on';
     if ($('f-small-fill-accum')) $('f-small-fill-accum').value = v.R.smallFillAccumulate ? 'on' : 'off';
     if ($('f-allow-takeover')) $('f-allow-takeover').value = v.R.allowManualTakeover ? 'on' : 'off';
     if ($('f-net-dev-alert')) {
@@ -1457,6 +1467,7 @@
     }
     $('f-max-price').value = String(v.R.maxPrice !== undefined ? v.R.maxPrice : v.L.max_price);
     $('f-trigger-mode').value = v.R.instantFollow ? 'instant' : 'threshold';
+    if ($('f-follow-maker-buys')) $('f-follow-maker-buys').value = v.R.followMakerBuys ? 'on' : 'off';
     $('f-trigger').value = String(v.R.trigger !== undefined ? v.R.trigger : v.L.trigger);
     editWindowMs = v.R.windowMs !== undefined ? Number(v.R.windowMs) : Number(v.L.window_ms);
     $('f-window-sec').value = formatWindowSec(editWindowMs);
@@ -1605,6 +1616,12 @@
         if (Number(editBase.catchupMaxAgeMs || 0) > 0) out.catchupMaxAgeMs = Number(editBase.catchupMaxAgeMs);
         if (editBase.catchupMaxOrder && Number(editBase.catchupMaxOrder) > 0) out.catchupMaxOrder = String(editBase.catchupMaxOrder);
       }
+      if ($('f-catchup-cur-limit') && $('f-catchup-cur-limit').value === 'on') {
+        out.catchupUseCurrentLimit = true;
+      }
+      if ($('f-auto-sync-in-flight') && $('f-auto-sync-in-flight').value === 'off') {
+        out.autoSyncInFlight = false;
+      }
       if ($('f-small-fill-accum') && $('f-small-fill-accum').value === 'on') {
         out.smallFillAccumulate = true;
       }
@@ -1628,12 +1645,17 @@
       if (editBase.catchupEnabled) out.catchupEnabled = true;
       if (Number(editBase.catchupMaxAgeMs || 0) > 0) out.catchupMaxAgeMs = Number(editBase.catchupMaxAgeMs);
       if (editBase.catchupMaxOrder && Number(editBase.catchupMaxOrder) > 0) out.catchupMaxOrder = String(editBase.catchupMaxOrder);
+      if (editBase.catchupUseCurrentLimit) out.catchupUseCurrentLimit = true;
+      if (editBase.autoSyncInFlight === false) out.autoSyncInFlight = false;
       if (editBase.netContinuousAdd === false) out.netContinuousAdd = false;
       if (editBase.smallFillAccumulate) out.smallFillAccumulate = true;
       if (editBase.allowManualTakeover) out.allowManualTakeover = true;
       if (Number(editBase.netDeviationAlertBps || 0) > 0) out.netDeviationAlertBps = Number(editBase.netDeviationAlertBps);
     }
     if (instant) out.instantFollow = true;
+    if ($('f-follow-maker-buys') && $('f-follow-maker-buys').value === 'on') {
+      out.followMakerBuys = true;
+    }
     const readPctZeroOpt = (id, label, key) => {
       const inp = $(id);
       const p = parseOptPctInput(inp.value, label, 0, 100);

@@ -210,6 +210,14 @@ const ADD_BUTTON: &str = "添加跟单";
 const SETTINGS_BUTTON: &str = "跟单设置";
 /// One-tap toggle check for instant-follow mode (copy on any active buy without 3s/500U threshold).
 const INSTANT_BUTTON: &str = "即时跟单";
+/// Opens the interactive copy-trading switch panel (catchup, catchup price, auto-sync, maker buys).
+const SWITCHES_BUTTON: &str = "跟单开关";
+const SWITCHES_MENU_TAG: &str = "switches_menu";
+const SW_CATCHUP_BUTTON: &str = "开关：漏单补齐";
+const SW_CATCHUP_PRICE_BUTTON: &str = "开关：补齐按当前价";
+const SW_AUTOSYNC_BUTTON: &str = "开关：确认后自动补单";
+const SW_MAKER_BUTTON: &str = "开关：跟被动挂单";
+const BACK_MENU_BUTTON: &str = "返回主菜单";
 /// Confirmation button prefix for risk/sizing/trigger changes in private chat.
 const RISK_CONFIRM_BUTTON: &str = "确认修改风控";
 const RISK_CONFIRM_TAG: &str = "confirm_risk";
@@ -219,7 +227,7 @@ const WALLET_RATIO_CONFIRM_TAG: &str = "confirm_wratio";
 /// A confirmation counts only this soon after the tap that asked for it.
 const CONFIRM_MS: i64 = 60_000;
 /// The list behind Telegram's menu button. Picking one sends it at once, like typing it.
-const MENU: [(&str, &str); 38] = [
+const MENU: [(&str, &str); 42] = [
     ("status", "查看数据源、暂停状态和持仓"),
     (
         "check",
@@ -285,6 +293,10 @@ const MENU: [(&str, &str); 38] = [
         "跟单设置：查看当前下单比例/固定金额与即时跟单开关",
     ),
     (
+        "switches",
+        "跟单开关面板：一键切换漏单补齐、补齐按当前价、确认后自动补单、跟被动挂单",
+    ),
+    (
         "ratio",
         "设置全局跟单比例：如 /ratio 5% 50 net（按目标实时净持仓 5%，上限 50 U；也支持 cash|shares|balance）",
     ),
@@ -305,6 +317,18 @@ const MENU: [(&str, &str); 38] = [
     (
         "catchup",
         "漏单补齐开关：/catchup on|off [秒数] [上限U]（默认关闭，仅在下次合格买入时触发）",
+    ),
+    (
+        "catchup_price",
+        "补齐按当前价开关：/catchup_price on|off（不被旧碎片历史限价卡死，仍受追价/最高价约束）",
+    ),
+    (
+        "autosync",
+        "确认后自动补单开关：/autosync on|off（前笔确认后自动补齐在途期间净持仓差额）",
+    ),
+    (
+        "maker",
+        "跟被动挂单开关：/maker on|off（是否跟随目标挂单被吃的被动买入，默认关闭）",
     ),
     (
         "instant",
@@ -340,6 +364,7 @@ const MENU_TEXT: &str = "按钮在输入框下方：
 添加跟单：弹出回复框，直接回复要跟单的地址
 跟单设置：查看当前的跟单模式、下单方式（固定金额/按比例/按目标净持仓）、单笔上限和即时跟单开关
 即时跟单：一键核对并切换“一有主动买入就自动跟”（开启后不再要求 3 秒内买满 500 U）
+跟单开关（/switches）：打开快捷开关菜单，一键切换「漏单补齐」「补齐按当前价」「确认后自动补单」「跟被动挂单」
 暂停开仓：不再开新仓，仍会跟随减仓
 紧急停止：冻结全部自动交易，包括减仓
 暂停开仓和紧急停止要在 60 秒内再点一次确认。解除只能在服务器上操作。
@@ -350,7 +375,7 @@ const MENU_TEXT: &str = "按钮在输入框下方：
 • 切跟单模式：发 /mode independent（多地址独立跟单）、/mode single（单地址先到先跟）或 /mode quorum 2（多钱包同向确认）。
 • 设全局跟单比例/固定金额：发 /ratio 5% 50 net（按目标实时净持仓 5%，上限 50 U）、/ratio 10% 50 或 /fixed 20。
 • 设单钱包独立比例：发 /wratio 地址或名称 10%（修改独立比例）、/wratio 地址或名称 default（仅恢复全局比例，保留其余风控）、/wratio 地址或名称（查看详情）或 /wratios（列表）。
-• 切换实验开关：发 /catchup on 30（漏单补齐，默认关）、/instant on|off、/tickfix on|off、/shrink on 40%、/wait 250、/add 2 或 /requote on|off（实盘零成交重报仅影子记录）。";
+• 快捷开关菜单：点“跟单开关”或发 /switches，或直接发 /catchup on 30、/catchup_price on|off、/autosync on|off、/maker on|off、/instant on|off、/tickfix on|off、/shrink on 40%、/wait 250、/add 2 或 /requote on|off。";
 
 /// The two risk-reducing actions a chat can take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -504,6 +529,16 @@ enum Ask {
     TickFix(String),
     /// `/catchup <on|off> [secs] [max_order]`: toggle missed-fill catch-up in TargetNetPosition mode.
     Catchup(String),
+    /// `/catchup_price [on|off]` or `开关：补齐按当前价`: toggle current-wave chase ceiling for catch-up.
+    CatchupPrice(String),
+    /// `/autosync [on|off]` or `开关：确认后自动补单`: toggle post-confirm in-flight gap auto-sync.
+    AutoSync(String),
+    /// `/maker [on|off]` or `开关：跟被动挂单`: toggle following passive maker BUY fills.
+    Maker(String),
+    /// `/switches` or `跟单开关`: show switch status panel and open switch submenu keyboard.
+    Switches,
+    /// `返回主菜单`: return from submenu keyboard back to main persistent keyboard.
+    BackMenu,
     /// Confirmation button for a checked risk/sizing/trigger change.
     ApplyRisk(Option<i64>),
     /// Confirmation button for a checked per-wallet ratio change.
@@ -675,6 +710,15 @@ fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
         if name == "/catchup" {
             return Some(Ask::Catchup(addresses(text).trim().to_owned()));
         }
+        if name == "/catchup_price" {
+            return Some(Ask::CatchupPrice(addresses(text).trim().to_owned()));
+        }
+        if name == "/autosync" {
+            return Some(Ask::AutoSync(addresses(text).trim().to_owned()));
+        }
+        if name == "/maker" {
+            return Some(Ask::Maker(addresses(text).trim().to_owned()));
+        }
         if name == "/gaps" {
             return Some(Ask::Gaps(addresses(text).trim().to_owned()));
         }
@@ -689,6 +733,7 @@ fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
     Some(match command(text, me) {
         Some("/status") => Ask::Status,
         Some("/settings" | "/config") => Ask::Settings,
+        Some("/switches") => Ask::Switches,
         Some("/wratios") => Ask::WalletRatios,
         Some("/monitor") => Ask::Monitor,
         Some("/active") => Ask::Active,
@@ -708,6 +753,12 @@ fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
             ADD_BUTTON => Ask::Prompt(Mode::Follow),
             SETTINGS_BUTTON => Ask::Settings,
             INSTANT_BUTTON => Ask::Instant(String::new()),
+            SWITCHES_BUTTON => Ask::Switches,
+            SW_CATCHUP_BUTTON => Ask::Catchup("toggle".to_owned()),
+            SW_CATCHUP_PRICE_BUTTON => Ask::CatchupPrice(String::new()),
+            SW_AUTOSYNC_BUTTON => Ask::AutoSync(String::new()),
+            SW_MAKER_BUTTON => Ask::Maker(String::new()),
+            BACK_MENU_BUTTON => Ask::BackMenu,
             text => Page::ALL
                 .into_iter()
                 .find(|p| p.title() == text)
@@ -880,7 +931,11 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
         } else {
             parts.push("同向加仓关闭".into());
         }
-        if risk.sizing_mode == risk::SizingMode::TargetNetPosition || risk.catchup_enabled {
+        if risk.sizing_mode == risk::SizingMode::TargetNetPosition
+            || risk.catchup_enabled
+            || risk.catchup_use_current_limit
+            || !risk.auto_sync_in_flight
+        {
             parts.push(if risk.catchup_enabled {
                 format!(
                     "漏单补齐开（{}秒）",
@@ -889,6 +944,21 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
             } else {
                 "漏单补齐关".into()
             });
+            parts.push(if risk.catchup_use_current_limit {
+                "补齐按当前价开".into()
+            } else {
+                "补齐按旧限价".into()
+            });
+            parts.push(if risk.auto_sync_in_flight {
+                "确认后自动补单开".into()
+            } else {
+                "确认后自动补单关".into()
+            });
+        }
+        if risk.follow_maker_buys {
+            parts.push("跟被动挂单开".into());
+        } else {
+            parts.push("仅跟主动买入".into());
         }
         if risk.small_fill_accumulate {
             parts.push("小额合并开".into());
@@ -942,12 +1012,16 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
 资金风控：每期累计最多 {} U · 同时最多 {} 个市场 · 当日亏损上限 {} U\n\
 买价与连亏：最高买价 {} · 连亏保护：{streak}\n\n\
 快捷修改（私信机器人发送，核对后点确认保存）：\n\
+• 点下方“跟单开关”或发 /switches — 一键切换漏单补齐、补齐按当前价、确认后自动补单、跟被动挂单\n\
 • /mode independent — 切为多地址独立跟单（single 单地址 / quorum 2 多钱包同向确认）\n\
 • /ratio 10% 50 — 按目标买入金额 10% 跟单，单笔上限 50 U（也支持 shares / balance）\n\
 • /ratio 5% 50 net — 按目标实时净持仓 5% 跟单，单笔上限 50 U\n\
 • /wratios — 查看全部跟单及自定义比例钱包；/wratio 地址或名称 10% 设独立比例；/wratio 地址或名称 default 恢复全局\n\
 • /tracking [钱包] — 查看净持仓比例跟踪与偏离；/gaps 查看待补漏单\n\
 • /catchup on 30 — 开启净持仓漏单补齐（30 秒内，仅下次合格买入触发；/catchup off 关闭）\n\
+• /catchup_price on|off — 补齐是否按当前波次追价上限（不被旧碎片历史限价卡死）\n\
+• /autosync on|off — 前笔买单确认完成后是否自动补齐在途期间差额\n\
+• /maker on|off — 是否跟随目标被动挂单（maker）买入\n\
 • /fixed 20 — 切回每单固定 20 U（也可 /fixed 20 50 同时设单笔上限）\n\
 • /cap 10% — 单笔不超过可用余额 10%（/cap off 关闭）\n\
 • /tickfix on — 开启单笔精确 1-wei 跳档还原（默认关闭，仅还原可证明的取整截断）\n\
@@ -963,6 +1037,58 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
         short(risk.loss),
         crate::check::price(eff_max_price),
         short(eff_trigger),
+    ))
+}
+
+/// Interactive status panel for the 4 core copy-execution switches (`/switches` or `跟单开关`).
+fn switches_page(c: &Connection, cfg: &Config, private: bool) -> Result<String> {
+    let live = db::flag(c, "live")?;
+    let risk = Risk::load(c, cfg)?;
+    let mode = if live { "实盘" } else { "模拟" };
+    let cu_state = if risk.catchup_enabled {
+        let cap = if risk.catchup_max_order > ZERO {
+            format!("，单次上限 {} U", short(risk.catchup_max_order))
+        } else {
+            String::new()
+        };
+        format!(
+            "🟢 已开启（有效期 {} 秒{cap}）",
+            crate::net_pos::effective_catchup_age_ms(&risk) / 1000
+        )
+    } else {
+        "⚪ 已关闭（默认）".to_owned()
+    };
+    let cu_price_state = if risk.catchup_use_current_limit {
+        "🟢 已开启（按当前波次追价上限）"
+    } else {
+        "⚪ 已关闭（默认，严格按旧碎片历史限价）"
+    };
+    let autosync_state = if risk.auto_sync_in_flight {
+        "🟢 已开启（默认）"
+    } else {
+        "⚪ 已关闭"
+    };
+    let maker_state = if risk.follow_maker_buys {
+        "🟢 已开启（主动买 + 被动挂单均跟）"
+    } else {
+        "⚪ 已关闭（默认，仅跟主动买入）"
+    };
+    let footer = if private {
+        "点下方对应按钮即可一键核对切换（60 秒内确认后立即生效），点“返回主菜单”切回主键盘。"
+    } else {
+        "修改开关请在和机器人的私信中操作（私信点“跟单开关”或发 /switches 会弹出快捷切换按钮）。"
+    };
+    Ok(format!(
+        "跟单开关面板（{mode}）\n\n\
+1. 漏单补齐（/catchup）：{cu_state}\n\
+   目标下一次合格买入时，合并补齐前面有效期内漏掉的差额\n\n\
+2. 补齐按当前价（/catchup_price）：{cu_price_state}\n\
+   开启后大户拉盘涨价不再被旧碎片历史限价卡死（仍严格受最高买价、追价上限与不拉高均价约束）\n\n\
+3. 确认后自动补单（/autosync）：{autosync_state}\n\
+   前笔买单确认完成后，自动补齐在途 3–5 秒内目标继续加仓产生的净持仓差额，无需等下一波新买单\n\n\
+4. 跟被动挂单（/maker）：{maker_state}\n\
+   开启后目标挂出的限价单被别人砸成交（maker）也会触发跟单买入\n\n\
+{footer}"
     ))
 }
 
@@ -2131,6 +2257,12 @@ fn preview_catchup(
     let mut next = current.clone();
     let lower = parts[0].to_ascii_lowercase();
     match lower.as_str() {
+        "toggle" => {
+            next.catchup_enabled = !current.catchup_enabled;
+            if next.catchup_enabled && next.catchup_max_age_ms == 0 {
+                next.catchup_max_age_ms = crate::net_pos::DEFAULT_CATCHUP_MAX_AGE_MS;
+            }
+        }
         "on" | "1" | "true" | "开" | "开启" => {
             next.catchup_enabled = true;
             if let Some(sec_raw) = parts.get(1) {
@@ -2178,14 +2310,155 @@ fn preview_catchup(
         }
     }
     let note = if next.catchup_enabled {
-        Some(
-            "说明：补齐仅在目标产生下一次合格主动买入信号时触发，严格受各历史漏单原限价、有效期、单笔/单场/余额/日亏上限约束；目标减仓时按比例缩减待补额度，目标清仓或市场结算时自动清空"
-                .to_owned(),
-        )
+        let price_hint = if next.catchup_use_current_limit {
+            "当前已开「补齐按当前价」，将按当前波次追价上限补齐"
+        } else {
+            "当前按旧碎片历史限价补齐；若大户拉盘涨价被卡，可再开启「补齐按当前价」（/catchup_price on）"
+        };
+        Some(format!(
+            "说明：补齐仅在目标产生下一次合格买入信号时触发，严格受有效期、最高买价、追价上限与单笔/单场/余额/日亏上限约束（{price_hint}）；目标减仓时按比例缩减待补额度，目标清仓或市场结算时自动清空"
+        ))
     } else {
         None
     };
     preview_risk_change(c, cfg, "修改净持仓漏单补齐", next, note, code)
+}
+
+fn preview_catchup_price(
+    c: &Connection,
+    cfg: &Config,
+    arg: &str,
+    code: i64,
+) -> Result<(String, Option<(Risk, Risk)>)> {
+    let current = Risk::load(c, cfg)?;
+    let target = match arg.trim().to_ascii_lowercase().as_str() {
+        "" => !current.catchup_use_current_limit,
+        "on" | "1" | "true" | "open" | "开" | "开启" => true,
+        "off" | "0" | "false" | "close" | "关" | "关闭" => false,
+        other => {
+            return Ok((
+                format!(
+                    "无法识别：{other}\n用法：/catchup_price on（按当前波次追价上限补齐）或 /catchup_price off（严格按旧碎片历史限价），直接发 /catchup_price 可一键切换。"
+                ),
+                None,
+            ));
+        }
+    };
+    if target == current.catchup_use_current_limit {
+        let msg = if current.catchup_use_current_limit {
+            "「补齐按当前价」已经是开启状态。如需恢复按旧碎片历史限价，请发 /catchup_price off。"
+        } else {
+            "「补齐按当前价」已经是关闭状态（严格按旧碎片历史限价）。如需开启，请发 /catchup_price on。"
+        };
+        return Ok((msg.into(), None));
+    }
+    let mut next = current.clone();
+    next.catchup_use_current_limit = target;
+    let note = if target {
+        let extra = if !next.catchup_enabled && !next.auto_sync_in_flight {
+            "\n提示：当前「漏单补齐」和「确认后自动补单」均已关闭，开启其中至少一项后该选项才会生效。"
+        } else {
+            ""
+        };
+        format!(
+            "开启后：漏单补齐与确认后自动补单不再被旧碎片历史限价卡死，改为按当前波次追价上限补齐（仍严格受最高买价、固定/相对追价上限、不拉高均价、单笔/单场/余额/日亏上限约束，绝不无限追价）。{extra}"
+        )
+    } else {
+        "关闭后：恢复默认严格模式，仅当盘口卖价 ≤ 旧碎片记录的历史限价时才补齐。".to_owned()
+    };
+    let title = if target {
+        "开启补齐按当前价"
+    } else {
+        "关闭补齐按当前价"
+    };
+    preview_risk_change(c, cfg, title, next, Some(note), code)
+}
+
+fn preview_autosync(
+    c: &Connection,
+    cfg: &Config,
+    arg: &str,
+    code: i64,
+) -> Result<(String, Option<(Risk, Risk)>)> {
+    let current = Risk::load(c, cfg)?;
+    let target = match arg.trim().to_ascii_lowercase().as_str() {
+        "" => !current.auto_sync_in_flight,
+        "on" | "1" | "true" | "open" | "开" | "开启" => true,
+        "off" | "0" | "false" | "close" | "关" | "关闭" => false,
+        other => {
+            return Ok((
+                format!(
+                    "无法识别：{other}\n用法：/autosync on（前笔确认后自动补齐在途漏单）或 /autosync off（关闭），直接发 /autosync 可一键切换。"
+                ),
+                None,
+            ));
+        }
+    };
+    if target == current.auto_sync_in_flight {
+        let msg = if current.auto_sync_in_flight {
+            "「确认后自动补单」已经是开启状态。如需关闭，请发 /autosync off。"
+        } else {
+            "「确认后自动补单」已经是关闭状态。如需开启，请发 /autosync on。"
+        };
+        return Ok((msg.into(), None));
+    }
+    let mut next = current.clone();
+    next.auto_sync_in_flight = target;
+    let note = if target {
+        "开启后：在「按目标实时净持仓」模式下，当你的前笔买单确认完成后，若确认在途期间目标继续加仓被拦住，机器人会自动补齐该部分差额（15 秒内有效，单笔一次性补齐不循环，且若目标已卖出则自动取消）。".to_owned()
+    } else {
+        "关闭后：前笔买单确认完成后不再自动补齐在途期间漏掉的买单差额（若开启了「漏单补齐」，仍可在目标下次新买入时合并补齐）。".to_owned()
+    };
+    let title = if target {
+        "开启确认后自动补单"
+    } else {
+        "关闭确认后自动补单"
+    };
+    preview_risk_change(c, cfg, title, next, Some(note), code)
+}
+
+fn preview_maker(
+    c: &Connection,
+    cfg: &Config,
+    arg: &str,
+    code: i64,
+) -> Result<(String, Option<(Risk, Risk)>)> {
+    let current = Risk::load(c, cfg)?;
+    let target = match arg.trim().to_ascii_lowercase().as_str() {
+        "" => !current.follow_maker_buys,
+        "on" | "1" | "true" | "open" | "开" | "开启" => true,
+        "off" | "0" | "false" | "close" | "关" | "关闭" => false,
+        other => {
+            return Ok((
+                format!(
+                    "无法识别：{other}\n用法：/maker on（跟被动挂单买入）或 /maker off（仅跟主动买入），直接发 /maker 可一键切换。"
+                ),
+                None,
+            ));
+        }
+    };
+    if target == current.follow_maker_buys {
+        let msg = if current.follow_maker_buys {
+            "「跟被动挂单」已经是开启状态（主动买与被动挂单成交均跟）。如需关闭，请发 /maker off。"
+        } else {
+            "「跟被动挂单」已经是关闭状态（仅跟目标主动买入）。如需开启，请发 /maker on。"
+        };
+        return Ok((msg.into(), None));
+    }
+    let mut next = current.clone();
+    next.follow_maker_buys = target;
+    let note = if target {
+        "开启后：目标钱包挂出的限价买单被别人吃掉（被动挂单 / maker 成交）也会触发跟单买入（仍严格受最高买价、追价上限、目标双边持仓拦截、净持仓比例与单笔/单场/余额/日亏上限约束）。注意：目标低价挂单被砸穿时盘口可能正反向急跌，建议开启后观察复盘表现。".to_owned()
+    } else {
+        "关闭后：恢复默认模式，仅跟随目标钱包主动吃单买入（taker），被动挂单成交自动跳过。"
+            .to_owned()
+    };
+    let title = if target {
+        "开启跟被动挂单"
+    } else {
+        "关闭跟被动挂单"
+    };
+    preview_risk_change(c, cfg, title, next, Some(note), code)
 }
 /// The reply to addresses sent after /follow, /watch or /unfollow, and what its button saves:
 /// nothing when there is nothing to save or when the confirmation text would be truncated.
@@ -2743,6 +3016,18 @@ impl Bot {
                 "one_time_keyboard": true,
             }));
         }
+        if last == Some(SWITCHES_MENU_TAG) {
+            return Some(json!({
+                "keyboard": buttons(&[
+                    &[SW_CATCHUP_BUTTON, SW_CATCHUP_PRICE_BUTTON],
+                    &[SW_AUTOSYNC_BUTTON, SW_MAKER_BUTTON],
+                    &[BACK_MENU_BUTTON],
+                ]),
+                "resize_keyboard": true,
+                "is_persistent": true,
+                "input_field_placeholder": "点下方按钮一键切换开关，或点返回主菜单",
+            }));
+        }
         Some(json!({
             "keyboard": buttons(&[
                 &[STATUS_BUTTON, Page::Check.title(), Page::Missed.title()],
@@ -2752,12 +3037,12 @@ impl Bot {
                     Page::Review.title(),
                 ],
                 &[Page::List.title(), Page::Rank.title(), ADD_BUTTON],
-                &[SETTINGS_BUTTON, INSTANT_BUTTON],
+                &[SETTINGS_BUTTON, INSTANT_BUTTON, SWITCHES_BUTTON],
                 &[Act::Pause.button(), Act::Emergency.button()],
             ]),
             "resize_keyboard": true,
             "is_persistent": true,
-            "input_field_placeholder": "点下方按钮，或发 /ratio、/instant、/settings",
+            "input_field_placeholder": "点下方按钮，或发 /switches、/ratio、/settings",
         }))
     }
     pub async fn send(&self, job: &Delivery) -> SendResult {
@@ -3042,6 +3327,7 @@ impl Bot {
             Ask::ReviewDay(arg) => Some(self.review_day(db, arg)),
             Ask::MissedFor(arg) => Some(self.missed_detail(db, arg)),
             Ask::Settings => Some(self.settings_view(db)),
+            Ask::Switches => Some(self.switches_view(db, private)),
             Ask::WalletRatios => Some(self.wratios_view(db)),
             Ask::WalletRatio(arg) if arg.split_whitespace().count() <= 1 => {
                 Some(self.wratio_query_view(db, arg))
@@ -3223,6 +3509,13 @@ impl Bot {
                     }
                 }
                 Ask::Menu => MENU_TEXT.to_owned(),
+                Ask::Switches => {
+                    if private && self.settings.is_some() {
+                        key = format!("{key}:{SWITCHES_MENU_TAG}");
+                    }
+                    page.take().unwrap_or_default()
+                }
+                Ask::BackMenu => "已返回主菜单。".to_owned(),
                 Ask::Cancel => "已取消，没有执行任何操作。".to_owned(),
                 Ask::Confirm(act) => {
                     db::put(c, &waiting_key, &(act.tag(), time))?;
@@ -3253,6 +3546,9 @@ impl Bot {
                 | Ask::Requote(_)
                 | Ask::TickFix(_)
                 | Ask::Catchup(_)
+                | Ask::CatchupPrice(_)
+                | Ask::AutoSync(_)
+                | Ask::Maker(_)
                 | Ask::ApplyRisk(_)
                     if !private =>
                 {
@@ -3270,6 +3566,9 @@ impl Bot {
                 | Ask::Requote(_)
                 | Ask::TickFix(_)
                 | Ask::Catchup(_)
+                | Ask::CatchupPrice(_)
+                | Ask::AutoSync(_)
+                | Ask::Maker(_)
                 | Ask::ApplyRisk(_)
                     if self.settings.is_none() =>
                 {
@@ -3286,7 +3585,10 @@ impl Bot {
                 | Ask::Add(_)
                 | Ask::Requote(_)
                 | Ask::TickFix(_)
-                | Ask::Catchup(_) => {
+                | Ask::Catchup(_)
+                | Ask::CatchupPrice(_)
+                | Ask::AutoSync(_)
+                | Ask::Maker(_) => {
                     let (cfg, _) = self.settings.as_deref().context("缺少设置")?;
                     let (reply, plan) = match &asked {
                         Ask::Ratio(arg) => preview_ratio(c, cfg, arg, message)?,
@@ -3301,6 +3603,9 @@ impl Bot {
                         Ask::Requote(arg) => preview_requote(c, cfg, arg, message)?,
                         Ask::TickFix(arg) => preview_tickfix(c, cfg, arg, message)?,
                         Ask::Catchup(arg) => preview_catchup(c, cfg, arg, message)?,
+                        Ask::CatchupPrice(arg) => preview_catchup_price(c, cfg, arg, message)?,
+                        Ask::AutoSync(arg) => preview_autosync(c, cfg, arg, message)?,
+                        Ask::Maker(arg) => preview_maker(c, cfg, arg, message)?,
                         _ => unreachable!(),
                     };
                     if let Some((base, next)) = plan {
@@ -3339,7 +3644,7 @@ impl Bot {
                             }
                         }
                         None => format!(
-                            "没有保存：请先发送 /mode、/ratio、/fixed 或 /instant，再在 60 秒内点最新核对消息里的“{RISK_CONFIRM_BUTTON}”按钮。"
+                            "没有保存：请先点“跟单开关”或发送 /mode、/ratio、/fixed、/instant 等指令，再在 60 秒内点最新核对消息里的“{RISK_CONFIRM_BUTTON}”按钮。"
                         ),
                     }
                 }
@@ -3490,6 +3795,15 @@ impl Bot {
         let (cfg, _) = settings.as_ref();
         crate::check::snapshot(db, |c| settings_page(c, cfg))
             .unwrap_or_else(|e| format!("跟单设置没有完成：{e:#}"))
+    }
+    /// Interactive 4-switch status panel for `/switches` or `跟单开关`, built on one snapshot.
+    fn switches_view(&self, db: &mut Connection, private: bool) -> String {
+        let Some(settings) = &self.settings else {
+            return "跟单开关只能在常驻进程里使用".to_owned();
+        };
+        let (cfg, _) = settings.as_ref();
+        crate::check::snapshot(db, |c| switches_page(c, cfg, private))
+            .unwrap_or_else(|e| format!("跟单开关没有完成：{e:#}"))
     }
     /// All followed / custom-ratio wallets list for `/wratios`, built on one snapshot.
     fn wratios_view(&self, db: &mut Connection) -> String {
@@ -4097,6 +4411,7 @@ mod tests {
             "添加跟单",
             "跟单设置",
             "即时跟单",
+            "跟单开关",
             "暂停开仓",
             "紧急停止",
         ];
@@ -4228,7 +4543,7 @@ mod tests {
                 [{"text":"状态"},{"text":"全面检查"},{"text":"未跟排查"}],
                 [{"text":"最近决策"},{"text":"订单持仓"},{"text":"复盘"}],
                 [{"text":"跟单名单"},{"text":"钱包排行"},{"text":"添加跟单"}],
-                [{"text":"跟单设置"},{"text":"即时跟单"}],
+                [{"text":"跟单设置"},{"text":"即时跟单"},{"text":"跟单开关"}],
                 [{"text":"暂停开仓"},{"text":"紧急停止"}]
             ])
         );
@@ -4347,6 +4662,7 @@ mod tests {
                     "wake",
                     "refresh",
                     "settings",
+                    "switches",
                     "ratio",
                     "wratios",
                     "wratio",
@@ -4354,6 +4670,9 @@ mod tests {
                     "tracking",
                     "gaps",
                     "catchup",
+                    "catchup_price",
+                    "autosync",
+                    "maker",
                     "instant",
                     "mode",
                     "tickfix",
@@ -4487,6 +4806,7 @@ mod tests {
             "添加跟单",
             "跟单设置",
             "即时跟单",
+            "跟单开关",
             "暂停开仓",
             "紧急停止",
         ];
@@ -6357,6 +6677,126 @@ mod tests {
             "{detail_txt}"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn switches_menu_and_toggles_cover_all_four_switches_with_confirmation_and_group_guards()
+    -> Result<()> {
+        let mut c = db::memory()?;
+        let cfg = Config::load("config.json")?;
+        let w = Watchlist::load("watchlist.json")?;
+        risk::adopt(&c, &cfg, now())?;
+        let mut bot = test_bot()?.with_settings(cfg.clone(), w);
+        bot.chats = vec![42, 7];
+        bot.users = vec![7];
+        bot.install(&c)?;
+
+        let submenu = [
+            "开关：漏单补齐",
+            "开关：补齐按当前价",
+            "开关：确认后自动补单",
+            "开关：跟被动挂单",
+            "返回主菜单",
+        ];
+
+        // 1. Group chat: `/switches` shows read-only status (no submenu keyboard), and ALL write
+        // commands / buttons are refused in group chats.
+        let (grp_panel, grp_keys) = tap(&bot, &mut c, 1, 7, "/switches")?.unwrap();
+        assert!(
+            grp_panel.contains("跟单开关面板") && grp_panel.contains("私信"),
+            "{grp_panel}"
+        );
+        assert!(grp_keys.contains(&"跟单开关".to_owned()), "{grp_keys:?}");
+        for (id, cmd) in [
+            (2, "/catchup_price on"),
+            (3, "/autosync off"),
+            (4, "/maker on"),
+            (5, "开关：漏单补齐"),
+            (6, "开关：补齐按当前价"),
+            (7, "开关：确认后自动补单"),
+            (8, "开关：跟被动挂单"),
+        ] {
+            let (reply, _) = tap(&bot, &mut c, id, 7, cmd)?.unwrap();
+            assert!(reply.contains("私信"), "{cmd}: {reply}");
+        }
+        let r0 = Risk::load(&c, &cfg)?;
+        assert!(!r0.catchup_enabled);
+        assert!(!r0.catchup_use_current_limit);
+        assert!(r0.auto_sync_in_flight);
+        assert!(!r0.follow_maker_buys);
+
+        // 2. Private chat: tapping `跟单开关` opens the live status panel + 5-button submenu keyboard.
+        let (panel0, kb0) = dm(&bot, &mut c, 10, 7, "跟单开关")?.unwrap();
+        assert!(
+            panel0.contains("漏单补齐（/catchup）：⚪ 已关闭")
+                && panel0.contains("补齐按当前价（/catchup_price）：⚪ 已关闭")
+                && panel0.contains("确认后自动补单（/autosync）：🟢 已开启")
+                && panel0.contains("跟被动挂单（/maker）：⚪ 已关闭"),
+            "{panel0}"
+        );
+        assert_eq!(kb0, submenu);
+
+        // 3. One-tap toggle all 4 switches via submenu buttons + bound 60s confirmation!
+        let (p1, k1) = dm(&bot, &mut c, 11, 7, "开关：漏单补齐")?.unwrap();
+        assert!(p1.contains("净持仓漏单补齐"), "{p1}");
+        assert_eq!(k1, ["确认修改风控 #11", "取消"]);
+        dm(&bot, &mut c, 12, 7, "确认修改风控 #11")?.unwrap();
+        assert!(Risk::load(&c, &cfg)?.catchup_enabled);
+
+        let (p2, k2) = dm(&bot, &mut c, 13, 7, "开关：补齐按当前价")?.unwrap();
+        assert!(p2.contains("漏单补齐按当前价上限"), "{p2}");
+        assert_eq!(k2, ["确认修改风控 #13", "取消"]);
+        dm(&bot, &mut c, 14, 7, "确认修改风控 #13")?.unwrap();
+        assert!(Risk::load(&c, &cfg)?.catchup_use_current_limit);
+
+        let (p3, k3) = dm(&bot, &mut c, 15, 7, "开关：确认后自动补单")?.unwrap();
+        assert!(p3.contains("确认后自动补在途漏单"), "{p3}");
+        assert_eq!(k3, ["确认修改风控 #15", "取消"]);
+        dm(&bot, &mut c, 16, 7, "确认修改风控 #15")?.unwrap();
+        assert!(!Risk::load(&c, &cfg)?.auto_sync_in_flight);
+
+        let (p4, k4) = dm(&bot, &mut c, 17, 7, "开关：跟被动挂单")?.unwrap();
+        assert!(p4.contains("跟随被动挂单买入"), "{p4}");
+        assert_eq!(k4, ["确认修改风控 #17", "取消"]);
+        dm(&bot, &mut c, 18, 7, "确认修改风控 #17")?.unwrap();
+        assert!(Risk::load(&c, &cfg)?.follow_maker_buys);
+
+        // 4. `/switches` now reflects all 4 toggled states, and `返回主菜单` restores main keyboard.
+        let (panel1, kb1) = dm(&bot, &mut c, 19, 7, "/switches")?.unwrap();
+        assert!(
+            panel1.contains("漏单补齐（/catchup）：🟢 已开启")
+                && panel1.contains("补齐按当前价（/catchup_price）：🟢 已开启")
+                && panel1.contains("确认后自动补单（/autosync）：⚪ 已关闭")
+                && panel1.contains("跟被动挂单（/maker）：🟢 已开启"),
+            "{panel1}"
+        );
+        assert_eq!(kb1, submenu);
+        let (back_txt, back_kb) = dm(&bot, &mut c, 20, 7, "返回主菜单")?.unwrap();
+        assert!(back_txt.contains("已返回主菜单"), "{back_txt}");
+        assert!(back_kb.contains(&"跟单开关".to_owned()), "{back_kb:?}");
+
+        // 5. Direct slash commands (`/catchup_price off`, `/autosync on`, `/maker off`) + no-op guard.
+        let (noop, noop_kb) = dm(&bot, &mut c, 21, 7, "/maker on")?.unwrap();
+        assert!(noop.contains("已经是开启状态"), "{noop}");
+        assert!(!noop_kb.iter().any(|b| b.contains("确认")));
+
+        let (_, k_off1) = dm(&bot, &mut c, 22, 7, "/catchup_price off")?.unwrap();
+        assert_eq!(k_off1, ["确认修改风控 #22", "取消"]);
+        dm(&bot, &mut c, 23, 7, "确认修改风控 #22")?.unwrap();
+
+        let (_, k_on2) = dm(&bot, &mut c, 24, 7, "/autosync on")?.unwrap();
+        assert_eq!(k_on2, ["确认修改风控 #24", "取消"]);
+        dm(&bot, &mut c, 25, 7, "确认修改风控 #24")?.unwrap();
+
+        let (_, k_off3) = dm(&bot, &mut c, 26, 7, "/maker off")?.unwrap();
+        assert_eq!(k_off3, ["确认修改风控 #26", "取消"]);
+        dm(&bot, &mut c, 27, 7, "确认修改风控 #26")?.unwrap();
+
+        let r_end = Risk::load(&c, &cfg)?;
+        assert!(!r_end.catchup_use_current_limit);
+        assert!(r_end.auto_sync_in_flight);
+        assert!(!r_end.follow_maker_buys);
         Ok(())
     }
 }

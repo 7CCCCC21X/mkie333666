@@ -572,7 +572,7 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
     if risk.sizing_mode == crate::risk::SizingMode::TargetNetPosition {
         writeln!(
             s,
-            "净持仓跟单：连续加仓 {} · 漏单补齐 {} · 小额合并 {} · 允许手动接管 {}",
+            "净持仓跟单：连续加仓 {} · 漏单补齐 {} · 补齐按当前价 {} · 确认后自动补单 {} · 小额合并 {} · 允许手动接管 {}",
             if risk.net_continuous_add {
                 "开"
             } else {
@@ -591,6 +591,16 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
             } else {
                 "关".to_owned()
             },
+            if risk.catchup_use_current_limit {
+                "开"
+            } else {
+                "关"
+            },
+            if risk.auto_sync_in_flight {
+                "开"
+            } else {
+                "关"
+            },
             if risk.small_fill_accumulate {
                 "开"
             } else {
@@ -603,10 +613,15 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
             },
         )?;
     }
+    let buy_flow = if risk.follow_maker_buys {
+        "主动买入或被动挂单"
+    } else {
+        "主动买入"
+    };
     if risk.instant_follow {
         write!(
             s,
-            "跟单条件：即时跟单（一有主动买入就自动跟，已关闭 {} 秒满 {} U 门槛），{} 个钱包同向",
+            "跟单条件：即时跟单（一有{buy_flow}就自动跟，已关闭 {} 秒满 {} U 门槛），{} 个钱包同向",
             cfg.window_ms / 1000,
             short(cfg.trigger),
             cfg.confirmations
@@ -614,7 +629,7 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
     } else {
         write!(
             s,
-            "跟单条件：{} 秒内主动买入满 {} U，{} 个钱包同向",
+            "跟单条件：{} 秒内{buy_flow}满 {} U，{} 个钱包同向",
             cfg.window_ms / 1000,
             short(cfg.trigger),
             cfg.confirmations
@@ -1785,7 +1800,7 @@ pub fn risk_page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<
     )?;
     writeln!(
         s,
-        "净持仓跟单选项：连续加仓 {} · 漏单补齐 {} · 小额合并 {} · 手动接管 {} · 偏离提醒 {}",
+        "净持仓跟单选项：连续加仓 {} · 漏单补齐 {} · 补齐按当前价 {} · 确认后自动补单 {} · 小额合并 {} · 手动接管 {} · 偏离提醒 {}",
         if risk.net_continuous_add {
             "开"
         } else {
@@ -1798,6 +1813,16 @@ pub fn risk_page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<
             )
         } else {
             "关（/catchup on 可开）".to_owned()
+        },
+        if risk.catchup_use_current_limit {
+            "开"
+        } else {
+            "关"
+        },
+        if risk.auto_sync_in_flight {
+            "开"
+        } else {
+            "关"
         },
         if risk.small_fill_accumulate {
             "开"
@@ -1813,6 +1838,15 @@ pub fn risk_page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<
             crate::net_pos::format_signed_bps(i64::from(risk.net_deviation_alert_bps))
         } else {
             "关".to_owned()
+        },
+    )?;
+    writeln!(
+        s,
+        "被动挂单买入（maker）：{}（发 /switches 或 /maker on|off 可切换）",
+        if risk.follow_maker_buys {
+            "开（主动买入与被动挂单成交均跟）"
+        } else {
+            "关（仅跟主动买入）"
         },
     )?;
     let cooling: Vec<String> = streaks

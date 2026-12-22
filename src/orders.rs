@@ -2468,11 +2468,17 @@ pub fn reconcile(
                         .saturating_sub(normal_planned)
                         .min(intent.net_catchup_shares);
                     if catchup_filled > ZERO {
-                        let _ = st.consume_gaps(
+                        let rules_now = crate::risk::wallet_rules(c)?;
+                        let in_flight_only = !crate::net_pos::effective_catchup(
+                            &risk_now,
+                            rules_now.get(&intent.leader),
+                        );
+                        let _ = st.consume_gaps_filtered(
                             catchup_filled,
                             gap_ts,
                             crate::net_pos::effective_catchup_age_ms(&risk_now),
                             intent.limit,
+                            in_flight_only,
                         )?;
                     }
                 }

@@ -1883,3 +1883,356 @@ fn queued_exit_survives_live_confirmation_window_past_3s_expiry() -> Result<()> 
     assert!(db::get::<ExitGap>(&c, &format!("exit_gap:{}", m2.id))?.is_some());
     Ok(())
 }
+
+/// Real-world live regression (market 5448742): contiguous taker BUY fills from one whale sweep
+/// arriving within `buy_batch_ms` MUST coalesce into ONE full-size order (preserving exact VWAP),
+/// while mixing maker + taker BUY fills in a burst MUST be rejected.
+#[test]
+fn buy_burst_coalescing_merges_same_block_taker_fills_and_rejects_mixed_maker() -> Result<()> {
+    let mut cfg = Config::load("config.json")?;
+    assert_eq!(cfg.buy_batch_ms, 80, "default buy_batch_ms should be 80ms");
+    cfg.cash = a("1000");
+    cfg.max_order = a("100");
+    cfg.max_market = a("500");
+    cfg.max_markets = 3;
+    cfg.loss = a("1000");
+    cfg.chase = a("0.02");
+    let w = Watchlist::load("watchlist.json")?;
+    let wa = w.accounts[0].address.clone();
+    let t = now();
+    let m = fixture_market("5448742", t - 30_000)?;
+    let b = book_with(t, &[("0.52", "5000")], &[("0.50", "5000")]);
+    let mut c = db::memory()?;
+    let configured = follow::configured(&cfg, &w, false);
+    db::write(&mut c, |tx| {
+        follow::adopt(tx, &cfg, &w, &configured, t)?;
+        let mut r = Risk::of(&cfg);
+        r.sizing_mode = SizingMode::TargetNetPosition;
+        r.ratio = a("0.01");
+        r.instant_follow = true;
+        r.net_continuous_add = true;
+        db::put(tx, "risk", &r)?;
+        Engine::verify_target(tx, &m.id, &wa, 999, [ZERO, ZERO], t)?;
+        Ok(())
+    })?;
+    let e = Engine::new(&cfg, &w);
+
+    // 3 contiguous taker BUY fills within 30ms (94 + 406 + 1500 = 2000 shares @ ~0.52)
+    let f1 = mk_fill(&m, &wa, 1, Direction::U, Side::Buy, a("47.94"), a("94"), t);
+    let mut f2 = mk_fill(
+        &m,
+        &wa,
+        2,
+        Direction::U,
+        Side::Buy,
+        a("211.12"),
+        a("406"),
+        t,
+    );
+    f2.hash = "0x2222222222222222222222222222222222222222222222222222222222222222".into();
+    let mut f3 = mk_fill(&m, &wa, 3, Direction::U, Side::Buy, a("780"), a("1500"), t);
+    f3.hash = "0x3333333333333333333333333333333333333333333333333333333333333333".into();
+    let rows = vec![
+        (f1.clone(), encode_log(&m, &f1), t),
+        (f2.clone(), encode_log(&m, &f2), t + 10),
+        (f3.clone(), encode_log(&m, &f3), t + 30),
+    ];
+    let d = db::write(&mut c, |tx| {
+        e.ingest_burst(tx, &m, Some(&b), &rows, t + 40, false)
+    })?;
+    assert_eq!(d.reason, "BUY");
+    assert!(d.intent.is_some());
+    let pf = Portfolio::load(&c, &cfg, t + 40)?;
+    let (_, pos) = pf
+        .find_open_for(&m.id, &wa)
+        .expect("merged BUY burst must open full 1% position in one order");
+    assert!(
+        pos.qty >= a("19.5") && pos.qty <= a("20.5"),
+        "expected ~20 net shares (1% of 2000), got {}",
+        pos.qty
+    );
+
+    // Mixing taker + maker BUY legs in one burst MUST fail loudly.
+    let f_t = mk_fill(
+        &m,
+        &wa,
+        4,
+        Direction::U,
+        Side::Buy,
+        a("50"),
+        a("100"),
+        t + 500,
+    );
+    let mut f_m = mk_fill(
+        &m,
+        &wa,
+        5,
+        Direction::U,
+        Side::Buy,
+        a("50"),
+        a("100"),
+        t + 500,
+    );
+    f_m.taker = false;
+    let bad_rows = vec![
+        (f_t.clone(), encode_log(&m, &f_t), t + 500),
+        (f_m.clone(), encode_log(&m, &f_m), t + 510),
+    ];
+    let err = db::write(&mut c, |tx| {
+        e.ingest_burst(tx, &m, Some(&b), &bad_rows, t + 520, false)
+    });
+    assert!(
+        err.is_err(),
+        "BUY burst mixing maker+taker must be rejected"
+    );
+    Ok(())
+}
+
+/// Real-world live regression (market 5448742):
+/// - 40 consecutive fills blocked during a 3.6s in-flight confirmation coalesce cleanly (no MAX_GAP_LOTS drop).
+/// - Once the blocking order settles, `drain_in_flight_buy_gaps` automatically syncs the shortfall
+///   even when `catchup_enabled = false` (provided `net_continuous_add = true` and price <= `lot.max_price`).
+/// - Strictly honors: one-shot anti-loop (`drained_in_flight_ids`), `lot.max_price` ceiling,
+///   target-sell veto (`notify_target_sell_seen`), and per-wallet `catchup_enabled: Some(false)` opt-out.
+#[test]
+fn in_flight_gap_coalescing_and_post_confirm_auto_sync_reproducing_5448742() -> Result<()> {
+    let mut cfg = Config::load("config.json")?;
+    cfg.cash = a("1000");
+    cfg.max_order = a("100");
+    cfg.max_market = a("500");
+    cfg.max_markets = 3;
+    cfg.loss = a("1000");
+    cfg.chase = a("0.01");
+    let w = Watchlist::load("watchlist.json")?;
+    let wa = w.accounts[0].address.clone();
+    let t = now();
+    let m = fixture_market("5448742", t - 30_000)?;
+    let b0 = book_with(t, &[("0.52", "5000")], &[("0.50", "5000")]);
+    let mut c = db::memory()?;
+    let configured = follow::configured(&cfg, &w, false);
+    db::write(&mut c, |tx| {
+        follow::adopt(tx, &cfg, &w, &configured, t)?;
+        let mut r = Risk::of(&cfg);
+        r.sizing_mode = SizingMode::TargetNetPosition;
+        r.ratio = a("0.01");
+        r.instant_follow = true;
+        r.net_continuous_add = true;
+        r.catchup_enabled = false; // Default OFF: in-flight confirmation gaps must STILL auto-sync!
+        db::put(tx, "risk", &r)?;
+        Engine::verify_target(tx, &m.id, &wa, 999, [ZERO, ZERO], t)?;
+        Ok(())
+    })?;
+    let e = Engine::new(&cfg, &w);
+
+    // 1. First fill opens 2 shares (1% of 200) cleanly.
+    let f_init = mk_fill(&m, &wa, 1, Direction::U, Side::Buy, a("102"), a("200"), t);
+    let d_init = db::write(&mut c, |tx| {
+        e.ingest(
+            tx,
+            Observation {
+                fill: &f_init,
+                market: &m,
+                book: Some(&b0),
+                observed: t,
+                now: t,
+                history: false,
+            },
+            &encode_log(&m, &f_init),
+        )
+    })?;
+    assert_eq!(d_init.reason, "BUY");
+
+    // 2. Simulate an in-flight PENDING order holding the market lock for 3.6s while target sweeps
+    //    40 fills × 75 shares = 3000 shares @ 0.52 (max_price = 0.53).
+    let f_blk = mk_fill(
+        &m,
+        &wa,
+        2,
+        Direction::U,
+        Side::Buy,
+        a("10"),
+        a("20"),
+        t + 50,
+    );
+    let q_blk = orders::quote(&m, &b0, Direction::U, Side::Buy, a("2"), a("0.53"))?;
+    let i_blk = Intent::plan(&f_blk, 2, a("2"), a("0.53"), a("0.52"), q_blk);
+    let blk_hash = i_blk.hash.clone();
+    db::write(&mut c, |tx| {
+        assert!(i_blk.reserve(tx)?);
+        Ok(())
+    })?;
+    for k in 0..40u64 {
+        let ts = t + 100 + (k as i64) * 50;
+        let fk = mk_fill(
+            &m,
+            &wa,
+            10 + k,
+            Direction::U,
+            Side::Buy,
+            a("39"),
+            a("75"),
+            ts,
+        );
+        let dk = db::write(&mut c, |tx| {
+            e.ingest(
+                tx,
+                Observation {
+                    fill: &fk,
+                    market: &m,
+                    book: Some(&b0),
+                    observed: ts,
+                    now: ts,
+                    history: false,
+                },
+                &encode_log(&m, &fk),
+            )
+        })?;
+        assert_eq!(dk.reason, "冻结");
+    }
+    assert!(e.has_in_flight_gap_for(&m.id));
+    let st_blocked = NetTrackState::load(&c, &m.id, &wa, Direction::U)?.unwrap();
+    assert!(
+        st_blocked.pending_gaps.len() <= 2,
+        "40 contiguous same-price in-flight fills must coalesce instead of overflowing MAX_GAP_LOTS (got {})",
+        st_blocked.pending_gaps.len()
+    );
+    assert_eq!(
+        st_blocked.total_gap_shares()?,
+        a("30"),
+        "coalesced in-flight gap must preserve all 40 * 0.75 = 30 missed shares"
+    );
+
+    // 3. Blocking order settles at t + 4_000 (past 3s cfg.expiry, inside 15s IN_FLIGHT_GAP_MAX_AGE_MS).
+    let t_confirm = t + 4_000;
+    db::write(&mut c, |tx| {
+        orders::reconcile(
+            tx,
+            &cfg,
+            &blk_hash,
+            Status::Cancelled,
+            Receipt::default(),
+            t_confirm,
+        )
+    })?;
+
+    // Guard A: Price moved above lot.max_price (0.56 > 0.53) -> MUST refuse to chase!
+    let b_expensive = book_with(t_confirm, &[("0.56", "5000")], &[("0.55", "5000")]);
+    let d_exp = db::write(&mut c, |tx| {
+        e.drain_in_flight_buy_gaps(tx, &m, Some(&b_expensive), t_confirm)
+    })?;
+    assert!(d_exp.is_none(), "must never chase above lot.max_price 0.53");
+
+    // Guard B: Explicit per-wallet opt-out (`catchup_enabled: Some(false)`) MUST be honored!
+    db::write(&mut c, |tx| {
+        risk::set_wallet_rule(
+            tx,
+            &wa,
+            Some(WalletRule {
+                catchup_enabled: Some(false),
+                ..Default::default()
+            }),
+            t_confirm,
+        )
+    })?;
+    let b_ok = book_with(t_confirm, &[("0.53", "5000")], &[("0.51", "5000")]);
+    let d_optout = db::write(&mut c, |tx| {
+        e.drain_in_flight_buy_gaps(tx, &m, Some(&b_ok), t_confirm)
+    })?;
+    assert!(
+        d_optout.is_none(),
+        "per-wallet catchup_enabled=Some(false) must disable in-flight auto-sync"
+    );
+    db::write(&mut c, |tx| risk::set_wallet_rule(tx, &wa, None, t_confirm))?;
+
+    // Guard C: Normal post-confirmation sync with ask 0.53 <= lot.max_price 0.53 MUST buy ~30 shares!
+    let d_sync = db::write(&mut c, |tx| {
+        e.drain_in_flight_buy_gaps(tx, &m, Some(&b_ok), t_confirm)
+    })?;
+    let d_sync = d_sync.expect("post-confirm in-flight sync must fire");
+    assert_eq!(d_sync.reason, "BUY");
+    assert!(d_sync.intent.is_some());
+    let pf_after = Portfolio::load(&c, &cfg, t_confirm)?;
+    let (_, pos_after) = pf_after.find_open_for(&m.id, &wa).unwrap();
+    assert!(
+        pos_after.qty >= a("31") && pos_after.qty <= a("32.5"),
+        "expected ~32 net shares (1% of 3200), got {}",
+        pos_after.qty
+    );
+
+    // Guard D: One-shot anti-loop — calling drain again immediately returns None!
+    let d_again = db::write(&mut c, |tx| {
+        e.drain_in_flight_buy_gaps(tx, &m, Some(&b_ok), t_confirm + 100)
+    })?;
+    assert!(
+        d_again.is_none(),
+        "second drain must be a no-op (no retry loop)"
+    );
+
+    // Guard E: If target starts selling after a new in-flight gap, drain MUST veto buying!
+    let mut st_sell = NetTrackState::load(&c, &m.id, &wa, Direction::U)?.unwrap();
+    st_sell.push_gap(GapLot {
+        source_fill_id: "56:0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:99"
+            .into(),
+        created_ms: t_confirm + 200,
+        max_price: a("0.55"),
+        remaining_shares: a("10"),
+        round_id: st_sell.round_id,
+        reason: "同市场有在途订单".into(),
+        target_qty_at_miss: a("4200"),
+    });
+    db::write(&mut c, |tx| {
+        st_sell.save(tx)?;
+        Ok(())
+    })?;
+    e.mark_in_flight_gap_market(&m.id);
+    e.notify_target_sell_seen(&m.id, &wa, Direction::U, t_confirm + 250);
+    let d_veto = db::write(&mut c, |tx| {
+        e.drain_in_flight_buy_gaps(tx, &m, Some(&b_ok), t_confirm + 300)
+    })?;
+    assert!(
+        d_veto.is_none(),
+        "drain_in_flight_buy_gaps must NEVER buy after target sell seen"
+    );
+    Ok(())
+}
+
+/// `/missed` report must NOT classify intentional net-position small-fill buffering (`小额暂存待合并`)
+/// or already-at-target skips (`已达目标净持仓比例`) as missed buys.
+#[test]
+fn missed_report_excludes_small_accum_and_target_reached_skips() -> Result<()> {
+    let cfg = Config::load("config.json")?;
+    let w = Watchlist::load("watchlist.json")?;
+    let wa = w.accounts[0].address.clone();
+    let t = now();
+    let c = db::memory()?;
+    let m = fixture_market("5440230", t - 30_000)?;
+    c.execute(
+        "INSERT INTO decisions(id,market,wallet,side,outcome,source_ms,observed_ms,decided_ms,history,reason,decision_us,submit_us,fill_us,intent) VALUES('d-small',?1,?2,'BUY','D',?3,?3,?3,0,'小额暂存待合并',10,NULL,NULL,NULL)",
+        params![m.id, wa, t],
+    )?;
+    c.execute(
+        "INSERT INTO decisions(id,market,wallet,side,outcome,source_ms,observed_ms,decided_ms,history,reason,decision_us,submit_us,fill_us,intent) VALUES('d-reached',?1,?2,'BUY','D',?3,?3,?3,0,'已达目标净持仓比例',10,NULL,NULL,NULL)",
+        params![m.id, wa, t + 100],
+    )?;
+    c.execute(
+        "INSERT INTO decisions(id,market,wallet,side,outcome,source_ms,observed_ms,decided_ms,history,reason,decision_us,submit_us,fill_us,intent) VALUES('d-real',?1,?2,'BUY','D',?3,?3,?3,0,'深度、限价或起订量',10,NULL,NULL,NULL)",
+        params![m.id, wa, t + 200],
+    )?;
+    let day = beijing_day(t);
+    let data = review::view(&c, &cfg, &w, Some(day), t + 1_000)?;
+    let missed = data["missed"].as_array().expect("missed array");
+    assert_eq!(
+        missed.len(),
+        1,
+        "only genuine miss should appear: {missed:?}"
+    );
+    assert!(
+        missed[0]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("盘口深度"),
+        "unexpected missed row: {:?}",
+        missed[0]
+    );
+    Ok(())
+}

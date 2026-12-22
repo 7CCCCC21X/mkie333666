@@ -487,8 +487,11 @@ impl Exchange {
                 )
             })
             .await?;
-        for mid in refreshed_ids {
-            self.try_drain_exits(net, &mid).await;
+        for mid in &refreshed_ids {
+            self.try_drain_exits(net, mid).await;
+        }
+        for mid in &refreshed_ids {
+            self.try_drain_in_flight_buys(net, mid).await;
         }
         Ok(())
     }
@@ -511,8 +514,11 @@ impl Exchange {
             }
             net.health_of("执行钱包核对", state).await?;
             if ok {
-                for id in market_ids {
-                    self.try_drain_exits(net, &id).await;
+                for id in &market_ids {
+                    self.try_drain_exits(net, id).await;
+                }
+                for id in &market_ids {
+                    self.try_drain_in_flight_buys(net, id).await;
                 }
             }
             let wait = Duration::from_millis(net.cfg.review_ms.min(3000));

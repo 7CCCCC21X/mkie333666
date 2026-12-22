@@ -85,12 +85,18 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
             s if s.starts_with("/v1/orders/0x")=>{
                 let order=calls.order.lock().unwrap().clone();
                 let status=calls.status.lock().unwrap().clone();
+                let filled_str: String = match status.as_str() {
+                    "FILLED" if order["side"] == 1 => order["makerAmount"]
+                        .as_str()
+                        .unwrap_or("10000000000000000000")
+                        .to_owned(),
+                    "FILLED" if calls.fewer.load(SeqCst) => "9900000000000000000".to_owned(),
+                    "FILLED" => "10000000000000000000".to_owned(),
+                    "OPEN" if calls.partial_open.load(SeqCst) => "5000000000000000000".to_owned(),
+                    _ => "0".to_owned(),
+                };
                 ok(json!({"marketId":77,"strategy":"MARKET","order":order,"status":status,
-                  "amountFilled":match status.as_str(){
-                      "FILLED" if calls.fewer.load(SeqCst)=>"9900000000000000000",
-                      "FILLED"=>"10000000000000000000",
-                      "OPEN" if calls.partial_open.load(SeqCst)=>"5000000000000000000",
-                      _=>"0"}}))
+                  "amountFilled":filled_str}))
             },
             "/" if b["method"]=="eth_getBlockByNumber"=>rpc(block(hex_height(&scalar(&b["params"][0]).unwrap()).unwrap(),now()+calls.clock.load(SeqCst))),
             "/" if b["method"]=="eth_chainId"=>rpc(json!("0x38")),
@@ -123,15 +129,27 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
                 let partial = status == "OPEN" && calls.partial_open.load(SeqCst);
                 if status != "FILLED" && !partial {return rpc(json!([]))}
                 let token=o["tokenId"].as_str().unwrap().parse::<ethnum::U256>().unwrap();
-                let (cost, shares, fee) = if partial {
-                    (amount("2.5").0, amount("5").0, amount("0.015").0)
+                let is_sell = o["side"] == 1;
+                let data = if is_sell {
+                    let shares: u128 = o["makerAmount"]
+                        .as_str()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(amount("10").0);
+                    let proceeds = shares / 100 * 48; // exact 0.48 bid fill
+                    let fee = amount("0.01").0;
+                    format!("0x{token:064x}{:064x}{shares:064x}{proceeds:064x}{fee:064x}", 0u8)
                 } else {
-                    (amount("5").0, amount(if calls.fewer.load(SeqCst){"9.9"}else{"10"}).0, amount("0.03").0)
+                    let (cost, shares, fee) = if partial {
+                        (amount("2.5").0, amount("5").0, amount("0.015").0)
+                    } else {
+                        (amount("5").0, amount(if calls.fewer.load(SeqCst){"9.9"}else{"10"}).0, amount("0.03").0)
+                    };
+                    format!("0x{:064x}{token:064x}{cost:064x}{shares:064x}{fee:064x}", 0u8)
                 };
                 let n=match calls.fill_block.load(SeqCst){0=>51,n=>n};
-                let log=json!({"address":filter["address"],"transactionHash":keccak("own-fill"),"blockHash":keccak(n.to_string()),
-                   "blockNumber":format!("0x{n:x}"),"logIndex":"0x6","topics":[*FILLED,o["hash"],filter["topics"][2],topic_address(filter["address"].as_str().unwrap())],
-                   "data":format!("0x{:064x}{token:064x}{:064x}{shares:064x}{:064x}",0,cost,fee)});
+                let log=json!({"address":filter["address"],"transactionHash":keccak(if is_sell { "own-sell-fill" } else { "own-fill" }),"blockHash":keccak(n.to_string()),
+                   "blockNumber":format!("0x{n:x}"),"logIndex":if is_sell { "0x7" } else { "0x6" },"topics":[*FILLED,o["hash"],filter["topics"][2],topic_address(filter["address"].as_str().unwrap())],
+                   "data":data});
                 rpc(json!([log,log]))
             },
             _=>(404,json!({}))
@@ -1820,6 +1838,122 @@ async fn a03_c03_pre_send_recheck_reconcile_only_and_exec_lease_guards() -> Resu
         t.calls.cancels.load(SeqCst),
         0,
         "C03: reconcile_only must never cancel orders on venue"
+    );
+    Ok(())
+}
+
+/// Real-world live regression (market 5440230):
+/// - TargetNetPosition BUY receipt displays true cumulative net holding ratio (`占目标净持仓`)
+///   instead of distorted gross-fill / single-trigger ratio (`占目标份额`).
+/// - SELL receipt displays target vs our sell average price comparison (`目标均价 ...，我方卖价 ...`).
+#[tokio::test]
+async fn net_position_buy_receipt_shows_cumulative_ratio_and_sell_receipt_shows_price_gap()
+-> Result<()> {
+    let t = TestRun::init(false).await?;
+    let mut c = db::open(&t.path)?;
+    let leader = t.net.watch.accounts[0].address.clone();
+    let mut r = crate::risk::Risk::of(&t.net.cfg);
+    r.sizing_mode = crate::risk::SizingMode::TargetNetPosition;
+    r.ratio = amount("0.01");
+    r.instant_follow = true;
+    r.net_continuous_add = true;
+    r.small_fill_accumulate = true;
+    r.max_order = amount("50");
+    r.max_market = amount("100");
+    r.loss = amount("100");
+    db::put(&c, "risk", &r)?;
+
+    // 1. Plan & execute a TargetNetPosition 1% BUY on market "77" (target 1000 @ 0.50 -> ~10 shares).
+    let buy_hash = t.plan(amount("50"))?.expect("net-position buy intent");
+    t.x.dispatch(&t.net, &t.take()?.unwrap()).await?;
+    t.x.poll(&t.net, &t.take()?.unwrap()).await?;
+    let buy_body: String = c.query_row(
+        "SELECT body FROM alerts WHERE kind='本人订单核对' ORDER BY rowid DESC LIMIT 1",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(
+        buy_body.contains("占目标净持仓"),
+        "TargetNetPosition BUY receipt must show 占目标净持仓:\n{buy_body}"
+    );
+    assert!(
+        !buy_body.contains("占目标份额"),
+        "TargetNetPosition BUY receipt must not show single-fill 占目标份额:\n{buy_body}"
+    );
+    let buy_intent = Intent::by_hash(&c, &buy_hash)?.unwrap();
+    let held_qty = buy_intent
+        .filled
+        .qty
+        .saturating_sub(buy_intent.filled.fee_asset);
+    assert!(held_qty > ZERO, "expected positive net holding after BUY");
+
+    // 2. Refresh on-chain wallet funds and execute a follow-SELL (target sells 1000 @ 0.45 while
+    //    our book bid fills @ 0.48 -> 目标均价 0.45，我方卖价 0.48（高卖 0.03）).
+    let now_ms = now();
+    let m = t.net.cache.read().await.markets.get("77").cloned().unwrap();
+    let b = Book {
+        time: now_ms,
+        asks: vec![(amount("0.50"), amount("50"))],
+        bids: vec![(amount("0.48"), amount("50"))],
+    };
+    {
+        let mut cache = t.net.cache.write().await;
+        cache.book(&m.id, b.clone());
+    }
+    let state = State {
+        time: now_ms,
+        height: 50,
+        cash: amount("50"),
+        allowance: amount("50"),
+        can_sell: true,
+        up: held_qty,
+        down: ZERO,
+        nonce: "0".into(),
+        orders_clear: true,
+    };
+    db::put(&c, "funds:77", &state)?;
+    db::put(&c, "wallet_ready", &true)?;
+    db::put(&c, "funds_ready", &true)?;
+    let f_sell = Fill {
+        id: "sell:77:1".into(),
+        block: 46,
+        index: 1,
+        tx: "0x".to_owned() + &"2".repeat(64),
+        time: now_ms,
+        market: m.id.clone(),
+        wallet: leader,
+        hash: "0x".to_owned() + &"3".repeat(64),
+        dir: Direction::U,
+        side: Side::Sell,
+        taker: true,
+        fee: ZERO,
+        fee_in_cash: true,
+        qty: amount("1000"),
+        cash: amount("450"),
+    };
+    let sell_ob = Observation {
+        fill: &f_sell,
+        market: &m,
+        book: Some(&b),
+        observed: now_ms,
+        now: now_ms,
+        history: false,
+    };
+    let sell_hash = db::write(&mut c, |tx| {
+        Ok(t.net.engine.ingest(tx, sell_ob, &f_sell)?.intent)
+    })?
+    .expect("follow-sell intent");
+    assert!(!sell_hash.is_empty());
+    t.x.dispatch(&t.net, &t.take()?.unwrap()).await?;
+    t.x.poll(&t.net, &t.take()?.unwrap()).await?;
+    let sell_body: String = c.query_row(
+        "SELECT body FROM alerts WHERE kind='本人订单核对' ORDER BY rowid DESC LIMIT 1",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(
+        sell_body.contains("目标均价 0.45，我方卖价 0.48（高卖 0.03）"),
+        "SELL receipt must display target vs our sell price comparison:\n{sell_body}"
     );
     Ok(())
 }

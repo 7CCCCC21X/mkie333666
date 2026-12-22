@@ -567,8 +567,10 @@ impl Network {
         let observed = now();
         ensure!(b.time <= observed + CLOCK_SKEW_MS, "未来盘口");
         if self.cache.write().await.book(id, b.clone()) {
-            // Fast path: single relaxed atomic load when no signal or queued exit is waiting.
-            if (self.engine.has_waits_for(id) || self.engine.has_pending_exits_for(id))
+            // Fast path: single relaxed atomic load when no signal, queued exit, or in-flight gap is waiting.
+            if (self.engine.has_waits_for(id)
+                || self.engine.has_pending_exits_for(id)
+                || self.engine.has_in_flight_gap_for(id))
                 && let Some(market) = self.cache.read().await.markets.get(id).cloned()
             {
                 let engine = std::sync::Arc::clone(&self.engine);

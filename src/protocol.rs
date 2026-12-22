@@ -405,6 +405,20 @@ impl Log {
                 .asset()
                 .is_ok_and(|a| other.asset().is_ok_and(|b| a == b))
     }
+    /// Contiguous taker BUY fills from the same owner on the same outcome token that may be
+    /// coalesced within `buy_batch_ms` so a single whale sweep split across multiple fills in
+    /// one block is copied in one full-size order instead of locking the market on the first small fill.
+    pub fn same_buy_burst(&self, other: &Self) -> bool {
+        self.topics.len() == 4
+            && other.topics.len() == 4
+            && self.taker_leg()
+            && other.taker_leg()
+            && self.topics[2].eq_ignore_ascii_case(&other.topics[2])
+            && self.address.eq_ignore_ascii_case(&other.address)
+            && self
+                .asset()
+                .is_ok_and(|a| a.1 == Side::Buy && other.asset().is_ok_and(|b| b == a))
+    }
     pub fn transfer(&self) -> Result<Transfer> {
         ensure!(
             !self.removed

@@ -1320,11 +1320,23 @@ impl Network {
             if untraded {
                 continue;
             }
-            // Only contiguous fragments of one legacy sell may share a decision.
-            // A buy, Predict v2 batch, another order or expiration of the first window flushes it.
+            // Contiguous fragments of one legacy sell (`same_sale` within `sell_batch_ms`) or one
+            // owner's taker buy sweep (`same_buy_burst` within `buy_batch_ms`) may share a decision.
+            // A different side/owner/token, Predict v2 batch, or window expiry flushes immediately.
             let sale = !log.is_orders_matched()
                 && matches!(log.asset(), Ok((_, Side::Sell)))
                 && self.cfg.sell_batch_ms > 0;
+            let buy_burst = !log.is_orders_matched()
+                && log.taker_leg()
+                && matches!(log.asset(), Ok((_, Side::Buy)))
+                && self.cfg.buy_batch_ms > 0;
+            let batch_ms = if sale {
+                self.cfg.sell_batch_ms
+            } else if buy_burst {
+                self.cfg.buy_batch_ms
+            } else {
+                0
+            };
             // BUG 06: Immediately notify `Engine` BEFORE `sell_batch_ms` aggregation or header
             // await so no queued `PendingWait` BUY for this wallet/dir can fill during the batch delay.
             if log.is_orders_matched() {
@@ -1353,10 +1365,16 @@ impl Network {
                 }
             }
             let flush = burst.first().is_some_and(|(first, arrival)| {
-                !sale
-                    || !log.same_sale(first)
+                let same_group = if sale {
+                    log.same_sale(first)
+                } else if buy_burst {
+                    log.same_buy_burst(first)
+                } else {
+                    false
+                };
+                !same_group
                     || seen < arrival.at
-                    || seen - arrival.at > self.cfg.sell_batch_ms as i64
+                    || seen - arrival.at > batch_ms as i64
                     || burst.len() >= 4096
             });
             // The header this or any peer WS node pushed for the log's own block, if it came first.
@@ -1405,8 +1423,7 @@ impl Network {
             self.ws_hub.keep_head(block.clone());
             heads.keep(block.clone());
             if burst.is_empty() {
-                let remaining =
-                    (self.cfg.sell_batch_ms as i64 - (now() - seen).max(0)).max(0) as u64;
+                let remaining = (batch_ms as i64 - (now() - seen).max(0)).max(0) as u64;
                 deadline = tokio::time::Instant::now() + Duration::from_millis(remaining);
             }
             let stages = Seen {
@@ -1416,8 +1433,10 @@ impl Network {
             };
             burst.push((log, stages));
             // Fills read while a header was awaited wait in the backlog. Each one tells
-            // by its own arrival time whether it still belongs to this sale.
-            if !sale || (tokio::time::Instant::now() >= deadline && inbox.backlog.is_empty()) {
+            // by its own arrival time whether it still belongs to this burst.
+            if batch_ms == 0
+                || (tokio::time::Instant::now() >= deadline && inbox.backlog.is_empty())
+            {
                 self.flush_burst(&mut burst).await?;
             }
         }

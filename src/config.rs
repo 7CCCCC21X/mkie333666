@@ -199,6 +199,8 @@ pub struct Config {
     pub window_ms: i64,
     #[serde(default)]
     pub sell_batch_ms: u64,
+    #[serde(default = "default_buy_batch_ms")]
+    pub buy_batch_ms: u64,
     pub trigger: Amount,
     pub confirmations: usize,
     pub confirm_ms: i64,
@@ -304,6 +306,8 @@ impl Config {
             .all(|t| (1..=86_400_000).contains(&t))
                 && c.sell_batch_ms <= 250
                 && (c.sell_batch_ms as i64) < c.expiry
+                && c.buy_batch_ms <= 250
+                && (c.buy_batch_ms as i64) < c.expiry
                 && c.cutoff >= 0
                 && c.cutoff < c.seconds * 1000
                 && (0..=600_000).contains(&c.health_alert_ms),
@@ -340,4 +344,8 @@ impl Config {
         );
         Ok(c)
     }
+}
+
+fn default_buy_batch_ms() -> u64 {
+    80
 }

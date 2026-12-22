@@ -1132,6 +1132,8 @@ pub(crate) fn explain(reason: &str, cfg: &Config) -> String {
         "小额暂存待合并" => {
             "暂存：按净持仓比例计算低于起订额，已暂存等待后续同向小额成交合并（不强行凑单）"
         }
+        "无在途漏单可补" => "没跟：确认完成后当前盘口限价内没有可自动补齐的在途漏单",
+        "在途漏单低于起订额" => "没跟：在途确认期漏单份额低于交易所起订额，不强行凑单",
         "仅对账模式" => "没跟：当前处于 --reconcile-only 只读对账模式，只核对不下单",
         // Not recorded today, as a repeat leaves no row. Named in case one ever is.
         "重复" | "空批次" => "没跟：同一笔成交已经处理过",

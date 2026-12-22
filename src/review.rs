@@ -803,6 +803,8 @@ fn is_routine_buy_skip(reason: &str) -> bool {
             | "历史补账"
             | "重复"
             | "空批次"
+            | "小额暂存待合并"
+            | "已达目标净持仓比例"
     )
 }
 fn is_routine_sell_skip(reason: &str) -> bool {

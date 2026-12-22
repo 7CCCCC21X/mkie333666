@@ -1540,19 +1540,54 @@ impl Exchange {
                     std::cmp::Ordering::Greater => format!("（贵 {}）", format_milli(om - tm)),
                     std::cmp::Ordering::Equal => "（同价）".to_owned(),
                 };
-                let share_pct = if current.target_qty > ZERO {
-                    r.qty
-                        .ratio(ONE, current.target_qty)
-                        .ok()
-                        .map(|ratio| format!("，占目标份额 {}", crate::risk::format_pct(ratio)))
-                        .unwrap_or_default()
-                } else {
-                    String::new()
-                };
                 let net_shares = if current.fee_in_cash {
                     r.qty
                 } else {
                     r.qty.saturating_sub(r.fee_asset)
+                };
+                let holding_part = if current.net_desired_qty.is_some() {
+                    let our_total_net = portfolio
+                        .find_open_for(&current.market, &current.leader)
+                        .filter(|(_, p)| p.dir == current.dir)
+                        .map_or(net_shares, |(_, p)| p.qty)
+                        .max(net_shares);
+                    let target_total_net = db::get::<crate::engine::Target>(
+                        c,
+                        &format!("target:{}:{}", current.market, current.leader),
+                    )?
+                    .map(|tg| tg.get(current.dir))
+                    .filter(|&v| v > ZERO)
+                    .or(current.net_target_after.filter(|&v| v > ZERO))
+                    .unwrap_or(current.target_qty);
+                    let pct_part = if target_total_net > ZERO {
+                        our_total_net
+                            .ratio(ONE, target_total_net)
+                            .ok()
+                            .map(|ratio| format!("，占目标净持仓 {}", crate::risk::format_pct(ratio)))
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    if our_total_net > net_shares.plus(Amount(1_000_000_000_000_000)).unwrap_or(net_shares) {
+                        format!(
+                            "本次净得 {} 份，累计净持 {} 份{pct_part}",
+                            short(net_shares),
+                            short(our_total_net)
+                        )
+                    } else {
+                        format!("净持 {} 份{pct_part}", short(net_shares))
+                    }
+                } else {
+                    let share_pct = if current.target_qty > ZERO {
+                        r.qty
+                            .ratio(ONE, current.target_qty)
+                            .ok()
+                            .map(|ratio| format!("，占目标份额 {}", crate::risk::format_pct(ratio)))
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    format!("净持 {} 份{share_pct}", short(net_shares))
                 };
                 let mode_tag = current
                     .sizing
@@ -1573,11 +1608,10 @@ impl Exchange {
                     flags.push_str(&format!(" · 等回落 {ms}ms"));
                 }
                 format!(
-                    "\n{mode_tag}预算 {} U{flags} · 目标均价 {}，我方均价 {}{gap} · 净持 {} 份{share_pct}{timing_line}",
+                    "\n{mode_tag}预算 {} U{flags} · 目标均价 {}，我方均价 {}{gap} · {holding_part}{timing_line}",
                     short(current.requested),
                     format_milli(tm),
                     format_milli(om),
-                    short(net_shares),
                 )
             } else if expected.buy && r.qty == ZERO && !matches!(status, Status::Pending | Status::Unknown) {
                 let book_part = updated_meta
@@ -1599,6 +1633,25 @@ impl Exchange {
                     ""
                 };
                 format!("{book_part}{timing_line}{rq_part}")
+            } else if !expected.buy && r.qty > ZERO {
+                let our_avg = r.cash.ratio(ONE, r.qty).unwrap_or(expected.price);
+                let om = round_milli(our_avg);
+                let price_cmp = if current.vwap > ZERO {
+                    let tm = round_milli(current.vwap);
+                    let gap = match om.cmp(&tm) {
+                        std::cmp::Ordering::Greater => format!("（高卖 {}）", format_milli(om - tm)),
+                        std::cmp::Ordering::Less => format!("（低卖 {}）", format_milli(tm - om)),
+                        std::cmp::Ordering::Equal => "（同价）".to_owned(),
+                    };
+                    format!(
+                        "\n目标均价 {}，我方卖价 {}{gap}",
+                        format_milli(tm),
+                        format_milli(om)
+                    )
+                } else {
+                    format!("\n我方卖价 {}", format_milli(om))
+                };
+                format!("{price_cmp}{timing_line}")
             } else {
                 timing_line
             };
@@ -1641,6 +1694,31 @@ impl Exchange {
                 .urgent(move |c| engine.drain_pending_exits(c, &m_live, b_live.as_ref(), now()))
                 .await
                 && drained.iter().any(|d| d.intent.is_some())
+            {
+                self.wake.notify_one();
+            }
+        }
+    }
+    pub(super) async fn try_drain_in_flight_buys(&self, net: &Network, market_id: &str) {
+        if !net.engine.has_in_flight_gap_for(market_id) {
+            return;
+        }
+        let (m_live, b_live) = {
+            let cache = net.cache.read().await;
+            (
+                cache.markets.get(market_id).cloned(),
+                cache.books.get(market_id).cloned(),
+            )
+        };
+        if let Some(m_live) = m_live {
+            let engine = Arc::clone(&net.engine);
+            if let Ok(Some(d)) = net
+                .db
+                .urgent(move |c| {
+                    engine.drain_in_flight_buy_gaps(c, &m_live, b_live.as_ref(), now())
+                })
+                .await
+                && d.intent.is_some()
             {
                 self.wake.notify_one();
             }

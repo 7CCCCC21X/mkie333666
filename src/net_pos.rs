@@ -33,6 +33,9 @@ pub const ORDER_TRACK_PREFIX: &str = "ord_track:";
 pub const SUGGESTED_DEFAULT_RATIO: Amount = Amount(5 * ONE.0 / 100);
 /// Default missed-fill catch-up max age (30 seconds) when `catchup_enabled` is turned on.
 pub const DEFAULT_CATCHUP_MAX_AGE_MS: u32 = 30_000;
+/// Maximum age (15 seconds) for auto-syncing target buys blocked solely by our own in-flight
+/// confirmation lock (`"同市场有在途订单"` / `"有未完成订单"`).
+pub const IN_FLIGHT_GAP_MAX_AGE_MS: u32 = 15_000;
 /// Hard upper bound for `catchup_max_age_ms` (5 minutes).
 pub const MAX_CATCHUP_AGE_MS: u32 = 300_000;
 /// Maximum structured `GapLot` records kept per `(market, wallet, dir)`.
@@ -41,6 +44,12 @@ pub const MAX_GAP_LOTS: usize = 32;
 pub const MAX_ORDER_TRACKERS: usize = 64;
 /// Maximum basis points for deviation alert threshold (100%).
 pub const MAX_DEVIATION_ALERT_BPS: u32 = 10_000;
+
+/// True when a `GapLot` was created solely because our own order was in flight waiting for
+/// exchange/BSC confirmation (not due to price/risk/book rejection).
+pub fn is_in_flight_gap_reason(reason: &str) -> bool {
+    matches!(reason, "同市场有在途订单" | "有未完成订单")
+}
 
 /// One structured missed-fill catch-up lot recorded when a qualified target BUY could not be
 /// fully copied. Never a timeless scalar: carries its originating fill ID, creation timestamp,
@@ -115,9 +124,17 @@ pub struct NetTrackState {
     /// `"future_only"` or `"full_sync"` when manually taken over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub takeover_mode: Option<String>,
-    /// FIFO missed-fill catch-up queue (only consumed on next qualified BUY when `catchup_enabled`).
+    /// FIFO missed-fill catch-up queue (only consumed on next qualified BUY when `catchup_enabled`,
+    /// or for fresh in-flight confirmation blocks when `net_continuous_add` is active).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_gaps: Vec<GapLot>,
+    /// Source fill IDs of in-flight blocked `GapLot`s that already received their one automatic
+    /// post-confirmation sync attempt (prevents infinite retries on zero-fill / partial fill).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drained_in_flight_ids: Vec<String>,
+    /// Target VWAP of the most recent in-flight blocked BUY fill for accurate sync alert display.
+    #[serde(default)]
+    pub last_in_flight_vwap: Amount,
     /// Opt-in small-fill accumulator (`small_fill_accumulate`).
     #[serde(default)]
     pub small_accum: SmallAccum,
@@ -170,6 +187,8 @@ impl NetTrackState {
             taken_over_ms: None,
             takeover_mode: None,
             pending_gaps: Vec::new(),
+            drained_in_flight_ids: Vec::new(),
+            last_in_flight_vwap: ZERO,
             small_accum: SmallAccum::default(),
             last_target_qty: ZERO,
             last_our_qty: ZERO,
@@ -202,6 +221,22 @@ impl NetTrackState {
             .iter()
             .try_fold(ZERO, |acc, g| acc.plus(g.remaining_shares))
     }
+    pub fn is_in_flight_drained(&self, source_fill_id: &str) -> bool {
+        self.drained_in_flight_ids
+            .iter()
+            .any(|id| id == source_fill_id)
+    }
+    pub fn mark_in_flight_drained(&mut self, ids: &[String]) {
+        for id in ids {
+            if !self.is_in_flight_drained(id) {
+                self.drained_in_flight_ids.push(id.clone());
+            }
+        }
+        if self.drained_in_flight_ids.len() > 64 {
+            let drop_n = self.drained_in_flight_ids.len() - 64;
+            self.drained_in_flight_ids.drain(0..drop_n);
+        }
+    }
     /// Removes expired or wrong-round gap lots and returns how many lots were pruned.
     pub fn prune_gaps(&mut self, now_ms: i64, max_age_ms: u32) -> usize {
         let before = self.pending_gaps.len();
@@ -219,6 +254,9 @@ impl NetTrackState {
         before.saturating_sub(self.pending_gaps.len())
     }
     /// Appends or merges a structured missed-fill `GapLot`, bounded by `MAX_GAP_LOTS`.
+    /// Contiguous unattempted in-flight blocked fills sharing `(round_id, reason, max_price)`
+    /// within 5 seconds coalesce into one lot so a 70+ fill whale sweep during BSC confirmation
+    /// never overflows `MAX_GAP_LOTS` and drops missed shares.
     pub fn push_gap(&mut self, lot: GapLot) {
         if lot.remaining_shares < MIN_SHARES {
             return;
@@ -233,6 +271,23 @@ impl NetTrackState {
             existing.reason = lot.reason;
             return;
         }
+        if is_in_flight_gap_reason(&lot.reason) {
+            let drained = &self.drained_in_flight_ids;
+            if let Some(existing) = self.pending_gaps.iter_mut().rev().find(|g| {
+                g.round_id == lot.round_id
+                    && g.reason == lot.reason
+                    && g.max_price == lot.max_price
+                    && lot.created_ms.saturating_sub(g.created_ms) <= 5_000
+                    && !drained.iter().any(|id| id == &g.source_fill_id)
+            }) && let Ok(sum) = existing.remaining_shares.plus(lot.remaining_shares)
+            {
+                existing.remaining_shares = sum;
+                existing.source_fill_id = lot.source_fill_id;
+                existing.target_qty_at_miss =
+                    existing.target_qty_at_miss.max(lot.target_qty_at_miss);
+                return;
+            }
+        }
         self.pending_gaps.push(lot);
         if self.pending_gaps.len() > MAX_GAP_LOTS {
             let drop_n = self.pending_gaps.len() - MAX_GAP_LOTS;
@@ -243,10 +298,22 @@ impl NetTrackState {
     /// unexpired, and with `lot.max_price >= effective_price_floor`).
     pub fn consume_gaps(
         &mut self,
+        used_shares: Amount,
+        now_ms: i64,
+        max_age_ms: u32,
+        exec_price: Amount,
+    ) -> Result<Amount> {
+        self.consume_gaps_filtered(used_shares, now_ms, max_age_ms, exec_price, false)
+    }
+    /// Same as `consume_gaps`, optionally restricting consumption to in-flight confirmation
+    /// gap lots only (`in_flight_only = true` when general `catchup_enabled` is off).
+    pub fn consume_gaps_filtered(
+        &mut self,
         mut used_shares: Amount,
         now_ms: i64,
         max_age_ms: u32,
         exec_price: Amount,
+        in_flight_only: bool,
     ) -> Result<Amount> {
         let age_limit = i64::from(if max_age_ms > 0 {
             max_age_ms
@@ -262,6 +329,7 @@ impl NetTrackState {
             if lot.round_id != round
                 || now_ms.saturating_sub(lot.created_ms) > age_limit
                 || exec_price > lot.max_price
+                || (in_flight_only && !is_in_flight_gap_reason(&lot.reason))
             {
                 continue;
             }
@@ -303,6 +371,8 @@ impl NetTrackState {
             self.taken_over_ms = None;
             self.takeover_mode = None;
             self.pending_gaps.clear();
+            self.drained_in_flight_ids.clear();
+            self.last_in_flight_vwap = ZERO;
             self.small_accum.clear();
             self.price_improved_overbuy = false;
             self.last_desired_qty = ZERO;

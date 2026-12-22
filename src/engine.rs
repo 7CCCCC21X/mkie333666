@@ -926,6 +926,8 @@ pub struct Engine {
     exit_hint: Mutex<WaitHint>,
     /// Cached summary of `WATCHING` shadow zero-fill requotes (markets + earliest deadline).
     shadow_hint: Mutex<WaitHint>,
+    /// Markets that recorded an in-flight blocked BUY `GapLot` since last drain check.
+    in_flight_gap_hint: Mutex<BTreeSet<String>>,
     /// Notifies the background expiry task whenever a new wait/shadow is registered or dirty-flagged.
     wait_wake: Arc<tokio::sync::Notify>,
 }
@@ -988,6 +990,7 @@ impl Engine {
             wait_hint: Mutex::new(WaitHint::default()),
             exit_hint: Mutex::new(WaitHint::default()),
             shadow_hint: Mutex::new(WaitHint::default()),
+            in_flight_gap_hint: Mutex::new(BTreeSet::new()),
             wait_wake: Arc::new(tokio::sync::Notify::new()),
         }
     }
@@ -1010,6 +1013,7 @@ impl Engine {
             wait_hint: Mutex::new(WaitHint::default()),
             exit_hint: Mutex::new(WaitHint::default()),
             shadow_hint: Mutex::new(WaitHint::default()),
+            in_flight_gap_hint: Mutex::new(BTreeSet::new()),
             wait_wake: Arc::new(tokio::sync::Notify::new()),
         }
     }
@@ -1056,6 +1060,29 @@ impl Engine {
         guard
             .get(&(market.to_owned(), wallet.to_ascii_lowercase(), dir))
             .is_some_and(|&ts| ts >= since_ms)
+    }
+    pub fn mark_in_flight_gap_market(&self, market_id: &str) {
+        let mut guard = self
+            .in_flight_gap_hint
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.len() > 64 {
+            guard.clear();
+        }
+        guard.insert(market_id.to_owned());
+    }
+    pub fn clear_in_flight_gap_market(&self, market_id: &str) {
+        let mut guard = self
+            .in_flight_gap_hint
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.remove(market_id);
+    }
+    pub fn has_in_flight_gap_for(&self, market_id: &str) -> bool {
+        self.in_flight_gap_hint
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(market_id)
     }
     fn sync_exit_hint(&self, list: &[PendingExit]) {
         let mut guard = self
@@ -1752,7 +1779,14 @@ impl Engine {
             );
         }
         let start = Instant::now();
+        let is_buy_burst = first.side == Side::Buy;
+        let window_ms = if is_buy_burst {
+            self.cfg.buy_batch_ms as i64
+        } else {
+            self.cfg.sell_batch_ms as i64
+        };
         let mut merged: Option<Fill> = None;
+        let mut mixed_buy_hashes = false;
         let mut latest_time = 0i64;
         let mut ids = Vec::new();
         let mut first_seen = None;
@@ -1760,19 +1794,36 @@ impl Engine {
         let existing = db::get::<Target>(c, &format!("target:{}:{}", market.id, first.wallet))?;
         let mut last = existing.and_then(|v| v.last.map(|(b, i)| (b, i, v.last_sub)));
         for (f, raw, seen) in rows {
-            ensure!(
-                f.side == Side::Sell
-                    && f.market == market.id
-                    && f.dir == first.dir
-                    && f.wallet == first.wallet
-                    && f.hash == first.hash
-                    && f.taker == first.taker
-                    && f.qty > ZERO
-                    && f.cash > ZERO
-                    && *seen <= time + CLOCK_SKEW_MS
-                    && (0..=self.cfg.sell_batch_ms as i64).contains(&(seen - observed)),
-                "非同一减仓窗口的成交"
-            );
+            if is_buy_burst {
+                ensure!(
+                    f.side == Side::Buy
+                        && first.taker
+                        && f.taker
+                        && f.market == market.id
+                        && f.dir == first.dir
+                        && f.wallet == first.wallet
+                        && f.fee_in_cash == first.fee_in_cash
+                        && f.qty > ZERO
+                        && f.cash > ZERO
+                        && *seen <= time + CLOCK_SKEW_MS
+                        && (0..=window_ms).contains(&(seen - observed)),
+                    "非同一买入合并窗口的主动成交"
+                );
+            } else {
+                ensure!(
+                    f.side == Side::Sell
+                        && f.market == market.id
+                        && f.dir == first.dir
+                        && f.wallet == first.wallet
+                        && f.hash == first.hash
+                        && f.taker == first.taker
+                        && f.qty > ZERO
+                        && f.cash > ZERO
+                        && *seen <= time + CLOCK_SKEW_MS
+                        && (0..=window_ms).contains(&(seen - observed)),
+                    "非同一减仓窗口的成交"
+                );
+            }
             if !db::raw(c, "chain", &f.id, *seen, raw)? {
                 continue;
             }
@@ -1784,6 +1835,9 @@ impl Engine {
             first_seen.get_or_insert(*seen);
             latest_time = latest_time.max(f.time);
             if let Some(sum) = &mut merged {
+                if is_buy_burst && !f.hash.eq_ignore_ascii_case(&sum.hash) {
+                    mixed_buy_hashes = true;
+                }
                 sum.qty = sum.qty.plus(f.qty)?;
                 sum.cash = sum.cash.plus(f.cash)?;
                 sum.fee = sum.fee.plus(f.fee)?;
@@ -1796,9 +1850,12 @@ impl Engine {
                 merged = Some(f.clone());
             }
         }
-        let Some(f) = merged else {
+        let Some(mut f) = merged else {
             return Ok(Decision::skip("重复"));
         };
+        if mixed_buy_hashes {
+            f.hash = format!("burst:{}", f.id);
+        }
         // Keep earliest `sum.time` on `f` for strategy/latency accounting while recording the
         // burst's true latest fill timestamp for recent activity display (A09).
         follow::record_activity_ts(
@@ -1809,7 +1866,12 @@ impl Engine {
         )?;
         db::put(c, &format!("components:{}", f.id), &ids)?;
         if !ordered {
-            db::lock(c, &market.id, "同一卖单成交顺序异常，等待持仓核对")?;
+            let why = if is_buy_burst {
+                "同批买单成交顺序异常，等待持仓核对"
+            } else {
+                "同一卖单成交顺序异常，等待持仓核对"
+            };
+            db::lock(c, &market.id, why)?;
             return Ok(Decision::skip("仓位未知"));
         }
         self.evaluate(
@@ -1987,8 +2049,13 @@ impl Engine {
             format!("{} {extra}", decision.reason)
         };
         let portfolio = predict_portfolio_url(&f.wallet)?;
-        let tx_url = bscscan_transaction_url(&f.tx)
-            .unwrap_or_else(|_| format!("https://bscscan.com/tx/{}", f.tx));
+        let tx_tail = if f.tx.is_empty() {
+            String::new()
+        } else {
+            let tx_url = bscscan_transaction_url(&f.tx)
+                .unwrap_or_else(|_| format!("https://bscscan.com/tx/{}", f.tx));
+            format!("\n{tx_url}")
+        };
         let target_avg = f.cash.ratio(ONE, f.qty).ok().map(price);
         let target_line = match target_avg {
             Some(avg) => format!(
@@ -2013,7 +2080,7 @@ impl Engine {
             &alert_id,
             kind,
             now_ms,
-            &format!("{who}\n{detail}\n{target_line}\n{outcome}\n{portfolio}\n{tx_url}"),
+            &format!("{who}\n{detail}\n{target_line}\n{outcome}\n{portfolio}{tx_tail}"),
         )?;
         Ok(())
     }
@@ -2503,6 +2570,225 @@ impl Engine {
         Ok(results)
     }
 
+    /// Automatically syncs fresh `TargetNetPosition` buys that were blocked solely because our
+    /// own previous order on this market was waiting for exchange/BSC confirmation (`"同市场有在途订单"`
+    /// / `"有未完成订单"`). Runs strictly AFTER `drain_pending_exits` and fresh wallet snapshot checks,
+    /// honors every single risk/price/exposure/single-sided/no-sell guardrail, and gives each
+    /// blocked gap lot at most ONE automatic sync attempt (`drained_in_flight_ids`).
+    pub fn drain_in_flight_buy_gaps(
+        &self,
+        c: &Connection,
+        market: &Market,
+        book: Option<&Book>,
+        time: i64,
+    ) -> Result<Option<Decision>> {
+        let started = Instant::now();
+        #[cfg(feature = "exchange")]
+        let live = self.exchange.is_some();
+        #[cfg(not(feature = "exchange"))]
+        let live = false;
+        if db::flag(c, "emergency")?
+            || db::flag(c, "reorg")?
+            || db::flag(c, "pause")?
+            || db::flag(c, "reconcile_only")?
+            || db::flag(c, &format!("lock:{}", market.id))?
+            || db::pending(c, None)?
+        {
+            return Ok(None);
+        }
+        if live && (!db::flag(c, "funds_ready")? || !db::flag(c, "wallet_ready")?) {
+            return Ok(None);
+        }
+        if load_pending_exits(c)?
+            .iter()
+            .any(|x| x.market_id == market.id)
+        {
+            return Ok(None);
+        }
+        let open_from = market.trade_open();
+        if market.asset != self.cfg.asset
+            || market.seconds != self.cfg.seconds
+            || market.end.checked_sub(market.start) != Some(self.cfg.seconds * 1000)
+            || time < open_from
+            || time >= market.end
+            || market.end - time < self.cfg.cutoff
+            || market.valid_until < time
+            || db::get::<Direction>(c, &format!("winner:{}", market.id))?.is_some()
+        {
+            self.clear_in_flight_gap_market(&market.id);
+            return Ok(None);
+        }
+        let Some(book) =
+            book.filter(|b| b.time <= time + CLOCK_SKEW_MS && time - b.time <= self.cfg.book_age)
+        else {
+            return Ok(None);
+        };
+        let risk = Risk::load(c, &self.cfg)?;
+        if !risk.net_continuous_add {
+            self.clear_in_flight_gap_market(&market.id);
+            return Ok(None);
+        }
+        if risk.add_cutoff_ms > 0 && market.end.saturating_sub(time) < i64::from(risk.add_cutoff_ms)
+        {
+            self.clear_in_flight_gap_market(&market.id);
+            return Ok(None);
+        }
+        let rules = crate::risk::wallet_rules(c)?;
+        let states: Vec<crate::net_pos::NetTrackState> = crate::net_pos::list_active(c)?
+            .into_iter()
+            .filter(|st| {
+                st.market == market.id && !st.waiting_new_round && !st.pending_gaps.is_empty()
+            })
+            .collect();
+        let mut has_unexpired_in_flight = false;
+        for st in states {
+            if self.cfg.own.contains(&st.wallet) || self.cfg.blocked.contains(&st.wallet) {
+                continue;
+            }
+            let listed = match follow::has(c, &st.wallet)? {
+                Some(v) => v,
+                None => self.configured.contains(&st.wallet),
+            };
+            if !listed {
+                continue;
+            }
+            let rule = rules.get(&st.wallet);
+            if crate::net_pos::is_net_position_mode(&risk, rule).is_none()
+                || rule.and_then(|r| r.catchup_enabled) == Some(false)
+            {
+                continue;
+            }
+            let max_age = if crate::net_pos::effective_catchup(&risk, rule) {
+                crate::net_pos::effective_catchup_age_ms(&risk)
+            } else {
+                crate::net_pos::IN_FLIGHT_GAP_MAX_AGE_MS
+            };
+            let fresh_lots: Vec<&crate::net_pos::GapLot> = st
+                .pending_gaps
+                .iter()
+                .filter(|lot| {
+                    lot.round_id == st.round_id
+                        && crate::net_pos::is_in_flight_gap_reason(&lot.reason)
+                        && !st.is_in_flight_drained(&lot.source_fill_id)
+                        && time.saturating_sub(lot.created_ms) <= i64::from(max_age)
+                })
+                .collect();
+            if fresh_lots.is_empty() {
+                continue;
+            }
+            has_unexpired_in_flight = true;
+            let latest_gap = fresh_lots
+                .iter()
+                .max_by_key(|g| g.created_ms)
+                .expect("non-empty fresh_lots");
+            if self.has_recent_target_sell(&market.id, &st.wallet, st.dir, latest_gap.created_ms) {
+                continue;
+            }
+            let target = db::get::<Target>(c, &format!("target:{}:{}", market.id, st.wallet))?
+                .unwrap_or_default();
+            let target_qty_now = target.get(st.dir);
+            if target_qty_now < MIN_SHARES || target.get(st.dir.opposite()) >= market.leftover() {
+                continue;
+            }
+            let ref_vwap = if st.last_in_flight_vwap > ZERO {
+                st.last_in_flight_vwap
+            } else {
+                latest_gap.max_price
+            };
+            let ref_cash = target_qty_now.cost(ref_vwap)?.max(ONE);
+            let tx_from_gap = latest_gap
+                .source_fill_id
+                .split(':')
+                .nth(1)
+                .filter(|h| h.starts_with("0x") && h.len() == 66)
+                .unwrap_or("")
+                .to_owned();
+            let synth_fill = Fill {
+                id: format!("sync:{}:{}:{}:{time}", market.id, st.wallet, st.dir),
+                block: 0,
+                index: 0,
+                tx: tx_from_gap,
+                time,
+                market: market.id.clone(),
+                wallet: st.wallet.clone(),
+                hash: format!("sync:{}", latest_gap.source_fill_id),
+                dir: st.dir,
+                side: Side::Buy,
+                taker: true,
+                cash: ref_cash,
+                qty: target_qty_now,
+                fee: ZERO,
+                fee_in_cash: market.protocol == crate::protocol::Protocol::Predict,
+            };
+            let mut no_wait_sync = None;
+            let outcome = self.try_buy_from_book(
+                c,
+                &synth_fill,
+                market,
+                book,
+                ref_cash,
+                target_qty_now,
+                ref_vwap,
+                ref_vwap,
+                None,
+                time,
+                time,
+                None,
+                0,
+                false,
+                target_qty_now,
+                target_qty_now,
+                &[],
+                None,
+                &mut no_wait_sync,
+                true,
+            )?;
+            if let BuyAttempt::Done(mut decision) = outcome
+                && decision.intent.is_some()
+            {
+                let note = format!(
+                    "前笔订单确认完成后自动补齐在途期间净持仓差额（共 {} 笔待补记录）",
+                    fresh_lots.len()
+                );
+                decision.note = Some(note.clone());
+                let elapsed = started.elapsed().as_micros() as i64;
+                let decision_us = (elapsed
+                    - decision.submit_us.unwrap_or_default()
+                    - decision.fill_us.unwrap_or_default())
+                .max(0);
+                c.prepare_cached("INSERT INTO decisions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)")?
+                    .execute(params![
+                        synth_fill.id,
+                        synth_fill.market,
+                        synth_fill.wallet,
+                        synth_fill.side.to_string(),
+                        synth_fill.dir.to_string(),
+                        latest_gap.created_ms,
+                        time,
+                        time,
+                        false,
+                        decision.reason,
+                        decision_us,
+                        decision.submit_us,
+                        decision.fill_us,
+                        decision.intent,
+                    ])?;
+                c.prepare_cached("INSERT OR REPLACE INTO decision_notes VALUES(?,?)")?
+                    .execute(params![synth_fill.id, note])?;
+                if let Some(ref diag) = decision.diag {
+                    db::put(c, &format!("diag:{}", synth_fill.id), diag)?;
+                }
+                pin_book_evidence(c, &market.id, book, time)?;
+                self.emit_decision_alert(c, &synth_fill, &decision, time, live, true)?;
+                return Ok(Some(decision));
+            }
+        }
+        if !has_unexpired_in_flight {
+            self.clear_in_flight_gap_market(&market.id);
+        }
+        Ok(None)
+    }
+
     /// Called immediately when a fresh orderbook update arrives for `market`.
     /// Zero-cost no-op when no real-time BUY signal or queued independent exit is waiting for `market`.
     /// When a wait is active, performs full fresh P0 safety, target-position, risk, cash,
@@ -2521,6 +2807,11 @@ impl Engine {
         let mut results = Vec::new();
         if self.has_pending_exits_for(&market.id) {
             results.extend(self.drain_pending_exits(c, market, Some(book), time)?);
+        }
+        if self.has_in_flight_gap_for(&market.id)
+            && let Some(d) = self.drain_in_flight_buy_gaps(c, market, Some(book), time)?
+        {
+            results.push(d);
         }
         if !self.has_waits_for(&market.id) {
             return Ok(results);
@@ -2823,6 +3114,7 @@ impl Engine {
                 &[],
                 None,
                 &mut no_wait_sync,
+                false,
             )?;
             match outcome {
                 BuyAttempt::Done(decision) => {
@@ -2968,6 +3260,7 @@ impl Engine {
         confirmers: &[String],
         win_key: Option<&str>,
         wait_sync: &mut Option<BTreeMap<String, PendingWait>>,
+        in_flight_sync: bool,
     ) -> Result<BuyAttempt> {
         #[cfg(feature = "exchange")]
         let live_exec = self.exchange.is_some();
@@ -3307,7 +3600,11 @@ impl Engine {
         let wallet_max_price = risk.effective_max_price_for(cfg, rule);
         let eff_chase = risk.effective_chase_for_rule(cfg, vwap, rule)?;
         let chase_limit = vwap.plus(eff_chase)?;
-        let unclamped_limit = wallet_max_price.min(chase_limit);
+        let unclamped_limit = if in_flight_sync {
+            wallet_max_price
+        } else {
+            wallet_max_price.min(chase_limit)
+        };
         // BUG 19 P0 guard: when `add_no_raise_avg_cost` is enabled, clamp `limit` BEFORE quoting
         // and FOK signing so even worst-case live slippage up to signed `limit` cannot raise
         // fee-inclusive average cost above the open position's current average cost.
@@ -3355,6 +3652,8 @@ impl Engine {
             clears_small_accum: bool,
             our_before: Amount,
             limit_reason: Option<String>,
+            synced_in_flight_ids: Vec<String>,
+            sync_signal_ms: Option<i64>,
         }
         let mut net_ctx: Option<NetPlanCtx> = None;
         let mut non_net_limit_reason: Option<String> = None;
@@ -3425,21 +3724,22 @@ impl Engine {
             }
             // Record incremental order fill via `OrderFillTracker` on fresh signal only.
             let target_delta = target_qty_now.saturating_sub(target_qty_before);
-            let tracked_copy_inc =
-                if waited_ms.is_none() && requote_attempt == 0 && !f.hash.is_empty() {
-                    let (_, delta_copy, _) = crate::net_pos::record_order_fill(
-                        c,
-                        &m.id,
-                        &f.wallet,
-                        f.dir,
-                        &f.hash,
-                        target_delta,
-                        ratio,
-                    )?;
-                    delta_copy
-                } else {
-                    target_delta.cost(ratio)?
-                };
+            let tracked_copy_inc = if in_flight_sync {
+                ZERO
+            } else if waited_ms.is_none() && requote_attempt == 0 && !f.hash.is_empty() {
+                let (_, delta_copy, _) = crate::net_pos::record_order_fill(
+                    c,
+                    &m.id,
+                    &f.wallet,
+                    f.dir,
+                    &f.hash,
+                    target_delta,
+                    ratio,
+                )?;
+                delta_copy
+            } else {
+                target_delta.cost(ratio)?
+            };
             let eff_target = st.effective_target_qty(target_qty_now);
             let (desired_d, total_shortfall) =
                 crate::net_pos::buy_delta_shares(eff_target, ratio, our_qty)?;
@@ -3452,7 +3752,9 @@ impl Engine {
             if total_shortfall < MIN_SHARES {
                 st.price_improved_overbuy = our_qty > desired_d && desired_d > ZERO;
                 st.last_action = "已达目标净持仓比例，无需补买".to_owned();
-                st.save(c)?;
+                if !in_flight_sync {
+                    st.save(c)?;
+                }
                 return Ok(BuyAttempt::Done(
                     Decision::skip_note(
                         "已达目标净持仓比例",
@@ -3468,12 +3770,16 @@ impl Engine {
                 ));
             }
             let catchup_on = crate::net_pos::effective_catchup(&risk, rule);
+            let allow_in_flight_catchup =
+                risk.net_continuous_add && rule.and_then(|r| r.catchup_enabled) != Some(false);
             let small_accum_on = crate::net_pos::effective_small_accum(&risk, rule);
             let catchup_age_ms = crate::net_pos::effective_catchup_age_ms(&risk);
             st.prune_gaps(time, catchup_age_ms);
             let is_full_sync_takeover =
                 st.taken_over && st.takeover_mode.as_deref() == Some("full_sync");
-            let normal_inc = if is_full_sync_takeover
+            let normal_inc = if in_flight_sync {
+                ZERO
+            } else if is_full_sync_takeover
                 || (our_qty < MIN_SHARES
                     && st.pending_gaps.is_empty()
                     && st.small_accum.is_empty()
@@ -3520,7 +3826,7 @@ impl Engine {
             // and clamp `limit` down to `min_limit` when merging so older small lots can never
             // execute above their original price ceiling (only merging if strictly beneficial).
             let mut small_used = ZERO;
-            if small_accum_on && !st.small_accum.is_empty() {
+            if !in_flight_sync && small_accum_on && !st.small_accum.is_empty() {
                 let small_cap = if st.small_accum.min_limit > ZERO {
                     limit.min(st.small_accum.min_limit)
                 } else {
@@ -3560,9 +3866,9 @@ impl Engine {
                 }
             }
             let base_net_delta = normal_inc.plus(small_used)?.min(total_shortfall);
-            // Select eligible catch-up shares ONLY when `catchup_on` and on this qualified BUY,
-            // measuring exact multi-level cash+fee spend against `catchup_max_order` and
-            // tightening `limit` ONLY when catch-up actually adds fillable shares.
+            // Select eligible catch-up shares when `catchup_on` OR for fresh in-flight confirmation
+            // blocks (`is_in_flight_gap_reason`) when `net_continuous_add` is enabled, measuring exact
+            // multi-level cash+fee spend against `catchup_max_order` and strictly honoring `lot.max_price`.
             let plan_spend = |p: &crate::net_pos::NetBookPlan| -> Result<Amount> {
                 if m.protocol == crate::protocol::Protocol::Predict {
                     p.cash_needed.plus(p.est_fee_usdt)
@@ -3586,7 +3892,9 @@ impl Engine {
             };
             let mut catchup_shares = ZERO;
             let mut catchup_limit_cap: Option<Amount> = None;
-            if catchup_on
+            let mut synced_in_flight_ids: Vec<String> = Vec::new();
+            let mut sync_signal_ms: Option<i64> = None;
+            if (catchup_on || allow_in_flight_catchup)
                 && !st.pending_gaps.is_empty()
                 && !base_plan.hit_cash_cap
                 && base_spend < total_budget_with_cu
@@ -3597,8 +3905,21 @@ impl Engine {
                     if headroom == ZERO {
                         break;
                     }
+                    let is_in_flight = crate::net_pos::is_in_flight_gap_reason(&lot.reason);
+                    if in_flight_sync {
+                        if !is_in_flight || st.is_in_flight_drained(&lot.source_fill_id) {
+                            continue;
+                        }
+                    } else if !catchup_on && !is_in_flight {
+                        continue;
+                    }
+                    let lot_max_age = if catchup_on {
+                        catchup_age_ms
+                    } else {
+                        crate::net_pos::IN_FLIGHT_GAP_MAX_AGE_MS
+                    };
                     if lot.round_id != st.round_id
-                        || time.saturating_sub(lot.created_ms) > i64::from(catchup_age_ms)
+                        || time.saturating_sub(lot.created_ms) > i64::from(lot_max_age)
                     {
                         continue;
                     }
@@ -3643,10 +3964,19 @@ impl Engine {
                     catchup_limit_cap = Some(next_cap);
                     prev_est_net = trial_plan.est_net;
                     headroom = headroom.saturating_sub(added_net);
+                    if in_flight_sync {
+                        synced_in_flight_ids.push(lot.source_fill_id.clone());
+                        sync_signal_ms = Some(
+                            sync_signal_ms.map_or(lot.created_ms, |prev| prev.max(lot.created_ms)),
+                        );
+                    }
                     if trial_plan.hit_cash_cap {
                         break;
                     }
                 }
+            }
+            if in_flight_sync && catchup_shares < MIN_SHARES {
+                return Ok(BuyAttempt::Done(Decision::skip("无在途漏单可补")));
             }
             let eff_net_cash_cap = if catchup_shares > ZERO {
                 if let Some(cu_cap) = catchup_limit_cap
@@ -3677,6 +4007,9 @@ impl Engine {
                     || planned_net_delta.ceil_ratio(best_ask_now.unwrap_or(limit), ONE)?
                         < m.min_value);
             if is_sub_min_by_size || is_sub_min_zero_take {
+                if in_flight_sync {
+                    return Ok(BuyAttempt::Done(Decision::skip("在途漏单低于起订额")));
+                }
                 let est_u = if book_plan.cash_needed > ZERO {
                     book_plan.cash_needed
                 } else {
@@ -3771,7 +4104,12 @@ impl Engine {
             } else {
                 ""
             };
-            let label = if catchup_shares > ZERO {
+            let label = if in_flight_sync {
+                format!(
+                    "{src_tag}按目标实时净持仓 {pct}（在途确认后自动补齐 {} 份）",
+                    short(catchup_shares)
+                )
+            } else if catchup_shares > ZERO {
                 format!(
                     "{src_tag}按目标实时净持仓 {pct}（含补齐 {} 份）",
                     short(catchup_shares)
@@ -3784,7 +4122,9 @@ impl Engine {
             } else {
                 format!("{src_tag}按目标实时净持仓 {pct}")
             };
-            st.save(c)?;
+            if !in_flight_sync {
+                st.save(c)?;
+            }
             net_ctx = Some(NetPlanCtx {
                 state: st,
                 desired: desired_d,
@@ -3794,6 +4134,8 @@ impl Engine {
                 clears_small_accum: small_used > ZERO,
                 our_before: our_qty,
                 limit_reason: net_limit_reason,
+                synced_in_flight_ids,
+                sync_signal_ms,
             });
             (eff_net_cash_cap, eff_share_cap, label)
         } else {
@@ -4364,6 +4706,9 @@ impl Engine {
         intent.net_our_before = Some(diag_our_before);
         intent.net_limit_reason = final_limit_reason;
         if let Some(ref nc) = net_ctx {
+            if in_flight_sync && let Some(sig_ms) = nc.sync_signal_ms {
+                intent.signal_time_ms = sig_ms;
+            }
             intent.net_desired_qty = Some(nc.desired);
             intent.net_planned_delta = Some(nc.planned_net_delta);
             intent.net_catchup_shares = nc.catchup_shares;
@@ -4391,6 +4736,13 @@ impl Engine {
                     )),
                 ));
             }
+            if in_flight_sync
+                && let Some(mut nc) = net_ctx
+                && !nc.synced_in_flight_ids.is_empty()
+            {
+                nc.state.mark_in_flight_drained(&nc.synced_in_flight_ids);
+                nc.state.save(c)?;
+            }
             return Ok(BuyAttempt::Done(Decision {
                 reason: "BUY",
                 intent: Some(i.hash),
@@ -4415,6 +4767,15 @@ impl Engine {
             Status::PartialCancelled
         };
         orders::reconcile(c, cfg, &intent.hash, status, intent.receipt(), time)?;
+        if in_flight_sync
+            && let Some(nc) = net_ctx
+            && !nc.synced_in_flight_ids.is_empty()
+            && let Some(mut st_after) =
+                crate::net_pos::NetTrackState::load(c, &m.id, &f.wallet, f.dir)?
+        {
+            st_after.mark_in_flight_drained(&nc.synced_in_flight_ids);
+            st_after.save(c)?;
+        }
         maybe_emit_hedge_alert(c, cfg, &m.id, time)?;
         plan_diag.final_status = Some(format!("{status:?}").to_ascii_uppercase());
         Ok(BuyAttempt::Done(Decision {
@@ -4833,6 +5194,10 @@ impl Engine {
                             reason: why.to_owned(),
                             target_qty_at_miss: target.get(f.dir),
                         });
+                        if crate::net_pos::is_in_flight_gap_reason(why) {
+                            st.last_in_flight_vwap = vwap_val;
+                            self.mark_in_flight_gap_market(&m.id);
+                        }
                         st.last_target_qty = target.get(f.dir);
                         st.last_action = format!("{why}未买上（已记入待补齐）");
                         st.last_updated_ms = time;
@@ -5194,6 +5559,7 @@ impl Engine {
                 &confirmers,
                 win_key_opt.as_deref(),
                 wait_sync,
+                false,
             )? {
                 BuyAttempt::Done(dec) => {
                     if dec.intent.is_some() {
@@ -5683,7 +6049,8 @@ fn format_intent_alert_extra(
         }
         return Ok(format!("实盘意图已记录，尚未确认成交\n订单 {}", i.hash));
     }
-    let pf = Portfolio::load(c, cfg, now_ms)?.summary();
+    let portfolio = Portfolio::load(c, cfg, now_ms)?;
+    let pf = portfolio.summary();
     if i.side == Side::Buy {
         let our_avg = i
             .filled
@@ -5691,7 +6058,34 @@ fn format_intent_alert_extra(
             .ratio(ONE, i.filled.qty)
             .unwrap_or(i.expected.avg);
         let cmp = format_price_comparison(i.vwap, our_avg);
-        let share_ratio = if i.target_qty > ZERO {
+        let (fee_text, net_shares) = if i.fee_in_cash {
+            (format!("{} U", short(i.filled.fee_asset)), i.filled.qty)
+        } else {
+            (
+                format!("{} 份", short(i.filled.fee_asset)),
+                i.filled.qty.saturating_sub(i.filled.fee_asset),
+            )
+        };
+        let share_ratio = if i.net_desired_qty.is_some() {
+            let our_total_net = portfolio
+                .find_open_for(&i.market, &i.leader)
+                .filter(|(_, p)| p.dir == i.dir)
+                .map_or(net_shares, |(_, p)| p.qty)
+                .max(net_shares);
+            let target_total_net = i
+                .net_target_after
+                .filter(|&v| v > ZERO)
+                .unwrap_or(i.target_qty);
+            if target_total_net > ZERO {
+                our_total_net
+                    .ratio(ONE, target_total_net)
+                    .ok()
+                    .map(|r| format!("（占目标净持仓 {}）", crate::risk::format_pct(r)))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            }
+        } else if i.target_qty > ZERO {
             i.filled
                 .qty
                 .ratio(ONE, i.target_qty)
@@ -5700,14 +6094,6 @@ fn format_intent_alert_extra(
                 .unwrap_or_default()
         } else {
             String::new()
-        };
-        let (fee_text, net_shares) = if i.fee_in_cash {
-            (format!("{} U", short(i.filled.fee_asset)), i.filled.qty)
-        } else {
-            (
-                format!("{} 份", short(i.filled.fee_asset)),
-                i.filled.qty.saturating_sub(i.filled.fee_asset),
-            )
         };
         Ok(format!(
             "模拟成交 {} 份{share_ratio}，花 {} U，费用 {fee_text}，净持 {} 份\n{meta_line}\n{cmp}\n{pf}",

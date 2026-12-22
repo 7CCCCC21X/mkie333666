@@ -217,6 +217,7 @@ const SW_CATCHUP_BUTTON: &str = "开关：漏单补齐";
 const SW_CATCHUP_PRICE_BUTTON: &str = "开关：补齐按当前价";
 const SW_AUTOSYNC_BUTTON: &str = "开关：确认后自动补单";
 const SW_MAKER_BUTTON: &str = "开关：跟被动挂单";
+const SW_INDEPENDENT_BUTTON: &str = "开关：多地址独立跟单";
 const BACK_MENU_BUTTON: &str = "返回主菜单";
 /// Confirmation button prefix for risk/sizing/trigger changes in private chat.
 const RISK_CONFIRM_BUTTON: &str = "确认修改风控";
@@ -294,7 +295,7 @@ const MENU: [(&str, &str); 42] = [
     ),
     (
         "switches",
-        "跟单开关面板：一键切换漏单补齐、补齐按当前价、确认后自动补单、跟被动挂单",
+        "跟单开关面板：一键切换漏单补齐、补齐按当前价、确认后自动补单、跟被动挂单、多地址独立跟单",
     ),
     (
         "ratio",
@@ -364,7 +365,7 @@ const MENU_TEXT: &str = "按钮在输入框下方：
 添加跟单：弹出回复框，直接回复要跟单的地址
 跟单设置：查看当前的跟单模式、下单方式（固定金额/按比例/按目标净持仓）、单笔上限和即时跟单开关
 即时跟单：一键核对并切换“一有主动买入就自动跟”（开启后不再要求 3 秒内买满 500 U）
-跟单开关（/switches）：打开快捷开关菜单，一键切换「漏单补齐」「补齐按当前价」「确认后自动补单」「跟被动挂单」
+跟单开关（/switches）：打开快捷开关菜单，一键切换「漏单补齐」「补齐按当前价」「确认后自动补单」「跟被动挂单」「多地址独立跟单」
 暂停开仓：不再开新仓，仍会跟随减仓
 紧急停止：冻结全部自动交易，包括减仓
 暂停开仓和紧急停止要在 60 秒内再点一次确认。解除只能在服务器上操作。
@@ -758,6 +759,7 @@ fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
             SW_CATCHUP_PRICE_BUTTON => Ask::CatchupPrice(String::new()),
             SW_AUTOSYNC_BUTTON => Ask::AutoSync(String::new()),
             SW_MAKER_BUTTON => Ask::Maker(String::new()),
+            SW_INDEPENDENT_BUTTON => Ask::Mode("toggle_independent".to_owned()),
             BACK_MENU_BUTTON => Ask::BackMenu,
             text => Page::ALL
                 .into_iter()
@@ -1012,7 +1014,7 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
 资金风控：每期累计最多 {} U · 同时最多 {} 个市场 · 当日亏损上限 {} U\n\
 买价与连亏：最高买价 {} · 连亏保护：{streak}\n\n\
 快捷修改（私信机器人发送，核对后点确认保存）：\n\
-• 点下方“跟单开关”或发 /switches — 一键切换漏单补齐、补齐按当前价、确认后自动补单、跟被动挂单\n\
+• 点下方“跟单开关”或发 /switches — 一键切换漏单补齐、补齐按当前价、确认后自动补单、跟被动挂单、多地址独立跟单\n\
 • /mode independent — 切为多地址独立跟单（single 单地址 / quorum 2 多钱包同向确认）\n\
 • /ratio 10% 50 — 按目标买入金额 10% 跟单，单笔上限 50 U（也支持 shares / balance）\n\
 • /ratio 5% 50 net — 按目标实时净持仓 5% 跟单，单笔上限 50 U\n\
@@ -1040,7 +1042,7 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
     ))
 }
 
-/// Interactive status panel for the 4 core copy-execution switches (`/switches` or `跟单开关`).
+/// Interactive status panel for the 5 core copy-execution switches (`/switches` or `跟单开关`).
 fn switches_page(c: &Connection, cfg: &Config, private: bool) -> Result<String> {
     let live = db::flag(c, "live")?;
     let risk = Risk::load(c, cfg)?;
@@ -1073,6 +1075,14 @@ fn switches_page(c: &Connection, cfg: &Config, private: bool) -> Result<String> 
     } else {
         "⚪ 已关闭（默认，仅跟主动买入）"
     };
+    let indep_state = match risk.copy_mode {
+        risk::CopyMode::Independent => "🟢 已开启（多地址独立分仓，互不占位）".to_owned(),
+        risk::CopyMode::SingleLeader => "⚪ 已关闭（当前：单地址先到先跟）".to_owned(),
+        risk::CopyMode::Quorum => format!(
+            "⚪ 已关闭（当前：多钱包同向确认，需 {} 个同向）",
+            risk.effective_confirmations(cfg)
+        ),
+    };
     let footer = if private {
         "点下方对应按钮即可一键核对切换（60 秒内确认后立即生效），点“返回主菜单”切回主键盘。"
     } else {
@@ -1088,6 +1098,8 @@ fn switches_page(c: &Connection, cfg: &Config, private: bool) -> Result<String> 
    前笔买单确认完成后，自动补齐在途 3–5 秒内目标继续加仓产生的净持仓差额，无需等下一波新买单\n\n\
 4. 跟被动挂单（/maker）：{maker_state}\n\
    开启后目标挂出的限价单被别人砸成交（maker）也会触发跟单买入\n\n\
+5. 多地址独立跟单（/mode）：{indep_state}\n\
+   开启后同一场内多个跟单钱包各自独立开仓、加仓与跟卖，不再互相抢占名额\n\n\
 {footer}"
     ))
 }
@@ -1864,14 +1876,23 @@ fn preview_mode(
             None,
         ));
     }
-    let Some(mode) = risk::CopyMode::parse(parts[0]) else {
-        return Ok((
-            format!(
-                "未识别的模式：{}。可选：single（单地址）、independent（多地址独立）、quorum（多钱包同向确认）。",
-                parts[0]
-            ),
-            None,
-        ));
+    let mode = if parts[0].eq_ignore_ascii_case("toggle_independent") {
+        if current.copy_mode == risk::CopyMode::Independent {
+            risk::CopyMode::SingleLeader
+        } else {
+            risk::CopyMode::Independent
+        }
+    } else {
+        let Some(mode) = risk::CopyMode::parse(parts[0]) else {
+            return Ok((
+                format!(
+                    "未识别的模式：{}。可选：single（单地址）、independent（多地址独立）、quorum（多钱包同向确认）。",
+                    parts[0]
+                ),
+                None,
+            ));
+        };
+        mode
     };
     let mut next = current.clone();
     next.copy_mode = mode;
@@ -3021,7 +3042,7 @@ impl Bot {
                 "keyboard": buttons(&[
                     &[SW_CATCHUP_BUTTON, SW_CATCHUP_PRICE_BUTTON],
                     &[SW_AUTOSYNC_BUTTON, SW_MAKER_BUTTON],
-                    &[BACK_MENU_BUTTON],
+                    &[SW_INDEPENDENT_BUTTON, BACK_MENU_BUTTON],
                 ]),
                 "resize_keyboard": true,
                 "is_persistent": true,
@@ -6697,6 +6718,7 @@ mod tests {
             "开关：补齐按当前价",
             "开关：确认后自动补单",
             "开关：跟被动挂单",
+            "开关：多地址独立跟单",
             "返回主菜单",
         ];
 
@@ -6716,6 +6738,7 @@ mod tests {
             (6, "开关：补齐按当前价"),
             (7, "开关：确认后自动补单"),
             (8, "开关：跟被动挂单"),
+            (9, "开关：多地址独立跟单"),
         ] {
             let (reply, _) = tap(&bot, &mut c, id, 7, cmd)?.unwrap();
             assert!(reply.contains("私信"), "{cmd}: {reply}");
@@ -6725,19 +6748,21 @@ mod tests {
         assert!(!r0.catchup_use_current_limit);
         assert!(r0.auto_sync_in_flight);
         assert!(!r0.follow_maker_buys);
+        assert_eq!(r0.copy_mode, risk::CopyMode::SingleLeader);
 
-        // 2. Private chat: tapping `跟单开关` opens the live status panel + 5-button submenu keyboard.
+        // 2. Private chat: tapping `跟单开关` opens the live status panel + 6-button submenu keyboard.
         let (panel0, kb0) = dm(&bot, &mut c, 10, 7, "跟单开关")?.unwrap();
         assert!(
             panel0.contains("漏单补齐（/catchup）：⚪ 已关闭")
                 && panel0.contains("补齐按当前价（/catchup_price）：⚪ 已关闭")
                 && panel0.contains("确认后自动补单（/autosync）：🟢 已开启")
-                && panel0.contains("跟被动挂单（/maker）：⚪ 已关闭"),
+                && panel0.contains("跟被动挂单（/maker）：⚪ 已关闭")
+                && panel0.contains("多地址独立跟单（/mode）：⚪ 已关闭"),
             "{panel0}"
         );
         assert_eq!(kb0, submenu);
 
-        // 3. One-tap toggle all 4 switches via submenu buttons + bound 60s confirmation!
+        // 3. One-tap toggle all 5 switches via submenu buttons + bound 60s confirmation!
         let (p1, k1) = dm(&bot, &mut c, 11, 7, "开关：漏单补齐")?.unwrap();
         assert!(p1.contains("净持仓漏单补齐"), "{p1}");
         assert_eq!(k1, ["确认修改风控 #11", "取消"]);
@@ -6762,36 +6787,54 @@ mod tests {
         dm(&bot, &mut c, 18, 7, "确认修改风控 #17")?.unwrap();
         assert!(Risk::load(&c, &cfg)?.follow_maker_buys);
 
-        // 4. `/switches` now reflects all 4 toggled states, and `返回主菜单` restores main keyboard.
-        let (panel1, kb1) = dm(&bot, &mut c, 19, 7, "/switches")?.unwrap();
+        let (p5, k5) = dm(&bot, &mut c, 19, 7, "开关：多地址独立跟单")?.unwrap();
+        assert!(p5.contains("多地址独立（各买各卖）"), "{p5}");
+        assert_eq!(k5, ["确认修改风控 #19", "取消"]);
+        dm(&bot, &mut c, 20, 7, "确认修改风控 #19")?.unwrap();
+        assert_eq!(Risk::load(&c, &cfg)?.copy_mode, risk::CopyMode::Independent);
+
+        // 4. `/switches` now reflects all 5 toggled states, and `返回主菜单` restores main keyboard.
+        let (panel1, kb1) = dm(&bot, &mut c, 21, 7, "/switches")?.unwrap();
         assert!(
             panel1.contains("漏单补齐（/catchup）：🟢 已开启")
                 && panel1.contains("补齐按当前价（/catchup_price）：🟢 已开启")
                 && panel1.contains("确认后自动补单（/autosync）：⚪ 已关闭")
-                && panel1.contains("跟被动挂单（/maker）：🟢 已开启"),
+                && panel1.contains("跟被动挂单（/maker）：🟢 已开启")
+                && panel1.contains("多地址独立跟单（/mode）：🟢 已开启"),
             "{panel1}"
         );
         assert_eq!(kb1, submenu);
-        let (back_txt, back_kb) = dm(&bot, &mut c, 20, 7, "返回主菜单")?.unwrap();
+
+        // Tapping `开关：多地址独立跟单` again switches back to SingleLeader cleanly.
+        let (p5_off, k5_off) = dm(&bot, &mut c, 22, 7, "开关：多地址独立跟单")?.unwrap();
+        assert!(p5_off.contains("单地址优先（先到先跟）"), "{p5_off}");
+        assert_eq!(k5_off, ["确认修改风控 #22", "取消"]);
+        dm(&bot, &mut c, 23, 7, "确认修改风控 #22")?.unwrap();
+        assert_eq!(
+            Risk::load(&c, &cfg)?.copy_mode,
+            risk::CopyMode::SingleLeader
+        );
+
+        let (back_txt, back_kb) = dm(&bot, &mut c, 24, 7, "返回主菜单")?.unwrap();
         assert!(back_txt.contains("已返回主菜单"), "{back_txt}");
         assert!(back_kb.contains(&"跟单开关".to_owned()), "{back_kb:?}");
 
         // 5. Direct slash commands (`/catchup_price off`, `/autosync on`, `/maker off`) + no-op guard.
-        let (noop, noop_kb) = dm(&bot, &mut c, 21, 7, "/maker on")?.unwrap();
+        let (noop, noop_kb) = dm(&bot, &mut c, 25, 7, "/maker on")?.unwrap();
         assert!(noop.contains("已经是开启状态"), "{noop}");
         assert!(!noop_kb.iter().any(|b| b.contains("确认")));
 
-        let (_, k_off1) = dm(&bot, &mut c, 22, 7, "/catchup_price off")?.unwrap();
-        assert_eq!(k_off1, ["确认修改风控 #22", "取消"]);
-        dm(&bot, &mut c, 23, 7, "确认修改风控 #22")?.unwrap();
-
-        let (_, k_on2) = dm(&bot, &mut c, 24, 7, "/autosync on")?.unwrap();
-        assert_eq!(k_on2, ["确认修改风控 #24", "取消"]);
-        dm(&bot, &mut c, 25, 7, "确认修改风控 #24")?.unwrap();
-
-        let (_, k_off3) = dm(&bot, &mut c, 26, 7, "/maker off")?.unwrap();
-        assert_eq!(k_off3, ["确认修改风控 #26", "取消"]);
+        let (_, k_off1) = dm(&bot, &mut c, 26, 7, "/catchup_price off")?.unwrap();
+        assert_eq!(k_off1, ["确认修改风控 #26", "取消"]);
         dm(&bot, &mut c, 27, 7, "确认修改风控 #26")?.unwrap();
+
+        let (_, k_on2) = dm(&bot, &mut c, 28, 7, "/autosync on")?.unwrap();
+        assert_eq!(k_on2, ["确认修改风控 #28", "取消"]);
+        dm(&bot, &mut c, 29, 7, "确认修改风控 #28")?.unwrap();
+
+        let (_, k_off3) = dm(&bot, &mut c, 30, 7, "/maker off")?.unwrap();
+        assert_eq!(k_off3, ["确认修改风控 #30", "取消"]);
+        dm(&bot, &mut c, 31, 7, "确认修改风控 #30")?.unwrap();
 
         let r_end = Risk::load(&c, &cfg)?;
         assert!(!r_end.catchup_use_current_limit);

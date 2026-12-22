@@ -43,6 +43,11 @@ struct Calls {
     fail_cancel: AtomicBool,
     /// When true, an `OPEN` order already has 5 partially filled shares on-chain and at the venue.
     partial_open: AtomicBool,
+    /// Winning shares the wallet holds, by token id. A token set to `None` cannot be read,
+    /// and one that is not listed is not expected to be asked for.
+    winning: Mutex<std::collections::BTreeMap<String, Option<Amount>>>,
+    /// Reads of one token's share balance so far.
+    share_reads: AtomicUsize,
 }
 async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
     Mock::start(move|line,b|{
@@ -111,6 +116,15 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
                 assert_eq!(b["params"][1],"0x33");
                 if selector==&keccak("balanceOfBatch(address[],uint256[])")[..10] {
                     return rpc(json!(format!("0x{:064x}{:064x}{:064x}{:064x}",32,2,amount("1.01").0,amount("2.02").0)));
+                }
+                if selector==&keccak("balanceOf(address,uint256)")[..10] {
+                    let data=b["params"][0]["data"].as_str().unwrap();
+                    let token=ethnum::U256::from_str_radix(&data[74..138],16).unwrap().to_string();
+                    calls.share_reads.fetch_add(1,SeqCst);
+                    return match calls.winning.lock().unwrap().get(&token).expect("unexpected share read") {
+                        Some(held)=>rpc(json!(format!("0x{:064x}",held.0))),
+                        None=>(200,json!({"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"header not found"}})),
+                    };
                 }
                 let result = match selector {
                     "0x70a08231"=>amount("12.34").0,
@@ -579,6 +593,120 @@ async fn wallet_owner_collateral_and_manual_orders_are_checked_read_only() -> Re
     assert!(smart.verify_owner(&t.net.http).await.is_err());
     assert_eq!(t.calls.submits.load(SeqCst), 0);
     assert_eq!(t.calls.cancels.load(SeqCst), 0);
+    Ok(())
+}
+
+/// A payout lot the ledger waits for, on the standard conditional tokens.
+fn payout_lot(market: u32, token: u32, qty: &str) -> crate::orders::UnredeemedLot {
+    crate::orders::UnredeemedLot {
+        market: market.to_string(),
+        token_contract: "0x22da1810b194ca018378464a58f6ac2b10c9d244".into(),
+        token_id: token.to_string(),
+        qty: amount(qty),
+    }
+}
+fn pending_payouts(c: &Connection) -> Result<(Vec<Amount>, Vec<String>)> {
+    Ok((
+        db::get::<Vec<Amount>>(c, "unredeemed_lots")?.unwrap_or_default(),
+        crate::orders::read_unredeemed_lot_meta(c)?
+            .into_iter()
+            .map(|lot| lot.market)
+            .collect(),
+    ))
+}
+
+#[tokio::test]
+async fn a_wallet_check_settles_a_payout_lot_once_its_winning_shares_are_gone() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    let c = db::open(&t.path)?;
+    // Three rounds won. The wallet holds 12.34 U, which equals no lot and no sum of lots,
+    // as after claims that came together with a deposit or a buy.
+    db::put(&c, "live_cash_baseline", &amount("5").0.to_string())?;
+    db::put(
+        &c,
+        "unredeemed_lots",
+        &vec![amount("7"), amount("9"), amount("11")],
+    )?;
+    crate::orders::write_unredeemed_lot_meta(
+        &c,
+        &[
+            payout_lot(9001, 101, "7"),
+            payout_lot(9002, 102, "9"),
+            payout_lot(9003, 103, "11"),
+        ],
+    )?;
+    let holds = |token: &str, shares: Option<&str>| {
+        let held = shares.map(amount);
+        t.calls
+            .winning
+            .lock()
+            .unwrap()
+            .insert(token.to_owned(), held);
+    };
+    // The first is unclaimed, the second claimed, and the node fails to read the third.
+    holds("101", Some("7"));
+    holds("102", Some("0"));
+    holds("103", None);
+    t.x.snapshot(&t.net, vec![market()?]).await?;
+    assert_eq!(
+        pending_payouts(&c)?,
+        (
+            vec![amount("7"), amount("11")],
+            vec!["9001".to_owned(), "9003".to_owned()]
+        )
+    );
+    assert_eq!(
+        crate::orders::live_unredeemed(&c, amount("12.34"))?,
+        amount("18")
+    );
+    // A read that fails holds its lot back, not the wallet check.
+    assert!(db::flag(&c, "funds_ready")?);
+    // What a claim leaves below the smallest share counts as gone.
+    holds("103", Some("0.009"));
+    t.x.snapshot(&t.net, vec![market()?]).await?;
+    assert_eq!(pending_payouts(&c)?.1, vec!["9001".to_owned()]);
+    holds("101", Some("0"));
+    t.x.snapshot(&t.net, vec![market()?]).await?;
+    assert_eq!(pending_payouts(&c)?, (vec![], vec![]));
+    assert_eq!(crate::orders::live_unredeemed(&c, amount("12.34"))?, ZERO);
+    assert_eq!(
+        crate::orders::unexplained_cash_delta(&c, amount("12.34"))?,
+        0
+    );
+    // One read a pending lot a check.
+    assert_eq!(t.calls.share_reads.load(SeqCst), 3 + 2 + 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn many_pending_payout_lots_cost_a_wallet_check_a_bounded_number_of_reads() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    let c = db::open(&t.path)?;
+    // Twenty rounds won and since claimed in a way no amount explains.
+    db::put(&c, "live_cash_baseline", &amount("5").0.to_string())?;
+    let lots: Vec<_> = (1..=20u32)
+        .map(|i| payout_lot(9000 + i, 100 + i, &i.to_string()))
+        .collect();
+    db::put(
+        &c,
+        "unredeemed_lots",
+        &lots.iter().map(|lot| lot.qty).collect::<Vec<_>>(),
+    )?;
+    crate::orders::write_unredeemed_lot_meta(&c, &lots)?;
+    for lot in &lots {
+        let mut winning = t.calls.winning.lock().unwrap();
+        winning.insert(lot.token_id.clone(), Some(ZERO));
+    }
+    // Each check reads a few of them, and three checks have been through all twenty.
+    for turn in 0..3 {
+        let before = t.calls.share_reads.load(SeqCst);
+        t.x.snapshot_turn(&t.net, vec![market()?], turn).await?;
+        let reads = t.calls.share_reads.load(SeqCst) - before;
+        assert!((1..=8).contains(&reads), "{reads} reads in check {turn}");
+        assert!(db::flag(&c, "funds_ready")?);
+    }
+    assert_eq!(pending_payouts(&c)?, (vec![], vec![]));
+    assert_eq!(t.calls.share_reads.load(SeqCst), 20);
     Ok(())
 }
 
@@ -1695,6 +1823,46 @@ async fn bug20_live_addon_buy_applies_add_cutoff_ms_to_expiration() -> Result<()
     Ok(())
 }
 
+/// A trader's own order rounding leaves a rest on the side it sold out of. The engine does
+/// not count such a rest as a second side, so it reserves the buy. The check before sending
+/// has to agree, or the buy is voided and opening pauses over nothing.
+#[tokio::test]
+async fn a_leftover_on_the_other_side_does_not_void_a_buy_before_it_is_sent() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    let mut c = db::open(&t.path)?;
+    let now_ms = now();
+    let wa = t.net.watch.accounts[0].address.clone();
+    let configured = crate::follow::configured(&t.net.cfg, &t.net.watch, true);
+    db::write(&mut c, |tx| {
+        crate::follow::adopt(tx, &t.net.cfg, &t.net.watch, &configured, now_ms)
+    })?;
+    let _hash = t.plan(amount("50"))?.expect("reserved live BUY intent");
+    let mut j = t.take()?.expect("claimed live BUY job");
+    let at = j.submission.created;
+    // The venue's smallest buy is worth 1 USDT in every market. The fixture's is smaller.
+    j.submission.market.min_value = ONE;
+    let rest = j.submission.market.leftover();
+    assert!(rest > crate::protocol::MIN_SHARES, "{rest}");
+    let mut held = |other: Amount| -> Result<bool> {
+        db::write(&mut c, |tx| {
+            db::put(
+                tx,
+                &format!("target:77:{wa}"),
+                &json!({"up": amount("1000"), "down": other, "last": [52u64, 1u64], "last_sub": 0u64}),
+            )?;
+            allowed_with_cfg(tx, Some(&t.net.cfg), &j.intent, &j.submission, at)
+        })
+    };
+    assert!(held(ZERO)?);
+    // The smallest order the venue takes, and just under the smallest position.
+    assert!(held(crate::protocol::MIN_SHARES)?);
+    assert!(held(Amount(rest.0 - 1))?);
+    // A real second side still stops the buy.
+    assert!(!held(rest)?);
+    assert!(!held(amount("1000"))?);
+    Ok(())
+}
+
 /// A03 & C03: Pre-send `allowed_with_cfg` aborts when leader is muted, target sells/reduces
 /// balance, or `exec_lease` is lost; `reconcile_only` blocks dispatch and skips venue cancels.
 #[tokio::test]
@@ -1955,5 +2123,288 @@ async fn net_position_buy_receipt_shows_cumulative_ratio_and_sell_receipt_shows_
         sell_body.contains("目标均价 0.45，我方卖价 0.48（高卖 0.03）"),
         "SELL receipt must display target vs our sell price comparison:\n{sell_body}"
     );
+    Ok(())
+}
+
+/// A trader's sale of the whole position, as the realtime feed hands it to the engine.
+fn leader_sale(leader: &str, at: i64) -> Fill {
+    Fill {
+        id: "sale:77:1".into(),
+        block: 46,
+        index: 1,
+        tx: keccak("sale-tx"),
+        time: at,
+        market: "77".into(),
+        wallet: leader.to_owned(),
+        hash: keccak("sale-order"),
+        dir: Direction::U,
+        side: Side::Sell,
+        taker: true,
+        fee: ZERO,
+        fee_in_cash: true,
+        qty: amount("1000"),
+        cash: amount("480"),
+    }
+}
+
+/// The wallet check on file is the one taken for `shares` of the rising side, at `at`.
+fn wallet_check(c: &Connection, shares: Amount, at: i64) -> Result<()> {
+    let state = State {
+        time: at,
+        height: 50,
+        cash: amount("50"),
+        allowance: amount("50"),
+        can_sell: true,
+        up: shares,
+        down: ZERO,
+        nonce: "0".into(),
+        orders_clear: true,
+    };
+    db::put(c, "funds:77", &state)
+}
+
+/// Our buy has filled and is in the ledger. The wallet check on file was taken before it
+/// and shows no shares yet; the next one is a moment away. A sale the trader makes in
+/// between must wait for that check and then go out, not be dropped with a pause.
+#[tokio::test]
+async fn a_follow_sell_ahead_of_the_wallet_check_waits_for_it_and_then_sells() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    let mut c = db::open(&t.path)?;
+    let leader = t.net.watch.accounts[0].address.clone();
+    let buy = t.plan(amount("50"))?.expect("buy intent");
+    t.x.dispatch(&t.net, &t.take()?.unwrap()).await?;
+    t.x.poll(&t.net, &t.take()?.unwrap()).await?;
+    assert_eq!(Intent::by_hash(&c, &buy)?.unwrap().status, Status::Filled);
+    let at = now();
+    let held = Portfolio::load(&c, &t.net.cfg, at)?
+        .find_open_for("77", &leader)
+        .map(|(_, p)| p.qty)
+        .expect("position");
+    assert!(held > ZERO);
+
+    let m = t.net.cache.read().await.markets.get("77").cloned().unwrap();
+    let b = Book {
+        time: at,
+        asks: vec![(amount("0.50"), amount("50"))],
+        bids: vec![(amount("0.48"), amount("50"))],
+    };
+    t.net.cache.write().await.book(&m.id, b.clone());
+    db::put(&c, "wallet_ready", &true)?;
+    // Still the check from before the buy.
+    wallet_check(&c, ZERO, at)?;
+    let sale = leader_sale(&leader, at);
+    let ob = Observation {
+        fill: &sale,
+        market: &m,
+        book: Some(&b),
+        observed: at,
+        now: at,
+        history: false,
+    };
+    let decided = db::write(&mut c, |tx| t.net.engine.ingest(tx, ob, &sale))?;
+    assert_eq!(decided.reason, "等待退出排队", "{:?}", decided.note);
+    assert!(decided.intent.is_none());
+    assert!(
+        !db::flag(&c, "pause")?,
+        "a sale that only has to wait must not pause"
+    );
+    assert_eq!(crate::engine::load_pending_exits(&c)?.len(), 1);
+    assert!(t.take()?.is_none(), "nothing may be sent before the check");
+
+    // A book update before the check has caught up changes nothing.
+    let early = db::write(&mut c, |tx| {
+        t.net.engine.drain_pending_exits(tx, &m, Some(&b), now())
+    })?;
+    assert!(early.is_empty());
+    assert_eq!(crate::engine::load_pending_exits(&c)?.len(), 1);
+    assert!(!db::flag(&c, "pause")?);
+
+    // The next check sees the shares. The sale goes out and closes the position.
+    wallet_check(&c, held, now())?;
+    let sold = db::write(&mut c, |tx| {
+        t.net.engine.drain_pending_exits(tx, &m, Some(&b), now())
+    })?;
+    assert_eq!(sold.len(), 1);
+    assert_eq!(sold[0].reason, "SELL");
+    assert!(crate::engine::load_pending_exits(&c)?.is_empty());
+    t.x.dispatch(&t.net, &t.take()?.unwrap()).await?;
+    t.x.poll(&t.net, &t.take()?.unwrap()).await?;
+    let left = Portfolio::load(&c, &t.net.cfg, now())?;
+    assert!(left.find_open_for("77", &leader).is_none());
+    assert!(!db::flag(&c, "pause")?);
+    Ok(())
+}
+
+/// Our filled buy, then the trader's sale while the wallet check on file still shows no
+/// shares: the sale waits in the exit queue. Returns the ledger, the trader and when.
+async fn a_sale_waiting_for_the_wallet_check(t: &TestRun) -> Result<(Connection, String, i64)> {
+    let (c, leader, at, reason) = a_sale_ahead_of_the_wallet_check(t, 0).await?;
+    assert_eq!(reason, "等待退出排队");
+    assert_eq!(crate::engine::load_pending_exits(&c)?.len(), 1);
+    // It asked for a wallet check now, not at the next turn of the loop.
+    assert!(wallet_check_asked_for(t).await);
+    Ok((c, leader, at))
+}
+
+/// Whether a wallet check has been asked for and not yet taken.
+async fn wallet_check_asked_for(t: &TestRun) -> bool {
+    tokio::time::timeout(Duration::from_millis(1), t.x.recheck.notified())
+        .await
+        .is_ok()
+}
+
+/// The same, with `waiting` exits of other markets already in the queue. Returns what
+/// the engine decided for the sale as well.
+async fn a_sale_ahead_of_the_wallet_check(
+    t: &TestRun,
+    waiting: usize,
+) -> Result<(Connection, String, i64, &'static str)> {
+    let mut c = db::open(&t.path)?;
+    let leader = t.net.watch.accounts[0].address.clone();
+    t.plan(amount("50"))?.expect("buy intent");
+    t.x.dispatch(&t.net, &t.take()?.unwrap()).await?;
+    t.x.poll(&t.net, &t.take()?.unwrap()).await?;
+    let at = now();
+    let others = (0..waiting)
+        .map(|n| crate::engine::PendingExit {
+            fill: Fill {
+                market: format!("other{n}"),
+                ..leader_sale(&leader, at)
+            },
+            market_id: format!("other{n}"),
+            target_before: amount("1000"),
+            target_after: ZERO,
+            observed_ms: at,
+            queued_ms: at,
+            attempts: 0,
+            deferred_for_pending_buy: false,
+        })
+        .collect::<Vec<_>>();
+    if !others.is_empty() {
+        db::put(&c, crate::engine::PENDING_EXITS_KEY, &others)?;
+    }
+    let m = t.net.cache.read().await.markets.get("77").cloned().unwrap();
+    let b = Book {
+        time: at,
+        asks: vec![(amount("0.50"), amount("50"))],
+        bids: vec![(amount("0.48"), amount("50"))],
+    };
+    db::put(&c, "wallet_ready", &true)?;
+    wallet_check(&c, ZERO, at)?;
+    // The settled buy asked for a wallet check of its own. Take it, so that one asked
+    // for by the sale can be told apart.
+    wallet_check_asked_for(t).await;
+    let sale = leader_sale(&leader, at);
+    let ob = Observation {
+        fill: &sale,
+        market: &m,
+        book: Some(&b),
+        observed: at,
+        now: at,
+        history: false,
+    };
+    let decided = db::write(&mut c, |tx| t.net.engine.ingest(tx, ob, &sale))?;
+    Ok((c, leader, at, decided.reason))
+}
+
+/// With no room left in the queue the sale cannot wait. It is reported at once, as
+/// before: the unsold shares on record and opening paused.
+#[tokio::test]
+async fn a_follow_sell_that_cannot_wait_because_the_queue_is_full_is_reported_at_once() -> Result<()>
+{
+    let t = TestRun::init(false).await?;
+    let full = crate::follow::MOST * 2;
+    let (c, leader, at, reason) = a_sale_ahead_of_the_wallet_check(&t, full).await?;
+    assert_eq!(reason, "执行钱包未就绪或签名保护不满足");
+    assert_eq!(crate::engine::load_pending_exits(&c)?.len(), full);
+    assert!(db::flag(&c, "pause")?);
+    // Nothing waits for a wallet check, so none is asked for.
+    assert!(!wallet_check_asked_for(&t).await);
+    let held = Portfolio::load(&c, &t.net.cfg, at)?
+        .find_open_for("77", &leader)
+        .map(|(_, p)| p.qty)
+        .expect("position");
+    let gap = db::get::<crate::engine::ExitGap>(&c, "exit_gap:77")?.expect("gap on record");
+    assert_eq!((gap.actual_qty, gap.gap_qty), (held, held));
+    // One place less taken and the same sale waits.
+    let t = TestRun::init(false).await?;
+    let (c, _, _, reason) = a_sale_ahead_of_the_wallet_check(&t, full - 1).await?;
+    assert_eq!(reason, "等待退出排队");
+    assert_eq!(crate::engine::load_pending_exits(&c)?.len(), full);
+    assert!(!db::flag(&c, "pause")?);
+    Ok(())
+}
+
+/// A queued sale nothing ever sends is given up when its time is over, with the unsold
+/// shares on record and opening paused. No book update and no order of its market has
+/// to come for that: after the market has closed neither does.
+#[tokio::test]
+async fn a_queued_follow_sell_is_given_up_when_its_time_is_over_whatever_its_market() -> Result<()>
+{
+    let t = TestRun::init(false).await?;
+    let (mut c, leader, at) = a_sale_waiting_for_the_wallet_check(&t).await?;
+    let held = Portfolio::load(&c, &t.net.cfg, at)?
+        .find_open_for("77", &leader)
+        .map(|(_, p)| p.qty)
+        .expect("position");
+    let limit = crate::engine::QUEUED_EXIT_TTL_MS.max(t.net.cfg.expiry);
+
+    // Within its time it stays, however often the queue is looked at.
+    for wait in [0, 1_000, limit] {
+        let gone = db::write(&mut c, |tx| {
+            t.net.engine.expire_pending_exits(tx, at + wait)
+        })?;
+        assert_eq!(gone, 0, "after {wait} ms");
+    }
+    assert_eq!(crate::engine::load_pending_exits(&c)?.len(), 1);
+    assert!(!db::flag(&c, "pause")?);
+
+    let gone = db::write(&mut c, |tx| {
+        t.net.engine.expire_pending_exits(tx, at + limit + 1)
+    })?;
+    assert_eq!(gone, 1);
+    assert!(crate::engine::load_pending_exits(&c)?.is_empty());
+    assert!(!t.net.engine.has_pending_exits());
+    assert!(db::flag(&c, "pause")?);
+    let gap = db::get::<crate::engine::ExitGap>(&c, "exit_gap:77")?.expect("gap on record");
+    assert_eq!(
+        (gap.actual_qty, gap.ideal_qty, gap.gap_qty),
+        (held, ZERO, held)
+    );
+    assert_eq!(gap.leader, leader);
+    let (reason, note): (String, String) = c.query_row(
+        "SELECT d.reason,n.detail FROM decisions d JOIN decision_notes n ON n.id=d.id WHERE d.id='sale:77:1'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(reason, "卖出信号过期");
+    assert!(note.contains("到期"), "{note}");
+    // Nothing is given up twice.
+    let again = db::write(&mut c, |tx| {
+        t.net.engine.expire_pending_exits(tx, at + limit + 5_000)
+    })?;
+    assert_eq!(again, 0);
+    Ok(())
+}
+
+/// Once the position is settled or closed there is nothing left to report: the entry
+/// just leaves the queue, and with it the bar on deleting its trader.
+#[tokio::test]
+async fn a_queued_follow_sell_whose_position_is_gone_leaves_the_queue_quietly() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    let (mut c, leader, at) = a_sale_waiting_for_the_wallet_check(&t).await?;
+    let limit = crate::engine::QUEUED_EXIT_TTL_MS.max(t.net.cfg.expiry);
+    let mut portfolio = Portfolio::load(&c, &t.net.cfg, at)?;
+    let (key, _) = portfolio.find_open_for("77", &leader).expect("position");
+    portfolio.positions.remove(&key);
+    portfolio.save(&c)?;
+
+    let gone = db::write(&mut c, |tx| {
+        t.net.engine.expire_pending_exits(tx, at + limit + 1)
+    })?;
+    assert_eq!(gone, 1);
+    assert!(crate::engine::load_pending_exits(&c)?.is_empty());
+    assert!(!db::flag(&c, "pause")?);
+    assert!(db::get::<crate::engine::ExitGap>(&c, "exit_gap:77")?.is_none());
     Ok(())
 }

@@ -19,12 +19,33 @@ use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 use std::{collections::BTreeMap, env, fmt::Write};
 
+/// What `version` says of a build that was not given its commit.
+const NO_COMMIT: &str = "未记录";
+/// The build of the resident process that last started on this ledger.
+const RESIDENT_BUILD: &str = "resident_build";
+
 /// The commit the binary was built from, when the build passed one in.
 pub fn version() -> &'static str {
     match option_env!("BUILD_COMMIT").map(str::trim) {
         Some(v) if !v.is_empty() => v,
-        _ => "未记录",
+        _ => NO_COMMIT,
     }
+}
+
+/// Records which build the resident process is. Called once, at its start.
+pub fn record_build(c: &Connection) -> Result<()> {
+    db::put(c, RESIDENT_BUILD, version())
+}
+
+/// Whether the resident process that last started on this ledger is the build `mine`.
+/// After an update the console can be newer than the bot that is still running, and that
+/// bot may not read a setting the console writes, or may ignore it. A build without a
+/// recorded commit, on either side, cannot be told apart and counts as the same.
+pub fn same_build(c: &Connection, mine: &str) -> Result<bool> {
+    if mine == NO_COMMIT {
+        return Ok(true);
+    }
+    Ok(db::get::<String>(c, RESIDENT_BUILD)?.is_some_and(|its| its == NO_COMMIT || its == mine))
 }
 
 /// A head older than this, while the feed runs, means the chain feed has stalled.
@@ -1107,7 +1128,7 @@ pub(crate) fn explain(reason: &str, cfg: &Config) -> String {
         "目标双边持仓" => "没跟：目标同时持有涨和跌",
         "等待期间目标已减仓" => "没跟：等待限价回落期间目标已卖出减仓",
         "等待退出排队" => {
-            "已排队跟卖：当前市场有在途订单，待其完结后立即按目标减仓或清仓比例退出"
+            "已排队跟卖：当前市场有在途订单，或执行钱包核对还没跟上，条件满足后立即按目标减仓或清仓比例退出"
         }
         "等待限价回落" => "等待中：盘口卖价略高或深度略少，短暂等待回落至限价内",
         "等待零成交重报" => "等待中：原单确认零成交，等待新盘口评估安全重报",

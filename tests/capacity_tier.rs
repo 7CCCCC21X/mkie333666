@@ -1016,6 +1016,99 @@ fn auto_wake_scheduler_master_switch_and_alerts() -> Result<()> {
     Ok(())
 }
 
+/// The evaluation runs several times a second beside the fill decisions, so it reads the
+/// rows of the current markets only. The result is the one a read of every market's rows
+/// gives: with the current markets taken from the list `db::put_market` keeps, at a time
+/// before that list starts, and with no market current at all.
+#[test]
+fn evaluation_of_a_long_running_ledger_reads_current_markets_only() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let base = read_json::<Simulation>("simulation.json")?.market(Path::new("fixtures"))?;
+    let now_ms = T0 + 10 * DAY_MS;
+    let wallets = w
+        .accounts
+        .iter()
+        .map(|x| x.address.clone())
+        .collect::<Vec<_>>();
+    let rounds = 60i64;
+    let id = |i: i64| format!("{}", 7_000_000 + i);
+    let seed = |listed: bool| -> Result<Connection> {
+        let c = db::memory()?;
+        for i in 0..rounds {
+            let mut m = base.clone();
+            // The last two are the round that is running and the one after it.
+            m.start = now_ms - 60_000 - (rounds - 2 - i) * 300_000;
+            m.end = m.start + 300_000;
+            m.id = id(i);
+            if listed {
+                // Stored when the bot first sees it, ten minutes before it starts.
+                db::put_market(&c, &m, m.start - 600_000)?;
+            } else {
+                db::put(&c, &format!("market_meta:{}", m.id), &m)?;
+            }
+            // Every round leaves the rows of the wallets that were checked in it. The
+            // wallets with shares change every thirteen rounds.
+            let holder = &wallets[2 + i as usize / 13];
+            db::put(
+                &c,
+                &format!("holdings:{}", m.id),
+                &json!({"block": 100 + i, "observed": m.end, "entries": {holder: ["3", "0"], &wallets[0]: ["0", "0"]}}),
+            )?;
+            let trader = &wallets[7 + i as usize / 13];
+            db::put(
+                &c,
+                &format!("target:{}:{trader}", m.id),
+                &json!({"up": "0", "down": "2"}),
+            )?;
+            db::put(
+                &c,
+                &format!("target:{}:{}", m.id, wallets[1]),
+                &json!({"up": "0", "down": "0"}),
+            )?;
+        }
+        Ok(c)
+    };
+    let (listed, scanned) = (seed(true)?, seed(false)?);
+    let shown = |c: &Connection, t: i64| -> Result<String> {
+        let snap = tier::evaluate_all(c, &cfg, &w, t)?;
+        Ok(format!("{:?} {:?}", snap.wallets, snap.summary))
+    };
+    let holding = |c: &Connection, t: i64| -> Result<BTreeSet<String>> {
+        Ok(tier::evaluate_all(c, &cfg, &w, t)?
+            .wallets
+            .into_iter()
+            .filter(|(_, eval)| eval.has_target_position)
+            .map(|(wallet, _)| wallet)
+            .collect())
+    };
+    // The list is short, and the two current rounds are on it.
+    let list = db::get::<serde_json::Value>(&listed, "markets_recent")?.unwrap();
+    let ends = list["ends"].as_object().unwrap();
+    assert!(ends.len() < 20, "{} markets listed", ends.len());
+    assert!(ends.contains_key(&id(rounds - 2)) && ends.contains_key(&id(rounds - 1)));
+    assert!(db::get::<serde_json::Value>(&scanned, "markets_recent")?.is_none());
+    // Now: only the wallets with shares in the two current rounds count.
+    let current = BTreeSet::from([wallets[6].clone(), wallets[11].clone()]);
+    assert_eq!(holding(&listed, now_ms)?, current);
+    assert_eq!(shown(&listed, now_ms)?, shown(&scanned, now_ms)?);
+    // Hours back, before the list starts: read from every market's row, same answer,
+    // and the wallets of the rounds that had not ended then count.
+    for (back, holders) in [(2, 3), (4, 5)] {
+        let then = now_ms - back * 3_600_000;
+        assert_eq!(
+            shown(&listed, then)?,
+            shown(&scanned, then)?,
+            "{back} h back"
+        );
+        assert_eq!(holding(&listed, then)?.len(), 2 * holders, "{back} h back");
+    }
+    // With no market current, every wallet that ever held shares counts, as before.
+    let later = now_ms + DAY_MS;
+    assert_eq!(shown(&listed, later)?, shown(&scanned, later)?);
+    assert!(holding(&listed, later)?.len() > current.len());
+    Ok(())
+}
+
 fn read_proc_kb(field: &str) -> u64 {
     std::fs::read_to_string("/proc/self/status")
         .ok()

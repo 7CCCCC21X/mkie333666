@@ -345,13 +345,32 @@ pub fn check_due(c: &Connection, time: i64) -> Result<usize> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut bad = 0;
+    // Read at the first difference only.
+    let mut deleted = None;
     for (k, m, chain, rest) in due {
         let untracked = format!("{UNTRACKED}{k}");
         let before = db::flag(c, &untracked)?;
+        let mut left = false;
+        if chain != rest && !(before && chain == "0") {
+            // The key names the wallet after the transaction hash.
+            let wallet = k.split(':').nth(1).unwrap_or_default();
+            if deleted.is_none() {
+                deleted = Some(crate::follow::deleted(c)?);
+            }
+            left = deleted.as_ref().is_some_and(|d| d.contains_key(wallet));
+        }
         if chain != rest && before && chain == "0" {
             db::audit(
                 c,
                 "untracked",
+                serde_json::json!({"key":k,"chain":chain,"rest":rest}),
+            )?;
+        } else if chain != rest && left {
+            // A wallet deleted since. Each side stops reading its fills when it learns of
+            // that, not at the same fill, so their totals say nothing about a missed log.
+            db::audit(
+                c,
+                "deleted_wallet",
                 serde_json::json!({"key":k,"chain":chain,"rest":rest}),
             )?;
         } else if chain != rest {

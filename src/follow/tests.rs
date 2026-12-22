@@ -737,3 +737,56 @@ fn muting_unfollows_silences_alerts_and_preserves_cluster_discovery() -> Result<
     assert_eq!(has(&c, &target)?, Some(true));
     Ok(())
 }
+
+/// The newest tracked bet of each wallet is found by one seek per wallet. It is the same
+/// time a read of every decision gives, whatever the wallets and however many rows.
+#[test]
+fn the_newest_bet_per_wallet_matches_a_read_of_every_decision() -> Result<()> {
+    let c = db::memory()?;
+    assert!(last_bets_at(&c, T)?.is_empty());
+    let mut seed = 11u64;
+    let mut next = |n: u64| {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) % n
+    };
+    let mut newest = BTreeMap::<String, i64>::new();
+    for i in 0..3000u32 {
+        let wallet = addr(1 + next(40) as u32);
+        // Most are recent. Some are before any real activity or after the clock allows:
+        // those do not count, and a wallet with only such rows has no tracked bet.
+        let at = match next(10) {
+            0 => MIN_ACTIVITY_MS - 1 - next(1000) as i64,
+            1 => T + CLOCK_SKEW_MS + 1 + next(1000) as i64,
+            _ => T - next(30 * 86_400_000) as i64,
+        };
+        c.execute(
+            "INSERT INTO decisions VALUES(?,'m',?,'BUY','U',?,?,?,0,'BUY',40,NULL,NULL,NULL)",
+            rusqlite::params![format!("d{i}"), wallet, at, at, at],
+        )?;
+        if (MIN_ACTIVITY_MS..=T + CLOCK_SKEW_MS).contains(&at) {
+            let slot = newest.entry(wallet).or_insert(at);
+            *slot = (*slot).max(at);
+        }
+        if i % 500 == 499 || i < 3 {
+            let found = last_bets_at(&c, T)?
+                .into_iter()
+                .filter_map(|(wallet, bet)| Some((wallet, bet.tracked_ms?)))
+                .collect::<BTreeMap<_, _>>();
+            assert_eq!(found, newest, "after {} rows", i + 1);
+        }
+    }
+    // A wallet whose only decision is out of range is not listed with a tracked bet.
+    let lone = addr(999);
+    c.execute(
+        "INSERT INTO decisions VALUES('late','m',?,'BUY','U',?,?,?,0,'BUY',40,NULL,NULL,NULL)",
+        rusqlite::params![lone, T + CLOCK_SKEW_MS + 5, T, T],
+    )?;
+    assert!(
+        last_bets_at(&c, T)?
+            .get(&lone)
+            .is_none_or(|bet| bet.tracked_ms.is_none())
+    );
+    Ok(())
+}

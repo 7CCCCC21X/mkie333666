@@ -90,6 +90,9 @@ const LOOPBACK: [&str; 3] = ["127.0.0.1", "localhost", "[::1]"];
 /// It is the one domain `WEB_HOSTS` accepts as a whole, written with its leading dot.
 pub const CLOUD_SHELL: &str = ".cloudshell.dev";
 
+/// The refusal of a settings change while the bot is another build than this console.
+const OTHER_BUILD: &str = "机器人运行的版本和控制台不一致（更新后还没有重启，或还没有启动过）。请先重启机器人换上同一版本（实盘：sudo bash live.sh start），再在这里修改。暂停和紧急停止不受影响";
+
 /// Deterministic build + frontend asset version used to detect stale open browser tabs.
 pub fn console_version() -> &'static str {
     static VER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -503,6 +506,8 @@ pub struct App {
     cfg: Config,
     w: Watchlist,
     live: bool,
+    /// The commit this console was built from, to compare with the bot's.
+    build: &'static str,
     token: Token,
     hosts: Vec<String>,
     /// Fast read pool (`query_only=ON`) so concurrent tabs and overview polling never serialize
@@ -551,6 +556,7 @@ impl App {
             cfg,
             w,
             live,
+            build: crate::check::version(),
             token: Token::new(token),
             hosts,
             readers,
@@ -564,6 +570,9 @@ impl App {
             raw_pnl_cache: Mutex::new(None),
             db_health_cache: Mutex::new(None),
         }))
+    }
+    fn same_build(&self) -> Result<bool> {
+        crate::check::same_build(&self.lock_reader(), self.build)
     }
     fn lock_reader(&self) -> std::sync::MutexGuard<'_, Connection> {
         let start = self.next_reader.fetch_add(1, Ordering::Relaxed) % self.readers.len();
@@ -714,10 +723,16 @@ impl App {
         }
         // Reject stale browser tabs on write endpoints if they declare an older X-Console-Version,
         // and reject duplicate X-Console-Version headers (400) so proxies cannot smuggle mismatches.
+        // Pause and emergency stop carry no settings and can only stop trading, so a page
+        // left open across an update must still be able to send them.
+        let stops = matches!(
+            path.as_str(),
+            "/api/control/pause" | "/api/control/emergency"
+        );
         if !get {
             match single(req.headers(), &HeaderName::from_static("x-console-version")) {
                 Ok(Some(client_ver))
-                    if !client_ver.is_empty() && client_ver != console_version() =>
+                    if !stops && !client_ver.is_empty() && client_ver != console_version() =>
                 {
                     return Ok(error(
                         StatusCode::CONFLICT,
@@ -731,6 +746,15 @@ impl App {
                     ));
                 }
                 _ => {}
+            }
+        }
+        // The bot that last started on this ledger may be another build, most often because
+        // the images were updated and only the console restarted. Stopping is the one request
+        // every build understands.
+        if !get && !stops {
+            let app = self.clone();
+            if !tokio::task::spawn_blocking(move || app.same_build()).await?? {
+                return Ok(error(StatusCode::CONFLICT, OTHER_BUILD));
             }
         }
         let view = match path.as_str() {
@@ -1739,15 +1763,21 @@ impl App {
                     Control::Emergency => "紧急停止",
                     Control::Resume => "本地恢复",
                 };
+                // A stop is recorded whether or not the positions for its alert can be read,
+                // as on the command line. A resume has no business going ahead without them.
+                let summary = match Portfolio::load(c, &self.cfg, time) {
+                    Ok(p) => p.summary(),
+                    Err(_) if action != Control::Resume => {
+                        "持仓数据当前无法读取，本条提醒不含持仓摘要。".to_owned()
+                    }
+                    Err(e) => return Err(e),
+                };
                 db::emit(
                     c,
                     &format!("control:{action:?}:{time}"),
                     kind,
                     time,
-                    &format!(
-                        "来自网页控制台\n{}",
-                        Portfolio::load(c, &self.cfg, time)?.summary()
-                    ),
+                    &format!("来自网页控制台\n{summary}"),
                 )?;
                 Ok(true)
             })?;

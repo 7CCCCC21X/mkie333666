@@ -18,7 +18,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use ethnum::U256;
-use futures_util::future::try_join_all;
+use futures_util::future::{join_all, try_join_all};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, time::Duration};
 use tokio::time::sleep;
@@ -289,6 +289,17 @@ async fn view(
     ensure!(hex(&text, 32), "链上查询返回错误");
     Ok(U256::from_str_radix(&text[2..], 16)?)
 }
+/// Pending payout lots one wallet check looks at.
+const BURN_CHECKS: usize = 8;
+/// Which of `n` pending lots check number `turn` looks at: all of a few, else a window that
+/// moves on by its own length, so every lot is looked at again within n / BURN_CHECKS checks.
+fn burn_checks(n: usize, turn: usize) -> Vec<usize> {
+    if n <= BURN_CHECKS {
+        return (0..n).collect();
+    }
+    let start = (turn % n) * BURN_CHECKS % n;
+    (0..BURN_CHECKS).map(|k| (start + k) % n).collect()
+}
 async fn erc1155_balance_of(
     http: &ReadClients,
     contract: &str,
@@ -343,7 +354,18 @@ impl Exchange {
         }
         Ok(())
     }
+    #[cfg(test)]
     pub(super) async fn snapshot(&self, net: &Network, ms: Vec<Market>) -> Result<()> {
+        self.snapshot_turn(net, ms, 0).await
+    }
+    /// One wallet check. `turn` counts the caller's checks: with many payout lots pending,
+    /// each check looks at the next few of them.
+    pub(super) async fn snapshot_turn(
+        &self,
+        net: &Network,
+        ms: Vec<Market>,
+        turn: usize,
+    ) -> Result<()> {
         let t = now();
         let account = &self.api.signer.wallet;
         let h = net
@@ -425,17 +447,28 @@ impl Exchange {
                 Ok((prev_h, meta, has_lots))
             })
             .await?;
+        // The queries go out together, and only for a few lots a check: a wallet state must be
+        // no older when it is stored however many payouts are pending.
+        let looked_at = burn_checks(unredeemed_meta.len(), turn);
+        let balances = join_all(looked_at.iter().map(|&i| {
+            let lot = &unredeemed_meta[i];
+            erc1155_balance_of(&net.http, &lot.token_contract, account, &lot.token_id, h)
+        }))
+        .await;
+        let mut gone = vec![false; unredeemed_meta.len()];
+        for (&i, balance) in looked_at.iter().zip(&balances) {
+            gone[i] = matches!(balance, Ok(b) if *b < U256::from(crate::protocol::MIN_SHARES.0));
+        }
         let mut unburned_markets = BTreeSet::new();
-        for lot in &unredeemed_meta {
-            match erc1155_balance_of(&net.http, &lot.token_contract, account, &lot.token_id, h)
-                .await
-            {
-                Ok(bal) if bal < U256::from(crate::protocol::MIN_SHARES.0) => {}
-                // Still holding winning shares (or RPC read failed -> fail-closed):
+        let mut burned = BTreeSet::new();
+        for (lot, gone) in unredeemed_meta.iter().zip(gone) {
+            if gone {
+                // The winning shares are gone, and their payout came in the same transaction.
+                burned.insert((lot.market.clone(), lot.token_id.clone()));
+            } else {
+                // Still holding winning shares, the read failed, or it is not this lot's turn:
                 // refuse to treat any cash inflow as redemption of this market.
-                _ => {
-                    unburned_markets.insert(lot.market.clone());
-                }
+                unburned_markets.insert(lot.market.clone());
             }
         }
         let mut external_inflow_wei: i128 = 0;
@@ -483,6 +516,7 @@ impl Exchange {
                     orders_clear,
                     states,
                     &unburned_markets,
+                    &burned,
                     external_inflow_wei,
                 )
             })
@@ -496,6 +530,7 @@ impl Exchange {
         Ok(())
     }
     pub(super) async fn balances(&self, net: &Network) -> Result<()> {
+        let mut checks = 0usize;
         loop {
             // Keep logins off the order path.
             self.api.renew_ahead().await;
@@ -507,7 +542,11 @@ impl Exchange {
                 .filter(|m| m.end > t)
                 .collect::<Vec<_>>();
             let market_ids: Vec<String> = ms.iter().map(|m| m.id.clone()).collect();
-            let state = self.snapshot(net, ms).await.map_err(|e| format!("{e:#}"));
+            let state = self
+                .snapshot_turn(net, ms, checks)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            checks = checks.wrapping_add(1);
             let ok = state.is_ok();
             if !ok {
                 net.db.atomic(|c| db::put(c, "funds_ready", &false)).await?
@@ -519,6 +558,18 @@ impl Exchange {
                 }
                 for id in &market_ids {
                     self.try_drain_in_flight_buys(net, id).await;
+                }
+            }
+            // An exit still queued past its time is given up here, whatever its market:
+            // the drains above only reach markets that are still open.
+            if net.engine.has_pending_exits() {
+                let engine = std::sync::Arc::clone(&net.engine);
+                if let Err(e) = net
+                    .db
+                    .urgent(move |c| engine.expire_pending_exits(c, now()))
+                    .await
+                {
+                    eprintln!("排队跟卖到期清理失败：{e:#}");
                 }
             }
             let wait = Duration::from_millis(net.cfg.review_ms.min(3000));
@@ -547,6 +598,7 @@ fn store_snapshot(
         orders_clear,
         states,
         &BTreeSet::new(),
+        &BTreeSet::new(),
         0,
     )
 }
@@ -564,6 +616,7 @@ fn store_snapshot_checked(
     orders_clear: bool,
     states: Vec<(String, State)>,
     unburned_markets: &BTreeSet<String>,
+    burned: &BTreeSet<(String, String)>,
     external_inflow_wei: i128,
 ) -> Result<()> {
     ensure!(!db::flag(c, "reorg")?, "链重组停机中");
@@ -632,7 +685,13 @@ fn store_snapshot_checked(
                 .positions
                 .values()
                 .any(|pos| pos.qty >= crate::protocol::MIN_SHARES);
-            crate::orders::reconcile_unredeemed_checked(c, cash, has_open, unburned_markets)?;
+            crate::orders::reconcile_unredeemed_burned(
+                c,
+                cash,
+                has_open,
+                unburned_markets,
+                burned,
+            )?;
             p.cash = cash;
             p.save(c)?;
         }
@@ -648,6 +707,29 @@ mod tests {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use std::sync::{Arc, Mutex};
     use url::Url;
+
+    #[test]
+    fn a_wallet_check_looks_at_a_few_pending_lots_and_reaches_every_one() {
+        assert!(burn_checks(0, 5).is_empty());
+        assert_eq!(burn_checks(3, 7), vec![0, 1, 2]);
+        assert_eq!(burn_checks(BURN_CHECKS, 1).len(), BURN_CHECKS);
+        for n in [9usize, 16, 20, 49, 100] {
+            // Wherever the count stands, also where it passes a multiple of the lot count.
+            for first in [0, 1, n - 2, n - 1, 3 * n + 5, usize::MAX - 2] {
+                let mut seen = BTreeSet::new();
+                for step in 0..n.div_ceil(BURN_CHECKS) {
+                    let window = burn_checks(n, first.wrapping_add(step));
+                    assert_eq!(window.len(), BURN_CHECKS, "{n} lots");
+                    assert_eq!(window.iter().collect::<BTreeSet<_>>().len(), BURN_CHECKS);
+                    assert!(window.iter().all(|i| *i < n));
+                    seen.extend(window);
+                }
+                if first <= usize::MAX - n {
+                    assert_eq!(seen.len(), n, "{n} lots from check {first}");
+                }
+            }
+        }
+    }
 
     #[derive(Default)]
     struct Chain {

@@ -813,6 +813,118 @@ async fn an_address_added_mid_market_leaves_the_market_open() -> Result<()> {
     Ok(())
 }
 
+/// A deleted wallet's fills are read by neither side, and each side stops at another fill.
+/// Deleting it, or restoring it while the market runs, must not freeze that market: the
+/// totals of the time it was away say nothing about a missed log.
+#[tokio::test]
+async fn deleting_and_restoring_a_wallet_mid_market_leaves_the_market_open() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let m = market()?;
+    let wallet = w.accounts[0].address.clone();
+    let time = now();
+    let later = Arc::new(AtomicBool::new(false));
+    let (late, signer) = (later.clone(), wallet.clone());
+    let mock = Mock::start(move |path, _| {
+        assert!(path.contains("marketId=77"), "{path}");
+        let row = |id: u64, t: i64| json!({"marketId":77,"id":id,"executedAt":t,"transactionHash":keccak(format!("tx{id}")),
+            "taker":{"signer":signer,"quoteType":"Bid","outcome":"Up","amount":"100","hash":keccak(format!("o{id}")),"price":"0.57","fee":"0"},"makers":[]});
+        // The first fill was made while the wallet was deleted.
+        let mut rows = vec![row(1, time - 20_000)];
+        if late.load(SeqCst) {
+            rows.push(row(2, time + 15_000));
+        }
+        (200, json!({"data":rows}))
+    })
+    .await?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("state");
+    let net = Network::new(
+        &path,
+        cfg.clone(),
+        w.clone(),
+        ReadClients::local(mock.url.clone(), local_ws().await?.1)?,
+        vec![m.clone()],
+    )?;
+    let mut c = db::open(&path)?;
+    let by = crate::follow::By::Web;
+    db::write(&mut c, |c| {
+        crate::follow::adopt(
+            c,
+            &cfg,
+            &w,
+            &crate::follow::configured(&cfg, &w, false),
+            time,
+        )?;
+        // Watched for an hour already.
+        Graph::load(c, &w)?.save(c)?;
+        db::put(
+            c,
+            &format!("{}{wallet}", crate::monitor::TRACKED),
+            &(time - 3_600_000),
+        )?;
+        // The chain side took a fill of the wallet just before the owner deleted it. REST
+        // will never add its half: the wallet is no target any more when that scan runs.
+        let mut seen = crate::protocol::Fill {
+            id: format!("56:{}:1", keccak("before")),
+            block: 11,
+            index: 1,
+            tx: keccak("before"),
+            time: time - 40_000,
+            market: m.id.clone(),
+            wallet: wallet.clone(),
+            hash: keccak("order-before"),
+            dir: Direction::U,
+            side: crate::protocol::Side::Buy,
+            taker: true,
+            cash: amount("57"),
+            qty: amount("100"),
+            fee: ZERO,
+            fee_in_cash: false,
+        };
+        crate::matches::chain(c, &seen, time - 10_000)?;
+        let revision = crate::follow::revision(c, &cfg, &w)?;
+        crate::follow::delete_accounts_checked(
+            c,
+            &cfg,
+            &w,
+            std::slice::from_ref(&wallet),
+            by,
+            time - 30_000,
+            &revision,
+        )?;
+        assert_eq!(crate::matches::check_due(c, time)?, 0);
+        // The same difference of a wallet that is still watched does freeze the market.
+        seen.wallet = w.accounts[1].address.clone();
+        crate::matches::chain(c, &seen, time - 10_000)?;
+        assert_eq!(crate::matches::check_due(c, time)?, 1);
+        c.execute("DELETE FROM kv WHERE key='lock:77'", [])?;
+        // Restored, the wallet is tracked from now.
+        let revision = crate::follow::revision(c, &cfg, &w)?;
+        crate::follow::restore_deleted_checked(
+            c,
+            &cfg,
+            &w,
+            std::slice::from_ref(&wallet),
+            by,
+            time,
+            &revision,
+        )?;
+        Ok(())
+    })?;
+    assert!(!db::flag(&c, "lock:77")?);
+    net.cache.write().await.wallets(&w, &Graph::load(&c, &w)?);
+    // REST lists the fill it made while deleted. The chain side has none of it.
+    net.scan(Some(&m), None).await?;
+    assert_eq!(crate::matches::check_due(&c, now() + 90_000)?, 0);
+    assert!(!db::flag(&c, "lock:77")?);
+    // A fill after the restore that only REST shows still freezes the market.
+    later.store(true, SeqCst);
+    net.scan(Some(&m), None).await?;
+    assert_eq!(crate::matches::check_due(&c, now() + 90_000)?, 1);
+    assert!(db::flag(&c, "lock:77")?);
+    Ok(())
+}
+
 /// A page of matches is written in one commit. A row that cannot be recorded stops the
 /// scan there: rows before it are kept, it leaves only its archive and the market lock.
 #[tokio::test]
@@ -1061,6 +1173,110 @@ async fn wss_fill_followed_by_confirmed_logs_executes_once_and_detects_reorg() -
     n.store(15, SeqCst);
     assert!(net.sync_once(1).await.is_err());
     assert!(db::flag(&c, "reorg")?);
+    Ok(())
+}
+
+/// The confirmed range asks only for the wallets watched now. A wallet deleted between its
+/// realtime fill and the scan of that block is no longer among them, and its fill is still
+/// on the chain: no reorg. A fill whose block is no longer the chain's still stops everything.
+#[tokio::test]
+async fn a_fill_of_a_wallet_deleted_before_its_block_is_confirmed_is_no_reorg() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let m = market()?;
+    let t = now();
+    let wallet = w.accounts[0].address.clone();
+    let up = m
+        .tokens
+        .iter()
+        .find(|(_, d)| **d == Direction::U)
+        .unwrap()
+        .0
+        .parse::<ethnum::U256>()?;
+    let fill = |n: u64| {
+        json!({
+            "blockNumber":format!("0x{n:x}"),"logIndex":"0x1","address":EXCHANGES[0],"blockHash":keccak(n.to_string()),"transactionHash":keccak(format!("trade-{n}")),
+            "topics":[*FILLED,keccak("o"),topic_address(&wallet),topic_address(EXCHANGES[0])],
+            "data":format!("0x{:064x}{:064x}{:064x}{:064x}{:064x}",0,up,amount("500").0,amount("1000").0,0)
+        })
+    };
+    let rows = vec![fill(11), fill(12)];
+    let n = Arc::new(AtomicU64::new(14));
+    let height = n.clone();
+    let mock = Mock::start(move |_, v| {
+        let p = &v["params"];
+        match v["method"].as_str().unwrap() {
+            "eth_blockNumber" => rpc(json!(format!("0x{:x}", height.load(SeqCst)))),
+            "eth_getBlockByNumber" => rpc(block(hex_height(p[0].as_str().unwrap()).unwrap(), t)),
+            "eth_getLogs" => rpc(filter_logs(&p[0], &rows)),
+            "eth_call" => rpc(json!(format!("0x{:064x}", 0))),
+            "eth_getCode" => rpc(json!("0x")),
+            _ => panic!("unexpected read"),
+        }
+    })
+    .await?;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("test.sqlite");
+    let net = Network::new(
+        &path,
+        cfg.clone(),
+        w.clone(),
+        ReadClients::local(mock.url.clone(), local_ws().await?.1)?,
+        vec![m],
+    )?;
+    let mut c = db::open(&path)?;
+    db::put(
+        &c,
+        "head",
+        &Head {
+            height: 10,
+            hash: keccak("10"),
+            time: t - 120_000,
+        },
+    )?;
+    let unconfirmed = |c: &rusqlite::Connection| {
+        c.query_row("SELECT count(*) FROM provisional", [], |r| {
+            r.get::<_, i64>(0)
+        })
+    };
+    // The realtime feed acted on the wallet's fill in block 11, and then the owner deleted
+    // the wallet.
+    c.execute(
+        "INSERT INTO provisional VALUES(?,?,?)",
+        rusqlite::params![format!("56:{}:1", keccak("trade-11")), 11, keccak("11")],
+    )?;
+    db::write(&mut c, |c| {
+        crate::follow::adopt(c, &cfg, &w, &crate::follow::configured(&cfg, &w, false), t)?;
+        let revision = crate::follow::revision(c, &cfg, &w)?;
+        crate::follow::delete_accounts_checked(
+            c,
+            &cfg,
+            &w,
+            std::slice::from_ref(&wallet),
+            crate::follow::By::Web,
+            t,
+            &revision,
+        )?;
+        Ok(())
+    })?;
+    assert!(!Graph::load(&c, &w)?.accounts.contains_key(&wallet));
+    // The fill is found in its block, and the range is read again without it.
+    assert!(net.sync_once(1).await?);
+    assert_eq!(unconfirmed(&c)?, 0);
+    assert!(!net.sync_once(1).await?);
+    assert_eq!(db::get::<Head>(&c, "head")?.unwrap().height, 11);
+    assert!(!db::flag(&c, "reorg")? && !db::flag(&c, "emergency")? && !db::flag(&c, "pause")?);
+    // The same fill id in another block than the chain's: that block was replaced.
+    c.execute(
+        "INSERT INTO provisional VALUES(?,?,?)",
+        rusqlite::params![
+            format!("56:{}:1", keccak("trade-12")),
+            12,
+            keccak("replaced-12")
+        ],
+    )?;
+    n.store(15, SeqCst);
+    assert!(net.sync_once(1).await.is_err());
+    assert!(db::flag(&c, "reorg")? && db::flag(&c, "emergency")?);
     Ok(())
 }
 
@@ -1417,6 +1633,182 @@ async fn a_waiting_sale_is_decided_while_the_next_block_header_is_fetched() -> R
         "decided {at}, header asks {asks:?}"
     );
     assert!(decided(3).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_buy_sweep_waits_for_its_quiet_gap_and_never_beyond_its_window() -> Result<()> {
+    use super::chain::burst_due;
+    // A sale waits out its window whatever arrives meanwhile.
+    assert_eq!(burst_due(1_000, 1_000, 50, None), 1_050);
+    assert_eq!(burst_due(1_000, 1_040, 50, None), 1_050);
+    // One large buy is decided after the gap, not after the whole window.
+    assert_eq!(burst_due(1_000, 1_000, 80, Some(30)), 1_030);
+    // A further fill restarts the gap, until the window that opened with the first ends.
+    assert_eq!(burst_due(1_000, 1_020, 80, Some(30)), 1_050);
+    assert_eq!(burst_due(1_000, 1_070, 80, Some(30)), 1_080);
+    assert_eq!(
+        burst_due(i64::MAX - 5, i64::MAX - 5, 80, Some(30)),
+        i64::MAX
+    );
+    let (mut cfg, _) = settings()?;
+    assert_eq!(
+        (cfg.buy_batch_ms, cfg.buy_quiet_ms, cfg.buy_quiet()),
+        (80, 30, 30)
+    );
+    // The gap never outlasts the window, and 0 asks for the whole window.
+    cfg.buy_quiet_ms = 200;
+    assert_eq!(cfg.buy_quiet(), 80);
+    cfg.buy_quiet_ms = 0;
+    assert_eq!(cfg.buy_quiet(), 80);
+    cfg.buy_batch_ms = 0;
+    cfg.buy_quiet_ms = 30;
+    assert_eq!(cfg.buy_quiet(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_buy_sweep_is_decided_after_its_quiet_gap_while_the_window_is_still_open() -> Result<()> {
+    let (mut cfg, w) = settings()?;
+    cfg.expiry = 30_000;
+    cfg.book_age = 30_000;
+    // The window outlasts the test: only the quiet gap can hand the sweep on in time.
+    cfg.buy_batch_ms = 60_000;
+    cfg.buy_quiet_ms = 100;
+    let m = market()?;
+    let t = now();
+    let up = m
+        .tokens
+        .iter()
+        .find(|(_, d)| **d == Direction::U)
+        .unwrap()
+        .0
+        .parse::<ethnum::U256>()?;
+    let owner = w.accounts[0].address.clone();
+    let row = |index: u64, order: &str, cash: &str, qty: &str| {
+        json!({
+            "blockNumber":"0xb","logIndex":format!("0x{index:x}"),"address":EXCHANGES[0],"blockHash":keccak("11"),
+            "transactionHash":keccak(format!("tx-{index}")),
+            "topics":[*FILLED,keccak(order),topic_address(&owner),topic_address(EXCHANGES[0])],
+            "data":format!("0x{:064x}{up:064x}{:064x}{:064x}{:064x}", 0, amount(cash).0, amount(qty).0, 0)
+        })
+    };
+    // Two orders of one sweep. Neither reaches the 500 U trigger alone.
+    let (first, second) = (row(1, "one", "250", "500"), row(2, "two", "250", "500"));
+    // A later order of the same wallet, after the sweep was handed on.
+    let later = row(3, "three", "100", "200");
+    let mock = Mock::start(move |_, v| {
+        let p = &v["params"];
+        match v["method"].as_str().unwrap() {
+            "eth_blockNumber" => rpc(json!("0xa")),
+            "eth_getBlockByNumber" => rpc(block(hex_height(p[0].as_str().unwrap()).unwrap(), t)),
+            "eth_getLogs" => rpc(json!([])),
+            "eth_call" if p[0]["data"].as_str().unwrap().starts_with("0x4e1273f4") => rpc(json!(
+                format!("0x{:064x}{:064x}{}", 32, 26, "0".repeat(26 * 64))
+            )),
+            "eth_call" => rpc(json!(format!("0x{:064x}", 0))),
+            _ => panic!("unexpected read"),
+        }
+    })
+    .await?;
+    let (listener, ws) = local_ws().await?;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("test.sqlite");
+    let net = Network::new(
+        &path,
+        cfg,
+        w,
+        ReadClients::local(mock.url.clone(), ws)?,
+        vec![m.clone()],
+    )?;
+    let initial = Head {
+        height: 10,
+        hash: keccak("10"),
+        time: t - 120_000,
+    };
+    let c = db::open(&path)?;
+    db::put(&c, "head", &initial)?;
+    db::put(&c, "cursor:marketId:77", &t)?;
+    net.positions_once().await?;
+    net.mark_once().await?;
+    db::put(&c, "health:BSC RPC", &true)?;
+    {
+        let mut cache = net.cache.write().await;
+        cache.checkpoint = 10;
+        cache.first_snapshot = initial.time;
+        cache.book(
+            "77",
+            crate::protocol::Book {
+                time: t,
+                bids: vec![(amount("0.49"), amount("20"))],
+                asks: vec![(amount("0.51"), amount("20"))],
+            },
+        );
+    }
+    let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let srv = tokio::spawn(async move {
+        let mut s = upgrade(&listener, false).await?;
+        for i in 1..=5 {
+            let req: Value = serde_json::from_slice(s.next_frame().await?.payload())?;
+            let result = if i == 1 {
+                "0x38".into()
+            } else {
+                format!("sub{i}")
+            };
+            s.send(Frame::text(
+                json!({"id":req["id"],"result":result}).to_string(),
+            ))
+            .await?;
+        }
+        let push = |row: &Value| {
+            Frame::text(
+                json!({"method":"eth_subscription","params":{"subscription":"sub2","result":row}})
+                    .to_string(),
+            )
+        };
+        s.send(push(&first)).await?;
+        s.send(push(&second)).await?;
+        // The connection stays open and silent until the test has seen the decision.
+        let _ = released.await;
+        s.send(push(&later)).await?;
+        Ok::<_, anyhow::Error>(())
+    });
+    let id = |index: u64| format!("56:{}:{index}", keccak(format!("tx-{index}")));
+    let reason = |index: u64| {
+        c.query_row(
+            "SELECT reason FROM decisions WHERE id=?",
+            [id(index)],
+            |r| r.get::<_, String>(0),
+        )
+    };
+    let session = net.chain_session(0);
+    tokio::pin!(session);
+    let decided_in_time = async {
+        for _ in 0..200 {
+            if reason(2).is_ok() {
+                return true;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        false
+    };
+    let in_time = tokio::select! {
+        ended = &mut session => panic!("the session ended before the sweep was decided: {ended:?}"),
+        found = decided_in_time => found,
+    };
+    assert!(in_time, "the sweep waited for the end of its window");
+    // Both orders went into one decision, which takes the id of the last fill.
+    assert_eq!(reason(2)?, "BUY");
+    assert!(reason(1).is_err());
+    let parts = db::get::<Vec<String>>(&c, &format!("components:{}", id(2)))?;
+    assert_eq!(parts, Some(vec![id(1), id(2)]));
+    // What comes after the gap is a sweep of its own, handed on when the session ends.
+    release.send(()).unwrap();
+    let ended = timeout(Duration::from_secs(8), &mut session).await?;
+    srv.await??;
+    assert!(ended.is_err());
+    assert!(reason(3).is_ok());
+    assert!(!db::flag(&c, "pause")?);
     Ok(())
 }
 
@@ -3077,7 +3469,12 @@ async fn latency_test_times_each_block_alone_and_saves_hosts_only() -> Result<()
     let e = &report["estimates"];
     let p50 = |v: &Value| v["p50"].as_f64().unwrap();
     let local = p50(&s["decision"]) + p50(&s["order"]) + p50(&s["commit"]);
-    assert!((p50(&e["paper_buy"]) - p50(&s["ready"]) - local).abs() < 0.02);
+    // A taker buy is decided once its sweep has been silent for 30 ms. Every header
+    // here came sooner, so each block's buy counts from arrival plus the gap.
+    assert_eq!(report["settings"]["buy_quiet_ms"], 30);
+    assert_eq!(report["settings"]["buy_batch_ms"], 80);
+    assert!((p50(&e["paper_buy"]) - p50(&s["push"]) - 30.0 - local).abs() < 0.02);
+    assert!(p50(&e["paper_buy"]) > p50(&s["ready"]) + local + 10.0);
     assert!(p50(&e["paper_sell"]) >= p50(&e["paper_buy"]));
     assert!(p50(&e["live_ack"]) > p50(&e["live_sent"]));
     // Saved for review, with host names and nothing of the paths or queries.
@@ -3105,9 +3502,21 @@ async fn latency_test_times_each_block_alone_and_saves_hosts_only() -> Result<()
         "1 个区块在第一条成交日志之前就推送到了，1 个在之后由推送补上，1 个由 HTTPS 节点先答",
         "等满 620 毫秒都没拿到区块头的 1 个",
         "第 1 次测速",
+        "  模拟买入，含 30 毫秒静默等待\n",
+        "30 毫秒内没有新的就决策，最多等 80 毫秒",
     ] {
         assert!(text.contains(part), "{part}\n{text}");
     }
+    // A run saved before buys waited prints as it did.
+    let mut old = report.clone();
+    let settings = old["settings"].as_object_mut().unwrap();
+    settings.remove("buy_quiet_ms");
+    settings.remove("buy_batch_ms");
+    let text = latency::text(&old);
+    assert!(
+        text.contains("  模拟买入\n") && !text.contains("静默"),
+        "{text}"
+    );
     Ok(())
 }
 

@@ -48,6 +48,7 @@ cargo build --locked --offline --release --features exchange --target-dir target
 | ratio | 十进制字符串。大于 0 时优先于 fixed：目标 windowMs 内主动买入首次超过 trigger 时的累计额乘以此值，0.01 即 1%。仍受单笔限额约束 |
 | chase、maxPrice、sellSlip | 十进制字符串，单位 U/份，绝对追价上限、最高买价和卖出折让 |
 | expiry、bookAge、cutoff、windowMs、confirmMs、sellBatchMs | 整数毫秒，信号有效期、盘口有效期、收盘前保护期、成交窗口、多人确认窗口和卖单合并窗口 |
+| buyBatchMs、buyQuietMs | 整数毫秒，可省略。主动买入合并窗口（默认 80）和窗口内的静默间隔（默认 30）：同一钱包的后续成交超过静默间隔没来就决策，最晚到窗口结束 |
 | maxMarkets、reversals、confirmations | 整数，同时持有市场数、每期额外反手上限、所需同向人数 |
 
 capital、fixed、ratio、maxOrder、maxMarket、maxMarkets、loss 七个资金字段启动时写入实盘账本，网页控制台可以在运行中调高或调低，下一笔决策起生效。之后启动时，风控文件里这七个字段与上次启动相同，就沿用账本里的数值；有任何不同，就全部改用文件里的数值。`live-check` 的 `limits` 显示启动后生效的数值，`source` 注明来自风控文件还是网页控制台。

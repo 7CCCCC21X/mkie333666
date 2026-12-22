@@ -17,13 +17,17 @@ struct Console {
 }
 impl Console {
     async fn start(live: bool) -> Result<Self> {
+        Self::start_as(live, None).await
+    }
+    /// A console built from the commit `build`. The test binary itself has none.
+    async fn start_as(live: bool, build: Option<&'static str>) -> Result<Self> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("ledger.sqlite");
         let mut c = db::open(&path)?;
         db::write(&mut c, |c| db::put(c, "live", &live))?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
-        let app = App::new(
+        let mut app = App::new(
             &path,
             Config::load("config.json")?,
             Watchlist::load("watchlist.json")?,
@@ -32,6 +36,11 @@ impl Console {
             addr,
             vec!["console.example".into(), CLOUD_SHELL.into()],
         )?;
+        if let Some(build) = build {
+            Arc::get_mut(&mut app)
+                .context("console already shared")?
+                .build = build;
+        }
         let (stop, stopped) = oneshot::channel::<()>();
         tokio::spawn(serve(listener, app, async {
             let _ = stopped.await;
@@ -2898,9 +2907,10 @@ async fn net_position_web_api_version_guard_takeover_and_decisions_pagination() 
     );
 
     // E85: POST with mismatched `X-Console-Version` is rejected with 409 Conflict;
-    // POST with matching `X-Console-Version` succeeds.
+    // POST with matching `X-Console-Version` succeeds. Pause and emergency stop are the
+    // exception, covered by `a_page_from_before_an_update_can_still_pause_and_stop`.
     let stale_post = s
-        .post("/api/control/pause", "X-Console-Version: deadbeef0000\r\n")
+        .post("/api/control/resume", "X-Console-Version: deadbeef0000\r\n")
         .await?;
     assert_eq!(stale_post.status, 409, "{}", stale_post.body);
     assert!(
@@ -3486,5 +3496,126 @@ async fn etag_returns_304_when_unchanged_and_200_on_new_decision() -> Result<()>
     assert_ne!(etag3, etag1);
     assert_eq!(r3.body.as_array().map(Vec::len), Some(1));
     assert_eq!(r3.header("x-decisions-total"), Some("1"));
+    Ok(())
+}
+
+/// A page left open across an update still sends the version it was loaded with. Saving
+/// settings from it is refused, but the two actions that only stop trading must go through:
+/// the owner who reaches for the emergency stop is not helped by "please reload first".
+#[tokio::test]
+async fn a_page_from_before_an_update_can_still_pause_and_stop() -> Result<()> {
+    const STALE: &str = "X-Console-Version: deadbeef0000\r\n";
+    for (path, flag) in [
+        ("/api/control/pause", "pause"),
+        ("/api/control/emergency", "emergency"),
+    ] {
+        let s = Console::start(true).await?;
+        let a = s.post(path, STALE).await?;
+        assert_eq!(a.status, 200, "{path}: {}", a.body);
+        assert!(db::flag(&db::open(&s.path)?, flag)?, "{path}");
+    }
+    // Everything that can raise risk still needs the current page.
+    let s = Console::start(false).await?;
+    assert_eq!(s.post("/api/control/pause", "").await?.status, 200);
+    let resume = s.post("/api/control/resume", STALE).await?;
+    assert_eq!(resume.status, 409, "{}", resume.body);
+    assert!(db::flag(&db::open(&s.path)?, "pause")?);
+    let limits = s.post("/api/limits", STALE).await?;
+    assert_eq!(limits.status, 409, "{}", limits.body);
+    // A repeated header is a malformed request whatever it asks for.
+    let twice = s
+        .post("/api/control/emergency", &format!("{STALE}{STALE}"))
+        .await?;
+    assert_eq!(twice.status, 400, "{}", twice.body);
+    assert!(!db::flag(&db::open(&s.path)?, "emergency")?);
+    Ok(())
+}
+
+/// The stop is recorded even when the position summary for its alert cannot be read.
+#[tokio::test]
+async fn the_stop_does_not_depend_on_a_readable_portfolio() -> Result<()> {
+    for (path, flag, kind) in [
+        ("/api/control/pause", "pause", "暂停新开仓"),
+        ("/api/control/emergency", "emergency", "紧急停止"),
+    ] {
+        let s = Console::start(true).await?;
+        let c = db::open(&s.path)?;
+        c.execute(
+            "INSERT OR REPLACE INTO kv VALUES('portfolio','{\"cash\":true}')",
+            [],
+        )?;
+        let a = s.post(path, "").await?;
+        assert_eq!(a.status, 200, "{path}: {}", a.body);
+        assert!(db::flag(&c, flag)?, "{path}");
+        let body: String = c.query_row(
+            "SELECT body FROM alerts WHERE kind=? ORDER BY rowid DESC LIMIT 1",
+            [kind],
+            |r| r.get(0),
+        )?;
+        assert!(body.contains("来自网页控制台"), "{body}");
+        assert!(body.contains("持仓摘要"), "{body}");
+    }
+    Ok(())
+}
+
+/// After an update the console can run a newer build than the bot that is still trading.
+/// That bot may not be able to read a setting the console writes, or may ignore it, so
+/// until both are the same build the console only stops trading.
+#[tokio::test]
+async fn a_console_of_another_build_than_the_bot_changes_no_settings() -> Result<()> {
+    const WRITES: [&str; 12] = [
+        "/api/limits",
+        "/api/follow",
+        "/api/follow-auto",
+        "/api/wallet-rule",
+        "/api/wallet-ratio",
+        "/api/mute",
+        "/api/delete-accounts",
+        "/api/restore-accounts",
+        "/api/wake",
+        "/api/monitor-tier",
+        "/api/takeover",
+        "/api/control/resume",
+    ];
+    let s = Console::start_as(false, Some("c0ffee1")).await?;
+    let c = db::open(&s.path)?;
+    let refused = |a: &Answer| {
+        a.status == 409
+            && a.body["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("版本") && e.contains("live.sh start"))
+    };
+    // No bot has started on this ledger, then one of an older build did.
+    for older in [None, Some("0ldb0t1")] {
+        if let Some(build) = older {
+            db::put(&c, "resident_build", build)?;
+        }
+        for path in WRITES {
+            let a = s.post(path, "").await?;
+            assert!(refused(&a), "{older:?} {path}: {} {}", a.status, a.body);
+        }
+        assert_eq!(s.get("/api/overview", Some(TOKEN)).await?.status, 200);
+    }
+    assert_eq!(
+        c.query_row("SELECT COUNT(*) FROM audit", [], |r| r.get::<_, i64>(0))?,
+        0
+    );
+    // Stopping is understood by every build.
+    assert_eq!(s.post("/api/control/pause", "").await?.status, 200);
+    assert!(db::flag(&c, "pause")?);
+    // The bot restarted on the console's build, or on one without a recorded commit,
+    // which cannot be told apart.
+    for same in ["c0ffee1", "未记录"] {
+        db::put(&c, "resident_build", same)?;
+        for path in WRITES {
+            let a = s.post(path, "").await?;
+            assert!(!refused(&a), "{same} {path}: {} {}", a.status, a.body);
+        }
+    }
+    // A console without a recorded commit cannot tell either.
+    let s = Console::start(false).await?;
+    db::put(&db::open(&s.path)?, "resident_build", "0ldb0t1")?;
+    let a = s.post("/api/limits", "").await?;
+    assert!(!refused(&a), "{} {}", a.status, a.body);
     Ok(())
 }

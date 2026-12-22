@@ -109,7 +109,10 @@ fn allowed_with_cfg(
     }
     let tgt = db::get::<crate::engine::Target>(c, &format!("target:{}:{}", i.market, i.leader))?
         .unwrap_or_default();
-    if tgt.up >= crate::protocol::MIN_SHARES && tgt.down >= crate::protocol::MIN_SHARES {
+    // The engine's own rule for a second side. A rest below the smallest position, left by
+    // the trader's order rounding on the side they sold out of, is not one: refusing it here
+    // voided a buy the engine had just accepted and paused opening over it.
+    if tgt.get(i.dir.opposite()) >= sub.market.leftover() {
         return Ok(false);
     }
     if let Some(prev_t) = sub.target_qty_at_reserve

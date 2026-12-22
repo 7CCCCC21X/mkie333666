@@ -159,6 +159,17 @@ struct Inbox {
     /// fills read before it have been handled.
     lost: Option<anyhow::Error>,
 }
+/// When a waiting burst is handed on, in wall-clock milliseconds. A sale waits out the
+/// window that opened with its first fragment. A buy sweep is over once no further fill
+/// of it has arrived for the quiet gap, and at the latest when that window ends: one
+/// large order is then decided after the gap instead of after the whole window.
+pub(super) fn burst_due(opened: i64, last: i64, window_ms: u64, quiet_ms: Option<u64>) -> i64 {
+    let end = opened.saturating_add(window_ms as i64);
+    match quiet_ms {
+        Some(quiet) => end.min(last.saturating_add(quiet as i64)),
+        None => end,
+    }
+}
 /// When one realtime log reached the bot, kept with the decision for later review.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Seen {
@@ -409,6 +420,30 @@ impl Network {
         }
         Ok(found.into_values().collect())
     }
+    /// Whether the confirmed chain holds the fill `id` in the block with that hash. Unlike
+    /// [`Self::range`] this asks for every fill of the block, whoever made it.
+    async fn still_on_chain(&self, id: &str, hash: &str, block: u64) -> Result<bool> {
+        for (contract, event) in [
+            (json!(EXCHANGES), FILLED.as_str()),
+            (json!(PREDICT_EXCHANGE), ORDERS_MATCHED.as_str()),
+        ] {
+            let logs = self
+                .http
+                .logs(block, block, contract, json!([event]))
+                .await?;
+            if logs.iter().any(|log| {
+                !log.removed
+                    && log.id().is_ok_and(|found| found == id)
+                    && log
+                        .block_hash
+                        .as_deref()
+                        .is_some_and(|found| found.eq_ignore_ascii_case(hash))
+            }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
     pub async fn sync_once(&self, range: u64) -> Result<bool> {
         let watch = self.watch.clone();
         let (previous, g, has_provisional) = self
@@ -576,15 +611,23 @@ impl Network {
                 let mut graph = Graph::load(c, &w)?;
                 if let Some(ref p) = previous {
                     let mut q = c.prepare(
-                        "SELECT id,block_hash FROM provisional WHERE block>? AND block<=?",
+                        "SELECT id,block_hash,block FROM provisional WHERE block>? AND block<=?",
                     )?;
                     let observed = q.query_map([p.height as i64, n as i64], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        Ok((
+                            (r.get::<_, String>(0)?, r.get::<_, String>(1)?),
+                            r.get::<_, i64>(2)?,
+                        ))
                     })?;
+                    let mut missing = Vec::new();
                     for row in observed {
-                        if !verified_ids.contains(&row?) {
-                            return Ok(None);
+                        let (fill, block) = row?;
+                        if !verified_ids.contains(&fill) {
+                            missing.push((fill.0, fill.1, block as u64));
                         }
+                    }
+                    if !missing.is_empty() {
+                        return Ok(Err(missing));
                     }
                     c.execute("DELETE FROM provisional WHERE block<=?", [n as i64])?;
                 } else {
@@ -687,12 +730,39 @@ impl Network {
                 }
                 graph.save(c)?;
                 db::put(c, "head", &end)?;
-                Ok(Some(graph))
+                Ok(Ok(graph))
             })
             .await?;
-        let Some(graph) = result else {
-            self.reorg().await?;
-            bail!("实时成交在确认后消失")
+        let graph = match result {
+            Ok(graph) => graph,
+            Err(missing) => {
+                // The range asks only for the wallets watched now. The fill of a wallet
+                // deleted since the realtime feed acted on it is not in that answer, and
+                // neither is one a node left out. Ask for each of them by its block.
+                for (id, hash, block) in &missing {
+                    if !self.still_on_chain(id, hash, *block).await? {
+                        self.reorg().await?;
+                        bail!("实时成交在确认后消失")
+                    }
+                }
+                // They stand. Nothing of this range was stored, so it is read again.
+                self.db
+                    .atomic(move |c| {
+                        for (id, hash, _) in &missing {
+                            c.execute(
+                                "DELETE FROM provisional WHERE id=? AND block_hash=?",
+                                [id, hash],
+                            )?;
+                        }
+                        db::audit(
+                            c,
+                            "provisional_confirmed_by_block",
+                            json!({"fills": missing}),
+                        )
+                    })
+                    .await?;
+                return Ok(true);
+            }
         };
         if has_account_deposit {
             self.signer_wake.notify_one();
@@ -1422,10 +1492,12 @@ impl Network {
             log.block_timestamp = Some(height((block.head.time / 1000) as u64));
             self.ws_hub.keep_head(block.clone());
             heads.keep(block.clone());
-            if burst.is_empty() {
-                let remaining = (batch_ms as i64 - (now() - seen).max(0)).max(0) as u64;
-                deadline = tokio::time::Instant::now() + Duration::from_millis(remaining);
-            }
+            // Set again for every fill: a further fill of a buy sweep restarts its quiet gap.
+            let opened = burst.first().map_or(seen, |(_, first)| first.at);
+            let quiet = buy_burst.then(|| self.cfg.buy_quiet());
+            let remaining =
+                (burst_due(opened, seen, batch_ms, quiet) - now()).clamp(0, batch_ms as i64) as u64;
+            deadline = tokio::time::Instant::now() + Duration::from_millis(remaining);
             let stages = Seen {
                 at: seen,
                 block_ms: block.block_ms,

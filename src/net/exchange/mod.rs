@@ -243,6 +243,12 @@ impl Exchange {
         self.reserve_inner(c, cfg, ob, i, None)
     }
 
+    /// Asks for a wallet check now instead of at the next turn. For an exit that waits
+    /// for one.
+    pub(crate) fn recheck_wallet(&self) {
+        self.recheck.notify_one();
+    }
+
     pub(crate) fn reserve_queued_exit(
         &self,
         c: &Connection,

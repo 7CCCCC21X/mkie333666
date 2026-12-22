@@ -68,6 +68,13 @@ fn offline_instance_has_heartbeat_singleton_and_persistent_stop() -> Result<()> 
     let emergency = cmd("emergency")?;
     child.kill()?;
     child.wait()?;
+    // The resident process says which build it is, for the console to compare with its own.
+    let ledger = rusqlite::Connection::open(dir.path().join("predict-rust-paper.sqlite"))?;
+    let build: String =
+        ledger.query_row("SELECT value FROM kv WHERE key='resident_build'", [], |r| {
+            r.get(0)
+        })?;
+    assert_eq!(build, "\"未记录\"");
     assert_eq!(status["mode"], "paper");
     assert_eq!(status["exchange_compiled"], cfg!(feature = "exchange"));
     assert_eq!(status["feed"], "offline");

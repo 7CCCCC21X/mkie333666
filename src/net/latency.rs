@@ -239,6 +239,7 @@ pub async fn run(
     lookups.abort_all();
     let (mut push, mut header, mut https, mut ready, mut sell_ready, mut later) =
         (vec![], vec![], vec![], vec![], vec![], vec![]);
+    let mut buy_ready = vec![];
     let (mut misses, mut late, mut mismatched) = (0u64, 0u64, 0u64);
     let (mut pushed_first, mut pushed_after, mut https_first) = (0u64, 0u64, 0u64);
     let budget = ANNOUNCED_RETRY_MS.iter().sum::<u64>() as i64;
@@ -283,10 +284,14 @@ pub async fn run(
         }
         // A sell's collection window opens on arrival and runs alongside the header wait.
         let sold = checked.max(seen + cfg.sell_batch_ms as i64);
+        // So does a taker buy's wait for further fills of the same sweep. One order
+        // alone is decided once the quiet gap has passed.
+        let bought = checked.max(seen + cfg.buy_quiet() as i64);
         push.push((seen - block_ms) as f64);
         header.push((checked - seen) as f64);
         ready.push((checked - block_ms) as f64);
         sell_ready.push((sold - block_ms) as f64);
+        buy_ready.push((bought - block_ms) as f64);
         times.insert(n, block_ms);
     }
     for (n, arrivals) in &chain.later {
@@ -321,18 +326,19 @@ pub async fn run(
     // A live order commits its send marker, with the last checks, before the request leaves.
     let sent = local + write;
     let estimates = json!({
-        "paper_buy":shift(&ready,local),
+        "paper_buy":shift(&buy_ready,local),
         "paper_sell":shift(&sell_ready,local),
-        "live_sent":shift(&ready,sent),
-        "live_ack":p50(&api).map(|rtt|shift(&ready,sent+rtt)),
+        "live_sent":shift(&buy_ready,sent),
+        "live_ack":p50(&api).map(|rtt|shift(&buy_ready,sent+rtt)),
     });
     // Only the first WebSocket node is measured. The others take over after a failure.
     let mut nodes = http.hosts();
     nodes["wss"] = json!(host(&http.bsc_ws[0]));
     let mut report = json!({
-        "version":2,"started_ms":started,"seconds":seconds,"nodes":nodes,
+        "version":3,"started_ms":started,"seconds":seconds,"nodes":nodes,
         "api_key":http.has_api(),
-        "settings":{"sell_batch_ms":cfg.sell_batch_ms,"header_wait_ms":ANNOUNCED_RETRY_MS.iter().sum::<u64>()},
+        "settings":{"sell_batch_ms":cfg.sell_batch_ms,"buy_batch_ms":cfg.buy_batch_ms,"buy_quiet_ms":cfg.buy_quiet(),
+            "header_wait_ms":ANNOUNCED_RETRY_MS.iter().sum::<u64>()},
         "counts":{"logs":chain.logs,"blocks":ready.len(),"header_misses":misses,"header_late":late,
             "hash_mismatch":mismatched,"removed":chain.removed,"reconnects":chain.reconnects,"api_failures":api_failures,
             "header_pushed_first":pushed_first,"header_pushed_after":pushed_after,"header_https_first":https_first,
@@ -386,6 +392,8 @@ fn titles(out: &mut String, what: &str) {
 pub fn text(r: &Value) -> String {
     let (n, s, e, k) = (&r["nodes"], &r["stages"], &r["estimates"], &r["counts"]);
     let batch = &r["settings"]["sell_batch_ms"];
+    // Runs from before buys waited for the rest of a sweep have no such setting.
+    let quiet = r["settings"]["buy_quiet_ms"].as_u64().filter(|q| *q > 0);
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -420,7 +428,11 @@ pub fn text(r: &Value) -> String {
     );
     let _ = writeln!(out);
     titles(&mut out, "预估：出块 → 下单");
-    line(&mut out, &e["paper_buy"], "模拟买入");
+    let buy = match quiet {
+        Some(quiet) => format!("模拟买入，含 {quiet} 毫秒静默等待"),
+        None => "模拟买入".into(),
+    };
+    line(&mut out, &e["paper_buy"], &buy);
     line(
         &mut out,
         &e["paper_sell"],
@@ -429,9 +441,20 @@ pub fn text(r: &Value) -> String {
     line(&mut out, &e["live_sent"], "实盘：订单请求发出");
     line(&mut out, &e["live_ack"], "实盘：收到接口回复");
     let _ = writeln!(out);
-    let mut notes = vec![format!(
-        "卖出的 {batch} 毫秒合并等待从收到推送时开始计，与等区块头同时进行。"
-    )];
+    let mut notes = vec![];
+    if let Some(quiet) = quiet {
+        notes.push(format!(
+            "主动买入收到后先等同一钱包的后续成交：{quiet} 毫秒内没有新的就决策，最多等 {} 毫秒。实盘两行也含这段等待。",
+            r["settings"]["buy_batch_ms"]
+        ));
+        notes.push(format!(
+            "买入的静默等待和卖出的 {batch} 毫秒合并等待都从收到推送时开始计，与等区块头同时进行。"
+        ));
+    } else {
+        notes.push(format!(
+            "卖出的 {batch} 毫秒合并等待从收到推送时开始计，与等区块头同时进行。"
+        ));
+    }
     if s["decision"].is_null() {
         notes.push("本账本还没有实时决策，决策和模拟下单按 0 计，平时只有几十微秒。".into());
     }

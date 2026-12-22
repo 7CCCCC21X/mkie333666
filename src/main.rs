@@ -320,6 +320,7 @@ async fn serve(
         let signals = follow::list(c, &cfg, &w)?.len();
         db::put(c, "heartbeat", &t0)?;
         db::put(c, "started", &t0)?;
+        check::record_build(c)?;
         db::put(c, "feed", &feed)?;
         match &nodes {
             Some(n) => db::put(c, "nodes", n)?,

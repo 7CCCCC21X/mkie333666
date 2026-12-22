@@ -1153,6 +1153,12 @@ pub fn delete_accounts_checked_with_rules(
         // A07 + B08: Clear active unsettled net_track/ord_track/gaps/takeover state for deleted wallet.
         let _ = crate::net_pos::clear_wallet_tracking_on_delete(c, a)?;
         c.execute("DELETE FROM kv WHERE key=?", [format!("wallet_mon:{a}")])?;
+        // Restored or imported again, it is tracked from then: the chain side has none of
+        // the fills it makes while deleted, and REST lists them all.
+        c.execute(
+            "DELETE FROM kv WHERE key=?",
+            [format!("{}{a}", crate::monitor::TRACKED)],
+        )?;
         if dropped {
             removed_lines.push(format!("已删除并取消跟单：{who}{rule_note}"));
         } else {
@@ -1556,14 +1562,25 @@ fn merge_max(slot: &mut Option<i64>, ms: i64) {
 pub(crate) fn last_bets_at(c: &Connection, now_ms: i64) -> Result<BTreeMap<String, LastBet>> {
     let mut out = BTreeMap::<String, LastBet>::new();
     let max_ts = now_ms.saturating_add(CLOCK_SKEW_MS);
+    // One index seek per wallet. Grouping every decision by wallet reads the whole index,
+    // and this runs several times a second beside the fill decisions.
     let mut q = c.prepare_cached(
-        "SELECT wallet, MAX(source_ms) FROM decisions WHERE source_ms >= ?1 AND source_ms <= ?2 GROUP BY wallet",
+        "WITH RECURSIVE w(wallet) AS (
+             SELECT MIN(wallet) FROM decisions
+             UNION ALL
+             SELECT (SELECT MIN(wallet) FROM decisions WHERE wallet > w.wallet)
+             FROM w WHERE w.wallet IS NOT NULL
+         )
+         SELECT wallet, (SELECT MAX(source_ms) FROM decisions d
+                         WHERE d.wallet = w.wallet AND d.source_ms >= ?1 AND d.source_ms <= ?2)
+         FROM w WHERE wallet IS NOT NULL",
     )?;
     for row in q.query_map(params![MIN_ACTIVITY_MS, max_ts], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))
     })? {
-        let (wallet, ms) = row?;
-        merge_max(&mut out.entry(wallet).or_default().tracked_ms, ms);
+        if let (wallet, Some(ms)) = row? {
+            merge_max(&mut out.entry(wallet).or_default().tracked_ms, ms);
+        }
     }
     type BetSlot = fn(&mut LastBet) -> &mut Option<i64>;
     let prefixes: &[(&str, BetSlot)] = &[

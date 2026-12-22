@@ -830,6 +830,11 @@ impl App {
         if !get {
             return Ok(not_allowed("GET"));
         }
+        let if_none_match = req
+            .headers()
+            .get(header::IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
         let app = self.clone();
         let (value, page_meta) = tokio::task::spawn_blocking(move || {
             let mut conn = if matches!(view, View::Quality) {
@@ -1006,7 +1011,38 @@ impl App {
             Ok::<_, anyhow::Error>((val, meta))
         })
         .await??;
-        let mut resp = json_reply(StatusCode::OK, &value);
+        let body = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
+        let mut hasher = Sha3_256::new();
+        hasher.update(&body);
+        if let Some((total, has_more, next_before)) = page_meta {
+            hasher.update(total.to_le_bytes());
+            hasher.update([u8::from(has_more)]);
+            if let Some(nb) = next_before {
+                hasher.update(nb.to_le_bytes());
+            }
+        }
+        let sum = hasher.finalize();
+        let hex: String = sum.iter().take(8).map(|b| format!("{b:02x}")).collect();
+        let etag = format!("\"{hex}\"");
+        let not_modified = if_none_match.as_deref().is_some_and(|inm| {
+            inm.split(',')
+                .map(|part| part.trim().trim_start_matches("W/"))
+                .any(|tag| tag == etag || tag == "*")
+        });
+        let mut resp = if not_modified {
+            let mut r = Response::new(Full::new(Bytes::new()));
+            *r.status_mut() = StatusCode::NOT_MODIFIED;
+            r
+        } else {
+            reply(
+                StatusCode::OK,
+                "application/json; charset=utf-8",
+                body.into(),
+            )
+        };
+        if let Ok(v) = HeaderValue::from_str(&etag) {
+            resp.headers_mut().insert(header::ETAG, v);
+        }
         if let Some((total, has_more, next_before)) = page_meta {
             let h = resp.headers_mut();
             if let Ok(v) = HeaderValue::from_str(&total.to_string()) {

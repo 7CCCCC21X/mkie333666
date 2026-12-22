@@ -2,7 +2,7 @@
 // Web console. Everything from the server is inserted as text, never as HTML.
 (() => {
   const KEY = 'predict-console-token';
-  const POLL_MS = 3000;
+  const POLL_MS = 5000;
   const $ = (id) => document.getElementById(id);
   let token = sessionStorage.getItem(KEY);
   let tab = 'overview';
@@ -22,6 +22,8 @@
   let ratioDialogGen = 0;
   let editWindowMs = null;
   const inFlight = new Set();
+  const pollControllers = new Set();
+  const etagCache = new Map();
   const WATCH_SORT_KEY = 'predict-console-watch-sort';
   let watchSelected = new Set();
   let overviewRankSort = { key: 'pnl', dir: 'desc' };
@@ -527,7 +529,7 @@
   }
 
   // ---------- server ----------
-  const FETCH_TIMEOUT_MS = 10000;
+  const FETCH_TIMEOUT_MS = 20000;
   const pageConsoleVersion = (() => {
     const meta = document.querySelector('meta[name="console-version"]');
     const v = meta ? meta.getAttribute('content') : '';
@@ -557,10 +559,17 @@
     // `redirect: 'manual'` lets us distinguish proxy session expiry (`opaqueredirect`)
     // from SSH tunnel drops (`502/503/504`) and console token rejections (`401`).
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
-    if (controller) inFlight.add(controller);
+    if (controller) {
+      inFlight.add(controller);
+      if (method === 'GET') pollControllers.add(controller);
+    }
     const timeoutId = controller ? setTimeout(() => controller.abort(), timeoutMs) : 0;
     const headers = { 'X-Console-Token': token };
     if (pageConsoleVersion) headers['X-Console-Version'] = pageConsoleVersion;
+    const cachedEntry = method === 'GET' ? etagCache.get(path) : null;
+    if (cachedEntry && cachedEntry.etag) {
+      headers['If-None-Match'] = cachedEntry.etag;
+    }
     const init = {
       method, cache: 'no-store', credentials: 'same-origin', redirect: 'manual',
       headers,
@@ -583,6 +592,30 @@
           throw new TunnelError('本机网络已断开，恢复后将自动重连');
         }
         throw new TunnelError('无法连接控制台服务，请确认隧道（console.sh）与控制台进程运行中');
+      }
+      if (res.status === 304 && cachedEntry) {
+        const serverVer = res.headers && typeof res.headers.get === 'function' ? res.headers.get('X-Console-Version') : null;
+        if (pageConsoleVersion && serverVer && serverVer !== pageConsoleVersion) {
+          showVersionBanner(serverVer);
+        }
+        if (path.startsWith('/api/decisions') && res.headers && typeof res.headers.get === 'function') {
+          const tot = Number(res.headers.get('X-Decisions-Total') || 0);
+          const hm = res.headers.get('X-Decisions-Has-More') === 'true';
+          const nbRaw = res.headers.get('X-Decisions-Next-Before');
+          const nb = nbRaw ? Number(nbRaw) : null;
+          if (!path.includes('before=')) {
+            if (decisionsLoadedExtra.length > 0) {
+              decisionsMeta.total = tot || decisionsMeta.total;
+            } else {
+              decisionsMeta = { total: tot, hasMore: hm, nextBefore: nb };
+            }
+          } else {
+            decisionsMeta.total = tot || decisionsMeta.total;
+            decisionsMeta.hasMore = hm;
+            decisionsMeta.nextBefore = nb;
+          }
+        }
+        return cachedEntry.data;
       }
       if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
         throw new SessionError('Google Cloud Shell 预览会话已过期，请刷新页面重新完成身份认证');
@@ -617,15 +650,29 @@
         data = await res.json();
       } catch (err) {
         if (err && err.name === 'AbortError') {
-          throw new TunnelError('读取控制台响应超时（10 秒），隧道可能已中断');
+          const secs = Math.round(timeoutMs / 1000);
+          throw new TunnelError('读取控制台响应超时（' + secs + ' 秒），隧道可能已中断');
         }
         data = null;
       }
       if (!res.ok) throw new ApiError((data && data.error) || '请求失败（' + res.status + '）');
+      if (method === 'GET' && res.headers && typeof res.headers.get === 'function') {
+        const etag = res.headers.get('ETag');
+        if (etag) {
+          if (etagCache.size >= 32 && !etagCache.has(path)) {
+            const oldest = etagCache.keys().next().value;
+            if (oldest !== undefined) etagCache.delete(oldest);
+          }
+          etagCache.set(path, { etag, data });
+        }
+      }
       return data;
     } finally {
       if (timeoutId) clearTimeout(timeoutId);
-      if (controller) inFlight.delete(controller);
+      if (controller) {
+        inFlight.delete(controller);
+        pollControllers.delete(controller);
+      }
     }
   }
 
@@ -4953,17 +5000,40 @@
       if (!$('banner').dataset.stale) banner('');
     }, 6000);
   }
+  let pollGen = 0;
+  function abortStalledPolls() {
+    for (const c of [...pollControllers]) {
+      try { c.abort(); } catch (_) {}
+    }
+    pollControllers.clear();
+  }
+  function reconnectNow() {
+    pollGen += 1;
+    abortStalledPolls();
+    failStreak = 0;
+    busy = false;
+    again = false;
+    refresh();
+  }
   function setStale(err) {
-    $('main').classList.toggle('stale', !!err);
+    const severe = !!(err && (err instanceof SessionError || !(err instanceof TunnelError) || failStreak >= 2));
+    $('main').classList.toggle('stale', severe);
     if (err instanceof SessionError) {
       clearTimeout(notice);
       banner(err.message, 'bad', { label: '刷新重新认证', onClick: () => window.location.reload() }, true);
+    } else if (err && !severe) {
+      clearTimeout(notice);
+      const nextSec = Math.round(nextPollDelay() / 1000);
+      banner('网络或隧道轻微波动（' + nextSec + ' 秒后自动重试）：' + err.message, 'warn', {
+        label: '立即重连',
+        onClick: reconnectNow,
+      }, true);
     } else if (err) {
       clearTimeout(notice);
       const nextSec = Math.round(nextPollDelay() / 1000);
       banner('连接中断（' + nextSec + ' 秒后重试）：' + err.message, 'bad', {
         label: '立即重连',
-        onClick: () => { failStreak = 0; refresh(); },
+        onClick: reconnectNow,
       }, true);
     } else if ($('banner').dataset.stale === '1') {
       banner('');
@@ -4971,7 +5041,8 @@
   }
   function nextPollDelay() {
     if (failStreak <= 0) return POLL_MS;
-    return Math.min(30000, POLL_MS * Math.pow(2, Math.min(failStreak, 4)));
+    if (failStreak === 1) return 2000;
+    return Math.min(30000, POLL_MS * Math.pow(2, Math.min(failStreak - 1, 3)));
   }
   async function refreshQuality(stampKey, force = false) {
     if (!token || document.hidden || tab !== 'review' || qualityBusy) return;
@@ -5007,14 +5078,15 @@
     busy = true;
     const current = tab;
     const sGen = sessionGen;
+    const pGen = pollGen;
     const cGen = controlGen;
     try {
       const view = VIEWS[current];
       const path = view && (typeof view[0] === 'function' ? view[0]() : view[0]);
       const reqs = [api('/api/overview'), view ? api(path) : null];
       const [o, data] = await Promise.all(reqs);
-      if (sGen !== sessionGen) {
-        busy = false;
+      if (sGen !== sessionGen || pGen !== pollGen) {
+        if (pGen === pollGen) busy = false;
         return;
       }
       if (cGen !== controlGen) {
@@ -5040,8 +5112,8 @@
       setStale(null);
       $('updated').textContent = '更新于 ' + clockFmt.format(new Date());
     } catch (e) {
-      if (sGen !== sessionGen) {
-        busy = false;
+      if (sGen !== sessionGen || pGen !== pollGen) {
+        if (pGen === pollGen) busy = false;
         return;
       }
       if (e instanceof AuthError) {
@@ -5062,13 +5134,15 @@
   }
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) {
-      failStreak = 0;
-      refresh();
+      if (failStreak > 0) {
+        reconnectNow();
+      } else {
+        refresh();
+      }
     }
   });
   window.addEventListener('online', () => {
-    failStreak = 0;
-    refresh();
+    if (token) reconnectNow();
   });
 
   // ---------- tabs ----------
@@ -5223,6 +5297,7 @@
   }
   function logout(message) {
     sessionGen += 1;
+    pollGen += 1;
     actionGen += 1;
     controlGen += 1;
     confirmGen += 1;
@@ -5232,6 +5307,8 @@
       try { c.abort(); } catch (_) {}
     }
     inFlight.clear();
+    pollControllers.clear();
+    etagCache.clear();
     token = null;
     sessionStorage.removeItem(KEY);
     try { sessionStorage.removeItem(WATCH_SORT_KEY); } catch (_) {}

@@ -133,6 +133,7 @@ input, select {
   overflow-wrap: anywhere;
 }
 .banner.bad { border-color: var(--critical); }
+.banner.warn { border-color: var(--warning); }
 .banner.ok { border-color: var(--good); }
 
 /* Status chips: the icon carries the color, the text stays in ink. */

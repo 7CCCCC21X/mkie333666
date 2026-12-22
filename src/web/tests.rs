@@ -3429,3 +3429,53 @@ async fn wallet_ratio_api_and_concurrency_regression_scenarios_101_119() -> Resu
 
     Ok(())
 }
+
+#[tokio::test]
+async fn etag_returns_304_when_unchanged_and_200_on_new_decision() -> Result<()> {
+    let s = Console::start(false).await?;
+    let r1 = s.get("/api/decisions?limit=50", Some(TOKEN)).await?;
+    assert_eq!(r1.status, 200);
+    let etag1 = r1.header("etag").context("missing ETag")?.to_owned();
+    assert!(etag1.starts_with('"') && etag1.ends_with('"'));
+    assert_eq!(r1.header("x-decisions-total"), Some("0"));
+
+    // Repeating with matching If-None-Match returns 304 with empty body + pagination + hardened headers.
+    let r2 = s
+        .send(
+            &format!(
+                "GET /api/decisions?limit=50 HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {TOKEN}\r\nIf-None-Match: {etag1}\r\n",
+                s.host()
+            ),
+            "",
+        )
+        .await?;
+    assert_eq!(r2.status, 304);
+    assert!(r2.hardened());
+    assert!(r2.header("x-console-version").is_some());
+    assert_eq!(r2.body, json!(""));
+    assert_eq!(r2.header("etag"), Some(etag1.as_str()));
+    assert_eq!(r2.header("x-decisions-total"), Some("0"));
+
+    // After inserting a new decision, the same If-None-Match receives 200 + updated ETag.
+    let c = db::open(&s.path)?;
+    let t = now();
+    c.execute(
+        "INSERT INTO decisions(id,market,wallet,side,outcome,source_ms,observed_ms,decided_ms,history,reason,decision_us,submit_us,fill_us,intent) VALUES('d-etag','5440001','0x0000000000000000000000000000000000000001','BUY','U',?1,?1,?1,0,'BUY',100,NULL,NULL,NULL)",
+        [t],
+    )?;
+    let r3 = s
+        .send(
+            &format!(
+                "GET /api/decisions?limit=50 HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {TOKEN}\r\nIf-None-Match: {etag1}\r\n",
+                s.host()
+            ),
+            "",
+        )
+        .await?;
+    assert_eq!(r3.status, 200);
+    let etag3 = r3.header("etag").context("missing new ETag")?.to_owned();
+    assert_ne!(etag3, etag1);
+    assert_eq!(r3.body.as_array().map(Vec::len), Some(1));
+    assert_eq!(r3.header("x-decisions-total"), Some("1"));
+    Ok(())
+}

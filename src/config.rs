@@ -201,6 +201,10 @@ pub struct Config {
     pub sell_batch_ms: u64,
     #[serde(default = "default_buy_batch_ms")]
     pub buy_batch_ms: u64,
+    /// A taker buy sweep is decided once no further fill of it has arrived for this long,
+    /// and at the latest `buy_batch_ms` after its first fill. 0 waits out the whole window.
+    #[serde(default = "default_buy_quiet_ms")]
+    pub buy_quiet_ms: u64,
     pub trigger: Amount,
     pub confirmations: usize,
     pub confirm_ms: i64,
@@ -308,6 +312,7 @@ impl Config {
                 && (c.sell_batch_ms as i64) < c.expiry
                 && c.buy_batch_ms <= 250
                 && (c.buy_batch_ms as i64) < c.expiry
+                && c.buy_quiet_ms <= 250
                 && c.cutoff >= 0
                 && c.cutoff < c.seconds * 1000
                 && (0..=600_000).contains(&c.health_alert_ms),
@@ -348,4 +353,18 @@ impl Config {
 
 fn default_buy_batch_ms() -> u64 {
     80
+}
+/// A public node sends the fills of one block in pieces. In a five-minute recording,
+/// 97 in 100 gaps between the fills of one wallet's sweep were shorter than 30 ms.
+fn default_buy_quiet_ms() -> u64 {
+    30
+}
+impl Config {
+    /// How long a buy sweep may stay silent before it is decided. Never beyond the window.
+    pub fn buy_quiet(&self) -> u64 {
+        match self.buy_quiet_ms {
+            0 => self.buy_batch_ms,
+            quiet => quiet.min(self.buy_batch_ms),
+        }
+    }
 }

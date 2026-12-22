@@ -77,22 +77,8 @@ pub fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
             pending_counts.insert(m, n.max(0) as usize);
         }
     }
-    let mut active_meta = std::collections::BTreeSet::<String>::new();
-    let mut has_any_meta = false;
-    {
-        let mut q = c.prepare_cached(
-            "SELECT substr(key,13),value FROM kv WHERE key>'market_meta:' AND key<'market_meta;'",
-        )?;
-        for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-            let (id, raw) = row?;
-            has_any_meta = true;
-            if let Ok(v) = serde_json::from_str::<Value>(&raw)
-                && v["end"].as_i64().is_some_and(|end| end > t)
-            {
-                active_meta.insert(id);
-            }
-        }
-    }
+    let active_meta = db::markets_ending_after(c, t)?;
+    let has_any_meta = db::any_market(c)?;
     let mut health = serde_json::Map::new();
     for (lo, hi) in [("health:", "health;"), ("why:", "why;")] {
         let mut q = c.prepare_cached("SELECT key,value FROM kv WHERE key>?1 AND key<?2")?;

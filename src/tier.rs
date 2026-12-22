@@ -603,77 +603,82 @@ pub fn evaluate_all(
 
     // 4. Target non-zero share holdings in active markets (both `holdings:*` and `target:*`).
     let mut target_pos = BTreeSet::<String>::new();
-    let mut active_markets = BTreeSet::<String>::new();
-    {
-        let mut q = c.prepare_cached(
-            "SELECT substr(key,13), value FROM kv WHERE key>'market_meta:' AND key<'market_meta;'",
-        )?;
-        for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-            let (id, raw) = row?;
-            if let Ok(v) = serde_json::from_str::<Value>(&raw)
-                && v["end"].as_i64().is_some_and(|e| e > t - 60_000)
-            {
-                active_markets.insert(id);
-            }
-        }
-    }
-    {
-        let mut q = c.prepare_cached(
-            "SELECT substr(key,10), value FROM kv WHERE key>'holdings:' AND key<'holdings;'",
-        )?;
-        for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-            let (mid, raw) = row?;
-            if !active_markets.is_empty() && !active_markets.contains(&mid) {
-                continue;
-            }
-            if let Ok(v) = serde_json::from_str::<Value>(&raw)
-                && let Some(entries) = v.get("entries").and_then(Value::as_object)
-            {
-                for (addr, arr) in entries {
-                    if let Some(pair) = arr.as_array()
-                        && pair.len() == 2
-                    {
-                        let u = pair[0]
-                            .as_str()
-                            .and_then(|s| s.parse::<Amount>().ok())
-                            .unwrap_or(ZERO);
-                        let d = pair[1]
-                            .as_str()
-                            .and_then(|s| s.parse::<Amount>().ok())
-                            .unwrap_or(ZERO);
-                        if u > ZERO || d > ZERO {
-                            target_pos.insert(addr.clone());
-                        }
+    let active_markets = db::markets_ending_after(c, t - 60_000)?;
+    let mut held = |raw: &str| {
+        if let Ok(v) = serde_json::from_str::<Value>(raw)
+            && let Some(entries) = v.get("entries").and_then(Value::as_object)
+        {
+            for (addr, arr) in entries {
+                if let Some(pair) = arr.as_array()
+                    && pair.len() == 2
+                {
+                    let u = pair[0]
+                        .as_str()
+                        .and_then(|s| s.parse::<Amount>().ok())
+                        .unwrap_or(ZERO);
+                    let d = pair[1]
+                        .as_str()
+                        .and_then(|s| s.parse::<Amount>().ok())
+                        .unwrap_or(ZERO);
+                    if u > ZERO || d > ZERO {
+                        target_pos.insert(addr.clone());
                     }
                 }
             }
         }
+    };
+    // These rows are kept for every market ever traded. With a current market known, read
+    // that market's rows only: this runs several times a second beside the fill decisions.
+    if active_markets.is_empty() {
+        let mut q =
+            c.prepare_cached("SELECT value FROM kv WHERE key>'holdings:' AND key<'holdings;'")?;
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            held(r.get_ref(0)?.as_str()?);
+        }
+    } else {
+        let mut q = c.prepare_cached("SELECT value FROM kv WHERE key=?")?;
+        for id in &active_markets {
+            let mut rows = q.query([format!("holdings:{id}")])?;
+            if let Some(r) = rows.next()? {
+                held(r.get_ref(0)?.as_str()?);
+            }
+        }
     }
     // Also inspect `target:{market}:{wallet}` for active markets so fresh fills immediately protect.
-    {
+    let mut tracked = |addr: &str, raw: &str| {
+        if let Ok(v) = serde_json::from_str::<Value>(raw) {
+            let u = v["up"]
+                .as_str()
+                .and_then(|s| s.parse::<Amount>().ok())
+                .unwrap_or(ZERO);
+            let d = v["down"]
+                .as_str()
+                .and_then(|s| s.parse::<Amount>().ok())
+                .unwrap_or(ZERO);
+            if u > ZERO || d > ZERO {
+                target_pos.insert(addr.to_owned());
+            }
+        }
+    };
+    if active_markets.is_empty() {
         let mut q = c.prepare_cached(
             "SELECT substr(key,8), value FROM kv WHERE key>'target:' AND key<'target;'",
         )?;
-        for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-            let (rest, raw) = row?;
-            let Some((mid, addr)) = rest.split_once(':') else {
-                continue;
-            };
-            if !active_markets.is_empty() && !active_markets.contains(mid) {
-                continue;
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            if let Some((_, addr)) = r.get_ref(0)?.as_str()?.split_once(':') {
+                tracked(addr, r.get_ref(1)?.as_str()?);
             }
-            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                let u = v["up"]
-                    .as_str()
-                    .and_then(|s| s.parse::<Amount>().ok())
-                    .unwrap_or(ZERO);
-                let d = v["down"]
-                    .as_str()
-                    .and_then(|s| s.parse::<Amount>().ok())
-                    .unwrap_or(ZERO);
-                if u > ZERO || d > ZERO {
-                    target_pos.insert(addr.to_owned());
-                }
+        }
+    } else {
+        let mut q =
+            c.prepare_cached("SELECT substr(key,?1), value FROM kv WHERE key>?2 AND key<?3")?;
+        for id in &active_markets {
+            let (from, to) = (format!("target:{id}:"), format!("target:{id};"));
+            let mut rows = q.query(rusqlite::params![from.len() as i64 + 1, from, to])?;
+            while let Some(r) = rows.next()? {
+                tracked(r.get_ref(0)?.as_str()?, r.get_ref(1)?.as_str()?);
             }
         }
     }

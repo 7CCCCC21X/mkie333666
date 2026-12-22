@@ -545,7 +545,7 @@
     if (vb) {
       const span = vb.querySelector('span');
       if (span) {
-        span.textContent = '控制台已更新' + (serverVer ? '（服务端 ' + serverVer + '）' : '') + '，请刷新页面后再保存配置或执行控制操作。';
+        span.textContent = '控制台已更新' + (serverVer ? '（服务端 ' + serverVer + '）' : '') + '，请刷新页面后再保存配置。暂停和紧急停止不受影响，可以直接点。';
       }
       vb.hidden = false;
     }
@@ -4846,10 +4846,12 @@
       const k = r.counts || {};
       const n = r.nodes || {};
       const batch = (r.settings || {}).sell_batch_ms;
+      // Runs from before buys waited for the rest of a sweep have no such setting.
+      const quiet = (r.settings || {}).buy_quiet_ms;
       $('l-when').textContent = when(r.started_ms) + '，测 ' + num(r.seconds, 0) + ' 秒';
       $('l-sub').textContent = '收到 ' + num(k.logs, 0) + ' 条成交日志，来自 ' + num(k.blocks, 0) + ' 个区块。单位：毫秒。BSC 节点 ' + (n.rpc || '—') + '，Predict 接口 ' + (n.api || '—') + '。';
       put('l-estimates', table(spreadCols('预估：出块 → 下单'), [
-        ['模拟买入', e.paper_buy],
+        [quiet > 0 ? '模拟买入，含 ' + num(quiet, 0) + ' 毫秒静默等待' : '模拟买入', e.paper_buy],
         ['模拟卖出，含 ' + num(batch, 0) + ' 毫秒合并等待', e.paper_sell],
         ['实盘：订单请求发出', e.live_sent],
         ['实盘：收到接口回复', e.live_ack],
@@ -4868,7 +4870,10 @@
       if (s.header_https !== undefined) stages.push(['对照：收到推送 → HTTPS 节点答复区块头', s.header_https]);
       put('l-stages', table(spreadCols('阶段', [samples]), stages));
       const wait = num((r.settings || {}).header_wait_ms, 0);
-      const notes = ['卖出的合并等待从收到推送时开始计，与等区块头同时进行。'];
+      const notes = quiet > 0
+        ? ['主动买入收到后先等同一钱包的后续成交：' + num(quiet, 0) + ' 毫秒内没有新的就决策，最多等 ' + num((r.settings || {}).buy_batch_ms, 0) + ' 毫秒。实盘两行也含这段等待。',
+          '买入的静默等待和卖出的合并等待都从收到推送时开始计，与等区块头同时进行。']
+        : ['卖出的合并等待从收到推送时开始计，与等区块头同时进行。'];
       if (k.heads === undefined) {
         notes.push('区块头第一次没查到 ' + num(k.header_misses, 0) + ' 次；等满 ' + wait + ' 毫秒仍未核对成功 ' + num(k.header_late, 0) + ' 个区块，常驻进程遇到这种区块会断开重连，其中的成交来不及跟单。');
         notes.push('区块哈希不一致 ' + num(k.hash_mismatch, 0) + ' 次；WebSocket 重连 ' + num(k.reconnects, 0) + ' 次。');
@@ -4888,7 +4893,7 @@
     put('s-stages', st.push ? table(spreadCols('阶段', [samples]), [
       ['出块 → 收到推送', st.push],
       ['收到推送 → 区块头就绪', st.header],
-      ['卖出合并等待', st.wait],
+      ['合并等待：卖出等同一订单，主动买入等同一钱包', st.wait],
       ['等待写入线程', st.queue],
       ['决策', st.decision],
       [v.live ? '下单：决策后到接口回复' : '模拟下单：预留并记账', st.order],

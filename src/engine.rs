@@ -5292,6 +5292,10 @@ impl Engine {
                     existing.fill = f.clone();
                     existing.target_after = left;
                     existing.observed_ms = o.observed;
+                    // The exit now follows this sale, so its time limit starts here. On the
+                    // clock of the sale it replaces, a sale that just arrived would expire
+                    // at once, and pause the bot instead of selling.
+                    existing.queued_ms = time;
                     existing.deferred_for_pending_buy |= pending_entry;
                 } else {
                     exits.push(PendingExit {

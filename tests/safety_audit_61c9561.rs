@@ -1681,6 +1681,109 @@ fn b05_b11_b12_c02_c04_unified_tracking_study_unredeemed_and_pagination() -> Res
     Ok(())
 }
 
+/// A winning round's payout arrives in the transaction that burns its shares. Once the wallet
+/// check sees those shares gone, the payout lot is settled, whatever else moved the cash in
+/// the same step. Waiting for a cash change equal to the lot left it pending for good, and
+/// every pending lot costs each later wallet check a chain query.
+#[test]
+fn a_payout_lot_is_retired_once_its_shares_are_burned_whatever_else_moved_the_cash() -> Result<()> {
+    let lot = |market: &str, qty: &str| UnredeemedLot {
+        market: market.into(),
+        token_contract: "0x22da1810b194ca018378464a58f6ac2b10c9d244".into(),
+        token_id: "12345".into(),
+        qty: a(qty),
+    };
+    let set = |ids: &[&str]| ids.iter().map(|x| (*x).to_owned()).collect::<BTreeSet<_>>();
+    // A lot is named by its market and its winning token.
+    let gone = |ids: &[&str]| {
+        ids.iter()
+            .map(|x| ((*x).to_owned(), "12345".to_owned()))
+            .collect::<BTreeSet<_>>()
+    };
+    let pending = |c: &rusqlite::Connection| -> Result<(Vec<Amount>, Vec<String>)> {
+        Ok((
+            db::get::<Vec<Amount>>(c, "unredeemed_lots")?.unwrap_or_default(),
+            orders::read_unredeemed_lot_meta(c)?
+                .into_iter()
+                .map(|m| m.market)
+                .collect(),
+        ))
+    };
+    let none = BTreeSet::new();
+    let nothing = BTreeSet::new();
+
+    // A 5 U buy took the baseline from 100 to 95. The owner then deposited 20 U and the round
+    // paid 10 U, both before the venue reported the result: the cash stood at 125 when the
+    // lot was recorded, so no later step and no total equals 10.
+    let seed = || -> Result<rusqlite::Connection> {
+        let c = db::memory()?;
+        db::put(&c, "live", &true)?;
+        db::put(&c, "live_cash_baseline", &a("95").0.to_string())?;
+        db::put(&c, "unredeemed_last_cash", &a("125").0.to_string())?;
+        db::put(&c, "unredeemed_lots", &vec![a("10")])?;
+        db::put(&c, "unredeemed_pending", &a("10"))?;
+        orders::write_unredeemed_lot_meta(&c, &[lot("6100012", "10")])?;
+        Ok(c)
+    };
+    let c = seed()?;
+    // Matching by amount alone never lets go of it.
+    for _ in 0..3 {
+        orders::reconcile_unredeemed_checked(&c, a("125"), false, &none)?;
+    }
+    assert_eq!(pending(&c)?, (vec![a("10")], vec!["6100012".to_owned()]));
+    assert_eq!(orders::live_unredeemed(&c, a("125"))?, a("10"));
+    // Shares still in the wallet, or not checked this time: it stays.
+    orders::reconcile_unredeemed_burned(&c, a("125"), false, &set(&["6100012"]), &nothing)?;
+    orders::reconcile_unredeemed_burned(&c, a("125"), false, &none, &nothing)?;
+    // Another token of the same market is not this lot.
+    let other = BTreeSet::from([("6100012".to_owned(), "54321".to_owned())]);
+    orders::reconcile_unredeemed_burned(&c, a("125"), false, &none, &other)?;
+    assert_eq!(pending(&c)?.0, vec![a("10")]);
+    // Shares gone: settled. With nothing open the cash is the new baseline.
+    orders::reconcile_unredeemed_burned(&c, a("125"), false, &none, &gone(&["6100012"]))?;
+    assert_eq!(pending(&c)?, (vec![], vec![]));
+    assert_eq!(orders::live_unredeemed(&c, a("125"))?, ZERO);
+    assert_eq!(orders::unexplained_cash_delta(&c, a("125"))?, 0);
+    assert!(db::get::<Amount>(&c, "unredeemed_pending")?.is_none());
+
+    // With another position still open the baseline moves by the payout alone, so the
+    // deposit shows as what it is.
+    let c = seed()?;
+    orders::reconcile_unredeemed_burned(&c, a("125"), true, &none, &gone(&["6100012"]))?;
+    assert_eq!(pending(&c)?, (vec![], vec![]));
+    assert_eq!(
+        orders::unexplained_cash_delta(&c, a("125"))?,
+        i128::try_from(a("20").0)?
+    );
+
+    // A payout larger than the ledger's lot, and two lots of which one is still held.
+    let c = db::memory()?;
+    db::put(&c, "live", &true)?;
+    db::put(&c, "live_cash_baseline", &a("100").0.to_string())?;
+    db::put(&c, "unredeemed_last_cash", &a("100").0.to_string())?;
+    db::put(&c, "unredeemed_lots", &vec![a("7"), a("419.9986")])?;
+    orders::write_unredeemed_lot_meta(&c, &[lot("6100013", "7"), lot("6100014", "419.9986")])?;
+    orders::reconcile_unredeemed_burned(
+        &c,
+        a("520.85574"),
+        false,
+        &set(&["6100013"]),
+        &gone(&["6100014"]),
+    )?;
+    assert_eq!(pending(&c)?, (vec![a("7")], vec!["6100013".to_owned()]));
+    assert_eq!(orders::live_unredeemed(&c, a("520.85574"))?, a("7"));
+
+    // A burned market whose lot an amount match already took leaves no entry to query again.
+    let c = db::memory()?;
+    db::put(&c, "live", &true)?;
+    db::put(&c, "live_cash_baseline", &a("100").0.to_string())?;
+    db::put(&c, "unredeemed_lots", &vec![a("5")])?;
+    orders::write_unredeemed_lot_meta(&c, &[lot("6100015", "9"), lot("6100016", "5")])?;
+    orders::reconcile_unredeemed_burned(&c, a("100"), true, &none, &gone(&["6100015"]))?;
+    assert_eq!(pending(&c)?, (vec![a("5")], vec!["6100016".to_owned()]));
+    Ok(())
+}
+
 /// Real-world live regression (market 5436536): when a blocking live order takes 4.5s to confirm
 /// on Predict+BSC (> `cfg.expiry = 3s`), a queued protective exit that arrived fresh MUST still
 /// drain and sell cleanly without falsely pausing opening — while exits queued longer than
@@ -1881,6 +1984,131 @@ fn queued_exit_survives_live_confirmation_window_past_3s_expiry() -> Result<()> 
         "queued exit past 20s QUEUED_EXIT_TTL_MS must still pause safely"
     );
     assert!(db::get::<ExitGap>(&c, &format!("exit_gap:{}", m2.id))?.is_some());
+    Ok(())
+}
+
+/// A queued exit that the target sells into again follows the newer sale, and that sale has
+/// its own twenty seconds. It must not expire, and pause the bot, on the clock of the
+/// sale it replaced.
+#[test]
+fn a_newer_sale_gives_a_queued_exit_its_own_time_limit() -> Result<()> {
+    let mut cfg = Config::load("config.json")?;
+    cfg.expiry = 3_000;
+    cfg.book_age = 1_000;
+    cfg.cash = a("500");
+    cfg.fixed = a("10");
+    cfg.ratio = ZERO;
+    cfg.max_order = a("50");
+    cfg.max_market = a("100");
+    cfg.max_markets = 3;
+    cfg.loss = a("500");
+    let w = Watchlist::load("watchlist.json")?;
+    let wa = w.accounts[0].address.clone();
+    let t = now();
+    let m = fixture_market("5436540", t - 30_000)?;
+    let b0 = book_with(t, &[("0.50", "500")], &[("0.49", "500")]);
+    let mut c = db::memory()?;
+    let configured = follow::configured(&cfg, &w, false);
+    db::write(&mut c, |tx| {
+        follow::adopt(tx, &cfg, &w, &configured, t)?;
+        let mut r = Risk::of(&cfg);
+        r.instant_follow = true;
+        db::put(tx, "risk", &r)?;
+        Engine::verify_target(tx, &m.id, &wa, 999, [ZERO, ZERO], t)?;
+        Ok(())
+    })?;
+    let e = Engine::new(&cfg, &w);
+    let play = |c: &mut rusqlite::Connection, f: &Fill, book: &Book, at: i64| {
+        db::write(c, |tx| {
+            e.ingest(
+                tx,
+                Observation {
+                    fill: f,
+                    market: &m,
+                    book: Some(book),
+                    observed: at,
+                    now: at,
+                    history: false,
+                },
+                &encode_log(&m, f),
+            )
+        })
+    };
+    // Our position, and a later order on the market that takes long to resolve.
+    let f_buy = mk_fill(&m, &wa, 1, Direction::U, Side::Buy, a("500"), a("1000"), t);
+    assert_eq!(play(&mut c, &f_buy, &b0, t)?.reason, "BUY");
+    let f_blocker = mk_fill(
+        &m,
+        &wa,
+        2,
+        Direction::U,
+        Side::Buy,
+        a("100"),
+        a("200"),
+        t + 100,
+    );
+    let q_blk = orders::quote(&m, &b0, Direction::U, Side::Buy, a("5"), a("0.51"))?;
+    let i_blk = Intent::plan(&f_blocker, 2, a("5"), a("0.51"), a("0.50"), q_blk);
+    let blk_hash = i_blk.hash.clone();
+    db::write(&mut c, |tx| {
+        assert!(i_blk.reserve(tx)?);
+        Ok(())
+    })?;
+    // The target sells half, then the rest nineteen seconds later. Both wait in the queue.
+    let f_half = mk_fill(
+        &m,
+        &wa,
+        3,
+        Direction::U,
+        Side::Sell,
+        a("245"),
+        a("500"),
+        t + 200,
+    );
+    assert_eq!(play(&mut c, &f_half, &b0, t + 400)?.reason, "等待退出排队");
+    let t_rest = t + 19_000;
+    let f_rest = mk_fill(
+        &m,
+        &wa,
+        4,
+        Direction::U,
+        Side::Sell,
+        a("245"),
+        a("500"),
+        t_rest,
+    );
+    let b_rest = book_with(t_rest, &[("0.50", "500")], &[("0.49", "500")]);
+    assert_eq!(
+        play(&mut c, &f_rest, &b_rest, t_rest + 200)?.reason,
+        "等待退出排队"
+    );
+    // The blocking order ends two seconds after that: more than twenty seconds after the
+    // first sale was queued, two seconds after the second.
+    let t_drain = t_rest + 2_200;
+    assert!(t_drain > t + 400 + engine::QUEUED_EXIT_TTL_MS);
+    db::write(&mut c, |tx| {
+        orders::reconcile(
+            tx,
+            &cfg,
+            &blk_hash,
+            Status::Cancelled,
+            Receipt::default(),
+            t_drain,
+        )
+    })?;
+    let b_fresh = book_with(t_drain, &[("0.50", "500")], &[("0.49", "500")]);
+    let drained = db::write(&mut c, |tx| {
+        e.drain_pending_exits(tx, &m, Some(&b_fresh), t_drain)
+    })?;
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].reason, "SELL");
+    assert!(!db::flag(&c, "pause")?);
+    assert!(db::get::<ExitGap>(&c, &format!("exit_gap:{}", m.id))?.is_none());
+    let left = Portfolio::load(&c, &cfg, t_drain)?;
+    assert!(left.positions.get(&m.id).is_none_or(|p| p.qty == ZERO));
+    // A queued exit nobody sells into again still expires twenty seconds after it was queued.
+    let pending = db::get::<Vec<PendingExit>>(&c, "pending_exits")?.unwrap_or_default();
+    assert!(pending.is_empty());
     Ok(())
 }
 

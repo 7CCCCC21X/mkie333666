@@ -948,6 +948,61 @@ pub fn reconcile_unredeemed_checked(
     Ok(())
 }
 
+/// Like [`reconcile_unredeemed_checked`], and then retires every lot whose winning shares
+/// the wallet check found gone at its height: `burned` names them by market and token id.
+/// The payout is paid in the transaction that burns the shares, so such a lot is settled
+/// whatever else moved the cash in the same step: a deposit, a withdrawal, another payout,
+/// or a payout that differs from the ledger's lot. Matching by amount alone kept those lots
+/// pending for good, and every pending lot costs later wallet checks a chain query. A lot
+/// that was not looked at this time, or whose shares are still held, stays.
+pub fn reconcile_unredeemed_burned(
+    c: &Connection,
+    current_cash: Amount,
+    has_open_positions: bool,
+    unburned_markets: &std::collections::BTreeSet<String>,
+    burned: &std::collections::BTreeSet<(String, String)>,
+) -> Result<()> {
+    reconcile_unredeemed_checked(c, current_cash, has_open_positions, unburned_markets)?;
+    if burned.is_empty() {
+        return Ok(());
+    }
+    let mut lots = read_unredeemed_lots(c)?;
+    let mut kept = Vec::new();
+    let mut retired = ZERO;
+    let mut dropped = false;
+    // The entries name the markets. The lots are their amounts, in no reliable order.
+    for entry in read_unredeemed_lot_meta(c)? {
+        if !burned.contains(&(entry.market.clone(), entry.token_id.clone())) {
+            kept.push(entry);
+            continue;
+        }
+        dropped = true;
+        if let Some(at) = lots.iter().position(|lot| *lot == entry.qty) {
+            lots.remove(at);
+            retired = retired.plus(entry.qty)?;
+        }
+    }
+    if !dropped {
+        return Ok(());
+    }
+    if retired > ZERO {
+        let now_i = i128::try_from(current_cash.0).unwrap_or(i128::MAX);
+        let baseline = read_baseline(c)?.unwrap_or(now_i);
+        // The payout is in the cash and the baseline has not counted it: an open position
+        // or a pending lot, this one included, has kept the baseline from following the cash.
+        write_baseline(
+            c,
+            if lots.is_empty() && !has_open_positions {
+                now_i
+            } else {
+                baseline.saturating_add(i128::try_from(retired.0).unwrap_or(i128::MAX))
+            },
+        )?;
+        write_unredeemed_lots(c, &lots)?;
+    }
+    write_unredeemed_lot_meta(c, &kept)
+}
+
 /// Aggregated unresolved BUY exposure: `(global_total, by_market, by_wallet)`.
 pub type PendingBuyExposure = (Amount, BTreeMap<String, Amount>, BTreeMap<String, Amount>);
 

@@ -795,7 +795,7 @@ impl Network {
         let stamp = now();
         self.db
             .atomic(move |c| {
-                db::put(c, &format!("market_meta:{}", saved.id), &saved)?;
+                db::put_market(c, &saved, stamp)?;
                 crate::study::save_terms(c, &saved, stamp)
             })
             .await?;

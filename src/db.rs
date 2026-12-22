@@ -97,6 +97,92 @@ pub fn put<T: Serialize + ?Sized>(db: &Connection, key: &str, value: &T) -> Resu
 pub fn flag(db: &Connection, key: &str) -> Result<bool> {
     Ok(get(db, key)?.unwrap_or(false))
 }
+/// The markets that ended within the last hour or have not ended, by id, with their end.
+/// Every market ever seen keeps its `market_meta:` row, so reading all of them to find the
+/// two or three that are current costs more each day the bot runs.
+const RECENT_MARKETS: &str = "markets_recent";
+const RECENT_MARKETS_MS: i64 = 3_600_000;
+#[derive(Serialize, Deserialize)]
+struct RecentMarkets {
+    /// Every market that ends after this is in `ends`.
+    since: i64,
+    ends: std::collections::BTreeMap<String, i64>,
+}
+/// The stored markets that end after `after_ms`, read from every `market_meta:` row.
+fn market_ends(db: &Connection, after_ms: i64) -> Result<std::collections::BTreeMap<String, i64>> {
+    let mut ends = std::collections::BTreeMap::new();
+    let mut q = db.prepare_cached(
+        "SELECT substr(key,13),value FROM kv WHERE key>'market_meta:' AND key<'market_meta;'",
+    )?;
+    let mut rows = q.query([])?;
+    while let Some(r) = rows.next()? {
+        if let Ok(v) = serde_json::from_str::<Value>(r.get_ref(1)?.as_str()?)
+            && let Some(end) = v["end"].as_i64()
+            && end > after_ms
+        {
+            ends.insert(r.get(0)?, end);
+        }
+    }
+    Ok(ends)
+}
+/// Stores a market's parameters. Nothing else may write a `market_meta:` row: the list of
+/// recent markets is kept in step here.
+pub fn put_market(db: &Connection, m: &crate::protocol::Market, now_ms: i64) -> Result<()> {
+    put(db, &format!("market_meta:{}", m.id), m)?;
+    let floor = now_ms.saturating_sub(RECENT_MARKETS_MS);
+    let (mut recent, mut changed) = match get::<RecentMarkets>(db, RECENT_MARKETS)? {
+        Some(recent) => (recent, false),
+        // The first market stored by this version lists the ones stored before it.
+        None => (
+            RecentMarkets {
+                since: floor,
+                ends: market_ends(db, floor)?,
+            },
+            true,
+        ),
+    };
+    if m.end <= recent.since {
+        changed |= recent.ends.remove(&m.id).is_some();
+    } else if recent.ends.get(&m.id) != Some(&m.end) {
+        recent.ends.insert(m.id.clone(), m.end);
+        changed = true;
+    }
+    if recent.ends.values().any(|end| *end <= floor) {
+        recent.ends.retain(|_, end| *end > floor);
+        recent.since = floor;
+        changed = true;
+    }
+    if changed {
+        put(db, RECENT_MARKETS, &recent)?;
+    }
+    Ok(())
+}
+/// The ids of the stored markets that end after `after_ms`.
+pub fn markets_ending_after(
+    db: &Connection,
+    after_ms: i64,
+) -> Result<std::collections::BTreeSet<String>> {
+    if let Some(recent) = get::<RecentMarkets>(db, RECENT_MARKETS)?
+        && after_ms >= recent.since
+    {
+        return Ok(recent
+            .ends
+            .into_iter()
+            .filter(|(_, end)| *end > after_ms)
+            .map(|(id, _)| id)
+            .collect());
+    }
+    // A ledger no market was stored in by this version, or a time before the list starts.
+    Ok(market_ends(db, after_ms)?.into_keys().collect())
+}
+/// Whether any market's parameters are stored.
+pub fn any_market(db: &Connection) -> Result<bool> {
+    Ok(db
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM kv WHERE key>'market_meta:' AND key<'market_meta;')",
+        )?
+        .query_row([], |r| r.get(0))?)
+}
 /// The running service writes `heartbeat` every 4 seconds, and 0 when it stops.
 const HEARTBEAT_STALE_MS: i64 = 15_000;
 /// A time sync may step the clock back a little between two beats.
@@ -1378,6 +1464,88 @@ pub fn compact_without_books(path: &Path, keep_books_hours: u32, time: i64) -> R
 mod tests {
     use super::*;
     use tokio::time::timeout;
+
+    /// The list of recent markets answers exactly like a read of every market's row, for
+    /// any order of stores, moved ends, a clock that steps back, and rows stored before it.
+    #[test]
+    fn the_recent_market_list_agrees_with_a_read_of_every_market() -> Result<()> {
+        let base = crate::config::read_json::<crate::replay::Simulation>("simulation.json")?
+            .market(Path::new("fixtures"))?;
+        let c = memory()?;
+        let every = |c: &Connection, after: i64| -> Result<std::collections::BTreeSet<String>> {
+            let mut q =
+                c.prepare("SELECT substr(key,13),value FROM kv WHERE key LIKE 'market_meta:%'")?;
+            let mut out = std::collections::BTreeSet::new();
+            for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+                let (id, raw) = row?;
+                if serde_json::from_str::<Value>(&raw)?["end"]
+                    .as_i64()
+                    .unwrap()
+                    > after
+                {
+                    out.insert(id);
+                }
+            }
+            Ok(out)
+        };
+        let hour = 3_600_000i64;
+        let mut clock = 1_800_000_000_000i64;
+        // Rows of a version before the list, one of them still running.
+        for (id, end) in [("old-1", clock - 5 * hour), ("old-2", clock + 60_000)] {
+            let mut m = base.clone();
+            (m.id, m.end) = (id.to_owned(), end);
+            put(&c, &format!("market_meta:{id}"), &m)?;
+        }
+        assert!(any_market(&c)?);
+        assert_eq!(markets_ending_after(&c, clock)?, every(&c, clock)?);
+        assert!(get::<Value>(&c, RECENT_MARKETS)?.is_none());
+        let mut seed = 7u64;
+        let mut next = |n: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        for step in 0..240 {
+            // Mostly forward by up to twenty minutes, now and then back by up to ten.
+            clock += if next(8) == 0 {
+                -(next(600_000) as i64)
+            } else {
+                next(1_200_000) as i64
+            };
+            let mut m = base.clone();
+            m.id = format!("m{}", next(60));
+            // A market is stored again with another end, also one far in the past.
+            m.end = clock + next(6 * hour as u64) as i64 - 3 * hour;
+            put_market(&c, &m, clock)?;
+            for after in [
+                clock - 3 * hour,
+                clock - hour - 1,
+                clock - hour,
+                clock - 60_000,
+                clock,
+                clock + next(3 * hour as u64) as i64,
+                i64::MIN,
+                i64::MAX,
+            ] {
+                assert_eq!(
+                    markets_ending_after(&c, after)?,
+                    every(&c, after)?,
+                    "step {step}, after {after}"
+                );
+            }
+            let recent = get::<RecentMarkets>(&c, RECENT_MARKETS)?.unwrap();
+            // Nothing that ended before the list starts is kept in it.
+            assert!(
+                recent.ends.values().all(|end| *end > recent.since),
+                "step {step}"
+            );
+        }
+        // The list stays short however many markets were ever stored.
+        let recent = get::<RecentMarkets>(&c, RECENT_MARKETS)?.unwrap();
+        assert!(recent.ends.len() < every(&c, i64::MIN)?.len());
+        Ok(())
+    }
 
     #[test]
     fn a_loop_retries_a_failed_step_and_gives_up_after_a_minute_of_failures() {

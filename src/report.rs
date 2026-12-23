@@ -235,7 +235,8 @@ pub fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
     let pending_buy_hold = pending_buy_principal.plus(max_fee_hold)?;
     let available_cash = confirmed_cash.saturating_sub(pending_buy_hold);
     let shadow_requotes = crate::engine::load_shadow_requotes(c)?;
-    Ok(json!({
+    let total_loss = total_loss(c, &Risk::load(c, cfg)?)?;
+    let mut v = json!({
         "mode":if live{"live"}else{"paper"},"live":live,"version":crate::check::version(),
         "exchange_compiled":cfg!(feature="exchange"),
         "execution_cash":exec_cash_val,"confirmed_cash":confirmed_cash,
@@ -256,7 +257,22 @@ pub fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
         "ws_degraded":db::get::<Value>(c,"ws_degraded")?,
         "reconcile_only":db::flag(c,"reconcile_only")?,
         "exec_lease":db::active_exec_lease(c, t)?,
-    }))
+    });
+    if let (Value::Object(map), Some(total)) = (&mut v, total_loss) {
+        map.insert("total_loss".into(), total);
+    }
+    Ok(v)
+}
+
+/// The total loss limit and what it has counted, `None` while it is off.
+fn total_loss(c: &Connection, risk: &Risk) -> Result<Option<Value>> {
+    let Some(t) = risk::TotalLoss::load(c, risk)? else {
+        return Ok(None);
+    };
+    Ok(Some(json!({
+        "limit":risk.total_loss,"lost":t.lost(),"left":t.room(risk, ZERO)?,
+        "net":crate::review::money(t.net_wei),"since":bjt(t.since),"stopped":t.stopped,
+    })))
 }
 
 /// Computes unified capital & risk-ratio breakdown shared by Web Overview, `/balance`, and `/check`.
@@ -396,12 +412,17 @@ pub fn capital_breakdown_for(
     // so `daily_risk_used + daily_loss_room == daily_loss_cap` whenever not over the cap.
     let daily_risk_used = p.loss.plus(open_basis)?.plus(pending_buy_hold)?;
     let loss_room = risk.loss.saturating_sub(daily_risk_used);
+    // An order has to fit the daily and the total loss limit.
+    let held = open_basis.plus(pending_buy_hold)?;
+    let total = risk::TotalLoss::load(c, &risk)?;
+    let total_room = total.as_ref().map(|t| t.room(&risk, held)).transpose()?;
+    let order_room = total_room.map_or(loss_room, |room| room.min(loss_room));
 
     // BUG 15: Compute both global default ceiling and the effective max across active followed
     // wallets' per-wallet rules (including Balance sizing mode, per-wallet fixed/ratio/max_order).
     let rules = crate::risk::wallet_rules(c)?;
     let global_ref = risk.max_order_for_wallet(None, available_cash);
-    let global_next_cap = global_ref.min(available_cash).min(loss_room);
+    let global_next_cap = global_ref.min(available_cash).min(order_room);
     let (max_wallet_ref, next_cap) = if let Some(watchlist) = w {
         let followed = crate::follow::list(c, cfg, watchlist)?;
         if followed.is_empty() {
@@ -416,7 +437,7 @@ pub fn capital_breakdown_for(
                     w_ref = w_ref.min(wm);
                 }
                 best_ref = best_ref.max(w_ref);
-                best_cap = best_cap.max(w_ref.min(available_cash).min(loss_room));
+                best_cap = best_cap.max(w_ref.min(available_cash).min(order_room));
             }
             (best_ref, best_cap)
         }
@@ -429,7 +450,7 @@ pub fn capital_breakdown_for(
                 w_ref = w_ref.min(wm);
             }
             best_ref = best_ref.max(w_ref);
-            best_cap = best_cap.max(w_ref.min(available_cash).min(loss_room));
+            best_cap = best_cap.max(w_ref.min(available_cash).min(order_room));
         }
         (best_ref, best_cap)
     };
@@ -449,6 +470,12 @@ pub fn capital_breakdown_for(
             crate::units::short(risk.loss),
             crate::units::short(available_cash),
         ));
+    }
+    if let Some(t) = &total
+        && available_cash > ZERO
+    {
+        let money = confirmed_cash.plus(open_basis)?.plus(unredeemed)?;
+        risk_warnings.extend(t.too_high(&risk, money));
     }
     let single_order_ref = max_wallet_ref;
     if available_cash > ZERO
@@ -509,6 +536,7 @@ pub fn capital_breakdown_for(
         "daily_loss_used": daily_risk_used,
         "daily_loss_cap": risk.loss,
         "daily_loss_room": loss_room,
+        "total_loss_room": total_room,
         "daily_loss_to_cash_ratio": daily_loss_to_cash_ratio,
         "risk_warnings": risk_warnings,
     }))
@@ -599,6 +627,7 @@ fn limits(c: &Connection, cfg: &Config) -> Result<Value> {
             json!(risk.auto_sync_in_flight),
         );
         map.insert("follow_maker_buys".into(), json!(risk.follow_maker_buys));
+        map.insert("total_loss".into(), json!(total_loss(c, &risk)?));
     }
     Ok(obj)
 }

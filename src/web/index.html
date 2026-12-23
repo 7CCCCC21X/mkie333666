@@ -71,6 +71,7 @@
           <div class="meter-fill" id="risk-fill"></div>
         </div>
         <p class="meter-text" id="risk-text"></p>
+        <p class="meter-text" id="risk-total" hidden></p>
         <div id="o-risk-warnings" class="warn-list" hidden></div>
       </div>
 
@@ -269,9 +270,14 @@
               <span class="field"><input id="f-max-markets" inputmode="numeric" spellcheck="false"><span class="unit">个</span></span>
             </div>
             <div class="field-row">
-              <label for="f-loss">亏损上限</label>
+              <label for="f-loss">亏损上限（当日）</label>
               <span class="field"><input id="f-loss" inputmode="decimal" spellcheck="false" aria-describedby="h-loss"><span class="unit">U</span></span>
-              <span class="hint" id="h-loss">北京时间当日已实现亏损 + 持仓成本 + 新的一单，不超过这个数</span>
+              <span class="hint" id="h-loss">北京时间当日已实现亏损 + 持仓成本 + 新的一单，不超过这个数。每天 0 点清零</span>
+            </div>
+            <div class="field-row">
+              <label for="f-total-loss">累计亏损上限</label>
+              <span class="field"><input id="f-total-loss" inputmode="decimal" spellcheck="false" aria-describedby="h-total-loss"><span class="unit">U</span></span>
+              <span class="hint" id="h-total-loss">0 为关闭。从设上的那一刻起算，赢的会抵扣，跨天不清零；亏到放不下新的一单就自动暂停开仓并提醒，已有持仓照常跟卖</span>
             </div>
             <div class="field-row">
               <label for="f-max-price">最高买价</label>

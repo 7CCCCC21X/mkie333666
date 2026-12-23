@@ -150,7 +150,8 @@ setup() {
     say "沿用已有的 $SECRETS/risk.json："
     cat "$SECRETS/risk.json"
   else
-    say "将使用保守的初始风控（单位 USDT）：本金上限 50，单笔 5，单场 10，同时 1 场，当日亏损 10 后停止开仓"
+    say "将使用保守的初始风控（单位 USDT）：单笔 5，单场 10，同时 1 场，当日亏损 10 后停止开仓"
+    say "注意：钱包里的全部 USDT 都可能用来跟单，没有总额上限。启动后可在网页控制台设置累计亏损上限"
   fi
   say "以后可用 sudo nano $SECRETS/risk.json 修改，改完执行 sudo bash live.sh start 生效"
 

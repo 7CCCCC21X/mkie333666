@@ -13,7 +13,7 @@ use crate::{
     orders::{self, Intent, Portfolio},
     protocol::{MIN_SHARES, Side},
     report, review,
-    risk::Risk,
+    risk::{Risk, TotalLoss},
     units::{Amount, ONE, ZERO, beijing_day, bjt, clip},
 };
 use anyhow::{Result, bail};
@@ -99,10 +99,11 @@ fn ms(v: &Value) -> String {
         Some(x) => format!("{x:.2}"),
     }
 }
-/// The text of an alert without its header line, on one line and clipped.
+/// The text of an alert without its header line, up to an empty line, on one line and clipped.
 pub(crate) fn gist(body: &str, n: usize) -> String {
     let text = body.split_once('\n').map_or(body, |(_, rest)| rest);
-    clip(&text.replace('\n', "；"), n)
+    let first = text.split("\n\n").next().unwrap_or(text);
+    clip(&first.replace('\n', "；"), n)
 }
 /// Beijing time to the second: "22:31:05" on the day of `t`, "12-15 22:31:05" before.
 fn stamp(t: i64, ms: i64) -> String {
@@ -433,6 +434,7 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
     // Money and limits, and whether the next entry fits them.
     s.push_str("\n【资金与风控】\n");
     let risk = Risk::load(c, cfg)?;
+    let total = TotalLoss::load(c, &risk)?;
     let basis = open.iter().try_fold(ZERO, |n, (_, x)| n.plus(x.basis))?;
     let budget = (cfg.ratio == ZERO).then(|| cfg.fixed.min(cfg.max_order));
     let mut live_unred = ZERO;
@@ -512,6 +514,10 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
                         short(avail)
                     ));
                 }
+                if let Some(t) = &total {
+                    let money = avail.plus(basis)?.plus(live_unred)?;
+                    p.extend(t.too_high(&risk, money));
+                }
                 if let Some(b) = budget
                     && b > ZERO
                     && b.0.saturating_mul(5) > avail.0
@@ -572,6 +578,9 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
         short(pf.loss),
         short(cfg.loss)
     )?;
+    if let Some(t) = &total {
+        writeln!(s, "{}", t.line(&risk))?;
+    }
     match budget {
         Some(b) => write!(s, "每单固定 {} U", short(b))?,
         None => {
@@ -751,9 +760,8 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
         writeln!(s, "连亏保护：{}", parts.join("；"))?;
     }
     // The part of Portfolio::can_open that does not depend on the market or the signal.
-    let room = cfg
-        .loss
-        .saturating_sub(pf.loss.plus(basis)?.plus(pending_hold)?);
+    let held = basis.plus(pending_hold)?;
+    let mut room = cfg.loss.saturating_sub(pf.loss.plus(held)?);
     if pf.loss >= cfg.loss {
         blocked.push("今日亏损已达上限".into());
         p.push(format!(
@@ -778,6 +786,24 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
                 short(b)
             ));
         }
+    }
+    if let Some(t) = &total {
+        let left = t.room(&risk, held)?;
+        if budget.map_or(left == ZERO, |b| b > left) {
+            blocked.push(format!("累计亏损额度只剩 {} U", short(left)));
+            // Once it has paused opening, the pause names it.
+            if !t.stopped {
+                p.push(match budget {
+                    Some(b) => format!(
+                        "累计亏损额度只剩 {} U，不够一单 {} U",
+                        short(left),
+                        short(b)
+                    ),
+                    None => "累计亏损额度已用完".to_owned(),
+                });
+            }
+        }
+        room = room.min(left);
     }
     let distinct_open_markets: std::collections::BTreeSet<&str> = open
         .iter()
@@ -1175,6 +1201,7 @@ pub(crate) fn explain(reason: &str, cfg: &Config) -> String {
         "单场累计已满" => "没跟：这一场累计买入已达单场上限",
         "同时持仓已满" => "没跟：同时持仓市场数已满",
         "当日亏损额度不足" => "没跟：今日剩余亏损额度不够开这一单",
+        orders::TOTAL_LOSS_SPENT => "没跟：累计亏损上限剩下的不够开这一单",
         "下单金额为 0" => "没跟：计算出的下单金额为 0",
         "钱包连亏冷却中" => "没跟：该钱包连续亏损，正在冷却期暂停跟单",
         "单钱包日亏损已满" => "没跟：该钱包今日亏损已达单钱包独立上限",
@@ -1585,6 +1612,10 @@ pub fn balance_page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Resu
         hold_str,
         val("daily_loss_room")
     )?;
+    let total = TotalLoss::below(c);
+    if !total.is_empty() {
+        writeln!(s, "{}", total.trim_start())?;
+    }
     let next_max = val("next_executable_buy");
     let next_global = val("global_next_executable_buy");
     if next_max != next_global {
@@ -1736,6 +1767,10 @@ pub fn risk_page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<
         risk.max_markets,
         short(risk.loss)
     )?;
+    match TotalLoss::load(c, &risk)? {
+        Some(t) => writeln!(s, "{}", t.line(&risk))?,
+        None => writeln!(s, "累计亏损上限：未设置（在网页控制台设置）")?,
+    }
     if risk.max_balance_pct > ZERO {
         writeln!(
             s,
@@ -2265,6 +2300,109 @@ mod tests {
     }
 
     #[test]
+    fn the_pages_show_the_total_loss_limit_and_what_is_left_of_it() -> Result<()> {
+        let (mut c, cfg, w) = ledger(true)?;
+        healthy(&c)?;
+        let pages = |c: &Connection| -> Result<(String, String, String)> {
+            Ok((
+                text(c, &cfg, &w, T)?,
+                balance_page(c, &cfg, &w, T)?,
+                risk_page(c, &cfg, &w, T)?,
+            ))
+        };
+        // Off: the pages stay as they were, and only the page of the limits names it.
+        let (check, balance, risks) = pages(&c)?;
+        assert!(!check.contains("累计亏损"), "{check}");
+        assert!(!balance.contains("累计亏损"), "{balance}");
+        assert!(
+            risks.contains("\n累计亏损上限：未设置（在网页控制台设置）\n"),
+            "{risks}"
+        );
+        db::write(&mut c, |c| {
+            crate::risk::adopt(c, &cfg, T)?;
+            let base = Risk::of(&cfg);
+            let new = Risk {
+                total_loss: a("200"),
+                ..base.clone()
+            };
+            crate::risk::change(c, &cfg, &base, &new, T)
+        })?;
+        // The wallet has 150.06 U: it would be empty before 200 U are lost.
+        let (check, balance, risks) = pages(&c)?;
+        let line = "\n累计亏损 0 / 200 U（12-16 22:32 起算）\n";
+        for page in [&check, &balance, &risks] {
+            assert!(page.contains(line), "{page}");
+        }
+        let above = "累计亏损上限还能再亏 200 U，比全部资金 150.06 U（余额、持仓成本和待兑付）还多，起不到保护作用，建议调低";
+        assert!(check.contains(&format!("\n⚠️ {above}\n")), "{check}");
+        assert!(balance.contains(above), "{balance}");
+        // What is left of it bounds the next order like the daily limit does.
+        let count = |net: &str, stopped: bool| -> Result<()> {
+            let net_wei: i128 = net.parse()?;
+            db::put(
+                &c,
+                "total_loss",
+                &json!({"since": T, "net_wei": net_wei, "stopped": stopped}),
+            )
+        };
+        count("-183780000000000000000", false)?;
+        let (check, balance, _) = pages(&c)?;
+        for line in [
+            "结论：正常，没有需要处理的问题",
+            "今日已实现亏损 0 / 20 U",
+            "累计亏损 183.78 / 200 U（12-16 22:32 起算）",
+            "下一单：额度够，可以开（亏损额度还剩 16.22 U）",
+        ] {
+            assert!(check.lines().any(|l| l == line), "{line}\n{check}");
+        }
+        assert!(balance.contains("\n下一单最高可执行：5 U"), "{balance}");
+        count("-198000000000000000000", false)?;
+        let (check, balance, _) = pages(&c)?;
+        for line in [
+            "结论：有 1 项需要注意",
+            "⚠️ 累计亏损额度只剩 2 U，不够一单 5 U",
+            "下一单：暂时开不了（累计亏损额度只剩 2 U）",
+        ] {
+            assert!(check.lines().any(|l| l == line), "{line}\n{check}");
+        }
+        assert!(balance.contains("\n下一单最高可执行：2 U"), "{balance}");
+        let review = crate::review::page(&c, &cfg, &w, T)?;
+        assert!(
+            review.contains("【现在】累计亏损额度只剩 2 U，不够一单 5 U\n"),
+            "{review}"
+        );
+        // Once it has paused opening, the pause says so and nothing repeats it.
+        count("-199500000000000000000", true)?;
+        db::put(&c, "pause", &true)?;
+        db::emit(
+            &c,
+            "risk:total-loss@0",
+            "暂停新开仓",
+            T,
+            "累计亏损 199.5 U，上限 200 U",
+        )?;
+        let (check, ..) = pages(&c)?;
+        assert!(
+            check.starts_with(
+                "全面检查\n结论：有 1 项需要注意\n⚠️ 已暂停开仓：累计亏损 199.5 U，上限 200 U，22:32。"
+            ),
+            "{check}"
+        );
+        let review = crate::review::page(&c, &cfg, &w, T)?;
+        assert!(!review.contains("累计亏损额度"), "{review}");
+        // Ahead since it was set.
+        db::put(&c, "pause", &false)?;
+        count("12500000000000000000", false)?;
+        let (check, ..) = pages(&c)?;
+        assert!(
+            check.contains("\n累计亏损 0 / 200 U（12-16 22:32 起算，目前净赚 12.5 U）\n")
+                && check.contains("还能再亏 212.5 U，比全部资金 150.06 U"),
+            "{check}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn problems_come_first_and_each_says_what_it_stops() -> Result<()> {
         let (c, cfg, w) = ledger(true)?;
         healthy(&c)?;
@@ -2701,7 +2839,7 @@ mod tests {
         }
         assert_eq!(
             gist(
-                "【实盘 · 暂停新开仓】2026-12-16 22:31:34 北京时间\n第一行\n第二行",
+                "【实盘 · 暂停新开仓】2026-12-16 22:31:34 北京时间\n第一行\n第二行\n\n怎么继续",
                 60
             ),
             "第一行；第二行"
@@ -2946,6 +3084,7 @@ mod tests {
             "单场累计已满",
             "同时持仓已满",
             "当日亏损额度不足",
+            orders::TOTAL_LOSS_SPENT,
             "下单金额为 0",
             "钱包连亏冷却中",
             "单钱包日亏损已满",

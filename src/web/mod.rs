@@ -12,9 +12,9 @@ use crate::{
     config::{Config, Watchlist},
     db::{self, Control},
     follow::{self, Item},
-    orders::Portfolio,
+    orders::{self, Portfolio},
     report, review,
-    risk::{self, Refused, Risk},
+    risk::{self, Refused, Risk, TotalLoss},
     telegram,
     units::{Amount, clip, now},
 };
@@ -1660,7 +1660,7 @@ impl App {
                 tx.commit()?;
                 None
             } else {
-                let mut notes = vec![];
+                let mut notes = TotalLoss::notes(&tx, &old, &change.limits)?;
                 let cash_dirty = db::flag(&tx, "cash_dirty")?;
                 let pf = Portfolio::load(&tx, &self.cfg, now())?;
                 let wallet = db::get::<Value>(&tx, "execution_cash")?
@@ -1697,6 +1697,14 @@ impl App {
                             "今日亏损上限 {} U 超过当前执行钱包余额 {cash} U，建议调低以起到日止损保护",
                             change.limits.loss
                         ));
+                    }
+                    let held = pf
+                        .positions
+                        .values()
+                        .try_fold(cash, |n, p| n.plus(p.basis))?;
+                    let money = held.plus(orders::live_unredeemed(&tx, cash)?)?;
+                    if let Some(t) = TotalLoss::load(&tx, &change.limits)? {
+                        notes.extend(t.too_high(&change.limits, money));
                     }
                 }
                 if change.limits.requote_on_zero_fill {
@@ -1780,7 +1788,7 @@ impl App {
                     &format!("control:{action:?}:{time}"),
                     kind,
                     time,
-                    &format!("来自网页控制台\n{summary}"),
+                    &format!("来自网页控制台\n{summary}{}", TotalLoss::below(c)),
                 )?;
                 Ok(None)
             })?;

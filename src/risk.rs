@@ -9,8 +9,9 @@
 use crate::{
     config::Config,
     db,
-    orders::Portfolio,
-    units::{Amount, ONE, ZERO, beijing_day, clock, short},
+    orders::{Portfolio, Position},
+    protocol::MIN_SHARES,
+    units::{Amount, ONE, ZERO, beijing_day, bjt, clock, now, short},
 };
 use anyhow::{Context, Result, bail};
 use rusqlite::Connection;
@@ -32,6 +33,8 @@ const CAPITAL: &str = "capital";
 const WALLET_RULES: &str = "wallet_rules";
 /// Runtime consecutive-loss and per-wallet daily loss tracker.
 const STREAK_STATE: &str = "streak_state";
+/// What the total loss limit counts, while there is one.
+const TOTAL_LOSS: &str = "total_loss";
 /// Monotonic counter bumped whenever global risk or any per-wallet rule changes (BUG 05).
 pub const RISK_VERSION: &str = "risk_version";
 
@@ -229,6 +232,10 @@ pub struct Risk {
     pub max_markets: usize,
     /// Today's realized loss, the cost of open positions and a new entry stay within this.
     pub loss: Amount,
+    /// The same for the loss of all days together, wins offset, counted from when this was
+    /// set (`TotalLoss`). Used up, it pauses opening until a person makes room (0 = off).
+    #[serde(default, skip_serializing_if = "is_zero_amount")]
+    pub total_loss: Amount,
     /// When true, copy immediately on any active buy fill without requiring `trigger` U in `window_ms`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub instant_follow: bool,
@@ -694,6 +701,193 @@ impl StreakState {
     }
 }
 
+/// The results booked since the total loss limit was set, for that limit alone. A new day,
+/// a restart or another number for the limit does not clear it. A person's resume does,
+/// once it has paused opening.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TotalLoss {
+    /// When it started to count, epoch ms.
+    pub since: i64,
+    /// Gains less losses since then, in wei.
+    pub net_wei: i128,
+    /// It has paused opening.
+    #[serde(default)]
+    pub stopped: bool,
+}
+/// Less than this left opens nothing: about the smallest order the venue takes.
+const LEAST_ROOM: Amount = ONE;
+impl TotalLoss {
+    fn starting(since: i64) -> Self {
+        Self {
+            since,
+            ..Self::default()
+        }
+    }
+    /// What was counted, `None` while the limit is off.
+    pub fn load(c: &Connection, risk: &Risk) -> Result<Option<Self>> {
+        if risk.total_loss == ZERO {
+            return Ok(None);
+        }
+        let kept = db::get(c, TOTAL_LOSS)?;
+        Ok(Some(kept.unwrap_or_else(|| Self::starting(now()))))
+    }
+    /// The same with the limits in force, read from the ledger.
+    fn in_force(c: &Connection) -> Result<Option<(Risk, Self)>> {
+        let Some(risk) = db::get::<Risk>(c, IN_FORCE)? else {
+            return Ok(None);
+        };
+        Ok(Self::load(c, &risk)?.map(|t| (risk, t)))
+    }
+    pub fn lost(&self) -> Amount {
+        if self.net_wei < 0 {
+            Amount(self.net_wei.unsigned_abs())
+        } else {
+            ZERO
+        }
+    }
+    /// What the limit leaves for the next order while `held` is in open positions and
+    /// unanswered buys, which may all be lost.
+    pub fn room(&self, risk: &Risk, held: Amount) -> Result<Amount> {
+        Ok(risk.total_loss.saturating_sub(self.lost().plus(held)?))
+    }
+    /// "12-23 19:22" in Beijing time.
+    pub fn since_text(&self) -> String {
+        let full = bjt(self.since);
+        full.get(5..16).map_or_else(|| full.clone(), str::to_owned)
+    }
+    /// "累计亏损 183.78 / 200 U（12-23 19:22 起算）" for the pages that show the limits.
+    pub fn line(&self, risk: &Risk) -> String {
+        let ahead = match u128::try_from(self.net_wei) {
+            Ok(gain) if gain > 0 => format!("，目前净赚 {} U", short(Amount(gain))),
+            _ => String::new(),
+        };
+        format!(
+            "累计亏损 {} / {} U（{} 起算{ahead}）",
+            short(self.lost()),
+            short(risk.total_loss),
+            self.since_text(),
+        )
+    }
+    /// `line` below another one, empty while the limit is off. A stop shows it too and must
+    /// not fail over it, so what cannot be read is left out.
+    pub fn below(c: &Connection) -> String {
+        let shown = Self::in_force(c).ok().flatten();
+        shown.map_or(String::new(), |(risk, t)| format!("\n{}", t.line(&risk)))
+    }
+    /// Set when `money`, all that can still be lost, is gone before this limit is.
+    pub fn too_high(&self, risk: &Risk, money: Amount) -> Option<String> {
+        let wei = |x: Amount| i128::try_from(x.0).unwrap_or(i128::MAX);
+        // What was gained since it was set can be lost on top.
+        let left = wei(risk.total_loss).saturating_add(self.net_wei);
+        (left > wei(money)).then(|| {
+            format!(
+                "累计亏损上限还能再亏 {} U，比全部资金 {} U（余额、持仓成本和待兑付）还多，起不到保护作用，建议调低",
+                short(Amount(left.unsigned_abs())),
+                short(money)
+            )
+        })
+    }
+    /// What to know before saving `new` over `old`. The change is already in `c`.
+    pub fn notes(c: &Connection, old: &Risk, new: &Risk) -> Result<Vec<String>> {
+        if old.total_loss == new.total_loss {
+            return Ok(vec![]);
+        }
+        let Some(t) = Self::load(c, new)? else {
+            return Ok(vec!["已累计的亏损会清掉，以后再设上时从 0 开始".into()]);
+        };
+        let mut notes = vec![if old.total_loss == ZERO {
+            "累计亏损从保存这一刻起算，之前已经亏的不算在内".to_owned()
+        } else {
+            format!("接着原来的数算：{}", t.line(new))
+        }];
+        if t.stopped {
+            notes.push("剩下的不到 1 U，保存后马上暂停开仓".into());
+        } else if db::flag(c, "pause")? {
+            notes.push(format!(
+                "现在是暂停开仓状态，改上限不会恢复开仓，要另外执行 {}",
+                crate::check::resume_command(db::flag(c, "live")?)
+            ));
+        }
+        Ok(notes)
+    }
+    /// Adds a booked result. Without the limit there is nothing to count.
+    pub fn book(c: &Connection, cost: Amount, credit: Amount) -> Result<()> {
+        let Some((_, mut t)) = Self::in_force(c)? else {
+            return Ok(());
+        };
+        let wei = |a: Amount| i128::try_from(a.0).unwrap_or(i128::MAX);
+        t.net_wei = t
+            .net_wei
+            .saturating_add(wei(credit))
+            .saturating_sub(wei(cost));
+        db::put(c, TOTAL_LOSS, &t)
+    }
+    /// Pauses opening once the limit has no room for any order.
+    pub fn check(c: &Connection) -> Result<()> {
+        match Self::in_force(c)? {
+            Some((risk, t)) if t.room(&risk, ZERO)? < LEAST_ROOM => t.stop(c, &risk, None),
+            _ => Ok(()),
+        }
+    }
+    /// This limit refused an order of `cost`. Pauses opening unless a position is open that
+    /// can still make room by winning. Going on with only the smaller orders would no longer
+    /// be the strategy that was set up. No order is unanswered here: the engine waits for it
+    /// before it looks at the limits.
+    pub fn refused(c: &Connection, risk: &Risk, portfolio: &Portfolio, cost: Amount) -> Result<()> {
+        let open = |p: &Position| p.qty >= MIN_SHARES;
+        if portfolio.positions.values().any(open) {
+            return Ok(());
+        }
+        match Self::load(c, risk)? {
+            Some(t) => t.stop(c, risk, Some(cost)),
+            None => Ok(()),
+        }
+    }
+    fn stop(mut self, c: &Connection, risk: &Risk, order: Option<Amount>) -> Result<()> {
+        self.stopped = true;
+        db::put(c, TOTAL_LOSS, &self)?;
+        let left = match order {
+            Some(cost) => format!("，剩下的不够开这一单（{} U）", short(cost)),
+            None => String::new(),
+        };
+        db::pause(
+            c,
+            "total-loss",
+            &format!(
+                "累计亏损 {} U，上限 {} U{left}\n\n从 {} 起算，赢的已抵扣。已自动暂停开仓，已有持仓照常跟卖\n要继续：执行 {}，从 0 重新累计；或先在控制台调高累计亏损上限再执行，接着原来的数算",
+                short(self.lost()),
+                short(risk.total_loss),
+                self.since_text(),
+                crate::check::resume_command(db::flag(c, "live")?),
+            ),
+        )
+    }
+    /// A person resumes. If this limit had paused opening, it counts from 0 again.
+    pub fn resumed(c: &Connection, time: i64) -> Result<()> {
+        let Some(old) = db::get::<Self>(c, TOTAL_LOSS)?.filter(|t| t.stopped) else {
+            return Ok(());
+        };
+        let new = Self::starting(time);
+        db::audit(c, "total_loss", json!({"from": old, "to": new}))?;
+        db::put(c, TOTAL_LOSS, &new)
+    }
+    /// Another number for the limit goes on with what was counted. Turned on it counts from
+    /// `time`, turned off it forgets.
+    fn limit_changed(c: &Connection, old: &Risk, new: &Risk, time: i64) -> Result<()> {
+        if old.total_loss == new.total_loss {
+            return Ok(());
+        }
+        if new.total_loss == ZERO {
+            c.prepare_cached("DELETE FROM kv WHERE key=?")?
+                .execute([TOTAL_LOSS])?;
+            return Ok(());
+        }
+        let mut t = db::get(c, TOTAL_LOSS)?.unwrap_or_else(|| Self::starting(time));
+        t.stopped = false;
+        db::put(c, TOTAL_LOSS, &t)
+    }
+}
+
 /// A change the limits do not allow. The text is meant for the person who asked.
 #[derive(Debug)]
 pub struct Refused(pub String);
@@ -721,6 +915,7 @@ impl Risk {
             max_market: cfg.max_market,
             max_markets: cfg.max_markets,
             loss: cfg.loss,
+            total_loss: ZERO,
             instant_follow: false,
             trigger: None,
             window_ms: None,
@@ -1252,21 +1447,16 @@ impl Risk {
                 .to_owned(),
             );
         }
-        let over_most = if live {
-            [self.fixed, self.max_order, self.max_market, self.loss]
-                .iter()
-                .any(|a| *a > most)
-        } else {
-            [
-                self.capital,
-                self.fixed,
-                self.max_order,
-                self.max_market,
-                self.loss,
-            ]
-            .iter()
-            .any(|a| *a > most)
-        };
+        let over_most = [
+            self.fixed,
+            self.max_order,
+            self.max_market,
+            self.loss,
+            self.total_loss,
+        ]
+        .iter()
+        .any(|a| *a > most)
+            || (!live && self.capital > most);
         if over_most || self.max_markets > MOST_MARKETS {
             p.push(format!(
                 "金额最多 {MOST} U，同时持仓市场最多 {MOST_MARKETS} 个"
@@ -1295,16 +1485,15 @@ impl Risk {
             } else {
                 format!("每单金额 {top} U")
             };
-            let caps: &[(&str, Amount)] = if live {
-                &[("每期累计买入", self.max_market), ("亏损上限", self.loss)]
-            } else {
-                &[
-                    ("每期累计买入", self.max_market),
-                    ("亏损上限", self.loss),
-                    ("策略本金", self.capital),
-                ]
-            };
-            for &(name, cap) in caps {
+            let mut caps = vec![
+                ("每期累计买入", self.max_market),
+                ("亏损上限", self.loss),
+                ("累计亏损上限", self.total_loss),
+            ];
+            if !live {
+                caps.push(("策略本金", self.capital));
+            }
+            for (name, cap) in caps {
                 if cap > ZERO && top > cap {
                     p.push(format!("{what} 超过{name} {cap} U，这样的一单开不出来"));
                 }
@@ -1449,6 +1638,7 @@ impl Risk {
             || new.max_market > self.max_market
             || new.max_markets > self.max_markets
             || new.loss > self.loss
+            || weaker_cap(self.total_loss, new.total_loss)
             || (new.ratio > ZERO) != (self.ratio > ZERO)
             || new.ratio > self.ratio
             || new.sizing_mode != self.sizing_mode
@@ -1546,6 +1736,25 @@ impl Risk {
             ));
         }
         amount(&mut lines, "亏损上限", self.loss, new.loss);
+        if self.total_loss != new.total_loss {
+            let show = |v: Amount| {
+                if v == ZERO {
+                    "关闭".to_owned()
+                } else {
+                    format!("{v} U")
+                }
+            };
+            lines.push(format!(
+                "累计亏损上限：{} → {}{}",
+                show(self.total_loss),
+                show(new.total_loss),
+                if self.total_loss == ZERO {
+                    "（从现在起累计）"
+                } else {
+                    ""
+                }
+            ));
+        }
         if self.instant_follow != new.instant_follow {
             let threshold_desc = match cfg {
                 Some(cfg) => format!(
@@ -2066,6 +2275,7 @@ pub fn next_start(c: &Connection, cfg: &Config) -> Result<Risk> {
         Risk {
             // Preserve console streak protections & execution helpers which have no config-file counterpart.
             instant_follow: current.instant_follow,
+            total_loss: current.total_loss,
             max_loss_streak: current.max_loss_streak,
             wallet_loss_streak: current.wallet_loss_streak,
             wallet_cooldown_mins: current.wallet_cooldown_mins,
@@ -2353,11 +2563,14 @@ fn change_by(
         CHANGED,
         time,
         &format!(
-            "{by_label}，下一笔决策起生效\n{}\n{}",
+            "{by_label}，下一笔决策起生效\n{}\n{}{}",
             lines.join("\n"),
-            Portfolio::load(c, cfg, time)?.summary()
+            Portfolio::load(c, cfg, time)?.summary(),
+            TotalLoss::below(c)
         ),
     )?;
+    // Another number can leave no room for anything.
+    TotalLoss::check(c)?;
     Ok(lines)
 }
 
@@ -3149,6 +3362,7 @@ fn put_in_force(c: &Connection, cfg: &Config, new: &Risk, time: i64) -> Result<V
         p.cash = cash;
         p.save(c)?;
     }
+    TotalLoss::limit_changed(c, &old, new, time)?;
     db::put(c, CAPITAL, &new.capital)?;
     db::put(c, IN_FORCE, new)?;
     if !lines.is_empty() {

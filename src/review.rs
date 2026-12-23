@@ -13,7 +13,7 @@ use crate::{
     config::{Config, Watchlist},
     db,
     monitor::Graph,
-    orders::Intent,
+    orders::{Intent, TOTAL_LOSS_SPENT},
     protocol::{Direction, MIN_SHARES, Side},
     units::{Amount, ONE, ZERO, beijing_day, bjt, clean, clip},
 };
@@ -876,6 +876,7 @@ fn short_skip_reason(raw: &str, cfg: &Config) -> String {
         "单场累计已满" => "单场累计已满".into(),
         "同时持仓已满" => "同时持仓已满".into(),
         "当日亏损额度不足" => "当日亏损额度不足".into(),
+        TOTAL_LOSS_SPENT => TOTAL_LOSS_SPENT.into(),
         "下单金额为 0" => "下单金额为 0".into(),
         "钱包连亏冷却中" => "连亏冷却中".into(),
         "单钱包日亏损已满" => "单钱包日亏损已满".into(),
@@ -1647,6 +1648,21 @@ fn now_lines(c: &Connection, cfg: &Config, t: i64) -> Result<Vec<String>> {
             short(room),
             short(b)
         ));
+    }
+    // Once the total loss limit has paused opening, the pause above names it.
+    let risk = crate::risk::Risk::load(c, cfg)?;
+    if let Some(t) = crate::risk::TotalLoss::load(c, &risk)?.filter(|t| !t.stopped)
+        && let left = t.room(&risk, basis)?
+        && budget.map_or(left == ZERO, |b| b > left)
+    {
+        lines.push(match budget {
+            Some(b) => format!(
+                "累计亏损额度只剩 {} U，不够一单 {} U",
+                short(left),
+                short(b)
+            ),
+            None => "累计亏损额度已用完".to_owned(),
+        });
     }
     let open_markets: std::collections::HashSet<&str> = open
         .iter()
@@ -3840,6 +3856,7 @@ fn is_risk_cause(code: &str, raw_reason: &str) -> bool {
                     | "MAX_MARKET_CAP"
                     | "MAX_MARKETS_CAP"
                     | "DAILY_LOSS_CAP"
+                    | "TOTAL_LOSS_CAP"
                     | "ZERO_BUDGET"
                     | "WALLET_MARKET_CAP"
                     | "WALLET_DAILY_CAP"
@@ -3862,6 +3879,7 @@ fn is_risk_cause(code: &str, raw_reason: &str) -> bool {
             | "单场累计已满"
             | "同时持仓已满"
             | "当日亏损额度不足"
+            | TOTAL_LOSS_SPENT
             | "单钱包日亏损已满"
             | "单钱包单场累计已满"
             | "跟单金额为 0"

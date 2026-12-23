@@ -246,23 +246,38 @@ impl TestRun {
         })
     }
     fn plan(&self, limit: Amount) -> Result<Option<String>> {
+        self.buy(0, limit)
+    }
+    /// The account's buy number `n`, from 0, as a wave of its own. Our order for it has all
+    /// it needs.
+    fn buy(&self, n: u64, limit: Amount) -> Result<Option<String>> {
         let mut c = db::open(&self.path)?;
-        let m = market()?;
+        let listed = self.net.cache.try_read()?.markets.get("77").cloned();
+        let mut m = listed.map_or_else(market, Ok)?;
+        m.valid_until = m.end;
         let t = now();
+        let mut tag = String::new();
+        if n > 0 {
+            tag = format!(":{n}");
+            c.execute("DELETE FROM kv WHERE key LIKE 'win:%'", [])?;
+            for flag in ["funds_ready", "wallet_ready"] {
+                db::put(&c, flag, &true)?;
+            }
+        }
         let f = Fill {
-            id: "own:test".into(),
+            id: format!("own:test{tag}"),
             wallet: self.net.watch.accounts[0].address.clone(),
             side: Side::Buy,
             qty: amount("1000"),
             market: m.id.clone(),
             block: 45,
-            index: 3,
+            index: 3 + n,
             time: t,
             fee: ZERO,
             fee_in_cash: false,
             taker: true,
-            tx: keccak("trade"),
-            hash: keccak("source"),
+            tx: keccak(format!("trade{tag}")),
+            hash: keccak(format!("source{tag}")),
             dir: Direction::U,
             cash: amount("500"),
         };
@@ -644,7 +659,7 @@ async fn changes_after_reservation_abort_before_post_and_repeat_dispatch_is_iner
         } else {
             assert_eq!(status, Status::Cancelled);
             assert_eq!(t.calls.submits.load(SeqCst), 0);
-            assert!(db::flag(&c, "pause")?);
+            assert_eq!(db::flag(&c, "pause")?, reason == "emergency", "{reason}");
         }
     }
     Ok(())
@@ -667,9 +682,7 @@ async fn a_book_stamped_up_to_a_second_ahead_still_passes_the_check_before_signi
         assert_eq!(t.calls.submits.load(SeqCst), sent, "{ahead} ms");
         let c = db::open(&t.path)?;
         let status = Intent::by_hash(&c, &h)?.unwrap().status;
-        let refused = sent == 0;
-        assert_eq!(status == Status::Cancelled, refused, "{ahead} ms");
-        assert_eq!(db::flag(&c, "pause")?, refused, "{ahead} ms");
+        assert_eq!(status == Status::Cancelled, sent == 0, "{ahead} ms");
     }
     Ok(())
 }
@@ -880,28 +893,257 @@ async fn compressed_authenticated_wallet_updates_only_wake_reconciliation() -> R
     Ok(())
 }
 
+/// The alerts of one kind, the oldest first.
+fn told(c: &Connection, kind: &str) -> Result<Vec<String>> {
+    let mut q = c.prepare("SELECT body FROM alerts WHERE kind=? ORDER BY rowid")?;
+    let rows = q.query_map([kind], |r| r.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+const RESULT: &str = "本人订单核对";
+const PAUSED: &str = "暂停新开仓";
+
+/// A buy that never left cost nothing, whatever stopped it. It is over, one message says
+/// why, and the next buy goes out. It used to pause opening until a person came.
 #[tokio::test]
-async fn an_order_that_never_left_is_voided_instead_of_blocking_all_trading() -> Result<()> {
+async fn a_buy_that_never_left_is_told_and_opening_goes_on() -> Result<()> {
+    async fn case((fault, why): (&str, &str)) -> Result<()> {
+        let t = TestRun::init(false).await?;
+        let c = db::open(&t.path)?;
+        let h = t.plan(amount("50"))?.context("no order")?;
+        // Stopped when the loop takes the order, before its last checks.
+        let early = matches!(fault, "wallet check" | "restart");
+        match fault {
+            "wallet check" => db::put(&c, "funds_ready", &false)?,
+            "restart" => {
+                let k = format!("job:{h}");
+                let mut sub = db::get::<Submission>(&c, &k)?.unwrap();
+                sub.expires = 0;
+                db::put(&c, &k, &sub)?;
+            }
+            "book" => t.net.cache.write().await.books.clear(),
+            "terms" => {
+                let mut cache = t.net.cache.write().await;
+                cache.markets.get_mut("77").unwrap().valid_until = now() - 1;
+            }
+            "login" => t.x.api.back_off_until(now() + 60_000),
+            "rate limit" => {
+                t.x.api.jwt().await?;
+                t.x.api.back_off_until(now() + 60_000);
+            }
+            status => t.calls.refuse.store(status.parse()?, SeqCst),
+        }
+        let health = "health:本人订单检查";
+        let over = async {
+            loop {
+                let i = Intent::by_hash(&c, &h)?.unwrap();
+                if !i.status.open() && (early || db::get::<bool>(&c, health)?.is_some()) {
+                    return Ok::<_, anyhow::Error>(i);
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let i = tokio::select! {
+            r = t.x.orders(&t.net) => { r?; bail!("the order loop ended") },
+            i = tokio::time::timeout(Duration::from_secs(5), over) => i??,
+        };
+        assert_eq!((i.status, i.filled.qty), (Status::Cancelled, ZERO));
+        assert!(!orders::intent_submitted_to_venue(&i));
+        let text = told(&c, RESULT)?;
+        assert_eq!(text.len(), 1, "{text:?}");
+        let end = format!(
+            " · 买涨 · 未买上，{why}\n没有花钱，也没有暂停开仓（连续第 1 笔，满 3 笔才暂停）"
+        );
+        assert!(text[0].ends_with(&end), "{text:?}");
+        assert!(!db::flag(&c, "pause")? && told(&c, PAUSED)?.is_empty());
+        // The order is over, so no check of an order fails any more.
+        assert_ne!(db::get::<bool>(&c, health)?, Some(false));
+        assert_eq!(db::get::<String>(&c, "why:本人订单检查")?, None);
+        assert_eq!(t.calls.submits.load(SeqCst), 0);
+
+        // The fault is over. The next buy goes out, and only that one.
+        t.calls.refuse.store(0, SeqCst);
+        t.x.api.back_off_until(0);
+        let next = t.buy(1, amount("50"))?.context("no second order")?;
+        t.x.dispatch(&t.net, &t.take()?.unwrap()).await?;
+        t.x.poll(&t.net, &t.take()?.unwrap()).await?;
+        assert_eq!(Intent::by_hash(&c, &next)?.unwrap().status, Status::Filled);
+        assert_eq!(t.calls.submits.load(SeqCst), 1);
+        assert!(t.take()?.is_none());
+        assert!(!db::flag(&c, "pause")? && told(&c, PAUSED)?.is_empty());
+        Ok(())
+    }
+    let faults = [
+        ("wallet check", "保护状态变化或信号已过期，提交前已作废"),
+        ("restart", "保护状态变化或信号已过期，提交前已作废"),
+        ("book", "签名前保护检查未通过，未提交订单"),
+        ("terms", "签名前保护检查未通过，未提交订单"),
+        ("login", "登录交易所失败（交易接口退避中），未提交订单"),
+        ("rate limit", "订单未发出（交易接口退避中），已作废"),
+        // With what the venue answered.
+        (
+            "400",
+            "订单未发出（交易所拒绝订单参数 [HTTP_400: {\"success\":false}]），已作废",
+        ),
+        (
+            "401",
+            "订单未发出（交易所鉴权被拒 [HTTP_401: {\"success\":false}]），已作废",
+        ),
+        (
+            "429",
+            "订单未发出（交易所触发限频 [HTTP_429: {\"success\":false}]），已作废",
+        ),
+    ];
+    for (fault, r) in faults
+        .iter()
+        .zip(futures_util::future::join_all(faults.map(case)).await)
+    {
+        r.with_context(|| fault.0.to_owned())?;
+    }
+    Ok(())
+}
+
+/// Several buys in a row that never left mean that none gets through. A buy that the venue
+/// took starts the row again, with or without a fill, and so does a person's resume.
+#[tokio::test]
+async fn only_buys_in_a_row_that_never_left_pause_opening() -> Result<()> {
     let t = TestRun::init(false).await?;
-    let h = t.plan(amount("10"))?.unwrap();
-    let j = t.take()?.unwrap();
-    // Logged in, then rate limited: the order is refused before it is sent.
-    t.x.api.jwt().await?;
-    t.x.api.back_off_until(now() + 60_000);
-    assert!(t.x.dispatch(&t.net, &j).await.is_err());
     let c = db::open(&t.path)?;
-    assert_eq!(Intent::by_hash(&c, &h)?.unwrap().status, Status::Cancelled);
-    assert_eq!(t.calls.submits.load(SeqCst), 0);
-    // Nothing is left unknown, so new orders and a local resume are possible again.
-    assert!(!db::pending(&c, None)? && db::flag(&c, "pause")?);
-    let alert: String = c.query_row(
-        "SELECT body FROM alerts WHERE kind='暂停新开仓' ORDER BY rowid DESC LIMIT 1",
-        [],
-        |r| r.get(0),
-    )?;
-    assert!(alert.contains("订单未发出（交易接口退避中）"), "{alert}");
-    assert!(t.take()?.is_none());
+    t.x.api.jwt().await?;
+    // The venue takes an order, and the book has moved away from it.
+    *t.calls.status.lock().unwrap() = "EXPIRED".to_owned();
+    let mut n = 0;
+    let mut row = 0;
+    let mut last = String::new();
+    // Refused, taken, or a resume between two buys.
+    for (step, what) in ["-", "-", "+", "-", "-", "resume", "-", "-", "-"]
+        .into_iter()
+        .enumerate()
+    {
+        if what == "resume" {
+            db::control(&c, db::Control::Resume)?;
+            row = 0;
+            continue;
+        }
+        n += 1;
+        let until = if what == "-" { now() + 60_000 } else { 0 };
+        let h = t.buy(n, amount("50"))?.context("no order")?;
+        t.x.api.back_off_until(until);
+        t.x.dispatch(&t.net, &t.take()?.unwrap()).await?;
+        if what == "+" {
+            t.x.poll(&t.net, &t.take()?.unwrap()).await?;
+            let k = format!("terminal:{h}");
+            let (state, qty, _) = db::get::<(String, Amount, i64)>(&c, &k)?.unwrap();
+            db::put(&c, &k, &(state, qty, now() - 10_000))?;
+            t.x.poll(&t.net, &t.take()?.unwrap()).await?;
+            row = 0;
+        } else {
+            row += 1;
+        }
+        let i = Intent::by_hash(&c, &h)?.unwrap();
+        assert_eq!((i.status, i.filled.qty), (Status::Cancelled, ZERO));
+        assert_eq!(db::flag(&c, "pause")?, row == 3, "step {step}");
+        let newest = told(&c, RESULT)?.pop().unwrap();
+        if row == 3 {
+            // One message, the pause, and not another about the order.
+            assert_eq!(newest, last);
+        } else {
+            assert_eq!(newest.contains("没有花钱"), what == "-", "{newest}");
+            let nth = format!("（连续第 {row} 笔，满 3 笔才暂停）");
+            assert_eq!(newest.ends_with(&nth), what == "-", "{newest}");
+        }
+        last = newest;
+    }
+    assert_eq!(t.calls.submits.load(SeqCst), 1);
+    let why = told(&c, PAUSED)?;
+    assert_eq!(why.len(), 1, "{why:?}");
+    assert!(
+        why[0].contains(
+            "\n连续 3 笔买单没有发出，没有花钱。最近一笔：订单未发出（交易接口退避中），已作废\n市场 77 · 跟随 "
+        ) && why[0].ends_with(" · 买涨"),
+        "{why:?}"
+    );
+    let shown = crate::check::pause_reason(&c, now())?;
+    assert!(shown.contains("订单未发出（交易接口退避中）"), "{shown}");
+
+    // Nothing opens until a person has looked, and then the count starts again.
+    assert!(t.buy(20, amount("50"))?.is_none());
     db::control(&c, db::Control::Resume)?;
+    for n in 21..24 {
+        assert!(!db::flag(&c, "pause")?, "{n}");
+        t.x.api.back_off_until(0);
+        t.buy(n, amount("50"))?.context("no order")?;
+        t.x.api.back_off_until(now() + 60_000);
+        t.x.dispatch(&t.net, &t.take()?.unwrap()).await?;
+    }
+    assert!(db::flag(&c, "pause")?);
+    assert_eq!(told(&c, PAUSED)?.len(), 2);
+    Ok(())
+}
+
+/// What stands between two buys that never left: a sale says nothing about buys, and a
+/// record that cannot be read ends the row but never holds an order up.
+#[tokio::test]
+async fn other_orders_between_unsent_buys_neither_count_nor_block() -> Result<()> {
+    for (between, paused) in [("sale", true), ("unreadable", false)] {
+        let t = TestRun::init(false).await?;
+        let c = db::open(&t.path)?;
+        t.x.api.jwt().await?;
+        for n in 1..4 {
+            let h = t.buy(n, amount("50"))?.context("no order")?;
+            t.x.api.back_off_until(now() + 60_000);
+            t.x.dispatch(&t.net, &t.take()?.unwrap()).await?;
+            t.x.api.back_off_until(0);
+            assert_eq!(Intent::by_hash(&c, &h)?.unwrap().status, Status::Cancelled);
+            assert_eq!(db::flag(&c, "pause")?, paused && n == 3, "{between} {n}");
+            if n == 1 {
+                let mut i = Intent::by_hash(&c, &h)?.unwrap();
+                i.side = Side::Sell;
+                i.status = Status::Filled;
+                (i.terminal_reason, i.cancel_source) = (None, None);
+                assert!(orders::intent_submitted_to_venue(&i));
+                let data = match between {
+                    "sale" => serde_json::to_string(&i)?,
+                    _ => "{}".to_owned(),
+                };
+                c.execute(
+                    "INSERT INTO intents VALUES('other','other','77','FILLED','other',?)",
+                    [data],
+                )?;
+            }
+        }
+        assert_eq!(told(&c, RESULT)?.len(), 3 - usize::from(paused));
+    }
+    Ok(())
+}
+
+/// A person stopped opening while a buy was on its way: the buy is voided over that. It is
+/// their pause, not one of ours, and nothing says that opening goes on.
+#[tokio::test]
+async fn a_buy_voided_by_a_persons_stop_leaves_it_theirs() -> Result<()> {
+    for (stop, action) in [
+        ("pause", db::Control::Pause),
+        ("emergency", db::Control::Emergency),
+    ] {
+        for claimed in [false, true] {
+            let t = TestRun::init(false).await?;
+            let c = db::open(&t.path)?;
+            let h = t.plan(amount("50"))?.context("no order")?;
+            let j = if claimed { t.take()? } else { None };
+            db::control(&c, action)?;
+            match j {
+                Some(j) => t.x.dispatch(&t.net, &j).await?,
+                None => assert!(t.take()?.is_none()),
+            }
+            assert_eq!(Intent::by_hash(&c, &h)?.unwrap().status, Status::Cancelled);
+            assert_eq!(t.calls.submits.load(SeqCst), 0);
+            let text = told(&c, RESULT)?;
+            assert_eq!(text.len(), 1, "{stop} {claimed}: {text:?}");
+            assert!(text[0].ends_with("\n没有花钱"), "{text:?}");
+            assert!(told(&c, PAUSED)?.is_empty() && db::flag(&c, "pause")?);
+            let why = crate::check::pause_reason(&c, now())?;
+            assert!(why.starts_with("手动暂停"), "{stop} {claimed}: {why}");
+        }
+    }
     Ok(())
 }
 
@@ -919,6 +1161,9 @@ async fn an_order_marked_unknown_before_it_was_sent_is_voided_not_stuck() -> Res
     assert_eq!(Intent::by_hash(&c, &h)?.unwrap().status, Status::Cancelled);
     assert!(!db::pending(&c, None)? && db::flag(&c, "pause")?);
     assert_eq!(t.calls.submits.load(SeqCst), 0);
+    // It paused as an order without a known result. What became of it is told as well.
+    assert!(told(&c, RESULT)?[0].ends_with("提交前已作废\n没有花钱"));
+    assert_eq!(told(&c, PAUSED)?.len(), 1);
     Ok(())
 }
 
@@ -1034,7 +1279,7 @@ async fn an_answer_that_never_fits_is_settled_from_the_chain_after_the_expiratio
             assert_eq!(orders::unsettled(&c, &i)?.as_deref(), Some(why));
         }
         // Told at once, with the pause.
-        let paused = format!("risk:{h}");
+        let paused = format!("risk:{h}@0");
         let alert = |id: &str| {
             c.query_row("SELECT body FROM alerts WHERE id=?", [id], |r| {
                 r.get::<_, String>(0)
@@ -2871,12 +3116,15 @@ impl Exit {
     /// Everything a sale needs, as of now: the wallet link, a wallet check that shows our
     /// shares, the market's terms, and bids for `shares` at 0.48.
     async fn ready(&self, shares: &str) -> Result<()> {
+        self.ready_at(shares, now()).await
+    }
+    async fn ready_at(&self, shares: &str, time: i64) -> Result<()> {
         db::put(&self.c, "wallet_ready", &true)?;
-        wallet_check(&self.c, self.holds()?, now())?;
+        wallet_check(&self.c, self.holds()?, time)?;
         let mut cache = self.t.net.cache.write().await;
         let m = cache.markets.get_mut("77").unwrap();
         m.valid_until = m.end;
-        cache.book("77", bids(shares, now()));
+        cache.book("77", bids(shares, time));
         Ok(())
     }
     /// The account sells `qty` of its 1000 shares, and the engine decides on it.
@@ -2930,13 +3178,16 @@ impl Exit {
     }
     /// What a book update does for the exits that wait. Returns the orders made.
     async fn retry(&mut self) -> Result<usize> {
+        self.retry_at(now()).await
+    }
+    async fn retry_at(&mut self, time: i64) -> Result<usize> {
         let (m, b) = {
             let cache = self.t.net.cache.read().await;
             (cache.markets["77"].clone(), cache.books["77"].clone())
         };
         let engine = &self.t.net.engine;
         engine.mark_exits_dirty();
-        let made = db::write(&mut self.c, |c| engine.on_book_update(c, &m, &b, now()))?;
+        let made = db::write(&mut self.c, |c| engine.on_book_update(c, &m, &b, time))?;
         Ok(made.iter().filter(|d| d.intent.is_some()).count())
     }
     fn queue(&self) -> Result<Vec<PendingExit>> {
@@ -3002,6 +3253,7 @@ async fn a_follow_sell_that_never_left_is_made_again_and_sent_once() -> Result<(
             "token refused" => s.t.calls.refuse.store(401, SeqCst),
             _ => unreachable!(),
         }
+        let at = now();
         s.send().await?;
         let order = Intent::by_hash(&s.c, &first)?.unwrap();
         assert_eq!((order.status, order.filled.qty), (Status::Cancelled, ZERO));
@@ -3015,14 +3267,14 @@ async fn a_follow_sell_that_never_left_is_made_again_and_sent_once() -> Result<(
         };
         assert_eq!(queue[0].waiting, waiting);
         let from = queue[0].retry_ms;
-        assert!(from > now() && from >= s.t.x.api.wait_until());
+        assert!(from >= at + 250 && from >= s.t.x.api.wait_until());
         // The decision waits as if that order had never been made.
         assert_eq!(s.decision(1)?, ("等待退出排队".to_owned(), None));
 
         // All is well again, but the pause is not over yet.
         s.t.calls.refuse.store(0, SeqCst);
-        s.ready("50").await?;
-        assert_eq!(s.retry().await?, 0);
+        s.ready_at("50", from - 1).await?;
+        assert_eq!(s.retry_at(from - 1).await?, 0);
         assert!(s.t.take()?.is_none());
         until(from).await;
         s.ready("50").await?;

@@ -415,6 +415,46 @@ async fn stopped_at(
     assert_eq!((g.balances.len(), g.last_snapshot), (56, Some(height)));
     Ok(())
 }
+/// A trade event this version cannot read pauses opening. The pause is told each time, also
+/// when the same thing has happened before.
+#[tokio::test]
+async fn every_pause_over_an_unknown_trade_event_is_told() -> Result<()> {
+    let (mut cfg, w) = settings()?;
+    cfg.max_block_range = 100;
+    let account = w.accounts[0].address.clone();
+    // One word more than the event has now.
+    let odd = |n: u64| {
+        json!({"blockNumber":format!("0x{n:x}"),"blockHash":keccak(n.to_string()),"logIndex":"0x1",
+            "transactionHash":keccak(format!("odd{n}")),"address":EXCHANGES[0],
+            "topics":[*FILLED,keccak(format!("order{n}")),topic_address(&account),topic_address(EXCHANGES[0])],
+            "data":format!("0x{}", "0".repeat(64 * 6))})
+    };
+    let rows = [1_050, 1_150, 1_250].map(odd).to_vec();
+    let tip = Arc::new(AtomicU64::new(1_003));
+    let mock = pruned_node(tip.clone(), 100_000, now() - 3_600_000, rows).await?;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("test.sqlite");
+    let clients = ReadClients::local(mock.url.clone(), local_ws().await?.1)?;
+    let net = Network::new(&path, cfg, w.clone(), clients, vec![])?;
+    let c = db::open(&path)?;
+    stopped_at(&net, &c, &w, 1_000).await?;
+    let told = "SELECT count(*) FROM alerts WHERE kind='暂停新开仓' AND body LIKE '%未知成交事件%'";
+    for (tip_at, resume, n) in [(1_103, false, 1), (1_203, true, 2), (1_303, false, 2)] {
+        if resume {
+            db::control(&c, db::Control::Resume)?;
+        }
+        tip.store(tip_at, SeqCst);
+        assert!(!net.sync_once(100).await?);
+        assert_eq!(db::get::<Head>(&c, "head")?.unwrap().height, tip_at - 3);
+        assert!(db::flag(&c, "pause")?);
+        assert_eq!(
+            c.query_row(told, [], |r| r.get::<_, i64>(0))?,
+            n,
+            "{tip_at}"
+        );
+    }
+    Ok(())
+}
 #[tokio::test]
 async fn a_long_catch_up_never_asks_for_state_the_nodes_no_longer_have() -> Result<()> {
     let (mut cfg, w) = settings()?;

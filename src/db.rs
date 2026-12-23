@@ -310,6 +310,24 @@ fn invalidate_pending_on_control(db: &Connection, reason: &str, time: i64) -> Re
     Ok(())
 }
 
+/// What a person's last resume leaves behind. They have looked at everything from before
+/// it: a reason to pause that comes back is news again, and orders from before it no
+/// longer count as failures in a row.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Resumed {
+    /// The `control_epoch` it started. No other resume has the same.
+    pub epoch: u64,
+    /// The newest order made before it, as a row of `intents`.
+    pub order: i64,
+}
+const RESUMED_KEY: &str = "resumed";
+pub fn resumed(db: &Connection) -> Result<Resumed> {
+    Ok(get(db, RESUMED_KEY)?.unwrap_or_default())
+}
+
+/// Pauses opening and says why. The same `id` is told once until a person resumes, and
+/// again when it pauses after that.
 pub fn pause(db: &Connection, id: &str, message: &str) -> Result<()> {
     let t = now();
     put(db, "pause", &true)?;
@@ -317,7 +335,8 @@ pub fn pause(db: &Connection, id: &str, message: &str) -> Result<()> {
     // and bump `control_epoch`, while leaving diagnostic `pending_gaps` inspectable until
     // `Control::Resume` clears all pre-pause gaps before reopening.
     invalidate_waits_on_pause(db)?;
-    emit(db, &format!("risk:{id}"), "暂停新开仓", t, message)?;
+    let since = resumed(db)?.epoch;
+    emit(db, &format!("risk:{id}@{since}"), "暂停新开仓", t, message)?;
     Ok(())
 }
 pub fn lock(db: &Connection, id: &str, why: &str) -> Result<()> {
@@ -373,6 +392,11 @@ pub fn control(db: &Connection, action: Control) -> Result<()> {
         Control::Resume => "恢复开仓，清理停机前旧待补漏单",
     };
     invalidate_pending_on_control(db, why, now())?;
+    if action == Control::Resume {
+        let order = db.query_row("SELECT ifnull(max(rowid),0) FROM intents", [], |r| r.get(0))?;
+        let epoch = control_epoch(db)?;
+        put(db, RESUMED_KEY, &Resumed { epoch, order })?;
+    }
     audit(db, "control", action)
 }
 /// The status list is spelled exactly like the partial index `unresolved`. SQLite
@@ -1477,6 +1501,79 @@ pub fn compact_without_books(path: &Path, keep_books_hours: u32, time: i64) -> R
 mod tests {
     use super::*;
     use tokio::time::timeout;
+
+    /// Some reasons to pause always have the same id. Opening stops each time, so a person
+    /// hears of it each time, but only once while it stays paused.
+    #[test]
+    fn a_reason_to_pause_that_comes_back_after_a_resume_is_told_again() -> Result<()> {
+        let c = memory()?;
+        let told = || -> Result<i64> {
+            let n = "SELECT count(*) FROM alerts WHERE kind='暂停新开仓'";
+            Ok(c.query_row(n, [], |r| r.get(0))?)
+        };
+        let unknown = || pause(&c, "event-version", "未知成交事件，暂停新开仓");
+        // An older version told it under the plain id, once and for all.
+        emit(&c, "risk:event-version", "暂停新开仓", 1, "未知成交事件")?;
+        for n in 2..5 {
+            for _ in 0..3 {
+                unknown()?;
+                assert!(flag(&c, "pause")?);
+                assert_eq!(told()?, n);
+            }
+            control(&c, Control::Resume)?;
+            assert!(!flag(&c, "pause")? && told()? == n);
+        }
+        // Another reason is news at any time.
+        unknown()?;
+        pause(&c, "decode", "成交无法安全解析，等待核对")?;
+        assert_eq!(told()?, 6);
+        // Whoever paused last is the one the status names, also when the reason is not new.
+        control(&c, Control::Resume)?;
+        control(&c, Control::Pause)?;
+        let why = || crate::check::pause_reason(&c, now());
+        assert!(why()?.starts_with("手动暂停"), "{}", why()?);
+        control(&c, Control::Resume)?;
+        // `pause_reason` compares times.
+        std::thread::sleep(Duration::from_millis(2));
+        unknown()?;
+        assert!(why()?.starts_with("未知成交事件"), "{}", why()?);
+        // A person had paused already. A new reason still has to reach them.
+        control(&c, Control::Resume)?;
+        control(&c, Control::Pause)?;
+        unknown()?;
+        unknown()?;
+        assert_eq!(told()?, 8);
+        Ok(())
+    }
+
+    /// A resume remembers the newest order. A stop leaves that as it is, and so does a
+    /// resume that is refused.
+    #[test]
+    fn a_resume_marks_what_came_before_it() -> Result<()> {
+        let c = memory()?;
+        let order = |n: i64, status: &str| {
+            c.execute(
+                "INSERT INTO intents VALUES(?1,?1,?2,?3,'s','{}')",
+                params![format!("o{n}"), n, status],
+            )
+        };
+        assert_eq!(resumed(&c)?, Resumed::default());
+        order(1, "CANCELLED")?;
+        control(&c, Control::Pause)?;
+        control(&c, Control::Emergency)?;
+        assert_eq!(resumed(&c)?, Resumed::default());
+        control(&c, Control::Resume)?;
+        let first = resumed(&c)?;
+        assert_eq!((first.epoch, first.order), (control_epoch(&c)?, 1));
+        order(2, "PENDING")?;
+        assert!(control(&c, Control::Resume).is_err());
+        assert_eq!(resumed(&c)?, first);
+        c.execute("UPDATE intents SET status='CANCELLED'", [])?;
+        control(&c, Control::Resume)?;
+        let second = resumed(&c)?;
+        assert!(second.epoch > first.epoch && second.order == 2);
+        Ok(())
+    }
 
     /// The list of recent markets answers exactly like a read of every market's row, for
     /// any order of stores, moved ends, a clock that steps back, and rows stored before it.

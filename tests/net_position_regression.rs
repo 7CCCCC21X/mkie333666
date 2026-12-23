@@ -33,7 +33,7 @@ use predict_cluster::{
     check,
     config::{Account, Config, Watchlist, read_json},
     db::{self, EXEC_LEASE_TTL_MS},
-    engine::{self, Engine, Observation},
+    engine::{self, Engine, Observation, QUEUED_EXIT_TTL_MS},
     follow,
     monitor::{Candidate, Graph},
     net_pos::{
@@ -1757,7 +1757,8 @@ fn group_c_proportional_sell_never_reverse_buy_and_exit_gaps() -> Result<()> {
         assert_eq!(our_qty(&c, &cfg, &m.id, &w1, t + 5_000)?, a("45"));
     }
 
-    // C50: Partial-fill sell shortfall pauses opening and updates `NetTrackState.last_our_qty` + `ExitGap`.
+    // C50: Partial-fill sell shortfall updates `NetTrackState.last_our_qty`, waits its time for better bids,
+    // and then pauses opening with an `ExitGap`.
     {
         let mut c = db::memory()?;
         setup_net_risk(&c, &cfg, a("0.05"))?;
@@ -1773,7 +1774,7 @@ fn group_c_proportional_sell_never_reverse_buy_and_exit_gaps() -> Result<()> {
             .reason,
             "BUY"
         );
-        // Shallow bid book has only 10 shares when we want to sell 25 -> PartialCancelled!
+        // Shallow bid book has only 10 shares when we want to sell 25 -> 15 are left over!
         let thin_bid = book_with(t + 5_000, &[("0.50", "1000")], &[("0.49", "10")]);
         let d_ps = obs(
             &e,
@@ -1794,9 +1795,18 @@ fn group_c_proportional_sell_never_reverse_buy_and_exit_gaps() -> Result<()> {
         )?;
         assert_eq!(d_ps.reason, "SELL");
         assert_eq!(our_qty(&c, &cfg, &m.id, &w1, t + 5_000)?, a("40"));
-        assert!(db::flag(&c, "pause")?);
         let st = NetTrackState::load(&c, &m.id, &w1, Direction::U)?.unwrap();
         assert_eq!(st.last_our_qty, a("40"));
+        assert!(
+            !db::flag(&c, "pause")?,
+            "the other 15 are still being tried"
+        );
+        let over = t + 5_000 + QUEUED_EXIT_TTL_MS + 1;
+        assert_eq!(db::write(&mut c, |tx| e.expire_pending_exits(tx, over))?, 1);
+        assert!(db::flag(&c, "pause")?);
+        let gap: predict_cluster::engine::ExitGap =
+            db::get(&c, &format!("exit_gap:{}", m.id))?.expect("exit_gap saved");
+        assert_eq!((gap.actual_qty, gap.gap_qty), (a("40"), a("15")));
     }
 
     Ok(())

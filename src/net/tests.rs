@@ -2562,6 +2562,22 @@ fn bought(m: &Market, owner: &str, index: u64, block: u64) -> Result<Value> {
         "data":format!("0x{:064x}{up:064x}{:064x}{:064x}{:064x}",0,amount("500").0,amount("1000").0,0)
     }))
 }
+/// The same account sells these shares again, for the same price.
+fn sold(m: &Market, owner: &str, index: u64, block: u64) -> Result<Value> {
+    let mut row = bought(m, owner, index, block)?;
+    let data = row["data"].as_str().context("data")?.to_owned();
+    let word = |n: usize| &data[2 + n * 64..2 + (n + 1) * 64];
+    // The two assets change places, and so do their amounts.
+    row["data"] = json!(format!(
+        "0x{}{}{}{}{}",
+        word(1),
+        word(0),
+        word(3),
+        word(2),
+        word(4)
+    ));
+    Ok(row)
+}
 /// The reason, arrival and header time of the decision on fill `index`.
 fn decided_with(c: &rusqlite::Connection, index: u64) -> rusqlite::Result<(String, i64, i64)> {
     c.query_row(
@@ -2611,6 +2627,70 @@ async fn a_fill_whose_header_was_pushed_first_asks_no_https_node() -> Result<()>
     // The header was in hand when the fill came: no wait, and no HTTPS ask at all.
     assert_eq!(header, observed);
     assert_eq!(asked.load(SeqCst), 0);
+    Ok(())
+}
+
+/// One bad answer of an HTTPS node marks the node list as faulty until the next good one. A
+/// sale that comes in between waits for that. Shares of the trader that have not been
+/// checked on chain for too long are another matter: what to sell is not certain then.
+#[tokio::test]
+async fn a_sale_waits_out_a_node_fault_but_not_an_unchecked_holding() -> Result<()> {
+    for node_fault in [true, false] {
+        let (mut cfg, w) = settings()?;
+        cfg.expiry = 30_000;
+        cfg.book_age = 30_000;
+        let m = market()?;
+        let t = now();
+        let owner = w.accounts[0].address.clone();
+        let (buy, sale) = (bought(&m, &owner, 1, 11)?, sold(&m, &owner, 2, 11)?);
+        let mock = Mock::start(move |_, v| {
+            if v["method"] == "eth_getBlockByNumber" {
+                let n = hex_height(v["params"][0].as_str().unwrap()).unwrap();
+                return rpc(block(n, t));
+            }
+            chain_reads(v)
+        })
+        .await?;
+        let (listener, ws) = local_ws().await?;
+        let (net, c, tmp) = session_network(cfg, w, &m, mock.url.clone(), ws, t).await?;
+        let path = tmp.path().join("test.sqlite");
+        let srv = tokio::spawn(async move {
+            let mut s = upgrade(&listener, false).await?;
+            subscribed(&mut s).await?;
+            push(&mut s, "sub5", &block(11, t)).await?;
+            push(&mut s, "sub2", &buy).await?;
+            let db = db::open(&path)?;
+            while decided_with(&db, 1).is_err() {
+                sleep(Duration::from_millis(10)).await;
+            }
+            if node_fault {
+                db::put(&db, "health:BSC RPC", &false)?;
+            } else {
+                db::put(&db, &format!("verified:77:{owner}"), &(t - 3_600_000))?;
+            }
+            push(&mut s, "sub2", &sale).await?;
+            sleep(Duration::from_millis(400)).await;
+            Ok::<_, anyhow::Error>(())
+        });
+        let ended = timeout(Duration::from_secs(8), net.chain_session(0)).await?;
+        srv.await??;
+        assert!(ended.is_err());
+        assert_eq!(decided_with(&c, 1)?.0, "BUY");
+        let queue = crate::engine::load_pending_exits(&c)?;
+        let (reason, history): (String, bool) = c.query_row(
+            "SELECT reason,history FROM decisions WHERE side='SELL'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if node_fault {
+            assert_eq!((reason.as_str(), history), ("等待退出排队", false));
+            assert!(queue.len() == 1 && queue[0].detail == "RPC节点异常");
+        } else {
+            assert_eq!((reason.as_str(), history), ("历史补账", true));
+            assert!(queue.is_empty());
+        }
+        assert_eq!(db::flag(&c, "pause")?, !node_fault);
+    }
     Ok(())
 }
 

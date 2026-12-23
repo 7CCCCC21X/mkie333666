@@ -440,6 +440,13 @@ fn a02_a11_same_leader_sell_merge_and_queue_saturation_fail_closed() -> Result<(
             queued_ms: t + 700,
             attempts: 0,
             deferred_for_pending_buy: false,
+            ours: None,
+            retry_ms: 0,
+            waiting: engine::ExitWait::Order,
+            detail: String::new(),
+            sources: false,
+            rest: false,
+            book_from: 0,
         });
     }
     db::put(&c, "pending_exits", &fake_queue)?;
@@ -1969,6 +1976,13 @@ fn queued_exit_survives_live_confirmation_window_past_3s_expiry() -> Result<()> 
                 queued_ms: t + 400,
                 attempts: 0,
                 deferred_for_pending_buy: false,
+                ours: None,
+                retry_ms: 0,
+                waiting: engine::ExitWait::Order,
+                detail: String::new(),
+                sources: false,
+                rest: false,
+                book_from: 0,
             }],
         )?;
         Ok(())

@@ -1,7 +1,7 @@
 //! All HTTP calls terminate on loopback. No mainnet SDK provider, wallets or user tokens.
 use super::*;
 use crate::{
-    engine::{Engine, Observation},
+    engine::{Engine, ExitWait, Observation, PendingExit, load_pending_exits},
     net::{
         exchange::{State, signing::Signer, venue::Venue},
         http::ReadClients,
@@ -53,6 +53,10 @@ struct Calls {
     winning: Mutex<std::collections::BTreeMap<String, Option<Amount>>>,
     /// Reads of one token's share balance so far.
     share_reads: AtomicUsize,
+    /// The HTTP status every new order is refused with. 0 takes them.
+    refuse: AtomicUsize,
+    /// New orders arrive at the venue, but its answer never does.
+    lost: AtomicBool,
 }
 async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
     Mock::start(move|line,b|{
@@ -68,6 +72,8 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
             "/v1/orders?status=OPEN&first=1"=>ok(if calls.open.load(SeqCst) { json!([{"id":"manual"}]) } else { json!([]) }),
             "/v1/orders"=>{
                 assert!(b["data"]["isFillOrKill"]==true && b["data"]["selfTradePrevention"]=="CANCEL_TAKER");
+                let refused=calls.refuse.load(SeqCst);
+                if refused!=0{return(refused as u16,json!({"success":false}))}
                 calls.submits.fetch_add(1,SeqCst);
                 *calls.slippage.lock().unwrap()=b["data"]["slippageBps"].clone();
                 let mut order=b["data"]["order"].clone();
@@ -79,7 +85,7 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
                     placed["removalLockedUntil"]=json!(chrono::DateTime::from_timestamp_millis(now()+locked).unwrap()
                         .to_rfc3339_opts(chrono::SecondsFormat::Millis,true));
                 }
-                if timeout{(408,json!({}))}else{ok(placed)}
+                if timeout||calls.lost.load(SeqCst){(408,json!({}))}else{ok(placed)}
             },
             "/v1/orders/remove-by-hash"=>{
                 let hash = calls.order.lock().unwrap()["hash"].clone();
@@ -1563,6 +1569,7 @@ async fn claim_all_prioritizes_unsent_protective_sell_ahead_of_stale_unknown_ord
         requote: None,
         lease_id: None,
         target_qty_at_reserve: None,
+        exit: None,
     };
     c.execute(
         "INSERT INTO intents VALUES(?,?,?,?,?,?)",
@@ -1820,6 +1827,7 @@ async fn predict_v2_malformed_evidence_log_errors_without_advancing_checkpoint()
             requote: None,
             lease_id: None,
             target_qty_at_reserve: None,
+            exit: None,
         },
         send: false,
     };
@@ -2108,6 +2116,7 @@ async fn bug10_independent_sell_funds_check_requires_combined_subposition_balanc
         requote: None,
         lease_id: None,
         target_qty_at_reserve: None,
+        exit: None,
     };
     // Second-pass Finding 3: When a confirmed fill exists at a newer block (`proof_height > state.height`),
     // `funds_ok_for` MUST still return `false` (wait for fresher snapshot) WITHOUT locking the market.
@@ -2683,6 +2692,13 @@ async fn a_sale_ahead_of_the_wallet_check(
             queued_ms: at,
             attempts: 0,
             deferred_for_pending_buy: false,
+            ours: None,
+            retry_ms: 0,
+            waiting: crate::engine::ExitWait::Order,
+            detail: String::new(),
+            sources: false,
+            rest: false,
+            book_from: 0,
         })
         .collect::<Vec<_>>();
     if !others.is_empty() {
@@ -2812,4 +2828,602 @@ async fn a_queued_follow_sell_whose_position_is_gone_leaves_the_queue_quietly() 
     assert!(!db::flag(&c, "pause")?);
     assert!(db::get::<crate::engine::ExitGap>(&c, "exit_gap:77")?.is_none());
     Ok(())
+}
+
+/// The bot holds shares after the first account's buy, and that account then sells.
+struct Exit {
+    t: TestRun,
+    c: Connection,
+    leader: String,
+    /// Our shares.
+    held: Amount,
+    /// Orders the venue had taken before the sale.
+    before: usize,
+    /// The newest confirmed block.
+    height: u64,
+}
+impl Exit {
+    async fn new() -> Result<Self> {
+        let t = TestRun::init(false).await?;
+        let c = db::open(&t.path)?;
+        t.plan(amount("50"))?.expect("buy intent");
+        t.x.dispatch(&t.net, &t.take()?.unwrap()).await?;
+        t.x.poll(&t.net, &t.take()?.unwrap()).await?;
+        let leader = t.net.watch.accounts[0].address.clone();
+        let mut s = Self {
+            before: t.calls.submits.load(SeqCst),
+            held: ZERO,
+            height: 52,
+            t,
+            c,
+            leader,
+        };
+        s.held = s.holds()?;
+        assert!(s.held > amount("9"));
+        s.ready("50").await?;
+        Ok(s)
+    }
+    fn holds(&self) -> Result<Amount> {
+        Ok(Portfolio::load(&self.c, &self.t.net.cfg, now())?
+            .find_open_for("77", &self.leader)
+            .map_or(ZERO, |(_, p)| p.qty))
+    }
+    /// Everything a sale needs, as of now: the wallet link, a wallet check that shows our
+    /// shares, the market's terms, and bids for `shares` at 0.48.
+    async fn ready(&self, shares: &str) -> Result<()> {
+        db::put(&self.c, "wallet_ready", &true)?;
+        wallet_check(&self.c, self.holds()?, now())?;
+        let mut cache = self.t.net.cache.write().await;
+        let m = cache.markets.get_mut("77").unwrap();
+        m.valid_until = m.end;
+        cache.book("77", bids(shares, now()));
+        Ok(())
+    }
+    /// The account sells `qty` of its 1000 shares, and the engine decides on it.
+    async fn sells(&mut self, n: u64, qty: &str) -> Result<crate::engine::Decision> {
+        let at = now();
+        let mut sale = leader_sale(&self.leader, at);
+        sale.id = format!("sale:77:{n}");
+        sale.index = n;
+        (sale.tx, sale.hash) = (keccak(format!("tx{n}")), keccak(format!("order{n}")));
+        sale.qty = amount(qty);
+        sale.cash = sale.qty.cost(amount("0.48"))?;
+        let (m, b) = {
+            let cache = self.t.net.cache.read().await;
+            (cache.markets["77"].clone(), cache.books.get("77").cloned())
+        };
+        let ob = Observation {
+            fill: &sale,
+            market: &m,
+            book: b.as_ref(),
+            observed: at,
+            now: at,
+            history: false,
+        };
+        db::write(&mut self.c, |c| self.t.net.engine.ingest(c, ob, &sale))
+    }
+    /// One turn of the order loop: takes the next order and sends it.
+    async fn send(&self) -> Result<()> {
+        if let Some(j) = self.t.take()? {
+            assert!(j.send);
+            if let Err(e) = self.t.x.dispatch(&self.t.net, &j).await {
+                self.t
+                    .x
+                    .unknown(&self.t.net, &j.hash, &e.to_string())
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+    /// The open order gets its result, from a chain that has gone on since it was sent.
+    async fn check(&mut self) -> Result<()> {
+        self.height += 1;
+        let head = Head {
+            height: self.height,
+            hash: keccak(self.height.to_string()),
+            time: now(),
+        };
+        db::put(&self.c, "head", &head)?;
+        let j = self.t.take()?.context("no open order")?;
+        assert!(!j.send);
+        self.t.x.poll(&self.t.net, &j).await
+    }
+    /// What a book update does for the exits that wait. Returns the orders made.
+    async fn retry(&mut self) -> Result<usize> {
+        let (m, b) = {
+            let cache = self.t.net.cache.read().await;
+            (cache.markets["77"].clone(), cache.books["77"].clone())
+        };
+        let engine = &self.t.net.engine;
+        engine.mark_exits_dirty();
+        let made = db::write(&mut self.c, |c| engine.on_book_update(c, &m, &b, now()))?;
+        Ok(made.iter().filter(|d| d.intent.is_some()).count())
+    }
+    fn queue(&self) -> Result<Vec<PendingExit>> {
+        load_pending_exits(&self.c)
+    }
+    /// The reason and the order of the decision on the account's sale number `n`.
+    fn decision(&self, n: u64) -> Result<(String, Option<String>)> {
+        Ok(self.c.query_row(
+            "SELECT reason,intent FROM decisions WHERE id=?",
+            [format!("sale:77:{n}")],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+    fn gap(&self) -> Result<Option<crate::engine::ExitGap>> {
+        db::get(&self.c, "exit_gap:77")
+    }
+    /// The orders the venue took since the sale.
+    fn sent(&self) -> usize {
+        self.t.calls.submits.load(SeqCst) - self.before
+    }
+    fn untroubled(&self) -> Result<()> {
+        let told = self
+            .c
+            .prepare("SELECT body FROM alerts WHERE kind='暂停新开仓'")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert!(!db::flag(&self.c, "pause")?, "{told:?}");
+        assert!(self.gap()?.is_none());
+        Ok(())
+    }
+}
+fn bids(shares: &str, time: i64) -> Book {
+    Book {
+        time,
+        asks: vec![(amount("0.50"), amount("50"))],
+        bids: vec![(amount("0.48"), amount(shares))],
+    }
+}
+async fn until(time: i64) {
+    tokio::time::sleep(Duration::from_millis((time - now()).max(0) as u64 + 1)).await;
+}
+
+/// Nothing was sold when the order never left for the venue, so the exit waits a moment
+/// and goes again. It used to be given up with a pause, however short the fault was.
+#[tokio::test]
+async fn a_follow_sell_that_never_left_is_made_again_and_sent_once() -> Result<()> {
+    async fn case(fault: &str) -> Result<()> {
+        let mut s = Exit::new().await?;
+        let d = s.sells(1, "1000").await?;
+        assert_eq!(d.reason, "SELL");
+        let first = d.intent.expect("order");
+        // Between the decision and the request something fails.
+        match fault {
+            "book" => s.t.net.cache.write().await.books.clear(),
+            "terms" => {
+                let mut cache = s.t.net.cache.write().await;
+                cache.markets.get_mut("77").unwrap().valid_until = now() - 1;
+            }
+            "wallet link" => db::put(&s.c, "wallet_ready", &false)?,
+            "wallet check" => wallet_check(&s.c, s.held, now() - 11_000)?,
+            "rate limit" => s.t.x.api.back_off_until(now() + 400),
+            "order refused" => s.t.calls.refuse.store(400, SeqCst),
+            "token refused" => s.t.calls.refuse.store(401, SeqCst),
+            _ => unreachable!(),
+        }
+        s.send().await?;
+        let order = Intent::by_hash(&s.c, &first)?.unwrap();
+        assert_eq!((order.status, order.filled.qty), (Status::Cancelled, ZERO));
+        s.untroubled()?;
+        assert_eq!((s.sent(), s.holds()?), (0, s.held));
+        let queue = s.queue()?;
+        assert_eq!((queue.len(), queue[0].attempts), (1, 1));
+        let waiting = match fault {
+            "terms" => ExitWait::Terms,
+            _ => ExitWait::Unsent,
+        };
+        assert_eq!(queue[0].waiting, waiting);
+        let from = queue[0].retry_ms;
+        assert!(from > now() && from >= s.t.x.api.wait_until());
+        // The decision waits as if that order had never been made.
+        assert_eq!(s.decision(1)?, ("等待退出排队".to_owned(), None));
+
+        // All is well again, but the pause is not over yet.
+        s.t.calls.refuse.store(0, SeqCst);
+        s.ready("50").await?;
+        assert_eq!(s.retry().await?, 0);
+        assert!(s.t.take()?.is_none());
+        until(from).await;
+        s.ready("50").await?;
+        assert_eq!(s.retry().await?, 1);
+        assert!(s.queue()?.is_empty());
+        s.send().await?;
+        s.check().await?;
+        assert_eq!((s.sent(), s.holds()?), (1, ZERO));
+        let (reason, second) = s.decision(1)?;
+        assert_eq!(reason, "SELL");
+        let second = Intent::by_hash(&s.c, &second.unwrap())?.unwrap();
+        assert!(second.hash != first && second.status == Status::Filled);
+        assert_eq!(second.filled.qty, s.held);
+        s.untroubled()?;
+        // Nothing is left that could sell once more.
+        s.ready("50").await?;
+        assert_eq!(s.retry().await?, 0);
+        assert!(s.t.take()?.is_none());
+        Ok(())
+    }
+    let faults = [
+        "book",
+        "terms",
+        "wallet link",
+        "wallet check",
+        "rate limit",
+        "order refused",
+        "token refused",
+    ];
+    for (fault, r) in faults
+        .iter()
+        .zip(futures_util::future::join_all(faults.map(case)).await)
+    {
+        r.with_context(|| (*fault).to_owned())?;
+    }
+    Ok(())
+}
+
+/// The pause before the next order doubles, and a rate limit holds the exit for as long as
+/// the venue asks for. After 20 seconds the exit is over, and only then a person is told.
+#[tokio::test]
+async fn a_lasting_fault_makes_a_handful_of_orders_and_then_a_report() -> Result<()> {
+    let mut s = Exit::new().await?;
+    assert_eq!(s.sells(1, "1000").await?.reason, "SELL");
+    let limit = crate::engine::QUEUED_EXIT_TTL_MS.max(s.t.net.cfg.expiry);
+    let (cfg, engine) = (s.t.net.cfg.clone(), s.t.net.engine.clone());
+    let m = s.t.net.cache.read().await.markets["77"].clone();
+    let mut made = vec![0];
+    // The wallet link drops between every decision and its request.
+    let fails = |c: &mut Connection, time: i64| -> Result<()> {
+        db::put(c, "wallet_ready", &false)?;
+        assert!(db::write(c, |tx| claim(tx, &cfg, time))?.is_none());
+        db::put(c, "wallet_ready", &true)
+    };
+    fails(&mut s.c, now())?;
+    let at = s.queue()?[0].queued_ms;
+    for ms in (50..=limit).step_by(50) {
+        let time = at + ms;
+        wallet_check(&s.c, s.held, time)?;
+        engine.mark_exits_dirty();
+        let b = bids("50", time);
+        if !db::write(&mut s.c, |c| engine.on_book_update(c, &m, &b, time))?.is_empty() {
+            made.push(ms);
+            fails(&mut s.c, time)?;
+        }
+        s.untroubled()?;
+    }
+    assert!((5..=8).contains(&made.len()), "{made:?}");
+    for w in made.windows(3) {
+        assert!(w[2] - w[1] > w[1] - w[0], "{made:?}");
+    }
+    let over = db::write(&mut s.c, |c| {
+        engine.expire_pending_exits(c, at + limit + 1_000)
+    })?;
+    assert_eq!(over, 1);
+    assert_eq!((s.sent(), s.holds()?), (0, s.held));
+    assert!(db::flag(&s.c, "pause")? && s.queue()?.is_empty());
+    assert_eq!(s.gap()?.expect("gap").gap_qty, s.held);
+    assert_eq!(s.decision(1)?, ("卖出信号过期".to_owned(), None));
+    let alert: String = s.c.query_row(
+        "SELECT body FROM alerts WHERE kind='暂停新开仓' ORDER BY rowid DESC LIMIT 1",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(alert.contains("排队 20 秒到期：订单没有发出去"), "{alert}");
+
+    // A venue that asks for more time than the exit has gets no further order.
+    let mut s = Exit::new().await?;
+    s.sells(1, "1000").await?;
+    s.t.x.api.back_off_until(now() + 60_000);
+    s.send().await?;
+    assert!(s.queue()?[0].retry_ms >= s.t.x.api.wait_until());
+    // The same when the login is what the venue puts off.
+    let mut s = Exit::new().await?;
+    s.sells(1, "1000").await?;
+    s.t.calls.refuse.store(401, SeqCst);
+    s.send().await?;
+    until(s.queue()?[0].retry_ms).await;
+    s.ready("50").await?;
+    assert_eq!(s.retry().await?, 1);
+    s.t.x.api.back_off_until(now() + 60_000);
+    s.send().await?;
+    let queue = s.queue()?;
+    assert_eq!(queue[0].attempts, 2);
+    assert!(queue[0].retry_ms >= s.t.x.api.wait_until());
+    Ok(())
+}
+
+/// An order that may have reached the venue is never followed by a second one for the same
+/// sale: not while its result is unknown, and not when it ends without a fill.
+#[tokio::test]
+async fn a_follow_sell_that_was_sent_is_never_made_again() -> Result<()> {
+    for ends in ["unknown", "expired", "killed"] {
+        let mut s = Exit::new().await?;
+        s.t.calls.lost.store(ends != "killed", SeqCst);
+        let hash = s.sells(1, "1000").await?.intent.expect("order");
+        s.send().await?;
+        assert_eq!(s.sent(), 1);
+        let status =
+            |s: &Exit| Ok::<_, anyhow::Error>(Intent::by_hash(&s.c, &hash)?.unwrap().status);
+        assert!(s.queue()?.is_empty());
+        match ends {
+            "unknown" => assert_eq!(status(&s)?, Status::Unknown),
+            // The venue never recorded it, and the chain shows no fill until its end.
+            "expired" => {
+                s.t.calls.missing.store(true, SeqCst);
+                *s.t.calls.status.lock().unwrap() = "NONE".to_owned();
+                s.t.pass_expiration(&s.c)?;
+                s.check().await?;
+                assert_eq!(status(&s)?, Status::Cancelled);
+            }
+            // The venue took it and found no bids for it. That counts once it is stable.
+            _ => {
+                *s.t.calls.status.lock().unwrap() = "CANCELLED".to_owned();
+                s.check().await?;
+                let key = format!("terminal:{hash}");
+                let (state, qty, _) = db::get::<(String, Amount, i64)>(&s.c, &key)?.unwrap();
+                db::put(&s.c, &key, &(state, qty, now() - 10_000))?;
+                s.check().await?;
+                assert_eq!(status(&s)?, Status::Cancelled);
+            }
+        }
+        for _ in 0..3 {
+            s.ready("50").await?;
+            assert_eq!(s.retry().await?, 0, "{ends}");
+        }
+        assert!(s.queue()?.is_empty() && s.t.take()?.is_none_or(|j| !j.send));
+        assert_eq!((s.sent(), s.holds()?), (1, s.held), "{ends}");
+        // As before, a person has to look.
+        assert!(db::flag(&s.c, "pause")?, "{ends}");
+        assert_eq!(s.gap()?.is_some(), ends != "unknown", "{ends}");
+    }
+    Ok(())
+}
+
+/// A stop that a person has to look at, a lost right to trade, a restart, or the end of the
+/// exit's time between the decision and the request: the exit is not made again, and is
+/// reported at once.
+#[tokio::test]
+async fn a_follow_sell_stopped_before_it_was_sent_is_reported_at_once() -> Result<()> {
+    for stop in [
+        "emergency",
+        "reorg",
+        "lock:77",
+        "reconcile_only",
+        "lease",
+        "restart",
+        "time",
+    ] {
+        let mut s = Exit::new().await?;
+        let hash = s.sells(1, "1000").await?.intent.expect("order");
+        let k = format!("job:{hash}");
+        let mut sub = db::get::<Submission>(&s.c, &k)?.context("no order")?;
+        match stop {
+            // Another program holds the right to trade by now.
+            "lease" => sub.lease_id = Some("lost".to_owned()),
+            // What the start does with an order it finds unsent.
+            "restart" => sub.expires = 0,
+            "time" => {
+                let over = crate::engine::QUEUED_EXIT_TTL_MS + 1;
+                sub.exit.as_mut().context("no exit")?.queued_ms -= over;
+                s.t.calls.refuse.store(400, SeqCst);
+            }
+            _ => db::put(&s.c, stop, &true)?,
+        }
+        db::put(&s.c, &k, &sub)?;
+        s.send().await?;
+        let status = Intent::by_hash(&s.c, &hash)?.unwrap().status;
+        assert_eq!(status, Status::Cancelled, "{stop}");
+        assert!(s.queue()?.is_empty(), "{stop}");
+        assert!(db::flag(&s.c, "pause")?, "{stop}");
+        assert_eq!(s.gap()?.expect("gap").gap_qty, s.held, "{stop}");
+        assert_eq!((s.sent(), s.holds()?), (0, s.held), "{stop}");
+        assert_eq!(s.decision(1)?.1.as_ref(), Some(&hash), "{stop}");
+    }
+    Ok(())
+}
+
+/// The order takes what the book has. The rest goes when there are bids again.
+#[tokio::test]
+async fn the_rest_of_a_follow_sell_goes_when_there_are_bids_again() -> Result<()> {
+    let mut s = Exit::new().await?;
+    s.ready("4").await?;
+    let first = s.sells(1, "1000").await?.intent.expect("order");
+    s.send().await?;
+    s.check().await?;
+    let part = Intent::by_hash(&s.c, &first)?.unwrap();
+    assert_eq!(
+        (part.status, part.filled.qty),
+        (Status::Filled, amount("4"))
+    );
+    s.untroubled()?;
+    assert_eq!(s.holds()?, s.held.minus(amount("4"))?);
+    // The book on file still shows the bids that order took. Only a newer one counts.
+    let queue = s.queue()?;
+    assert!(queue.len() == 1 && queue[0].rest && queue[0].waiting == ExitWait::Book);
+    assert_eq!(s.retry().await?, 0);
+    until(queue[0].book_from).await;
+    s.ready("50").await?;
+    assert_eq!(s.retry().await?, 1);
+    s.send().await?;
+    s.check().await?;
+    assert_eq!((s.sent(), s.holds()?), (2, ZERO));
+    s.untroubled()?;
+    assert!(s.queue()?.is_empty());
+    // The decision names the first order; the second belongs to the same sale.
+    assert_eq!(s.decision(1)?, ("SELL".to_owned(), Some(first)));
+    let of_sale: i64 = s.c.query_row(
+        "SELECT count(*) FROM intents WHERE source='sale:77:1' AND status='FILLED'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(of_sale, 2);
+
+    // Without bids for 20 seconds the rest is reported, and opening pauses.
+    let mut s = Exit::new().await?;
+    s.ready("4").await?;
+    s.sells(1, "1000").await?;
+    s.send().await?;
+    s.check().await?;
+    let over = s.queue()?[0].deadline(&s.t.net.cfg) + 1;
+    let engine = s.t.net.engine.clone();
+    let gone = db::write(&mut s.c, |c| engine.expire_pending_exits(c, over))?;
+    assert_eq!(gone, 1);
+    assert!(db::flag(&s.c, "pause")?);
+    assert_eq!(s.gap()?.expect("gap").gap_qty, s.holds()?);
+    Ok(())
+}
+
+/// The trader sells again while our order for the first part is open. When that order
+/// never left, one order sells for both. When it filled, the second sells the rest.
+#[tokio::test]
+async fn a_sale_behind_an_open_order_takes_over_what_that_order_left() -> Result<()> {
+    for refused in [true, false] {
+        let mut s = Exit::new().await?;
+        s.sells(1, "400").await?.intent.expect("order");
+        assert_eq!(s.sells(2, "600").await?.reason, "等待退出排队");
+        assert_eq!(s.queue()?[0].waiting, ExitWait::Order);
+        if refused {
+            s.t.calls.refuse.store(400, SeqCst);
+            s.send().await?;
+            s.t.calls.refuse.store(0, SeqCst);
+            let queue = s.queue()?;
+            assert_eq!((queue.len(), queue[0].attempts), (1, 1));
+            assert_eq!(queue[0].fill.id, "sale:77:2");
+            assert_eq!(queue[0].target_before, amount("1000"));
+            assert_eq!(s.decision(1)?, ("已并入后一笔跟卖".to_owned(), None));
+            until(queue[0].retry_ms).await;
+        } else {
+            s.send().await?;
+            // One order at a time in a market.
+            assert_eq!(s.retry().await?, 0);
+            assert_eq!(s.queue()?[0].waiting, ExitWait::Order);
+            s.check().await?;
+            assert_eq!(s.decision(1)?.0, "SELL");
+            // Not at the bids that order took.
+            assert_eq!(s.retry().await?, 0);
+            until(s.queue()?[0].book_from).await;
+        }
+        s.untroubled()?;
+        s.ready("50").await?;
+        assert_eq!(s.retry().await?, 1);
+        s.send().await?;
+        s.check().await?;
+        assert_eq!(s.holds()?, ZERO);
+        assert_eq!(s.sent(), if refused { 1 } else { 2 });
+        assert_eq!(s.decision(2)?.0, "SELL");
+        s.untroubled()?;
+    }
+    Ok(())
+}
+
+/// Bids that an order of ours took may still show in the book on file. Only the exits that
+/// would sell to the same bids have to wait for a newer one.
+#[tokio::test]
+async fn our_own_order_only_ages_the_book_for_the_side_whose_bids_it_took() -> Result<()> {
+    let mut s = Exit::new().await?;
+    s.t.net.cache.write().await.books.clear();
+    s.sells(1, "1000").await?;
+    let up = s.queue()?.remove(0);
+    let mut down = up.clone();
+    down.fill.dir = Direction::D;
+    let hash: String =
+        s.c.query_row("SELECT hash FROM intents", [], |r| r.get(0))?;
+    let mut ours = Intent::by_hash(&s.c, &hash)?.unwrap();
+    for (side, dir, from) in [
+        (Side::Sell, Direction::U, (9, 0)),
+        (Side::Buy, Direction::D, (9, 0)),
+        (Side::Sell, Direction::D, (0, 9)),
+        (Side::Buy, Direction::U, (0, 9)),
+    ] {
+        let mut elsewhere = up.clone();
+        elsewhere.market_id = "78".to_owned();
+        let exits = [&up, &down, &elsewhere];
+        db::put(&s.c, crate::engine::PENDING_EXITS_KEY, &exits)?;
+        (ours.side, ours.dir) = (side, dir);
+        crate::engine::bids_taken(&s.c, &ours, 9)?;
+        // An earlier match changes nothing any more.
+        crate::engine::bids_taken(&s.c, &ours, 5)?;
+        let queue = s.queue()?;
+        assert_eq!((queue[0].book_from, queue[1].book_from), from);
+        assert_eq!(queue[2].book_from, 0);
+    }
+    Ok(())
+}
+
+/// The book is gone for good. Nothing touches the exit then but the timer.
+#[tokio::test]
+async fn the_timer_reports_an_exit_that_no_book_comes_for() -> Result<()> {
+    let mut s = Exit::new().await?;
+    s.t.net.cache.write().await.books.clear();
+    s.sells(1, "1000").await?;
+    let mut queue = s.queue()?;
+    assert_eq!(queue[0].waiting, ExitWait::Book);
+    // Half a second of its time is left.
+    queue[0].queued_ms = now() - crate::engine::QUEUED_EXIT_TTL_MS + 500;
+    db::put(&s.c, crate::engine::PENDING_EXITS_KEY, &queue)?;
+    let start = now();
+    let reported = async {
+        while !db::flag(&s.c, "pause")? {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, anyhow::Error>(now() - start)
+    };
+    // As after a start: the timer reads the queue first.
+    s.t.net.engine.mark_exits_dirty();
+    let took = tokio::select! {
+        done = reported => done?,
+        ended = s.t.net.wait_expiry_loop() => anyhow::bail!("timer ended: {ended:?}"),
+        () = tokio::time::sleep(Duration::from_secs(10)) => anyhow::bail!("not reported"),
+    };
+    assert!((450..3_000).contains(&took), "{took}");
+    assert!(s.queue()?.is_empty());
+    assert_eq!(s.gap()?.expect("gap").gap_qty, s.held);
+    assert_eq!(s.decision(1)?.0, "卖出信号过期");
+    Ok(())
+}
+
+/// The loops as they run: the order loop, the timer, and a book that ticks. The venue
+/// refuses everything for a second and the book is gone for a part of it.
+#[tokio::test]
+async fn a_short_outage_only_delays_a_follow_sell() -> Result<()> {
+    let mut s = Exit::new().await?;
+    s.t.calls.refuse.store(400, SeqCst);
+    s.sells(1, "1000").await?;
+    let (net, x, calls) = (&s.t.net, &s.t.x, &s.t.calls);
+    let start = now();
+    let world = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let ran = now() - start;
+            calls
+                .refuse
+                .store(if ran < 1_000 { 400 } else { 0 }, SeqCst);
+            // The wallet check goes on as well: it knows the shares until they are sold.
+            net.db
+                .atomic(|c| {
+                    let p = Portfolio::load(c, &Config::load("config.json")?, now())?;
+                    let shares = p.market_dir_totals("77").0;
+                    wallet_check(c, shares, now())
+                })
+                .await?;
+            if (200..700).contains(&ran) {
+                net.cache.write().await.books.clear();
+            } else {
+                net.snapshot_book("77", bids("50", now())).await?;
+            }
+            if !db::pending(&s.c, None)? && s.holds()? == ZERO {
+                return Ok::<_, anyhow::Error>(ran);
+            }
+        }
+    };
+    let took = tokio::select! {
+        done = world => done?,
+        ended = x.orders(net) => anyhow::bail!("order loop ended: {ended:?}"),
+        ended = net.wait_expiry_loop() => anyhow::bail!("timer ended: {ended:?}"),
+        () = tokio::time::sleep(Duration::from_secs(15)) => anyhow::bail!("not sold: {:?}", s.queue()?),
+    };
+    assert!((1_000..6_000).contains(&took), "{took}");
+    assert_eq!(s.sent(), 1);
+    assert_eq!(s.decision(1)?.0, "SELL");
+    assert!(s.queue()?.is_empty());
+    s.untroubled()
 }

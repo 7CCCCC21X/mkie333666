@@ -6,9 +6,9 @@ use super::{
 };
 use crate::{
     check::{recover_command, resume_command},
-    config::{EXCHANGES, PREDICT_EXCHANGE, USDT},
+    config::{Config, EXCHANGES, PREDICT_EXCHANGE, USDT},
     db,
-    engine::Observation,
+    engine::{Hold, Observation, brief, source_faults},
     monitor::{Balances, Graph, Tracker},
     protocol::{
         FILLED, Log, ORDERS_MATCHED, Protocol, Side, TRANSFER, Transfer, scalar, topic_address,
@@ -266,6 +266,39 @@ pub(super) struct Seen {
     pub block_ms: i64,
     /// Local time the block header had been checked, never before `at`.
     pub header_ms: i64,
+}
+/// What is behind when a real-time fill of a tracked wallet is decided on.
+struct Behind {
+    why: Option<String>,
+    brief: bool,
+}
+impl Behind {
+    fn now(
+        c: &Connection,
+        cfg: &Config,
+        market: &str,
+        wallet: &str,
+        can_trade: bool,
+        time: i64,
+    ) -> Result<Self> {
+        let mut faults = source_faults(c, cfg, market, wallet, time)?;
+        if !can_trade {
+            faults.push("断线重连追块中");
+        }
+        Ok(Self {
+            brief: brief(&faults),
+            why: (!faults.is_empty()).then(|| faults.join("、")),
+        })
+    }
+    fn any(&self) -> bool {
+        self.why.is_some()
+    }
+    fn hold(&self) -> Hold<'_> {
+        Hold {
+            why: self.why.as_deref(),
+            brief: self.brief,
+        }
+    }
 }
 impl ReadClients {
     pub async fn check_chain(&self) -> Result<()> {
@@ -1372,10 +1405,6 @@ impl Network {
                     }
                     items.sort_by_key(|(_, f, _, _)| (f.block, f.index, f.sub_index()));
                     let t = now();
-                    let recent =
-                        |ms: i64| (-CLOCK_SKEW_MS..=engine.cfg.reconcile_ms).contains(&(t - ms));
-                    let rpc_ok = db::get::<bool>(c, "health:BSC RPC")? == Some(true);
-                    let reorged = db::flag(c, "reorg")?;
                     let mut timing =
                         c.prepare_cached("INSERT OR IGNORE INTO timings VALUES(?,?,?,?)")?;
                     for (mi, f, log, seen) in items {
@@ -1389,29 +1418,7 @@ impl Network {
                             seen.header_ms,
                             flushed
                         ])?;
-                        let rest_ready = db::get::<i64>(c, &format!("cursor:marketId:{}", m.id))?
-                            .is_some_and(recent);
-                        let verified =
-                            db::get::<i64>(c, &format!("verified:{}:{}", m.id, f.wallet))?
-                                .is_some_and(recent);
-                        let mut why = vec![];
-                        if !verified {
-                            why.push("目标持仓待核验");
-                        }
-                        if !rest_ready {
-                            why.push("REST对账过期");
-                        }
-                        if !can_trade {
-                            why.push("断线重连追块中");
-                        }
-                        if !rpc_ok {
-                            why.push("RPC节点异常");
-                        }
-                        if reorged {
-                            why.push("链重组冻结");
-                        }
-                        let unsafe_source = !why.is_empty();
-                        let history_why = unsafe_source.then(|| why.join("、"));
+                        let behind = Behind::now(c, &engine.cfg, &m.id, &f.wallet, can_trade, t)?;
                         engine.ingest_with_note(
                             c,
                             Observation {
@@ -1420,15 +1427,16 @@ impl Network {
                                 book: books.get(&m.id),
                                 observed: seen.at,
                                 now: t,
-                                history: unsafe_source,
+                                history: behind.any(),
                             },
                             &log,
-                            history_why.as_deref(),
+                            behind.hold(),
                         )?;
                     }
                     Ok(())
                 })
-                .await;
+                .await
+                .inspect_err(|_| self.engine.mark_exits_dirty());
         }
         let owner = first_log.owner()?;
         let cache = self.cache.read().await;
@@ -1500,42 +1508,21 @@ impl Network {
                     }
                 }
                 let t = now();
-                let recent =
-                    |ms: i64| (-CLOCK_SKEW_MS..=engine.cfg.reconcile_ms).contains(&(t - ms));
-                let rest_ready =
-                    db::get::<i64>(c, &format!("cursor:marketId:{}", m.id))?.is_some_and(recent);
-                let verified =
-                    db::get::<i64>(c, &format!("verified:{}:{}", m.id, owner))?.is_some_and(recent);
-                let mut why = vec![];
-                if !verified {
-                    why.push("目标持仓待核验");
-                }
-                if !rest_ready {
-                    why.push("REST对账过期");
-                }
-                if !can_trade {
-                    why.push("断线重连追块中");
-                }
-                if db::get::<bool>(c, "health:BSC RPC")? != Some(true) {
-                    why.push("RPC节点异常");
-                }
-                if db::flag(c, "reorg")? {
-                    why.push("链重组冻结");
-                }
-                let unsafe_source = !why.is_empty();
-                let history_why = unsafe_source.then(|| why.join("、"));
+                let behind = Behind::now(c, &engine.cfg, &m.id, &owner, can_trade, t)?;
                 engine.ingest_burst_reason(
                     c,
                     &m,
                     b.as_ref(),
                     &rows,
                     t,
-                    unsafe_source,
-                    history_why.as_deref(),
+                    behind.any(),
+                    behind.hold(),
                 )?;
                 Ok(())
             })
             .await
+            // The engine may have noted a waiting exit that was then rolled back.
+            .inspect_err(|_| self.engine.mark_exits_dirty())
     }
     /// A reconnect is an epoch boundary. Do not act until the confirmed scanner
     /// has reached the block at which subscriptions were established.

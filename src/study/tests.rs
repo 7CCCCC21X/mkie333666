@@ -197,3 +197,129 @@ fn save_terms_deduplicates_contiguous_frames_without_losing_interruptions() -> R
     assert_eq!(terms_at(&c, &m, 29_000)?.unwrap().valid_until, 50_000);
     Ok(())
 }
+
+/// A sale that has to wait goes out at the first recorded book that takes it. Without a
+/// book on record for its moment the study says nothing about it.
+#[test]
+fn a_sale_that_waits_is_played_on_the_books_recorded_after_it() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let cfg = Config::load("config.json")?;
+    let w = Watchlist::load("watchlist.json")?;
+    let mut m = read_json::<Simulation>("simulation.json")?.market(Path::new("fixtures"))?;
+    m.id = "77".to_string();
+    m.start = (now() / 1000 - 600) * 1000;
+    m.end = m.start + m.seconds * 1000;
+    m.valid_until = m.end;
+    let token = m
+        .tokens
+        .iter()
+        .find(|(_, d)| **d == Direction::U)
+        .unwrap()
+        .0
+        .parse::<U256>()?;
+    let bought = m.start + 10_000;
+    let sold = m.start + 30_000;
+    // Bids over the sale's floor of 0.47 come 3.5 seconds after it.
+    let bids_at = sold + 3_500;
+    for recorded in [true, false] {
+        let file = root.path().join(format!("{recorded}.sqlite"));
+        let mut c = db::open(&file)?;
+        let e = Engine::new(&cfg, &w);
+        db::put(&c, "market_meta:77", &m)?;
+        db::put(&c, "first_snapshot", &(m.start - 5000))?;
+        let head = Head {
+            height: 1000,
+            hash: keccak("head"),
+            time: m.end + 1000,
+        };
+        db::put(&c, "head", &head)?;
+        save_terms(&c, &m, m.start)?;
+        for t in (bought..sold + 8_000).step_by(500) {
+            if !recorded && t > sold && t < bids_at {
+                continue;
+            }
+            let b = Book {
+                time: t,
+                bids: vec![(a(if t < bids_at { "0.1" } else { "0.49" }), a("100"))],
+                asks: vec![(a("0.5"), a("100"))],
+            };
+            c.execute(
+                "INSERT INTO books VALUES('77',?,?,?)",
+                params![t, t, serde_json::to_string(&b)?],
+            )?;
+        }
+        for (index, t) in [bought, sold].into_iter().enumerate() {
+            let token = format!("{token:064x}");
+            let usdt = format!("{:064x}", 0);
+            let (cash, shares) = (a("500").0, a("1000").0);
+            let (gives, gets) = if index == 0 {
+                ((usdt, cash), (token, shares))
+            } else {
+                ((token, shares), (usdt, cash))
+            };
+            let raw = Log {
+                address: m.exchange.clone(),
+                transaction_hash: keccak(format!("tx{index}")),
+                block_number: format!("0x{:x}", 11 + index),
+                log_index: "0x0".into(),
+                block_timestamp: Some(format!("0x{:x}", t / 1000)),
+                block_hash: Some(keccak(format!("block{index}"))),
+                removed: false,
+                topics: vec![
+                    FILLED.clone(),
+                    keccak(format!("o{index}")),
+                    topic_address(&w.accounts[0].address),
+                    topic_address(&m.exchange),
+                ],
+                data: format!(
+                    "0x{}{}{:064x}{:064x}{:064x}",
+                    gives.0, gets.0, gives.1, gets.1, 0
+                ),
+            };
+            let f = raw.decode(&m)?;
+            let b = book_at(&c, "77", t)?;
+            db::write(&mut c, |c| {
+                let ob = Observation {
+                    fill: &f,
+                    market: &m,
+                    book: b.as_ref(),
+                    observed: t,
+                    now: t,
+                    history: false,
+                };
+                e.ingest(c, ob, &raw)
+            })?;
+        }
+        db::put(&c, "winner:77", &Direction::U)?;
+        c.execute("UPDATE totals SET rest_qty=chain_qty,checked=1", [])?;
+        let report = compare(&file, &cfg, &w, None)?;
+        let one_wallet: Vec<_> = report["scenarios"]
+            .as_array()
+            .context("no scenarios")?
+            .iter()
+            .filter(|x| x["confirmations"] == 1)
+            .collect();
+        assert_eq!(one_wallet.len(), DELAYS.len());
+        for x in one_wallet {
+            let delay = x["extra_delay_ms"].as_i64().unwrap();
+            let status = if delay > cfg.expiry {
+                "no_order" // The buy itself was too late.
+            } else if !recorded && delay > cfg.book_age {
+                "insufficient"
+            } else {
+                "simulated"
+            };
+            assert_eq!(x["status"], status, "{x}");
+            if status != "simulated" {
+                continue;
+            }
+            let orders = x["orders"].as_array().unwrap();
+            assert_eq!(orders.len(), 2, "{x}");
+            assert_eq!(orders[0]["side"], "BUY");
+            assert_eq!(orders[1]["side"], "SELL");
+            assert_eq!(orders[1]["average"], "0.49");
+            assert_eq!(orders[1]["decision_ms"], bids_at);
+        }
+    }
+    Ok(())
+}

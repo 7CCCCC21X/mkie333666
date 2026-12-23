@@ -6,9 +6,11 @@ use super::{
 };
 use crate::{
     config::{Config, PREDICT_EXCHANGE},
-    db, follow,
+    db,
+    engine::{Again, bids_taken, exit_waits, queue_again},
+    follow,
     net::{Network, chain::Head},
-    orders::{self, Intent, Portfolio, Receipt, Status},
+    orders::{self, Intent, NOT_SENT, Portfolio, Receipt, Status, VOID_BEFORE_SEND},
     protocol::{FILLED, Log, Market, ORDERS_MATCHED, Protocol, Side, scalar, topic_address},
     units::*,
 };
@@ -176,7 +178,7 @@ fn allowed_with_cfg(
 
 /// Synchronizes `exit_gap:{pk}` after ANY live SELL terminal/abort path (claim void, dispatch
 /// void, not_sent, unanswered, or poll) so a manual resume can never reopen or add on top of
-/// an unclosed sell shortfall (B09).
+/// an unclosed sell shortfall (B09). An exit that still waits puts on record what it leaves.
 fn sync_sell_exit_gap(
     c: &Connection,
     cfg: &Config,
@@ -186,7 +188,7 @@ fn sync_sell_exit_gap(
     t: i64,
     reason_override: Option<&str>,
 ) -> Result<()> {
-    if current.side != Side::Sell {
+    if current.side != Side::Sell || exit_waits(c, &current.market, &current.leader, current.dir)? {
         return Ok(());
     }
     let pf_after = Portfolio::load(c, cfg, t)?;
@@ -237,6 +239,28 @@ fn sync_sell_exit_gap(
         c.execute("DELETE FROM kv WHERE key=?", [gkey])?;
     }
     Ok(())
+}
+
+/// Puts the exit a sale was for back into the queue, in the transaction that closed its
+/// order. False when it must not be tried again: the shares then go on record as unsold and
+/// opening pauses, as for any order that was missed.
+fn exit_goes_on(
+    c: &Connection,
+    cfg: &Config,
+    sub: &Submission,
+    again: &Again<'_>,
+    t: i64,
+) -> Result<bool> {
+    // `expires` is 0 for an order that a restart found unsent.
+    let Some(pe) = sub.exit.as_ref().filter(|_| sub.expires > 0) else {
+        return Ok(false);
+    };
+    if let Some(id) = &sub.lease_id
+        && !db::verify_exec_lease(c, id, t)?
+    {
+        return Ok(false);
+    }
+    queue_again(c, cfg, pe, again, t)
 }
 
 /// Checks whether a chain receipt's fee violates the market's fee schedule or `intent.fee_hold`
@@ -522,37 +546,45 @@ fn claim_all_and_voided(
                 || !allowed_with_cfg(c, Some(cfg), &intent, &sub, time)?
                 || !funds_ok_for(c, cfg, &intent, &sub, time)?)
         {
+            const WHY: &str = "保护状态变化或信号已过期，提交前已作废";
             orders::reconcile(c, cfg, &hash, Status::Cancelled, Receipt::default(), time)?;
-            sync_sell_exit_gap(
-                c,
-                cfg,
-                &intent,
-                Status::Cancelled,
-                p.amount,
-                time,
-                Some("实盘跟卖提交前作废，存在未平余仓，请核对"),
-            )?;
-            Intent::update_meta(c, &hash, Some("VOID_BEFORE_SEND".into()), None, None, None)?;
+            Intent::update_meta(c, &hash, Some(VOID_BEFORE_SEND.into()), None, None, None)?;
             Intent::update_lifecycle(
                 c,
                 &hash,
                 None,
-                Some("VOID_BEFORE_SEND".into()),
-                Some("保护状态变化或信号已过期，提交前已作废".into()),
+                Some(VOID_BEFORE_SEND.into()),
+                Some(WHY.into()),
                 Some("PREFLIGHT".into()),
             )?;
-            let leader = crate::monitor::display_name(c, &intent.leader)?;
-            let action = if p.buy { "未买上，" } else { "" };
-            db::pause(
-                c,
-                &hash,
-                &format!(
-                    "市场 {} · 跟随 {leader} · {}{} · {action}保护状态变化或信号已过期，提交前已作废",
-                    intent.market,
-                    intent.side.cn(),
-                    intent.dir.cn()
-                ),
-            )?;
+            let again = Again::Unsent {
+                hash: &hash,
+                why: WHY,
+                from: time,
+            };
+            if !exit_goes_on(c, cfg, &sub, &again, time)? {
+                sync_sell_exit_gap(
+                    c,
+                    cfg,
+                    &intent,
+                    Status::Cancelled,
+                    p.amount,
+                    time,
+                    Some("实盘跟卖提交前作废，存在未平余仓，请核对"),
+                )?;
+                let leader = crate::monitor::display_name(c, &intent.leader)?;
+                let action = if p.buy { "未买上，" } else { "" };
+                db::pause(
+                    c,
+                    &hash,
+                    &format!(
+                        "市场 {} · 跟随 {leader} · {}{} · {action}{WHY}",
+                        intent.market,
+                        intent.side.cn(),
+                        intent.dir.cn()
+                    ),
+                )?;
+            }
             if !voided_markets.iter().any(|m| m == &intent.market) {
                 voided_markets.push(intent.market.clone());
             }
@@ -1197,6 +1229,8 @@ impl Exchange {
         // market terms and the durable reservation *after* authentication and before signing.
         let session = self.api.jwt().await;
         let fresh = session.is_ok() && Self::current_market(net, j).await;
+        // A login the venue has put off fails again until then.
+        let from = self.api.wait_until();
         let hash = j.hash.clone();
         let sub = j.submission.clone();
         let cfg = net.cfg.clone();
@@ -1219,33 +1253,34 @@ impl Exchange {
                     || !allowed_with_cfg(c, Some(&cfg), &intent, &sub, t)?
                     || !funds_ok_for(c, &cfg, &intent, &sub, t)?
                 {
+                    const WHY: &str = "签名前保护检查未通过，未提交订单";
                     orders::reconcile(c, &cfg, &hash, Status::Cancelled, Receipt::default(), t)?;
-                    sync_sell_exit_gap(
-                        c,
-                        &cfg,
-                        &intent,
-                        Status::Cancelled,
-                        sub.plan.amount,
-                        t,
-                        Some("实盘跟卖签名前保护检查未通过，存在未平余仓，请核对"),
-                    )?;
-                    Intent::update_meta(
-                        c,
-                        &hash,
-                        Some("VOID_BEFORE_SEND".into()),
-                        None,
-                        None,
-                        None,
-                    )?;
+                    Intent::update_meta(c, &hash, Some(VOID_BEFORE_SEND.into()), None, None, None)?;
                     Intent::update_lifecycle(
                         c,
                         &hash,
                         None,
-                        Some("VOID_BEFORE_SEND".into()),
-                        Some("签名前保护检查未通过，未提交订单".into()),
+                        Some(VOID_BEFORE_SEND.into()),
+                        Some(WHY.into()),
                         Some("PREFLIGHT".into()),
                     )?;
-                    db::pause(c, &hash, "签名前保护检查未通过，未提交订单")?;
+                    let again = Again::Unsent {
+                        hash: &hash,
+                        why: WHY,
+                        from,
+                    };
+                    if !exit_goes_on(c, &cfg, &sub, &again, t)? {
+                        sync_sell_exit_gap(
+                            c,
+                            &cfg,
+                            &intent,
+                            Status::Cancelled,
+                            sub.plan.amount,
+                            t,
+                            Some("实盘跟卖签名前保护检查未通过，存在未平余仓，请核对"),
+                        )?;
+                        db::pause(c, &hash, WHY)?;
+                    }
                     return Ok((false, true));
                 }
                 // Commit the once-only send marker *before* the request. A crashed
@@ -1262,6 +1297,7 @@ impl Exchange {
         if !transmit {
             if voided {
                 self.recheck.notify_one();
+                net.engine.mark_exits_dirty();
                 self.try_drain_exits(net, &j.submission.market.id).await;
             }
             return Ok(());
@@ -1335,6 +1371,8 @@ impl Exchange {
             "PREFLIGHT"
         }
         .to_owned();
+        // Until then the venue takes no request at all.
+        let from = self.api.wait_until();
         let cleared_market = net
             .db
             .atomic(move |c| {
@@ -1342,19 +1380,10 @@ impl Exchange {
                 if i.status == Status::Pending {
                     let t = now();
                     orders::reconcile(c, &cfg, &key, Status::Cancelled, Receipt::default(), t)?;
-                    sync_sell_exit_gap(
-                        c,
-                        &cfg,
-                        &i,
-                        Status::Cancelled,
-                        i.expected.qty,
-                        t,
-                        Some("实盘跟卖订单未发出，存在未平余仓，请核对"),
-                    )?;
                     Intent::update_meta(
                         c,
                         &key,
-                        Some(format!("NOT_SENT:{reason}")),
+                        Some(format!("{NOT_SENT}{reason}")),
                         None,
                         None,
                         None,
@@ -1379,11 +1408,33 @@ impl Exchange {
                         (None, Some(msg)) => format!(" [{msg}]"),
                         (None, None) => String::new(),
                     };
+                    let why = format!("{reason}{detail_suffix}");
+                    let again = Again::Unsent {
+                        hash: &key,
+                        why: &why,
+                        from,
+                    };
+                    let goes_on = match db::get::<Submission>(c, &format!("job:{key}"))? {
+                        Some(sub) => exit_goes_on(c, &cfg, &sub, &again, t)?,
+                        None => false,
+                    };
+                    if goes_on {
+                        return Ok(Some(i.market));
+                    }
+                    sync_sell_exit_gap(
+                        c,
+                        &cfg,
+                        &i,
+                        Status::Cancelled,
+                        i.expected.qty,
+                        t,
+                        Some("实盘跟卖订单未发出，存在未平余仓，请核对"),
+                    )?;
                     db::pause(
                         c,
                         &key,
                         &format!(
-                            "市场 {} · 跟随 {leader} · {}{} · {action}订单未发出（{reason}{detail_suffix}），已作废",
+                            "市场 {} · 跟随 {leader} · {}{} · {action}订单未发出（{why}），已作废",
                             i.market,
                             i.side.cn(),
                             i.dir.cn()
@@ -1396,6 +1447,7 @@ impl Exchange {
             .await?;
         self.recheck.notify_one();
         if let Some(mid) = cleared_market {
+            net.engine.mark_exits_dirty();
             self.try_drain_exits(net, &mid).await;
         }
         Ok(())
@@ -1547,6 +1599,7 @@ impl Exchange {
         let max_qty = p.max_shares(job.submission.market.tick());
         let why = mismatch(&state, remote, r.qty);
         let complete = proof.complete(p);
+        let seen = proof.checkpoint.as_ref().map_or(0, |h| h.time);
         let mut result = match final_state(&state, remote, r.qty, max_qty, least) {
             // The chain brings nothing more, so this answer will not fit any better.
             Err(_) | Ok(Status::Pending) if complete => {
@@ -1568,7 +1621,6 @@ impl Exchange {
             result,
             Status::Cancelled | Status::Failed | Status::PartialCancelled
         ) {
-            let read = proof.checkpoint.map_or(0, |h| h.time);
             let state_copy = state.clone();
             let (stable, first_ts) = net
                 .db
@@ -1577,7 +1629,7 @@ impl Exchange {
                         && old == state_copy
                         && qty == remote
                     {
-                        return Ok((complete || read > first, Some(first)));
+                        return Ok((complete || seen > first, Some(first)));
                     }
                     db::put(c, &key, &(state_copy, remote, t))?;
                     Ok((complete, Some(t)))
@@ -1650,6 +1702,7 @@ impl Exchange {
             })
         };
         let requote_ctx = job.submission.requote.clone();
+        let exit_of = job.submission.clone();
         let (terminal, shadow_rq_recorded) = net.db.atomic(move |c|{
             let current=Intent::by_hash(c,&hash)?.context("订单丢失")?;
             // Closed by a person at the server meanwhile.
@@ -1685,10 +1738,23 @@ impl Exchange {
                 )?;
                 db::put(c,"funds_ready",&false)?;
                 if current.side == Side::Sell {
-                    sync_sell_exit_gap(c, &cfg, &current, status, expected.amount, t, None)?;
-                    if missed_exit(status, current.requested, expected.amount) {
-                        db::pause(c,&format!("dust:{hash}"),"退出没有全部成交，已暂停开仓，请核对剩余持仓")?;
+                    // An order that filled is done. What it leaves was never in it: the book
+                    // had no bids for that when the order was made. It may have some now.
+                    let missed = missed_exit(status, current.requested, expected.amount);
+                    let goes_on = missed
+                        && status == Status::Filled
+                        && exit_goes_on(c, &cfg, &exit_of, &Again::Rest, t)?;
+                    if !goes_on {
+                        sync_sell_exit_gap(c, &cfg, &current, status, expected.amount, t, None)?;
+                        if missed {
+                            db::pause(c,&format!("dust:{hash}"),"退出没有全部成交，已暂停开仓，请核对剩余持仓")?;
+                        }
                     }
+                }
+                if r.qty > ZERO {
+                    // The match came before the block that shows it, whose time is given in
+                    // whole seconds.
+                    bids_taken(c, &current, seen + 1000)?;
                 }
             }
             // P0 Item 11: live mode NEVER auto-resubmits zero-fill orders; opt-in `requote_on_zero_fill`
@@ -1881,6 +1947,9 @@ impl Exchange {
         if terminal {
             // Opening waits for a wallet check after every order. Check now, not in 3 s.
             self.recheck.notify_one();
+            if !job.submission.plan.buy {
+                net.engine.mark_exits_dirty();
+            }
             // BUG 09: Drain any queued independent wallet exits on this market immediately.
             self.try_drain_exits(net, &job.submission.market.id).await;
         } else if let Some(e) = cancel_err {
@@ -1901,13 +1970,20 @@ impl Exchange {
         };
         if let Some(m_live) = m_live {
             let engine = Arc::clone(&net.engine);
-            if let Ok(drained) = net
+            match net
                 .db
                 .urgent(move |c| engine.drain_pending_exits(c, &m_live, b_live.as_ref(), now()))
                 .await
-                && drained.iter().any(|d| d.intent.is_some())
             {
-                self.wake.notify_one();
+                Ok(drained) if drained.iter().any(|d| d.intent.is_some()) => {
+                    self.wake.notify_one();
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    // The engine may have noted a state that was then rolled back.
+                    net.engine.mark_exits_dirty();
+                    eprintln!("市场 {market_id} 排队的跟卖没能处理，稍后再试：{e:#}");
+                }
             }
         }
     }
@@ -1957,6 +2033,7 @@ impl Exchange {
                 .await?;
             if !voided.is_empty() {
                 self.recheck.notify_one();
+                net.engine.mark_exits_dirty();
                 for mid in &voided {
                     self.try_drain_exits(net, mid).await;
                 }

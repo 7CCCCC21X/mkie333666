@@ -2782,6 +2782,7 @@ fn quiet(kind: &str, text: &str) -> bool {
             .lines()
             .nth(1)
             .is_some_and(|line| line.contains(" 已恢复")),
+        "未卖出" => text.contains(crate::engine::LEFT_ALONE),
         // A daily report that found a problem rings.
         crate::check::DAILY => text.contains("\n结论：正常"),
         _ => false,
@@ -5356,6 +5357,16 @@ mod tests {
             ("未买上", "0xabc 未买上：盘口深度不够", true),
             ("首笔观察", "0xabc 首次成交", true),
             ("模拟跟单", "模拟成交 5 份", true),
+            (
+                "未卖出",
+                "还有 0.01 份没卖出。只剩零头，不用处理，没有因此暂停开仓",
+                true,
+            ),
+            (
+                "未卖出",
+                "还有 5 份没卖出。目标只是减仓，没有暂停开仓",
+                false,
+            ),
             ("数据源状态", "BSC RPC 已恢复，中断 1 分 15 秒", true),
             ("数据源状态", "BSC RPC 已恢复", true),
             ("数据源状态", "BSC RPC 不可用，等待退避重试", false),

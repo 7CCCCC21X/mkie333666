@@ -53,6 +53,8 @@ struct Calls {
     winning: Mutex<std::collections::BTreeMap<String, Option<Amount>>>,
     /// Reads of one token's share balance so far.
     share_reads: AtomicUsize,
+    /// What a sell with the status `CANCELLED` had filled, if anything.
+    cut: Mutex<Option<Amount>>,
     /// The HTTP status every new order is refused with. 0 takes them.
     refuse: AtomicUsize,
     /// New orders arrive at the venue, but its answer never does.
@@ -109,6 +111,7 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
                     "FILLED" if calls.fewer.load(SeqCst) => "9900000000000000000".to_owned(),
                     "FILLED" => "10000000000000000000".to_owned(),
                     "OPEN" if calls.partial_open.load(SeqCst) => "5000000000000000000".to_owned(),
+                    "CANCELLED" => calls.cut.lock().unwrap().map_or(0, |qty| qty.0).to_string(),
                     _ => "0".to_owned(),
                 };
                 let mut data=json!({"marketId":77,"strategy":"MARKET","order":order,"status":status,
@@ -158,7 +161,8 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
                 assert!(filter["topics"][1]==o["hash"]);
                 let status = calls.status.lock().unwrap().clone();
                 let partial = status == "OPEN" && calls.partial_open.load(SeqCst);
-                if status != "FILLED" && !partial {return rpc(json!([]))}
+                let cut = calls.cut.lock().unwrap().filter(|_| status == "CANCELLED");
+                if status != "FILLED" && !partial && cut.is_none() {return rpc(json!([]))}
                 let n=match calls.fill_block.load(SeqCst){0=>51,n=>n};
                 let asked=|k:&str|hex_height(filter[k].as_str().unwrap()).unwrap();
                 if !(asked("fromBlock")..=asked("toBlock")).contains(&n) {return rpc(json!([]))}
@@ -169,6 +173,7 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
                         .as_str()
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(amount("10").0);
+                    let shares = cut.map_or(shares, |qty| qty.0);
                     let proceeds = shares / 100 * 48; // exact 0.48 bid fill
                     let fee = amount("0.01").0;
                     format!("0x{token:064x}{:064x}{shares:064x}{proceeds:064x}{fee:064x}", 0u8)
@@ -999,6 +1004,51 @@ async fn a_buy_that_never_left_is_told_and_opening_goes_on() -> Result<()> {
     {
         r.with_context(|| fault.0.to_owned())?;
     }
+    Ok(())
+}
+
+/// The venue's address takes the connection and never answers on it. No buy can have
+/// arrived, so it is over and told like any other that never left. It used to look as if
+/// the buy might have arrived: opening stopped at once, until a person came, and the order
+/// was only given up about five minutes later.
+#[tokio::test]
+async fn a_buy_whose_connection_hangs_has_not_been_sent() -> Result<()> {
+    let mut t = TestRun::init(false).await?;
+    let silent = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let base = format!("https://{}/v1/", silent.local_addr()?).parse()?;
+    let hangs = Arc::new(Exchange {
+        api: Venue::local(Signer::ephemeral(false)?, base)?,
+        wake: Notify::new(),
+        recheck: Notify::new(),
+        lease_id: None,
+        reconcile_only: false,
+    });
+    hangs.api.logged_in_until(now() + 600_000);
+    let c = db::open(&t.path)?;
+    db::put(&c, "executor", &hangs.api.signer.wallet)?;
+    t.net.engine = Arc::new(Engine::execution(&t.net.cfg, &t.net.watch, hangs.clone()));
+    let h = t.plan(amount("50"))?.context("no order")?;
+    let over = async {
+        loop {
+            let i = Intent::by_hash(&c, &h)?.unwrap();
+            if !i.status.open() || i.status == Status::Unknown && db::flag(&c, "pause")? {
+                return Ok::<_, anyhow::Error>(i);
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let i = tokio::select! {
+        r = hangs.orders(&t.net) => { r?; bail!("the order loop ended") },
+        i = tokio::time::timeout(Duration::from_secs(8), over) => i??,
+    };
+    assert_eq!((i.status, i.filled.qty), (Status::Cancelled, ZERO));
+    assert!(!orders::intent_submitted_to_venue(&i));
+    let text = told(&c, RESULT)?;
+    assert!(
+        text.len() == 1 && text[0].contains("未买上，订单未发出（交易接口无法连接），已作废\n"),
+        "{text:?}"
+    );
+    assert!(!db::flag(&c, "pause")? && told(&c, PAUSED)?.is_empty());
     Ok(())
 }
 
@@ -3127,6 +3177,14 @@ impl Exit {
         cache.book("77", bids(shares, time));
         Ok(())
     }
+    /// The smallest buy is 1 USDT, as on the venue, and the ledger knows the market. The one
+    /// of the tests has smaller sizes.
+    async fn venue_sizes(&self) -> Result<()> {
+        let mut cache = self.t.net.cache.write().await;
+        let m = cache.markets.get_mut("77").unwrap();
+        m.min_value = ONE;
+        db::put(&self.c, "market_meta:77", m)
+    }
     /// The account sells `qty` of its 1000 shares, and the engine decides on it.
     async fn sells(&mut self, n: u64, qty: &str) -> Result<crate::engine::Decision> {
         let at = now();
@@ -3509,19 +3567,153 @@ async fn the_rest_of_a_follow_sell_goes_when_there_are_bids_again() -> Result<()
     )?;
     assert_eq!(of_sale, 2);
 
-    // Without bids for 20 seconds the rest is reported, and opening pauses.
-    let mut s = Exit::new().await?;
-    s.ready("4").await?;
-    s.sells(1, "1000").await?;
-    s.send().await?;
-    s.check().await?;
-    let over = s.queue()?[0].deadline(&s.t.net.cfg) + 1;
-    let engine = s.t.net.engine.clone();
-    let gone = db::write(&mut s.c, |c| engine.expire_pending_exits(c, over))?;
-    assert_eq!(gone, 1);
-    assert!(db::flag(&s.c, "pause")?);
-    assert_eq!(s.gap()?.expect("gap").gap_qty, s.holds()?);
+    // Without bids for 20 seconds the rest is reported. Opening pauses, unless all but a
+    // trifle was sold.
+    for (bids, pauses) in [("4", true), ("8.9", true), ("9", false), ("9.95", false)] {
+        let mut s = Exit::new().await?;
+        s.venue_sizes().await?;
+        s.ready(bids).await?;
+        s.sells(1, "1000").await?;
+        s.send().await?;
+        s.check().await?;
+        s.untroubled()?;
+        let queue = s.queue()?;
+        assert!(queue.len() == 1 && queue[0].rest, "{bids}: {queue:?}");
+        let over = queue[0].deadline(&s.t.net.cfg) + 1;
+        let engine = s.t.net.engine.clone();
+        let gone = db::write(&mut s.c, |c| engine.expire_pending_exits(c, over))?;
+        assert_eq!(gone, 1);
+        let rest = s.held.minus(amount(bids))?;
+        assert_eq!((s.holds()?, rest < ONE), (rest, !pauses), "{bids}");
+        assert_eq!(db::flag(&s.c, "pause")?, pauses, "{bids}");
+        assert_eq!(s.gap()?.expect("gap").gap_qty, rest);
+    }
     Ok(())
+}
+
+/// Less than one share that could not be sold is worth less than the smallest buy: it is
+/// told, and opening goes on. With more, opening pauses. That holds for every way an order
+/// can end, except that one the venue calls invalid pauses in any case.
+#[tokio::test]
+async fn a_follow_sell_that_leaves_next_to_nothing_does_not_stop_opening() -> Result<()> {
+    /// The account sells `first` of its 1000 shares and we our part. Then it sells the
+    /// others, and our order for them ends as `how` says.
+    async fn case(how: &str, first: &str, pauses: bool) -> Result<()> {
+        let case = format!("{how} {first}");
+        let mut s = Exit::new().await?;
+        s.venue_sizes().await?;
+        s.sells(1, first).await?.intent.expect("first order");
+        s.send().await?;
+        s.check().await?;
+        s.untroubled()?;
+        let held = s.holds()?;
+        s.ready("50").await?;
+        let others = amount("1000").minus(amount(first))?.to_string();
+        let hash = s.sells(2, &others).await?.intent.expect("second order");
+        let ends = |s: &Exit, change: &dyn Fn(&mut Submission)| -> Result<()> {
+            let k = format!("job:{hash}");
+            let mut sub = db::get::<Submission>(&s.c, &k)?.context("no order")?;
+            change(&mut sub);
+            db::put(&s.c, &k, &sub)
+        };
+        // The queue takes nothing back whose time is over.
+        let over = |sub: &mut Submission| {
+            sub.exit.as_mut().expect("exit").queued_ms -= crate::engine::QUEUED_EXIT_TTL_MS + 1;
+        };
+        let sold = match how {
+            // What a start does with an order that it finds unsent.
+            "unsent" => {
+                ends(&s, &|sub| sub.expires = 0)?;
+                assert!(s.t.take()?.is_none(), "{case}");
+                ZERO
+            }
+            // The book is gone when the order is about to be signed.
+            "unsigned" => {
+                ends(&s, &over)?;
+                let j = s.t.take()?.context("no order")?;
+                s.t.net.cache.write().await.books.clear();
+                s.t.x.dispatch(&s.t.net, &j).await?;
+                ZERO
+            }
+            "refused" => {
+                ends(&s, &over)?;
+                s.t.calls.refuse.store(400, SeqCst);
+                s.send().await?;
+                ZERO
+            }
+            // The venue has no record of it, and its signature has run out.
+            "unknown to the venue" => {
+                s.send().await?;
+                s.t.calls.missing.store(true, SeqCst);
+                *s.t.calls.status.lock().unwrap() = "NONE".to_owned();
+                s.t.calls.clock.store(PAST, SeqCst);
+                s.check().await?;
+                ZERO
+            }
+            // The venue took it. Its end counts once it is stable.
+            _ => {
+                s.send().await?;
+                let cut = (how == "cut").then(|| amount("4"));
+                *s.t.calls.cut.lock().unwrap() = cut;
+                let status = if how == "invalid" {
+                    "INVALIDATED"
+                } else {
+                    "CANCELLED"
+                };
+                *s.t.calls.status.lock().unwrap() = status.to_owned();
+                s.check().await?;
+                let key = format!("terminal:{hash}");
+                let (state, qty, _) = db::get::<(String, Amount, i64)>(&s.c, &key)?.unwrap();
+                db::put(&s.c, &key, &(state, qty, now() - 10_000))?;
+                s.check().await?;
+                cut.unwrap_or(ZERO)
+            }
+        };
+        let status = Intent::by_hash(&s.c, &hash)?.unwrap().status;
+        let ended = match how {
+            "cut" => Status::PartialCancelled,
+            "invalid" => Status::Failed,
+            _ => Status::Cancelled,
+        };
+        assert_eq!(status, ended, "{case}");
+        let rest = held.minus(sold)?;
+        assert!(s.queue()?.is_empty(), "{case}");
+        assert_eq!(s.holds()?, rest, "{case}");
+        assert_eq!(rest < ONE, !pauses || how == "invalid", "{case}: {rest}");
+        assert_eq!(s.gap()?.expect("gap").gap_qty, rest, "{case}");
+        assert_eq!(db::flag(&s.c, "pause")?, pauses, "{case}");
+        let told = |kind: &str| -> Result<Vec<String>> {
+            Ok(s.c
+                .prepare("SELECT body FROM alerts WHERE kind=?")?
+                .query_map([kind], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+        };
+        let soft = told("未卖出")?;
+        assert_eq!(told("暂停新开仓")?.is_empty(), !pauses, "{case}");
+        assert_eq!(soft.len(), usize::from(!pauses), "{case}: {soft:?}");
+        for text in soft {
+            let left = format!("还有 {} 份没卖出，", short(rest));
+            assert!(
+                text.contains(&left) && text.ends_with(crate::engine::LEFT_ALONE),
+                "{case}: {text}"
+            );
+        }
+        Ok(())
+    }
+    for how in [
+        "unsent",
+        "unsigned",
+        "refused",
+        "unknown to the venue",
+        "cancelled",
+    ] {
+        case(how, "950", false).await?;
+        case(how, "850", true).await?;
+    }
+    // 4 shares are sold of about 4.5, and of about 5.5.
+    case("cut", "550", false).await?;
+    case("cut", "450", true).await?;
+    case("invalid", "950", true).await
 }
 
 /// The trader sells again while our order for the first part is open. When that order

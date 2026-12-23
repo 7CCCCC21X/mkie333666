@@ -459,6 +459,88 @@ fn a_sale_that_cannot_go_out_for_twenty_seconds_is_reported() -> Result<()> {
     Ok(())
 }
 
+/// What could not be sold is told, however little it is. Opening pauses for it only when it
+/// is worth at least the smallest buy: one share, whichever way the exit ends.
+#[test]
+fn a_rest_of_next_to_no_value_does_not_stop_opening() -> Result<()> {
+    // Of 1000 shares the trader sells `first`, and we our part of them. Then the others go,
+    // and nobody bids. How the exit ends, and whether opening pauses.
+    for (first, how, pauses) in [
+        ("998.8", "timer", false),
+        ("998.8", "book", false),
+        ("900", "timer", false),
+        ("900", "book", false),
+        ("900", "closed", false),
+        ("890", "timer", true),
+        ("890", "book", true),
+        ("890", "closed", true),
+        // Without a record of the market, nothing is known to be small.
+        ("998.8", "unknown", true),
+    ] {
+        let case = format!("{first} {how}");
+        let mut s = Sim::independent()?;
+        // As on the venue. The simulation has smaller sizes.
+        s.m.min_value = a("1");
+        if how != "unknown" {
+            db::put(&s.c, &format!("market_meta:{}", s.m.id), &s.m)?;
+        }
+        if how == "closed" {
+            s.later(s.m.end - s.t - 6_000);
+        }
+        assert_eq!(s.trade(0, U, Sell, first)?.reason, "SELL", "{case}");
+        let rest = s.held()?;
+        assert!(rest >= s.m.min_qty, "{case}: {rest}");
+        assert_eq!(rest < s.m.min_value, first != "890", "{case}: {rest}");
+        s.later(1_000);
+        s.quotes(&[("0.40", "1000")]);
+        let others = a("1000").minus(a(first))?.to_string();
+        let id = s.waits(&others)?;
+        s.untroubled()?;
+        s.later(if how == "closed" { 5_000 } else { LIMIT + 1 });
+        if ["book", "closed"].contains(&how) {
+            assert!(s.tick(&[("0.40", "1000")])?.is_empty(), "{case}");
+        } else {
+            assert_eq!(s.expire()?, 1, "{case}");
+        }
+
+        // Told once, and on record.
+        assert!(s.queue()?.is_empty(), "{case}");
+        assert_eq!(s.paused()?, pauses, "{case}");
+        let (loud, soft) = (s.alerts("暂停新开仓")?, s.alerts("未卖出")?);
+        assert_eq!((loud.len(), soft.len()), (pauses.into(), (!pauses).into()));
+        let text = loud.first().or(soft.first()).context("no alert")?;
+        assert!(text.contains("份没卖出"), "{case}: {text}");
+        let small = "。只剩零头，不用处理，没有因此暂停开仓";
+        assert_eq!(text.ends_with(small), !pauses, "{case}: {text}");
+        assert!(s.row(&id)?.note.contains("份没卖出"), "{case}");
+        let gap = s.gap()?.with_context(|| format!("no gap: {case}"))?;
+        assert_eq!((gap.gap_qty, s.held()?), (rest, rest), "{case}");
+
+        // Another account's buy in the same round is followed, or not.
+        if how != "closed" {
+            s.quotes(&[("0.49", "100")]);
+            let reason = s.trade(1, U, Buy, "1000")?.reason;
+            assert_eq!(reason == "BUY", !pauses, "{case}: {reason}");
+        }
+    }
+
+    // Less than the venue takes in one sale is not even tried.
+    for (first, pauses) in [("900", false), ("890", true)] {
+        let mut s = Sim::new()?;
+        s.m.min_value = a("1");
+        assert_eq!(s.trade(0, U, Sell, first)?.reason, "SELL");
+        s.later(1_000);
+        s.m.min_qty = a("2");
+        let others = a("1000").minus(a(first))?.to_string();
+        let d = s.trade(0, U, Sell, &others)?;
+        assert_eq!(d.reason, "深度、限价或起订量", "{first}");
+        assert!(d.note.context("no note")?.contains("不到最小下单量"));
+        assert_eq!(s.paused()?, pauses, "{first}");
+        assert_eq!(s.gap()?.context("no gap")?.gap_qty, s.held()?);
+    }
+    Ok(())
+}
+
 /// The bids come back at the last moment, or a moment later and before the timer has run.
 #[test]
 fn bids_that_come_back_after_twenty_seconds_sell_nothing() -> Result<()> {

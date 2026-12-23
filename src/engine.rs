@@ -1,11 +1,11 @@
 mod exits;
 #[cfg(feature = "exchange")]
-pub(crate) use exits::{Again, bids_taken, queue_again};
+pub(crate) use exits::{Again, bids_taken, queue_again, sold_short};
 pub use exits::{
     ExitWait, Ours, PENDING_EXITS_KEY, PendingExit, QUEUED_EXIT_TTL_MS, load_pending_exits,
 };
+pub(crate) use exits::{LEFT_ALONE, exit_waits, limit_ms as exit_limit_ms, trifle};
 use exits::{Limits, Open, Sale};
-pub(crate) use exits::{exit_waits, limit_ms as exit_limit_ms};
 
 use crate::{
     config::{Config, Watchlist},
@@ -5328,7 +5328,7 @@ impl Engine {
         if unsold < limits.least {
             self.drop_waiting(c, &mut waiting, f, time)?;
             save_exit_gap(c, held_qty, "卖出深度或底价不足")?;
-            if limits.gone(left) {
+            if limits.gone(left) && !limits.trifle(unsold) {
                 db::pause(c, &f.id, "目标已经平仓，本策略未能退出")?;
             }
             let note = format!("要卖 {} 份，不到最小下单量", short(unsold));

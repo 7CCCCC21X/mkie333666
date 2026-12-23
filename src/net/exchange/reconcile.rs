@@ -263,6 +263,65 @@ fn exit_goes_on(
     queue_again(c, cfg, pe, again, t)
 }
 
+/// So many buys in a row that never left mean that none gets through: opening then pauses.
+const UNSENT_BUYS: usize = 3;
+
+/// How many buys in a row never left, from the newest back and `UNSENT_BUYS` at most. A buy
+/// that the venue took ends the row, and so does a person's resume.
+fn unsent_in_a_row(c: &Connection) -> Result<usize> {
+    let mut q = c.prepare_cached("SELECT data FROM intents WHERE rowid>? ORDER BY rowid DESC")?;
+    let mut rows = q.query([db::resumed(c)?.order])?;
+    let mut n = 0;
+    while n < UNSENT_BUYS
+        && let Some(r) = rows.next()?
+    {
+        // A record that cannot be read must not keep this order from being voided.
+        let Ok(i) = serde_json::from_str::<Intent>(r.get_ref(0)?.as_str()?) else {
+            break;
+        };
+        if i.side == Side::Sell {
+            continue;
+        }
+        if orders::intent_submitted_to_venue(&i) {
+            break;
+        }
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// Tells how the buy `i` ended, which was voided before the venue took it, as `why` says.
+/// It cost nothing and is not sent again, so opening goes on unless this keeps happening.
+fn buy_never_left(c: &Connection, i: &Intent, why: &str, t: i64) -> Result<()> {
+    let about = format!(
+        "市场 {} · 跟随 {} · {}{}",
+        i.market,
+        crate::monitor::display_name(c, &i.leader)?,
+        i.side.cn(),
+        i.dir.cn()
+    );
+    let mut open = String::new();
+    if !db::flag(c, "pause")? && !db::flag(c, "emergency")? {
+        let n = unsent_in_a_row(c)?;
+        if n >= UNSENT_BUYS {
+            return db::pause(
+                c,
+                &i.hash,
+                &format!("连续 {n} 笔买单没有发出，没有花钱。最近一笔：{why}\n{about}"),
+            );
+        }
+        open = format!("，也没有暂停开仓（连续第 {n} 笔，满 {UNSENT_BUYS} 笔才暂停）");
+    }
+    db::emit(
+        c,
+        &format!("receipt:{}:unsent", i.hash),
+        "本人订单核对",
+        t,
+        &format!("{about} · 未买上，{why}\n没有花钱{open}"),
+    )?;
+    Ok(())
+}
+
 /// Checks whether a chain receipt's fee violates the market's fee schedule or `intent.fee_hold`
 /// (B13). Returns `Some((reason, blocks_reconcile))` where `blocks_reconcile == true` means
 /// `orders::reconcile` would reject or corrupt the ledger (`fee >= qty` on Legacy BUY or
@@ -562,7 +621,9 @@ fn claim_all_and_voided(
                 why: WHY,
                 from: time,
             };
-            if !exit_goes_on(c, cfg, &sub, &again, time)? {
+            if p.buy {
+                buy_never_left(c, &intent, WHY, time)?;
+            } else if !exit_goes_on(c, cfg, &sub, &again, time)? {
                 sync_sell_exit_gap(
                     c,
                     cfg,
@@ -573,12 +634,11 @@ fn claim_all_and_voided(
                     Some("实盘跟卖提交前作废，存在未平余仓，请核对"),
                 )?;
                 let leader = crate::monitor::display_name(c, &intent.leader)?;
-                let action = if p.buy { "未买上，" } else { "" };
                 db::pause(
                     c,
                     &hash,
                     &format!(
-                        "市场 {} · 跟随 {leader} · {}{} · {action}{WHY}",
+                        "市场 {} · 跟随 {leader} · {}{} · {WHY}",
                         intent.market,
                         intent.side.cn(),
                         intent.dir.cn()
@@ -1229,6 +1289,10 @@ impl Exchange {
         // market terms and the durable reservation *after* authentication and before signing.
         let session = self.api.jwt().await;
         let fresh = session.is_ok() && Self::current_market(net, j).await;
+        let why = match &session {
+            Ok(_) => "签名前保护检查未通过，未提交订单".to_owned(),
+            Err(e) => format!("登录交易所失败（{}），未提交订单", clip(&e.to_string(), 80)),
+        };
         // A login the venue has put off fails again until then.
         let from = self.api.wait_until();
         let hash = j.hash.clone();
@@ -1253,7 +1317,6 @@ impl Exchange {
                     || !allowed_with_cfg(c, Some(&cfg), &intent, &sub, t)?
                     || !funds_ok_for(c, &cfg, &intent, &sub, t)?
                 {
-                    const WHY: &str = "签名前保护检查未通过，未提交订单";
                     orders::reconcile(c, &cfg, &hash, Status::Cancelled, Receipt::default(), t)?;
                     Intent::update_meta(c, &hash, Some(VOID_BEFORE_SEND.into()), None, None, None)?;
                     Intent::update_lifecycle(
@@ -1261,15 +1324,17 @@ impl Exchange {
                         &hash,
                         None,
                         Some(VOID_BEFORE_SEND.into()),
-                        Some(WHY.into()),
+                        Some(why.clone()),
                         Some("PREFLIGHT".into()),
                     )?;
                     let again = Again::Unsent {
                         hash: &hash,
-                        why: WHY,
+                        why: &why,
                         from,
                     };
-                    if !exit_goes_on(c, &cfg, &sub, &again, t)? {
+                    if sub.plan.buy {
+                        buy_never_left(c, &intent, &why, t)?;
+                    } else if !exit_goes_on(c, &cfg, &sub, &again, t)? {
                         sync_sell_exit_gap(
                             c,
                             &cfg,
@@ -1279,7 +1344,7 @@ impl Exchange {
                             t,
                             Some("实盘跟卖签名前保护检查未通过，存在未平余仓，请核对"),
                         )?;
-                        db::pause(c, &hash, WHY)?;
+                        db::pause(c, &hash, &why)?;
                     }
                     return Ok((false, true));
                 }
@@ -1335,7 +1400,8 @@ impl Exchange {
         }
         if let Err(e) = &result {
             if let Some(why) = e.downcast_ref::<NotSent>() {
-                self.not_sent(net, &j.hash, why).await?;
+                // It is over and says why itself. The order check did not fail.
+                return self.not_sent(net, &j.hash, why).await;
             } else if let Some(he) = e.downcast_ref::<VenueHttpError>() {
                 self.unknown_with_error(
                     net,
@@ -1396,12 +1462,6 @@ impl Exchange {
                         err_msg.clone().or_else(|| Some(reason.to_owned())),
                         Some(cancel_src),
                     )?;
-                    let leader = crate::monitor::display_name(c, &i.leader)?;
-                    let action = if i.side == Side::Buy {
-                        "未买上，"
-                    } else {
-                        ""
-                    };
                     let detail_suffix = match (&err_code, &err_msg) {
                         (Some(code), Some(msg)) => format!(" [{code}: {msg}]"),
                         (Some(code), None) => format!(" [{code}]"),
@@ -1409,6 +1469,11 @@ impl Exchange {
                         (None, None) => String::new(),
                     };
                     let why = format!("{reason}{detail_suffix}");
+                    let what = format!("订单未发出（{why}），已作废");
+                    if i.side == Side::Buy {
+                        buy_never_left(c, &i, &what, t)?;
+                        return Ok(Some(i.market));
+                    }
                     let again = Again::Unsent {
                         hash: &key,
                         why: &why,
@@ -1430,11 +1495,12 @@ impl Exchange {
                         t,
                         Some("实盘跟卖订单未发出，存在未平余仓，请核对"),
                     )?;
+                    let leader = crate::monitor::display_name(c, &i.leader)?;
                     db::pause(
                         c,
                         &key,
                         &format!(
-                            "市场 {} · 跟随 {leader} · {}{} · {action}订单未发出（{why}），已作废",
+                            "市场 {} · 跟随 {leader} · {}{} · {what}",
                             i.market,
                             i.side.cn(),
                             i.dir.cn()

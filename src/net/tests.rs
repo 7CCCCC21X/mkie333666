@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     config::{EXCHANGES, USDT},
-    net::chain::{ANNOUNCED_RETRY_MS, Head},
+    net::chain::{ANNOUNCED_RETRY_MS, Head, Patience, recorded, request_recovery},
     protocol::{Direction, FILLED, TRANSFER, keccak, topic_address},
     replay::Simulation,
     units::{Amount, ONE, ZERO, beijing_day, hex_height},
@@ -312,10 +312,463 @@ async fn confirmed_range_finds_forwarded_funds_retries_404_and_reports_transient
     assert!(!net.sync_once(10).await?);
     // The crossing, the new account and turning automatic following on.
     assert_eq!(db::notifications(&c)?["queued"], 3);
+    // The checkpoint's block is another one now: nothing is read, and the scan says why.
     changed.store(true, SeqCst);
-    assert!(net.sync_once(10).await.is_err());
-    assert!(db::flag(&c, "reorg")? && db::flag(&c, "emergency")?);
-    assert!(db::control(&c, db::Control::Resume).is_err());
+    let e = net.sync_once(10).await.unwrap_err().to_string();
+    assert_eq!(e, "记录到的区块 13 已不在链上");
+    assert!(!db::flag(&c, "reorg")? && !db::flag(&c, "emergency")? && !db::flag(&c, "pause")?);
+    Ok(())
+}
+#[tokio::test]
+async fn a_balance_too_low_for_a_transfer_never_holds_the_confirmed_scan() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let root = w.funding_and_relay[0].clone();
+    let (known, short) = (w.accounts[0].address.clone(), w.accounts[1].address.clone());
+    let dropped = format!("0x{:040x}", 77);
+    let rows = vec![
+        transfer_log(11, 1, &dropped, &known),
+        transfer_log(12, 2, &short, &root),
+    ];
+    let height = Arc::new(AtomicU64::new(13));
+    let tip = height.clone();
+    let base = now() - 600_000;
+    let mock = Mock::start(move |_, v| {
+        let p = &v["params"];
+        match v["method"].as_str().unwrap() {
+            "eth_blockNumber" => rpc(json!(format!("0x{:x}", tip.load(SeqCst)))),
+            "eth_getBlockByNumber" => {
+                let num = hex_height(p[0].as_str().unwrap()).unwrap();
+                rpc(block(num, base + 1000 * num as i64))
+            }
+            "eth_getLogs" => rpc(filter_logs(&p[0], &rows)),
+            "eth_call" => rpc(json!(format!("0x{:064x}", amount("7").0))),
+            "eth_getCode" => rpc(json!("0x")),
+            _ => panic!("unexpected RPC method"),
+        }
+    })
+    .await?;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("test.sqlite");
+    let clients = ReadClients::local(mock.url.clone(), local_ws().await?.1)?;
+    let net = Network::new(&path, cfg, w.clone(), clients, vec![])?;
+    let c = db::open(&path)?;
+    assert!(!net.sync_once(10).await?);
+    // What a version that kept a dropped candidate's balance left in the ledger.
+    let mut g = Graph::load(&c, &w)?;
+    g.balances.insert(dropped.clone(), amount("100"));
+    g.save(&c)?;
+    // Both senders pay out 1200 U, more than the ledger has for them.
+    height.store(15, SeqCst);
+    assert!(!net.sync_once(10).await?);
+    assert_eq!(db::get::<Head>(&c, "head")?.unwrap().height, 12);
+    let g = Graph::load(&c, &w)?;
+    assert_eq!(g.balances[&known], amount("1207"));
+    assert!(!g.balances.contains_key(&dropped) && !g.balances.contains_key(&short));
+    // The next round reads them again instead of waiting for the hundredth block.
+    height.store(16, SeqCst);
+    assert!(!net.sync_once(10).await?);
+    let g = Graph::load(&c, &w)?;
+    assert_eq!(g.balances[&short], amount("7"));
+    assert_eq!(g.last_snapshot, Some(13));
+    Ok(())
+}
+fn patience(refused: u64, replaced: u64) -> Patience {
+    let [refused, replaced] = [refused, replaced].map(Duration::from_secs);
+    Patience { refused, replaced }
+}
+/// A node at block `tip` that serves headers of any age, state of the newest 128 blocks and
+/// logs of the newest `logs_kept`, as the public nodes do.
+async fn pruned_node(
+    tip: Arc<AtomicU64>,
+    logs_kept: u64,
+    base: i64,
+    rows: Vec<Value>,
+) -> Result<Mock> {
+    Mock::start(move |_, v| {
+        let p = &v["params"];
+        let tip = tip.load(SeqCst);
+        let at = |v: &Value| hex_height(v.as_str().unwrap()).unwrap();
+        let error = |why: &str| (200, json!({"jsonrpc":"2.0","id":1,"error":{"message":why}}));
+        match v["method"].as_str().unwrap() {
+            "eth_blockNumber" => rpc(json!(format!("0x{tip:x}"))),
+            "eth_getBlockByNumber" => rpc(block(at(&p[0]), base + 450 * at(&p[0]) as i64)),
+            "eth_call" | "eth_getCode" if at(&p[1]) + 128 < tip => error("missing trie node"),
+            "eth_call" => rpc(json!(format!("0x{:064x}", amount("5000").0))),
+            "eth_getCode" => rpc(json!("0x")),
+            "eth_getLogs" if at(&p[0]["fromBlock"]) + logs_kept < tip => error("archive"),
+            "eth_getLogs" => rpc(filter_logs(&p[0], &rows)),
+            _ => panic!("unexpected RPC method"),
+        }
+    })
+    .await
+}
+/// A ledger whose scan stopped at `height`, with every balance read there.
+async fn stopped_at(
+    net: &Network,
+    c: &rusqlite::Connection,
+    w: &Watchlist,
+    height: u64,
+) -> Result<()> {
+    assert!(!net.sync_once(10).await?);
+    assert_eq!(db::get::<Head>(c, "head")?.unwrap().height, height);
+    let g = Graph::load(c, w)?;
+    assert_eq!((g.balances.len(), g.last_snapshot), (56, Some(height)));
+    Ok(())
+}
+#[tokio::test]
+async fn a_long_catch_up_never_asks_for_state_the_nodes_no_longer_have() -> Result<()> {
+    let (mut cfg, w) = settings()?;
+    cfg.max_block_range = 100;
+    let root = w.funding_and_relay[0].clone();
+    let known = w.accounts[0].address.clone();
+    let relay = format!("0x{:040x}", 51);
+    // The forwarding address makes the scan ask whether it is a contract.
+    let rows = vec![
+        transfer_log(1_100, 1, &root, &relay),
+        transfer_log(1_100, 2, &relay, &known),
+    ];
+    let tip = Arc::new(AtomicU64::new(1_003));
+    let mock = pruned_node(tip.clone(), 100_000, now() - 3_600_000, rows).await?;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("test.sqlite");
+    let clients = ReadClients::local(mock.url.clone(), local_ws().await?.1)?;
+    let net = Network::new(&path, cfg, w.clone(), clients, vec![])?;
+    let c = db::open(&path)?;
+    stopped_at(&net, &c, &w, 1_000).await?;
+    tip.store(2_003, SeqCst);
+    for height in (1_100..2_000).step_by(100) {
+        assert!(net.sync_once(100).await?, "more blocks after {height}");
+        assert_eq!(db::get::<Head>(&c, "head")?.unwrap().height, height);
+    }
+    // No audit on the way: the balances are those of the start and the transfers since.
+    let g = Graph::load(&c, &w)?;
+    assert_eq!(g.last_snapshot, Some(1_000));
+    assert_eq!(g.balances[&known], amount("6200"));
+    assert!(g.candidates.contains_key(&relay));
+    // Caught up, the audit follows.
+    assert!(!net.sync_once(100).await?);
+    let g = Graph::load(&c, &w)?;
+    assert_eq!(g.last_snapshot, Some(2_000));
+    assert_eq!(g.balances[&known], amount("5000"));
+    assert_eq!(g.balances[&relay], amount("5000"));
+    Ok(())
+}
+#[tokio::test]
+async fn blocks_no_node_serves_any_more_are_left_out_and_the_scan_goes_on() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let known = w.accounts[0].address.clone();
+    let tip = Arc::new(AtomicU64::new(1_003));
+    let base = now() - 20_003 * 450;
+    let mock = pruned_node(tip.clone(), 10_000, base, vec![]).await?;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("test.sqlite");
+    let clients = ReadClients::local(mock.url.clone(), local_ws().await?.1)?;
+    let net = Network::new(&path, cfg, w.clone(), clients, vec![])?;
+    let c = db::open(&path)?;
+    stopped_at(&net, &c, &w, 1_000).await?;
+    let mut g = Graph::load(&c, &w)?;
+    g.save(&c)?;
+    c.execute(
+        "INSERT INTO provisional VALUES('early',1001,'0x01'),('late',20001,'0x02')",
+        [],
+    )?;
+    // A block that is still served, or one too close to call, is no reason to give up on.
+    for height in [1_200, 11_000] {
+        tip.store(height, SeqCst);
+        assert_eq!(net.next_block_refused().await, None, "{height}");
+    }
+    tip.store(20_003, SeqCst);
+    assert_eq!(net.next_block_refused().await, Some(1_000));
+    // Not before the nodes have refused for as long as it takes.
+    let patient = net.scan_loop(patience(60, 60));
+    assert!(timeout(Duration::from_secs(1), patient).await.is_err());
+    assert_eq!(db::get::<Head>(&c, "head")?.unwrap().height, 1_000);
+    assert_eq!(db::get::<bool>(&c, "health:BSC RPC")?, Some(false));
+    let scan = net.scan_loop(patience(0, 60));
+    assert!(timeout(Duration::from_secs(2), scan).await.is_err());
+    let at = |n: i64| (base + 450 * n) / 1000 * 1000;
+    assert_eq!(db::get::<Head>(&c, "head")?.unwrap().height, 20_000);
+    assert_eq!(db::get::<bool>(&c, "health:BSC RPC")?, Some(true));
+    {
+        let cache = net.cache.read().await;
+        assert_eq!(
+            (cache.checkpoint, cache.recorded_since),
+            (20_000, at(20_000))
+        );
+    }
+    // Every balance is read again, and nothing that relied on the blocks left out remains.
+    g = Graph::load(&c, &w)?;
+    assert_eq!((g.balances.len(), g.last_snapshot), (56, Some(20_000)));
+    let waiting: Vec<String> = c
+        .prepare("SELECT id FROM provisional")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    assert_eq!(waiting, ["late"]);
+    let since = db::get::<i64>(&c, &format!("{}{known}", crate::monitor::TRACKED))?;
+    assert_eq!(since, Some(at(20_000)));
+    let alert: String = c.query_row(
+        "SELECT body FROM alerts WHERE kind='链上记录'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(alert.contains("1001 到 20000"), "{alert}");
+    // A round is complete before the gap and after it, never across it.
+    db::put(
+        &c,
+        "head",
+        &json!({"height":30_000,"hash":"0x","time":at(30_000)}),
+    )?;
+    for (start, end, complete) in [
+        (900, 950, false),
+        (1_010, 1_020, false),
+        (19_990, 20_010, false),
+        (20_000, 20_600, false),
+        (20_010, 20_600, true),
+        (29_990, 30_010, false),
+    ] {
+        assert_eq!(recorded(&c, at(start), at(end))?, complete, "{start}");
+    }
+    db::put(&c, "first_snapshot", &at(100))?;
+    assert!(recorded(&c, at(900), at(950))?);
+    assert!(!recorded(&c, at(990), at(1_010))?);
+    // The next start reads the same.
+    let clients = ReadClients::local(mock.url.clone(), local_ws().await?.1)?;
+    let again = Network::new(&path, settings()?.0, w, clients, vec![])?;
+    assert_eq!(again.cache.read().await.recorded_since, at(20_000));
+    Ok(())
+}
+/// A node at block `tip` without any logs. From block `fork` on, unless that is 0, its blocks
+/// are others than those of a node without one.
+async fn forked_node(tip: Arc<AtomicU64>, fork: Arc<AtomicU64>, base: i64) -> Result<Mock> {
+    Mock::start(move |_, v| {
+        let p = &v["params"];
+        match v["method"].as_str().unwrap() {
+            "eth_chainId" => rpc(json!("0x38")),
+            "eth_blockNumber" => rpc(json!(format!("0x{:x}", tip.load(SeqCst)))),
+            "eth_getBlockByNumber" => {
+                let n = hex_height(p[0].as_str().unwrap()).unwrap();
+                let mut header = block(n, base + 450 * n as i64);
+                if (1..=n).contains(&fork.load(SeqCst)) {
+                    header["hash"] = json!(keccak(format!("fork-{n}")));
+                }
+                rpc(header)
+            }
+            "eth_call" => rpc(json!(format!("0x{:064x}", amount("5000").0))),
+            "eth_getLogs" => rpc(json!([])),
+            method => panic!("unexpected read {method}"),
+        }
+    })
+    .await
+}
+/// A ledger whose scan has confirmed block 1000, and the two nodes it reads.
+struct Forked {
+    net: Network,
+    c: rusqlite::Connection,
+    w: Watchlist,
+    tip: Arc<AtomicU64>,
+    forks: [Arc<AtomicU64>; 2],
+    base: i64,
+    _held: ([Mock; 2], tempfile::TempDir),
+}
+impl Forked {
+    async fn new() -> Result<Self> {
+        let (cfg, w) = settings()?;
+        let tip = Arc::new(AtomicU64::new(1_003));
+        let forks = [Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0))];
+        let base = now() - 1_003 * 450;
+        let nodes = [
+            forked_node(tip.clone(), forks[0].clone(), base).await?,
+            forked_node(tip.clone(), forks[1].clone(), base).await?,
+        ];
+        let clients = ReadClients::local_nodes(
+            nodes.iter().map(|n| n.url.clone()).collect(),
+            vec![local_ws().await?.1],
+        )?;
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("test.sqlite");
+        let net = Network::new(&path, cfg, w.clone(), clients, vec![])?;
+        let c = db::open(&path)?;
+        stopped_at(&net, &c, &w, 1_000).await?;
+        Ok(Self {
+            net,
+            c,
+            w,
+            tip,
+            forks,
+            base,
+            _held: (nodes, tmp),
+        })
+    }
+    /// Runs the scan for as long as it takes to do what it is about to do.
+    async fn scan(&self, patience: Patience) {
+        let scan = self.net.scan_loop(patience);
+        assert!(timeout(Duration::from_secs(1), scan).await.is_err());
+    }
+    /// Whether everything is stopped, and by what: reorganisation, emergency stop, pause.
+    fn flags(&self) -> Result<[bool; 3]> {
+        Ok([
+            db::flag(&self.c, "reorg")?,
+            db::flag(&self.c, "emergency")?,
+            db::flag(&self.c, "pause")?,
+        ])
+    }
+    fn height(&self) -> Result<u64> {
+        Ok(db::get::<Head>(&self.c, "head")?.unwrap().height)
+    }
+    /// The newest alert of a kind.
+    fn alert(&self, kind: &str) -> Result<String> {
+        let body = "SELECT body FROM alerts WHERE kind=? ORDER BY rowid DESC LIMIT 1";
+        Ok(self.c.query_row(body, [kind], |r| r.get(0))?)
+    }
+    fn state(&self) -> Result<BTreeMap<String, String>> {
+        let mut q = self.c.prepare("SELECT key,value FROM kv")?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+/// Public nodes disagree on the newest blocks now and then. As long as one of them has the
+/// last confirmed block, the record goes on with that one.
+#[tokio::test]
+async fn a_node_on_other_blocks_neither_stops_the_bot_nor_holds_the_scan() -> Result<()> {
+    let f = Forked::new().await?;
+    assert_eq!(f.net.http.leader(), 0);
+    f.forks[0].store(990, SeqCst);
+    f.tip.store(1_010, SeqCst);
+    assert!(!f.net.sync_once(100).await?);
+    assert_eq!((f.height()?, f.net.http.leader()), (1_007, 1));
+    // The other way round as well.
+    f.forks[0].store(0, SeqCst);
+    f.forks[1].store(990, SeqCst);
+    f.tip.store(1_020, SeqCst);
+    assert!(!f.net.sync_once(100).await?);
+    assert_eq!((f.height()?, f.net.http.leader()), (1_017, 0));
+    assert_eq!(f.flags()?, [false; 3]);
+    Ok(())
+}
+
+/// Only when no node has the last confirmed block, and that for a while, everything stops.
+/// The operator's `recover` lets the scan look again. The block is on the chain after all,
+/// so the record goes on from it.
+#[tokio::test]
+async fn a_stop_after_a_false_reorganisation_is_lifted_without_a_gap() -> Result<()> {
+    let mut f = Forked::new().await?;
+    for fork in &f.forks {
+        fork.store(990, SeqCst);
+    }
+    f.tip.store(1_010, SeqCst);
+    let e = f.net.sync_once(100).await.unwrap_err().to_string();
+    assert_eq!(e, "记录到的区块 1000 已不在链上");
+    f.scan(patience(60, 60)).await;
+    assert_eq!(f.flags()?, [false; 3], "not at once");
+    assert_eq!(db::get::<bool>(&f.c, "health:BSC RPC")?, Some(false));
+    f.scan(patience(60, 0)).await;
+    assert_eq!(f.flags()?, [true; 3]);
+    let alert = f.alert("暂停新开仓")?;
+    assert!(alert.contains("predict-cluster recover"), "{alert}");
+    let why = db::get::<String>(&f.c, "why:BSC RPC")?.unwrap();
+    assert_eq!(why, "链重组停机中，等待人工解除");
+    // Without the operator nothing moves, not even once the nodes agree again.
+    f.forks[1].store(0, SeqCst);
+    f.scan(patience(60, 0)).await;
+    assert_eq!((f.height()?, f.flags()?), (1_000, [true; 3]));
+    let refused = db::control(&f.c, db::Control::Resume).unwrap_err();
+    assert!(refused.to_string().contains("recover"), "{refused}");
+    // Asked without `yes`, the command only says what it would do.
+    let told = db::write(&mut f.c, |c| request_recovery(c, false))?;
+    assert!(told.contains("predict-cluster recover yes"), "{told}");
+    f.scan(patience(60, 0)).await;
+    assert_eq!((f.height()?, f.flags()?), (1_000, [true; 3]));
+    db::write(&mut f.c, |c| request_recovery(c, true))?;
+    f.scan(patience(60, 0)).await;
+    // The scan goes on from where it was. Trading waits for the operator to resume it.
+    assert_eq!((f.height()?, f.flags()?), (1_007, [false, true, true]));
+    assert_eq!(db::get::<bool>(&f.c, "health:BSC RPC")?, Some(true));
+    let alert = f.alert("链上记录")?;
+    assert!(
+        alert.contains("没有中断") && alert.contains("resume"),
+        "{alert}"
+    );
+    let first = db::get::<i64>(&f.c, "first_snapshot")?.unwrap();
+    assert_eq!(first, (f.base + 450 * 1_000) / 1000 * 1000);
+    assert!(recorded(&f.c, first + 1, first + 1000)?);
+    db::control(&f.c, db::Control::Resume)?;
+    assert_eq!(f.flags()?, [false; 3]);
+    assert!(db::write(&mut f.c, |c| request_recovery(c, true)).is_err());
+    Ok(())
+}
+
+/// The last confirmed block is gone for good. `recover` starts the record again from the
+/// newest confirmed block and keeps every setting.
+#[tokio::test]
+async fn a_stop_after_a_real_reorganisation_is_lifted_with_a_new_baseline() -> Result<()> {
+    let mut f = Forked::new().await?;
+    let (cfg, w, wallet) = (settings()?.0, f.w.clone(), f.w.accounts[0].address.clone());
+    db::write(&mut f.c, |c| {
+        let list = crate::follow::configured(&cfg, &w, false);
+        crate::follow::adopt(c, &cfg, &w, &list, now())?;
+        crate::follow::set_auto(c, true, now())?;
+        c.execute("INSERT INTO provisional VALUES('early',1005,'0x01')", [])?;
+        // A request made for an earlier stop does not lift this one: `reorg` clears it.
+        db::put(c, "recover", &true)?;
+        db::put(c, "proof:0xaa", &json!({"kept": true}))
+    })?;
+    for fork in &f.forks {
+        fork.store(990, SeqCst);
+    }
+    f.tip.store(1_010, SeqCst);
+    f.scan(patience(60, 0)).await;
+    assert_eq!(f.flags()?, [true; 3]);
+    let before = f.state()?;
+    let accounts = Graph::load(&f.c, &f.w)?.accounts;
+    assert!(!before.contains_key("recover"));
+    f.tip.store(1_020, SeqCst);
+    db::write(&mut f.c, |c| request_recovery(c, true))?;
+    f.scan(patience(60, 0)).await;
+    assert_eq!((f.height()?, f.flags()?), (1_017, [false, true, true]));
+    let head = db::get::<Head>(&f.c, "head")?.unwrap();
+    assert_eq!(head.hash, keccak("fork-1017"));
+    let alert = f.alert("链上记录")?;
+    for text in ["链重组停机已解除", "1001 到 1017", "resume"] {
+        assert!(alert.contains(text), "{text}: {alert}");
+    }
+    // The fills and balances of the replaced blocks are gone, and rounds that were open
+    // then are not traded.
+    let waiting = "SELECT count(*) FROM provisional";
+    assert_eq!(f.c.query_row(waiting, [], |r| r.get::<_, i64>(0))?, 0);
+    assert_eq!(Graph::load(&f.c, &f.w)?.last_snapshot, Some(1_017));
+    assert_eq!(f.net.cache.read().await.recorded_since, head.time);
+    let tracked = format!("{}{wallet}", crate::monitor::TRACKED);
+    assert_eq!(db::get::<i64>(&f.c, &tracked)?, Some(head.time));
+    assert_eq!(Graph::load(&f.c, &f.w)?.accounts, accounts);
+    // Nothing else has changed: the follow list, the settings and the orders are kept.
+    let after = f.state()?;
+    let changed = |key: &String| {
+        ["head", "watch_graph", "reorg", "recover"].contains(&key.as_str())
+            || [
+                "health:",
+                "why:",
+                "outage:",
+                "tracked:",
+                "scan_gap:",
+                "wallet_mon:",
+            ]
+            .iter()
+            .any(|kind| key.starts_with(kind))
+    };
+    for key in before
+        .keys()
+        .chain(after.keys())
+        .filter(|key| !changed(key))
+    {
+        assert_eq!(before.get(key), after.get(key), "{key}");
+    }
+    assert!(before.contains_key(crate::follow::IN_FORCE));
+    // The operator resumes, and the scan goes on from there.
+    db::control(&f.c, db::Control::Resume)?;
+    f.tip.store(1_030, SeqCst);
+    assert!(!f.net.sync_once(100).await?);
+    assert_eq!((f.height()?, f.flags()?), (1_027, [false; 3]));
     Ok(())
 }
 #[tokio::test]
@@ -972,7 +1425,8 @@ async fn a_rest_page_keeps_the_rows_before_an_unmappable_one() -> Result<()> {
 }
 
 #[tokio::test]
-async fn wss_fill_followed_by_confirmed_logs_executes_once_and_detects_reorg() -> Result<()> {
+async fn wss_fill_followed_by_confirmed_logs_executes_once_and_a_revoked_one_freezes_its_round()
+-> Result<()> {
     let (mut cfg, w) = settings()?;
     cfg.expiry = 30_000;
     cfg.book_age = 30_000;
@@ -993,7 +1447,7 @@ async fn wss_fill_followed_by_confirmed_logs_executes_once_and_detects_reorg() -
         })
     };
     let trade = log(11);
-    let removed = log(12);
+    let later = log(12);
     let sale = |index: u64| {
         let mut row = trade.clone();
         row["logIndex"] = json!(format!("0x{index:x}"));
@@ -1015,6 +1469,8 @@ async fn wss_fill_followed_by_confirmed_logs_executes_once_and_detects_reorg() -
     let height = n.clone();
     let asked = Arc::new(AtomicU64::new(0));
     let lagging = asked.clone();
+    let replaced = Arc::new(AtomicBool::new(false));
+    let other = replaced.clone();
     let mock = Mock::start(move |_, v| {
         let p = &v["params"];
         match v["method"].as_str().unwrap() {
@@ -1025,7 +1481,11 @@ async fn wss_fill_followed_by_confirmed_logs_executes_once_and_detects_reorg() -
                 if number == 11 && lagging.fetch_add(1, SeqCst) < 2 {
                     return rpc(Value::Null);
                 }
-                rpc(block(number, t))
+                let mut header = block(number, t);
+                if number == 12 && other.load(SeqCst) {
+                    header["hash"] = json!(keccak("replacement"));
+                }
+                rpc(header)
             }
             "eth_getLogs" => rpc(filter_logs(&p[0], &rows)),
             "eth_call" if p[0]["data"].as_str().unwrap().starts_with("0x4e1273f4") => {
@@ -1075,7 +1535,7 @@ async fn wss_fill_followed_by_confirmed_logs_executes_once_and_detects_reorg() -
     {
         let mut cache = net.cache.write().await;
         cache.checkpoint = 10;
-        cache.first_snapshot = initial.time;
+        cache.recorded_since = initial.time;
         cache.book(
             "77",
             crate::protocol::Book {
@@ -1100,7 +1560,7 @@ async fn wss_fill_followed_by_confirmed_logs_executes_once_and_detects_reorg() -
             s.send(Frame::text(json!({"id":i,"result":result}).to_string()))
                 .await?;
         }
-        for row in [&trade, &trade, &part_a, &part_a, &part_b, &removed] {
+        for row in [&trade, &trade, &part_a, &part_a, &part_b, &later] {
             s.send(Frame::text(
                 json!({"method":"eth_subscription","params":{"subscription":"sub2","result":row}})
                     .to_string(),
@@ -1170,15 +1630,32 @@ async fn wss_fill_followed_by_confirmed_logs_executes_once_and_detects_reorg() -
     net.sync_once(1).await?;
     assert_eq!(count()?, 2);
     assert_eq!(db::get::<Head>(&c, "head")?.unwrap().height, 11);
+    // Block 12 was replaced before it was confirmed, and the new one does not have its fill.
+    // The round of that fill is frozen. Everything else goes on, the scan included.
+    assert!(!db::flag(&c, "lock:77")?);
+    replaced.store(true, SeqCst);
     n.store(15, SeqCst);
-    assert!(net.sync_once(1).await.is_err());
-    assert!(db::flag(&c, "reorg")?);
+    assert!(net.sync_once(1).await?, "the range is read again");
+    assert_eq!(db::get::<Head>(&c, "head")?.unwrap().height, 11);
+    assert!(!net.sync_once(1).await?);
+    assert_eq!(db::get::<Head>(&c, "head")?.unwrap().height, 12);
+    let why: String = c.query_row(
+        "SELECT body FROM alerts WHERE kind='市场已冻结'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(
+        why.contains("已被链撤销") && why.contains("区块 12"),
+        "{why}"
+    );
+    assert!(db::flag(&c, "lock:77")?);
+    assert!(!db::flag(&c, "reorg")? && !db::flag(&c, "emergency")? && !db::flag(&c, "pause")?);
     Ok(())
 }
 
 /// The confirmed range asks only for the wallets watched now. A wallet deleted between its
 /// realtime fill and the scan of that block is no longer among them, and its fill is still
-/// on the chain: no reorg. A fill whose block is no longer the chain's still stops everything.
+/// on the chain. So is one whose block was replaced by another that holds it too.
 #[tokio::test]
 async fn a_fill_of_a_wallet_deleted_before_its_block_is_confirmed_is_no_reorg() -> Result<()> {
     let (cfg, w) = settings()?;
@@ -1238,12 +1715,25 @@ async fn a_fill_of_a_wallet_deleted_before_its_block_is_confirmed_is_no_reorg() 
             r.get::<_, i64>(0)
         })
     };
-    // The realtime feed acted on the wallet's fill in block 11, and then the owner deleted
-    // the wallet.
-    c.execute(
-        "INSERT INTO provisional VALUES(?,?,?)",
-        rusqlite::params![format!("56:{}:1", keccak("trade-11")), 11, keccak("11")],
-    )?;
+    let frozen = |c: &rusqlite::Connection| {
+        c.query_row(
+            "SELECT count(*) FROM alerts WHERE kind='市场已冻结'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+    };
+    // The realtime feed acted on both fills of the wallet, and then the owner deleted it.
+    // It had the second one from another block than the one that is on the chain now.
+    let acted = |c: &rusqlite::Connection, n: u64, block: &str| -> Result<()> {
+        let id = format!("56:{}:1", keccak(format!("trade-{n}")));
+        db::raw(c, "chain", &id, t, &fill(n))?;
+        c.execute(
+            "INSERT INTO provisional VALUES(?,?,?)",
+            rusqlite::params![id, n as i64, keccak(block)],
+        )?;
+        Ok(())
+    };
+    acted(&c, 11, "11")?;
     db::write(&mut c, |c| {
         crate::follow::adopt(c, &cfg, &w, &crate::follow::configured(&cfg, &w, false), t)?;
         let revision = crate::follow::revision(c, &cfg, &w)?;
@@ -1265,18 +1755,14 @@ async fn a_fill_of_a_wallet_deleted_before_its_block_is_confirmed_is_no_reorg() 
     assert!(!net.sync_once(1).await?);
     assert_eq!(db::get::<Head>(&c, "head")?.unwrap().height, 11);
     assert!(!db::flag(&c, "reorg")? && !db::flag(&c, "emergency")? && !db::flag(&c, "pause")?);
-    // The same fill id in another block than the chain's: that block was replaced.
-    c.execute(
-        "INSERT INTO provisional VALUES(?,?,?)",
-        rusqlite::params![
-            format!("56:{}:1", keccak("trade-12")),
-            12,
-            keccak("replaced-12")
-        ],
-    )?;
+    acted(&c, 12, "replaced-12")?;
     n.store(15, SeqCst);
-    assert!(net.sync_once(1).await.is_err());
-    assert!(db::flag(&c, "reorg")? && db::flag(&c, "emergency")?);
+    assert!(net.sync_once(1).await?);
+    assert!(!net.sync_once(1).await?);
+    assert_eq!(unconfirmed(&c)?, 0);
+    assert_eq!(db::get::<Head>(&c, "head")?.unwrap().height, 12);
+    assert_eq!(frozen(&c)?, 0);
+    assert!(!db::flag(&c, "reorg")? && !db::flag(&c, "emergency")? && !db::flag(&c, "pause")?);
     Ok(())
 }
 
@@ -1431,7 +1917,7 @@ async fn a_session_that_ends_hands_on_the_waiting_sale_in_its_roles() -> Result<
     {
         let mut cache = net.cache.write().await;
         cache.checkpoint = 10;
-        cache.first_snapshot = initial.time;
+        cache.recorded_since = initial.time;
         cache.book(
             "77",
             crate::protocol::Book {
@@ -1577,7 +2063,7 @@ async fn a_waiting_sale_is_decided_while_the_next_block_header_is_fetched() -> R
     {
         let mut cache = net.cache.write().await;
         cache.checkpoint = 10;
-        cache.first_snapshot = initial.time;
+        cache.recorded_since = initial.time;
         cache.book(
             "77",
             crate::protocol::Book {
@@ -1735,7 +2221,7 @@ async fn a_buy_sweep_is_decided_after_its_quiet_gap_while_the_window_is_still_op
     {
         let mut cache = net.cache.write().await;
         cache.checkpoint = 10;
-        cache.first_snapshot = initial.time;
+        cache.recorded_since = initial.time;
         cache.book(
             "77",
             crate::protocol::Book {
@@ -2001,7 +2487,7 @@ async fn session_network(
     {
         let mut cache = net.cache.write().await;
         cache.checkpoint = 10;
-        cache.first_snapshot = initial.time;
+        cache.recorded_since = initial.time;
         cache.book(
             "77",
             crate::protocol::Book {
@@ -2125,6 +2611,119 @@ async fn a_fill_whose_header_was_pushed_first_asks_no_https_node() -> Result<()>
     // The header was in hand when the fill came: no wait, and no HTTPS ask at all.
     assert_eq!(header, observed);
     assert_eq!(asked.load(SeqCst), 0);
+    Ok(())
+}
+
+/// A node takes back a fill it has pushed. What the ledger holds of that account's shares in
+/// the round is wrong then, so that round is frozen. Nothing else stops, and the feed goes on.
+#[tokio::test]
+async fn one_node_revoking_a_fill_freezes_its_round_and_nothing_else() -> Result<()> {
+    let (mut cfg, w) = settings()?;
+    cfg.expiry = 30_000;
+    cfg.book_age = 30_000;
+    let m = market()?;
+    let t = now();
+    let mock = Mock::start(move |_, v| match v["method"].as_str().unwrap() {
+        "eth_getBlockByNumber" => {
+            let n = hex_height(v["params"][0].as_str().unwrap()).unwrap();
+            rpc(block(n, t))
+        }
+        _ => chain_reads(v),
+    })
+    .await?;
+    let owner = &w.accounts[0].address;
+    let (kept, unseen) = (bought(&m, owner, 1, 11)?, bought(&m, owner, 9, 11)?);
+    let gone = |fill: &Value| {
+        let mut fill = fill.clone();
+        fill["removed"] = json!(true);
+        fill
+    };
+    let (listener, ws) = local_ws().await?;
+    let (net, c, _tmp) = session_network(cfg, w.clone(), &m, mock.url.clone(), ws, t).await?;
+    let ledger = c.path().unwrap().to_owned();
+    let frozen = |c: &rusqlite::Connection| db::flag(c, "lock:77");
+    let srv = tokio::spawn(async move {
+        let mut s = upgrade(&listener, false).await?;
+        subscribed(&mut s).await?;
+        let c = db::open(&ledger)?;
+        // One the bot never acted on says nothing about the round.
+        push(&mut s, "sub2", &gone(&unseen)).await?;
+        push(&mut s, "sub2", &kept).await?;
+        while decided_with(&c, 1).is_err() {
+            sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!frozen(&c)?);
+        push(&mut s, "sub2", &gone(&kept)).await?;
+        while !frozen(&c)? {
+            sleep(Duration::from_millis(5)).await;
+        }
+        push(&mut s, "sub2", &unseen).await?;
+        while decided_with(&c, 9).is_err() {
+            sleep(Duration::from_millis(5)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    });
+    let session = timeout(Duration::from_secs(8), net.chain_session(0)).await?;
+    // It is the node that hung up at the end, not the session.
+    timeout(Duration::from_secs(2), srv).await???;
+    assert!(session.unwrap_err().is::<super::chain::WsFault>());
+    assert_eq!(decided_with(&c, 1)?.0, "BUY");
+    assert_eq!(decided_with(&c, 9)?.0, "冻结");
+    for flag in ["reorg", "emergency", "pause"] {
+        assert!(!db::flag(&c, flag)?, "{flag}");
+    }
+    let audit: String = c.query_row(
+        "SELECT group_concat(data) FROM audit WHERE kind='fill_revoked'",
+        [],
+        |r| r.get(0),
+    )?;
+    let audit: Value = serde_json::from_str(&audit)?;
+    assert_eq!(
+        (&audit["block"], &audit["markets"]),
+        (&json!(11), &json!(["77"]))
+    );
+    Ok(())
+}
+/// The WebSocket node pushes a fill of a block that the HTTPS node knows as another one.
+/// The bot does not act on it, takes a new connection, and leaves it to the confirmed scan.
+#[tokio::test]
+async fn a_fill_whose_block_the_https_node_disputes_only_ends_the_session() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let m = market()?;
+    let t = now();
+    let mock = Mock::start(move |_, v| match v["method"].as_str().unwrap() {
+        "eth_getBlockByNumber" => {
+            let n = hex_height(v["params"][0].as_str().unwrap()).unwrap();
+            let mut header = block(n, t);
+            if n > 10 {
+                header["hash"] = json!(keccak(format!("fork-{n}")));
+            }
+            rpc(header)
+        }
+        _ => chain_reads(v),
+    })
+    .await?;
+    let fill = bought(&m, &w.accounts[0].address, 1, 11)?;
+    let (listener, ws) = local_ws().await?;
+    let (net, c, _tmp) = session_network(cfg, w, &m, mock.url.clone(), ws, t).await?;
+    let srv = tokio::spawn(async move {
+        let mut s = upgrade(&listener, false).await?;
+        subscribed(&mut s).await?;
+        push(&mut s, "sub2", &fill).await?;
+        let _ = s.next_frame().await;
+        Ok::<_, anyhow::Error>(())
+    });
+    let session = timeout(Duration::from_secs(8), net.chain_session(0)).await?;
+    let e = session.unwrap_err();
+    assert!(
+        e.is::<super::chain::WsFault>() && e.to_string().contains("区块不一致"),
+        "{e:#}"
+    );
+    srv.await??;
+    assert!(decided_with(&c, 1).is_err());
+    for flag in ["reorg", "emergency", "pause", "lock:77"] {
+        assert!(!db::flag(&c, flag)?, "{flag}");
+    }
     Ok(())
 }
 
@@ -3895,7 +4494,7 @@ async fn multi_node_wss_racing_deduplicates_realtime_fills() -> Result<()> {
     {
         let mut cache = net.cache.write().await;
         cache.checkpoint = 10;
-        cache.first_snapshot = initial.time;
+        cache.recorded_since = initial.time;
         cache.book(
             "77",
             crate::protocol::Book {

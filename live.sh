@@ -11,6 +11,8 @@
 #   review     复盘：今天每一期的盈亏、胜率、跟单对象的成绩和没跟的原因
 #   pause      暂停新开仓            emergency  紧急停止
 #   resume     解除暂停              stop       停止实盘进程
+#   recover    解除链重组停机：先说明会做什么，recover yes 才执行，之后再 resume 恢复买卖
+#   settle     列出没有结果的订单、原因和了结后的账，settle yes 才按这个账了结，不下单不撤单
 #   web        启动实盘网页控制台并显示访问令牌，在 Cloud Shell 里用 console.sh 打开
 #   web-stop   关闭网页控制台
 #   web-token  换一个新的控制台令牌，旧令牌马上失效（令牌泄露或截过图时用）
@@ -398,6 +400,7 @@ check) check ;;
 start) start ;;
 stop) compose stop live ;;
 status | pause | emergency | resume | report | decisions | orders | review) cli "$1" ;;
+recover | settle) cli "$@" ;;
 logs) compose logs --tail 100 live ;;
 web) web ;;
 web-stop) compose stop live-web ;;
@@ -408,7 +411,7 @@ update) update ;;
 build) build ;;
 compact) shift; compact "$@" ;;
 *)
-  sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'
   exit 1
   ;;
 esac

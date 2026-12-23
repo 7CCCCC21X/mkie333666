@@ -363,7 +363,8 @@ struct Cache {
     targets: BTreeSet<String>,
     addresses: BTreeSet<String>,
     checkpoint: u64,
-    first_snapshot: i64,
+    /// See `chain::recorded_since`.
+    recorded_since: i64,
     /// Slugs of the up/down series that are the configured market, and when they were read.
     series: Vec<String>,
     series_at: i64,
@@ -649,7 +650,7 @@ impl Network {
             }
         }
         cache.wallets(&watch, &Graph::load(&conn, &watch)?);
-        cache.first_snapshot = db::get(&conn, "first_snapshot")?.unwrap_or(i64::MAX);
+        cache.recorded_since = chain::recorded_since(&conn)?.unwrap_or(i64::MAX);
         let ws_count = http.bsc_ws.len();
         Ok(Self {
             http,
@@ -787,7 +788,7 @@ fn record_health(
     let outage = db::get::<Outage>(c, &outage_key)?;
     if !ok {
         let note = match &reason {
-            Some(w) if needs_setup(w) => format!("不可用：{w}"),
+            Some(w) if needs_person(w) => format!("不可用：{w}"),
             Some(w) => format!("不可用：{w}。等待退避重试"),
             None => "不可用，等待退避重试".to_owned(),
         };
@@ -883,7 +884,7 @@ fn overdue_outages(c: &Connection, grace: i64, t: i64) -> Result<usize> {
             } else {
                 let lasted = lasted(t - outage.since);
                 match why {
-                    Some(w) if needs_setup(&w) => {
+                    Some(w) if needs_person(&w) => {
                         format!("{source} 不可用：{w}。已持续 {lasted}")
                     }
                     Some(w) => format!("{source} 不可用：{w}。已持续 {lasted}，等待退避重试"),
@@ -916,10 +917,11 @@ fn overdue_outages(c: &Connection, grace: i64, t: i64) -> Result<usize> {
     }
     Ok(sent)
 }
-/// Ends the reason of an outage that no retry ends: a setting is missing.
+/// Ends the reason of an outage that lasts until a missing setting is made.
 const SETUP_NEEDED: &str = "，配置后重启生效";
-fn needs_setup(why: &str) -> bool {
-    why.ends_with(SETUP_NEEDED)
+/// Whether no retry ends an outage for this reason, only a person.
+fn needs_person(why: &str) -> bool {
+    why.ends_with(SETUP_NEEDED) || why == chain::REORG_STOP
 }
 /// How long an outage lasted, as people read it.
 fn lasted(ms: i64) -> String {

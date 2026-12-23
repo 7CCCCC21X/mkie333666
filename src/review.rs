@@ -7,7 +7,9 @@
 //! cost. A buy pays its fee in shares, so the shares held are net of it, as the portfolio
 //! books them, and a rest under the smallest order is written off, as the portfolio does.
 use crate::{
-    check::{Names, clock, explain, gist, pause_reason, price, resume_command, short},
+    check::{
+        Names, clock, explain, gist, pause_reason, price, recover_command, resume_command, short,
+    },
     config::{Config, Watchlist},
     db,
     monitor::Graph,
@@ -1575,7 +1577,10 @@ fn now_lines(c: &Connection, cfg: &Config, t: i64) -> Result<Vec<String>> {
         ));
     }
     if db::flag(c, "reorg")? {
-        lines.push("检测到链重组，自动交易已冻结，需要人工复核".into());
+        lines.push(format!(
+            "链重组停机中，自动交易已冻结。核对持仓后在服务器上先执行 {}，再执行 {resume}",
+            recover_command(live)
+        ));
     }
     if db::pending(c, None)? {
         lines.push("有订单在等结果，核对完才开新仓".into());

@@ -452,21 +452,16 @@ impl Log {
         );
         Ok(raw.len() / 64)
     }
-    /// Same as `is_orders_matched` without rejecting `removed` logs (only for reorg relevance checks).
-    pub fn is_orders_matched_any(&self) -> bool {
-        self.address.eq_ignore_ascii_case(PREDICT_EXCHANGE)
+    pub fn is_orders_matched(&self) -> bool {
+        !self.removed
+            && self.address.eq_ignore_ascii_case(PREDICT_EXCHANGE)
             && self.topics.len() == 1
             && self.topics[0].eq_ignore_ascii_case(&ORDERS_MATCHED)
     }
-    pub fn is_orders_matched(&self) -> bool {
-        !self.removed && self.is_orders_matched_any()
-    }
-    /// Same as `raw_orders_matched` without rejecting `removed` logs (only for reorg relevance checks).
-    pub fn raw_orders_matched_any(&self) -> Result<Vec<RawMatchedFill>> {
-        ensure!(
-            self.is_orders_matched_any(),
-            "非 Predict v2 OrdersMatched 事件"
-        );
+    /// Decodes raw `(orderHash, maker, positionId, side, spentAmount, grossReceivedAmount, feeAmount, is_taker)`
+    /// tuples from a Predict protocol v2 `Exchange__OrdersMatched` event.
+    pub fn raw_orders_matched(&self) -> Result<Vec<RawMatchedFill>> {
+        ensure!(self.is_orders_matched(), "非 Predict v2 OrdersMatched 事件");
         let words = self.word_count()?;
         // 8 words for takerFill + 1 word for makerFills offset + 1 word for makerFills.length = min 10 words
         ensure!(words >= 10, "OrdersMatched 数据长度不足");
@@ -524,12 +519,6 @@ impl Log {
         }
         Ok(out)
     }
-    /// Decodes raw `(orderHash, maker, positionId, side, spentAmount, grossReceivedAmount, feeAmount, is_taker)`
-    /// tuples from a Predict protocol v2 `Exchange__OrdersMatched` event.
-    pub fn raw_orders_matched(&self) -> Result<Vec<RawMatchedFill>> {
-        ensure!(!self.removed, "非 Predict v2 OrdersMatched 事件");
-        self.raw_orders_matched_any()
-    }
     /// All distinct trader addresses participating in this fill log (1 for LEGACY, 1+ for PREDICT).
     pub fn all_owners(&self) -> Result<Vec<String>> {
         if self.is_orders_matched() {
@@ -553,10 +542,10 @@ impl Log {
         }
         Ok(vec![self.owner()?])
     }
-    /// Same as `asset` without rejecting `removed` logs (only for reorg relevance checks).
-    pub fn asset_any(&self) -> Result<(String, Side)> {
+    pub fn asset(&self) -> Result<(String, Side)> {
         ensure!(
-            EXCHANGES.contains(&self.address.to_ascii_lowercase().as_str())
+            !self.removed
+                && EXCHANGES.contains(&self.address.to_ascii_lowercase().as_str())
                 && self.topics.len() == 4
                 && self.topics[0].eq_ignore_ascii_case(&FILLED)
                 && hex(&self.topics[1], 32)
@@ -574,10 +563,6 @@ impl Log {
         } else {
             (a.to_string(), Side::Sell)
         })
-    }
-    pub fn asset(&self) -> Result<(String, Side)> {
-        ensure!(!self.removed, "合约或 OrderFilled 版本未知");
-        self.asset_any()
     }
     /// Decodes a LEGACY `OrderFilled` log into a single `Fill`.
     pub fn decode(&self, m: &Market) -> Result<Fill> {

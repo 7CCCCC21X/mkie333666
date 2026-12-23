@@ -1143,8 +1143,12 @@ pub fn select_balance_audit_targets(
     }
     let mut selected = BTreeSet::new();
     for addr in all_addrs {
-        // Always audit seeds/candidates outside `accounts` and any address with transfers in range.
-        if !g.accounts.contains_key(addr) || transfer_addrs.contains(addr) {
+        // Always audit seeds/candidates outside `accounts`, any address with transfers in range
+        // and any without a known balance.
+        if !g.accounts.contains_key(addr)
+            || transfer_addrs.contains(addr)
+            || !g.balances.contains_key(addr)
+        {
             selected.insert(addr.clone());
             continue;
         }

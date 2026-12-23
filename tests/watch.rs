@@ -198,6 +198,55 @@ fn a_candidate_unconfirmed_a_week_after_its_funding_is_dropped_until_funded_agai
     Ok(())
 }
 #[test]
+fn a_dropped_candidate_leaves_no_balance_behind() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let c = db::memory()?;
+    let tracker = Tracker::new(&w, &cfg);
+    let (root, known) = (&w.funding_and_relay[0], &w.accounts[0].address);
+    let a = wallet(77);
+    let mut g = Graph::load(&c, &w)?;
+    tracker.transaction(&c, &mut g, &[transfer(1, root, &a, "1500")], None)?;
+    let audited = Balances::from([(a.clone(), "1500".parse()?), (known.clone(), ZERO)]);
+    g.snapshot(&c, &cfg, &audited, 1, 1000)?;
+    g.save(&c)?;
+    let mut g = Graph::load(&c, &w)?;
+    assert_eq!(g.balances, audited);
+    // A week without a Predict account. From here on nothing it receives is read.
+    assert!(g.retry(&a, 1001 + CANDIDATE_TTL_MS).is_some());
+    g.save(&c)?;
+    let mut g = Graph::load(&c, &w)?;
+    assert_eq!(g.balances, Balances::from([(known.clone(), ZERO)]));
+    // It pays a watched account more than it once had.
+    tracker.transaction(&c, &mut g, &[transfer(2, &a, known, "9000")], None)?;
+    assert_eq!(
+        g.balances,
+        Balances::from([(known.clone(), "9000".parse()?)])
+    );
+    Ok(())
+}
+#[test]
+fn a_payment_beyond_the_stored_balance_forgets_it_and_asks_for_an_audit() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let c = db::memory()?;
+    let tracker = Tracker::new(&w, &cfg);
+    let (from, to) = (&w.accounts[0].address, &w.accounts[1].address);
+    let mut g = Graph::load(&c, &w)?;
+    let audited = Balances::from([(from.clone(), "100".parse()?), (to.clone(), ZERO)]);
+    g.snapshot(&c, &cfg, &audited, 1, 1000)?;
+    let sent = tracker.transaction(&c, &mut g, &[transfer(1, from, to, "150")], None)?;
+    assert!(sent.is_empty());
+    // The other side of the transfer still counts.
+    assert_eq!(g.balances, Balances::from([(to.clone(), "150".parse()?)]));
+    assert_eq!(g.last_snapshot, None);
+    let audit: String = c.query_row(
+        "SELECT data FROM audit WHERE kind='balance_unknown'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(audit.contains(from) && audit.contains("\"150\""), "{audit}");
+    Ok(())
+}
+#[test]
 fn fake_assets_shared_paths_own_dust_wrong_order_and_hot_fanout_do_not_promote() -> Result<()> {
     let (mut cfg, w) = settings()?;
     let c = db::memory()?;

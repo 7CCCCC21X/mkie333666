@@ -12,9 +12,9 @@ use crate::{
     protocol::{FILLED, Log, Market, ORDERS_MATCHED, Protocol, Side, scalar, topic_address},
     units::*,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use ethnum::U256;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -24,8 +24,13 @@ use std::{
 use tokio::time::sleep;
 
 /// A block whose time equals the signed expiration can still fill the order. Settling
-/// an unanswered order waits for a checkpoint this many seconds past it.
+/// an order from the chain alone waits for a checkpoint this many seconds past it.
 const EXPIRY_MARGIN_S: i64 = 30;
+/// Why an order that got nothing ended without a result from the venue: no answer, an
+/// answer that does not fit, or a person who closed it. See `orders::terminal_reason_cn`.
+const UNANSWERED: &str = "UNANSWERED_EXPIRED";
+const UNUSABLE: &str = "UNUSABLE_EXPIRED";
+const BY_HAND: &str = "SETTLED_BY_HAND";
 /// A market order is matched or killed as soon as it reaches the book. It may still show
 /// as open this long after that, while the venue updates the order.
 const OPEN_GRACE_MS: i64 = 3000;
@@ -42,28 +47,26 @@ fn rests(sent: i64, locked_until: Option<i64>, t: i64) -> bool {
     t >= reached.saturating_add(OPEN_GRACE_MS)
 }
 
+/// The fills of one order found on chain, in all blocks up to `checkpoint`.
 #[derive(Serialize, Deserialize, Default)]
 struct Evidence {
     checkpoint: Option<Head>,
     receipt: Receipt,
+}
+impl Evidence {
+    /// Whether the order can get no more fills than these. Its signed expiration bounds
+    /// every fill on chain.
+    fn complete(&self, plan: &Plan) -> bool {
+        self.checkpoint
+            .as_ref()
+            .is_some_and(|h| h.time / 1000 > plan.expiration + EXPIRY_MARGIN_S)
+    }
 }
 struct Job {
     hash: String,
     submission: Submission,
     intent: Intent,
     send: bool,
-}
-fn status_cn(status: Status, buy: bool) -> &'static str {
-    match status {
-        Status::Filled => "已成交",
-        Status::PartialCancelled => "部分成交，其余已撤",
-        Status::Cancelled if buy => "未买上（已作废）",
-        Status::Cancelled => "未成交（已作废）",
-        Status::Failed if buy => "未买上（失败）",
-        Status::Failed => "失败",
-        Status::Pending => "待成交",
-        Status::Unknown => "状态未知",
-    }
 }
 
 #[cfg(test)]
@@ -340,7 +343,8 @@ fn abnormal_fee_check(
 
 /// Persists market lock, global pause, audit row, and operator alert for an abnormal fee
 /// inside the caller's committed SQLite transaction so the alert is never rolled back (B13).
-/// Returns `true` if `orders::reconcile` must be bypassed (intent marked `Status::Unknown`).
+/// Returns the reason if `orders::reconcile` must be bypassed (intent marked `Status::Unknown`).
+/// The order then waits for a person, see `settle`.
 #[allow(clippy::too_many_arguments)]
 fn record_abnormal_fee_if_any(
     c: &Connection,
@@ -351,10 +355,14 @@ fn record_abnormal_fee_if_any(
     hash: &str,
     r: &Receipt,
     t: i64,
-) -> Result<bool> {
+) -> Result<Option<String>> {
     let Some((why, blocks_reconcile)) = abnormal_fee_check(m, plan, current, r)? else {
-        return Ok(false);
+        return Ok(None);
     };
+    // Recorded and alerted by an earlier check of this order.
+    if blocks_reconcile && current.error_message.as_ref() == Some(&why) {
+        return Ok(Some(why));
+    }
     let detail = format!(
         "市场 {} · 订单 {hash} · {}{}\n{why}",
         current.market,
@@ -393,13 +401,14 @@ fn record_abnormal_fee_if_any(
             hash,
             None,
             Some("ABNORMAL_FEE".into()),
-            Some(why),
+            Some(why.clone()),
             Some("RECONCILE".into()),
         )?;
+        db::put(c, &orders::unsettled_key(hash), &why)?;
         db::put(c, "funds_ready", &false)?;
-        return Ok(true);
+        return Ok(Some(why));
     }
-    Ok(false)
+    Ok(None)
 }
 
 fn funds_ok_for(
@@ -696,29 +705,270 @@ fn final_state(
         _ => bail!("未确认的订单状态"),
     })
 }
+/// Why the venue's answer does not settle an order, in words.
+fn mismatch(state: &str, remote: Amount, chain: Amount) -> String {
+    if remote != chain {
+        format!("交易所说成交 {remote} 份，链上确认 {chain} 份")
+    } else if state == "OPEN" {
+        "交易所显示还在挂单".to_owned()
+    } else {
+        format!("交易所给出的状态 {} 对不上这笔订单", clip(state, 32))
+    }
+}
+/// Ends an order the venue did not settle, with `r`, all the fills it got. `code` is kept
+/// with an order that got none, and `why` says how this came about.
+fn close(
+    c: &Connection,
+    cfg: &Config,
+    hash: &str,
+    r: &Receipt,
+    code: &str,
+    why: &str,
+    t: i64,
+) -> Result<()> {
+    let i = Intent::by_hash(c, hash)?.context("订单丢失")?;
+    let buy = i.side == Side::Buy;
+    // Without a readable signature record, only the planned size tells a whole fill.
+    let plan = job_of(c, hash).map(|job| job.plan);
+    let whole = r.qty >= i.expected.qty
+        || plan.is_some_and(|p| p.buy && r.qty >= p.taker && r.cash >= p.maker);
+    let status = if r.qty == ZERO {
+        Status::Cancelled
+    } else if whole {
+        Status::Filled
+    } else {
+        Status::PartialCancelled
+    };
+    orders::reconcile(c, cfg, hash, status, r.clone(), t)?;
+    if r.qty == ZERO {
+        Intent::update_meta(c, hash, Some(code.to_owned()), None, None, None)?;
+        let source = if code == BY_HAND {
+            "OPERATOR"
+        } else {
+            "TIMEOUT"
+        };
+        Intent::update_lifecycle(
+            c,
+            hash,
+            None,
+            Some(code.to_owned()),
+            Some(why.to_owned()),
+            Some(source.to_owned()),
+        )?;
+    }
+    db::put(c, "funds_ready", &false)?;
+    sync_sell_exit_gap(c, cfg, &i, status, i.expected.qty, t, None)?;
+    if !buy && missed_exit(status, i.requested, i.expected.qty) {
+        db::pause(
+            c,
+            &format!("dust:{hash}"),
+            "退出订单未全部成交，已暂停开仓，请核对剩余持仓",
+        )?;
+    }
+    if buy && r.qty > ZERO {
+        crate::engine::maybe_emit_hedge_alert(c, cfg, &i.market, t)?;
+    }
+    let body = format!(
+        "市场 {} · 跟随 {} · {}{} · {}\n{why}\n订单 {hash}\n累计 {} 份，{} U，费用 {} {}\n{}",
+        i.market,
+        crate::monitor::display_name(c, &i.leader)?,
+        i.side.cn(),
+        i.dir.cn(),
+        orders::terminal_reason_cn((r.qty == ZERO).then_some(code), status, buy),
+        r.qty,
+        r.cash,
+        r.fee_asset,
+        if buy && !i.fee_in_cash { "份" } else { "U" },
+        Portfolio::load(c, cfg, t)?.summary()
+    );
+    db::emit(
+        c,
+        &format!("receipt:{hash}:expired"),
+        "本人订单核对",
+        t,
+        &body,
+    )?;
+    Ok(())
+}
+/// The signature record of an order, if it is there and can be read.
+fn job_of(c: &Connection, hash: &str) -> Option<Submission> {
+    db::get(c, &format!("job:{hash}")).ok().flatten()
+}
+/// Closes an order without a result for a person: with the chain's record of it, or, when
+/// the ledger cannot take that, with what is booked already. Returns the fills it ends with
+/// and what they rest on.
+fn close_by_hand(
+    tx: &mut Transaction<'_>,
+    cfg: &Config,
+    i: &Intent,
+    t: i64,
+) -> Result<(Receipt, String)> {
+    let job = job_of(tx, &i.hash);
+    let proof = db::get::<Evidence>(tx, &format!("proof:{}", i.hash))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let (chain, booked) = (&proof.receipt, &i.filled);
+    let fee = match &job {
+        Some(job) => abnormal_fee_check(&job.market, &job.plan, i, chain)?,
+        None => None,
+    };
+    let refused = match (&proof.checkpoint, fee) {
+        (None, _) => "链上记录一直没有读到".to_owned(),
+        (Some(_), Some((why, true))) => format!("链上的成交入不了账，{why}"),
+        (Some(_), _) if chain.qty < booked.qty => {
+            format!(
+                "链上现在只有 {} 份，比已入账的 {} 份少",
+                chain.qty, booked.qty
+            )
+        }
+        (Some(read), _) => {
+            let note = if job.is_some_and(|job| proof.complete(&job.plan)) {
+                "链上记录已经查完，按链上的成交入账".to_owned()
+            } else {
+                let read = bjt(read.time);
+                format!("链上记录只查到 {read}，按查到的成交入账，之后的不会计入")
+            };
+            let step = tx.savepoint()?;
+            match close(&step, cfg, &i.hash, chain, BY_HAND, &by_a_person(&note), t) {
+                Ok(()) => {
+                    step.commit()?;
+                    return Ok((proof.receipt, note));
+                }
+                Err(e) => format!("链上的成交入不了账，{e}"),
+            }
+        }
+    };
+    let note = format!("{refused}。按已入账的份额了结，之外的成交不会计入");
+    close(tx, cfg, &i.hash, booked, BY_HAND, &by_a_person(&note), t)?;
+    Ok((booked.clone(), note))
+}
+fn by_a_person(note: &str) -> String {
+    format!("由人工了结。{note}")
+}
+/// The sent orders that still have no result, for a person at the server: what is known
+/// about each, why it waits, and what closing it by hand books. With `confirmed`, closes
+/// those whose signature has expired. The bot settles an order by itself as soon as it can.
+/// This is for what it cannot settle: a fee the ledger does not take, blocks no node serves
+/// any more, a chain record that fell below what was booked. Sends and cancels nothing.
+pub fn settle(c: &mut Connection, cfg: &Config, confirmed: bool, t: i64) -> Result<String> {
+    let mut tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let hashes = tx
+        .prepare("SELECT hash FROM intents WHERE status IN ('UNKNOWN','PENDING') ORDER BY +rowid")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if hashes.is_empty() {
+        return Ok("没有等结果的订单，不需要了结".to_owned());
+    }
+    let mut text = vec![format!("没有结果的订单 {} 笔", hashes.len())];
+    let mut due = 0;
+    for hash in &hashes {
+        let i = Intent::by_hash(&tx, hash)?.context("订单丢失")?;
+        let job = job_of(&tx, hash);
+        // An order without a readable signature record gets an hour, many times what a
+        // signature lasts.
+        let ends = job.as_ref().map_or(i.signal_time_ms + 3_600_000, |job| {
+            1000 * (job.plan.expiration + EXPIRY_MARGIN_S)
+        });
+        let sent = match job.map(|job| job.attempted) {
+            Some(Some(at)) => format!("{} 发出", bjt(at)),
+            Some(None) => "还没有发出".to_owned(),
+            None => "签名记录读不出来".to_owned(),
+        };
+        let why = db::get::<String>(&tx, &orders::unsettled_key(hash))?
+            .unwrap_or_else(|| "还没有记录".to_owned());
+        let mut one = format!(
+            "市场 {} · 跟随 {} · {}{} {} {}\n订单 {hash}，{sent}\n没有结果的原因：{why}\n已入账 {} 份，{} U",
+            i.market,
+            crate::monitor::display_name(&tx, &i.leader)?,
+            i.side.cn(),
+            i.dir.cn(),
+            i.requested,
+            if i.side == Side::Buy { "U" } else { "份" },
+            i.filled.qty,
+            i.filled.cash,
+        );
+        if t <= ends {
+            one += &format!(
+                "\n{} 之前还可能成交，之后机器人会自己核对，现在不能了结",
+                bjt(ends)
+            );
+        } else {
+            let (r, note) = close_by_hand(&mut tx, cfg, &i, t)?;
+            let done = if confirmed { "已了结" } else { "了结后" };
+            one += &format!("\n{done}：{} 份，{} U。{note}", r.qty, r.cash);
+            due += 1;
+            db::audit(
+                &tx,
+                "order_settled_by_hand",
+                serde_json::json!({"hash": hash, "why": why, "booked": r, "note": note}),
+            )?;
+        }
+        text.push(one);
+    }
+    if confirmed && due > 0 {
+        text.push(format!(
+            "已了结 {due} 笔。开仓仍然暂停，核对持仓后执行 {} 恢复",
+            crate::check::resume_command(true)
+        ));
+    } else if due > 0 {
+        let first = if db::running(&tx, t)? {
+            "机器人会自己核对过期的订单，等了几分钟还没有结果才需要人工了结。"
+        } else {
+            "机器人没有在运行。先启动它，过期的订单会自己核对，还是没有结果再人工了结。"
+        };
+        text.push(format!(
+            "{first}\n了结前先到平台核对：平台上另有的成交不会计入复盘和策略现金。\n确认了结，执行：{} yes",
+            crate::check::SETTLE
+        ));
+    }
+    // Without a yes the text says what a yes would do, and nothing of it is kept.
+    if confirmed {
+        tx.commit()?;
+    }
+    Ok(text.join("\n\n"))
+}
 impl Exchange {
-    async fn evidence(&self, net: &Network, job: &Job) -> Result<Receipt> {
+    async fn evidence(&self, net: &Network, job: &Job) -> Result<Evidence> {
         let k = format!("proof:{}", job.hash);
         let key = k.clone();
         let mut e = net
             .db
             .run(move |c| Ok(db::get::<Evidence>(c, &key)?.unwrap_or_default()))
             .await?;
-        let from = e
-            .checkpoint
-            .as_ref()
-            .map_or(job.submission.from, |prev| prev.height);
         let Some(head) = net.db.run(|c| db::get::<Head>(c, "head")).await? else {
             bail!("尚无确认快照")
         };
         if let Some(prev) = &e.checkpoint
-            && net.http.header(prev.height).await?.hash != prev.hash
+            && !net.http.stands(prev).await?
         {
-            net.reorg().await?;
-            bail!("执行钱包确认高度重组")
+            // Once the confirmed scan has started again after a reorganisation, the fills of
+            // this order are read again from the block it was signed at. Until then the scan
+            // relies on the replaced blocks too, and decides what becomes of them.
+            ensure!(net.http.stands(&head).await?, "核对执行记录期间区块头变化");
+            let (key, hash, at) = (k.clone(), job.hash.clone(), prev.height);
+            net.db
+                .atomic(move |c| {
+                    c.execute("DELETE FROM kv WHERE key=?", [&key])?;
+                    c.execute(
+                        "DELETE FROM raw WHERE source='own' AND id>?1||':' AND id<?1||';'",
+                        [&hash],
+                    )?;
+                    db::audit(
+                        c,
+                        "proof_restarted",
+                        serde_json::json!({"hash": hash, "block": at}),
+                    )
+                })
+                .await?;
+            e = Evidence::default();
         }
+        let from = e
+            .checkpoint
+            .as_ref()
+            .map_or(job.submission.from, |prev| prev.height);
         if from >= head.height {
-            return Ok(e.receipt);
+            return Ok(e);
         }
         let end = head.height.min(from + net.cfg.max_block_range);
         let last = net.http.header(end).await?;
@@ -749,10 +999,7 @@ impl Exchange {
                     .await?;
                 let mut matched = vec![];
                 for l in all {
-                    if l.removed {
-                        net.reorg().await?;
-                        bail!("执行日志重组");
-                    }
+                    ensure!(!l.removed, "节点返回已撤销的执行日志");
                     // Never silently skip malformed or unknown-version OrdersMatched logs
                     // before advancing the evidence checkpoint (ORD-07).
                     let raw = l.raw_orders_matched()?;
@@ -771,23 +1018,21 @@ impl Exchange {
             let (n, _) = l.order()?;
             ensure!(n > from && n <= end && !l.removed, "执行日志区块异常");
             let h = net.http.header(n).await?;
-            if !l
-                .block_hash
-                .as_ref()
-                .is_some_and(|s| s.eq_ignore_ascii_case(&h.hash))
-            {
-                net.reorg().await?;
-                bail!("执行日志重组")
-            }
+            ensure!(
+                l.block_hash
+                    .as_ref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&h.hash)),
+                "节点返回的执行日志与区块头不是同一个区块"
+            );
             l.block_timestamp = Some(format!("0x{:x}", h.time / 1000));
             logs.push(l);
         }
-        if net.http.header(end).await?.hash != last.hash
-            || (end == head.height && head.hash != last.hash)
-        {
-            net.reorg().await?;
-            bail!("执行确认高度变化")
-        }
+        // Nothing of this step is stored yet. The next poll reads it again.
+        ensure!(
+            net.http.header(end).await?.hash == last.hash
+                && (end < head.height || head.hash == last.hash),
+            "核对执行记录期间区块头变化"
+        );
         let sub = job.submission.clone();
         let hash = job.hash.clone();
         let intent = job.intent.clone();
@@ -826,25 +1071,36 @@ impl Exchange {
                         db::put(c, &bmark, &buy_fill_height)?;
                     }
                 }
-                Ok(e.receipt)
+                Ok(e)
             })
             .await
     }
-    async fn unknown(&self, net: &Network, h: &str) -> Result<()> {
-        self.unknown_with_error(net, h, None, None).await
+    /// Marks an order unknown, which stops opening until a person has looked, and keeps why
+    /// it has no result yet.
+    async fn unknown(&self, net: &Network, h: &str, why: &str) -> Result<()> {
+        self.unknown_with_error(net, h, why, None, None).await
     }
     async fn unknown_with_error(
         &self,
         net: &Network,
         h: &str,
+        why: &str,
         error_code: Option<String>,
         error_message: Option<String>,
     ) -> Result<()> {
-        let key = h.to_owned();
+        let (key, why) = (h.to_owned(), clip(why, 160));
         let cfg = net.cfg.clone();
         net.db
             .atomic(move |c| {
                 let i = Intent::by_hash(c, &key)?.context("缺少未决订单")?;
+                // It got its result meanwhile, also from a person at the server.
+                if !i.status.open() {
+                    return Ok(());
+                }
+                let kept = orders::unsettled_key(&key);
+                if db::get::<String>(c, &kept)?.as_ref() != Some(&why) {
+                    db::put(c, &kept, &why)?;
+                }
                 if i.status == Status::Pending {
                     orders::reconcile(c, &cfg, &key, Status::Unknown, i.filled, now())?;
                 }
@@ -1048,6 +1304,7 @@ impl Exchange {
                 self.unknown_with_error(
                     net,
                     &j.hash,
+                    &e.to_string(),
                     he.error_code.clone(),
                     he.error_message.clone(),
                 )
@@ -1056,6 +1313,7 @@ impl Exchange {
                 self.unknown_with_error(
                     net,
                     &j.hash,
+                    &e.to_string(),
                     Some("UNCONFIRMED_SUBMIT".into()),
                     Some("交易请求未确认，进入链上核对".into()),
                 )
@@ -1142,146 +1400,81 @@ impl Exchange {
         }
         Ok(())
     }
-    /// The venue gives no answer for this order: it never received it, dropped it without
-    /// a record, or is down. The signed expiration bounds every fill on chain, so once the
-    /// canonical checkpoint lies past it, the confirmed chain logs are the complete receipt
-    /// for both zero-fill and partially/fully filled orders.
-    async fn unanswered(&self, net: &Network, job: &Job, error: anyhow::Error) -> Result<()> {
-        let r = self.evidence(net, job).await?;
-        let hash = job.hash.clone();
-        let expiration = job.submission.plan.expiration;
-        let expected = job.submission.plan.clone();
-        let market_for_fee = job.submission.market.clone();
-        let attempted_at = job.submission.attempted.unwrap_or(job.submission.created);
-        let least = if expected.buy {
-            expected.taker
+    /// The venue does not settle this order: it has no record of it, is down, or gives an
+    /// answer that does not fit, as `why` says. Once the chain's record of the order is
+    /// complete, that is the receipt, for an order without fills as well. Until then the
+    /// order waits.
+    async fn settle_by_chain(
+        &self,
+        net: &Network,
+        job: &Job,
+        proof: Evidence,
+        code: &'static str,
+        why: anyhow::Error,
+    ) -> Result<()> {
+        let sub = job.submission.clone();
+        if !proof.complete(&sub.plan) {
+            return Err(why);
+        }
+        let check = if code == UNUSABLE {
+            "，请到平台核对这笔订单"
         } else {
-            expected.amount
+            ""
         };
-        let cfg = net.cfg.clone();
-        let settled = net
+        let note = format!("{why}。签名已过期，按链上确认的成交入账{check}");
+        let (hash, cfg) = (job.hash.clone(), net.cfg.clone());
+        let refused = net
             .db
             .atomic(move |c| {
-                let proof = db::get::<Evidence>(c, &format!("proof:{hash}"))?;
-                let past = proof
-                    .and_then(|e| e.checkpoint)
-                    .is_some_and(|h| h.time / 1000 > expiration + EXPIRY_MARGIN_S);
                 let current = Intent::by_hash(c, &hash)?.context("订单丢失")?;
-                if !past || !matches!(current.status, Status::Pending | Status::Unknown) {
-                    return Ok(false);
+                // Closed by a person at the server meanwhile.
+                if !current.status.open() {
+                    return Ok(None);
                 }
-                let full_fill = if expected.buy {
-                    r.qty >= least && (r.cash >= expected.maker || r.qty >= expected.amount)
-                } else {
-                    r.qty >= least
-                };
-                let final_status = if r.qty == ZERO {
-                    Status::Cancelled
-                } else if full_fill {
-                    Status::Filled
-                } else {
-                    Status::PartialCancelled
-                };
-                let t = now();
-                if record_abnormal_fee_if_any(
+                let (r, t) = (&proof.receipt, now());
+                if let Some(why) = record_abnormal_fee_if_any(
                     c,
                     &cfg,
-                    &market_for_fee,
-                    &expected,
+                    &sub.market,
+                    &sub.plan,
                     &current,
                     &hash,
-                    &r,
+                    r,
                     t,
                 )? {
-                    return Ok(false);
+                    return Ok(Some(why));
                 }
-                orders::reconcile(c, &cfg, &hash, final_status, r.clone(), t)?;
-                Intent::update_meta(
-                    c,
-                    &hash,
-                    (r.qty == ZERO).then(|| "UNANSWERED_EXPIRED".to_owned()),
-                    None,
-                    None,
-                    Some((t - attempted_at).max(0)),
-                )?;
-                if r.qty == ZERO {
-                    Intent::update_lifecycle(
-                        c,
-                        &hash,
-                        None,
-                        Some("UNANSWERED_EXPIRED".into()),
-                        Some("交易所查不到此订单，签名过期且链上零成交".into()),
-                        Some("TIMEOUT".into()),
-                    )?;
-                }
-                db::put(c, "funds_ready", &false)?;
-                sync_sell_exit_gap(c, &cfg, &current, final_status, expected.amount, t, None)?;
-                if current.side == Side::Sell
-                    && missed_exit(final_status, current.requested, expected.amount)
-                {
-                    db::pause(
-                        c,
-                        &format!("dust:{hash}"),
-                        "退出订单未全部成交，已暂停开仓，请核对剩余持仓",
-                    )?;
-                }
-                let portfolio = Portfolio::load(c, &cfg, t)?;
-                let leader = crate::monitor::display_name(c, &current.leader)?;
-                let body = if r.qty == ZERO {
-                    let action = if current.side == Side::Buy {
-                        "未买上，"
-                    } else {
-                        ""
-                    };
-                    format!(
-                        "市场 {} · 跟随 {leader} · {}{} · {action}交易所查不到此订单，签名已过期且链上没有成交，已作废\n订单 {hash}\n{}",
-                        current.market,
-                        current.side.cn(),
-                        current.dir.cn(),
-                        portfolio.summary()
-                    )
-                } else {
-                    let label = status_cn(final_status, expected.buy);
-                    let fee_unit = if expected.buy && !current.fee_in_cash {
-                        "份"
-                    } else {
-                        "U"
-                    };
-                    format!(
-                        "市场 {} · 跟随 {leader} · {}{} · {label}（接口未响应，已按过期后链上确认日志入账）\n订单 {hash}\n累计 {} 份，{} U，费用 {} {fee_unit}\n{}",
-                        current.market,
-                        current.side.cn(),
-                        current.dir.cn(),
-                        r.qty,
-                        r.cash,
-                        r.fee_asset,
-                        portfolio.summary()
-                    )
-                };
-                if current.side == Side::Buy && r.qty > ZERO {
-                    crate::engine::maybe_emit_hedge_alert(c, &cfg, &current.market, t)?;
-                }
-                db::emit(c, &format!("receipt:{hash}:expired"), "本人订单核对", t, &body)?;
-                Ok(true)
+                close(c, &cfg, &hash, r, code, &note, t)?;
+                let sent = sub.attempted.unwrap_or(sub.created);
+                Intent::update_meta(c, &hash, None, None, None, Some((t - sent).max(0)))?;
+                Ok(None)
             })
             .await?;
-        if !settled {
-            return Err(error);
+        if let Some(why) = refused {
+            bail!(why);
         }
         self.recheck.notify_one();
         self.try_drain_exits(net, &job.submission.market.id).await;
         Ok(())
     }
     async fn poll(&self, net: &Network, job: &Job) -> Result<()> {
-        let lookup = match self
+        let answer = match self
             .api
             .lookup(job.submission.plan.protocol, &job.hash)
             .await
         {
-            Ok(v) => v,
-            Err(e) => return self.unanswered(net, job, e).await,
+            Ok(v) if v.is_null() => Err((UNANSWERED, anyhow!("交易所查不到这笔订单"))),
+            Ok(v) => verify_lookup(&v, job).map_err(|e| (UNUSABLE, e)),
+            Err(e) => Err((UNANSWERED, e)),
         };
-        let (state, remote) = verify_lookup(&lookup, job)?;
+        let (state, remote) = match answer {
+            Ok(v) => v,
+            Err((code, why)) => {
+                let proof = self.evidence(net, job).await;
+                let proof = proof.map_err(|e| anyhow!("{why}；{e}"))?;
+                return self.settle_by_chain(net, job, proof, code, why).await;
+            }
+        };
         let hash = job.hash.clone();
         let cfg = net.cfg.clone();
         let attempted = job.submission.attempted.context("未调度订单")?;
@@ -1347,22 +1540,35 @@ impl Exchange {
                 }
             }
         }
-        let r = self.evidence(net, job).await?;
+        let proof = self.evidence(net, job).await?;
+        let r = proof.receipt.clone();
         let p = &job.submission.plan;
         let least = if p.buy { p.taker } else { p.amount };
         let max_qty = p.max_shares(job.submission.market.tick());
-        let mut result = final_state(&state, remote, r.qty, max_qty, least)?;
+        let why = mismatch(&state, remote, r.qty);
+        let complete = proof.complete(p);
+        let mut result = match final_state(&state, remote, r.qty, max_qty, least) {
+            // The chain brings nothing more, so this answer will not fit any better.
+            Err(_) | Ok(Status::Pending) if complete => {
+                return self
+                    .settle_by_chain(net, job, proof, UNUSABLE, anyhow!(why))
+                    .await;
+            }
+            Err(_) => bail!(why),
+            Ok(v) => v,
+        };
         let t = now();
         // A terminal response may arrive while the last fills are still awaiting
         // confirmations. Require the same status and quantity on a subsequent
-        // lookup, plus a canonical checkpoint newer than the first observation.
+        // lookup, plus a canonical checkpoint newer than the first observation,
+        // unless the chain's record is complete already.
         let key = format!("terminal:{hash}");
         let mut first_terminal_ms: Option<i64> = None;
         if matches!(
             result,
             Status::Cancelled | Status::Failed | Status::PartialCancelled
         ) {
-            let proof = format!("proof:{hash}");
+            let read = proof.checkpoint.map_or(0, |h| h.time);
             let state_copy = state.clone();
             let (stable, first_ts) = net
                 .db
@@ -1371,14 +1577,10 @@ impl Exchange {
                         && old == state_copy
                         && qty == remote
                     {
-                        let evidence = db::get::<Evidence>(c, &proof)?.unwrap_or_default();
-                        return Ok((
-                            evidence.checkpoint.is_some_and(|h| h.time > first),
-                            Some(first),
-                        ));
+                        return Ok((complete || read > first, Some(first)));
                     }
                     db::put(c, &key, &(state_copy, remote, t))?;
-                    Ok((false, Some(t)))
+                    Ok((complete, Some(t)))
                 })
                 .await?;
             first_terminal_ms = first_ts;
@@ -1397,7 +1599,12 @@ impl Exchange {
                 .await?;
         }
         if result == Status::Pending && t - attempted > cfg.reconcile_ms {
-            self.unknown(net, &hash).await?;
+            let why = if first_terminal_ms.is_some() {
+                "交易所已给出结果，等链上再次确认"
+            } else {
+                &why
+            };
+            self.unknown(net, &hash, why).await?;
         }
         let terminal_code: Option<String> = if matches!(
             result,
@@ -1445,6 +1652,8 @@ impl Exchange {
         let requote_ctx = job.submission.requote.clone();
         let (terminal, shadow_rq_recorded) = net.db.atomic(move |c|{
             let current=Intent::by_hash(c,&hash)?.context("订单丢失")?;
+            // Closed by a person at the server meanwhile.
+            if !current.status.open(){return Ok((false,false))}
             let status=if current.status==Status::Unknown && result==Status::Pending{Status::Unknown}else{result};
             if status==current.status && r==current.filled{return Ok((false,false))}
             if record_abnormal_fee_if_any(
@@ -1456,7 +1665,7 @@ impl Exchange {
                 &hash,
                 &r,
                 t,
-            )? {
+            )?.is_some() {
                 return Ok((false, false));
             }
             let delta=orders::reconcile(c,&cfg,&hash,status,r.clone(),t)?;
@@ -1753,21 +1962,23 @@ impl Exchange {
                 }
             }
             if !jobs.is_empty() {
-                let mut all_ok = true;
+                let mut failed = None;
                 for j in jobs {
                     let result = if j.send {
                         self.dispatch(net, &j).await
                     } else {
                         self.poll(net, &j).await
                     };
-                    if result.is_err() {
-                        all_ok = false;
+                    if let Err(e) = result {
+                        let why = e.to_string();
                         if gives_up(&j, now(), net.cfg.reconcile_ms) {
-                            self.unknown(net, &j.hash).await?;
+                            self.unknown(net, &j.hash, &why).await?;
                         }
+                        failed = Some(why);
                     }
                 }
-                net.health("本人订单检查", all_ok).await?;
+                net.health_of("本人订单检查", failed.map_or(Ok(()), Err))
+                    .await?;
                 tokio::select! {_=self.wake.notified()=>{},_=sleep(Duration::from_millis(net.cfg.poll_ms))=>{}}
             } else {
                 tokio::select! {_=self.wake.notified()=>{},_=sleep(Duration::from_secs(2))=>{}}

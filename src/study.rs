@@ -4,7 +4,7 @@ use crate::{
     config::{Config, Watchlist},
     db,
     engine::Engine,
-    net::chain::Head,
+    net::chain::recorded,
     orders::{self, Intent, Portfolio},
     protocol::{Book, Direction, Fill, Log, Market},
     units::{CLOCK_SKEW_MS, ZERO, now},
@@ -281,8 +281,7 @@ pub fn compare(path: &Path, cfg: &Config, w: &Watchlist, requested: Option<&str>
     if db::flag(&c, "reorg")?
         || db::flag(&c, &format!("lock:{id}"))?
         || db::pending(&c, Some(id))?
-        || db::get::<Head>(&c, "head")?.is_none_or(|h| h.time < m.end)
-        || db::get::<i64>(&c, "first_snapshot")?.is_none_or(|t| t >= m.start)
+        || !recorded(&c, m.start, m.end)?
     {
         return gap("首个快照过晚、链上确认不全，或该市场仍有未决状态。");
     }
@@ -1387,8 +1386,6 @@ pub fn sweep_archive(path: &Path, cfg: &Config, w: &Watchlist) -> Result<Value> 
     }
     let archive_risk = crate::risk::Risk::load(&c, cfg)?;
     let archive_wallet_rules = crate::risk::wallet_rules(&c)?;
-    let head = db::get::<Head>(&c, "head")?;
-    let first_snap = db::get::<i64>(&c, "first_snapshot")?;
     let mut ids = Vec::<String>::new();
     {
         let mut q = c.prepare(
@@ -1413,8 +1410,7 @@ pub fn sweep_archive(path: &Path, cfg: &Config, w: &Watchlist) -> Result<Value> 
             || now() < m.end
             || db::flag(&c, &format!("lock:{id}"))?
             || db::pending(&c, Some(&id))?
-            || head.as_ref().is_none_or(|h| h.time < m.end)
-            || first_snap.is_none_or(|t| t >= m.start)
+            || !recorded(&c, m.start, m.end)?
         {
             continue;
         }

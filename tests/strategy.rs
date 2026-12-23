@@ -1,5 +1,6 @@
 use anyhow::Result;
 use predict_cluster::{
+    check,
     config::{Account, Config, QuantityUnit, Watchlist, read_json},
     db,
     engine::{Engine, Observation},
@@ -9,14 +10,14 @@ use predict_cluster::{
     protocol::{
         Book,
         Direction::{self, D, U},
-        Fill, Log, Market,
+        Fill, Log, Market, Protocol,
         Side::{self, Buy, Sell},
         keccak, mark,
     },
     replay::Simulation,
     review,
     risk::{self, Refused, Risk},
-    units::{Amount, CLOCK_SKEW_MS, ONE, ZERO, beijing_day},
+    units::{self, Amount, CLOCK_SKEW_MS, ONE, ZERO, beijing_day},
 };
 use rusqlite::Connection;
 use serde_json::json;
@@ -421,7 +422,7 @@ fn the_console_refuses_limits_that_never_open_and_stale_or_empty_changes() -> Re
     let base = Risk::load(&s.c, &s.e.cfg)?;
     assert!(base.problems().is_empty(), "{:?}", base.problems());
     type Edit = fn(&mut Risk);
-    let cases: [(Edit, &str); 12] = [
+    let cases: [(Edit, &str); 14] = [
         (|r| r.max_order = ZERO, "都要大于 0"),
         (|r| r.max_markets = 0, "同时持仓市场至少 1 个"),
         (|r| r.capital = a("1000000.5"), "金额最多 1000000 U"),
@@ -437,6 +438,11 @@ fn the_console_refuses_limits_that_never_open_and_stale_or_empty_changes() -> Re
             "每单金额 5 U 超过每期累计买入 4 U",
         ),
         (|r| r.loss = a("4.5"), "每单金额 5 U 超过亏损上限 4.5 U"),
+        (
+            |r| r.total_loss = a("4.5"),
+            "每单金额 5 U 超过累计亏损上限 4.5 U",
+        ),
+        (|r| r.total_loss = a("1000001"), "金额最多 1000000 U"),
         (|r| r.capital = a("3"), "每单金额 5 U 超过策略本金 3 U"),
         (
             |r| {
@@ -480,6 +486,380 @@ fn the_console_refuses_limits_that_never_open_and_stale_or_empty_changes() -> Re
     assert!(refusal(err).contains("已过期"));
     assert_eq!(Risk::load(&s.c, &s.e.cfg)?.loss, a("25"));
     assert_eq!(changes_alerted(&s)?.len(), 1);
+    Ok(())
+}
+const DAY: i64 = 86_400_000;
+/// On to another market, which starts `later` after the last one ended.
+fn next_round(s: &mut Sim, later: i64) {
+    s.m.id.push('+');
+    s.m.start = s.m.end + later;
+    s.m.end = s.m.start + 300_000;
+    s.m.valid_until = s.m.end;
+    s.t = s.m.start + 10_000;
+    s.b.time = s.t;
+}
+/// Follows a buy of the leader's into 涨, 5 U at 0.5, and settles it.
+fn round(s: &mut Sim, i: u64, winner: Direction) -> Result<()> {
+    s.b.asks = vec![(a("0.5"), a("200"))];
+    assert_eq!(s.apply(s.f(i, 0, U, Buy, "1000"))?, "BUY");
+    orders::settle(&s.c, &s.e.cfg, &s.m, winner, s.m.end)
+}
+/// The total loss limit's count, `None` while the limit is off.
+fn counted(s: &Sim) -> Result<Option<risk::TotalLoss>> {
+    risk::TotalLoss::load(&s.c, &Risk::load(&s.c, &s.e.cfg)?)
+}
+fn lost(s: &Sim) -> Result<Amount> {
+    Ok(counted(s)?.expect("the limit is set").lost())
+}
+/// The alerts of automatic pauses, oldest first.
+fn pauses(s: &Sim) -> Result<Vec<String>> {
+    let mut q =
+        s.c.prepare("SELECT body FROM alerts WHERE kind='暂停新开仓' ORDER BY rowid")?;
+    let rows = q
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    Ok(rows)
+}
+#[test]
+fn the_total_loss_limit_goes_on_over_days_and_restarts_and_wins_offset_losses() -> Result<()> {
+    let mut s = Sim::new()?;
+    start(&mut s)?;
+    // Off until someone sets it, and what was lost before does not count.
+    round(&mut s, 1, D)?;
+    assert_eq!(counted(&s)?, None);
+    let lines = console(&mut s, |r| r.total_loss = a("30"))?;
+    assert_eq!(lines, ["累计亏损上限：关闭 → 30 U（从现在起累计）"]);
+    let set = counted(&s)?.unwrap();
+    assert_eq!((set.net_wei, set.since, set.stopped), (0, s.t, false));
+    let cash = s.p()?.cash;
+    // A loss a day: the daily one starts again, this one goes on.
+    for i in 2..4 {
+        next_round(&mut s, DAY);
+        assert_eq!(s.p()?.loss, ZERO);
+        round(&mut s, i, D)?;
+        assert_eq!(s.p()?.loss, a("5"));
+    }
+    assert_eq!(lost(&s)?, a("10"));
+    // A win, and a round left early with a small loss, count as what the cash gained.
+    next_round(&mut s, 0);
+    round(&mut s, 4, U)?;
+    assert_eq!(counted(&s)?.unwrap().net_wei, gained(&s, cash)?);
+    assert!(lost(&s)? < a("10"));
+    next_round(&mut s, 0);
+    assert_eq!(s.apply(s.f(5, 0, U, Buy, "1000"))?, "BUY");
+    // Money in an open position is not lost yet.
+    assert!(gained(&s, cash)? < counted(&s)?.unwrap().net_wei);
+    s.advance(1000);
+    assert_eq!(s.apply(s.f(6, 0, U, Sell, "400"))?, "SELL");
+    s.advance(1000);
+    assert_eq!(s.apply(s.f(7, 0, U, Sell, "600"))?, "SELL");
+    assert_eq!(counted(&s)?.unwrap().net_wei, gained(&s, cash)?);
+    // A restart keeps it, also when the configuration puts its own limits in force.
+    let before = counted(&s)?;
+    assert_eq!(start(&mut s)?, None);
+    s.e.cfg.loss = a("25");
+    let text = start(&mut s)?.unwrap();
+    assert!(text.contains("亏损上限：20 → 25 U"), "{text}");
+    assert!(!text.contains("累计亏损上限"), "{text}");
+    assert_eq!(Risk::load(&s.c, &s.e.cfg)?.total_loss, a("30"));
+    assert_eq!(counted(&s)?, before);
+    assert!(!db::flag(&s.c, "pause")?);
+    // Ahead since it was set: nothing is lost, and the lead is kept for later losses.
+    for i in 8..11 {
+        next_round(&mut s, 0);
+        round(&mut s, i, U)?;
+    }
+    let t = counted(&s)?.unwrap();
+    assert!(t.net_wei > 0 && t.lost() == ZERO);
+    assert_eq!(t.net_wei, gained(&s, cash)?);
+    Ok(())
+}
+#[test]
+fn a_used_up_total_loss_limit_pauses_opening_once_and_resume_counts_from_zero() -> Result<()> {
+    let mut s = Sim::new()?;
+    s.e.cfg.max_markets = 2;
+    start(&mut s)?;
+    console(&mut s, |r| r.total_loss = a("10.9"))?;
+    round(&mut s, 1, D)?;
+    // The second loss leaves 0.9 U, less than any order. Another market is still open.
+    next_round(&mut s, 0);
+    let first = s.m.clone();
+    assert_eq!(s.apply(s.f(2, 0, U, Buy, "1000"))?, "BUY");
+    assert!(!db::flag(&s.c, "pause")?);
+    orders::settle(&s.c, &s.e.cfg, &first, D, first.end)?;
+    assert!(db::flag(&s.c, "pause")?);
+    assert!(counted(&s)?.unwrap().stopped);
+    let told = pauses(&s)?;
+    assert_eq!(told.len(), 1, "{told:?}");
+    for part in [
+        "累计亏损 10 U，上限 10.9 U\n",
+        "已有持仓照常跟卖",
+        "从 0 重新累计",
+    ] {
+        assert!(told[0].contains(part), "{part}: {}", told[0]);
+    }
+    // The full check names it once, with the way on.
+    let check = check::text(&s.c, &s.e.cfg, &s.w, units::now())?;
+    assert!(
+        check.contains("\n⚠️ 已暂停开仓：累计亏损 10 U，上限 10.9 U，")
+            && check.contains("执行 predict-cluster resume 解除")
+            && !check.contains("⚠️ 累计亏损额度"),
+        "{check}"
+    );
+    next_round(&mut s, 0);
+    assert_eq!(s.apply(s.f(3, 0, U, Buy, "1000"))?, "已暂停开仓");
+    // Another change of the limits does not repeat it.
+    console(&mut s, |r| r.max_order = a("6"))?;
+    assert_eq!(pauses(&s)?.len(), 1);
+    // Resuming means to go on: with nothing left it would pause again at once.
+    db::control(&s.c, db::Control::Resume)?;
+    let t = counted(&s)?.unwrap();
+    assert_eq!((t.net_wei, t.stopped), (0, false));
+    let audited: String =
+        s.c.query_row("SELECT data FROM audit WHERE kind='total_loss'", [], |r| {
+            r.get(0)
+        })?;
+    assert!(audited.contains("-10000000000000000000"), "{audited}");
+    next_round(&mut s, 0);
+    round(&mut s, 4, D)?;
+    assert_eq!(lost(&s)?, a("5"));
+    // A pause for another reason leaves the count alone.
+    db::control(&s.c, db::Control::Pause)?;
+    db::control(&s.c, db::Control::Resume)?;
+    assert_eq!(lost(&s)?, a("5"));
+    // Used up again after that resume: told again.
+    next_round(&mut s, 0);
+    round(&mut s, 5, D)?;
+    assert!(db::flag(&s.c, "pause")?);
+    assert_eq!(pauses(&s)?.len(), 2);
+    Ok(())
+}
+#[test]
+fn an_order_above_the_rest_of_the_total_loss_limit_pauses_only_when_nothing_is_open() -> Result<()>
+{
+    let mut s = Sim::new()?;
+    s.e.cfg.max_markets = 2;
+    start(&mut s)?;
+    console(&mut s, |r| r.total_loss = a("12"))?;
+    round(&mut s, 1, D)?;
+    // 5 U lost, 5 U in this market: another 5 U would not fit.
+    next_round(&mut s, 0);
+    let open = s.m.clone();
+    assert_eq!(s.apply(s.f(2, 0, U, Buy, "1000"))?, "BUY");
+    next_round(&mut s, 0);
+    let refused = s.f(3, 1, U, Buy, "1000");
+    assert_eq!(s.apply(refused.clone())?, orders::TOTAL_LOSS_SPENT);
+    let note: String = s.c.query_row(
+        "SELECT detail FROM decision_notes WHERE id=?",
+        [&refused.id],
+        |r| r.get(0),
+    )?;
+    assert!(
+        note.contains("累计已亏 5 U + 持仓/预占 5 U + 本单 5 U 超过上限 12 U"),
+        "{note}"
+    );
+    let diag = db::get::<serde_json::Value>(&s.c, &format!("diag:{}", refused.id))?;
+    assert_eq!(diag.unwrap()["cause_code"], "TOTAL_LOSS_CAP");
+    // It is told, and the review counts it under the limits.
+    let told: i64 = s.c.query_row(
+        "SELECT count(*) FROM alerts WHERE body LIKE '%未买上：累计亏损上限剩下的不够开这一单（从 %'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(told, 1);
+    let missed = review::missed_page(&s.c, &s.e.cfg, &s.w, "", s.t)?;
+    assert!(missed.contains("风控拦截 1 笔"), "{missed}");
+    // The open market may still win and make room, so this is no reason to stop.
+    assert!(!db::flag(&s.c, "pause")?);
+    orders::settle(&s.c, &s.e.cfg, &open, U, open.end)?;
+    next_round(&mut s, 0);
+    round(&mut s, 4, D)?;
+    next_round(&mut s, 0);
+    round(&mut s, 5, D)?;
+    // About 10 U lost and nothing open: only a person can make room for the next order. A
+    // rest of half a cent's shares is nothing.
+    assert!(!db::flag(&s.c, "pause")? && lost(&s)? > a("10"));
+    let mut p = s.p()?;
+    p.positions.get_mut(&s.m.id).unwrap().qty = a("0.005");
+    p.save(&s.c)?;
+    next_round(&mut s, 0);
+    assert_eq!(
+        s.apply(s.f(6, 0, U, Buy, "1000"))?,
+        orders::TOTAL_LOSS_SPENT
+    );
+    assert!(db::flag(&s.c, "pause")?);
+    let told = pauses(&s)?;
+    assert_eq!(told.len(), 1);
+    assert!(
+        told[0].contains("上限 12 U，剩下的不够开这一单（5 U）\n"),
+        "{}",
+        told[0]
+    );
+    // With more room in the console it goes on with the same count.
+    let before = counted(&s)?.unwrap();
+    let lines = console(&mut s, |r| r.total_loss = a("40"))?;
+    assert_eq!(lines, ["累计亏损上限：12 U → 40 U"]);
+    assert!(db::flag(&s.c, "pause")?, "only a person resumes");
+    db::control(&s.c, db::Control::Resume)?;
+    let after = counted(&s)?.unwrap();
+    assert_eq!((after.net_wei, after.since), (before.net_wei, before.since));
+    next_round(&mut s, 0);
+    round(&mut s, 7, D)?;
+    assert!(lost(&s)? > a("15"));
+    // Lowered below what is lost: stops as soon as it is saved.
+    console(&mut s, |r| r.total_loss = a("15"))?;
+    assert!(db::flag(&s.c, "pause")? && counted(&s)?.unwrap().stopped);
+    // Turned off it forgets. Older versions can read the limits again.
+    let lines = console(&mut s, |r| r.total_loss = ZERO)?;
+    assert_eq!(lines, ["累计亏损上限：15 U → 关闭"]);
+    assert_eq!(counted(&s)?, None);
+    assert_eq!(db::get::<serde_json::Value>(&s.c, "total_loss")?, None);
+    let stored = serde_json::to_string(&Risk::load(&s.c, &s.e.cfg)?)?;
+    assert!(!stored.contains("totalLoss"), "{stored}");
+    Ok(())
+}
+#[test]
+fn follow_sells_go_on_after_the_total_loss_limit_paused_opening() -> Result<()> {
+    let mut s = Sim::new()?;
+    s.e.cfg.max_markets = 2;
+    start(&mut s)?;
+    console(&mut s, |r| r.total_loss = a("10.5"))?;
+    round(&mut s, 1, D)?;
+    next_round(&mut s, 0);
+    let losing = s.m.clone();
+    assert_eq!(s.apply(s.f(2, 0, U, Buy, "1000"))?, "BUY");
+    next_round(&mut s, 0);
+    // The rest only allows a smaller order beside the open one.
+    console(&mut s, |r| r.fixed = a("0.4"))?;
+    s.m.min_value = a("0.1");
+    assert_eq!(s.apply(s.f(3, 1, U, Buy, "1000"))?, "BUY");
+    orders::settle(&s.c, &s.e.cfg, &losing, D, losing.end)?;
+    assert!(db::flag(&s.c, "pause")?);
+    s.advance(1000);
+    assert_eq!(s.apply(s.f(4, 1, U, Sell, "1000"))?, "SELL");
+    assert_eq!(s.p()?.positions[&s.m.id].qty, ZERO);
+    // The small loss of that exit is counted too.
+    assert!(lost(&s)? > a("10"));
+    assert_eq!(pauses(&s)?.len(), 1);
+    Ok(())
+}
+#[test]
+fn money_in_an_unanswered_buy_counts_against_the_total_loss_limit() -> Result<()> {
+    let mut s = Sim::new()?;
+    s.e.cfg.max_markets = 2;
+    start(&mut s)?;
+    console(&mut s, |r| r.total_loss = a("14"))?;
+    round(&mut s, 1, D)?;
+    // 5 U lost, and 5 U sent in an order that has no answer yet.
+    next_round(&mut s, 0);
+    let f = s.f(2, 0, U, Buy, "1000");
+    let quote = orders::quote(&s.m, &s.b, U, Buy, a("5"), a("0.51"))?;
+    let sent = Intent::plan(&f, 1, a("5"), a("0.51"), a("0.5"), quote);
+    assert!(db::write(&mut s.c, |c| sent.reserve(c))?);
+    let risk = Risk::load(&s.c, &s.e.cfg)?;
+    let refusal = |cost: &str| -> Result<Option<(&'static str, String)>> {
+        s.p()?.check_open_in(&s.c, &risk, "another", a(cost))
+    };
+    assert_eq!(refusal("4")?, None);
+    let (reason, detail) = refusal("4.01")?.unwrap();
+    assert_eq!(reason, orders::TOTAL_LOSS_SPENT);
+    assert!(detail.contains("持仓/预占 5 U"), "{detail}");
+    Ok(())
+}
+#[test]
+fn an_order_may_use_up_the_total_loss_limit_exactly_but_not_with_a_fee_on_top() -> Result<()> {
+    for fee_on_top in [false, true] {
+        let mut s = Sim::new()?;
+        start(&mut s)?;
+        console(&mut s, |r| r.total_loss = a("10"))?;
+        round(&mut s, 1, D)?;
+        next_round(&mut s, 0);
+        if fee_on_top {
+            s.m.protocol = Protocol::Predict;
+            (s.m.fee_rate_bps, s.m.fee_exponent) = (200, 1);
+        }
+        let said = s.apply(s.f(2, 0, U, Buy, "1000"))?;
+        if fee_on_top {
+            assert_eq!(said, orders::TOTAL_LOSS_SPENT);
+            assert!(db::flag(&s.c, "pause")?);
+            assert!(pauses(&s)?[0].contains("剩下的不够开这一单（5.0"));
+        } else {
+            assert_eq!(said, "BUY");
+            assert!(!db::flag(&s.c, "pause")?);
+        }
+    }
+    Ok(())
+}
+#[test]
+fn a_losing_exit_that_uses_up_the_total_loss_limit_pauses_opening_at_once() -> Result<()> {
+    let mut s = Sim::new()?;
+    start(&mut s)?;
+    console(&mut s, |r| r.total_loss = a("5"))?;
+    assert_eq!(s.apply(s.f(1, 0, U, Buy, "1000"))?, "BUY");
+    s.advance(1000);
+    s.b.bids = vec![(a("0.05"), a("1000"))];
+    let mut exit = s.f(2, 0, U, Sell, "1000");
+    exit.cash = a("50");
+    assert_eq!(s.apply(exit)?, "SELL");
+    assert!(lost(&s)? > a("4") && lost(&s)? < a("5"));
+    assert!(db::flag(&s.c, "pause")?);
+    assert_eq!(pauses(&s)?.len(), 1);
+    Ok(())
+}
+#[test]
+fn a_pause_by_the_total_loss_limit_ends_the_catch_up_of_missed_buys() -> Result<()> {
+    // Two leaders buy while an order is unanswered. The rest of the limit takes the order
+    // after the second one, not the one after the first.
+    for first_too_large in [false, true] {
+        let mut s = Sim::new()?;
+        s.e.cfg.max_order = a("20");
+        s.e.cfg.max_market = a("40");
+        s.e.cfg.loss = a("90");
+        start(&mut s)?;
+        console(&mut s, |r| {
+            r.total_loss = a("30");
+            r.sizing_mode = risk::SizingMode::TargetNetPosition;
+            r.ratio = a("0.01");
+            r.instant_follow = true;
+            r.net_continuous_add = true;
+        })?;
+        db::put(
+            &s.c,
+            "total_loss",
+            &json!({"since": s.t, "net_wei": -20 * 10_i128.pow(18)}),
+        )?;
+        s.b.asks = vec![(a("0.51"), a("9000"))];
+        let f = s.f(1, 5, U, Buy, "1000");
+        let quote = orders::quote(&s.m, &s.b, U, Buy, a("5"), a("0.51"))?;
+        let sent = Intent::plan(&f, 1, a("5"), a("0.51"), a("0.5"), quote);
+        let hash = sent.hash.clone();
+        assert!(db::write(&mut s.c, |c| sent.reserve(c))?);
+        for (i, person, shares) in [(2, 1, "300"), (3, 0, "3000")] {
+            if person == 0 && !first_too_large {
+                continue;
+            }
+            s.advance(100);
+            let wallet = s.w.accounts[person].address.clone();
+            Engine::verify_target(&s.c, &s.m.id, &wallet, 1, [ZERO, ZERO], s.t)?;
+            assert_eq!(s.apply(s.f(i, person, U, Buy, shares))?, "冻结");
+        }
+        s.advance(1000);
+        let t = s.t;
+        orders::reconcile(
+            &s.c,
+            &s.e.cfg,
+            &hash,
+            Status::Cancelled,
+            Receipt::default(),
+            t,
+        )?;
+        let bought = db::write(&mut s.c, |c| {
+            s.e.drain_in_flight_buy_gaps(c, &s.m, Some(&s.b), t)
+        })?;
+        assert_eq!(bought.is_none(), first_too_large);
+        assert_eq!(db::flag(&s.c, "pause")?, first_too_large);
+        assert_eq!(s.count()?, if first_too_large { 1 } else { 2 });
+    }
     Ok(())
 }
 #[test]

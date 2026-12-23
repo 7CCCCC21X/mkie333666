@@ -69,6 +69,7 @@
   const clockFmt = new Intl.DateTimeFormat('zh-CN', {
     timeZone: 'Asia/Shanghai', hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit',
   });
+  const minute = (text) => String(text || '').slice(5, 16);
   const when = (ms) => (typeof ms === 'number' && ms > 0 ? timeFmt.format(new Date(ms)) : '—');
   function bjtParts(ms) {
     const d = new Date(ms + 8 * 3600 * 1000);
@@ -912,6 +913,16 @@
     put('risk-state', level === 'critical' ? chip('critical', '已到上限，新开仓会被拒绝')
       : level === 'warning' ? chip('warning', '接近上限') : chip('good', '额度充足'));
 
+    // The total loss limit does not end with the day, so it has its own line.
+    const T = L.total_loss;
+    $('risk-total').hidden = !T;
+    if (T) {
+      const left = Math.max(0, Number(T.left) - Number(p.open_basis) - pendingHold);
+      put('risk-total', '累计亏损 ', h('strong', { text: usd(T.lost) }), ' / 上限 ' + usd(T.limit) + '，' + minute(T.since) + ' 起算'
+        + (Number(T.net) > 0 ? '，目前净赚 ' + usd(T.net) : '') + '。还能开 ' + usd(left) + '。',
+      T.stopped ? chip('critical', '已用完，开仓已暂停') : left < Number(L.max_order) ? chip('warning', '接近上限') : null);
+    }
+
     const capWarn = (o.capital_breakdown && Array.isArray(o.capital_breakdown.risk_warnings)) ? o.capital_breakdown.risk_warnings : [];
     const warnBox = $('o-risk-warnings');
     if (warnBox) {
@@ -1324,6 +1335,7 @@
       ['每期累计买入', [usd(L.max_market), was(!differs('maxMarket'), usd(F.maxMarket))]],
       ['同时持仓市场', [L.max_markets + ' 个', was(R.maxMarkets === F.maxMarkets, F.maxMarkets + ' 个')]],
       ['亏损与持仓成本上限', [usd(L.loss) + '（北京时间当日）', was(!differs('loss'), usd(F.loss))]],
+      ['累计亏损上限', L.total_loss ? usd(L.total_loss.limit) + '（' + minute(L.total_loss.since) + ' 起算）' : '未设置（可在下方修改）'],
       ['触发', triggerCell],
       ['同向确认', copyMode === 'independent' ? '独立分仓（单钱包触发）' : L.confirmations + ' 个账号'],
       ['追价与最高买价', '追价 ' + num(L.chase, 4) + chaseExtra + '，最高 ' + num(L.max_price, 4)],
@@ -1436,6 +1448,7 @@
       }
       $(f.id).removeAttribute('aria-invalid');
     }
+    $('f-total-loss').value = String(v.R.totalLoss || 0);
     $('f-max-balance-pct').value = Number(v.R.maxBalancePct || 0) > 0 ? decimalToPctInput(v.R.maxBalancePct) : '0';
     $('f-max-chase-pct').value = Number(v.R.maxChasePct || 0) > 0 ? decimalToPctInput(v.R.maxChasePct) : '0';
     $('f-exact-tick').value = v.R.exactTickRecovery ? 'on' : 'off';
@@ -1477,7 +1490,7 @@
     $('f-wallet-loss-streak').value = String(v.R.walletLossStreak || 0);
     $('f-wallet-cooldown-mins').value = String(v.R.walletCooldownMins || 0);
     for (const id of [
-      'f-confirmations', 'f-max-balance-pct', 'f-max-chase-pct', 'f-min-fill-ratio', 'f-limit-wait-ms',
+      'f-confirmations', 'f-total-loss', 'f-max-balance-pct', 'f-max-chase-pct', 'f-min-fill-ratio', 'f-limit-wait-ms',
       'f-max-adds', 'f-add-min-interval', 'f-add-max-order', 'f-add-cutoff',
       'f-pre-round-secs', 'f-pre-round-max-order',
       'f-catchup-max-age', 'f-catchup-max-order', 'f-net-dev-alert',
@@ -1575,6 +1588,18 @@
       else input.setAttribute('aria-invalid', 'true');
       if (!ok) bad.push(f.name);
       else out[f.key] = f.count ? Number(text) : norm(text);
+    }
+    {
+      const tl = $('f-total-loss');
+      const tlt = tl.value.trim() || '0';
+      if (!AMOUNT.test(tlt)) {
+        tl.setAttribute('aria-invalid', 'true');
+        bad.push('累计亏损上限');
+      } else {
+        tl.removeAttribute('aria-invalid');
+        const tv = norm(tlt);
+        if (Number(tv) > 0) out.totalLoss = tv;
+      }
     }
     // BUG 02: when saving global fixed mode, preserve non-TargetNetPosition sizingMode
     // so per-wallet ratio rules inheriting TargetShares/Balance never drift;

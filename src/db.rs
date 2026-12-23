@@ -396,6 +396,7 @@ pub fn control(db: &Connection, action: Control) -> Result<()> {
         let order = db.query_row("SELECT ifnull(max(rowid),0) FROM intents", [], |r| r.get(0))?;
         let epoch = control_epoch(db)?;
         put(db, RESUMED_KEY, &Resumed { epoch, order })?;
+        crate::risk::TotalLoss::resumed(db, now())?;
     }
     audit(db, "control", action)
 }

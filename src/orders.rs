@@ -4,7 +4,7 @@ use crate::{
     db,
     protocol::{Book, Direction, Fill, MIN_SHARES, Market, Protocol, Side, keccak},
     review,
-    risk::Risk,
+    risk::{Risk, TotalLoss},
     units::{Amount, ONE, ZERO, beijing_day, now},
 };
 use anyhow::{Context, Result, ensure};
@@ -558,6 +558,9 @@ struct MarketRoundAcc {
     global_counted: bool,
 }
 
+/// The refusal of the total loss limit. Unlike the daily one it does not end by itself.
+pub const TOTAL_LOSS_SPENT: &str = "累计亏损额度不足";
+
 /// Order-independent daily global PnL tracker (`kv["portfolio_day_pnl"]`) so winning then losing
 /// vs losing then winning inside the same Beijing day produce identical `Portfolio.loss` (B10).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -566,6 +569,7 @@ struct DayNetPnl {
     net_wei: i128,
 }
 
+/// Books a realized result for the day, and for the total loss limit.
 fn realize_global_day_loss(
     c: &Connection,
     p: &mut Portfolio,
@@ -576,6 +580,7 @@ fn realize_global_day_loss(
     if credit_cash {
         p.cash = p.cash.plus(credit)?;
     }
+    TotalLoss::book(c, cost, credit)?;
     let mut rec = db::get::<DayNetPnl>(c, "portfolio_day_pnl")?.unwrap_or(DayNetPnl {
         day: p.day,
         net_wei: -(i128::try_from(p.loss.0).unwrap_or(i128::MAX)),
@@ -1479,6 +1484,7 @@ impl Portfolio {
             prior_spent,
             pending_total,
             &pending_by_market,
+            TotalLoss::load(c, risk)?,
         )
     }
     /// Returns `Ok(None)` when `budget` fits every cash and risk limit, or
@@ -1494,7 +1500,16 @@ impl Portfolio {
             .iter()
             .filter(|(k, _)| pos_market(k) == id)
             .try_fold(ZERO, |acc, (_, p)| acc.plus(p.spent))?;
-        self.check_open_reserved(risk, id, budget, ZERO, prior_spent, ZERO, &BTreeMap::new())
+        self.check_open_reserved(
+            risk,
+            id,
+            budget,
+            ZERO,
+            prior_spent,
+            ZERO,
+            &BTreeMap::new(),
+            None,
+        )
     }
     #[allow(clippy::too_many_arguments)]
     fn check_open_reserved(
@@ -1506,6 +1521,7 @@ impl Portfolio {
         prior_spent: Amount,
         pending_total: Amount,
         pending_by_market: &BTreeMap<String, Amount>,
+        total: Option<TotalLoss>,
     ) -> Result<Option<(&'static str, String)>> {
         use crate::units::short;
         if budget == ZERO {
@@ -1580,6 +1596,22 @@ impl Portfolio {
             .values()
             .filter(|p| p.qty >= MIN_SHARES)
             .try_fold(ZERO, |acc, p| acc.plus(p.basis))?;
+        // Before the daily limit: this one lasts until a person makes room.
+        if let Some(t) = total
+            && total_cost > t.room(risk, open_basis.plus(pending_total)?)?
+        {
+            return Ok(Some((
+                TOTAL_LOSS_SPENT,
+                format!(
+                    "从 {} 起累计已亏 {} U + 持仓/预占 {} U + 本单 {} U 超过上限 {} U",
+                    t.since_text(),
+                    short(t.lost()),
+                    short(open_basis.plus(pending_total)?),
+                    short(total_cost),
+                    short(risk.total_loss)
+                ),
+            )));
+        }
         let worst = self
             .loss
             .plus(open_basis)?
@@ -2739,6 +2771,9 @@ pub fn reconcile(
         c.prepare_cached("DELETE FROM kv WHERE key=?")?
             .execute([unsettled_key(hash)])?;
     }
+    if intent.side == Side::Sell {
+        TotalLoss::check(c)?;
+    }
     Ok(delta)
 }
 
@@ -3146,6 +3181,7 @@ pub fn settle(
     if acc.cost > ZERO {
         db::put(c, &mr_key, &acc)?;
     }
+    TotalLoss::check(c)?;
     db::put(c, &key, &winner)?;
     let _ = crate::net_pos::on_market_settled(c, &m.id, time)?;
     // Every market the bot traded gets its review, also one it left before the end.

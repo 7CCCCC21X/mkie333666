@@ -5,7 +5,7 @@ use crate::{
     config::{Config, Watchlist},
     db::{self, Control},
     follow::{self, By, Item},
-    risk::{self, Refused, Risk},
+    risk::{self, Refused, Risk, TotalLoss},
     units::{Amount, ONE, ZERO, beijing_day, now, short},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -1011,7 +1011,7 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
 下单方式：{sizing}\n\
 触发模式：{trigger}\n\
 执行保护：{exec_opts}\n\
-资金风控：每期累计最多 {} U · 同时最多 {} 个市场 · 当日亏损上限 {} U\n\
+资金风控：每期累计最多 {} U · 同时最多 {} 个市场 · 当日亏损上限 {} U{}\n\
 买价与连亏：最高买价 {} · 连亏保护：{streak}\n\n\
 快捷修改（私信机器人发送，核对后点确认保存）：\n\
 • 点下方“跟单开关”或发 /switches — 一键切换漏单补齐、补齐按当前价、确认后自动补单、跟被动挂单、多地址独立跟单\n\
@@ -1037,6 +1037,7 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
         short(risk.max_market),
         risk.max_markets,
         short(risk.loss),
+        TotalLoss::load(c, &risk)?.map_or(String::new(), |t| format!(" · {}", t.line(&risk))),
         crate::check::price(eff_max_price),
         short(eff_trigger),
     ))
@@ -2621,8 +2622,9 @@ fn report(c: &Connection, head: &str) -> Result<String> {
         "否".to_owned()
     };
     Ok(format!(
-        "{head}\n数据源 {feed}，已确认区块 {height}{sources}\n暂停开仓：{paused}，紧急停止：{}\n{summary}",
-        yes(db::flag(c, "emergency")?)
+        "{head}\n数据源 {feed}，已确认区块 {height}{sources}\n暂停开仓：{paused}，紧急停止：{}\n{summary}{}",
+        yes(db::flag(c, "emergency")?),
+        TotalLoss::below(c)
     ))
 }
 /// Telegram takes up to 4096 UTF-16 code units in one message. Leave some room.
@@ -5839,6 +5841,42 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn telegram_shows_the_total_loss_limit_and_its_changes_keep_the_count() -> Result<()> {
+        let mut c = db::memory()?;
+        let (mut bot, cfg, _) = follow_bot(&c)?;
+        risk::adopt(&c, &cfg, now())?;
+        bot.chats.push(42);
+        bot.install(&c)?;
+        for (id, page) in [(1, "/settings"), (2, "/status")] {
+            let (off, _) = dm(&bot, &mut c, id, 7, page)?.unwrap();
+            assert!(!off.contains("累计亏损"), "{off}");
+        }
+        let base = Risk::load(&c, &cfg)?;
+        let new = Risk {
+            total_loss: "200".parse()?,
+            ..base.clone()
+        };
+        risk::change(&c, &cfg, &base, &new, now())?;
+        let net = -50 * 10_i128.pow(18);
+        let count = json!({"since": 1_797_431_548_000_i64, "net_wei": net, "stopped": false});
+        db::put(&c, "total_loss", &count)?;
+        let line = "累计亏损 50 / 200 U（12-16 22:32 起算）";
+        let (settings, _) = dm(&bot, &mut c, 3, 7, "/settings")?.unwrap();
+        assert!(settings.contains(&format!(" U · {line}\n")), "{settings}");
+        let (status, _) = tap(&bot, &mut c, 4, 7, "/status")?.unwrap();
+        assert!(status.ends_with(&format!("\n{line}")), "{status}");
+        // Another setting changed here leaves the limit and what it has counted alone.
+        dm(&bot, &mut c, 5, 7, "/fixed 4")?.unwrap();
+        dm(&bot, &mut c, 6, 7, "确认修改风控 #5")?.unwrap();
+        let after = Risk::load(&c, &cfg)?;
+        assert_eq!(
+            (after.fixed, after.total_loss),
+            ("4".parse()?, "200".parse()?)
+        );
+        assert_eq!(db::get::<Value>(&c, "total_loss")?, Some(count));
+        Ok(())
+    }
     #[test]
     fn telegram_settings_ratio_fixed_and_instant_follow_commands() -> Result<()> {
         let mut c = db::memory()?;

@@ -547,6 +547,124 @@ async fn a_live_ledger_can_be_stopped_but_not_resumed_from_the_web() -> Result<(
 }
 
 #[tokio::test]
+async fn the_total_loss_limit_says_what_it_counts_before_it_is_saved() -> Result<()> {
+    let s = Console::start(true).await?;
+    let cfg = Config::load("config.json")?;
+    let mut c = db::open(&s.path)?;
+    db::write(&mut c, |c| risk::adopt(c, &cfg, now()))?;
+    db::put(&c, "execution_cash", &json!("150"))?;
+    let o = s.get("/api/overview", Some(TOKEN)).await?.body;
+    assert_eq!(
+        (&o["limits"]["total_loss"], o.get("total_loss")),
+        (&Value::Null, None)
+    );
+    let base = o["limits"]["risk"].clone();
+    let with = |limit: Option<&str>| {
+        let mut new = base.clone();
+        match limit {
+            Some(x) => new["totalLoss"] = json!(x),
+            None => {
+                new.as_object_mut().unwrap().remove("totalLoss");
+            }
+        }
+        new
+    };
+    let send = async |from: &Value, to: &Value, check: bool| -> Result<Value> {
+        let body = match check {
+            true => json!({"base": from, "limits": to, "check": true}),
+            false => json!({"base": from, "limits": to}),
+        };
+        let a = s.post_json("/api/limits", &body).await?;
+        assert_eq!(a.status, 200, "{}", a.body);
+        Ok(a.body)
+    };
+    // Turned on: no more risk than before, and what it does not count is said.
+    let on = with(Some("100"));
+    let a = send(&base, &on, true).await?;
+    assert_eq!(
+        a["changes"],
+        json!(["累计亏损上限：关闭 → 100 U（从现在起累计）"])
+    );
+    assert_eq!(a["raises"], json!(false));
+    assert_eq!(
+        a["notes"],
+        json!(["累计亏损从保存这一刻起算，之前已经亏的不算在内"])
+    );
+    // The check saved nothing.
+    assert_eq!(db::get::<Value>(&c, "total_loss")?, None);
+    let a = send(&base, &with(Some("151")), true).await?;
+    assert!(
+        a["notes"][1]
+            .as_str()
+            .is_some_and(|n| n.contains("还能再亏 151 U，比全部资金 150 U")),
+        "{a}"
+    );
+    let o = send(&base, &on, false).await?;
+    assert_eq!(o["limits"]["risk"], on);
+    let shown = &o["limits"]["total_loss"];
+    assert_eq!(
+        (&shown["limit"], &shown["lost"], &shown["left"]),
+        (&json!("100"), &json!("0"), &json!("100"))
+    );
+    assert_eq!(&o["total_loss"], shown);
+    let alerts = s.alerts(risk::CHANGED)?;
+    assert!(
+        alerts[0].contains("\n累计亏损 0 / 100 U（"),
+        "{}",
+        alerts[0]
+    );
+    // 95 U later: another number goes on with the count, and only a person resumes.
+    let count = |net: i128, stopped: bool| {
+        db::put(
+            &c,
+            "total_loss",
+            &json!({"since": 1_797_431_548_000_i64, "net_wei": net, "stopped": stopped}),
+        )
+    };
+    count(-95 * 10_i128.pow(18), true)?;
+    db::put(&c, "pause", &true)?;
+    let more = with(Some("120"));
+    let a = send(&on, &more, true).await?;
+    assert_eq!(a["raises"], json!(true));
+    assert_eq!(
+        a["notes"],
+        json!([
+            "接着原来的数算：累计亏损 95 / 120 U（12-16 22:32 起算）",
+            "现在是暂停开仓状态，改上限不会恢复开仓，要另外执行 sudo bash live.sh resume"
+        ])
+    );
+    // Lower than what is lost: it says that saving pauses opening.
+    db::put(&c, "pause", &false)?;
+    count(-95 * 10_i128.pow(18), false)?;
+    let less = with(Some("95.5"));
+    let a = send(&on, &less, true).await?;
+    assert_eq!(a["raises"], json!(false));
+    assert_eq!(a["notes"][1], json!("剩下的不到 1 U，保存后马上暂停开仓"));
+    assert!(!s.flag("pause")?, "a check pauses nothing");
+    send(&on, &less, false).await?;
+    assert!(s.flag("pause")?);
+    let told = s.alerts("暂停新开仓")?;
+    assert_eq!(told.len(), 1);
+    assert!(
+        told[0].contains("累计亏损 95 U，上限 95.5 U\n"),
+        "{}",
+        told[0]
+    );
+    // Off again: more risk, and the count is gone.
+    let off = with(None);
+    let a = send(&less, &off, true).await?;
+    assert_eq!(a["raises"], json!(true));
+    assert_eq!(
+        a["notes"],
+        json!(["已累计的亏损会清掉，以后再设上时从 0 开始"])
+    );
+    let o = send(&less, &off, false).await?;
+    assert_eq!(o["limits"]["risk"], base);
+    assert_eq!(db::get::<Value>(&c, "total_loss")?, None);
+    Ok(())
+}
+
+#[tokio::test]
 async fn money_limits_change_after_a_check_from_the_page_only() -> Result<()> {
     let s = Console::start(true).await?;
     let o = s.get("/api/overview", Some(TOKEN)).await?.body;

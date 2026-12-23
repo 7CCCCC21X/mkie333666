@@ -140,6 +140,61 @@ fn a_reorganisation_stop_is_explained_first_and_lifted_only_on_yes() -> Result<(
     Ok(())
 }
 #[test]
+fn resuming_after_the_total_loss_limit_starts_a_new_count_and_says_so() -> Result<()> {
+    use predict_cluster::{
+        config::Config,
+        db,
+        risk::{self, Risk, TotalLoss},
+        units::now,
+    };
+    let dir = tempfile::tempdir()?;
+    let cfg = Config::load("config.json")?;
+    let c = db::open(dir.path().join(db::DATABASE))?;
+    risk::adopt(&c, &cfg, now())?;
+    let base = Risk::load(&c, &cfg)?;
+    let new = Risk {
+        total_loss: "50".parse()?,
+        ..base.clone()
+    };
+    risk::change(&c, &cfg, &base, &new, now())?;
+    let since = now() - 86_400_000;
+    let used = TotalLoss {
+        since,
+        net_wei: -50 * 10_i128.pow(18),
+        stopped: false,
+    };
+    db::put(&c, "total_loss", &used)?;
+    TotalLoss::check(&c)?;
+    let status = |arg: &str| -> Result<Value> {
+        let out = bot(dir.path()).arg(arg).output()?;
+        assert!(out.status.success(), "{}", String::from_utf8(out.stderr)?);
+        Ok(serde_json::from_slice(&out.stdout)?)
+    };
+    let before = status("status")?;
+    assert_eq!(before["paused"], true);
+    let shown = &before["total_loss"];
+    assert_eq!(
+        (
+            &shown["limit"],
+            &shown["lost"],
+            &shown["left"],
+            &shown["stopped"]
+        ),
+        (&"50".into(), &"50".into(), &"0".into(), &true.into())
+    );
+    let after = status("resume")?;
+    assert_eq!(after["paused"], false);
+    assert_eq!(after["total_loss"]["lost"], "0");
+    assert!(TotalLoss::load(&c, &new)?.unwrap().since > since);
+    let told: String = c.query_row(
+        "SELECT body FROM alerts WHERE id LIKE 'control:Resume:%'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(told.contains("\n累计亏损 0 / 50 U（"), "{told}");
+    Ok(())
+}
+#[test]
 fn comparison_is_read_only_and_does_not_invent_missing_books() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let report = bot(dir.path())

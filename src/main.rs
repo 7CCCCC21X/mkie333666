@@ -558,6 +558,7 @@ async fn main() -> Result<()> {
             let mut cfg = cfg;
             let ledger = dir.join(LIVE_DATABASE);
             let mut console = false;
+            let mut total_loss = predict_cluster::units::ZERO;
             let configured = follow::configured(&cfg, &w, true);
             let mut follows = configured.clone();
             let mut refused_follows = Vec::new();
@@ -571,6 +572,7 @@ async fn main() -> Result<()> {
                 );
                 let next = risk::next_start(&c, &cfg)?;
                 console = next != risk::Risk::of(&cfg);
+                total_loss = next.total_loss;
                 next.apply(&mut cfg);
                 preflight_ctx.has_open_positions = Portfolio::load(&c, &cfg, now())?
                     .positions
@@ -610,9 +612,9 @@ async fn main() -> Result<()> {
                     configured.len()
                 )));
             }
-            // With the amounts, so that an edited risk file can be checked before start.
+            // With the amounts, so that an edited risk file can be checked before start. The
+            // file's capital limits nothing: the wallet's whole balance can be used.
             report["limits"] = json!({
-                "capital": cfg.cash,
                 "max_order": cfg.max_order,
                 "max_market": cfg.max_market,
                 "max_markets": cfg.max_markets,
@@ -622,6 +624,10 @@ async fn main() -> Result<()> {
                 "ratio": cfg.ratio,
                 "source": if console { "网页控制台" } else { "风控文件" },
             });
+            // Set on the console alone.
+            if total_loss > predict_cluster::units::ZERO {
+                report["limits"]["total_loss"] = json!(total_loss);
+            }
             if console && let Some(notes) = report["notes"].as_array_mut() {
                 notes.push(json!(
                     "资金类风控沿用网页控制台改过的数值，风控文件没改过。想换回文件里的数值，在控制台改回，或者改风控文件后再 start"
@@ -742,7 +748,11 @@ async fn main() -> Result<()> {
                     &format!("control:{action:?}:{time}"),
                     status,
                     time,
-                    &Portfolio::load(c, &cfg, time)?.summary(),
+                    &format!(
+                        "{}{}",
+                        Portfolio::load(c, &cfg, time)?.summary(),
+                        risk::TotalLoss::below(c)
+                    ),
                 )?;
                 Ok(())
             })?;

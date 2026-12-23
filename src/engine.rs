@@ -12,7 +12,7 @@ use crate::{
     db, follow, matches,
     orders::{self, Intent, Portfolio, Status},
     protocol::{Book, Direction, Fill, Log, MIN_SHARES, Market, Side},
-    risk::Risk,
+    risk::{Risk, TotalLoss},
     units::*,
 };
 use anyhow::{Result, ensure};
@@ -4042,6 +4042,9 @@ impl Engine {
             ));
         }
         if let Some((reason, detail)) = portfolio.check_open_in(c, &risk, &m.id, pre_budget)? {
+            if reason == orders::TOTAL_LOSS_SPENT {
+                TotalLoss::refused(c, &risk, &portfolio, pre_budget)?;
+            }
             record_net_miss_gap(c, &mut net_ctx, reason)?;
             return Ok(BuyAttempt::Done(
                 Decision::skip_note(reason, detail)
@@ -4377,6 +4380,9 @@ impl Engine {
         if let Some((reason, detail)) =
             portfolio.check_open_with_fee(c, &risk, &m.id, effective_budget, extra_fee)?
         {
+            if reason == orders::TOTAL_LOSS_SPENT {
+                TotalLoss::refused(c, &risk, &portfolio, effective_budget.plus(extra_fee)?)?;
+            }
             record_net_miss_gap(c, &mut net_ctx, reason)?;
             return Ok(BuyAttempt::Done(
                 Decision::skip_note(reason, detail)
@@ -5400,6 +5406,7 @@ fn risk_reason_code(reason: &str) -> &'static str {
         "单场累计已满" => "MAX_MARKET_CAP",
         "同时持仓已满" => "MAX_MARKETS_CAP",
         "当日亏损额度不足" => "DAILY_LOSS_CAP",
+        orders::TOTAL_LOSS_SPENT => "TOTAL_LOSS_CAP",
         "下单金额为 0" => "ZERO_BUDGET",
         _ => "RISK_LIMIT",
     }
@@ -5871,6 +5878,7 @@ fn is_missed_buy_trigger(reason: &str) -> bool {
             | "单钱包单场累计已满"
             | "同时持仓已满"
             | "当日亏损额度不足"
+            | orders::TOTAL_LOSS_SPENT
             | "下单金额为 0"
             | "钱包连亏冷却中"
             | "单钱包日亏损已满"

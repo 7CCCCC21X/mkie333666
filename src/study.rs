@@ -428,6 +428,7 @@ struct SweepSpec {
     max_market: crate::units::Amount,
     max_markets: usize,
     loss: crate::units::Amount,
+    total_loss: crate::units::Amount,
     trigger: Option<crate::units::Amount>,
     window_ms: Option<i64>,
     max_price: Option<crate::units::Amount>,
@@ -487,6 +488,7 @@ impl SweepSpec {
             max_market: risk.max_market,
             max_markets: risk.max_markets,
             loss: risk.loss,
+            total_loss: risk.total_loss,
             trigger: risk.trigger,
             window_ms: risk.window_ms,
             max_price: risk.max_price,
@@ -718,6 +720,7 @@ fn init_spec_context(
     r.max_market = spec.max_market;
     r.max_markets = spec.max_markets;
     r.loss = spec.loss;
+    r.total_loss = spec.total_loss;
     r.trigger = spec.trigger;
     r.window_ms = spec.window_ms;
     r.max_price = spec.max_price;
@@ -932,6 +935,7 @@ fn eval_market_spec_in(
                             | "MAX_MARKET_CAP"
                             | "MAX_MARKETS_CAP"
                             | "DAILY_LOSS_CAP"
+                            | "TOTAL_LOSS_CAP"
                             | "ZERO_BUDGET"
                             | "WALLET_MARKET_CAP"
                             | "WALLET_DAILY_CAP"

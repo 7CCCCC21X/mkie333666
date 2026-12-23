@@ -108,6 +108,14 @@ struct WsHub {
     head_notify: Notify,
     inflight_seq: std::sync::atomic::AtomicU64,
     inflight_heads: Mutex<std::collections::HashMap<u64, InflightHead>>,
+    /// Held from the claim of a burst until its decision is in the ledger. Connections that
+    /// hand on fills at the same moment could change the order of one account's fills
+    /// otherwise, which freezes the round.
+    turn: tokio::sync::Mutex<()>,
+    /// Changes whenever the confirmed scan has moved on.
+    scanned: tokio::sync::watch::Sender<()>,
+    /// Blocks that a connection waits for the confirmed scan to reach. See `scan_to`.
+    awaited: Mutex<BTreeSet<u64>>,
 }
 impl WsHub {
     fn new(count: usize) -> Self {
@@ -120,7 +128,23 @@ impl WsHub {
             head_notify: Notify::new(),
             inflight_seq: std::sync::atomic::AtomicU64::new(1),
             inflight_heads: Mutex::new(std::collections::HashMap::new()),
+            turn: tokio::sync::Mutex::new(()),
+            scanned: tokio::sync::watch::Sender::new(()),
+            awaited: Mutex::new(BTreeSet::new()),
         }
+    }
+    /// A connection hands on what it holds once the confirmed scan has reached `block`.
+    fn await_scan(&self, block: u64) {
+        let mut awaited = self.awaited.lock().unwrap_or_else(PoisonError::into_inner);
+        awaited.insert(block);
+    }
+    /// Where a scan round from `from` towards `to` ends: at a block that a connection waits
+    /// for, if there is one on the way. The fills it holds are of later blocks. They would
+    /// come as history, and not be followed, if the same round took those blocks in as well.
+    fn scan_to(&self, from: u64, to: u64) -> u64 {
+        let mut awaited = self.awaited.lock().unwrap_or_else(PoisonError::into_inner);
+        awaited.retain(|block| *block > from);
+        awaited.first().map_or(to, |block| to.min(*block))
     }
     /// Coalesces concurrent HTTPS `announced(n)` header fetches across racing BSC WS nodes
     /// into a single in-flight RPC call per block height (R17/NET-05), and cancels the shared
@@ -254,9 +278,13 @@ impl WsHub {
         }
         notify
     }
-    pub(super) fn clear_connected(&self, node: usize) {
+    /// `reconnect` is what `set_connected` gave the connection that ends. A later one may
+    /// have taken its place since.
+    pub(super) fn clear_connected(&self, node: usize, reconnect: &Arc<Notify>) {
         let mut nodes = self.nodes.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(n) = nodes.get_mut(node) {
+        if let Some(n) = nodes.get_mut(node)
+            && Arc::ptr_eq(&n.reconnect, reconnect)
+        {
             n.connected = false;
         }
     }

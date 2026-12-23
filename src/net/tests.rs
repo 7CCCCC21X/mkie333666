@@ -2505,15 +2505,19 @@ async fn session_network(
     ws: Url,
     t: i64,
 ) -> Result<(Network, rusqlite::Connection, tempfile::TempDir)> {
+    network_on(cfg, w, m, ReadClients::local(rpc_url, ws)?, t).await
+}
+/// Like `session_network`, with any number of nodes.
+async fn network_on(
+    cfg: Config,
+    w: Watchlist,
+    m: &Market,
+    http: ReadClients,
+    t: i64,
+) -> Result<(Network, rusqlite::Connection, tempfile::TempDir)> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("test.sqlite");
-    let net = Network::new(
-        &path,
-        cfg,
-        w,
-        ReadClients::local(rpc_url, ws)?,
-        vec![m.clone()],
-    )?;
+    let net = Network::new(&path, cfg, w, http, vec![m.clone()])?;
     let initial = Head {
         height: 10,
         hash: keccak("10"),
@@ -5808,3 +5812,5 @@ async fn b15_compact_trailing_edge_and_pinned_decision_book_evidence() -> Result
     );
     Ok(())
 }
+
+mod reconnect;

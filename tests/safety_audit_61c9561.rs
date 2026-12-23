@@ -686,7 +686,7 @@ fn a06_a13_b06_composite_revision_orphan_net_mode_and_future_only_preview() -> R
         db::put(tx, "risk", &r)?;
         Ok(())
     })?;
-    let rev_now = risk::wallet_rules_hash(&risk::wallet_rules(&c)?)?;
+    let rev_now = risk::wallet_ratio_revision(&c, &cfg)?;
     let bad_rule = WalletRule {
         sizing_mode: Some(SizingMode::TargetNetPosition),
         ratio: None,
@@ -854,6 +854,7 @@ fn a07_b08_takeover_snapshot_binding_revocation_and_delete_rules_revision() -> R
             round_id: st.round_id,
             reason: "miss".into(),
             target_qty_at_miss: a("1000"),
+            signal: None,
         });
         st.save(tx)?;
         Ok(())
@@ -1171,6 +1172,7 @@ fn a08_a09_a10_b02_b03_b04_b10_b13_engine_and_orders_safety() -> Result<()> {
                 round_id: 2,
                 reason: "miss".into(),
                 target_qty_at_miss: a("200"),
+                signal: None,
             });
             st.save(tx)?;
             db::control(tx, Control::Pause)?;
@@ -1553,6 +1555,7 @@ fn b05_b11_b12_c02_c04_unified_tracking_study_unredeemed_and_pagination() -> Res
                         round_id: 1,
                         reason: "old miss".into(),
                         target_qty_at_miss: a("1000"),
+                        signal: None,
                     });
                 } else {
                     st.push_gap(GapLot {
@@ -1563,6 +1566,7 @@ fn b05_b11_b12_c02_c04_unified_tracking_study_unredeemed_and_pagination() -> Res
                         round_id: 1,
                         reason: "recent miss".into(),
                         target_qty_at_miss: a("1000"),
+                        signal: None,
                     });
                 }
                 st.save(tx)?;
@@ -2542,13 +2546,14 @@ fn in_flight_gap_coalescing_and_post_confirm_auto_sync_reproducing_5448742() -> 
         round_id: st_sell.round_id,
         reason: "同市场有在途订单".into(),
         target_qty_at_miss: a("4200"),
+        signal: None,
     });
     db::write(&mut c, |tx| {
         st_sell.save(tx)?;
         Ok(())
     })?;
     e.mark_in_flight_gap_market(&m.id);
-    e.notify_target_sell_seen(&m.id, &wa, Direction::U, t_confirm + 250);
+    e.notify_target_sell_seen(&m.id, &wa, Direction::U, (1_000_000, 1), t_confirm + 250);
     let d_veto = db::write(&mut c, |tx| {
         e.drain_in_flight_buy_gaps(tx, &m, Some(&b_ok), t_confirm + 300)
     })?;

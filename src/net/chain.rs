@@ -1943,10 +1943,11 @@ impl Network {
             if let Ok(id) = log.id() {
                 self.ws_hub.mark_node_seen(node, &id);
             }
-            let (n, _) = match log.order() {
+            let place = match log.order() {
                 Ok(order) => order,
                 Err(e) => return Err(self.leave(&mut burst, e).await),
             };
+            let n = place.0;
             if n <= floor {
                 continue;
             }
@@ -1974,8 +1975,7 @@ impl Network {
                 continue;
             }
             // BUG 06: Notify `Engine` at once, before the fill is held or batched and before its
-            // header is awaited, so that no queued `PendingWait` BUY for this wallet/dir can
-            // fill meanwhile.
+            // header is awaited, so that no BUY for this wallet/dir goes out meanwhile.
             if log.is_orders_matched() {
                 if let Ok(raws) = log.raw_orders_matched() {
                     let cache = self.cache.read().await;
@@ -1987,7 +1987,7 @@ impl Network {
                                 cache.markets.get(m_id).and_then(|m| m.tokens.get(&pos_id))
                         {
                             self.engine
-                                .notify_target_sell_seen(m_id, &maker, *dir, seen);
+                                .notify_target_sell_seen(m_id, &maker, *dir, place, seen);
                         }
                     }
                 }
@@ -1998,7 +1998,7 @@ impl Network {
                     && let Some(dir) = cache.markets.get(m_id).and_then(|m| m.tokens.get(&token))
                 {
                     self.engine
-                        .notify_target_sell_seen(m_id, &owner, *dir, seen);
+                        .notify_target_sell_seen(m_id, &owner, *dir, place, seen);
                 }
             }
             if !open {

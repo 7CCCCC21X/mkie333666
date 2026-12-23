@@ -502,9 +502,9 @@ enum Ask {
     MissedFor(String),
     /// `/settings` or `/config` or `跟单设置`: show current sizing & trigger settings.
     Settings,
-    /// `/ratio <pct_or_dec> [max_order] [cash|shares|balance]`: configure copy ratio & sizing mode.
+    /// `/ratio <5%> [max_order] [cash|shares|balance]`: configure copy ratio & sizing mode.
     Ratio(String),
-    /// `/wratio <addr_or_unique_name> [5%|0.05|default] [reevaluate]`: query or update one wallet's ratio.
+    /// `/wratio <addr_or_unique_name> [5%|default] [reevaluate]`: query or update one wallet's ratio.
     WalletRatio(String),
     /// `/wratios`: list all followed wallets and wallets with independent ratios & effective sources.
     WalletRatios,
@@ -522,7 +522,7 @@ enum Ask {
     ChasePct(String),
     /// `/mode <single|independent|quorum [N]>`: configure market copy mode.
     Mode(String),
-    /// `/add <0..10|off>`: configure same-wallet same-direction add-on cap.
+    /// `/add <0..10|on|off>`: configure same-wallet same-direction add-on cap.
     Add(String),
     /// `/requote <on|off>`: toggle zero-fill re-quote (strictly shadow-only in live mode).
     Requote(String),
@@ -800,11 +800,6 @@ fn buttons(rows: &[&[&str]]) -> Value {
         .collect()
 }
 
-fn format_ratio(r: Amount) -> String {
-    let pct = Amount(r.0.saturating_mul(100));
-    format!("{r}（{}%）", short(pct))
-}
-
 fn parse_usdt(raw: &str) -> Option<Amount> {
     let s = raw.trim();
     let s = s
@@ -820,29 +815,31 @@ fn parse_usdt(raw: &str) -> Option<Amount> {
     s.parse::<Amount>().ok()
 }
 
-/// Parses a ratio argument as either a percentage (`10%`, `5.5%`, `100%`) or a decimal (`0.1`).
+/// Parses a ratio written as a percentage (`10%`, `5.5%`, `100%`). A number alone is not
+/// taken: 1 is 1% on the console, and would be all of it as a factor. Only 0 is the same.
 fn parse_ratio(raw: &str) -> std::result::Result<Amount, String> {
     let s = raw.trim();
-    if let Some(num) = s.strip_suffix('%').or_else(|| s.strip_suffix('％')) {
-        let pct = num
-            .trim()
-            .parse::<Amount>()
-            .map_err(|_| format!("比例格式不对：{s}。请写成如 10% 或 0.1"))?;
-        if pct > Amount(100 * ONE.0) {
-            return Err("比例最多 100%（即目标买入额的 1 倍）".into());
-        }
-        return Ok(Amount(pct.0 / 100));
-    }
-    let val = s
+    let percent = s.strip_suffix('%').or_else(|| s.strip_suffix('％'));
+    let number = percent
+        .unwrap_or(s)
+        .trim()
         .parse::<Amount>()
-        .map_err(|_| format!("比例格式不对：{s}。请写成如 10% 或 0.1"))?;
-    if val > ONE {
+        .map_err(|_| format!("比例格式不对：{s}。请写成百分比，如 10%"))?;
+    if percent.is_none() && number > ONE {
+        return Err(format!("比例要带百分号。要 {number}% 就写 {number}%"));
+    }
+    if percent.is_none() && number > ZERO {
+        let whole = number
+            .cost(Amount(100 * ONE.0))
+            .map_err(|e| e.to_string())?;
         return Err(format!(
-            "比例不能大于 1（100%）。如果你是想按 {s}% 跟单，请写成 /ratio {s}% 或 /ratio {}",
-            Amount(val.0 / 100)
+            "比例要带百分号，不然看不出 {number} 是 {number}% 还是 {whole}%。请写成 {number}% 或 {whole}%"
         ));
     }
-    Ok(val)
+    if number > Amount(100 * ONE.0) {
+        return Err("比例最多 100%（即目标买入额的 1 倍）".into());
+    }
+    Ok(Amount(number.0 / 100))
 }
 
 /// Read-only view of current copy-sizing and trigger settings, plus copy-pasteable commands.
@@ -867,7 +864,7 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
         };
         format!(
             "按比例：{mode_basis} × {}，单笔上限 {} U{bal_cap}",
-            format_ratio(risk.ratio),
+            risk::format_pct(risk.ratio),
             short(risk.max_order)
         )
     } else {
@@ -928,11 +925,13 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
         } else {
             parts.push("短等关闭".into());
         }
-        if risk.max_adds > 0 {
-            parts.push(format!("同向加仓 ≤ {} 次", risk.max_adds));
-        } else {
-            parts.push("同向加仓关闭".into());
-        }
+        let mut adds = match risk.add_limit(None) {
+            risk::AddLimit::Disabled => "同向加仓关闭".to_owned(),
+            risk::AddLimit::Max(n) => format!("同向加仓 ≤ {n} 次"),
+            risk::AddLimit::Unlimited => "同向加仓不限次数".to_owned(),
+        };
+        adds.push_str(&risk.unlimited_note(&risk::wallet_rules(c)?));
+        parts.push(adds);
         if risk.sizing_mode == risk::SizingMode::TargetNetPosition
             || risk.catchup_enabled
             || risk.catchup_use_current_limit
@@ -1030,7 +1029,7 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
 • /shrink on 40% — 盘口不足时自动缩单（最低 10%–100%，/shrink off 关闭）\n\
 • /wait 250 — 盘口超限价时短等 250ms 按推送触发（/wait off 关闭）\n\
 • /requote on — 零成交作废重报（实盘仅只读影子实验，不自动重发订单；/requote off 关闭）\n\
-• /add 2 — 允许同地址同方向连续加仓最多 2 次（/add off 恢复禁止加仓）\n\
+• /add 2 — 允许同地址同方向连续加仓最多 2 次（/add off 禁止加仓；按净持仓跟单时可用 /add on 不限次数）\n\
 • /chasepct 20% — 低价档相对追价上限 +20%（/chasepct off 关闭）\n\
 • /instant on — 开启即时跟单（/instant off 恢复 {eff_window_s} 秒满 {} U 门槛）\n\
 • 直接点下方“即时跟单”按钮可一键核对切换",
@@ -1096,7 +1095,7 @@ fn switches_page(c: &Connection, cfg: &Config, private: bool) -> Result<String> 
 2. 补齐按当前价（/catchup_price）：{cu_price_state}\n\
    开启后大户拉盘涨价不再被旧碎片历史限价卡死（仍严格受最高买价、追价上限与不拉高均价约束）\n\n\
 3. 确认后自动补单（/autosync）：{autosync_state}\n\
-   前笔买单确认完成后，自动补齐在途 3–5 秒内目标继续加仓产生的净持仓差额，无需等下一波新买单\n\n\
+   前笔买单确认完成后，自动补上在途几秒里目标继续加仓、本来就会跟的部分，无需等下一波新买单\n\n\
 4. 跟被动挂单（/maker）：{maker_state}\n\
    开启后目标挂出的限价单被别人砸成交（maker）也会触发跟单买入\n\n\
 5. 多地址独立跟单（/mode）：{indep_state}\n\
@@ -1179,7 +1178,7 @@ fn preview_ratio(
             format!(
                 "当前：{} × {}，单笔上限 {} U",
                 current.sizing_mode.cn(),
-                format_ratio(current.ratio),
+                risk::format_pct(current.ratio),
                 short(current.max_order)
             )
         } else {
@@ -1272,8 +1271,8 @@ fn preview_ratio(
                 format!("目标 {u} U → 我跟 {} U", short(mine))
             };
             format!(
-                "按目标金额 ×{}、单笔上限 {} U 示例：{}；{}；{}",
-                format_ratio(next.ratio),
+                "按目标金额 × {}、单笔上限 {} U 示例：{}；{}；{}",
+                risk::format_pct(next.ratio),
                 short(next.max_order),
                 sample(100),
                 sample(500),
@@ -1281,20 +1280,25 @@ fn preview_ratio(
             )
         }
         risk::SizingMode::TargetShares => format!(
-            "按目标份额 ×{}、单笔上限 {} U：按当前盘口报价将下单预算控制在对方份额的 {} 以内（我方盘口更便宜时少花 U；注：实盘 FOK 按预算成交，若撮合瞬间出现更优价格改善，实际成交份额可能略高于该比例）",
-            format_ratio(next.ratio),
+            "按目标份额 × {}、单笔上限 {} U：按当前盘口报价将下单预算控制在对方份额的 {} 以内（我方盘口更便宜时少花 U；注：实盘 FOK 按预算成交，若撮合瞬间出现更优价格改善，实际成交份额可能略高于该比例）",
+            risk::format_pct(next.ratio),
             short(next.max_order),
-            format_ratio(next.ratio),
+            risk::format_pct(next.ratio),
         ),
         risk::SizingMode::Balance => format!(
-            "按可用余额 ×{}、单笔上限 {} U：每单按自身可用余额比例计算，与对方单笔体量解耦",
-            format_ratio(next.ratio),
+            "按可用余额 × {}、单笔上限 {} U：每单按自身可用余额比例计算，与对方单笔体量解耦",
+            risk::format_pct(next.ratio),
             short(next.max_order),
         ),
         risk::SizingMode::TargetNetPosition => format!(
-            "按目标实时净持仓 ×{}、单笔上限 {} U：仅跟踪目标主动买入后的净持仓差额，支持连续加仓与等比例跟卖；开启时目标已有旧仓默认等待其清仓后从新轮开始（注：实盘 FOK 若撮合价格改善，实际成交份额可能略高于该比例，后续不会自动卖出多余份额）",
-            format_ratio(next.ratio),
+            "按目标实时净持仓 × {}、单笔上限 {} U：仅跟踪目标主动买入后的净持仓差额，支持连续加仓与等比例跟卖；开启时目标已有旧仓默认等待其清仓后从新轮开始（注：实盘 FOK 若撮合价格改善，实际成交份额可能略高于该比例，后续不会自动卖出多余份额）{}",
+            risk::format_pct(next.ratio),
             short(next.max_order),
+            if next.net_continuous_add {
+                ""
+            } else {
+                "\n提示：连续加仓现在是关着的，只跟目标的首次买入。发 /add on 可以打开。"
+            },
         ),
     };
     preview_risk_change(c, cfg, "修改跟单比例", next, Some(extra), code)
@@ -1565,7 +1569,7 @@ fn wallet_ratio_detail_page(
     Ok(out)
 }
 
-/// Parses and previews `/wratio <target> <5%|0.05|default> [reevaluate]` for private-chat confirmation.
+/// Parses and previews `/wratio <target> <5%|default> [reevaluate]` for private-chat confirmation.
 fn preview_wallet_ratio(
     c: &Connection,
     cfg: &Config,
@@ -1579,7 +1583,7 @@ fn preview_wallet_ratio(
         return Ok((
             "用法：\n\
              • /wratio 地址或名称 — 查看该钱包当前比例\n\
-             • /wratio 地址或名称 10% — 设置独立比例 10%（也支持 0.1）\n\
+             • /wratio 地址或名称 10% — 设置独立比例 10%\n\
              • /wratio 地址或名称 default — 恢复全局默认比例（仅清除比例，保留其余风控）\n\
              • /wratios — 查看全部跟单及自定义比例钱包"
                 .into(),
@@ -1618,9 +1622,7 @@ fn preview_wallet_ratio(
             Err(msg) => {
                 let cs = crate::units::checksum_address(&addr).unwrap_or_else(|_| addr.clone());
                 return Ok((
-                    format!(
-                        "{msg}\n示例：/wratio {cs} 10% 或 /wratio {cs} 0.1 或 /wratio {cs} default"
-                    ),
+                    format!("{msg}\n示例：/wratio {cs} 10% 或 /wratio {cs} default"),
                     None,
                 ));
             }
@@ -1731,7 +1733,7 @@ fn preview_fixed(
 • /fixed 20 — 切回每单固定 20 U（需不超过单笔上限）\n\
 • /fixed 20 50 — 每单固定 20 U，同时设单笔上限为 50 U",
                 if current.ratio > ZERO {
-                    format!("按比例 × {}", format_ratio(current.ratio))
+                    format!("按比例 × {}", risk::format_pct(current.ratio))
                 } else {
                     format!("每单固定 {} U", short(current.fixed.min(current.max_order)))
                 },
@@ -2110,38 +2112,57 @@ fn preview_add(
     let current = Risk::load(c, cfg)?;
     let trimmed = arg.trim();
     if trimmed.is_empty() {
-        let cur = if current.max_adds > 0 {
-            format!(
-                "当前：允许同一钱包同方向连续加仓最多 {} 次",
-                current.max_adds
-            )
-        } else {
-            "当前：禁止同向加仓（仅开一次，防止重复建仓）".into()
+        let cur = match current.add_limit(None) {
+            risk::AddLimit::Disabled => "当前：禁止同向加仓（仅开一次，防止重复建仓）".to_owned(),
+            risk::AddLimit::Max(n) => {
+                format!("当前：允许同一钱包同方向连续加仓最多 {n} 次")
+            }
+            risk::AddLimit::Unlimited => {
+                "当前：同向加仓不限次数（按目标净持仓连续加仓，仍受单笔/单场/余额/日亏上限约束）"
+                    .to_owned()
+            }
         };
         return Ok((
             format!(
-                "{cur}\n用法：/add 2（允许连续加仓 1–{} 次，仍受单场/余额/日亏上限约束）或 /add off（禁止加仓）",
+                "{cur}{}\n用法：/add 2（允许连续加仓 1–{} 次，仍受单场/余额/日亏上限约束）、/add off（禁止加仓）或 /add on（不限次数，只有按净持仓跟单时能用）",
+                current.unlimited_note(&risk::wallet_rules(c)?),
                 risk::MOST_ADDS
             ),
             None,
         ));
     }
+    // Following by net position has a switch of its own for adding, and takes 0 for no limit.
+    // Both are set, so that the command does what it says however a wallet is followed.
     let mut next = current.clone();
     let lower = trimmed.to_ascii_lowercase();
     if matches!(lower.as_str(), "0" | "off" | "关" | "关闭" | "禁止") {
         next.max_adds = 0;
+        next.net_continuous_add = false;
+    } else if matches!(lower.as_str(), "on" | "开" | "开启" | "不限" | "不限次数") {
+        next.max_adds = 0;
+        next.net_continuous_add = true;
+        if next.add_limit(None) != risk::AddLimit::Unlimited {
+            return Ok((
+                format!(
+                    "只有按净持仓跟单时才能不限次数。现在请填次数，例如 /add 2（1–{} 次）。",
+                    risk::MOST_ADDS
+                ),
+                None,
+            ));
+        }
     } else {
         let digits = lower.trim_end_matches('次').trim();
         let Ok(n) = digits.parse::<u32>() else {
             return Ok((
                 format!(
-                    "次数格式不对：{trimmed}，请填 0–{} 的整数或 off",
+                    "次数格式不对：{trimmed}，请填 0–{} 的整数、on 或 off",
                     risk::MOST_ADDS
                 ),
                 None,
             ));
         };
         next.max_adds = n;
+        next.net_continuous_add = true;
     }
     preview_risk_change(c, cfg, "修改同向加仓上限", next, None, code)
 }
@@ -2427,7 +2448,7 @@ fn preview_autosync(
     let mut next = current.clone();
     next.auto_sync_in_flight = target;
     let note = if target {
-        "开启后：在「按目标实时净持仓」模式下，当你的前笔买单确认完成后，若确认在途期间目标继续加仓被拦住，机器人会自动补齐该部分差额（15 秒内有效，单笔一次性补齐不循环，且若目标已卖出则自动取消）。".to_owned()
+        "开启后：在「按目标实时净持仓」模式下，当你的前笔买单确认完成后，若确认在途期间目标继续加仓被拦住，机器人会自动补齐该部分差额（15 秒内有效，单笔一次性补齐不循环，且若目标已卖出则自动取消）。只补本来就会跟的买入：跟单门槛、同向确认、被动买入和追价，补之前按当时的设置再核对一遍。".to_owned()
     } else {
         "关闭后：前笔买单确认完成后不再自动补齐在途期间漏掉的买单差额（若开启了「漏单补齐」，仍可在目标下次新买入时合并补齐）。".to_owned()
     };
@@ -3845,7 +3866,7 @@ impl Bot {
             return "单钱包跟单比例用法：\n\
                 • /wratios — 查看全部跟单及独立比例钱包\n\
                 • /wratio 地址或名称 — 查看单个钱包生效比例与风控上限\n\
-                • /wratio 地址或名称 10% — 私信设置独立跟单比例（也支持 0.1）\n\
+                • /wratio 地址或名称 10% — 私信设置独立跟单比例\n\
                 • /wratio 地址或名称 default — 私信恢复全局默认比例（保留其余风控）"
                 .to_owned();
         }
@@ -5902,18 +5923,29 @@ mod tests {
         let (grp_i, _) = tap(&bot, &mut c, 3, 7, "/instant on")?.unwrap();
         assert!(grp_i.contains("只能在和机器人的私信里修改"), "{grp_i}");
 
-        // 3. Typing `/ratio 10` without `%` gives a clear helpful hint instead of a cryptic error.
-        let (hint, _) = dm(&bot, &mut c, 4, 7, "/ratio 10")?.unwrap();
-        assert!(
-            hint.contains("/ratio 10%") && hint.contains("/ratio 0.1"),
-            "{hint}"
-        );
+        // 3. A number without `%` is not guessed at: the console takes 1 for 1%.
+        for (update, typed, one, other) in [
+            (4, "/ratio 10", "10%", "就写"),
+            (5, "/ratio 1", "1%", "100%"),
+            (6, "/ratio 0.05 8 net", "0.05%", "5%"),
+            (7, "/cap 0.1", "0.1%", "10%"),
+            (8, "/chasepct 0.2", "0.2%", "20%"),
+            (9, "/shrink on 0.4", "0.4%", "40%"),
+        ] {
+            let (hint, keys) = dm(&bot, &mut c, update, 7, typed)?.unwrap();
+            assert!(hint.contains("比例要带百分号"), "{typed}: {hint}");
+            assert!(hint.contains(one) && hint.contains(other), "{hint}");
+            assert!(
+                !keys.iter().any(|k| k.contains("确认")),
+                "{typed}: {keys:?}"
+            );
+        }
 
         // 4. `/ratio 10% 8` previews diff + examples + bound confirmation button.
         let (p_ratio, keys_ratio) = dm(&bot, &mut c, 10, 7, "/ratio 10% 8")?.unwrap();
         assert!(
             p_ratio.contains("修改跟单比例前的核对")
-                && p_ratio.contains("目标买入额 × 0.1")
+                && p_ratio.contains("目标买入额 × 10%")
                 && p_ratio.contains("目标 100 U → 我跟 8 U")
                 && p_ratio.contains("确认修改风控 #10"),
             "{p_ratio}"
@@ -5954,7 +5986,7 @@ mod tests {
         assert!(r.instant_follow);
         let (s1, _) = dm(&bot, &mut c, 17, 7, "跟单设置")?.unwrap();
         assert!(
-            s1.contains("按比例：目标买入额 × 0.1（10%），单笔上限 8 U")
+            s1.contains("按比例：目标买入额 × 10%，单笔上限 8 U")
                 && s1.contains("即时跟单（已开启）"),
             "{s1}"
         );
@@ -6190,7 +6222,7 @@ mod tests {
 
         // 1. `/ratio 10% 8 shares` -> TargetShares mode.
         let (p1, k1) = dm(&bot, &mut c, 10, 7, "/ratio 10% 8 shares")?.unwrap();
-        assert!(p1.contains("目标买入份额 × 0.1"), "{p1}");
+        assert!(p1.contains("目标买入份额 × 10%"), "{p1}");
         assert_eq!(k1, ["确认修改风控 #10", "取消"]);
         let (s1, _) = dm(&bot, &mut c, 11, 7, "确认修改风控 #10")?.unwrap();
         assert!(s1.contains("已保存"), "{s1}");
@@ -6227,7 +6259,7 @@ mod tests {
         // 6. `/settings` & `/check` surface all enabled protections cleanly.
         let (st, _) = dm(&bot, &mut c, 20, 7, "/settings")?.unwrap();
         assert!(
-            st.contains("目标买入份额 × 0.1")
+            st.contains("目标买入份额 × 10%")
                 && st.contains("余额占比 ≤ 10%")
                 && st.contains("相对追价上限 +20%")
                 && st.contains("动态缩单 ≥ 90%")
@@ -6366,6 +6398,189 @@ mod tests {
     }
 
     #[test]
+    fn add_off_stops_adding_in_every_sizing_mode() -> Result<()> {
+        use crate::risk::{AddLimit, SizingMode, WalletRule};
+        // For a wallet without settings of its own, and for one that is followed by net
+        // position whatever the others are.
+        let limits = |r: &Risk| {
+            let own = WalletRule {
+                sizing_mode: Some(SizingMode::TargetNetPosition),
+                ratio: Some("0.05".parse().unwrap()),
+                ..Default::default()
+            };
+            [None, Some(&own)].map(|rule| {
+                let net = crate::net_pos::is_net_position_mode(r, rule).is_some();
+                r.effective_add_limit(net, rule)
+            })
+        };
+        for mode in [SizingMode::TargetNetPosition, SizingMode::TargetCash] {
+            let mut c = db::memory()?;
+            let (mut bot, cfg, _) = follow_bot(&c)?;
+            risk::adopt(&c, &cfg, now())?;
+            bot.chats.push(42);
+            bot.install(&c)?;
+            let mut r = Risk::load(&c, &cfg)?;
+            r.sizing_mode = mode;
+            r.ratio = "0.05".parse()?;
+            r.max_adds = 2;
+            db::put(&c, "risk", &r)?;
+            assert_eq!(limits(&r), [AddLimit::Max(2); 2]);
+            let mut n = 0;
+            let mut send = |c: &mut Connection, text: &str| -> Result<String> {
+                n += 1;
+                Ok(dm(&bot, c, n, 7, text)?.unwrap().0)
+            };
+
+            let p = send(&mut c, "/add off")?;
+            assert!(p.contains("最多加仓 2 次 → 禁止同向加仓"), "{p}");
+            assert!(!p.contains("不限"), "{p}");
+            send(&mut c, "确认修改风控 #1")?;
+            let r = Risk::load(&c, &cfg)?;
+            assert_eq!(limits(&r), [AddLimit::Disabled; 2], "{mode:?}");
+            let now = send(&mut c, "/add")?;
+            assert!(now.contains("当前：禁止同向加仓"), "{now}");
+            let st = send(&mut c, "/settings")?;
+            assert!(st.contains("同向加仓关闭"), "{st}");
+            assert!(send(&mut c, "/add off")?.contains("没有改动"));
+
+            // Back on, and really on.
+            let p = send(&mut c, "/add 3")?;
+            assert!(p.contains("禁止同向加仓 → 最多加仓 3 次"), "{p}");
+            send(&mut c, "确认修改风控 #6")?;
+            assert_eq!(limits(&Risk::load(&c, &cfg)?), [AddLimit::Max(3); 2]);
+        }
+        Ok(())
+    }
+
+    /// The trader buys 1,000 shares at 0.50 five times in one round, and 5 % of the position
+    /// is followed: what the bot buys once a limit was confirmed in the chat.
+    #[test]
+    fn the_add_command_sets_how_often_one_round_is_bought() -> Result<()> {
+        use crate::protocol::{Book, Direction, Fill, Side};
+        let mut m = crate::config::read_json::<crate::replay::Simulation>("simulation.json")?
+            .market(std::path::Path::new("fixtures"))?;
+        (m.valid_until, m.fee_rate_bps) = (m.end, 0);
+        for (command, buys, cost) in [("/add 2", 3, "75"), ("/add off", 1, "25")] {
+            let mut c = db::memory()?;
+            let (bot, cfg, w) = follow_bot(&c)?;
+            risk::adopt(&c, &cfg, now())?;
+            let mut r = Risk::load(&c, &cfg)?;
+            (r.sizing_mode, r.ratio) = (risk::SizingMode::TargetNetPosition, "0.05".parse()?);
+            (r.capital, r.loss) = ("1000".parse()?, "1000".parse()?);
+            (r.max_order, r.max_market) = ("100".parse()?, "500".parse()?);
+            (r.max_adds, r.instant_follow) = (5, true);
+            db::put(&c, "risk", &r)?;
+            db::put(&c, "capital", &r.capital)?;
+            dm(&bot, &mut c, 1, 7, command)?.unwrap();
+            dm(&bot, &mut c, 2, 7, "确认修改风控 #1")?.unwrap();
+
+            let e = crate::engine::Engine::new(&cfg, &w);
+            for n in 1..=5 {
+                let t = m.start + 20_000 + 10_000 * n as i64;
+                let tx = crate::protocol::keccak(format!("add:{n}"));
+                let fill = Fill {
+                    id: format!("56:{tx}:{n}"),
+                    hash: crate::protocol::keccak(format!("order:{n}")),
+                    tx,
+                    block: 1_000 + n,
+                    index: n,
+                    time: t,
+                    market: m.id.clone(),
+                    wallet: w.accounts[0].address.clone(),
+                    dir: Direction::U,
+                    side: Side::Buy,
+                    taker: true,
+                    qty: "1000".parse()?,
+                    cash: "500".parse()?,
+                    fee: ZERO,
+                    fee_in_cash: false,
+                };
+                let level = |p: &str| Ok::<_, anyhow::Error>((p.parse()?, "5000".parse()?));
+                let book = Book {
+                    time: t,
+                    asks: vec![level("0.5")?],
+                    bids: vec![level("0.49")?],
+                };
+                let seen = crate::engine::Observation {
+                    fill: &fill,
+                    market: &m,
+                    book: Some(&book),
+                    observed: t,
+                    now: t,
+                    history: false,
+                };
+                db::write(&mut c, |c| e.ingest(c, seen, &json!({})))?;
+            }
+            let held = crate::orders::Portfolio::load(&c, &cfg, m.start + 80_000)?;
+            let p = held.positions.values().next().unwrap();
+            assert_eq!((1 + p.adds, p.spent), (buys, cost.parse()?), "{command}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn adding_without_a_limit_is_named_and_warned_about() -> Result<()> {
+        use crate::risk::{AddLimit, SizingMode, WalletRule};
+        let mut c = db::memory()?;
+        let (mut bot, cfg, w) = follow_bot(&c)?;
+        risk::adopt(&c, &cfg, now())?;
+        bot.chats.push(42);
+        bot.install(&c)?;
+        db::put(&c, "live", &true)?;
+        let mut r = Risk::load(&c, &cfg)?;
+        r.sizing_mode = SizingMode::TargetNetPosition;
+        r.ratio = "0.05".parse()?;
+        r.max_adds = 2;
+        db::put(&c, "risk", &r)?;
+
+        let (p, _) = dm(&bot, &mut c, 1, 7, "/add on")?.unwrap();
+        assert!(p.contains("最多加仓 2 次 → 不限次数"), "{p}");
+        assert!(p.contains("实盘提醒"), "{p}");
+        dm(&bot, &mut c, 2, 7, "确认修改风控 #1")?.unwrap();
+        let r = Risk::load(&c, &cfg)?;
+        assert_eq!(r.effective_add_limit(true, None), AddLimit::Unlimited);
+        let (now_, _) = dm(&bot, &mut c, 3, 7, "/add")?.unwrap();
+        assert!(now_.contains("当前：同向加仓不限次数"), "{now_}");
+        let (st, _) = dm(&bot, &mut c, 4, 7, "/settings")?.unwrap();
+        assert!(st.contains("同向加仓不限次数"), "{st}");
+
+        // Fewer adds than without a limit is no step up.
+        let (p, _) = dm(&bot, &mut c, 5, 7, "/add 2")?.unwrap();
+        assert!(p.contains("不限次数 → 最多加仓 2 次"), "{p}");
+        assert!(!p.contains("实盘提醒"), "{p}");
+
+        // By the cash of each buy there is always a limit. A wallet that is followed by net
+        // position on its own still has none, and that is said.
+        let mut r = Risk::load(&c, &cfg)?;
+        r.sizing_mode = SizingMode::TargetCash;
+        db::put(&c, "risk", &r)?;
+        let (no, k) = dm(&bot, &mut c, 6, 7, "/add on")?.unwrap();
+        assert!(no.contains("只有按净持仓跟单"), "{no}");
+        assert!(!k.iter().any(|b| b.contains("确认")), "{k:?}");
+        let who = w.accounts[0].address.clone();
+        let own = WalletRule {
+            sizing_mode: Some(SizingMode::TargetNetPosition),
+            ratio: Some("0.05".parse()?),
+            ..Default::default()
+        };
+        db::write(&mut c, |c| risk::set_wallet_rule(c, &who, Some(own), now()))?;
+        for (id, ask) in [(7, "/add"), (8, "/settings")] {
+            let (s, _) = dm(&bot, &mut c, id, 7, ask)?.unwrap();
+            assert!(s.contains("1 个单独按净持仓跟的钱包不限次数"), "{ask}：{s}");
+        }
+        // The same for a change that lifts the limit of that wallet alone.
+        let mut r = Risk::load(&c, &cfg)?;
+        r.max_adds = 2;
+        db::put(&c, "risk", &r)?;
+        let mut next = r.clone();
+        next.max_adds = 0;
+        let hit = r.wallet_rule_impacts(&next, &risk::wallet_rules(&c)?);
+        assert_eq!(hit.len(), 1, "{hit:?}");
+        assert!(hit[0].1.contains("最多加仓 2 次 → 不限次数"), "{hit:?}");
+        Ok(())
+    }
+
+    #[test]
     fn new_readonly_aliases_and_tickfix_confirmed_flow() -> Result<()> {
         let mut c = db::memory()?;
         let (mut bot, cfg, _) = follow_bot(&c)?;
@@ -6472,6 +6687,7 @@ mod tests {
             round_id: 1,
             reason: "盘口高于限价".into(),
             target_qty_at_miss: "1000".parse()?,
+            signal: None,
         });
         st_gap.save(&c)?;
         let (gp_txt, _) = dm(&bot, &mut c, 9, 7, "/gaps")?.unwrap();
@@ -6707,7 +6923,7 @@ mod tests {
         let (_, k_stale) = dm(&bot, &mut c, 14, 7, "/wratio UniqueAlpha 3%")?.unwrap();
         assert_eq!(k_stale, ["确认修改单钱包比例 #14", "取消"]);
         // Simulate Web Console saving 8% concurrently while Telegram awaits confirmation.
-        let cur_rev = risk::wallet_rules_revision(&c)?;
+        let cur_rev = risk::wallet_ratio_revision(&c, &cfg)?;
         risk::set_wallet_ratio_checked(
             &c,
             &cfg,

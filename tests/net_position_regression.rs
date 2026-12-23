@@ -1412,6 +1412,7 @@ fn group_b_zero_partial_reconcile_cleanup_and_kill_switches() -> Result<()> {
             round_id: 1,
             reason: "prior".into(),
             target_qty_at_miss: a("400"),
+            signal: None,
         });
         st.save(&c)?;
 
@@ -1502,6 +1503,7 @@ fn group_b_zero_partial_reconcile_cleanup_and_kill_switches() -> Result<()> {
                 round_id: 1,
                 reason: "miss".into(),
                 target_qty_at_miss: a("200"),
+                signal: None,
             });
         }
         assert_eq!(st.pending_gaps.len(), MAX_GAP_LOTS);
@@ -1553,6 +1555,7 @@ fn group_b_zero_partial_reconcile_cleanup_and_kill_switches() -> Result<()> {
             round_id: 1,
             reason: "miss".into(),
             target_qty_at_miss: a("200"),
+            signal: None,
         });
         st_m.save(&c)?;
         let rev1 = follow::revision(&c, &cfg, &w)?;
@@ -1582,6 +1585,7 @@ fn group_b_zero_partial_reconcile_cleanup_and_kill_switches() -> Result<()> {
             round_id: 1,
             reason: "miss".into(),
             target_qty_at_miss: a("200"),
+            signal: None,
         });
         st_s.save(&c)?;
         db::write(&mut c, |tx| {
@@ -3301,6 +3305,7 @@ fn second_pass_audit_security_and_edge_case_regressions() -> Result<()> {
             round_id: 1,
             reason: "test".into(),
             target_qty_at_miss: a("1000"),
+            signal: None,
         });
         st.save(&c)?;
         // No `target:` row in DB (missing ledger): a SELL fill must NOT wipe pending_gaps or bump round_id!
@@ -3427,7 +3432,7 @@ fn group_g_per_wallet_custom_ratios_and_hard_caps_scenarios_96_108() -> Result<(
         assert!(
             risk::preview_wallet_ratio_change(&c, &cfg, &w3, Some(ZERO), "next_trade", t).is_err()
         );
-        let rev = risk::wallet_rules_revision(&c)?;
+        let rev = risk::wallet_ratio_revision(&c, &cfg)?;
         assert!(
             risk::set_wallet_ratio_checked(
                 &c,
@@ -3494,7 +3499,7 @@ fn group_g_per_wallet_custom_ratios_and_hard_caps_scenarios_96_108() -> Result<(
         assert_eq!(our_qty(&c, &cfg, &m1.id, &w3, t + 2_000)?, a("50"));
 
         // Scenario 98 lower bound: set Wallet B to 1% (0.01 < global 5%) and verify effective info.
-        let rev = risk::wallet_rules_revision(&c)?;
+        let rev = risk::wallet_ratio_revision(&c, &cfg)?;
         risk::set_wallet_ratio_checked(
             &c,
             &cfg,
@@ -3510,7 +3515,7 @@ fn group_g_per_wallet_custom_ratios_and_hard_caps_scenarios_96_108() -> Result<(
         assert_eq!(info_b.ratio_source, "independent");
 
         // Restore B back to 3% before testing Scenario 97 global change.
-        let rev = risk::wallet_rules_revision(&c)?;
+        let rev = risk::wallet_ratio_revision(&c, &cfg)?;
         risk::set_wallet_ratio_checked(
             &c,
             &cfg,
@@ -3623,7 +3628,7 @@ fn group_g_per_wallet_custom_ratios_and_hard_caps_scenarios_96_108() -> Result<(
 
         // Scenario 101: Resetting Wallet A to global (`None`) clears ONLY `ratio`,
         // preserving `max_order`, `max_price`, `max_open_cost`, `daily_loss`, `follow_sell`, `catchup_enabled`.
-        let rev = risk::wallet_rules_revision(&c)?;
+        let rev = risk::wallet_ratio_revision(&c, &cfg)?;
         risk::set_wallet_ratio_checked(&c, &cfg, &w1, None, "next_trade", &rev, "test", t + 9_000)?;
         let rule_a = risk::wallet_rules(&c)?
             .get(&w1)
@@ -3831,7 +3836,7 @@ fn group_g_per_wallet_custom_ratios_and_hard_caps_scenarios_96_108() -> Result<(
         let intents_before: i64 = c.query_row("SELECT count(*) FROM intents", [], |r| r.get(0))?;
 
         // Scenario 103: Raise 5% -> 10% with `next_trade`: ZERO orders placed, holding still 50.
-        let rev = risk::wallet_rules_revision(&c)?;
+        let rev = risk::wallet_ratio_revision(&c, &cfg)?;
         risk::set_wallet_ratio_checked(
             &c,
             &cfg,
@@ -3849,7 +3854,7 @@ fn group_g_per_wallet_custom_ratios_and_hard_caps_scenarios_96_108() -> Result<(
 
         // Scenario 104: Raise 10% -> 15% with `reevaluate_now`: STILL zero orders placed,
         // holding still 50, AND `NetTrackState` refreshed to last_ratio=0.15, desired=150, dev=-6667 bps.
-        let rev2 = risk::wallet_rules_revision(&c)?;
+        let rev2 = risk::wallet_ratio_revision(&c, &cfg)?;
         risk::set_wallet_ratio_checked(
             &c,
             &cfg,
@@ -4110,7 +4115,7 @@ fn group_h_wallet_ratio_isolation_catchup_immutability_and_five_modes_scenarios_
             }),
             t,
         )?;
-        let rev = risk::wallet_rules_revision(&c)?;
+        let rev = risk::wallet_ratio_revision(&c, &cfg)?;
         risk::set_wallet_ratio_checked(
             &c,
             &cfg,
@@ -4478,7 +4483,7 @@ fn group_h_wallet_ratio_isolation_catchup_immutability_and_five_modes_scenarios_
         let hash = d.intent.clone().unwrap();
 
         // Now reset wallet A to global AND change global ratio to 2%.
-        let rev = risk::wallet_rules_revision(&c)?;
+        let rev = risk::wallet_ratio_revision(&c, &cfg)?;
         risk::set_wallet_ratio_checked(&c, &cfg, &w1, None, "next_trade", &rev, "test", t + 1_000)?;
         let mut r2 = Risk::load(&c, &cfg)?;
         r2.ratio = a("0.02");

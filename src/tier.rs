@@ -602,83 +602,41 @@ pub fn evaluate_all(
     }
 
     // 4. Target non-zero share holdings in active markets (both `holdings:*` and `target:*`).
+    // These rows are kept for every market ever traded, and this runs several times a second
+    // beside the fill decisions: only those of the current markets are read. While none is
+    // known, the ones that ended within the last hour stand in for them.
     let mut target_pos = BTreeSet::<String>::new();
-    let active_markets = db::markets_ending_after(c, t - 60_000)?;
-    let mut held = |raw: &str| {
-        if let Ok(v) = serde_json::from_str::<Value>(raw)
-            && let Some(entries) = v.get("entries").and_then(Value::as_object)
+    let mut markets = db::markets_ending_after(c, t - 60_000)?;
+    if markets.is_empty() {
+        markets = db::markets_ending_after(c, t - db::RECENT_MARKETS_MS)?;
+    }
+    let shares = |v: &Value| {
+        let n = v.as_str().and_then(|s| s.parse::<Amount>().ok());
+        n.is_some_and(|n| n > ZERO)
+    };
+    let mut held = c.prepare_cached("SELECT value FROM kv WHERE key=?")?;
+    let mut tracked =
+        c.prepare_cached("SELECT substr(key,?1), value FROM kv WHERE key>?2 AND key<?3")?;
+    for id in &markets {
+        let mut rows = held.query([format!("holdings:{id}")])?;
+        if let Some(r) = rows.next()?
+            && let Ok(v) = serde_json::from_str::<Value>(r.get_ref(0)?.as_str()?)
+            && let Some(entries) = v["entries"].as_object()
         {
-            for (addr, arr) in entries {
-                if let Some(pair) = arr.as_array()
-                    && pair.len() == 2
-                {
-                    let u = pair[0]
-                        .as_str()
-                        .and_then(|s| s.parse::<Amount>().ok())
-                        .unwrap_or(ZERO);
-                    let d = pair[1]
-                        .as_str()
-                        .and_then(|s| s.parse::<Amount>().ok())
-                        .unwrap_or(ZERO);
-                    if u > ZERO || d > ZERO {
-                        target_pos.insert(addr.clone());
-                    }
+            for (addr, pair) in entries {
+                if pair.as_array().is_some_and(|p| p.iter().any(shares)) {
+                    target_pos.insert(addr.clone());
                 }
             }
         }
-    };
-    // These rows are kept for every market ever traded. With a current market known, read
-    // that market's rows only: this runs several times a second beside the fill decisions.
-    if active_markets.is_empty() {
-        let mut q =
-            c.prepare_cached("SELECT value FROM kv WHERE key>'holdings:' AND key<'holdings;'")?;
-        let mut rows = q.query([])?;
+        // `target:{market}:{wallet}` as well, so that a fresh fill protects at once.
+        let (from, to) = (format!("target:{id}:"), format!("target:{id};"));
+        let mut rows = tracked.query(rusqlite::params![from.len() as i64 + 1, from, to])?;
         while let Some(r) = rows.next()? {
-            held(r.get_ref(0)?.as_str()?);
-        }
-    } else {
-        let mut q = c.prepare_cached("SELECT value FROM kv WHERE key=?")?;
-        for id in &active_markets {
-            let mut rows = q.query([format!("holdings:{id}")])?;
-            if let Some(r) = rows.next()? {
-                held(r.get_ref(0)?.as_str()?);
-            }
-        }
-    }
-    // Also inspect `target:{market}:{wallet}` for active markets so fresh fills immediately protect.
-    let mut tracked = |addr: &str, raw: &str| {
-        if let Ok(v) = serde_json::from_str::<Value>(raw) {
-            let u = v["up"]
-                .as_str()
-                .and_then(|s| s.parse::<Amount>().ok())
-                .unwrap_or(ZERO);
-            let d = v["down"]
-                .as_str()
-                .and_then(|s| s.parse::<Amount>().ok())
-                .unwrap_or(ZERO);
-            if u > ZERO || d > ZERO {
-                target_pos.insert(addr.to_owned());
-            }
-        }
-    };
-    if active_markets.is_empty() {
-        let mut q = c.prepare_cached(
-            "SELECT substr(key,8), value FROM kv WHERE key>'target:' AND key<'target;'",
-        )?;
-        let mut rows = q.query([])?;
-        while let Some(r) = rows.next()? {
-            if let Some((_, addr)) = r.get_ref(0)?.as_str()?.split_once(':') {
-                tracked(addr, r.get_ref(1)?.as_str()?);
-            }
-        }
-    } else {
-        let mut q =
-            c.prepare_cached("SELECT substr(key,?1), value FROM kv WHERE key>?2 AND key<?3")?;
-        for id in &active_markets {
-            let (from, to) = (format!("target:{id}:"), format!("target:{id};"));
-            let mut rows = q.query(rusqlite::params![from.len() as i64 + 1, from, to])?;
-            while let Some(r) = rows.next()? {
-                tracked(r.get_ref(0)?.as_str()?, r.get_ref(1)?.as_str()?);
+            if let Ok(v) = serde_json::from_str::<Value>(r.get_ref(1)?.as_str()?)
+                && (shares(&v["up"]) || shares(&v["down"]))
+            {
+                target_pos.insert(r.get(0)?);
             }
         }
     }

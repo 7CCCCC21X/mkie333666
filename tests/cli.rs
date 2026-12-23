@@ -1,8 +1,8 @@
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use serde_json::Value;
 use std::{
-    path::Path,
-    process::Command,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -434,6 +434,139 @@ fn closing_orders_by_hand_is_for_a_live_ledger_only() -> Result<()> {
     }
     Ok(())
 }
+/// A ledger that is being compacted: the new file is made already, and takes the place of
+/// the old one in a moment. What goes into the old one meanwhile is lost.
+struct Compaction {
+    dir: tempfile::TempDir,
+    path: PathBuf,
+    made: PathBuf,
+    _lock: std::fs::File,
+}
+impl Compaction {
+    fn new() -> Result<Self> {
+        use predict_cluster::db;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(db::DATABASE);
+        // A command that needs the whole ledger, settings included, has been here before.
+        assert!(bot(dir.path()).arg("status").output()?.status.success());
+        let (lock, made) = (db::lock_exclusive(&path)?, dir.path().join("made"));
+        std::fs::copy(&path, &made)?;
+        Ok(Self {
+            dir,
+            path,
+            made,
+            _lock: lock,
+        })
+    }
+    /// Starts a stop, and waits until it is either done or put aside.
+    fn stop(&self, stop: &str) -> Result<Child> {
+        let mut child = bot(self.dir.path())
+            .arg(stop)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let start = Instant::now();
+        while child.try_wait()?.is_none() && !self.path.with_extension(stop).exists() {
+            ensure!(start.elapsed() < Duration::from_secs(20), "{stop} hangs");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(child)
+    }
+    fn done(self) -> Result<(tempfile::TempDir, PathBuf)> {
+        std::fs::rename(&self.made, &self.path)?;
+        Ok((self.dir, self.path))
+    }
+}
+
+/// Somebody stops the bot while its ledger is being compacted, and waits for the answer or
+/// closes the window. Either way the stop is in force from then on: without the answer it
+/// goes in with whatever opens the ledger next.
+#[test]
+fn a_stop_during_a_compaction_is_not_lost() -> Result<()> {
+    use predict_cluster::db;
+    for (stop, title) in [("emergency", "紧急停止"), ("pause", "暂停新开仓")] {
+        for next in ["", "run", "status"] {
+            let closed = !next.is_empty();
+            let run = Compaction::new()?;
+            let mut child = run.stop(stop)?;
+            if closed {
+                let _ = child.kill();
+                child.wait()?;
+            }
+            let (dir, path) = run.done()?;
+            if !closed {
+                let out = child.wait_with_output()?;
+                let told = String::from_utf8(out.stderr)?;
+                assert!(out.status.success(), "{told}");
+                assert!(told.contains(&format!("{title}已经记下")), "{told}");
+            }
+            if next == "run" {
+                let mut resident = bot(dir.path()).arg("run").stdout(Stdio::null()).spawn()?;
+                let start = Instant::now();
+                let mut up = false;
+                while !up && start.elapsed() < Duration::from_secs(20) {
+                    std::thread::sleep(Duration::from_millis(5));
+                    up = bot(dir.path()).arg("health").output()?.status.success();
+                }
+                resident.kill()?;
+                resident.wait()?;
+                assert!(up, "the bot does not start");
+            } else if closed {
+                let out = bot(dir.path()).arg(next).output()?;
+                let now: Value = serde_json::from_slice(&out.stdout)?;
+                assert_eq!(now["paused"], true, "{stop} is not shown");
+            }
+            let c = db::open_readonly(&path)?;
+            assert!(db::flag(&c, "pause")?, "{stop} is lost, next: {next}");
+            assert_eq!(db::flag(&c, "emergency")?, stop == "emergency");
+            let told: Vec<String> = c
+                .prepare("SELECT body FROM alerts WHERE kind=?")?
+                .query_map([title], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            assert_eq!(told.len(), 1, "{told:?}");
+            assert_eq!(told[0].contains("压缩数据库期间收到"), closed, "{told:?}");
+            drop(c);
+            // Lifted once, it does not come back.
+            for arg in ["resume", "status"] {
+                let out = bot(dir.path()).arg(arg).output()?;
+                let now: Value = serde_json::from_slice(&out.stdout)?;
+                assert_eq!(
+                    (&now["paused"], &now["emergency"]),
+                    (&false.into(), &false.into())
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every other command is turned away while a compaction runs. The ones that write would
+/// seem to work, and what they wrote would be gone.
+#[test]
+fn other_commands_are_turned_away_during_a_compaction() -> Result<()> {
+    use predict_cluster::db;
+    let run = Compaction::new()?;
+    for args in [&["resume"][..], &["status"], &["report"], &["recover"]] {
+        let out = bot(run.dir.path()).args(args).output()?;
+        let told = String::from_utf8(out.stderr)?;
+        assert!(
+            !out.status.success() && told.contains("账本锁"),
+            "{args:?}: {told}"
+        );
+    }
+    // A command that is just running does not turn a compaction away. It waits a moment.
+    let (dir, path) = run.done()?;
+    let short = db::lock_shared(&path)?;
+    let done = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(700));
+        drop(short);
+    });
+    let out = bot(dir.path()).arg("compact").output()?;
+    let told = String::from_utf8(out.stderr)?;
+    assert!(out.status.success(), "{told}");
+    done.join().expect("the short command");
+    Ok(())
+}
 #[test]
 fn live_kill_switch_and_health_work_when_the_risk_file_no_longer_loads() -> Result<()> {
     use predict_cluster::{db, units::now};
@@ -489,12 +622,24 @@ fn live_kill_switch_and_health_work_when_the_risk_file_no_longer_loads() -> Resu
         let out = live(arg)?;
         assert!(!out.status.success(), "{arg} must still need every setting");
     }
+    // Nor does a compaction that is running turn it away: it is put aside, and goes in then.
+    let (lock, left) = (db::lock_exclusive(&path)?, path.with_extension("emergency"));
+    let put_aside = std::thread::spawn(move || {
+        let start = Instant::now();
+        while !left.exists() && start.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let there = left.exists();
+        drop(lock);
+        there
+    });
     let out = live("emergency")?;
     assert!(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    assert!(put_aside.join().expect("the compaction"));
     assert!(String::from_utf8(out.stderr)?.contains("已紧急停止"));
     let report: Value = serde_json::from_slice(&out.stdout)?;
     assert_eq!(report["emergency"], true);

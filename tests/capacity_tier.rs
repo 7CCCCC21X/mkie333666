@@ -462,6 +462,7 @@ fn zero_balance_safety_guardrails_and_exit_under_unfollow() -> Result<()> {
         net_limit_reason: None,
         net_round_id: None,
         signal_time_ms: 0,
+        signal: None,
     };
     c.execute(
         "INSERT INTO intents(id,hash,market,status,source,data) VALUES(?,?,?,?,?,?)",
@@ -1034,8 +1035,8 @@ fn auto_wake_scheduler_master_switch_and_alerts() -> Result<()> {
 
 /// The evaluation runs several times a second beside the fill decisions, so it reads the
 /// rows of the current markets only. The result is the one a read of every market's rows
-/// gives: with the current markets taken from the list `db::put_market` keeps, at a time
-/// before that list starts, and with no market current at all.
+/// gives: with the current markets taken from the list `db::put_market` keeps, and at a time
+/// before that list starts. With no market current, it reads those of the last hour.
 #[test]
 fn evaluation_of_a_long_running_ledger_reads_current_markets_only() -> Result<()> {
     let (cfg, w) = settings()?;
@@ -1118,10 +1119,14 @@ fn evaluation_of_a_long_running_ledger_reads_current_markets_only() -> Result<()
         );
         assert_eq!(holding(&listed, then)?.len(), 2 * holders, "{back} h back");
     }
-    // With no market current, every wallet that ever held shares counts, as before.
-    let later = now_ms + DAY_MS;
-    assert_eq!(shown(&listed, later)?, shown(&scanned, later)?);
-    assert!(holding(&listed, later)?.len() > current.len());
+    // With no market current, the rounds of the last hour stand in for it. Ten minutes after
+    // the last one that is ten rounds, with one change of the wallets in them.
+    let after = now_ms + 540_000 + 600_000;
+    let last_hour = [5, 6, 10, 11].map(|n| wallets[n].clone());
+    assert_eq!(holding(&listed, after)?, BTreeSet::from(last_hour));
+    assert_eq!(shown(&listed, after)?, shown(&scanned, after)?);
+    // Nobody still holds anything of a day before.
+    assert!(holding(&listed, now_ms + DAY_MS)?.is_empty());
     Ok(())
 }
 

@@ -327,7 +327,7 @@ async fn a_sale_is_noticed_while_it_is_still_held() -> Result<()> {
     let sale = sold(&bot.m, &bot.wallets[0], 1, 13)?;
     let seen = || {
         let engine = &bot.net.engine;
-        Ok(engine.has_recent_target_sell("77", &bot.wallets[0], Direction::U, 0))
+        Ok(engine.has_recent_target_sell("77", &bot.wallets[0], Direction::U, 0, now()))
     };
     assert!(!seen()?);
     line.head(13).await?;

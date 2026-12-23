@@ -13,7 +13,7 @@ use crate::{
     orders::{self, Intent, Portfolio},
     protocol::{MIN_SHARES, Side},
     report, review,
-    risk::{Risk, TotalLoss},
+    risk::{AddLimit, Risk, TotalLoss},
     units::{Amount, ONE, ZERO, beijing_day, bjt, clip},
 };
 use anyhow::{Result, bail};
@@ -593,7 +593,7 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
             write!(
                 s,
                 "每单为{mode_basis} × {}，最多 {} U",
-                cfg.ratio,
+                crate::risk::format_pct(cfg.ratio),
                 short(cfg.max_order)
             )?;
         }
@@ -703,9 +703,12 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
     if risk.limit_wait_ms > 0 {
         write!(s, "，限价短等 {} ms", risk.limit_wait_ms)?;
     }
-    if risk.max_adds > 0 {
-        write!(s, "，同地址最多加仓 {} 次", risk.max_adds)?;
+    match risk.add_limit(None) {
+        AddLimit::Disabled => {}
+        AddLimit::Max(n) => write!(s, "，同地址最多加仓 {n} 次")?,
+        AddLimit::Unlimited => s.push_str("，同地址加仓不限次数"),
     }
+    s.push_str(&risk.unlimited_note(&crate::risk::wallet_rules(c)?));
     if risk.requote_on_zero_fill {
         if live {
             s.push_str("，零成交影子重报实验开（只读不发实盘单）");
@@ -1315,20 +1318,19 @@ pub fn decisions(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<
             write!(s, "（{detail}）")?;
         }
         if let Some(status) = status {
-            if let Some(ref i) = parsed_intent
-                && i.terminal_reason.is_some()
-            {
-                write!(
-                    s,
-                    "，{}",
-                    crate::orders::terminal_reason_cn(
-                        i.terminal_reason.as_deref(),
-                        i.status,
-                        i.side == Side::Buy
-                    )
-                )?;
-            } else {
-                write!(s, "，订单{}", order_state(&status))?;
+            let i = parsed_intent.as_ref();
+            let state = match i.filter(|i| i.terminal_reason.is_some()) {
+                Some(i) => crate::orders::terminal_reason_cn(
+                    i.terminal_reason.as_deref(),
+                    i.status,
+                    i.side == Side::Buy,
+                ),
+                None => format!("订单{}", order_state(&status)),
+            };
+            write!(s, "，{state}")?;
+            let why = i.and_then(Intent::held_back);
+            if let Some(why) = why.filter(|why| !state.contains(why)) {
+                write!(s, "：{}", clip(why, 48))?;
             }
         }
         s.push('\n');
@@ -1477,7 +1479,11 @@ pub fn orders(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Str
             clip(&i.market, 20),
             names.of(&i.leader),
         )?;
-        if let Some(ref code) = i.error_code {
+        if let Some(why) = i.held_back() {
+            if !state_label.contains(why) {
+                write!(s, "（{}）", clip(why, 48))?;
+            }
+        } else if let Some(ref code) = i.error_code {
             if let Some(ref msg) = i.error_message {
                 write!(s, "（{code}: {}）", clip(msg, 48))?;
             } else {
@@ -1749,7 +1755,7 @@ pub fn risk_page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<
         };
         format!(
             "按{basis} × {}（单笔上限 {} U）",
-            risk.ratio,
+            crate::risk::format_pct(risk.ratio),
             short(risk.max_order)
         )
     } else {
@@ -1856,14 +1862,14 @@ pub fn risk_page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<
     )?;
     writeln!(
         s,
-        "同向加仓：{}",
-        if risk.max_adds > 0 {
-            format!(
-                "最多 {} 次（间隔 ≥ {} ms，单次上限 {} U，不抬高成本：{}，收盘前 {} 秒禁加）",
-                risk.max_adds,
+        "同向加仓：{}{}",
+        match risk.add_limit(None) {
+            AddLimit::Disabled => "关".to_owned(),
+            limit => format!(
+                "{limit}（间隔 ≥ {} ms，单次上限 {}，不抬高成本：{}，收盘前 {} 秒禁加）",
                 risk.add_min_interval_ms,
                 if risk.add_max_order > ZERO {
-                    short(risk.add_max_order)
+                    format!("{} U", short(risk.add_max_order))
                 } else {
                     "沿用单笔".to_owned()
                 },
@@ -1873,10 +1879,9 @@ pub fn risk_page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<
                     "关"
                 },
                 risk.add_cutoff_ms / 1000
-            )
-        } else {
-            "关".to_owned()
-        }
+            ),
+        },
+        risk.unlimited_note(&crate::risk::wallet_rules(c)?)
     )?;
     writeln!(
         s,
@@ -2920,6 +2925,7 @@ mod tests {
             net_limit_reason: None,
             net_round_id: None,
             signal_time_ms: 0,
+            signal: None,
             status,
             filled: Receipt {
                 cash: a(cash),

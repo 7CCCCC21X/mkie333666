@@ -1612,10 +1612,7 @@ async fn extended_limits_and_wallet_rule_api_work_end_to_end() -> Result<()> {
     assert_eq!(no_rev.status, 409, "{}", no_rev.body);
 
     let watch0 = s.get("/api/watch", Some(TOKEN)).await?;
-    let rev0 = watch0.body["wallet_rules_revision"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let rev0 = decided_on(&watch0.body);
     let set_res = s
         .post_json(
             "/api/wallet-rule",
@@ -1627,10 +1624,7 @@ async fn extended_limits_and_wallet_rule_api_work_end_to_end() -> Result<()> {
         )
         .await?;
     assert_eq!(set_res.status, 200, "{}", set_res.body);
-    let rev1 = set_res.body["wallet_rules_revision"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let rev1 = decided_on(&set_res.body);
     assert_ne!(rev0, rev1);
 
     // High 4: second window submitting with stale rev0 must be rejected without wiping Window A's dailyLoss.
@@ -2263,10 +2257,7 @@ async fn independent_mode_wallet_rules_and_hedges_api_work_end_to_end() -> Resul
 
     // 4. Save full extended WalletRule via /api/wallet-rule (verifies raised body limit & serialization).
     let w0 = s.get("/api/watch", Some(TOKEN)).await?.body;
-    let rev0 = w0["wallet_rules_revision"]
-        .as_str()
-        .context("wallet_rules_revision")?
-        .to_owned();
+    let rev0 = decided_on(&w0);
     let full_rule = json!({
         "ratio": "0.08",
         "maxOrder": "15",
@@ -2302,10 +2293,7 @@ async fn independent_mode_wallet_rules_and_hedges_api_work_end_to_end() -> Resul
     );
 
     // Reject simultaneous fixed + ratio on one wallet.
-    let rev1 = wr_ok.body["wallet_rules_revision"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let rev1 = decided_on(&wr_ok.body);
     let bad_wr = s
         .post_json(
             "/api/wallet-rule",
@@ -2507,7 +2495,7 @@ async fn web_api_roundtrips_addons_requote_shrink_40pct_and_missed_by_market() -
 
     // 2. Per-wallet `maxAdds` round-trips via /api/wallet-rule.
     let w0 = s.get("/api/watch", Some(TOKEN)).await?.body;
-    let rev = w0["wallet_rules_revision"].as_str().unwrap().to_owned();
+    let rev = decided_on(&w0);
     let wr = s
         .post_json(
             "/api/wallet-rule",
@@ -2596,6 +2584,7 @@ async fn web_api_roundtrips_addons_requote_shrink_40pct_and_missed_by_market() -
         net_limit_reason: None,
         net_round_id: None,
         signal_time_ms: 0,
+        signal: None,
     };
     db::write(&mut c, |tx| {
         tx.execute(
@@ -2818,9 +2807,7 @@ async fn audit_3f672a9_web_api_wallet_impacts_preround_and_submitted_flag() -> R
 
     // 2. BUG 02: Per-wallet `sizingMode` saves cleanly through `/api/wallet_rule`.
     let watch = s.get("/api/watch", Some(TOKEN)).await?.body;
-    let rev = watch["wallet_rules_revision"]
-        .as_str()
-        .expect("wallet_rules_revision");
+    let rev = decided_on(&watch);
     let wr_res = s
         .post_json(
             "/api/wallet-rule",
@@ -3512,10 +3499,7 @@ async fn wallet_ratio_api_and_concurrency_regression_scenarios_101_119() -> Resu
         )
         .await?;
     assert_eq!(saved.status, 200, "{}", saved.body);
-    let rev2 = saved.body["wallet_rules_revision"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let rev2 = decided_on(&saved.body);
     assert_ne!(rev1, rev2);
 
     // Verify watch payload exposes ratio_info, open_cost, global_risk, and preserved max_price & max_open_cost!
@@ -3696,6 +3680,92 @@ async fn the_stop_does_not_depend_on_a_readable_portfolio() -> Result<()> {
         assert!(body.contains("来自网页控制台"), "{body}");
         assert!(body.contains("持仓摘要"), "{body}");
     }
+    Ok(())
+}
+
+/// What a page that shows `view` sends along with a change to one wallet's settings.
+fn decided_on(view: &serde_json::Value) -> String {
+    let part = |key: &str| view[key].as_str().expect("a revision").to_owned();
+    format!(
+        "{}:{}",
+        part("wallet_rules_revision"),
+        part("global_risk_revision")
+    )
+}
+
+/// One page opens a wallet's rules to go back to the global 5 %. Meanwhile the global ratio is
+/// set to 50 % on another page.
+#[tokio::test]
+async fn a_wallet_change_decided_on_other_global_limits_is_refused() -> Result<()> {
+    let s = Console::start(false).await?;
+    let mut c = db::open(&s.path)?;
+    let cfg = Config::load("config.json")?;
+    db::write(&mut c, |c| risk::adopt(c, &cfg, now()))?;
+    let who = Watchlist::load("watchlist.json")?.accounts[0]
+        .address
+        .clone();
+    let row = |view: &serde_json::Value| -> serde_json::Value {
+        let all = view["accounts"].as_array().unwrap();
+        all.iter().find(|a| a["address"] == json!(who)).unwrap()["effective_rule"].clone()
+    };
+    let set_global = async |ratio: &str| -> Result<()> {
+        let shown = s.get("/api/overview", Some(TOKEN)).await?.body;
+        let base = shown["limits"]["risk"].clone();
+        let mut next = base.clone();
+        next["ratio"] = json!(ratio);
+        let a = s
+            .post_json("/api/limits", &json!({"base": base, "limits": next}))
+            .await?;
+        assert_eq!(a.status, 200, "{}", a.body);
+        Ok(())
+    };
+    let form = |rule: serde_json::Value, view: &serde_json::Value| {
+        json!({
+            "wallet": who, "rule": rule, "revision": view["wallet_rules_revision"],
+            "global_risk_revision": view["global_risk_revision"],
+        })
+    };
+    let quick = |view: &serde_json::Value| {
+        json!({
+            "wallet": who, "clear_ratio": true, "check": false,
+            "revision": view["wallet_rules_revision"],
+            "global_risk_revision": view["global_risk_revision"],
+        })
+    };
+    set_global("0.05").await?;
+    let first = s.get("/api/watch", Some(TOKEN)).await?.body;
+    let own = json!({"ratio": "0.03", "maxPrice": "0.8"});
+    let a = s.post_json("/api/wallet-rule", &form(own, &first)).await?;
+    assert_eq!(a.status, 200, "{}", a.body);
+    let opened = s.get("/api/watch", Some(TOKEN)).await?.body;
+    assert_eq!(row(&opened)["effective_ratio"], json!("0.03"));
+    set_global("0.5").await?;
+
+    // The full form and the quick entry, and a page that does not say what it was decided on.
+    for (path, body) in [
+        ("/api/wallet-rule", form(json!(null), &opened)),
+        ("/api/wallet-ratio", quick(&opened)),
+    ] {
+        let a = s.post_json(path, &body).await?;
+        assert_eq!(a.status, 409, "{path}：{}", a.body);
+        let why = a.body["error"].as_str().unwrap().to_owned();
+        assert!(why.contains("全局风控"), "{path}：{why}");
+        let mut old = body.clone();
+        old.as_object_mut().unwrap().remove("global_risk_revision");
+        let a = s.post_json(path, &old).await?;
+        assert_eq!(a.status, 409, "{path}：{}", a.body);
+        let why = a.body["error"].as_str().unwrap().to_owned();
+        assert!(why.contains("刷新页面"), "{path}：{why}");
+    }
+    let now_ = s.get("/api/watch", Some(TOKEN)).await?.body;
+    assert_eq!(row(&now_)["effective_ratio"], json!("0.03"));
+
+    // With what is in force now it goes through, and only then does the 50 % apply.
+    let a = s
+        .post_json("/api/wallet-rule", &form(json!(null), &now_))
+        .await?;
+    assert_eq!(a.status, 200, "{}", a.body);
+    assert_eq!(row(&a.body)["effective_ratio"], json!("0.5"));
     Ok(())
 }
 

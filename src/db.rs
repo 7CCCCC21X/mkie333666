@@ -101,7 +101,7 @@ pub fn flag(db: &Connection, key: &str) -> Result<bool> {
 /// Every market ever seen keeps its `market_meta:` row, so reading all of them to find the
 /// two or three that are current costs more each day the bot runs.
 const RECENT_MARKETS: &str = "markets_recent";
-const RECENT_MARKETS_MS: i64 = 3_600_000;
+pub(crate) const RECENT_MARKETS_MS: i64 = 3_600_000;
 #[derive(Serialize, Deserialize)]
 struct RecentMarkets {
     /// Every market that ends after this is in `ends`.
@@ -361,6 +361,16 @@ pub enum Control {
     Emergency,
     Resume,
 }
+impl Control {
+    /// What it is called, on the message about it as well.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Pause => "暂停新开仓",
+            Self::Emergency => "紧急停止",
+            Self::Resume => "本地恢复",
+        }
+    }
+}
 /// Why trading may not be resumed now, for the person who asks for it.
 pub fn resume_refused(db: &Connection) -> Result<Option<String>> {
     if flag(db, "reorg")? {
@@ -406,6 +416,12 @@ pub fn pending(db: &Connection, market: Option<&str>) -> Result<bool> {
     Ok(db
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM intents WHERE status IN ('UNKNOWN','PENDING') AND (?1 IS NULL OR market=?1))")?
         .query_row([market], |r| r.get(0))?)
+}
+/// Whether an order other than `own` is open.
+pub fn pending_but(db: &Connection, own: Option<&str>) -> Result<bool> {
+    Ok(db
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM intents WHERE status IN ('UNKNOWN','PENDING') AND (?1 IS NULL OR hash<>?1))")?
+        .query_row([own], |r| r.get(0))?)
 }
 pub fn notifications(db: &Connection) -> Result<Value> {
     let mut counts = serde_json::Map::new();
@@ -574,6 +590,52 @@ pub struct PruneStats {
     pub raw_noise: usize,
 }
 
+/// One stretch of a walk through all rows of `kv` under a prefix, for those that can go.
+/// The next one starts where it stopped, and at the front again after the last row, so that
+/// no number of rows that have to stay can keep it from the ones behind them.
+struct Walk {
+    cursor: &'static str,
+    /// The last row looked at. None: that was the end.
+    stopped: Option<String>,
+    found: Vec<(String, String)>,
+}
+impl Walk {
+    fn next(
+        c: &Connection,
+        prefix: &str,
+        cursor: &'static str,
+        goes: impl Fn(&str, &Value) -> Result<bool>,
+    ) -> Result<Self> {
+        let from = get::<String>(c, cursor)?.filter(|k| k.starts_with(prefix));
+        // The character after the colon that ends the prefix.
+        let end = format!("{};", prefix.trim_end_matches(':'));
+        let most = PRUNE_BATCH * 4;
+        let mut q = c.prepare_cached(
+            "SELECT key,value FROM kv WHERE key>?1 AND key<?2 ORDER BY key LIMIT ?3",
+        )?;
+        let mut rows = q.query(params![from.as_deref().unwrap_or(prefix), end, most])?;
+        let (mut looked_at, mut last, mut found) = (0, None, vec![]);
+        while found.len() < PRUNE_BATCH as usize
+            && let Some(row) = rows.next()?
+        {
+            let (key, raw): (String, String) = (row.get(0)?, row.get(1)?);
+            looked_at += 1;
+            if let Ok(value) = serde_json::from_str(&raw)
+                && goes(&key[prefix.len()..], &value)?
+            {
+                found.push((key.clone(), raw));
+            }
+            last = Some(key);
+        }
+        let more = looked_at == most || found.len() == PRUNE_BATCH as usize;
+        Ok(Self {
+            cursor,
+            stopped: last.filter(|_| more),
+            found,
+        })
+    }
+}
+
 /// Deletes expired rows from high-volume non-ledger tables in bounded batches while
 /// strictly preserving all open/unresolved markets and all trade/decision/review history,
 /// followed by a non-blocking passive WAL checkpoint.
@@ -582,92 +644,22 @@ pub fn prune(c: &mut Connection, now_ms: i64) -> Result<PruneStats> {
     if cutoff <= 0 {
         return Ok(PruneStats::default());
     }
-    // Pre-scan stale `diag:*` keys outside the IMMEDIATE write lock using a rolling cursor
-    // (`prune_diag_cursor`) so >20k fresh entries never starve older expired `diag:*` rows (C05).
-    let mut stale_diags = Vec::<String>::new();
-    let next_diag_cursor: Option<String>;
-    {
-        let start_after = get::<String>(c, "prune_diag_cursor")?
-            .filter(|k| k.starts_with("diag:"))
-            .unwrap_or_else(|| "diag:".to_owned());
-        let scan_limit = PRUNE_BATCH.saturating_mul(4);
-        let mut q = c.prepare_cached(
-            "SELECT key,value FROM kv WHERE key>?1 AND key<'diag;' ORDER BY key ASC LIMIT ?2",
-        )?;
-        let mut rows = q.query(params![start_after, scan_limit])?;
-        let mut scanned = 0i64;
-        let mut last_key = String::new();
-        while let Some(r) = rows.next()? {
-            scanned += 1;
-            let k: String = r.get(0)?;
-            let raw: String = r.get(1)?;
-            last_key = k.clone();
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
-                && v["recorded_ms"]
-                    .as_i64()
-                    .is_some_and(|ms| ms > 0 && ms < cutoff)
-            {
-                stale_diags.push(k);
-                if stale_diags.len() >= PRUNE_BATCH as usize {
-                    break;
-                }
-            }
-        }
-        // If we hit the scan or deletion cap before reaching end-of-range, advance cursor;
-        // otherwise wrap around to `"diag:"` for the next prune cycle.
-        if (scanned >= scan_limit || stale_diags.len() >= PRUNE_BATCH as usize)
-            && !last_key.is_empty()
-        {
-            next_diag_cursor = Some(last_key);
-        } else {
-            next_diag_cursor = Some(String::new());
-        }
-    }
-    // Pre-scan settled legacy `net_track:*` rows and expired `net_track_closed:*` rows (C05).
-    let mut stale_net_closed = Vec::<String>::new();
-    let mut archive_legacy_net = Vec::<(String, String)>::new();
-    {
-        let mut q = c.prepare_cached(
-            "SELECT key,value FROM kv WHERE key>'net_track_closed:' AND key<'net_track_closed;' LIMIT ?1",
-        )?;
-        let mut rows = q.query([PRUNE_BATCH])?;
-        while let Some(r) = rows.next()? {
-            let k: String = r.get(0)?;
-            let raw: String = r.get(1)?;
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
-                && v["last_updated_ms"]
-                    .as_i64()
-                    .is_some_and(|ms| ms > 0 && ms < cutoff)
-            {
-                stale_net_closed.push(k);
-            }
-        }
-    }
-    {
-        let mut winners = std::collections::BTreeSet::<String>::new();
-        let mut wq =
-            c.prepare_cached("SELECT substr(key,8) FROM kv WHERE key>'winner:' AND key<'winner;'")?;
-        for row in wq.query_map([], |r| r.get::<_, String>(0))? {
-            winners.insert(row?);
-        }
-        if !winners.is_empty() {
-            let mut q = c.prepare_cached(
-                "SELECT key,value FROM kv WHERE key>'net_track:' AND key<'net_track;' LIMIT ?1",
-            )?;
-            let mut rows = q.query([PRUNE_BATCH])?;
-            while let Some(r) = rows.next()? {
-                let k: String = r.get(0)?;
-                let raw: String = r.get(1)?;
-                let market = k
-                    .strip_prefix("net_track:")
-                    .and_then(|rest| rest.split(':').next())
-                    .unwrap_or("");
-                if winners.contains(market) {
-                    archive_legacy_net.push((k, raw));
-                }
-            }
-        }
-    }
+    // These rows are looked through before the write lock is taken, some at a time (C05).
+    let before = |v: &Value, key: &str| v[key].as_i64().is_some_and(|ms| ms > 0 && ms < cutoff);
+    let diags = Walk::next(c, "diag:", "prune_diag_cursor", |_, v| {
+        Ok(before(v, "recorded_ms"))
+    })?;
+    let closed_tracks = Walk::next(c, "net_track_closed:", "prune_net_closed_cursor", |_, v| {
+        Ok(before(v, "last_updated_ms"))
+    })?;
+    // Tracking of a market that is settled, left behind by an older version.
+    let old_tracks = Walk::next(c, "net_track:", "prune_net_cursor", |rest, _| {
+        let market = rest.split(':').next().unwrap_or("");
+        Ok(get::<Value>(c, &format!("winner:{market}"))?.is_some())
+    })?;
+    let book_evidence = Walk::next(c, "book_ev:", "prune_book_ev_cursor", |_, v| {
+        Ok(before(v, "last_ms"))
+    })?;
     let stats = write(c, |tx| {
         let mut protected = std::collections::BTreeSet::<String>::new();
         // Never prune snapshots for markets with unresolved orders.
@@ -759,52 +751,23 @@ pub fn prune(c: &mut Connection, now_ms: i64) -> Result<PruneStats> {
         for (source, id) in &raw_keys {
             del_raw.execute(params![source, id])?;
         }
-        // 4. Delete pre-identified stale per-decision diagnostic snapshots (`kv["diag:{id}"]`)
-        //    and persist rolling cursor so cleanup scans the full `diag:` range evenly.
-        let mut del_kv = tx.prepare_cached("DELETE FROM kv WHERE key=?1")?;
-        for k in &stale_diags {
-            del_kv.execute([k])?;
-        }
-        if let Some(cur) = &next_diag_cursor {
-            if cur.is_empty() {
-                del_kv.execute(["prune_diag_cursor"])?;
-            } else {
-                put(tx, "prune_diag_cursor", cur)?;
-            }
-        }
-        // 5. Migrate settled legacy `net_track:*` rows into `net_track_closed:*` and prune expired closed rows.
-        for (k, raw) in &archive_legacy_net {
-            if let Some(rest) = k.strip_prefix("net_track:") {
-                let closed_key = format!("net_track_closed:{rest}");
+        // 4. The rows found above. Tracking of a settled market is kept with the closed ones
+        //    until it is old enough as well.
+        for (key, raw) in &old_tracks.found {
+            if let Some(rest) = key.strip_prefix("net_track:") {
                 tx.prepare_cached("INSERT OR REPLACE INTO kv VALUES(?,?)")?
-                    .execute(params![closed_key, raw])?;
-                del_kv.execute([k])?;
+                    .execute(params![format!("net_track_closed:{rest}"), raw])?;
             }
         }
-        for k in &stale_net_closed {
-            del_kv.execute([k])?;
-        }
-        // 6. Prune old decision/miss book evidence keys (`book_ev:*`) past retention.
-        let mut stale_book_ev = Vec::<String>::new();
-        {
-            let mut q = tx.prepare_cached(
-                "SELECT key,value FROM kv WHERE key>'book_ev:' AND key<'book_ev;' LIMIT ?1",
-            )?;
-            let mut rows = q.query([PRUNE_BATCH])?;
-            while let Some(r) = rows.next()? {
-                let k: String = r.get(0)?;
-                let raw: String = r.get(1)?;
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
-                    && v["last_ms"]
-                        .as_i64()
-                        .is_some_and(|ms| ms > 0 && ms < cutoff)
-                {
-                    stale_book_ev.push(k);
-                }
+        let mut del_kv = tx.prepare_cached("DELETE FROM kv WHERE key=?1")?;
+        for walk in [&diags, &closed_tracks, &old_tracks, &book_evidence] {
+            for (key, _) in &walk.found {
+                del_kv.execute([key])?;
             }
-        }
-        for k in &stale_book_ev {
-            del_kv.execute([k])?;
+            match &walk.stopped {
+                Some(key) => put(tx, walk.cursor, key)?,
+                None => _ = del_kv.execute([walk.cursor])?,
+            }
         }
         Ok(PruneStats {
             books: book_ids.len(),
@@ -947,10 +910,10 @@ pub fn random_hex(bytes: usize) -> Result<String> {
     Ok(out)
 }
 
-/// Canonical maintenance/inode lock file path shared by `run`, `web`, and `compact` (A14).
-/// - `run` and `web` hold a SHARED lock here so they can run side-by-side.
+/// Canonical maintenance/inode lock file path shared by `compact` and everything else (A14).
+/// - `run`, `web` and every other command hold a SHARED lock here so they can run side-by-side.
 /// - `compact` holds an EXCLUSIVE lock here so it can never swap the SQLite inode while
-///   either `run` or `web` has open file handles.
+///   any of them has open file handles.
 pub fn lock_path(path: &Path) -> std::path::PathBuf {
     path.with_extension("lock")
 }
@@ -968,32 +931,39 @@ pub struct RunnerLocks {
     _runner: std::fs::File,
 }
 
-/// Acquires an exclusive non-blocking OS flock on the ledger maintenance lock file (`compact`).
-pub fn lock_exclusive(path: &Path) -> Result<std::fs::File> {
-    let lp = lock_path(path);
+fn open_lock(path: &Path) -> Result<std::fs::File> {
     let mut opts = std::fs::File::options();
     opts.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    let file = opts.open(&lp)?;
-    file.try_lock().map_err(|_| {
-        anyhow::anyhow!(
+    Ok(opts.open(path)?)
+}
+
+/// Acquires an exclusive non-blocking OS flock on the ledger maintenance lock file (`compact`).
+pub fn lock_exclusive(path: &Path) -> Result<std::fs::File> {
+    lock_exclusive_within(path, Duration::ZERO)
+}
+/// The same, but a command that is just running gets this long to finish.
+fn lock_exclusive_within(path: &Path, wait: Duration) -> Result<std::fs::File> {
+    let lp = lock_path(path);
+    let file = open_lock(&lp)?;
+    let start = std::time::Instant::now();
+    while file.try_lock().is_err() {
+        ensure!(
+            start.elapsed() < wait,
             "账本锁 {} 已被其他进程持有（常驻进程或网页控制台仍在运行），请先停止所有访问进程后再操作",
             lp.display()
-        )
-    })?;
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
     Ok(file)
 }
 
-/// Acquires a shared non-blocking OS flock on the ledger maintenance lock file (`web` console) so
-/// offline maintenance (`compact`) cannot swap the underlying inode out from under open readers (A14).
+/// Acquires a shared non-blocking OS flock on the ledger maintenance lock file (everything but
+/// `compact`) so offline maintenance cannot swap the underlying inode out from under it (A14).
 pub fn lock_shared(path: &Path) -> Result<std::fs::File> {
     let lp = lock_path(path);
-    let mut opts = std::fs::File::options();
-    opts.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    let file = opts.open(&lp)?;
+    let file = open_lock(&lp)?;
     file.try_lock_shared().map_err(|_| {
         anyhow::anyhow!(
             "账本锁 {} 正在被独占维护任务占用（例如数据库压缩），请稍后再试",
@@ -1002,6 +972,53 @@ pub fn lock_shared(path: &Path) -> Result<std::fs::File> {
     })?;
     Ok(file)
 }
+/// The same, but waits for the maintenance to end. The lock goes with the process that holds
+/// it, so this does not wait for one that has died.
+pub fn wait_shared(path: &Path) -> Result<std::fs::File> {
+    let file = open_lock(&lock_path(path))?;
+    file.lock_shared()?;
+    Ok(file)
+}
+
+/// Where a stop waits that came while the ledger was being compacted. Each kind has its own
+/// file, so that one never replaces the other.
+fn stop_path(path: &Path, stop: Control) -> std::path::PathBuf {
+    path.with_extension(match stop {
+        Control::Pause => "pause",
+        _ => "emergency",
+    })
+}
+/// Keeps a stop beside the ledger. What goes into the ledger itself is lost while a
+/// compaction makes the file that replaces it.
+pub fn leave_stop(path: &Path, stop: Control) -> Result<()> {
+    open_lock(&stop_path(path, stop))?.sync_all()?;
+    sync_parent_dir(path)
+}
+/// Puts the stops that wait beside the ledger into it, for whoever opens it next, and says
+/// so. The caller sees to `own` and tells of it.
+pub fn take_stops(c: &mut Connection, path: &Path, own: Option<Control>, time: i64) -> Result<()> {
+    for stop in [Control::Pause, Control::Emergency] {
+        let left = stop_path(path, stop);
+        if !left.try_exists()? {
+            continue;
+        }
+        write(c, |c| {
+            control(c, stop)?;
+            if own != Some(stop) {
+                let id = format!("control:{stop:?}:{time}");
+                let why = "压缩数据库期间收到，压缩完成后写入账本";
+                emit(c, &id, stop.title(), time, why)?;
+            }
+            Ok(())
+        })?;
+        // Only now, so that it is never in neither of the two.
+        match std::fs::remove_file(&left) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => sync_parent_dir(path)?,
+        }
+    }
+    Ok(())
+}
 
 /// Acquires the two-tier OS flock for `predict-cluster run`:
 /// 1. Shared lock on `.lock` (coexists with `web`, blocks/blocked by `compact`).
@@ -1009,11 +1026,7 @@ pub fn lock_shared(path: &Path) -> Result<std::fs::File> {
 pub fn lock_runner(path: &Path) -> Result<RunnerLocks> {
     let maint = lock_shared(path)?;
     let rp = runner_lock_path(path);
-    let mut opts = std::fs::File::options();
-    opts.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    let runner = opts.open(&rp)?;
+    let runner = open_lock(&rp)?;
     runner.try_lock().map_err(|_| {
         anyhow::anyhow!(
             "运行实例锁 {} 已被另一常驻进程持有，拒绝双实例并发运行",
@@ -1184,7 +1197,8 @@ impl Drop for CompactTempGuard {
 ///
 /// Safety guarantees (A14/A15):
 /// - Acquires an exclusive OS flock on `lock_path(path)` before reading or swapping so neither
-///   the daemon nor the web console can hold an unlinked inode open.
+///   the daemon, the web console nor another command can hold an unlinked inode open.
+/// - Gives up if the source was written into meanwhile all the same.
 /// - Uses CSPRNG-unique sibling temp/backup names (never PID-only `.bak.1`) and refuses to
 ///   overwrite any pre-existing backup file.
 /// - Flushes `tmp_path` via `sync_all()`, anchors the backup via `hard_link(path, backup_path)`,
@@ -1192,14 +1206,21 @@ impl Drop for CompactTempGuard {
 /// - Verifies `integrity_check` and ALL non-`books` table counts before and after swap, and
 ///   surfaces explicit recovery diagnostics if rollback ever fails.
 pub fn compact_without_books(path: &Path, keep_books_hours: u32, time: i64) -> Result<Value> {
+    compact(path, keep_books_hours, time, Duration::ZERO)
+}
+/// The same, but a command that is just running gets `wait` to finish.
+pub fn compact(path: &Path, keep_books_hours: u32, time: i64, wait: Duration) -> Result<Value> {
     ensure!(path.is_file(), "数据库文件不存在：{}", path.display());
     // A14: Hold exclusive OS maintenance lock across the entire compaction + swap lifecycle.
-    let _maint_lock = lock_exclusive(path)?;
+    let _maint_lock = lock_exclusive_within(path, wait)?;
     let before_bytes = sqlite_total_bytes(path);
 
     // Phase 1: Validate inactive daemon, flush source WAL cleanly, and inventory every table & schema object.
+    let src = open(path)?;
+    // SQLite changes this number when another connection has written.
+    let written = || src.pragma_query_value(None, "data_version", |r| r.get::<_, i64>(0));
+    let written_before = written()?;
     let (src_version, books_before, tables, extra_objects, expected_counts) = {
-        let src = open(path)?;
         ensure!(
             !running(&src, time)?,
             "常驻进程仍在运行，请先停止后再压缩（实盘可直接执行 sudo bash live.sh compact）"
@@ -1412,6 +1433,11 @@ pub fn compact_without_books(path: &Path, keep_books_hours: u32, time: i64) -> R
         dst.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         b_after
     };
+    ensure!(
+        written()? == written_before,
+        "压缩期间有别的程序写过账本，已放弃这次压缩，原数据库未改动，请重试"
+    );
+    drop(src);
 
     // Phase 4: Crash-safe single-rename swap (ZERO missing-DB window, A15).
     // 1) Remove empty temp WAL/SHM and fsync the finished compacted file to stable storage.
@@ -1954,6 +1980,112 @@ mod tests {
         Ok(())
     }
 
+    /// Rows that have to stay come first in the ledger, more of them than are looked at in
+    /// one go. The old ones behind them are reached all the same.
+    #[test]
+    fn rows_that_stay_do_not_keep_old_ones_from_being_removed() -> Result<()> {
+        let mut c = memory()?;
+        let now_ms = 100 * 86_400_000;
+        let (fresh, old) = (now_ms - 1_000, now_ms - PRUNE_RETENTION_MS - 1_000);
+        // What is left out of each kind of row: its key, and when it was last written.
+        let kinds: [(&str, &str); 4] = [
+            ("diag:", "recorded_ms"),
+            ("net_track_closed:", "last_updated_ms"),
+            ("book_ev:", "last_ms"),
+            // These go to the closed ones once their market has a winner.
+            ("net_track:", "last_updated_ms"),
+        ];
+        write(&mut c, |c| {
+            for (prefix, time) in kinds {
+                for i in 0..4 * PRUNE_BATCH + 1 {
+                    put(c, &format!("{prefix}m1:{i:06}"), &json!({ time: fresh }))?;
+                }
+                put(c, &format!("{prefix}m2:w"), &json!({ time: old }))?;
+                put(c, &format!("{prefix}m3:w"), &json!({ time: fresh }))?;
+            }
+            put(c, "winner:m2", &"U")
+        })?;
+        let left = |c: &Connection, market: &str| -> Result<Vec<&str>> {
+            let mut left = vec![];
+            for (prefix, _) in kinds {
+                if get::<Value>(c, &format!("{prefix}{market}:w"))?.is_some() {
+                    left.push(prefix);
+                }
+            }
+            Ok(left)
+        };
+        for _ in 0..3 {
+            prune(&mut c, now_ms)?;
+        }
+        assert_eq!(left(&c, "m2")?, Vec::<&str>::new());
+        assert_eq!(left(&c, "m3")?.len(), kinds.len());
+        let rows: i64 =
+            c.query_row("SELECT count(*) FROM kv WHERE key LIKE '%:m1:%'", [], |r| {
+                r.get(0)
+            })?;
+        assert_eq!(rows, 4 * (4 * PRUNE_BATCH + 1));
+        // It starts over: what has become old since is found as well.
+        for (prefix, time) in kinds {
+            put(&c, &format!("{prefix}m0:w"), &json!({ time: old }))?;
+        }
+        put(&c, "winner:m0", &"U")?;
+        for _ in 0..3 {
+            prune(&mut c, now_ms)?;
+        }
+        assert_eq!(left(&c, "m0")?, Vec::<&str>::new());
+        Ok(())
+    }
+    /// Everything of this version that writes takes the lock. An older one, or a person with
+    /// a database tool, does not: a compaction that somebody wrote into is given up.
+    #[test]
+    fn a_compaction_that_somebody_wrote_into_is_given_up() -> Result<()> {
+        use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::SeqCst};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("live.sqlite");
+        {
+            let mut c = open(&path)?;
+            put(&c, "n", &0)?;
+            write(&mut c, |c| {
+                for i in 0..3_000 {
+                    audit(c, "test", json!({"i": i, "pad": "x".repeat(200)}))?;
+                }
+                Ok(())
+            })?;
+        }
+        let (stop, written) = (AtomicBool::new(false), AtomicI64::new(0));
+        let out = std::thread::scope(|s| {
+            let writer = s.spawn(|| -> Result<()> {
+                let c = open(&path)?;
+                while !stop.load(SeqCst) {
+                    put(&c, "n", &(written.load(SeqCst) + 1))?;
+                    written.fetch_add(1, SeqCst);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Ok(())
+            });
+            while written.load(SeqCst) < 3 {
+                std::thread::yield_now();
+            }
+            let out = compact_without_books(&path, 0, now());
+            stop.store(true, SeqCst);
+            writer.join().expect("the writer").map(|()| out)
+        })?;
+        let why = format!("{:#}", out.expect_err("what was written is lost"));
+        assert!(why.contains("压缩期间有别的程序写过账本"), "{why}");
+        // Nothing has changed, and nothing is left behind.
+        let c = open(&path)?;
+        assert_eq!(get::<i64>(&c, "n")?, Some(written.load(SeqCst)));
+        drop(c);
+        let mut left: Vec<_> = std::fs::read_dir(dir.path())?
+            .map(|f| Ok(f?.file_name().into_string().unwrap()))
+            .collect::<Result<_>>()?;
+        left.sort();
+        assert_eq!(left, ["live.lock", "live.sqlite"]);
+        // On its own it works.
+        assert!(compact_without_books(&path, 0, now()).is_ok());
+        Ok(())
+    }
+
     #[test]
     fn lock_matrix_allows_run_and_web_together_while_blocking_duplicate_run_and_compact()
     -> Result<()> {
@@ -1986,6 +2118,10 @@ mod tests {
             let _compact = lock_exclusive(&path)?;
             assert!(lock_runner(&path).is_err());
             assert!(lock_shared(&path).is_err());
+            let wait = Duration::from_millis(120);
+            let start = std::time::Instant::now();
+            assert!(lock_exclusive_within(&path, wait).is_err());
+            assert!(start.elapsed() >= wait);
         }
 
         // 4. After compact releases, run + web succeed again.

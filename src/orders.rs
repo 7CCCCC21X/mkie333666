@@ -2707,13 +2707,16 @@ pub fn reconcile(
         }
         db::put(c, &mr_key, &acc)?;
     }
-    // A sell cut short by no more than a rest that was written off has nothing left to check.
+    // A sell cut short has nothing left to check when its rest was written off, or is worth
+    // next to nothing.
+    let rest = intent.requested.saturating_sub(intent.filled.qty);
     let exited = intent.side == Side::Sell
         && status == Status::PartialCancelled
-        && active_pk
+        && (active_pk
             .as_deref()
             .and_then(|pk| portfolio.positions.get(pk))
-            .is_some_and(|p| p.qty == ZERO);
+            .is_some_and(|p| p.qty == ZERO)
+            || crate::engine::trifle(c, &intent.market, rest));
     if matches!(
         status,
         Status::Unknown | Status::Failed | Status::PartialCancelled

@@ -267,7 +267,8 @@ impl Market {
     }
     /// Fewer shares than this on one side are worth less than the smallest buy the venue
     /// takes, even at the top price of 1. A trader's own order rounding leaves such rests.
-    /// They are not a position: not an exit to wait for and not a second side.
+    /// They are not a position: not an exit to wait for and not a second side. A rest of our
+    /// own that cannot be sold is told and stays, but is no reason to stop opening.
     pub fn leftover(&self) -> Amount {
         self.min_value
     }

@@ -7,7 +7,7 @@ use super::{
 use crate::{
     config::{Config, PREDICT_EXCHANGE},
     db,
-    engine::{Again, bids_taken, exit_waits, queue_again},
+    engine::{Again, bids_taken, exit_waits, queue_again, sold_short},
     follow,
     net::{Network, chain::Head},
     orders::{self, Intent, NOT_SENT, Portfolio, Receipt, Status, VOID_BEFORE_SEND},
@@ -243,7 +243,7 @@ fn sync_sell_exit_gap(
 
 /// Puts the exit a sale was for back into the queue, in the transaction that closed its
 /// order. False when it must not be tried again: the shares then go on record as unsold and
-/// opening pauses, as for any order that was missed.
+/// opening pauses for them, unless they are a trifle.
 fn exit_goes_on(
     c: &Connection,
     cfg: &Config,
@@ -634,16 +634,13 @@ fn claim_all_and_voided(
                     Some("实盘跟卖提交前作废，存在未平余仓，请核对"),
                 )?;
                 let leader = crate::monitor::display_name(c, &intent.leader)?;
-                db::pause(
-                    c,
-                    &hash,
-                    &format!(
-                        "市场 {} · 跟随 {leader} · {}{} · {WHY}",
-                        intent.market,
-                        intent.side.cn(),
-                        intent.dir.cn()
-                    ),
-                )?;
+                let stop = format!(
+                    "市场 {} · 跟随 {leader} · {}{} · {WHY}",
+                    intent.market,
+                    intent.side.cn(),
+                    intent.dir.cn()
+                );
+                sold_short(c, &intent, ZERO, WHY, (&hash, &stop), time)?;
             }
             if !voided_markets.iter().any(|m| m == &intent.market) {
                 voided_markets.push(intent.market.clone());
@@ -851,11 +848,9 @@ fn close(
     db::put(c, "funds_ready", &false)?;
     sync_sell_exit_gap(c, cfg, &i, status, i.expected.qty, t, None)?;
     if !buy && missed_exit(status, i.requested, i.expected.qty) {
-        db::pause(
-            c,
-            &format!("dust:{hash}"),
-            "退出订单未全部成交，已暂停开仓，请核对剩余持仓",
-        )?;
+        let id = format!("dust:{hash}");
+        let stop = "退出订单未全部成交，已暂停开仓，请核对剩余持仓";
+        sold_short(c, &i, r.qty, "订单没有全部成交", (&id, stop), t)?;
     }
     if buy && r.qty > ZERO {
         crate::engine::maybe_emit_hedge_alert(c, cfg, &i.market, t)?;
@@ -1344,7 +1339,7 @@ impl Exchange {
                             t,
                             Some("实盘跟卖签名前保护检查未通过，存在未平余仓，请核对"),
                         )?;
-                        db::pause(c, &hash, &why)?;
+                        sold_short(c, &intent, ZERO, &why, (&hash, &why), t)?;
                     }
                     return Ok((false, true));
                 }
@@ -1496,16 +1491,13 @@ impl Exchange {
                         Some("实盘跟卖订单未发出，存在未平余仓，请核对"),
                     )?;
                     let leader = crate::monitor::display_name(c, &i.leader)?;
-                    db::pause(
-                        c,
-                        &key,
-                        &format!(
-                            "市场 {} · 跟随 {leader} · {}{} · {what}",
-                            i.market,
-                            i.side.cn(),
-                            i.dir.cn()
-                        ),
-                    )?;
+                    let stop = format!(
+                        "市场 {} · 跟随 {leader} · {}{} · {what}",
+                        i.market,
+                        i.side.cn(),
+                        i.dir.cn()
+                    );
+                    sold_short(c, &i, ZERO, &what, (&key, &stop), t)?;
                     return Ok(Some(i.market));
                 }
                 Ok(None)
@@ -1813,7 +1805,16 @@ impl Exchange {
                     if !goes_on {
                         sync_sell_exit_gap(c, &cfg, &current, status, expected.amount, t, None)?;
                         if missed {
-                            db::pause(c,&format!("dust:{hash}"),"退出没有全部成交，已暂停开仓，请核对剩余持仓")?;
+                            let id = format!("dust:{hash}");
+                            let stop = "退出没有全部成交，已暂停开仓，请核对剩余持仓";
+                            if status == Status::Failed {
+                                // The venue calls the order invalid. That is a reason to look
+                                // whatever the size.
+                                db::pause(c, &id, stop)?;
+                            } else {
+                                let why = "订单没有全部成交";
+                                sold_short(c, &current, r.qty, why, (&id, stop), t)?;
+                            }
                         }
                     }
                 }

@@ -253,6 +253,13 @@ impl Limits {
             leftover: m.leftover(),
         }
     }
+    /// For the market `market` as the ledger has it.
+    fn stored(c: &Connection, market: &str) -> Self {
+        db::get::<Market>(c, &format!("market_meta:{market}"))
+            .ok()
+            .flatten()
+            .map_or(Self::UNKNOWN, |m| Self::of(&m))
+    }
     /// What stays of `own` shares when the trader goes from `from` shares to `left`. A rest
     /// under the size minimum could never be sold later, so it goes as well.
     pub(super) fn follow(self, own: Amount, left: Amount, from: Amount) -> Result<Amount> {
@@ -268,6 +275,43 @@ impl Limits {
     pub(super) fn gone(self, left: Amount) -> bool {
         left == ZERO || left < self.leftover
     }
+    /// Whether `rest`, shares of ours that could not be sold, is too little to stop opening
+    /// for: the smallest buy is worth more, even if their side wins.
+    pub(super) fn trifle(self, rest: Amount) -> bool {
+        rest < self.leftover
+    }
+}
+/// Said of a rest that is a [`Limits::trifle`]. Such a message arrives without a sound.
+pub(crate) const LEFT_ALONE: &str = "只剩零头，不用处理，没有因此暂停开仓";
+/// Whether `rest` shares of ours in `market` are too few to stop opening for. Without a
+/// readable record of the market they never are.
+pub(crate) fn trifle(c: &Connection, market: &str, rest: Amount) -> bool {
+    Limits::stored(c, market).trifle(rest)
+}
+/// Reports the follow-sell `i`, which is over and sold only `sold` of its shares, for the
+/// reason `why`. Opening pauses with the message `stop`, unless the rest is a trifle.
+#[cfg(feature = "exchange")]
+pub(crate) fn sold_short(
+    c: &Connection,
+    i: &Intent,
+    sold: Amount,
+    why: &str,
+    (id, stop): (&str, &str),
+    time: i64,
+) -> Result<()> {
+    let rest = i.requested.saturating_sub(sold);
+    if !trifle(c, &i.market, rest) {
+        return db::pause(c, id, stop);
+    }
+    let text = format!(
+        "市场 {} · 跟随 {} · 卖{} · 还有 {} 份没卖出，{why}。{LEFT_ALONE}",
+        i.market,
+        crate::monitor::display_name(c, &i.leader)?,
+        i.dir.cn(),
+        short(rest),
+    );
+    db::emit(c, &format!("unsold:{}", i.hash), "未卖出", time, &text)?;
+    Ok(())
 }
 
 /// A position that is over the size its trader's sales call for.
@@ -862,7 +906,7 @@ impl Engine {
     }
 
     /// Ends an exit that could not be sold: puts the unsold shares on record, says so, and
-    /// pauses opening.
+    /// pauses opening when a person has to look at them.
     fn give_up(
         &self,
         c: &Connection,
@@ -911,16 +955,18 @@ impl Engine {
         );
         // The trader is still in, and only the price kept us from reducing with them. That
         // leaves us with more than our share of a position we want, which is no reason to
-        // stop trading. In all other cases a person has to look first, also when an exit
-        // was cut short.
-        if only_price && !pe.rest && !limits.gone(pe.target_after) {
-            db::emit(
-                c,
-                &format!("unsold:{}", f.id),
-                "未卖出",
-                time,
-                &format!("{text}。目标只是减仓，没有暂停开仓"),
-            )?;
+        // stop trading. Nor is a rest of next to no value. In all other cases a person has
+        // to look first, also when an exit was cut short.
+        let fine = if limits.trifle(open.unsold()) {
+            Some(LEFT_ALONE)
+        } else if only_price && !pe.rest && !limits.gone(pe.target_after) {
+            Some("目标只是减仓，没有暂停开仓")
+        } else {
+            None
+        };
+        if let Some(fine) = fine {
+            let id = format!("unsold:{}", f.id);
+            db::emit(c, &id, "未卖出", time, &format!("{text}。{fine}"))?;
         } else {
             db::pause(c, &f.id, &format!("{text}。已暂停开仓，请核对持仓"))?;
         }
@@ -1069,10 +1115,7 @@ impl Engine {
             }
             // A market record that cannot be read leaves the smallest size unknown, and
             // the exit is then reported rather than dropped.
-            let limits = db::get::<Market>(c, &format!("market_meta:{}", pe.market_id))
-                .ok()
-                .flatten()
-                .map_or(Limits::UNKNOWN, |m| Limits::of(&m));
+            let limits = Limits::stored(c, &pe.market_id);
             match self.due(c, &pe, limits, time)? {
                 Due::Sell(open) => self.give_up(c, &pe, &open, limits, End::Over, time)?,
                 Due::Nothing(reason, note) => close_decision(c, &pe.fill.id, reason, &note)?,

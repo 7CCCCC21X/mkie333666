@@ -1623,6 +1623,10 @@ impl Portfolio {
         Ok(())
     }
 }
+/// Why an order ended that never left for the venue: a check failed before it was sent,
+/// or the request did not get out or was refused at the door. What refused it follows.
+pub(crate) const VOID_BEFORE_SEND: &str = "VOID_BEFORE_SEND";
+pub(crate) const NOT_SENT: &str = "NOT_SENT:";
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Status {
@@ -1929,11 +1933,16 @@ impl Intent {
         }
         // Source idempotency guard: the same fill source must never reserve two attempts
         // even when monotonic attempt sequence numbers advance across terminal failures.
-        let dup_source: bool = c
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM intents WHERE market=?1 AND source=?2)")?
-            .query_row(params![self.market, self.source], |r| r.get(0))?;
-        if dup_source {
-            return Ok(false);
+        // Only an exit goes on, and only after orders that `lets_exit_go_on`.
+        let mut same_source =
+            c.prepare_cached("SELECT data FROM intents WHERE market=?1 AND source=?2")?;
+        for row in
+            same_source.query_map(params![self.market, self.source], |r| r.get::<_, String>(0))?
+        {
+            let earlier: Self = serde_json::from_str(&row?)?;
+            if self.side == Side::Buy || !earlier.lets_exit_go_on() {
+                return Ok(false);
+            }
         }
         let inserted = c
             .prepare_cached("INSERT INTO intents VALUES (?,?,?,?,?,?) ON CONFLICT DO NOTHING")?
@@ -1953,6 +1962,22 @@ impl Intent {
             }
         }
         Ok(inserted == 1)
+    }
+    /// Whether the sale this order was made for may get another one. The order has to be
+    /// over for certain, with nothing the venue decided against: it never left, or it sold
+    /// all it was for, which is no more than the book took at that moment.
+    fn lets_exit_go_on(&self) -> bool {
+        match self.status {
+            Status::Filled => true,
+            Status::Cancelled => {
+                self.filled.qty == ZERO
+                    && self
+                        .terminal_reason
+                        .as_deref()
+                        .is_some_and(|r| r == VOID_BEFORE_SEND || r.starts_with(NOT_SENT))
+            }
+            Status::Unknown | Status::Pending | Status::PartialCancelled | Status::Failed => false,
+        }
     }
     pub fn by_hash(c: &Connection, hash: &str) -> Result<Option<Self>> {
         let data = c
@@ -2422,6 +2447,15 @@ pub fn reconcile(
             db::put(c, &format!("goal:{pk}:{}", intent.dir), &scaled_goal)?;
             db::put(c, &format!("ideal_goal:{pk}:{}", intent.dir), &scaled_goal)?;
             if qty > scaled_goal {
+                let (exit, then) =
+                    if crate::engine::exit_waits(c, &intent.market, &intent.leader, intent.dir)? {
+                        ("等待退出队列平仓", "已排队退出并暂停新开仓")
+                    } else {
+                        (
+                            "没有排队退出，请核对持仓",
+                            "没有自动卖出，已暂停新开仓，请核对持仓",
+                        )
+                    };
                 db::put(
                     c,
                     &format!("exit_gap:{pk}"),
@@ -2434,8 +2468,9 @@ pub fn reconcile(
                         gap_qty: qty.minus(scaled_goal)?,
                         target_before: ev.target_before,
                         target_after: ev.target_after,
-                        reason: "买入在途期间目标已减仓或清仓，已重算目标仓位并暂停新开仓，等待退出队列平仓"
-                            .to_owned(),
+                        reason: format!(
+                            "买入在途期间目标已减仓或清仓，已重算目标仓位并暂停新开仓，{exit}"
+                        ),
                         fill_id: ev.fill_id.clone(),
                         time,
                     },
@@ -2444,7 +2479,7 @@ pub fn reconcile(
                     c,
                     &format!("in_flight_buy_sell:{pk}:{}", ev.time),
                     &format!(
-                        "市场 {} 买单成交时目标已减仓/清仓（目标剩余 {} 份，我方 {} 份），已排队退出并暂停新开仓",
+                        "市场 {} 买单成交时目标已减仓/清仓（目标剩余 {} 份，我方 {} 份），{then}",
                         intent.market,
                         crate::units::short(ev.target_after),
                         crate::units::short(qty)

@@ -1,3 +1,12 @@
+mod exits;
+#[cfg(feature = "exchange")]
+pub(crate) use exits::{Again, bids_taken, queue_again};
+pub use exits::{
+    ExitWait, Ours, PENDING_EXITS_KEY, PendingExit, QUEUED_EXIT_TTL_MS, load_pending_exits,
+};
+use exits::{Limits, Open, Sale};
+pub(crate) use exits::{exit_waits, limit_ms as exit_limit_ms};
+
 use crate::{
     config::{Config, Watchlist},
     db, follow, matches,
@@ -23,10 +32,6 @@ const MAX_PENDING_WAITS: usize = 64;
 /// Authoritative SQLite `kv` key storing active limit-wait entries so memory and DB
 /// can never diverge across SQLite transaction rollbacks or process restarts (P0-2).
 const PENDING_WAITS_KEY: &str = "pending_waits";
-/// Authoritative SQLite `kv` key storing queued independent follow-sell exits blocked solely
-/// by another wallet's or same wallet's in-flight intent on the same market (A01, A02, A11).
-pub const PENDING_EXITS_KEY: &str = "pending_exits";
-const MAX_PENDING_EXITS: usize = follow::MOST * 2;
 /// Monotonic process/Engine instance counter used to invalidate pre-restart limit waits (BUG 05).
 static NEXT_BOOT_ID: AtomicU64 = AtomicU64::new(1);
 /// SQLite `kv` key storing isolated shadow-only zero-fill re-quote experiment records (Item 11).
@@ -506,28 +511,6 @@ struct PendingWait {
     control_epoch: u64,
 }
 
-/// Maximum wait time for a queued protective exit waiting on a blocking live order confirmation
-/// (Predict+BSC on-chain confirmation typically takes 3.0–4.2s, exceeding `cfg.expiry = 3s`).
-pub const QUEUED_EXIT_TTL_MS: i64 = 20_000;
-
-/// Queued independent follow-sell obligation blocked by an in-flight intent on the same market;
-/// automatically drained once the blocking intent finishes (A01, A02, A11, BUG 09).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PendingExit {
-    pub fill: Fill,
-    pub market_id: String,
-    pub target_before: Amount,
-    pub target_after: Amount,
-    pub observed_ms: i64,
-    pub queued_ms: i64,
-    #[serde(default)]
-    pub attempts: u32,
-    /// True when queued while THIS wallet's own BUY was in flight (`A01`); once the BUY settles,
-    /// `orders::reconcile` scales `goal` and `drain_pending_exits` closes the stranded shares.
-    #[serde(default)]
-    pub deferred_for_pending_buy: bool,
-}
-
 #[derive(Default)]
 struct WaitHint {
     count: usize,
@@ -601,100 +584,6 @@ fn save_pending_waits(c: &Connection, map: &BTreeMap<String, PendingWait>) -> Re
             .execute([PENDING_WAITS_KEY])?;
     } else {
         db::put(c, PENDING_WAITS_KEY, map)?;
-    }
-    Ok(())
-}
-
-/// Puts the follow-sell `f` into the exit queue, or brings the entry its wallet already has
-/// on that side of the market up to this sale. False when the queue is full.
-#[allow(clippy::too_many_arguments)]
-fn queue_exit(
-    exits: &mut Vec<PendingExit>,
-    f: &Fill,
-    market: &str,
-    before: Amount,
-    left: Amount,
-    observed: i64,
-    time: i64,
-    pending_entry: bool,
-) -> bool {
-    if let Some(existing) = exits
-        .iter_mut()
-        .find(|x| x.market_id == market && x.fill.wallet == f.wallet && x.fill.dir == f.dir)
-    {
-        existing.fill = f.clone();
-        existing.target_after = left;
-        existing.observed_ms = observed;
-        // The exit now follows this sale, so its time limit starts here. On the clock of
-        // the sale it replaces, a sale that just arrived would expire at once, and pause
-        // the bot instead of selling.
-        existing.queued_ms = time;
-        existing.deferred_for_pending_buy |= pending_entry;
-        return true;
-    }
-    if exits.len() >= MAX_PENDING_EXITS {
-        return false;
-    }
-    exits.push(PendingExit {
-        fill: f.clone(),
-        market_id: market.to_owned(),
-        target_before: before,
-        target_after: left,
-        observed_ms: observed,
-        queued_ms: time,
-        attempts: 0,
-        deferred_for_pending_buy: pending_entry,
-    });
-    true
-}
-
-/// Records how far a position is above the size its trader's sales call for, or clears
-/// the record once it is not.
-#[allow(clippy::too_many_arguments)]
-fn write_queued_exit_gap(
-    c: &Connection,
-    pk: &str,
-    pe: &PendingExit,
-    actual: Amount,
-    ideal: Amount,
-    reason: &str,
-    time: i64,
-) -> Result<()> {
-    let gkey = format!("exit_gap:{pk}");
-    if actual > ideal {
-        db::put(
-            c,
-            &gkey,
-            &ExitGap {
-                market: pe.market_id.clone(),
-                leader: pe.fill.wallet.clone(),
-                dir: pe.fill.dir,
-                actual_qty: actual,
-                ideal_qty: ideal,
-                gap_qty: actual.minus(ideal)?,
-                target_before: pe.target_before,
-                target_after: pe.target_after,
-                reason: reason.to_owned(),
-                fill_id: pe.fill.id.clone(),
-                time,
-            },
-        )?;
-    } else {
-        c.execute("DELETE FROM kv WHERE key=?", [gkey])?;
-    }
-    Ok(())
-}
-
-pub fn load_pending_exits(c: &Connection) -> Result<Vec<PendingExit>> {
-    Ok(db::get::<Vec<PendingExit>>(c, PENDING_EXITS_KEY)?.unwrap_or_default())
-}
-
-fn save_pending_exits(c: &Connection, list: &[PendingExit]) -> Result<()> {
-    if list.is_empty() {
-        c.prepare_cached("DELETE FROM kv WHERE key=?")?
-            .execute([PENDING_EXITS_KEY])?;
-    } else {
-        db::put(c, PENDING_EXITS_KEY, list)?;
     }
     Ok(())
 }
@@ -1019,6 +908,55 @@ pub struct Observation<'a> {
     pub now: i64,
     pub history: bool,
 }
+/// Why a fill is not traded on although it is new.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Hold<'a> {
+    pub why: Option<&'a str>,
+    /// Only sources that are read again every few seconds are behind (see [`brief`]). A sale
+    /// of a trader we follow then waits for them instead of being given up.
+    pub brief: bool,
+}
+impl<'a> From<Option<&'a str>> for Hold<'a> {
+    fn from(why: Option<&'a str>) -> Self {
+        Self { why, brief: false }
+    }
+}
+const REST_BEHIND: &str = "REST对账过期";
+const RPC_FAILED: &str = "RPC节点异常";
+/// What is wrong with the sources that a real-time fill of `wallet` is checked against.
+/// Empty when it can be traded on.
+pub(crate) fn source_faults(
+    c: &Connection,
+    cfg: &Config,
+    market: &str,
+    wallet: &str,
+    time: i64,
+) -> Result<Vec<&'static str>> {
+    let current = |key: String| -> Result<bool> {
+        Ok(db::get::<i64>(c, &key)?
+            .is_some_and(|at| (-CLOCK_SKEW_MS..=cfg.reconcile_ms).contains(&(time - at))))
+    };
+    let mut faults = Vec::new();
+    if !current(format!("verified:{market}:{wallet}"))? {
+        faults.push("目标持仓待核验");
+    }
+    if !current(format!("cursor:marketId:{market}"))? {
+        faults.push(REST_BEHIND);
+    }
+    if db::get::<bool>(c, "health:BSC RPC")? != Some(true) {
+        faults.push(RPC_FAILED);
+    }
+    if db::flag(c, "reorg")? {
+        faults.push("链重组冻结");
+    }
+    Ok(faults)
+}
+/// Whether each of `faults` passes by itself in seconds and leaves what we know of the
+/// trader's holding as it was: both are read again all the time, and one bad answer is
+/// enough to raise them.
+pub(crate) fn brief(faults: &[&str]) -> bool {
+    !faults.is_empty() && faults.iter().all(|x| [REST_BEHIND, RPC_FAILED].contains(x))
+}
 #[derive(Debug)]
 pub struct Decision {
     pub reason: &'static str,
@@ -1164,35 +1102,6 @@ impl Engine {
             .unwrap_or_else(PoisonError::into_inner)
             .contains(market_id)
     }
-    fn sync_exit_hint(&self, list: &[PendingExit]) {
-        let mut guard = self
-            .exit_hint
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        guard.count = list.len();
-        guard.markets = list.iter().map(|x| x.market_id.clone()).collect();
-        guard.dirty = false;
-        let active = !list.is_empty();
-        self.pending_exits_active.store(active, Ordering::Release);
-    }
-    pub fn has_pending_exits_for(&self, market: &str) -> bool {
-        if !self.pending_exits_active.load(Ordering::Acquire) {
-            return false;
-        }
-        let guard = self
-            .exit_hint
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        guard.dirty || guard.markets.contains(market)
-    }
-    pub fn mark_exits_dirty(&self) {
-        let mut guard = self
-            .exit_hint
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        guard.dirty = true;
-        self.pending_exits_active.store(true, Ordering::Release);
-    }
     pub fn mark_shadow_requotes_dirty(&self) {
         let mut guard = self
             .shadow_hint
@@ -1306,37 +1215,25 @@ impl Engine {
             .unwrap_or_else(PoisonError::into_inner);
         guard.dirty || guard.markets.contains(market)
     }
+    /// When the next waiting buy, re-quote record or exit is over. 0 when one of the lists
+    /// has to be read again.
     pub fn next_wait_deadline(&self) -> Option<i64> {
-        let mut earliest: Option<i64> = None;
-        if self.wait_active.load(Ordering::Acquire) {
-            let guard = self
-                .wait_hint
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let d = if guard.dirty {
+        [
+            (&self.wait_active, &self.wait_hint),
+            (&self.shadow_requote_active, &self.shadow_hint),
+            (&self.pending_exits_active, &self.exit_hint),
+        ]
+        .into_iter()
+        .filter(|(active, _)| active.load(Ordering::Acquire))
+        .filter_map(|(_, hint)| {
+            let guard = hint.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.dirty {
                 Some(0)
             } else {
                 guard.next_deadline
-            };
-            if let Some(v) = d {
-                earliest = Some(earliest.map_or(v, |e| e.min(v)));
             }
-        }
-        if self.shadow_requote_active.load(Ordering::Acquire) {
-            let guard = self
-                .shadow_hint
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let d = if guard.dirty {
-                Some(0)
-            } else {
-                guard.next_deadline
-            };
-            if let Some(v) = d {
-                earliest = Some(earliest.map_or(v, |e| e.min(v)));
-            }
-        }
-        earliest
+        })
+        .min()
     }
     pub fn wait_notify(&self) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.wait_wake)
@@ -1797,12 +1694,12 @@ impl Engine {
         self.ingest_with_note(c, o, raw, why)
     }
 
-    pub fn ingest_with_note(
+    pub fn ingest_with_note<'a>(
         &self,
         c: &Connection,
         o: Observation<'_>,
         raw: &impl Serialize,
-        history_why: Option<&str>,
+        hold: impl Into<Hold<'a>>,
     ) -> Result<Decision> {
         let start = Instant::now();
         let f = o.fill;
@@ -1810,7 +1707,7 @@ impl Engine {
             return Ok(Decision::skip("重复"));
         }
         matches::chain(c, f, o.now + self.cfg.reconcile_ms)?;
-        self.evaluate(c, o, start, history_why)
+        self.evaluate(c, o, start, hold.into())
     }
 
     /// Consume one contiguous burst of a sell order, or a single immediate buy.
@@ -1830,7 +1727,7 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn ingest_burst_reason<T: Serialize>(
+    pub fn ingest_burst_reason<'a, T: Serialize>(
         &self,
         c: &Connection,
         market: &Market,
@@ -1838,7 +1735,7 @@ impl Engine {
         rows: &[(Fill, T, i64)],
         time: i64,
         history: bool,
-        history_why: Option<&str>,
+        hold: impl Into<Hold<'a>>,
     ) -> Result<Decision> {
         let [(first, raw, observed), ..] = rows else {
             return Ok(Decision::skip("空批次"));
@@ -1855,7 +1752,7 @@ impl Engine {
                     history,
                 },
                 raw,
-                history_why,
+                hold,
             );
         }
         let start = Instant::now();
@@ -1965,7 +1862,7 @@ impl Engine {
                 history,
             },
             start,
-            history_why,
+            hold.into(),
         )
     }
     fn evaluate(
@@ -1973,7 +1870,7 @@ impl Engine {
         c: &Connection,
         o: Observation<'_>,
         start: Instant,
-        history_why: Option<&str>,
+        hold: Hold<'_>,
     ) -> Result<Decision> {
         let f = o.fill;
         #[cfg(feature = "exchange")]
@@ -1986,7 +1883,10 @@ impl Engine {
             "成交或市场 ID 无效"
         );
         let mut wait_sync: Option<BTreeMap<String, PendingWait>> = None;
-        let decision = self.decide(c, &o, history_why, &mut wait_sync)?;
+        let decision = self.decide(c, &o, hold, &mut wait_sync)?;
+        // A sale that waits for a source to catch up is followed like any other.
+        let history =
+            o.history && (!hold.brief || matches!(decision.reason, "历史补账" | "仓位未知"));
         let elapsed = start.elapsed().as_micros() as i64;
         let decision_us =
             elapsed - decision.submit_us.unwrap_or_default() - decision.fill_us.unwrap_or_default();
@@ -2000,7 +1900,7 @@ impl Engine {
                 f.time,
                 o.observed,
                 o.now,
-                o.history,
+                history,
                 decision.reason,
                 decision_us,
                 decision.submit_us,
@@ -2016,7 +1916,7 @@ impl Engine {
         }
         // B15: Pin exact orderbook snapshot used for executed trades, limit-waits, and
         // actionable misses so compact-mode pruning never erases decision evidence.
-        if !o.history
+        if !history
             && let Some(book) = o.book
             && (decision.intent.is_some()
                 || decision.reason == "等待限价回落"
@@ -2033,8 +1933,7 @@ impl Engine {
             "fill",
             o.now,
         )?;
-        if !o.history && !self.cfg.own.contains(&f.wallet) && !self.cfg.blocked.contains(&f.wallet)
-        {
+        if !history && !self.cfg.own.contains(&f.wallet) && !self.cfg.blocked.contains(&f.wallet) {
             self.emit_decision_alert(c, f, &decision, o.now, live, false)?;
         }
         if let Some(map) = wait_sync {
@@ -2091,10 +1990,13 @@ impl Engine {
         } else if trade {
             // Post-wait fills use a distinct suffix so a prior `首笔观察` alert recorded when
             // the signal entered limit-wait never collides with the eventual trade alert (P1-3).
-            let id = if post_wait {
-                format!("decision:{}:fill", f.id)
-            } else {
-                format!("decision:{}", f.id)
+            let id = match &decision.intent {
+                // A sale can take more than one order.
+                Some(hash) if post_wait && f.side == Side::Sell => {
+                    format!("decision:{}:{hash}", f.id)
+                }
+                _ if post_wait => format!("decision:{}:fill", f.id),
+                _ => format!("decision:{}", f.id),
             };
             (id, if live { "实盘意图" } else { "模拟跟单" })
         } else if missed {
@@ -2356,357 +2258,6 @@ impl Engine {
         }
         self.sync_wait_hint(&map);
         Ok(n)
-    }
-
-    /// Drains queued independent follow-sell obligations (`kv["pending_exits"]`) for `market`
-    /// once no blocking intent is pending on `market` (BUG 09). Executes at most one live exit
-    /// at a time per market (remaining wallets stay queued and drain as soon as it finishes),
-    /// or all queued paper exits sequentially inside the caller's transaction.
-    pub fn drain_pending_exits(
-        &self,
-        c: &Connection,
-        market: &Market,
-        book: Option<&Book>,
-        time: i64,
-    ) -> Result<Vec<Decision>> {
-        let mut list = load_pending_exits(c)?;
-        if list.is_empty() {
-            self.sync_exit_hint(&list);
-            return Ok(Vec::new());
-        }
-        if db::flag(c, "reconcile_only")?
-            || db::flag(c, "emergency")?
-            || db::flag(c, "reorg")?
-            || db::flag(c, &format!("lock:{}", market.id))?
-            || db::pending(c, Some(&market.id))?
-        {
-            self.sync_exit_hint(&list);
-            return Ok(Vec::new());
-        }
-        #[cfg(feature = "exchange")]
-        let live = self.exchange.is_some();
-        #[cfg(not(feature = "exchange"))]
-        let live = false;
-        let cfg = &self.cfg;
-        let mut results = Vec::new();
-        let mut modified = false;
-        loop {
-            if db::pending(c, Some(&market.id))? {
-                break;
-            }
-            let Some(pos_idx) = list.iter().position(|x| x.market_id == market.id) else {
-                break;
-            };
-            let pe = list.remove(pos_idx);
-            modified = true;
-            let portfolio = Portfolio::load(c, cfg, time)?;
-            let Some((pk, p)) = portfolio.find_open_for(&market.id, &pe.fill.wallet) else {
-                continue;
-            };
-            if p.dir != pe.fill.dir || p.qty < MIN_SHARES {
-                continue;
-            }
-            if crate::risk::wallet_rules(c)?
-                .get(&pe.fill.wallet)
-                .and_then(|r| r.follow_sell)
-                == Some(false)
-            {
-                continue;
-            }
-            let goal_key = format!("goal:{pk}:{}", pe.fill.dir);
-            let ideal_key = format!("ideal_goal:{pk}:{}", pe.fill.dir);
-            let desired_raw = db::get::<Amount>(c, &goal_key)?.unwrap_or(ZERO).min(p.qty);
-            let desired = if desired_raw < market.min_qty {
-                ZERO
-            } else {
-                desired_raw
-            };
-            let budget = p.qty.saturating_sub(desired);
-            if budget < market.min_qty {
-                continue;
-            }
-            let ideal_now = db::get::<Amount>(c, &ideal_key)?
-                .unwrap_or(desired)
-                .min(p.qty);
-            let write_gap = |c: &Connection, actual: Amount, reason: &str| -> Result<()> {
-                write_queued_exit_gap(c, &pk, &pe, actual, ideal_now, reason, time)
-            };
-            if time >= market.end
-                || market.valid_until < time
-                || db::get::<Direction>(c, &format!("winner:{}", market.id))?.is_some()
-            {
-                write_gap(c, p.qty, "排队退出时市场已关闭或结算")?;
-                db::pause(c, &pe.fill.id, "排队退出时市场已关闭，退出需人工核对")?;
-                c.prepare_cached("UPDATE decisions SET reason=? WHERE id=?")?
-                    .execute(params!["市场不符或不可交易", pe.fill.id])?;
-                c.prepare_cached("INSERT OR REPLACE INTO decision_notes VALUES(?,?)")?
-                    .execute(params![
-                        pe.fill.id,
-                        "排队退出时市场已关闭或结算，已暂停开仓等待核对"
-                    ])?;
-                continue;
-            }
-            // Live Predict+BSC order confirmation takes ~3.0–4.2s (P50 ~3.5s), which exceeds
-            // `cfg.expiry` (3s). Once a sell signal was validated fresh on arrival (`observed_ms`),
-            // allow up to `QUEUED_EXIT_TTL_MS` (20s) while waiting for the prior order + wallet
-            // share snapshot to finish, while still requiring live market, fresh book, and price floor.
-            let queued_ttl = cfg.expiry.max(QUEUED_EXIT_TTL_MS);
-            let queued_deadline = pe.queued_ms.saturating_add(queued_ttl);
-            if pe.fill.time > time + CLOCK_SKEW_MS
-                || pe.observed_ms.saturating_sub(pe.fill.time) > cfg.expiry
-                || time > queued_deadline
-            {
-                write_gap(c, p.qty, "排队退出时卖出信号已过期")?;
-                db::pause(c, &pe.fill.id, "排队退出时卖出信号过期，先核对实际仓位")?;
-                c.prepare_cached("UPDATE decisions SET reason=? WHERE id=?")?
-                    .execute(params!["卖出信号过期", pe.fill.id])?;
-                c.prepare_cached("INSERT OR REPLACE INTO decision_notes VALUES(?,?)")?
-                    .execute(params![
-                        pe.fill.id,
-                        "排队等待期间卖出信号已过期，已记录余仓差额"
-                    ])?;
-                continue;
-            }
-            let Some(fresh_book) =
-                book.filter(|b| b.time <= time + CLOCK_SKEW_MS && time - b.time <= cfg.book_age)
-            else {
-                // Keep queued until a fresh book tick arrives (up to `queued_deadline`).
-                let mut requeued = pe;
-                requeued.attempts = requeued.attempts.saturating_add(1);
-                list.insert(pos_idx, requeued);
-                break;
-            };
-            let reference = pe.fill.cash.ratio(ONE, pe.fill.qty)?;
-            let floor = reference
-                .saturating_sub(cfg.sell_slip)
-                .max(Amount(market.tick()));
-            let q = orders::quote(market, fresh_book, pe.fill.dir, Side::Sell, budget, floor)?;
-            let fee_exceeds = q.fee_in_received_asset >= q.cash;
-            if q.qty < market.min_qty || fee_exceeds {
-                write_gap(c, p.qty, "排队退出时卖出深度或底价不足")?;
-                if pe.target_after < market.leftover() {
-                    db::pause(c, &pe.fill.id, "目标已经平仓，排队退出未能成交")?;
-                }
-                let note = format!(
-                    "排队退出失败：卖出底价 {}，可卖 {} 份",
-                    price(floor),
-                    short(q.qty)
-                );
-                c.prepare_cached("UPDATE decisions SET reason=? WHERE id=?")?
-                    .execute(params!["深度、限价或起订量", pe.fill.id])?;
-                c.prepare_cached("INSERT OR REPLACE INTO decision_notes VALUES(?,?)")?
-                    .execute(params![pe.fill.id, note])?;
-                continue;
-            }
-            let seq = orders::next_attempt_seq(c, &market.id, p.seq)?;
-            let submit_book = orders::SubmitBook::capture(
-                market,
-                fresh_book,
-                pe.fill.dir,
-                Side::Sell,
-                floor,
-                q.worst,
-                time,
-            )?;
-            let mut intent = Intent::plan(&pe.fill, seq, budget, floor, reference, q);
-            intent.fee_in_cash = true;
-            intent.signal_time_ms = pe.fill.time;
-            intent.submit_book = Some(submit_book);
-            intent.exec_timing = Some(orders::ExecTiming {
-                reserved_ms: Some(time),
-                ..Default::default()
-            });
-            #[cfg(feature = "exchange")]
-            if let Some(exchange) = &self.exchange {
-                let ob = Observation {
-                    fill: &pe.fill,
-                    market,
-                    book: Some(fresh_book),
-                    observed: pe.observed_ms,
-                    now: time,
-                    history: false,
-                };
-                let mut i = intent;
-                if !exchange.reserve_queued_exit(c, cfg, &ob, &mut i, queued_deadline)? {
-                    if queued_deadline > time {
-                        // Awaiting fresh `funds:{market}` snapshot (e.g. after a peer wallet's
-                        // order just settled) or transient guard — keep queued until deadline.
-                        list.insert(pos_idx, pe);
-                        break;
-                    }
-                    write_gap(c, p.qty, "排队实盘退出保护或资金核对未通过")?;
-                    db::pause(c, &pe.fill.id, "排队实盘退出保护未通过，请复核剩余持仓")?;
-                    c.prepare_cached("UPDATE decisions SET reason=? WHERE id=?")?
-                        .execute(params!["执行钱包未就绪或签名保护不满足", pe.fill.id])?;
-                    continue;
-                }
-                write_gap(c, desired, "历史漏卖后仍有余仓差额，请人工核对")?;
-                let note = format!(
-                    "排队结束后自动恢复独立跟卖（排队 {}ms）",
-                    time.saturating_sub(pe.queued_ms)
-                );
-                c.prepare_cached("UPDATE decisions SET reason=?, intent=? WHERE id=?")?
-                    .execute(params!["SELL", i.hash, pe.fill.id])?;
-                c.prepare_cached("INSERT OR REPLACE INTO decision_notes VALUES(?,?)")?
-                    .execute(params![pe.fill.id, note])?;
-                let dec = Decision {
-                    reason: "SELL",
-                    intent: Some(i.hash),
-                    submit_us: None,
-                    fill_us: None,
-                    note: Some(note),
-                    diag: None,
-                };
-                if !cfg.own.contains(&pe.fill.wallet) && !cfg.blocked.contains(&pe.fill.wallet) {
-                    self.emit_decision_alert(c, &pe.fill, &dec, time, live, true)?;
-                }
-                results.push(dec);
-                // Live exchange now has a pending intent on `market`; remaining exits drain when it settles.
-                break;
-            }
-            let started = Instant::now();
-            if !intent.reserve(c)? {
-                write_gap(c, p.qty, "排队退出意图已被占用")?;
-                continue;
-            }
-            let submission = started.elapsed().as_micros() as i64;
-            let confirm = Instant::now();
-            let status = if intent.expected.full {
-                Status::Filled
-            } else {
-                Status::PartialCancelled
-            };
-            orders::reconcile(c, cfg, &intent.hash, status, intent.receipt(), time)?;
-            let actual_after = Portfolio::load(c, cfg, time)?
-                .find_open_for(&market.id, &pe.fill.wallet)
-                .map_or(ZERO, |(_, pos)| pos.qty);
-            let rem_after = actual_after.max(desired);
-            if status == Status::PartialCancelled && actual_after > desired {
-                write_gap(c, rem_after, "排队跟卖部分成交，存在余仓差额，请核对")?;
-                db::pause(
-                    c,
-                    &format!("partial_exit:{}", intent.hash),
-                    "排队跟卖未全部成交，已暂停开仓，请核对剩余持仓",
-                )?;
-            } else {
-                write_gap(c, rem_after, "历史漏卖后仍有余仓差额，请人工核对")?;
-            }
-            let note = format!(
-                "前笔订单结束后自动执行独立跟卖（排队 {}ms）",
-                time.saturating_sub(pe.queued_ms)
-            );
-            let fill_us = confirm.elapsed().as_micros() as i64;
-            c.prepare_cached(
-                "UPDATE decisions SET reason=?, submit_us=?, fill_us=?, intent=? WHERE id=?",
-            )?
-            .execute(params![
-                "SELL",
-                submission,
-                fill_us,
-                intent.hash,
-                pe.fill.id
-            ])?;
-            c.prepare_cached("INSERT OR REPLACE INTO decision_notes VALUES(?,?)")?
-                .execute(params![pe.fill.id, note])?;
-            let dec = Decision {
-                reason: "SELL",
-                intent: Some(intent.hash),
-                submit_us: Some(submission),
-                fill_us: Some(fill_us),
-                note: Some(note),
-                diag: None,
-            };
-            if !cfg.own.contains(&pe.fill.wallet) && !cfg.blocked.contains(&pe.fill.wallet) {
-                self.emit_decision_alert(c, &pe.fill, &dec, time, live, true)?;
-            }
-            results.push(dec);
-        }
-        if modified {
-            save_pending_exits(c, &list)?;
-        }
-        self.sync_exit_hint(&list);
-        Ok(results)
-    }
-
-    /// Whether any follow-sell waits in the exit queue, or the queue has to be read again.
-    pub fn has_pending_exits(&self) -> bool {
-        self.pending_exits_active.load(Ordering::Acquire)
-    }
-
-    /// Gives up on every queued exit whose time is over, whichever market it is for.
-    ///
-    /// [`Self::drain_pending_exits`] does this for the market it is called for, and it is
-    /// called when that market's book moves or one of its orders ends. An exit whose
-    /// market has closed, or one left over by a restart, gets neither. It would stay in
-    /// the queue for good: never reported as missed, and its trader could not be deleted.
-    /// An exit that waits behind an order is left alone, because the end of that order
-    /// drains it.
-    pub fn expire_pending_exits(&self, c: &Connection, time: i64) -> Result<usize> {
-        let cfg = &self.cfg;
-        let list = load_pending_exits(c)?;
-        let limit = cfg.expiry.max(QUEUED_EXIT_TTL_MS);
-        let mut kept = Vec::with_capacity(list.len());
-        let mut state = None;
-        let mut expired = 0;
-        for pe in list {
-            if time <= pe.queued_ms.saturating_add(limit) || db::pending(c, Some(&pe.market_id))? {
-                kept.push(pe);
-                continue;
-            }
-            expired += 1;
-            let (portfolio, rules) = match &state {
-                Some(loaded) => loaded,
-                None => state.insert((
-                    Portfolio::load(c, cfg, time)?,
-                    crate::risk::wallet_rules(c)?,
-                )),
-            };
-            // Nothing is left to protect once the position is closed or settled.
-            let Some((pk, p)) = portfolio.find_open_for(&pe.market_id, &pe.fill.wallet) else {
-                continue;
-            };
-            if p.dir != pe.fill.dir
-                || rules.get(&pe.fill.wallet).and_then(|r| r.follow_sell) == Some(false)
-            {
-                continue;
-            }
-            // The size the sale called for, as the drain works it out.
-            // A market record that cannot be read leaves the smallest size unknown, and
-            // the exit is then reported rather than dropped.
-            let min_qty = db::get::<Market>(c, &format!("market_meta:{}", pe.market_id))
-                .ok()
-                .flatten()
-                .map(|m| m.min_qty);
-            let goal = db::get::<Amount>(c, &format!("goal:{pk}:{}", pe.fill.dir))?
-                .unwrap_or(ZERO)
-                .min(p.qty);
-            let desired = if min_qty.is_some_and(|least| goal < least) {
-                ZERO
-            } else {
-                goal
-            };
-            let unsold = p.qty.saturating_sub(desired);
-            if unsold == ZERO || min_qty.is_some_and(|least| unsold < least) {
-                continue;
-            }
-            let ideal = db::get::<Amount>(c, &format!("ideal_goal:{pk}:{}", pe.fill.dir))?
-                .unwrap_or(desired)
-                .min(p.qty);
-            write_queued_exit_gap(c, &pk, &pe, p.qty, ideal, "排队退出时卖出信号已过期", time)?;
-            db::pause(c, &pe.fill.id, "排队退出时卖出信号过期，先核对实际仓位")?;
-            c.prepare_cached("UPDATE decisions SET reason=? WHERE id=?")?
-                .execute(params!["卖出信号过期", pe.fill.id])?;
-            c.prepare_cached("INSERT OR REPLACE INTO decision_notes VALUES(?,?)")?
-                .execute(params![
-                    pe.fill.id,
-                    "排队的跟卖到期仍未能执行，已记录余仓差额"
-                ])?;
-        }
-        if expired > 0 {
-            save_pending_exits(c, &kept)?;
-        }
-        self.sync_exit_hint(&kept);
-        Ok(expired)
     }
 
     /// Automatically syncs fresh `TargetNetPosition` buys that were blocked solely because our
@@ -3496,6 +3047,16 @@ impl Engine {
                         .with_diag(base_diag("OTHER_WALLET_OCCUPIED", "本市场已有其他钱包持仓")),
                 ));
             }
+        }
+        // One order at a time in a live market, and an exit goes before a buy.
+        if self.has_pending_exits_for(&m.id) && exits::come_first(c, m)? {
+            return Ok(BuyAttempt::Done(
+                Decision::skip_note(
+                    "旧仓未确认平仓",
+                    "这一场还有跟卖在排队，卖完再开仓".to_owned(),
+                )
+                .with_diag(base_diag("EXIT_WAITING", "这一场还有跟卖在排队")),
+            ));
         }
         let mut same_order_partial = false;
         let (pos_seq, is_add) = if let Some((pk, p)) = &own_pos {
@@ -4949,7 +4510,7 @@ impl Engine {
         &self,
         c: &Connection,
         o: &Observation<'_>,
-        history_why: Option<&str>,
+        hold: Hold<'_>,
         wait_sync: &mut Option<BTreeMap<String, PendingWait>>,
     ) -> Result<Decision> {
         let cfg = &self.cfg;
@@ -5096,12 +4657,18 @@ impl Engine {
         // concrete, auditable `ExitGap` without auto-submitting unauthorized catch-up sells.
         let pk_ref = held_pk.as_deref().unwrap_or(m.id.as_str());
         let held_qty = held.map_or(ZERO, |p| p.qty);
+        let left = target.get(f.dir);
+        let limits = Limits::of(m);
+        // Without the trader's holding before the sale its share cannot be worked out.
+        let follow_sell = !buy && follows && !sell_disabled;
+        let known = !target_missing && before > ZERO;
+        let history = o.history && !(hold.brief && follow_sell && known);
         // P0-4B: On a clean brand-new round starting from `T == 0` for a followed wallet already
         // in `TargetNetPosition`, initialize `NetTrackState` (`waiting_new_round = false`) before
         // early skips (passive maker, below threshold, stale book, pause) so a skipped first fill
         // never falsely locks the 2nd fill of the same clean round into `waiting_new_round`.
         if f.side == Side::Buy
-            && !o.history
+            && !history
             && listed
             && before < m.leftover()
             && target.get(f.dir) >= m.leftover()
@@ -5149,26 +4716,44 @@ impl Engine {
                 crate::net_pos::clear_order_trackers(c, &m.id, &f.wallet, f.dir)?;
             }
         }
-        let sell_ideal =
-            if f.side == Side::Sell && follows && !sell_disabled && held_qty >= MIN_SHARES {
-                let ideal_key = format!("ideal_goal:{pk_ref}:{}", f.dir);
-                let prev_ideal = db::get::<Amount>(c, &ideal_key)?
-                    .unwrap_or(held_qty)
-                    .min(held_qty);
-                let left = target.get(f.dir);
-                let next_ideal = if before == ZERO {
-                    prev_ideal
-                } else if left < m.leftover() {
-                    ZERO
-                } else {
-                    let raw = prev_ideal.ratio(left, before)?;
-                    if raw < m.min_qty { ZERO } else { raw }
-                };
-                db::put(c, &ideal_key, &next_ideal)?;
-                Some(next_ideal)
-            } else {
-                None
+        let goal_key = format!("goal:{pk_ref}:{}", f.dir);
+        let ideal_key = format!("ideal_goal:{pk_ref}:{}", f.dir);
+        let ours_now = |c: &Connection| -> Result<(Amount, Amount)> {
+            let held = |key: &str| -> Result<Amount> {
+                Ok(db::get::<Amount>(c, key)?.unwrap_or(held_qty).min(held_qty))
             };
+            Ok((held(&goal_key)?, held(&ideal_key)?))
+        };
+        // What we do with a sale that arrives in time: sell our share of it, together with
+        // what an exit of this side that still waits has to sell.
+        let mut waiting = Vec::new();
+        let exit = if follow_sell && known && !history {
+            waiting = load_pending_exits(c)?;
+            let now = ours_now(c)?;
+            let ours = Ours {
+                held: held_qty,
+                goal: now.0,
+                ideal: now.1,
+            };
+            let mut pe =
+                PendingExit::following(&waiting, f, (before, left), ours, o.observed, time);
+            pe.deferred_for_pending_buy |= pending_entry;
+            pe.sources |= o.history;
+            let keep = pe.keep(now, held_qty, before, limits)?;
+            Some((pe, keep))
+        } else {
+            None
+        };
+        let sell_ideal = if follow_sell && held_qty >= MIN_SHARES {
+            let ideal = match &exit {
+                Some((_, (_, ideal))) => *ideal,
+                None => limits.follow(ours_now(c)?.1, left, before)?,
+            };
+            db::put(c, &ideal_key, &ideal)?;
+            Some(ideal)
+        } else {
+            None
+        };
         let save_exit_gap = |c: &Connection, actual: Amount, reason: &str| -> Result<()> {
             if let Some(ideal) = sell_ideal {
                 let gap_key = format!("exit_gap:{pk_ref}");
@@ -5216,8 +4801,8 @@ impl Engine {
             }
             Ok(())
         };
-        if o.history {
-            let cause = history_why.unwrap_or("历史补账");
+        if history {
+            let cause = hold.why.unwrap_or("历史补账");
             let role = if listed { "跟单中" } else { "仅观察" };
             let flow = match (f.side, f.taker) {
                 (Side::Buy, true) => "主动买",
@@ -5302,7 +4887,8 @@ impl Engine {
             || f.time >= m.end
             || time < open_from
             || time >= m.end
-            || m.valid_until < time
+            // The terms are read again every few seconds. An exit waits for that.
+            || (m.valid_until < time && exit.is_none())
             || db::get::<Direction>(c, &format!("winner:{}", m.id))?.is_some()
         {
             if follows && f.side == Side::Sell {
@@ -5373,85 +4959,27 @@ impl Engine {
         if hard_freeze || has_pending {
             // A01 + A02 + A11 + BUG 09: Queue follow-sell obligations blocked solely by an in-flight
             // order on `m.id` (whether another wallet's intent, this same wallet's earlier SELL, OR
-            // this same wallet's in-flight BUY!). Check queue capacity BEFORE mutating `goal` so
+            // this same wallet's in-flight BUY!). `goal` is only touched once there is room, so
             // saturation always fails closed (`exit_gap` + `pause` + alert + `"冻结"`).
             if !hard_freeze
                 && has_pending
-                && follows
-                && f.side == Side::Sell
-                && !sell_disabled
-                && !target_missing
-                && before > ZERO
-                && (pending_entry || held_qty >= MIN_SHARES)
+                && let Some((pe, (goal, _))) = exit
             {
-                let left = target.get(f.dir);
-                let mut exits = load_pending_exits(c)?;
-                let existing_idx = exits.iter().position(|x| {
-                    x.market_id == m.id && x.fill.wallet == f.wallet && x.fill.dir == f.dir
-                });
-                if existing_idx.is_none() && exits.len() >= MAX_PENDING_EXITS {
-                    // A11: Queue saturated — fail closed without mutating `goal`.
-                    record_in_flight_buy_sell(c)?;
-                    save_exit_gap(c, held_qty, "退出排队队列已满，需人工核对")?;
-                    let msg = format!(
-                        "市场 {} 退出排队队列已满（上限 {}），已暂停新开仓，请立即核对并手动退出",
-                        m.id, MAX_PENDING_EXITS
-                    );
-                    db::pause(c, &f.id, &msg)?;
-                    db::emit(
-                        c,
-                        &format!("exit_queue_full:{}", f.id),
-                        "退出队列已满",
-                        time,
-                        &msg,
-                    )?;
-                    return Ok(Decision::skip_note("冻结", msg));
+                // A01: Target sold/cleared while our BUY is still in flight. Persist the
+                // in-flight sell marker so `orders::reconcile` scales `goal` if the BUY fills;
+                // the deferred exit then closes it immediately.
+                record_in_flight_buy_sell(c)?;
+                let wait = ExitWait::Order;
+                if let Some(queued) =
+                    self.wait_to_sell(c, &mut waiting, pe, wait, String::new(), time)?
+                {
+                    if held_qty >= MIN_SHARES {
+                        db::put(c, &goal_key, &goal)?;
+                    }
+                    return Ok(queued);
                 }
-                if pending_entry {
-                    // A01: Target sold/cleared while our BUY is still in flight. Persist the
-                    // in-flight sell marker so `orders::reconcile` scales `goal` if the BUY fills,
-                    // AND queue a deferred PendingExit so `drain_pending_exits` closes it immediately.
-                    record_in_flight_buy_sell(c)?;
-                }
-                if held_qty >= MIN_SHARES {
-                    let goal_key = format!("goal:{pk_ref}:{}", f.dir);
-                    let old_goal = db::get::<Amount>(c, &goal_key)?
-                        .unwrap_or(held_qty)
-                        .min(held_qty);
-                    let desired = if left < m.leftover() {
-                        ZERO
-                    } else {
-                        let raw = old_goal.ratio(left, before)?;
-                        if raw < m.min_qty { ZERO } else { raw }
-                    };
-                    db::put(c, &goal_key, &desired)?;
-                }
-                // Room was checked above, before the goal was touched.
-                let queued = queue_exit(
-                    &mut exits,
-                    f,
-                    &m.id,
-                    before,
-                    left,
-                    o.observed,
-                    time,
-                    pending_entry,
-                );
-                debug_assert!(queued);
-                save_pending_exits(c, &exits)?;
-                self.sync_exit_hint(&exits);
-                let note = if pending_entry {
-                    format!(
-                        "本钱包买单在途期间目标已减仓/清仓（目标剩余 {} 份），已登记在途卖出并排入退出队列，待买单落账后立即自动平仓",
-                        short(left)
-                    )
-                } else {
-                    format!(
-                        "同市场订单在途，已排入跟卖退出队列（目标剩余 {} 份，待前笔结束后立即执行）",
-                        short(left)
-                    )
-                };
-                return Ok(Decision::skip_note("等待退出排队", note));
+                save_exit_gap(c, held_qty, "退出排队队列已满，需人工核对")?;
+                return self.no_room_to_wait(c, f, wait, time);
             }
             if !hard_freeze && has_pending && buy {
                 let risk_pending = Risk::load(c, cfg)?;
@@ -5769,7 +5297,7 @@ impl Engine {
         };
         // Never assume a target cleared its position when we have zero prior target ledger
         // data for this side: freeze & pause for on-chain reconciliation instead.
-        if target_missing || before == ZERO {
+        let Some((mut pe, (goal, ideal))) = exit else {
             save_exit_gap(c, held_qty, "目标持仓数据缺失")?;
             db::lock(c, &m.id, "目标持仓数据缺失，暂停自动退出，请先对账")?;
             db::pause(
@@ -5781,149 +5309,87 @@ impl Engine {
                 ),
             )?;
             return Ok(Decision::skip("仓位未知"));
-        }
+        };
         if f.time > time + CLOCK_SKEW_MS || time - f.time > cfg.expiry {
             save_exit_gap(c, held_qty, "卖出信号过期")?;
             db::pause(c, &f.id, "卖出信号过期，先核对实际仓位")?;
             return Ok(Decision::skip("卖出信号过期"));
         }
-        let reference = f.cash.ratio(ONE, f.qty)?;
-        let floor = reference
-            .saturating_sub(cfg.sell_slip)
-            .max(Amount(m.tick()));
         // Track the desired remaining size even when one individual reduction is below the venue minimum.
-        let goal_key = format!("goal:{pk_ref}:{}", f.dir);
-        let old_goal = db::get::<Amount>(c, &goal_key)?.unwrap_or(p.qty).min(p.qty);
-        let left = target.get(f.dir);
-        let desired = if left < m.leftover() {
-            ZERO
-        } else {
-            old_goal.ratio(left, before)?
+        db::put(c, &goal_key, &goal)?;
+        let open = Open {
+            pk: pk_ref.to_owned(),
+            held: p.qty,
+            seq: p.seq,
+            keep: goal,
+            ideal,
         };
-        // A rest under the size minimum could never be sold later. Sell it now.
-        let desired = if desired < m.min_qty { ZERO } else { desired };
-        db::put(c, &goal_key, &desired)?;
-        let pos_seq = p.seq;
-        let budget = p.qty.minus(desired)?;
-        let limit = floor;
-        let vwap = reference;
-        let sell_desired = Some(desired);
-
-        let Some(book) = o
-            .book
-            .filter(|b| b.time <= time + CLOCK_SKEW_MS && time - b.time <= cfg.book_age)
-        else {
-            save_exit_gap(c, held_qty, "退出时盘口过期")?;
-            db::pause(c, &f.id, "退出时盘口过期，请核对持仓")?;
-            return Ok(Decision::skip("盘口过期"));
-        };
-        let q = orders::quote(m, book, f.dir, f.side, budget, limit)?;
-        let fee_exceeds = q.fee_in_received_asset >= q.cash;
-        // A sell only has to reach the size minimum, so a position that has lost most of its value can still be closed.
-        if q.qty < m.min_qty || fee_exceeds {
+        let unsold = open.unsold();
+        if unsold < limits.least {
+            self.drop_waiting(c, &mut waiting, f, time)?;
             save_exit_gap(c, held_qty, "卖出深度或底价不足")?;
-            if target.get(f.dir) < m.leftover() {
+            if limits.gone(left) {
                 db::pause(c, &f.id, "目标已经平仓，本策略未能退出")?;
             }
-            let note = format!("卖出底价 {}，可卖 {} 份", price(limit), short(q.qty));
+            let note = format!("要卖 {} 份，不到最小下单量", short(unsold));
             return Ok(Decision::skip_note("深度、限价或起订量", note));
         }
-        // Allocate a strictly monotonic per-market attempt number (R01) so a zero-fill
-        // cancelled/failed order can never block the next independent exit or entry signal.
-        let seq = orders::next_attempt_seq(c, &m.id, pos_seq)?;
-        let submit_book =
-            orders::SubmitBook::capture(m, book, f.dir, f.side, limit, q.worst, time)?;
-        let mut intent = Intent::plan(f, seq, budget, limit, vwap, q);
-        intent.fee_in_cash = true;
-        intent.signal_time_ms = f.time;
-        intent.submit_book = Some(submit_book);
-        intent.exec_timing = Some(orders::ExecTiming {
-            reserved_ms: Some(time),
-            ..Default::default()
-        });
-        #[cfg(feature = "exchange")]
-        if let Some(exchange) = &self.exchange {
-            let mut i = intent;
-            if !exchange.reserve(c, cfg, o, &mut i)? {
-                // Most often the wallet check on file is older than our own fill and does
-                // not show the shares yet, or the wallet link is down for a moment. The
-                // queue tries again on every book update and wallet check, for as long as
-                // a queued exit may wait, and only then gives up with a gap and a pause.
-                let left = target.get(f.dir);
-                let mut exits = load_pending_exits(c)?;
-                if queue_exit(&mut exits, f, &m.id, before, left, o.observed, time, false) {
-                    save_pending_exits(c, &exits)?;
-                    self.sync_exit_hint(&exits);
-                    exchange.recheck_wallet();
-                    let note = format!(
-                        "执行钱包核对还没跟上或下单保护暂未通过，已排入跟卖退出队列，{} 秒内自动重试（目标剩余 {} 份）",
-                        cfg.expiry.max(QUEUED_EXIT_TTL_MS) / 1000,
-                        short(left)
-                    );
-                    return Ok(Decision::skip_note("等待退出排队", note));
+        match self.sell_now(c, &pe, &open, m, o.book, time, false)? {
+            Sale::Order {
+                hash,
+                submit_us,
+                fill_us,
+                rest,
+            } => {
+                let note = if rest == ZERO {
+                    self.drop_waiting(c, &mut waiting, f, time)?;
+                    None
+                } else {
+                    // The book took a part. The rest goes on waiting for better bids.
+                    let wait = ExitWait::Depth;
+                    pe.rest = true;
+                    if self
+                        .wait_to_sell(c, &mut waiting, pe, wait, String::new(), time)?
+                        .is_some()
+                    {
+                        Some(exits::rest_note(cfg))
+                    } else {
+                        save_exit_gap(c, goal.plus(rest)?, "退出排队队列已满，需人工核对")?;
+                        let full = self.no_room_to_wait(c, f, wait, time)?;
+                        full.note.map(|note| format!("先卖了一部分。{note}"))
+                    }
+                };
+                Ok(Decision {
+                    reason: "SELL",
+                    intent: Some(hash),
+                    submit_us,
+                    fill_us,
+                    note,
+                    diag: None,
+                })
+            }
+            Sale::Wait(wait, detail) => {
+                match self.wait_to_sell(c, &mut waiting, pe, wait, detail, time)? {
+                    Some(queued) => {
+                        #[cfg(feature = "exchange")]
+                        if wait == ExitWait::Wallet
+                            && let Some(exchange) = &self.exchange
+                        {
+                            exchange.recheck_wallet();
+                        }
+                        Ok(queued)
+                    }
+                    None => {
+                        save_exit_gap(c, held_qty, "退出排队队列已满，需人工核对")?;
+                        self.no_room_to_wait(c, f, wait, time)
+                    }
                 }
-                save_exit_gap(c, held_qty, "实盘退出保护或资金核对未通过")?;
-                db::pause(c, &f.id, "实盘退出保护或资金核对未通过，请复核剩余持仓")?;
-                return Ok(Decision::skip("执行钱包未就绪或签名保护不满足"));
             }
-            if let Some(des) = sell_desired {
-                save_exit_gap(c, des, "历史漏卖后仍有余仓差额，请人工核对")?;
-            }
-            return Ok(Decision {
-                reason: "SELL",
-                intent: Some(i.hash),
-                submit_us: None,
-                fill_us: None,
-                note: None,
-                diag: None,
-            });
-        }
-        let started = Instant::now();
-        if !intent.reserve(c)? {
-            save_exit_gap(c, held_qty, "意图已被占用")?;
-            return Ok(Decision::skip("意图已被占用"));
-        }
-        let submission = started.elapsed().as_micros() as i64;
-        let confirm = Instant::now();
-        let status = if intent.expected.full {
-            Status::Filled
-        } else {
-            Status::PartialCancelled
-        };
-        orders::reconcile(c, cfg, &intent.hash, status, intent.receipt(), time)?;
-        if let Some(des) = sell_desired {
-            let actual_after = Portfolio::load(c, cfg, time)?
-                .find_open_for(&m.id, &f.wallet)
-                .map_or(ZERO, |(_, p)| p.qty);
-            if let Some(mut st) = crate::net_pos::NetTrackState::load(c, &m.id, &f.wallet, f.dir)? {
-                st.last_our_qty = actual_after;
-                st.deviation_bps =
-                    crate::net_pos::compute_deviation_bps(actual_after, st.last_desired_qty);
-                st.price_improved_overbuy =
-                    actual_after > st.last_desired_qty && st.last_desired_qty > ZERO;
-                st.last_updated_ms = time;
-                st.save(c)?;
-            }
-            let rem_after = actual_after.max(des);
-            if status == Status::PartialCancelled && actual_after > des {
-                save_exit_gap(c, rem_after, "跟卖部分成交未完全平仓，存在余仓差额，请核对")?;
-                db::pause(
-                    c,
-                    &format!("partial_exit:{}", intent.hash),
-                    "退出没有全部成交，已暂停开仓，请核对剩余持仓",
-                )?;
-            } else {
-                save_exit_gap(c, rem_after, "历史漏卖后仍有余仓差额，请人工核对")?;
+            Sale::Taken => {
+                save_exit_gap(c, held_qty, "意图已被占用")?;
+                Ok(Decision::skip("意图已被占用"))
             }
         }
-        Ok(Decision {
-            reason: "SELL",
-            intent: Some(intent.hash),
-            submit_us: Some(submission),
-            fill_us: Some(confirm.elapsed().as_micros() as i64),
-            note: None,
-            diag: None,
-        })
     }
 }
 

@@ -324,6 +324,11 @@ impl Venue {
     pub fn local(signer: Signer, base: Url) -> Result<Self> {
         Self::build(signer, base, "offline-only")
     }
+    /// When requests go out again after the venue has asked for a pause. In the past when
+    /// they do already.
+    pub fn wait_until(&self) -> i64 {
+        self.wait_until.load(Ordering::Acquire)
+    }
     /// What a 429 does to the next request.
     #[cfg(test)]
     pub fn back_off_until(&self, time: i64) {
@@ -339,7 +344,7 @@ impl Venue {
         data: Option<Value>,
         token: Option<&str>,
     ) -> Result<Value> {
-        if now() < self.wait_until.load(Ordering::Acquire) {
+        if now() < self.wait_until() {
             return Err(NotSent::local("交易接口退避中").into());
         }
         let root = match protocol {

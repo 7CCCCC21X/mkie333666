@@ -1008,6 +1008,18 @@ impl Network {
                 self.engine.mark_waits_dirty();
                 sleep(Duration::from_millis(100)).await;
             }
+            if self.engine.has_pending_exits() {
+                let engine = Arc::clone(&self.engine);
+                if let Err(e) = self
+                    .db
+                    .urgent(move |c| engine.expire_pending_exits(c, now()))
+                    .await
+                {
+                    eprintln!("排队跟卖到期清理失败：{e:#}");
+                    self.engine.mark_exits_dirty();
+                    sleep(Duration::from_secs(1)).await;
+                }
+            }
         }
     }
     async fn read_loop(&self) -> Result<()> {

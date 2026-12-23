@@ -561,18 +561,6 @@ impl Exchange {
                     self.try_drain_in_flight_buys(net, id).await;
                 }
             }
-            // An exit still queued past its time is given up here, whatever its market:
-            // the drains above only reach markets that are still open.
-            if net.engine.has_pending_exits() {
-                let engine = std::sync::Arc::clone(&net.engine);
-                if let Err(e) = net
-                    .db
-                    .urgent(move |c| engine.expire_pending_exits(c, now()))
-                    .await
-                {
-                    eprintln!("排队跟卖到期清理失败：{e:#}");
-                }
-            }
             let wait = Duration::from_millis(net.cfg.review_ms.min(3000));
             tokio::select! {_=self.recheck.notified()=>{},_=sleep(wait)=>{}}
         }

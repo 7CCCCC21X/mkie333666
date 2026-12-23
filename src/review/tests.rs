@@ -1809,3 +1809,94 @@ fn per_wallet_copied_pnl_winrate_roi_across_surfaces() -> Result<()> {
     assert!(w_silent["my_perf"].is_null(), "{}", w_silent["my_perf"]);
     Ok(())
 }
+
+/// A follow-sell that could not go out at once is one sale, however many orders were made
+/// for it. The list of missed sales has it only if the shares stayed with us.
+#[test]
+fn a_sale_that_was_tried_again_is_missed_once_or_not_at_all() -> Result<()> {
+    let (c, cfg, _) = ledger()?;
+    let sold = (Side::Sell, Direction::U);
+    let end = |id: &str, reason: &str, intent: Option<&str>| {
+        c.execute(
+            "UPDATE decisions SET side='SELL',reason=?,intent=? WHERE id=?",
+            params![reason, intent, id],
+        )
+    };
+    // The first order of the sale never left for the venue. A second one sold the shares.
+    market(&c, "8801", 60_000)?;
+    order(
+        &c,
+        "8801",
+        1,
+        LEADER,
+        sold,
+        "CANCELLED",
+        ("0", "0", "0"),
+        T - 90_000,
+    )?;
+    order(
+        &c,
+        "8801",
+        2,
+        LEADER,
+        sold,
+        "FILLED",
+        ("5", "10", "0"),
+        T - 89_000,
+    )?;
+    end("fill:8801:1", "SELL", Some("hash:8801:2"))?;
+    // Here none left in 20 seconds.
+    market(&c, "8802", 60_000)?;
+    order(
+        &c,
+        "8802",
+        1,
+        LEADER,
+        sold,
+        "CANCELLED",
+        ("0", "0", "0"),
+        T - 90_000,
+    )?;
+    end("fill:8802:1", "卖出信号过期", None)?;
+    // This one was sent, and the venue killed it. It is not tried again.
+    market(&c, "8803", 60_000)?;
+    order(
+        &c,
+        "8803",
+        1,
+        LEADER,
+        sold,
+        "CANCELLED",
+        ("0", "0", "0"),
+        T - 90_000,
+    )?;
+    end("fill:8803:1", "SELL", Some("hash:8803:1"))?;
+    // One became part of a later sale, and one was no longer due.
+    market(&c, "8804", 60_000)?;
+    for (n, reason) in [(1, "已并入后一笔跟卖"), (2, "目标已买回")] {
+        order(
+            &c,
+            "8804",
+            n,
+            LEADER,
+            sold,
+            "CANCELLED",
+            ("0", "0", "0"),
+            T - 90_000,
+        )?;
+        end(&format!("fill:8804:{n}"), reason, None)?;
+    }
+
+    let (from, to) = (T - 3_600_000, T);
+    let (metas, freezes) = (load_metas(&c)?, HashMap::new());
+    let mut missed: Vec<_> = missed_sells(&c, &cfg, beijing_day(T), from, to, &metas, &freezes)?
+        .into_iter()
+        .map(|x| (x.market, x.reason))
+        .collect();
+    missed.sort();
+    let given_up = "没跟卖：信号太旧，或排队 20 秒还卖不了，已暂停开仓，请核对持仓";
+    assert_eq!(missed.len(), 2, "{missed:?}");
+    assert_eq!(missed[0], ("8802".to_owned(), given_up.to_owned()));
+    assert_eq!(missed[1].0, "8803");
+    Ok(())
+}

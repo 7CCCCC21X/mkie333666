@@ -820,6 +820,8 @@ fn is_routine_sell_skip(reason: &str) -> bool {
             | "历史补账"
             | "微额卖出累计"
             | "等待合并"
+            | "已并入后一笔跟卖"
+            | "目标已买回"
     )
 }
 /// Maps market id -> latest freeze reason recorded in `alerts` during `[from, to)`.
@@ -919,8 +921,10 @@ fn missed_side(
     type Key = (String, String, String, &'static str, String);
     let mut grouped: HashMap<Key, Missed> = HashMap::new();
     // 1. Intents that were reserved/sent but ended cancelled or failed with zero fill.
+    // A sale whose order never went out is tried again: its decision then has another
+    // order, or a reason of its own, which part 2 lists.
     let mut q = c.prepare_cached(
-        "SELECT i.status,i.data,d.decided_ms,d.observed_ms
+        "SELECT i.status,i.data,d.decided_ms,d.observed_ms,d.id IS NOT NULL AND d.intent IS NOT i.hash
          FROM intents i LEFT JOIN decisions d ON d.id=i.source
          WHERE i.status IN ('CANCELLED','FAILED') ORDER BY i.rowid",
     )?;
@@ -930,7 +934,8 @@ fn missed_side(
         let Ok(i) = serde_json::from_str::<Intent>(r.get_ref(1)?.as_str()?) else {
             continue;
         };
-        if i.side != want || i.filled.qty > ZERO {
+        let went_on = want == Side::Sell && r.get::<_, bool>(4)?;
+        if i.side != want || i.filled.qty > ZERO || went_on {
             continue;
         }
         let at: Option<i64> = r.get::<_, Option<i64>>(2)?.or(r.get(3)?);

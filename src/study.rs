@@ -3,7 +3,7 @@
 use crate::{
     config::{Config, Watchlist},
     db,
-    engine::Engine,
+    engine::{Engine, ExitWait, load_pending_exits},
     net::chain::recorded,
     orders::{self, Intent, Portfolio},
     protocol::{Book, Direction, Fill, Log, Market},
@@ -156,6 +156,66 @@ fn terms_at(c: &Connection, market: &Market, t: i64) -> Result<Option<Market>> {
     m.valid_until = valid_until;
     Ok(Some(m))
 }
+/// Whether the sale `signal` waits because the archive has no book for its moment. What
+/// it would have brought cannot be told then.
+fn sale_without_book(c: &Connection, signal: &Input) -> Result<bool> {
+    let Some((sale, ..)) = signal.rows.last() else {
+        return Ok(false);
+    };
+    Ok(load_pending_exits(c)?
+        .iter()
+        .any(|x| x.fill.id == sale.id && x.waiting == ExitWait::Book))
+}
+/// Until when a sale that waits now may still go out.
+fn sales_until(c: &Connection, cfg: &Config) -> Result<Option<i64>> {
+    Ok(load_pending_exits(c)?.iter().map(|x| x.deadline(cfg)).max())
+}
+/// Plays the books recorded in `(from, to]` to whatever waits in `engine`: a buy for its
+/// price, a sale for bids it can go to. Returns the orders and when they were made.
+fn play_books(
+    db: &mut Connection,
+    engine: &Engine,
+    source: &EvalSource<'_>,
+    market: &Market,
+    from: i64,
+    to: i64,
+) -> Result<Vec<(String, i64)>> {
+    let mut orders = Vec::new();
+    let mut play = |m: &Market, b: &Book, t: i64| -> Result<()> {
+        let made = db::write(db, |c| engine.on_book_update(c, m, b, t))?;
+        orders.extend(made.into_iter().filter_map(|d| Some((d.intent?, t))));
+        Ok(())
+    };
+    match source {
+        EvalSource::Archive(src) => {
+            for (seen, b) in books_between(src, &market.id, from, to)? {
+                if let Some(m) = terms_at(src, market, seen)?
+                    && m.valid_until >= seen
+                {
+                    play(&m, &b, seen)?;
+                }
+            }
+        }
+        EvalSource::Timeline(tl) => {
+            for (seen, b) in *tl {
+                if *seen > from && *seen <= to && b.time <= *seen {
+                    play(market, b, *seen)?;
+                }
+            }
+        }
+        EvalSource::Flat(_) => {}
+    }
+    Ok(orders)
+}
+/// Ends the buys and sales that have waited too long at `t`.
+fn end_waits(db: &mut Connection, engine: &Engine, t: i64) -> Result<()> {
+    db::write(db, |c| {
+        engine.expire_waits(c, t)?;
+        engine.expire_pending_exits(c, t)?;
+        Ok(())
+    })
+}
+
 struct Study<'a> {
     source: &'a Connection,
     market: &'a Market,
@@ -182,9 +242,31 @@ impl Study<'_> {
         let mut reasons: BTreeMap<&str, u64> = BTreeMap::new();
         let mut orders = Vec::new();
         let mut last = self.market.end;
+        let books = EvalSource::Archive(self.source);
+        let mut order = |db: &Connection, hash: &str, t: i64| -> Result<()> {
+            let i = Intent::by_hash(db, hash)?.context("模拟订单缺失")?;
+            fees = fees.plus(i.expected.fee)?;
+            orders.push(
+                json!({"side":i.side,"outcome":i.dir,"gross_usdt":i.filled.cash,
+              "shares":i.filled.qty,"fee_usdt_equivalent":i.expected.fee,"average":i.expected.avg,
+              "slippage":i.slippage,"impact":i.expected.impact,"decision_ms":t}),
+            );
+            Ok(())
+        };
+        let mut previous = i64::MIN;
         for signal in &self.trades {
             let t = signal.time.checked_add(delay).context("延迟时间越界")?;
             last = last.max(t);
+            if let Some(until) = sales_until(&db, &cfg)? {
+                let until = until.min(t).min(self.market.end);
+                for (hash, at) in
+                    play_books(&mut db, &engine, &books, self.market, previous, until)?
+                {
+                    order(&db, &hash, at)?;
+                }
+                end_waits(&mut db, &engine, t)?;
+            }
+            previous = t;
             if t >= self.market.end {
                 *reasons.entry("已到期").or_default() += 1;
                 continue;
@@ -204,16 +286,23 @@ impl Study<'_> {
                 engine.ingest_burst(c, &m, book.as_ref(), &signal.rows, t, false)
             })?;
             *reasons.entry(d.reason).or_default() += 1;
-            if d.reason == "盘口过期" || db::flag(&db, &format!("lock:{}", m.id))? {
+            if d.reason == "盘口过期"
+                || sale_without_book(&db, signal)?
+                || db::flag(&db, &format!("lock:{}", m.id))?
+            {
                 gaps += 1;
                 break;
             }
             if let Some(hash) = d.intent {
-                let i = Intent::by_hash(&db, &hash)?.context("模拟订单缺失")?;
-                fees = fees.plus(i.expected.fee)?;
-                orders.push(json!({"side":i.side,"outcome":i.dir,"gross_usdt":i.filled.cash,
-                  "shares":i.filled.qty,"fee_usdt_equivalent":i.expected.fee,"average":i.expected.avg,
-                  "slippage":i.slippage,"impact":i.expected.impact,"decision_ms":t}));
+                order(&db, &hash, t)?;
+            }
+        }
+        if gaps == 0
+            && let Some(until) = sales_until(&db, &cfg)?
+        {
+            let until = until.min(self.market.end);
+            for (hash, at) in play_books(&mut db, &engine, &books, self.market, previous, until)? {
+                order(&db, &hash, at)?;
             }
         }
         let status = if gaps > 0 {
@@ -743,43 +832,22 @@ fn eval_market_spec_in(
             *reasons.entry("已到期".into()).or_default() += 1;
             continue;
         }
-        // Strictly causal chronological book interleaving for `limit_wait_ms > 0`:
-        // replay only snapshots observed in `(prev_book_cursor, t]` with `book.time <= obs_ms <= t`.
-        if spec.limit_wait_ms > 0 && prev_book_cursor > i64::MIN {
-            match source {
-                EvalSource::Archive(src) => {
-                    for (obs_ms, b) in books_between(src, &market.id, prev_book_cursor, t)? {
-                        if let Some(bm) = terms_at(src, market, obs_ms)?
-                            && bm.valid_until >= obs_ms
-                        {
-                            db::write(db, |c| {
-                                let _ = engine.on_book_update(c, &bm, &b, obs_ms)?;
-                                Ok(())
-                            })?;
-                        }
-                    }
-                }
-                EvalSource::Timeline(tl) => {
-                    for (obs_ms, b) in tl {
-                        if *obs_ms > prev_book_cursor && *obs_ms <= t && b.time <= *obs_ms {
-                            db::write(db, |c| {
-                                let _ = engine.on_book_update(c, market, b, *obs_ms)?;
-                                Ok(())
-                            })?;
-                        }
-                    }
-                }
-                EvalSource::Flat(_) => {}
-            }
-            db::write(db, |c| {
-                let _ = engine.expire_waits(c, t)?;
-                Ok(())
-            })?;
+        // Strictly causal chronological book interleaving for `limit_wait_ms > 0` and for
+        // sales that wait: replay only snapshots observed in `(prev_book_cursor, t]` with
+        // `book.time <= obs_ms <= t`.
+        let sales = sales_until(db, cfg)?;
+        if prev_book_cursor > i64::MIN && (spec.limit_wait_ms > 0 || sales.is_some()) {
+            let until = match sales {
+                Some(until) if spec.limit_wait_ms == 0 => until.min(t),
+                _ => t,
+            };
+            play_books(db, engine, &source, market, prev_book_cursor, until)?;
+            end_waits(db, engine, t)?;
             collect_new_intents(db)?;
         }
         prev_book_cursor = t;
 
-        let (m, book) = match source {
+        let (m, book) = match &source {
             EvalSource::Archive(src) => {
                 let Some(m) = terms_at(src, market, t)? else {
                     *reasons.entry("缺少当时的市场参数".into()).or_default() += 1;
@@ -815,54 +883,31 @@ fn eval_market_spec_in(
             engine.ingest_burst(c, &m, book.as_ref(), &signal.rows, t, false)
         })?;
         *reasons.entry(d.reason.to_owned()).or_default() += 1;
-        if d.reason == "盘口过期" || db::flag(db, &format!("lock:{}", m.id))? {
+        if d.reason == "盘口过期"
+            || sale_without_book(db, signal)?
+            || db::flag(db, &format!("lock:{}", m.id))?
+        {
             gaps += 1;
             break;
         }
         collect_new_intents(db)?;
     }
 
-    // Drain any post-last-signal causal book updates within `limit_wait_ms` (never past `market.end`).
-    if gaps == 0 && spec.limit_wait_ms > 0 && prev_book_cursor > i64::MIN {
+    // Drain any post-last-signal causal book updates within `limit_wait_ms`, and within the
+    // time a sale may wait (never past `market.end`).
+    let sales = sales_until(db, cfg)?;
+    if gaps == 0 && prev_book_cursor > i64::MIN && (spec.limit_wait_ms > 0 || sales.is_some()) {
         let horizon = prev_book_cursor
             .saturating_add(i64::from(spec.limit_wait_ms))
+            .max(sales.unwrap_or(i64::MIN))
             .min(market.end);
-        match source {
-            EvalSource::Archive(src) => {
-                for (obs_ms, b) in books_between(src, &market.id, prev_book_cursor, horizon)? {
-                    if let Some(bm) = terms_at(src, market, obs_ms)?
-                        && bm.valid_until >= obs_ms
-                    {
-                        db::write(db, |c| {
-                            let _ = engine.on_book_update(c, &bm, &b, obs_ms)?;
-                            Ok(())
-                        })?;
-                    }
-                }
-            }
-            EvalSource::Timeline(tl) => {
-                for (obs_ms, b) in tl {
-                    if *obs_ms > prev_book_cursor && *obs_ms <= horizon && b.time <= *obs_ms {
-                        db::write(db, |c| {
-                            let _ = engine.on_book_update(c, market, b, *obs_ms)?;
-                            Ok(())
-                        })?;
-                    }
-                }
-            }
-            EvalSource::Flat(_) => {}
-        }
-        db::write(db, |c| {
-            let _ = engine.expire_waits(c, horizon.saturating_add(1))?;
-            Ok(())
-        })?;
+        play_books(db, engine, &source, market, prev_book_cursor, horizon)?;
         collect_new_intents(db)?;
     }
-    // Always expire any remaining waits at market end so waits never leak across markets.
-    db::write(db, |c| {
-        let _ = engine.expire_waits(c, market.end.saturating_add(1))?;
-        Ok(())
-    })?;
+    // Always end what still waits at market end so waits never leak across markets. A sale
+    // that never went out pauses opening, as in the running bot.
+    let over = sales_until(db, cfg)?.map_or(market.end, |t| t.max(market.end));
+    end_waits(db, engine, over.saturating_add(1))?;
 
     let mut precision_boundary_hits = 0usize;
     let mut risk_blocks = 0usize;

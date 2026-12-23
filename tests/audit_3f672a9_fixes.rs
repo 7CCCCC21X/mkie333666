@@ -7,7 +7,7 @@ use predict_cluster::{
     check,
     config::{Account, Config, Watchlist, read_json},
     db,
-    engine::{Engine, Observation},
+    engine::{Engine, Observation, QUEUED_EXIT_TTL_MS},
     matches,
     monitor::Graph,
     orders::{self, ExecTiming, Intent, Portfolio, Quote, Status},
@@ -907,7 +907,7 @@ fn bug11_12_partial_sell_exit_gap_and_no_double_streak_counting() -> Result<()> 
     assert_eq!(d1.reason, "BUY");
 
     // BUG 11: Target sells 100%, but bid depth only covers 5 shares -> partial sell MUST record
-    // `exit_gap` and pause opening!
+    // `exit_gap` and pause opening, once the rest has waited its time for better bids!
     let f2 = mk_fill(
         &m,
         &wa,
@@ -934,6 +934,12 @@ fn bug11_12_partial_sell_exit_gap_and_no_double_streak_counting() -> Result<()> 
         )
     })?;
     assert_eq!(d2.reason, "SELL");
+    assert!(!db::flag(&c, "pause")?, "the rest is still being tried");
+    let over = t0 + 2_000 + QUEUED_EXIT_TTL_MS + 1;
+    assert_eq!(
+        db::write(&mut c, |tx| engine.expire_pending_exits(tx, over))?,
+        1
+    );
     assert!(
         db::flag(&c, "pause")?,
         "partial sell with sellable leftover must pause opening"

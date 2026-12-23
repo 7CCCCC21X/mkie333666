@@ -9,7 +9,7 @@ use super::{Network, backoff, socket};
 use crate::{
     config::{Config, Watchlist, read_json},
     db,
-    engine::{Engine, Observation},
+    engine::{Engine, Observation, PendingExit},
     orders::{Intent, Portfolio},
     protocol::Market,
     risk::Risk,
@@ -220,6 +220,9 @@ struct Submission {
     /// recheck can abort BUY if the target sold or went flat while awaiting JWT/submit (A03).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     target_qty_at_reserve: Option<Amount>,
+    /// The exit a sale is for. It goes back into the queue when the order never left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exit: Option<PendingExit>,
 }
 pub(crate) struct Exchange {
     api: Venue,
@@ -250,15 +253,19 @@ impl Exchange {
         self.recheck.notify_one();
     }
 
-    pub(crate) fn reserve_queued_exit(
+    /// `reserve` for a sale that belongs to the exit `pe`. `deadline` is the end of the
+    /// exit's time when it has waited: its signal is then older than one that is followed
+    /// at once may be.
+    pub(crate) fn reserve_exit(
         &self,
         c: &Connection,
         cfg: &Config,
         ob: &Observation<'_>,
         i: &mut Intent,
-        queued_deadline: i64,
+        pe: &PendingExit,
+        deadline: Option<i64>,
     ) -> Result<bool> {
-        self.reserve_inner(c, cfg, ob, i, Some(queued_deadline))
+        self.reserve_inner(c, cfg, ob, i, Some((pe, deadline)))
     }
 
     fn reserve_inner(
@@ -267,7 +274,7 @@ impl Exchange {
         cfg: &Config,
         ob: &Observation<'_>,
         i: &mut Intent,
-        queued_exit_deadline: Option<i64>,
+        exit: Option<(&PendingExit, Option<i64>)>,
     ) -> Result<bool> {
         let market = ob.market;
         let buy = i.side == crate::protocol::Side::Buy;
@@ -456,8 +463,10 @@ impl Exchange {
         } else {
             0
         };
-        let signal_expiry = match queued_exit_deadline {
-            Some(deadline) if !plan.buy => ob.now.saturating_add(cfg.expiry).min(deadline),
+        let signal_expiry = match exit {
+            Some((_, Some(deadline))) if !plan.buy => {
+                ob.now.saturating_add(cfg.expiry).min(deadline)
+            }
             _ => ob.fill.time.saturating_add(cfg.expiry),
         };
         let expiry = signal_expiry
@@ -506,6 +515,7 @@ impl Exchange {
             requote,
             lease_id: self.lease_id.clone(),
             target_qty_at_reserve,
+            exit: exit.map(|(pe, _)| pe.clone()),
         };
         db::put(c, &format!("job:{}", i.hash), &job)?;
         self.wake.notify_one();

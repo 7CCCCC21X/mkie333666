@@ -5,7 +5,9 @@
 pub(crate) use crate::units::{clock, price, short};
 use crate::{
     config::{Config, Watchlist, daily_minute},
-    db, follow,
+    db,
+    engine::exit_limit_ms,
+    follow,
     monitor::Graph,
     net::predict::period,
     orders::{self, Intent, Portfolio},
@@ -1150,8 +1152,13 @@ pub(crate) fn explain(reason: &str, cfg: &Config) -> String {
         "目标双边持仓" => "没跟：目标同时持有涨和跌",
         "等待期间目标已减仓" => "没跟：等待限价回落期间目标已卖出减仓",
         "等待退出排队" => {
-            "已排队跟卖：当前市场有在途订单，或执行钱包核对还没跟上，条件满足后立即按目标减仓或清仓比例退出"
+            return format!(
+                "已排队跟卖：现在还卖不了，{} 秒内自动重试",
+                exit_limit_ms(cfg) / 1000
+            );
         }
+        "已并入后一笔跟卖" => "目标又卖了一次，和后一笔一起跟卖",
+        "目标已买回" => "没跟卖：排队时目标又买回来了，仓位继续跟着",
         "等待限价回落" => "等待中：盘口卖价略高或深度略少，短暂等待回落至限价内",
         "等待零成交重报" => "等待中：原单确认零成交，等待新盘口评估安全重报",
         "实盘禁止自动零成交重发" => {
@@ -1174,7 +1181,12 @@ pub(crate) fn explain(reason: &str, cfg: &Config) -> String {
         "单钱包单场累计已满" => "没跟：该钱包在这一场的累计买入已达单钱包独立上限",
         "该钱包已关闭跟卖" => "没跟卖：单钱包独立风控已关闭跟随卖出，持有至结算",
         "无对应策略仓位" => "没跟：我们没有跟这个钱包这一方向的仓位",
-        "卖出信号过期" => "没跟卖：信号太旧，已暂停开仓，请核对持仓",
+        "卖出信号过期" => {
+            return format!(
+                "没跟卖：信号太旧，或排队 {} 秒还卖不了，已暂停开仓，请核对持仓",
+                exit_limit_ms(cfg) / 1000
+            );
+        }
         "盘口过期" => "没跟：盘口数据太旧",
         "深度、限价或起订量" => "没跟：盘口深度不够、价格超过限价或不到起订量",
         "执行钱包未就绪或签名保护不满足" => "没跟：执行钱包未就绪或下单保护没通过",
@@ -2937,6 +2949,19 @@ mod tests {
             "下单金额为 0",
             "钱包连亏冷却中",
             "单钱包日亏损已满",
+            // Those a follow-sell that waited can end with.
+            "等待退出排队",
+            "已并入后一笔跟卖",
+            "目标已买回",
+            "卖出信号过期",
+            "深度、限价或起订量",
+            "市场不符或不可交易",
+            "该钱包已关闭跟卖",
+            "无对应策略仓位",
+            "意图已被占用",
+            "盘口过期",
+            "冻结",
+            "执行钱包未就绪或签名保护不满足",
         ] {
             let plain = explain(reason, &cfg);
             assert!(
@@ -2948,6 +2973,10 @@ mod tests {
         assert!(checked >= 25, "{checked}");
         assert_eq!(explain("BUY", &cfg), "跟单买入");
         assert_eq!(explain("SELL", &cfg), "跟随卖出");
+        assert_eq!(
+            explain("等待退出排队", &cfg),
+            "已排队跟卖：现在还卖不了，20 秒内自动重试"
+        );
         let mut cfg = cfg;
         cfg.cutoff = 0;
         assert_eq!(

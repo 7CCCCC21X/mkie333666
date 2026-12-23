@@ -207,6 +207,12 @@ pub fn clock(ms: i64) -> String {
     let part = full.get(11..16).map(str::to_owned);
     part.unwrap_or(full)
 }
+/// "22:31:05" in Beijing time.
+pub fn clock_seconds(ms: i64) -> String {
+    let full = bjt(ms);
+    let part = full.get(11..).map(str::to_owned);
+    part.unwrap_or(full)
+}
 /// Earliest plausible Predict activity timestamp (2020-01-01T00:00:00Z).
 pub const MIN_ACTIVITY_MS: i64 = 1_577_836_800_000;
 /// Validates an activity timestamp: plausible epoch ms and not ahead of wall clock beyond skew.

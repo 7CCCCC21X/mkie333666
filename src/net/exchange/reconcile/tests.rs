@@ -1002,6 +1002,51 @@ async fn a_buy_that_never_left_is_told_and_opening_goes_on() -> Result<()> {
     Ok(())
 }
 
+/// The venue's address takes the connection and never answers on it. No buy can have
+/// arrived, so it is over and told like any other that never left. It used to look as if
+/// the buy might have arrived: opening stopped at once, until a person came, and the order
+/// was only given up about five minutes later.
+#[tokio::test]
+async fn a_buy_whose_connection_hangs_has_not_been_sent() -> Result<()> {
+    let mut t = TestRun::init(false).await?;
+    let silent = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let base = format!("https://{}/v1/", silent.local_addr()?).parse()?;
+    let hangs = Arc::new(Exchange {
+        api: Venue::local(Signer::ephemeral(false)?, base)?,
+        wake: Notify::new(),
+        recheck: Notify::new(),
+        lease_id: None,
+        reconcile_only: false,
+    });
+    hangs.api.logged_in_until(now() + 600_000);
+    let c = db::open(&t.path)?;
+    db::put(&c, "executor", &hangs.api.signer.wallet)?;
+    t.net.engine = Arc::new(Engine::execution(&t.net.cfg, &t.net.watch, hangs.clone()));
+    let h = t.plan(amount("50"))?.context("no order")?;
+    let over = async {
+        loop {
+            let i = Intent::by_hash(&c, &h)?.unwrap();
+            if !i.status.open() || i.status == Status::Unknown && db::flag(&c, "pause")? {
+                return Ok::<_, anyhow::Error>(i);
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let i = tokio::select! {
+        r = hangs.orders(&t.net) => { r?; bail!("the order loop ended") },
+        i = tokio::time::timeout(Duration::from_secs(8), over) => i??,
+    };
+    assert_eq!((i.status, i.filled.qty), (Status::Cancelled, ZERO));
+    assert!(!orders::intent_submitted_to_venue(&i));
+    let text = told(&c, RESULT)?;
+    assert!(
+        text.len() == 1 && text[0].contains("未买上，订单未发出（交易接口无法连接），已作废\n"),
+        "{text:?}"
+    );
+    assert!(!db::flag(&c, "pause")? && told(&c, PAUSED)?.is_empty());
+    Ok(())
+}
+
 /// Several buys in a row that never left mean that none gets through. A buy that the venue
 /// took starts the row again, with or without a fill, and so does a person's resume.
 #[tokio::test]

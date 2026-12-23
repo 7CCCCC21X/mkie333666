@@ -3,6 +3,7 @@ use super::*;
 use crate::{
     config::{EXCHANGES, USDT},
     net::chain::{ANNOUNCED_RETRY_MS, Head, Patience, recorded, request_recovery},
+    net::http::Limited,
     protocol::{Direction, FILLED, TRANSFER, keccak, topic_address},
     replay::Simulation,
     units::{Amount, ONE, ZERO, beijing_day, hex_height},
@@ -3469,7 +3470,7 @@ async fn an_outage_at_startup_is_alerted() -> Result<()> {
 /// Modes: 0 current, 1 lagging (null headers, logs beyond its head), 2 HTTP 500, 3 rate
 /// limited, 4 another chain, 5 rate limited for 1 s, 6 current but its chain ID answer
 /// asks to wait 5 s, 7 rate limited for 60 s, 8 lagging and cutting log ranges short
-/// to its head without a word, as some nodes do.
+/// to its head without a word, as some nodes do, 9 rate limited for an hour.
 async fn node(mode: Arc<AtomicU64>, asked: Arc<Mutex<Vec<String>>>) -> Result<Mock> {
     Mock::start_with_headers(move |_, v| {
         let method = v["method"].as_str().unwrap_or_default().to_owned();
@@ -3480,6 +3481,7 @@ async fn node(mode: Arc<AtomicU64>, asked: Arc<Mutex<Vec<String>>>) -> Result<Mo
             (3, _) => (429, json!({})),
             (5, _) => return (429, json!({}), "Retry-After: 1\r\n"),
             (7, _) => return (429, json!({}), "Retry-After: 60\r\n"),
+            (9, _) => return (429, json!({}), "Retry-After: 3600\r\n"),
             (4, "eth_chainId") => rpc(json!("0x61")),
             (6, "eth_chainId") => return (200, rpc(json!("0x38")).1, "Retry-After: 5\r\n"),
             (_, "eth_chainId") => rpc(json!("0x38")),
@@ -3721,6 +3723,462 @@ async fn nodes_that_wait_out_a_rate_limit_are_waited_for_unless_it_is_long() -> 
     let started = std::time::Instant::now();
     assert_eq!(http.rpc("eth_blockNumber", json!([])).await?, "0x80");
     assert!(started.elapsed() > Duration::from_millis(500));
+    // A node is left alone for as long as it asks, up to an hour.
+    mode.store(9, SeqCst);
+    assert!(http.rpc("eth_blockNumber", json!([])).await.is_err());
+    let e = http.rpc("eth_blockNumber", json!([])).await.unwrap_err();
+    let e = format!("{e:#}");
+    assert_eq!(e, "节点限流中，约 3600 秒后可再请求");
+    Ok(())
+}
+
+/// The fill of a tracked wallet as the chain side counts it, and the row the venue lists
+/// for it.
+fn both_sides(m: &Market, wallet: &str, n: u64) -> (crate::protocol::Fill, Value) {
+    let (tx, order) = (keccak(format!("tx{n}")), keccak(format!("o{n}")));
+    let fill = crate::protocol::Fill {
+        id: format!("56:{tx}:1"),
+        tx: tx.clone(),
+        hash: order.clone(),
+        wallet: wallet.to_owned(),
+        block: 11,
+        index: 1,
+        time: now() - 40_000,
+        market: m.id.clone(),
+        side: crate::protocol::Side::Buy,
+        dir: Direction::U,
+        taker: true,
+        qty: amount("100"),
+        cash: amount("57"),
+        fee: ZERO,
+        fee_in_cash: false,
+    };
+    let row = json!({"marketId":77,"id":n,"executedAt":fill.time,"transactionHash":tx,
+        "taker":{"signer":wallet,"quoteType":"Bid","outcome":"Up","amount":fill.qty.0.to_string(),"hash":order,"price":"0.57","fee":"0"},"makers":[]});
+    (fill, row)
+}
+/// Has `address` wait to be checked as an account that may belong to the first one watched.
+fn waits_for_a_check(c: &rusqlite::Connection, w: &Watchlist, address: &str) -> Result<()> {
+    let head = Head {
+        height: 100,
+        hash: keccak("100"),
+        time: now(),
+    };
+    db::put(c, "head", &head)?;
+    let mut graph = Graph::load(c, w)?;
+    let entry = crate::monitor::Candidate {
+        path: vec![crate::protocol::Transfer {
+            token: crate::config::USDT.into(),
+            from: w.accounts[0].address.clone(),
+            to: address.to_owned(),
+            amount: amount("2500"),
+            block: 99,
+            index: 0,
+            tx: keccak("paid"),
+            time: now(),
+        }],
+        next_ms: 0,
+        attempts: 0,
+        reason: "直接资金关联".into(),
+    };
+    graph.candidates.insert(address.to_owned(), entry);
+    graph.save(c)
+}
+/// Waits for the loops under test, for 10 seconds at most.
+async fn becomes(what: impl Fn() -> Result<bool>) -> Result<()> {
+    timeout(Duration::from_secs(10), async {
+        while !what()? {
+            sleep(Duration::from_millis(5)).await;
+        }
+        Ok(())
+    })
+    .await
+    .context("it never happened")?
+}
+
+/// Predict counts the requests of each minute and says when the next one begins, in the
+/// headers of dev.predict.fun/resources/rate-limits. The bot used to wait for that inside
+/// the request, for up to an hour if the header said so, and nobody heard of it.
+#[tokio::test]
+async fn a_predict_limit_is_waited_out_unless_it_is_long() -> Result<()> {
+    let mode = Arc::new(AtomicU64::new(0));
+    let asked = Arc::new(AtomicU64::new(0));
+    let (says, count) = (mode.clone(), asked.clone());
+    let mock = Mock::start_with_headers(move |_, _| {
+        count.fetch_add(1, SeqCst);
+        let refused = json!({"success":false,"code":429,"error":"too_many_requests"});
+        let answer = json!({"success":true,"data":[]});
+        match says.load(SeqCst) {
+            0 => (200, answer, ""),
+            1 => (
+                200,
+                answer,
+                "RateLimit-Limit: 240\r\nRateLimit-Remaining: 0\r\nRateLimit-Reset: 1\r\n",
+            ),
+            2 => (
+                429,
+                refused,
+                "RateLimit-Limit: 240\r\nRateLimit-Remaining: 0\r\nRateLimit-Reset: 40\r\n",
+            ),
+            3 => (429, refused, "RateLimit-Reset: 3600\r\n"),
+            _ => (429, refused, "Retry-After: 3600\r\n"),
+        }
+    })
+    .await?;
+    let http = ReadClients::local(mock.url.clone(), local_ws().await?.1)?;
+    let ask = || http.get("series", &[]);
+    // The last request of this minute goes through. The next one waits for the next minute.
+    mode.store(1, SeqCst);
+    assert!(ask().await?.is_some());
+    mode.store(0, SeqCst);
+    let started = std::time::Instant::now();
+    assert!(ask().await?.is_some());
+    let waited = started.elapsed();
+    assert!(
+        waited > Duration::from_millis(900) && waited < Duration::from_secs(5),
+        "{waited:?}"
+    );
+    // 40 seconds are not waited for. The request that ran into the limit says so, and so
+    // does every one after it, without asking.
+    mode.store(2, SeqCst);
+    let t = now();
+    let e = ask().await.unwrap_err();
+    let until = Limited::until(&e).context("not a limit")?;
+    assert!((t + 40_000..=now() + 40_000).contains(&until), "{until}");
+    let clock = crate::units::clock_seconds(until);
+    assert_eq!(
+        format!("{e:#}"),
+        format!("Predict 接口限流中，{clock} 后再请求")
+    );
+    mode.store(0, SeqCst);
+    asked.store(0, SeqCst);
+    let started = std::time::Instant::now();
+    assert_eq!(Limited::until(&ask().await.unwrap_err()), Some(until));
+    let probe = http.api_round_trip().await.unwrap_err();
+    assert_eq!(Limited::until(&probe), Some(until));
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(asked.load(SeqCst), 0);
+    // Whatever the header says, the API is asked again after a minute.
+    for far in [3, 4] {
+        http.pause_api(0);
+        mode.store(far, SeqCst);
+        let t = now();
+        let until = Limited::until(&ask().await.unwrap_err()).context("not a limit")?;
+        assert!((t + 60_000..=now() + 60_000).contains(&until), "{until}");
+    }
+    // Any other refusal is a failure of that request alone.
+    http.pause_api(0);
+    let nothing = ReadClients::local("http://127.0.0.1:1/".parse()?, local_ws().await?.1)?;
+    let e = nothing.get("series", &[]).await.unwrap_err();
+    assert_eq!(Limited::until(&e), None);
+    Ok(())
+}
+
+/// A limit stops every loop that asks the Predict API. It is told as one outage with one
+/// reason: the sources those loops report have not failed, and the terms read before keep
+/// the few seconds they are good for. When it ends the loops go on by themselves. A bot
+/// that starts during one knows no round yet, so a trade from before the restart waits to
+/// be compared until its list has been read.
+#[tokio::test]
+async fn a_predict_limit_is_one_outage_of_its_own() -> Result<()> {
+    let (mut cfg, w) = settings()?;
+    (cfg.rest_ms, cfg.refresh_ms, cfg.review_ms) = (30, 30, 30);
+    let grace = cfg.health_alert_ms;
+    let start = now() - now() % 300_000;
+    let mut known = market()?;
+    (known.start, known.end) = (start, start + 300_000);
+    let (before, listed) = both_sides(&known, &w.accounts[0].address, 1);
+    let limited = Arc::new(AtomicBool::new(true));
+    let asked = Arc::new(AtomicU64::new(0));
+    let lists = Arc::new(AtomicU64::new(0));
+    let (on, count, read) = (limited.clone(), asked.clone(), lists.clone());
+    let mock = Mock::start_with_headers(move |line, body| {
+        if body["method"] == "eth_getCode" {
+            return (200, json!({"jsonrpc":"2.0","id":1,"result":"0x"}), "");
+        }
+        count.fetch_add(1, SeqCst);
+        if on.load(SeqCst) {
+            let refused = json!({"success":false,"code":429});
+            return (
+                429,
+                refused,
+                "RateLimit-Remaining: 0\r\nRateLimit-Reset: 40\r\n",
+            );
+        }
+        let path = line.split_whitespace().nth(1).unwrap_or_default();
+        let details = |n: u64| round(start + (n as i64 - 77) * 300_000, n)["markets"][0].clone();
+        let data = match path {
+            "/v1/series?marketVariant=CRYPTO_UP_DOWN" => {
+                read.fetch_add(1, SeqCst);
+                series_list()["data"].clone()
+            }
+            "/v1/series/btc-updown-5m/rounds?first=4" => {
+                json!([round(start, 77), round(start + 300_000, 78)])
+            }
+            "/v1/markets/77" => details(77),
+            "/v1/markets/78" => details(78),
+            p if p.ends_with("/orderbook") => {
+                json!({"updateTimestampMs":now(),"bids":[["0.44",1]],"asks":[["0.48",1]]})
+            }
+            p if p.contains("/orders/matches?marketId=77&") => json!([listed]),
+            p if p.contains("/orders/matches?") => json!([]),
+            _ => return (404, Value::Null, ""),
+        };
+        (200, json!({"success":true,"data":data}), "")
+    })
+    .await?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("state");
+    let net = Network::new(
+        &path,
+        cfg,
+        w,
+        ReadClients::local(mock.url.clone(), local_ws().await?.1)?,
+        vec![],
+    )?;
+    let c = db::open(&path)?;
+    crate::matches::chain(&c, &before, now() - 1)?;
+    // An address that waits to be checked with the API.
+    waits_for_a_check(&c, &net.watch, &format!("0x{:040x}", 0xc0de))?;
+    let health = |source: &str| db::get::<bool>(&c, &format!("health:{source}"));
+    let quota = "Predict 接口额度";
+    let others = ["市场发现", "市场参数", "成交对账", "按地址补账", "账号复核"];
+    let loops = net.clone();
+    let task = tokio::spawn(async move {
+        tokio::try_join!(
+            loops.market_loop(),
+            loops.matches_loop(),
+            loops.signer_loop(),
+            loops.review_loop()
+        )
+    });
+    becomes(|| Ok(health(quota)? == Some(false))).await?;
+    sleep(Duration::from_millis(200)).await;
+    for source in ["市场发现", "市场参数", "按地址补账", "账号复核"] {
+        assert_eq!(health(source)?, None, "{source}");
+    }
+    assert!(!db::flag(&c, "lock:77")?);
+    net.http.pause_api(0);
+    limited.store(false, SeqCst);
+    becomes(|| {
+        let up = |source: &&str| Ok::<_, anyhow::Error>(health(source)? == Some(true));
+        Ok(up(&quota)?
+            && others
+                .iter()
+                .map(up)
+                .collect::<Result<Vec<_>>>()?
+                .iter()
+                .all(|x| *x))
+    })
+    .await?;
+    let same = "SELECT chain_qty=rest_qty FROM totals WHERE market='77'";
+    becomes(|| Ok(c.query_row(same, [], |r| r.get(0))?)).await?;
+    assert!(!db::flag(&c, "lock:77")?);
+    // Later it runs into a limit in the middle of its work.
+    let good = |c: &Cache| c.markets["77"].valid_until;
+    limited.store(true, SeqCst);
+    becomes(|| Ok(health(quota)? == Some(false))).await?;
+    let (until, refused) = (good(&*net.cache.read().await), asked.load(SeqCst));
+    assert!(until > 0);
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(good(&*net.cache.read().await), until);
+    for source in others {
+        assert_eq!(health(source)?, Some(true), "{source}");
+    }
+    // Requests on their way when the first one was refused are refused as well. After that
+    // none goes out.
+    assert!(asked.load(SeqCst) - refused <= 4);
+    let why = db::get::<String>(&c, &format!("why:{quota}"))?.context("no reason")?;
+    assert!(
+        why.starts_with("请求过多被限流，") && why.ends_with(" 后再请求，期间不会下单"),
+        "{why}"
+    );
+    assert_eq!(overdue_outages(&c, grace, now() + grace)?, 1);
+    // Both limits so far, one message.
+    let told = source_alerts(&c)?;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        told[0].starts_with(&format!("{quota} 反复中断：")) && told[0].contains(&why),
+        "{told:?}"
+    );
+    net.http.pause_api(0);
+    limited.store(false, SeqCst);
+    becomes(|| Ok(health(quota)? == Some(true))).await?;
+    becomes(|| Ok(asked.load(SeqCst) > refused + 20)).await?;
+    for source in others {
+        assert_eq!(health(source)?, Some(true), "{source}");
+    }
+    // The series list was read once and kept: a limit says nothing about it.
+    assert_eq!(lists.load(SeqCst), 1);
+    task.abort();
+    Ok(())
+}
+
+/// A trade is compared with the venue's list 30 seconds after the chain showed it. While
+/// the list cannot be read it only looks as if it were missing there: the market stays
+/// open. The list is read once the limit ends, even if the round is long over by then.
+#[tokio::test]
+async fn a_trade_list_that_was_not_read_freezes_no_market() -> Result<()> {
+    let (mut cfg, w) = settings()?;
+    cfg.rest_ms = 20;
+    let m = market()?;
+    let trader = w.accounts[0].address.clone();
+    let (listed, row) = both_sides(&m, &trader, 1);
+    let (missing, _) = both_sides(&m, &trader, 2);
+    let mock = Mock::start(move |path, _| {
+        assert!(path.contains("marketId=77"), "{path}");
+        (200, json!({"data":[row]}))
+    })
+    .await?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("state");
+    let net = Network::new(
+        &path,
+        cfg,
+        w,
+        ReadClients::local(mock.url.clone(), local_ws().await?.1)?,
+        vec![m],
+    )?;
+    let c = db::open(&path)?;
+    let health = || db::get::<bool>(&c, "health:成交对账");
+    net.http.pause_api(now() + 60_000);
+    crate::matches::chain(&c, &listed, now() - 1)?;
+    let loops = net.clone();
+    let task = tokio::spawn(async move { loops.matches_loop().await });
+    sleep(Duration::from_millis(200)).await;
+    assert!(!db::flag(&c, "lock:77")? && health()?.is_none());
+    // The round ends meanwhile and drops out of the ones the loop looks at.
+    net.cache.write().await.markets.clear();
+    sleep(Duration::from_millis(100)).await;
+    net.http.pause_api(0);
+    becomes(|| Ok(health()? == Some(true))).await?;
+    let checked = || -> Result<Vec<(String, String, i64)>> {
+        let mut q = c.prepare("SELECT chain_qty,rest_qty,checked FROM totals ORDER BY rowid")?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    };
+    let both = amount("100").0.to_string();
+    becomes(|| Ok(checked()?.len() == 1)).await?;
+    assert_eq!(checked()?[0].1, both, "the list was read after the limit");
+    assert!(!db::flag(&c, "lock:77")?);
+    // A trade that a list does not have although it was read still freezes its market.
+    crate::matches::chain(&c, &missing, now() - 1)?;
+    becomes(|| db::flag(&c, "lock:77")).await?;
+    task.abort();
+    Ok(())
+}
+
+/// A wallet that could not be looked up because of a limit has not failed. Three failures
+/// in a row are told, several wallets failing at once too, and a name that failed is left
+/// alone for a quarter of an hour.
+#[tokio::test]
+async fn a_predict_limit_is_no_failure_of_a_wallet() -> Result<()> {
+    let (cfg, mut w) = settings()?;
+    w.accounts[0].name = String::new();
+    let wallet = w.accounts[0].address.clone();
+    // Which of the two lists of a wallet is refused.
+    let refused = Arc::new(AtomicU64::new(0));
+    let which = refused.clone();
+    let mock = Mock::start_with_headers(move |line, _| {
+        let answer = json!({"success":false,"code":429});
+        match which.load(SeqCst) {
+            1 if line.contains("/v1/orders/") => return (429, answer, "RateLimit-Reset: 1\r\n"),
+            2 if line.contains("/v2/orders/") => return (429, answer, "RateLimit-Reset: 40\r\n"),
+            _ => {}
+        }
+        if line.contains("/account/") {
+            return (404, Value::Null, "");
+        }
+        (200, json!({"data":[]}), "")
+    })
+    .await?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("state");
+    let net = Network::new(
+        &path,
+        cfg,
+        w,
+        ReadClients::local(mock.url.clone(), local_ws().await?.1)?,
+        vec![],
+    )?;
+    let c = db::open(&path)?;
+    let noted = || -> Result<i64> {
+        let sql =
+            "SELECT count(*) FROM kv WHERE key LIKE 'activity_status:%' OR key LIKE 'name_failed:%'
+            OR key LIKE 'name_checked:%' OR key LIKE 'predict_checked:%' OR key LIKE 'tier:%'";
+        Ok(c.query_row(sql, [], |r| r.get(0))?)
+    };
+    let before = noted()?;
+    // A limit so short that the second list could be read after the first was refused.
+    refused.store(1, SeqCst);
+    let e = net.scan(None, Some(&wallet)).await.unwrap_err();
+    assert!(Limited::until(&e).is_some(), "{e:#}");
+    net.http.pause_api(0);
+    // The limit begins in the middle of the wallet's scan, then before it.
+    refused.store(2, SeqCst);
+    for _ in 0..2 {
+        let e = net.scan(None, Some(&wallet)).await.unwrap_err();
+        assert!(Limited::until(&e).is_some(), "{e:#}");
+    }
+    net.probe_predict_account(&wallet).await?;
+    net.review_once().await?;
+    assert_eq!(noted()?, before);
+    // Afterwards the same calls do leave their marks.
+    net.http.pause_api(0);
+    refused.store(0, SeqCst);
+    net.scan(None, Some(&wallet)).await?;
+    net.probe_predict_account(&wallet).await?;
+    net.review_once().await?;
+    assert!(noted()? > before);
+    let key = format!("activity_status:{wallet}");
+    let status = db::get::<crate::follow::WalletActivityStatus>(&c, &key)?.context("no status")?;
+    assert_eq!(status.consecutive_failures, 0);
+    Ok(())
+}
+
+/// A long list goes on where the limit stopped it. From its start again it could use up
+/// the requests of every minute without ever reaching its end.
+#[tokio::test]
+async fn a_limit_in_the_middle_of_a_list_does_not_start_it_again() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let m = market()?;
+    let trader = w.accounts[0].address.clone();
+    let ((_, first), (_, second)) = (both_sides(&m, &trader, 1), both_sides(&m, &trader, 2));
+    let asked = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let log = asked.clone();
+    let mock = Mock::start_with_headers(move |path, _| {
+        let next = path.contains("after=next");
+        let mut log = log.lock().unwrap();
+        log.push(next);
+        if !next {
+            return (200, json!({"cursor":"next","data":[first]}), "");
+        }
+        if log.len() == 2 {
+            let refused = json!({"success":false,"code":429});
+            return (
+                429,
+                refused,
+                "RateLimit-Remaining: 0\r\nRateLimit-Reset: 1\r\n",
+            );
+        }
+        (200, json!({"data":[second]}), "")
+    })
+    .await?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("state");
+    let net = Network::new(
+        &path,
+        cfg,
+        w,
+        ReadClients::local(mock.url.clone(), local_ws().await?.1)?,
+        vec![m.clone()],
+    )?;
+    net.scan(Some(&m), None).await?;
+    assert_eq!(*asked.lock().unwrap(), [false, true, true]);
+    let c = db::open(&path)?;
+    let rows: i64 = c.query_row("SELECT count(*) FROM totals", [], |r| r.get(0))?;
+    assert_eq!(rows, 2);
+    assert!(db::get::<i64>(&c, "cursor:marketId:77")?.is_some());
     Ok(())
 }
 

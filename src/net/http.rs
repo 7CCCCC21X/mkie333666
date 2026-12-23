@@ -1,4 +1,7 @@
-use crate::{telegram::secret, units::now};
+use crate::{
+    telegram::secret,
+    units::{clock_seconds, now},
+};
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::future::join_all;
 use reqwest::{
@@ -19,10 +22,31 @@ use url::Url;
 
 /// At most this many nodes in `BSC_RPC` or in `BSC_WSS`.
 pub const MAX_NODES: usize = 4;
-/// When no node can answer at once, the longest a request waits for a rate limit to end.
-/// A longer limit fails the request at once: its caller retries later and reports the
-/// outage, rather than stalling without a word.
+/// When no node can answer at once, or the Predict API has us pause, the longest a request
+/// waits for a rate limit to end. A longer limit fails the request at once: its caller
+/// retries later and reports the outage, rather than stalling without a word.
 const RATE_WAIT_MS: i64 = 10_000;
+/// The longest a node is left alone, whatever its header says.
+const NODE_PAUSE_MS: i64 = 3_600_000;
+/// The same for the Predict API. It counts the requests of each minute
+/// (dev.predict.fun/resources/rate-limits), so no limit of its own lasts longer.
+const API_PAUSE_MS: i64 = 60_000;
+/// The Predict API takes no request before this time. That says nothing about the market
+/// or the account that was asked for, and must not count as a failure of either.
+#[derive(Debug)]
+pub(crate) struct Limited(i64);
+impl Limited {
+    /// When the API can be asked again, if `e` is only that it cannot be asked now.
+    pub(crate) fn until(e: &anyhow::Error) -> Option<i64> {
+        e.downcast_ref::<Self>().map(|limit| limit.0)
+    }
+}
+impl std::fmt::Display for Limited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Predict 接口限流中，{} 后再请求", clock_seconds(self.0))
+    }
+}
+impl std::error::Error for Limited {}
 /// What one node made of one request.
 enum Answer {
     Data(Value),
@@ -85,8 +109,13 @@ pub fn ws_client() -> Result<Client> {
 /// connection carries an order next to the wallet checks that keep it open, and an
 /// order never waits for a new connection because a check holds the only one. Pings
 /// keep it open between orders. Plain HTTP, as in the loopback tests, stays HTTP/1.1.
+///
+/// A connection that does not come about is given up well before the 4 seconds of a
+/// request are over. It is certain then that no order went out, while a request that
+/// runs out of time leaves its order unknown and stops opening.
 pub fn venue_client() -> Result<Client> {
     Ok(builder()
+        .connect_timeout(Duration::from_secs(2))
         .http2_keep_alive_interval(Duration::from_secs(20))
         .http2_keep_alive_timeout(Duration::from_secs(5))
         .http2_keep_alive_while_idle(true)
@@ -128,16 +157,9 @@ pub(crate) fn parse_endpoints(key: &str, scheme: &str, text: &str) -> Result<Vec
     );
     Ok(urls)
 }
-async fn throttle(next: &AtomicI64) {
-    loop {
-        let ms = next.load(Ordering::Relaxed) - now();
-        if ms <= 0 {
-            break;
-        }
-        sleep(Duration::from_millis(ms as u64)).await;
-    }
-}
-fn backoff(res: &Response, next: &AtomicI64) {
+/// Sets when to ask again if the answer calls for a pause, at most `most` milliseconds
+/// from now.
+fn backoff(res: &Response, next: &AtomicI64, most: i64) {
     let num = |name: &str| res.headers().get(name)?.to_str().ok()?.parse::<i64>().ok();
     let remaining_zero =
         num("x-ratelimit-remaining") == Some(0) || num("ratelimit-remaining") == Some(0);
@@ -151,10 +173,8 @@ fn backoff(res: &Response, next: &AtomicI64) {
             Some(n) => time.saturating_add(n.saturating_mul(1000)),
             None => 0,
         };
-        next.fetch_max(
-            (time + delay).max(reset.min(time + 3_600_000)),
-            Ordering::Relaxed,
-        );
+        let until = (time + delay).max(reset).min(time + most);
+        next.fetch_max(until, Ordering::Relaxed);
     }
 }
 /// Why a node was not asked: it waits out a rate limit for `ms` more.
@@ -257,10 +277,30 @@ impl ReadClients {
         let wss = self.bsc_ws.iter().map(host).collect::<Vec<_>>();
         json!({"rpc":rpc.join("、"),"wss":wss.join("、"),"api":host(&self.api)})
     }
+    /// Waits for a pause of the Predict API to end, but not for a long one.
+    async fn throttle(&self) -> std::result::Result<(), Limited> {
+        let latest = now() + RATE_WAIT_MS;
+        loop {
+            let until = self.next_rest.load(Ordering::Relaxed);
+            let ms = until - now();
+            if ms <= 0 {
+                return Ok(());
+            }
+            if until > latest {
+                return Err(Limited(until));
+            }
+            sleep(Duration::from_millis(ms as u64)).await;
+        }
+    }
+    /// Has the Predict API pause until then, for the tests.
+    #[cfg(test)]
+    pub(crate) fn pause_api(&self, until: i64) {
+        self.next_rest.store(until, Ordering::Relaxed);
+    }
     /// One HTTPS round trip to the Predict API, for the latency test. Any HTTP answer
     /// counts. Without a key the API answers 401 over the same network path.
     pub(crate) async fn api_round_trip(&self) -> Result<(u16, Duration)> {
-        throttle(&self.next_rest).await;
+        self.throttle().await?;
         let mut ask = self
             .client
             .get(self.api.join("markets")?)
@@ -273,7 +313,7 @@ impl ReadClients {
             .send()
             .await
             .map_err(|_| anyhow::anyhow!("Predict 接口请求失败"))?;
-        backoff(&res, &self.next_rest);
+        backoff(&res, &self.next_rest, API_PAUSE_MS);
         // The answer has to arrive in full, as an order acknowledgement would.
         let mut size = 0;
         while let Some(b) = res
@@ -548,7 +588,7 @@ impl ReadClients {
             .send()
             .await
             .map_err(|_| anyhow::anyhow!("BSC 节点请求失败"))?;
-        backoff(&res, &node.next);
+        backoff(&res, &node.next, NODE_PAUSE_MS);
         let mut data = payload(res).await?;
         if let Some(code) = data["error"]["code"].as_i64() {
             if matches!(code, 429 | -32005) {
@@ -580,7 +620,7 @@ impl ReadClients {
             "只读路径无效"
         );
         let key = self.key.as_ref().context("未配置 Predict 只读凭证")?;
-        throttle(&self.next_rest).await;
+        self.throttle().await?;
         let res = self
             .client
             .get(base.join(path)?)
@@ -589,9 +629,11 @@ impl ReadClients {
             .send()
             .await
             .map_err(|_| anyhow::anyhow!("Predict GET 失败"))?;
-        backoff(&res, &self.next_rest);
-        if res.status().as_u16() == 404 {
-            return Ok(None);
+        backoff(&res, &self.next_rest, API_PAUSE_MS);
+        match res.status().as_u16() {
+            404 => return Ok(None),
+            429 => return Err(Limited(self.next_rest.load(Ordering::Relaxed)).into()),
+            _ => {}
         }
         let data = payload(res).await?;
         ensure!(data["success"] != false, "Predict GET 返回失败");

@@ -1,5 +1,9 @@
 //! Predict's public read API. Unknown/missing wire fields never imply permission to trade.
-use super::{Network, backoff, http::ReadClients, socket};
+use super::{
+    Network, backoff,
+    http::{Limited, ReadClients},
+    socket,
+};
 use crate::{
     config::Config,
     db, follow, matches,
@@ -516,7 +520,9 @@ impl Network {
         let rounds = match found {
             Ok(rounds) => rounds,
             Err(e) => {
-                self.cache.write().await.series_at = 0;
+                if Limited::until(&e).is_none() {
+                    self.cache.write().await.series_at = 0;
+                }
                 return Err(e);
             }
         };
@@ -839,17 +845,25 @@ impl Network {
         markets.sort_by_key(|m| (m.end <= t, m.start));
         markets
     }
+    /// Also reports for every loop here that the Predict API has us pause: that stops them
+    /// all, and is one outage. None of them takes it for a failure of the market or the
+    /// account it was asking for.
     pub async fn market_loop(&self) -> Result<()> {
         let mut last_refresh = 0;
         loop {
             let t = now();
+            let mut limited = None;
             if self.cfg.auto_markets && t - last_refresh >= self.cfg.refresh_ms as i64 {
-                let found = self.auto_markets(t).await.map_err(|e| format!("{e:#}"));
-                self.health_of("市场发现", found).await?;
-                last_refresh = t;
+                let found = self.auto_markets(t).await;
+                limited = found.as_ref().err().and_then(Limited::until);
+                if limited.is_none() {
+                    let found = found.map_err(|e| format!("{e:#}"));
+                    self.health_of("市场发现", found).await?;
+                    last_refresh = t;
+                }
             }
             let mut ms = self.relevant(t).await;
-            let mut state = if !ms.is_empty() {
+            let mut state = if !ms.is_empty() || limited.is_some() {
                 Ok(())
             } else if self.cfg.auto_markets {
                 Err(format!(
@@ -900,11 +914,26 @@ impl Network {
             }
             for m in ms {
                 if let Err(e) = self.refresh_one(m.clone()).await {
+                    // What was read before stays valid for the few seconds it is good for.
+                    if let Some(until) = Limited::until(&e) {
+                        limited = limited.max(Some(until));
+                        continue;
+                    }
                     state = Err(format!("市场 {} 刷新失败：{e:#}", m.id));
                     self.invalidate(&m.id).await?;
                 }
             }
-            self.health_of("市场参数", state).await?;
+            if limited.is_none() || state.is_err() {
+                self.health_of("市场参数", state).await?;
+            }
+            let quota = match limited.filter(|until| *until > now()) {
+                Some(until) => Err(format!(
+                    "请求过多被限流，{} 后再请求，期间不会下单",
+                    clock_seconds(until)
+                )),
+                None => Ok(()),
+            };
+            self.health_of("Predict 接口额度", quota).await?;
             sleep(Duration::from_millis(self.cfg.rest_ms)).await;
         }
     }
@@ -1180,6 +1209,7 @@ impl Network {
                         })
                         .await?;
                 }
+                Err(e) if Limited::until(&e).is_some() => break,
                 Err(_) => {
                     let failed = now();
                     let _ = self
@@ -1250,6 +1280,7 @@ impl Network {
                     })
                     .await?;
             }
+            Err(e) if Limited::until(&e).is_some() => {}
             Err(_) => {
                 let failed = now();
                 let _ = self
@@ -1300,6 +1331,9 @@ impl Network {
                     self.health("账号复核", true).await?;
                     sleep(Duration::from_millis(self.cfg.review_ms)).await;
                 }
+                Err(e) if Limited::until(&e).is_some() => {
+                    sleep(Duration::from_millis(self.cfg.review_ms)).await;
+                }
                 Err(e) => {
                     self.health_of("账号复核", Err(format!("{e:#}"))).await?;
                     backoff(&mut failures).await;
@@ -1321,7 +1355,14 @@ impl Network {
                 // cache so V1 failures never skip V2 and V2 activity is captured even when only
                 // legacy markets are currently listed (A02).
                 let v1 = self.scan_protocol(None, Some(&addr), false).await;
+                if v1.as_ref().is_err_and(|e| Limited::until(e).is_some()) {
+                    return v1;
+                }
                 let v2 = self.scan_protocol(None, Some(&addr), true).await;
+                // The account has not been checked. It stays due, and has not failed.
+                if v2.as_ref().is_err_and(|e| Limited::until(e).is_some()) {
+                    return v2;
+                }
                 let checked_ms = now();
                 let v1_ok = v1.is_ok();
                 let v2_ok = v2.is_ok();
@@ -1409,11 +1450,20 @@ impl Network {
         let mut seen = BTreeSet::new();
         let mut query = vec![(field_name, id.clone()), ("first", "100".to_string())];
         loop {
-            let page_opt = if use_v2 {
-                self.http.get_v2("orders/matches", &query).await?
+            let page = if use_v2 {
+                self.http.get_v2("orders/matches", &query).await
             } else {
-                self.http.get("orders/matches", &query).await?
+                self.http.get("orders/matches", &query).await
             };
+            // A list that has been begun goes on where it was. From the start again it could
+            // use up every minute's requests and never reach its end.
+            if !seen.is_empty()
+                && let Some(until) = page.as_ref().err().and_then(Limited::until)
+            {
+                sleep(Duration::from_millis((until - now()).max(0) as u64)).await;
+                continue;
+            }
+            let page_opt = page?;
             let page = match (market, page_opt) {
                 (_, Some(p)) => p,
                 // A signer address absent from Predict may answer 404; treat as no matches
@@ -1556,21 +1606,43 @@ impl Network {
         self.db.atomic(move |c| db::put(c, &key, &started)).await
     }
     pub async fn matches_loop(&self) -> Result<()> {
+        // Rounds that a limit has kept from being read. They are read once it ends, even
+        // if they are long over by then.
+        let mut owed: Vec<Market> = vec![];
+        // Whether a round has been found since the start. Before that none can be read.
+        let mut found = !self.cfg.auto_markets;
         loop {
             let t = now();
             let mut state = Ok(());
             // Reconcile every relevant round (current and open upcoming round) as soon as
             // Predict opens its orderbook so pre-round trades never hit `REST对账过期`.
-            for m in self.relevant(t).await {
+            let mut rounds = self.relevant(t).await;
+            for m in std::mem::take(&mut owed) {
+                if rounds.iter().all(|r| r.id != m.id) {
+                    rounds.push(m);
+                }
+            }
+            found |= !rounds.is_empty();
+            for m in rounds {
                 if let Err(e) = self.scan(Some(&m), None).await {
+                    if Limited::until(&e).is_some() {
+                        owed.push(m);
+                        continue;
+                    }
                     state = Err(format!("市场 {}：{e:#}", m.id));
                     self.invalidate(&m.id).await?;
                 }
             }
-            self.health_of("成交对账", state).await?;
-            self.db
-                .atomic(move |c| matches::check_due(c, now()))
-                .await?;
+            if owed.is_empty() || state.is_err() {
+                self.health_of("成交对账", state).await?;
+            }
+            // A trade in a list that was not read would look as if it were missing there,
+            // and freeze its market.
+            if found && owed.is_empty() {
+                self.db
+                    .atomic(move |c| matches::check_due(c, now()))
+                    .await?;
+            }
             tokio::select! {
                 _ = self.market_wake.notified() => {}
                 _ = sleep(Duration::from_millis(self.cfg.rest_ms)) => {}
@@ -1607,13 +1679,17 @@ impl Network {
                         .buffer_unordered(conc)
                         .collect()
                         .await;
-                    let mut overall = Ok(());
+                    let mut overall = None;
                     for r in results {
-                        if let Err(e) = r {
-                            overall = Err(format!("{e:#}"));
+                        match r {
+                            Ok(()) => overall = overall.or(Some(Ok(()))),
+                            Err(e) if Limited::until(&e).is_some() => {}
+                            Err(e) => overall = Some(Err(format!("{e:#}"))),
                         }
                     }
-                    self.health_of("按地址补账", overall).await?;
+                    if let Some(overall) = overall {
+                        self.health_of("按地址补账", overall).await?;
+                    }
                 }
             }
             tokio::select! {

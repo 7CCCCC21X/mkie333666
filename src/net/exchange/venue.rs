@@ -334,6 +334,15 @@ impl Venue {
     pub fn back_off_until(&self, time: i64) {
         self.wait_until.store(time, Ordering::Release);
     }
+    /// Logged in until then, as after a login that went well.
+    #[cfg(test)]
+    pub fn logged_in_until(&self, expires: i64) {
+        *self.slot() = Some(Session {
+            token: Zeroizing::new("local.only.token".into()),
+            expires,
+            obtained: now(),
+        });
+    }
     /// No transport retries for side-effecting requests. Rate limits also block new orders.
     /// Returns the full JSON response body so callers can inspect top-level fields such as
     /// `removed`/`noop`/`pending`/`rejected` on `remove-by-hash`.
@@ -741,6 +750,34 @@ mod tests {
             venue.request("orders", Some(json!({})), Some("t")).await
         ));
         server.abort();
+        Ok(())
+    }
+
+    /// The venue's address takes the connection and never answers on it. As long as no
+    /// connection has come about, TLS included, nothing was sent. That is known before the
+    /// time of the request is up. Once it has, the request itself may have arrived.
+    #[tokio::test]
+    async fn a_connection_that_hangs_ends_before_its_request_does() -> Result<()> {
+        // Never accepted here: the system still completes the TCP connection.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let address = silent.local_addr()?;
+        let order = async |scheme: &str| {
+            let base = format!("{scheme}://{address}/v1/").parse()?;
+            let venue = Venue::local(Signer::ephemeral(false)?, base)?;
+            let started = std::time::Instant::now();
+            let sent = venue.request("orders", Some(json!({})), Some("t")).await;
+            Ok::<_, anyhow::Error>((sent.unwrap_err(), started.elapsed()))
+        };
+        let ((hung, soon), (lost, late)) = tokio::try_join!(order("https"), order("http"))?;
+        assert_eq!(format!("{hung:#}"), "交易接口无法连接");
+        assert!(hung.downcast_ref::<NotSent>().is_some());
+        assert!(
+            soon > Duration::from_millis(1_900) && soon < Duration::from_millis(3_500),
+            "{soon:?}"
+        );
+        assert_eq!(format!("{lost:#}"), "交易请求未确认");
+        assert!(lost.downcast_ref::<NotSent>().is_none());
+        assert!(late > Duration::from_millis(3_900), "{late:?}");
         Ok(())
     }
 

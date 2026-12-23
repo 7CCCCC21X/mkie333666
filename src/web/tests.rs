@@ -2515,6 +2515,29 @@ async fn web_api_roundtrips_addons_requote_shrink_40pct_and_missed_by_market() -
     assert_eq!(by_m.len(), 1, "{by_m:?}");
     assert_eq!(by_m[0]["market"], json!("5365692"));
     assert_eq!(by_m[0]["order_unfilled"], json!(1));
+
+    // Both tables say why an order has no result, and only for one that has none.
+    let mut open = intent.clone();
+    open.status = crate::orders::Status::Unknown;
+    open.terminal_reason = None;
+    db::put(
+        &c,
+        &crate::orders::unsettled_key(&hash),
+        &"交易所显示还在挂单",
+    )?;
+    for (i, status, why) in [
+        (&intent, "CANCELLED", None),
+        (&open, "UNKNOWN", Some("交易所显示还在挂单")),
+    ] {
+        c.execute(
+            "UPDATE intents SET status=?,data=? WHERE hash=?",
+            rusqlite::params![status, serde_json::to_string(i)?, hash],
+        )?;
+        let table = s.get("/api/decisions", Some(TOKEN)).await?.body;
+        assert_eq!(table[0]["unsettled"].as_str(), why, "{table}");
+        let table = s.get("/api/positions", Some(TOKEN)).await?.body;
+        assert_eq!(table["orders"][0]["unsettled"].as_str(), why, "{table}");
+    }
     Ok(())
 }
 

@@ -687,7 +687,7 @@
     else if (o.paused) pills.push(chip('warning', '已暂停新开仓'));
     // Only the manual switches. The daily risk budget has its own meter, which can still refuse.
     else pills.push(chip('good', '未暂停开仓'));
-    if (o.reorg) pills.push(chip('critical', '链重组待核对'));
+    if (o.reorg) pills.push(chip('critical', '链重组停机'));
     if (o.pending) pills.push(chip('warning', '有未决订单'));
     const gaps = o.exit_gaps && typeof o.exit_gaps === 'object' ? Object.keys(o.exit_gaps).length : 0;
     if (gaps) pills.push(chip('warning', gaps + ' 个持仓退出差额待核对'));
@@ -704,7 +704,9 @@
     // The server refuses to resume while a reorg or an unknown order waits for review.
     const blocked = !!(o.reorg || o.pending);
     $('act-resume').disabled = !(o.paused || o.emergency) || blocked;
-    $('act-resume').title = blocked ? '链重组或订单未知，需先在服务器上核对' : '';
+    $('act-resume').title = o.reorg
+      ? '链重组停机中，先在服务器上执行 recover'
+      : o.pending ? '有订单还没有结果，核对完才能恢复' : '';
   }
 
   function value(id, text, unit) {
@@ -1959,6 +1961,7 @@
     if (d.detail) basePairs.push(['详细说明', d.detail]);
     if (d.intent_status) {
       basePairs.push(['订单终态', orderChip(d.intent_status, d.terminal_reason_cn)]);
+      if (d.unsettled) basePairs.push(['没有结果的原因', d.unsettled]);
       if (d.raw_venue_status || d.cancel_source) {
         basePairs.push(['交易所原始状态 / 来源', (d.raw_venue_status || '—') + ' / ' + (d.cancel_source || '—')]);
       }
@@ -2483,6 +2486,7 @@
         cell: (o) => {
           const el = orderState(o.status, o.terminal_reason_cn);
           const extra = [];
+          if (o.unsettled) extra.push('没有结果的原因：' + o.unsettled);
           if (o.cancel_source) extra.push('来源 ' + o.cancel_source);
           if (o.error_code || o.error_message) extra.push((o.error_code ? '[' + o.error_code + '] ' : '') + (o.error_message || ''));
           const hint = formatExecHint(o.submit_book, o.exec_timing, o.side);
@@ -2755,10 +2759,10 @@
   const KIND = {
     紧急停止: 'critical', 暂停新开仓: 'warning', 市场已冻结: 'serious', 本地恢复: 'good',
     数据源状态: 'neutral', 复核队列已满: 'warning', 未买上: 'warning', 钱包风控冷却: 'warning',
-    反向持仓提醒: 'warning',
+    反向持仓提醒: 'warning', 链上记录: 'warning',
   };
   const ALERT_GROUPS = {
-    risk: new Set(['紧急停止', '暂停新开仓', '市场已冻结', '数据源状态', '复核队列已满', '本地恢复', '机器人状态', '机器人启动', '每日巡检', '钱包风控冷却', '反向持仓提醒']),
+    risk: new Set(['紧急停止', '暂停新开仓', '市场已冻结', '链上记录', '数据源状态', '复核队列已满', '本地恢复', '机器人状态', '机器人启动', '每日巡检', '钱包风控冷却', '反向持仓提醒']),
     missed: new Set(['未买上']),
     trade: new Set(['实盘意图', '模拟跟单', '本人订单核对', '本期复盘', '首笔观察', '跳过']),
     follow: new Set(['跟单名单已修改', '观察账号已添加', '屏蔽名单已修改', '自动跟单已开启', '自动跟单已关闭', '新关联账号', '余额超线', '风控已修改', '关联路径待复核']),
@@ -5288,7 +5292,7 @@
       },
       resume: {
         title: '解除暂停？', ok: '解除暂停', done: '已解除暂停',
-        text: '恢复模拟开仓。出现链重组或订单状态未知时会被拒绝，冻结的市场不会解锁。',
+        text: '恢复模拟开仓。链重组停机中或有订单没有结果时会被拒绝，冻结的市场不会解锁。',
       },
     };
   }

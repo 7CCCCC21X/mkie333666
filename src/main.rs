@@ -97,8 +97,20 @@ enum Command {
     Pause,
     /// 紧急停止全部自动动作
     Emergency,
-    /// 本地解除人工暂停，不解锁链重组和冲突市场
+    /// 本地解除暂停和紧急停止。链重组停机要先 recover，冻结的市场不会解锁
     Resume,
+    /// 解除链重组停机：先说明会做什么，加 yes 才执行。买卖仍然停着，之后再 resume
+    Recover {
+        /// 确认解除
+        #[arg(value_parser = ["yes"], value_name = "yes")]
+        confirm: Option<String>,
+    },
+    /// 实盘：列出没有结果的订单、原因和了结后的账，加 yes 才按这个账了结。不下单也不撤单
+    Settle {
+        /// 确认了结
+        #[arg(value_parser = ["yes"], value_name = "yes")]
+        confirm: Option<String>,
+    },
     /// 实盘预检：只读核对私钥、钱包类型、签名人、余额、授权和交易所登录，不下单。需要 MODE=live
     LiveCheck,
     /// 测速：实测出块到下单各阶段的耗时，结果存入账本以便复盘。需要 BSC_RPC 和 BSC_WSS
@@ -450,6 +462,18 @@ fn live_control(dir: &Path, command: &Command, settings: Result<Settings>) -> Re
         }
     }
 }
+/// Asks the running service to lift a reorganisation stop, or says what that would do. Like
+/// the kill switch, this needs the ledger alone.
+fn recover(path: &Path, live: bool, confirmed: bool) -> Result<()> {
+    ensure!(path.is_file(), "还没有账本");
+    let mut c = db::open(path)?;
+    ensure!(db::flag(&c, "live")? == live, "账本模式不符");
+    println!(
+        "{}",
+        db::write(&mut c, |c| net::chain::request_recovery(c, confirmed))?
+    );
+    Ok(())
+}
 
 #[tokio::main(worker_threads = 4)]
 async fn main() -> Result<()> {
@@ -481,6 +505,10 @@ async fn main() -> Result<()> {
     if let Command::Compact { keep_books_hours } = command {
         let path = dir.join(if live { LIVE_DATABASE } else { db::DATABASE });
         return print(db::compact_without_books(&path, keep_books_hours, now())?);
+    }
+    if let Command::Recover { confirm } = &command {
+        let path = dir.join(if live { LIVE_DATABASE } else { db::DATABASE });
+        return recover(&path, live, confirm.is_some());
     }
     if live
         && matches!(
@@ -608,6 +636,10 @@ async fn main() -> Result<()> {
         }
         anyhow::bail!("实盘预检需要 exchange 构建和 MODE=live");
     }
+    if matches!(command, Command::Settle { .. }) {
+        // A paper order is booked together with its decision and never waits for a result.
+        ensure!(live, "了结订单只用于实盘，需要 exchange 构建和 MODE=live");
+    }
     if let Command::Compare {
         market,
         sweep,
@@ -690,7 +722,7 @@ async fn main() -> Result<()> {
             let rows=q.query_map([],|r|Ok(json!({"kind":r.get::<_,String>(0)?,"time":bjt(r.get(1)?),"text":r.get::<_,String>(2)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
             print(json!(rows))
         }
-        Command::Health => unreachable!(),
+        Command::Health | Command::Recover { .. } => unreachable!(),
         Command::Pause | Command::Emergency | Command::Resume => {
             let action = match command {
                 Command::Pause => Control::Pause,
@@ -732,6 +764,12 @@ async fn main() -> Result<()> {
                 _ => check::text(&tx, &cfg, &w, now())?,
             };
             println!("{page}");
+            Ok(())
+        }
+        #[cfg(feature = "exchange")]
+        Command::Settle { confirm } => {
+            let text = net::exchange::settle(&mut c, &cfg, confirm.is_some(), now())?;
+            println!("{text}");
             Ok(())
         }
         Command::Latency { seconds } => {

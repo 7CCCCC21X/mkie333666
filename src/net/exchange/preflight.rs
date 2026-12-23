@@ -499,10 +499,11 @@ impl Exchange {
                 }
             }
         }
-        if net.http.header(h).await?.hash != head.hash {
-            net.reorg().await?;
-            anyhow::bail!("钱包核对时出现重组")
-        }
+        // Whether that block is still on the chain is for the confirmed scan to decide.
+        ensure!(
+            net.http.header(h).await?.hash == head.hash,
+            "钱包核对期间区块头变化"
+        );
         let refreshed_ids: Vec<String> = states.iter().map(|(id, _)| id.clone()).collect();
         let cfg = net.cfg.clone();
         net.db

@@ -86,6 +86,10 @@ impl Graph {
             graph.candidates.remove(a);
             graph.balances.remove(a);
         }
+        // A balance is right only while the scan reads every transfer of its address. One
+        // left behind by a dropped candidate misses what the address received since.
+        let scanned = graph.addresses(w);
+        graph.balances.retain(|a, _| scanned.contains(a));
         Ok(graph)
     }
     pub fn save(&self, db: &Connection) -> Result<()> {
@@ -599,7 +603,20 @@ impl<'a> Tracker<'a> {
         let mut sent = vec![];
         for (a, (credit, debit)) in changes {
             let old = g.balances[&a];
-            let balance = old.plus(credit)?.minus(debit)?;
+            // The transfer is on the chain, so a stored balance that cannot pay it is wrong.
+            // Forget it and read it again with the next audit, which comes at once. An error
+            // here would hold the confirmed scan at this block for good.
+            let Some(balance) = old.plus(credit).and_then(|n| n.minus(debit)).ok() else {
+                g.balances.remove(&a);
+                g.last_snapshot = None;
+                db::audit(
+                    db,
+                    "balance_unknown",
+                    json!({"address":a,"balance":old,"credit":credit,"debit":debit,
+                    "block":first.block,"tx":first.tx,"reason":"记录的余额不够支付链上转账，重新读取"}),
+                )?;
+                continue;
+            };
             g.balances.insert(a.clone(), balance);
             if !self.excluded.contains(&a)
                 && old <= self.cfg.threshold

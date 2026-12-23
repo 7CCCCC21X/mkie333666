@@ -8,7 +8,7 @@ use crate::{
     db, follow,
     monitor::Graph,
     net::predict::period,
-    orders::{Intent, Portfolio},
+    orders::{self, Intent, Portfolio},
     protocol::{MIN_SHARES, Side},
     report, review,
     risk::Risk,
@@ -132,6 +132,16 @@ pub(crate) fn resume_command(live: bool) -> &'static str {
         "predict-cluster resume"
     }
 }
+/// The command that lifts a reorganisation stop, run on the server before `resume_command`.
+pub(crate) fn recover_command(live: bool) -> &'static str {
+    if live {
+        "sudo bash live.sh recover"
+    } else {
+        "predict-cluster recover"
+    }
+}
+/// The command that closes an order without a result by hand. Only a live ledger has any.
+pub(crate) const SETTLE: &str = "sudo bash live.sh settle";
 
 /// Account names by address, for the people reading a report.
 pub(crate) struct Names(BTreeMap<String, String>);
@@ -231,8 +241,11 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
         s.push_str("开仓：允许\n");
     }
     if db::flag(c, "reorg")? {
-        s.push_str("链重组：已冻结，等待人工复核\n");
-        p.push("检测到链重组，自动交易已冻结，需要人工复核".into());
+        s.push_str("链重组：停机中，等待人工解除\n");
+        p.push(format!(
+            "链重组停机中，自动交易已冻结。核对持仓后在服务器上先执行 {}，再执行 {resume}",
+            recover_command(live)
+        ));
         blocked.push("链重组冻结中".to_owned());
     }
     if db::flag(c, "reconcile_only")? {
@@ -850,8 +863,17 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
         writeln!(s, "未完成订单 {pending} 笔")?;
     }
     if unknown > 0 {
+        // The oldest one has waited longest.
+        let oldest: String = c.query_row(
+            "SELECT hash FROM intents WHERE status IN ('UNKNOWN','PENDING') AND status='UNKNOWN'
+             ORDER BY +rowid LIMIT 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let why = db::get::<String>(c, &orders::unsettled_key(&oldest))?
+            .map_or(String::new(), |why| format!("，原因：{why}"));
         p.push(format!(
-            "有 {unknown} 笔订单状态未知，正在核对，期间那个市场不再下单"
+            "有 {unknown} 笔订单状态未知，正在核对，期间那个市场不再下单{why}。订单签名 5 分钟后过期，过期后按链上成交自动了结。超过 10 分钟还没有结果，在服务器上执行 {SETTLE} 查看并人工了结"
         ));
     }
 
@@ -1439,6 +1461,9 @@ pub fn orders(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Str
             } else {
                 write!(s, "，卖出 {} 份", short(i.requested))?;
             }
+        }
+        if let Some(why) = orders::unsettled(c, &i)? {
+            write!(s, "\n没有结果的原因：{why}")?;
         }
         s.push('\n');
     }
@@ -2275,19 +2300,20 @@ mod tests {
             "INSERT INTO intents VALUES('i','h','5263346','UNKNOWN','chain','{}')",
             [],
         )?;
+        db::put(&c, &orders::unsettled_key("h"), &"交易所查不到这笔订单")?;
         for i in 0..19 {
             db::emit(&c, &format!("q{i}"), "数据源状态", T, "BSC WS 不可用")?;
         }
         let report = text(&c, &cfg, &w, T)?;
         let problems = [
             "已暂停开仓：市场冻结或订单未决，已错过减仓，请核对实际持仓，22:31。核对后在服务器上执行 sudo bash live.sh resume 解除",
-            "检测到链重组，自动交易已冻结，需要人工复核",
+            "链重组停机中，自动交易已冻结。核对持仓后在服务器上先执行 sudo bash live.sh recover，再执行 sudo bash live.sh resume",
             "数据源异常：BSC WS（连接被对方重置）",
             "最新区块停在 5 分钟前，链上数据可能中断",
             "市场 5263346 已冻结：本人可卖份额低于策略净持仓",
             "Predict 账户里有未成交的挂单（网页上手动挂的也算），撤掉或成交前机器人不会下单",
             "今日已实现亏损 20 U 已达上限 20 U，今天不再开新仓",
-            "有 1 笔订单状态未知，正在核对，期间那个市场不再下单",
+            "有 1 笔订单状态未知，正在核对，期间那个市场不再下单，原因：交易所查不到这笔订单。订单签名 5 分钟后过期，过期后按链上成交自动了结。超过 10 分钟还没有结果，在服务器上执行 sudo bash live.sh settle 查看并人工了结",
             // Two freezes and the pause also wait for Telegram.
             "有 22 条提醒排队未发",
         ];
@@ -2304,7 +2330,7 @@ mod tests {
         assert_eq!(lines.next(), Some("【运行】"));
         for line in [
             "开仓：已暂停（市场冻结或订单未决，已错过减仓，请核对实际持仓，22:31），仍会跟随减仓",
-            "链重组：已冻结，等待人工复核",
+            "链重组：停机中，等待人工解除",
             "【数据源】2 项正常，1 项异常",
             "异常：BSC WS（连接被对方重置）",
             "最新区块 139697000，5 分钟前",
@@ -3059,6 +3085,9 @@ mod tests {
             "INSERT INTO intents VALUES('x','h7','5263300','FAILED','7','not json')",
             [],
         )?;
+        // Why an open order waits is shown. A result makes the reason moot.
+        db::put(&c, &orders::unsettled_key("h4"), &"交易所显示还在挂单")?;
+        db::put(&c, &orders::unsettled_key("h6"), &"旧原因")?;
         let expected = format!(
             "订单持仓
 钱包余额 88.5 U，持仓成本 6.5 U，今日已实现亏损 1.5 / 20 U
@@ -3075,6 +3104,7 @@ mod tests {
 
 22:31:48 卖涨 · 5263346，跟随 {name}
 → 状态未知，正在核对，卖出 3.2 份
+没有结果的原因：交易所显示还在挂单
 
 时间未知 买涨 · 5263356，跟随 {name}
 → 已提交，等待成交，下单 5 U

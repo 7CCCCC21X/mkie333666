@@ -5,6 +5,7 @@ use super::{
     socket,
 };
 use crate::{
+    check::{recover_command, resume_command},
     config::{EXCHANGES, PREDICT_EXCHANGE, USDT},
     db,
     engine::Observation,
@@ -16,6 +17,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{StreamExt, TryStreamExt, stream, stream::BoxStream};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -26,11 +28,96 @@ use tokio::time::{MissedTickBehavior, interval, sleep, sleep_until};
 
 const MAX_INBOX_BACKLOG: usize = 8192;
 
+/// Every public node gives the logs of about this many of the newest blocks. PublicNode
+/// goes back about 10,000 (75 minutes), 48 Club 250.
+const SERVED_BLOCKS: u64 = 250;
+/// Balances are audited only this close to the newest confirmed block: a full node keeps
+/// the state of its newest 128 blocks. While the scan catches up, an audit waits.
+const AUDIT_DEPTH: u64 = 64;
+/// Why a round that was open when the confirmed record began is not traded.
+const RECORDED_LATE: &str = "开始记录时市场已开，目标初始仓位不完整";
+/// Why a round is frozen when a fill that was already acted on is no longer on the chain:
+/// what is known of that account's shares is wrong.
+const REVOKED: &str = "被跟账号的一笔成交已被链撤销";
+/// Set in the ledger by the operator's `recover`: the scan may lift a reorganisation stop.
+const RECOVER: &str = "recover";
+/// The kind of the alerts that say where the confirmed record goes on after a break.
+const RECORD: &str = "链上记录";
+/// Why the scan stands still after a reorganisation stop. No retry ends that.
+pub(super) const REORG_STOP: &str = "链重组停机中，等待人工解除";
+/// How long the scan puts up with what the nodes say about its checkpoint before it acts.
+#[derive(Clone, Copy)]
+pub(super) struct Patience {
+    /// They refuse the logs of the next block while they serve those of the newest one. The
+    /// scan then leaves the refused blocks out and starts again from the newest.
+    pub refused: Duration,
+    /// None of them has the checkpoint's block any more. The chain was reorganised below
+    /// it, so everything stops. Until then the scan only fails, and nothing is opened.
+    pub replaced: Duration,
+}
+const PATIENCE: Patience = Patience {
+    refused: Duration::from_secs(300),
+    replaced: Duration::from_secs(60),
+};
+/// How often a stopped scan looks whether the operator has asked to `recover`.
+const STOPPED_POLL: Duration = Duration::from_secs(2);
+/// No node that answers has the block of the checkpoint, at this height.
+#[derive(Debug)]
+struct Replaced(u64);
+impl std::fmt::Display for Replaced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "记录到的区块 {} 已不在链上", self.0)
+    }
+}
+impl std::error::Error for Replaced {}
+/// What keeps the scan from going on after its checkpoint, at this height.
+#[derive(Clone, Copy, PartialEq)]
+enum Stuck {
+    Refused(u64),
+    Replaced(u64),
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Head {
     pub height: u64,
     pub hash: String,
     pub time: i64,
+}
+/// Blocks the confirmed scan had to leave out: those after `from`, the last one it had
+/// read, up to and including `to`, the one it started again from.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Gap {
+    pub from: Head,
+    pub to: Head,
+}
+impl Gap {
+    fn key(&self) -> String {
+        format!("scan_gap:{:012}", self.to.height)
+    }
+}
+/// The gaps in the confirmed record, the newest first.
+fn gaps(c: &Connection) -> Result<Vec<Gap>> {
+    c.prepare_cached(
+        "SELECT value FROM kv WHERE key>'scan_gap:' AND key<'scan_gap;' ORDER BY key DESC",
+    )?
+    .query_map([], |r| r.get::<_, String>(0))?
+    .map(|row| Ok(serde_json::from_str(&row?)?))
+    .collect()
+}
+/// The time from which the confirmed record has no gap up to now. A round that was open
+/// then lacks the fills before it. `None` before the first baseline.
+pub(super) fn recorded_since(c: &Connection) -> Result<Option<i64>> {
+    let first = db::get::<i64>(c, "first_snapshot")?;
+    let last = gaps(c)?.first().map(|g| g.to.time);
+    Ok(first.max(last))
+}
+/// Whether the confirmed scan has read every block of the time from `start` to `end`.
+pub fn recorded(c: &Connection, start: i64, end: i64) -> Result<bool> {
+    Ok(db::get::<Head>(c, "head")?.is_some_and(|h| h.time >= end)
+        && db::get::<i64>(c, "first_snapshot")?.is_some_and(|t| t < start)
+        && gaps(c)?
+            .iter()
+            .all(|g| g.from.time >= end || g.to.time < start))
 }
 fn height(n: u64) -> String {
     format!("0x{n:x}")
@@ -196,6 +283,30 @@ impl ReadClients {
             .await?
             .context("RPC eth_getBlockByNumber 返回空或不匹配的结果")
     }
+    /// Whether the chain still has this block. When the node in use names another one at its
+    /// height, every node is asked. One that has the block is asked first from then on: the
+    /// nodes disagree for a while, and the record goes on with one that shares it.
+    pub(super) async fn stands(&self, block: &Head) -> Result<bool> {
+        if self.header(block.height).await?.hash == block.hash {
+            return Ok(true);
+        }
+        let holder = self.holder(block.height, &block.hash).await?;
+        if let Some(i) = holder {
+            self.prefer(i, "节点之间的区块不一致");
+        }
+        Ok(holder.is_some())
+    }
+    /// The first node, of all that answer, that has the block with this hash at height `n`.
+    async fn holder(&self, n: u64, hash: &str) -> Result<Option<usize>> {
+        let params = json!([height(n), false]);
+        let answers = self.every("eth_getBlockByNumber", params).await?;
+        Ok(answers
+            .into_iter()
+            .find(|(_, v)| {
+                parse_header(v).is_ok_and(|(head, _)| head.hash.eq_ignore_ascii_case(hash))
+            })
+            .map(|(i, _)| i))
+    }
     /// `None` while the node has not seen block `n` yet.
     async fn header_opt(&self, n: u64) -> Result<Option<Head>> {
         Ok(self.header_timed(n, false).await?.map(|(head, _)| head))
@@ -289,15 +400,25 @@ impl ReadClients {
 }
 
 impl Network {
-    pub(super) async fn reorg(&self) -> Result<()> {
+    /// Stops every automatic action: confirmed blocks the ledger relies on are no longer on
+    /// the chain. Only the scan decides this, once no node has had its checkpoint for a
+    /// while. A single node that disagrees, or a fill revoked before it was confirmed,
+    /// stops no more than that round. `recover` is the way out.
+    async fn reorg(&self) -> Result<()> {
         self.db
             .atomic(|c| {
                 db::put(c, "reorg", &true)?;
                 db::put(c, "emergency", &true)?;
+                c.execute("DELETE FROM kv WHERE key=?", [RECOVER])?;
+                let live = db::flag(c, "live")?;
                 db::pause(
                     c,
-                    "chain-reorg",
-                    "检测到链重组，已停止自动动作。请核对仓位并重建确认快照。",
+                    &format!("chain-reorg:{}", now()),
+                    &format!(
+                        "链重组：已经确认过的区块不在链上了，全部自动买卖已停止，包括跟卖。\n\
+                         请先在平台核对持仓，再在服务器上执行 {}",
+                        recover_command(live)
+                    ),
                 )
             })
             .await?;
@@ -344,10 +465,7 @@ impl Network {
                     log.address.eq_ignore_ascii_case(PREDICT_EXCHANGE),
                     "节点返回无关成交"
                 );
-                if log.removed {
-                    self.reorg().await?;
-                    bail!("日志与规范区块不符");
-                }
+                ensure!(!log.removed, "节点返回已撤销的日志");
                 match log.all_owners() {
                     Ok(owners) if owners.iter().any(|o| g.accounts.contains_key(o)) => {
                         found.insert(log.order()?, log);
@@ -413,43 +531,56 @@ impl Network {
                     .as_ref()
                     .is_none_or(|hash| !hash.eq_ignore_ascii_case(&h.hash))
             {
-                self.reorg().await?;
-                bail!("日志与规范区块不符")
+                // Nothing of this range is stored. The next round reads it again.
+                bail!("节点返回的日志与区块头不是同一个区块")
             }
             log.block_timestamp = Some(height((h.time / 1000) as u64));
         }
         Ok(found.into_values().collect())
     }
-    /// Whether the confirmed chain holds the fill `id` in the block with that hash. Unlike
-    /// [`Self::range`] this asks for every fill of the block, whoever made it.
-    async fn still_on_chain(&self, id: &str, hash: &str, block: u64) -> Result<bool> {
+    /// Whether a fill the realtime feed has acted on is on the chain. Some node has the
+    /// block it came from, or the block that took that one's place holds the same log, by
+    /// transaction and number, so that the fill still counts once. Unlike [`Self::range`]
+    /// this looks at every fill of the block, whoever made it.
+    async fn fill_stands(&self, id: &str, hash: &str, block: u64) -> Result<bool> {
+        if self.http.holder(block, hash).await?.is_some() {
+            return Ok(true);
+        }
         for (contract, event) in [
             (json!(EXCHANGES), FILLED.as_str()),
             (json!(PREDICT_EXCHANGE), ORDERS_MATCHED.as_str()),
         ] {
-            let logs = self
-                .http
-                .logs(block, block, contract, json!([event]))
-                .await?;
-            if logs.iter().any(|log| {
-                !log.removed
-                    && log.id().is_ok_and(|found| found == id)
-                    && log
-                        .block_hash
-                        .as_deref()
-                        .is_some_and(|found| found.eq_ignore_ascii_case(hash))
-            }) {
-                return Ok(true);
+            let filter = json!([{"address":contract,"topics":[event],
+                "fromBlock":height(block),"toBlock":height(block)}]);
+            for (_, answer) in self.http.every("eth_getLogs", filter).await? {
+                let logs: Vec<Log> = serde_json::from_value(answer)?;
+                if logs
+                    .iter()
+                    .any(|log| !log.removed && log.id().is_ok_and(|found| found == id))
+                {
+                    return Ok(true);
+                }
             }
         }
         Ok(false)
     }
     pub async fn sync_once(&self, range: u64) -> Result<bool> {
+        self.scan_blocks(range, false).await
+    }
+    /// One round of the confirmed scan: the next `range` blocks after the checkpoint, or the
+    /// first baseline. A `restart` leaves out the blocks after the checkpoint, whatever became
+    /// of it, and takes a new baseline at the newest confirmed block. That ends a
+    /// reorganisation stop too, if the operator asked for it. Returns whether more blocks are
+    /// waiting.
+    async fn scan_blocks(&self, range: u64, restart: bool) -> Result<bool> {
         let watch = self.watch.clone();
         let (previous, g, has_provisional) = self
             .db
             .run(move |c| {
-                ensure!(!db::flag(c, "reorg")?, "链重组待复核");
+                ensure!(
+                    !db::flag(c, "reorg")? || restart && db::flag(c, RECOVER)?,
+                    REORG_STOP
+                );
                 let has_prov: bool =
                     c.query_row("SELECT EXISTS(SELECT 1 FROM provisional)", [], |r| r.get(0))?;
                 Ok((
@@ -467,21 +598,21 @@ impl Network {
             .context("链高度不足")?;
         if let Some(p) = &previous {
             ensure!(p.height <= confirmed, "当前节点落后于账本");
-            if self.http.header(p.height).await?.hash != p.hash {
-                self.reorg().await?;
-                bail!("检查点哈希变化")
-            }
-            if p.height == confirmed {
+            if restart {
+                ensure!(p.height < confirmed, "还没有更新的确认区块");
+            } else if !self.http.stands(p).await? {
+                return Err(Replaced(p.height).into());
+            } else if p.height == confirmed {
                 self.cache.write().await.checkpoint = confirmed;
                 return Ok(false);
             }
         }
-        let n = previous
-            .as_ref()
-            .map_or(confirmed, |p| (p.height + range).min(confirmed));
+        // Where the scan goes on. `None` takes a baseline, which reads no logs.
+        let after = previous.as_ref().filter(|_| !restart);
+        let n = after.map_or(confirmed, |p| (p.height + range).min(confirmed));
         let end = self.http.header(n).await?;
         let has_predict = self.cache.read().await.has_predict() || has_provisional;
-        let rows = if let Some(p) = &previous {
+        let rows = if let Some(p) = after {
             self.range(p.height + 1, n, &g, has_predict).await?
         } else {
             Vec::new()
@@ -490,7 +621,7 @@ impl Network {
         let mut order_logs = vec![];
         let mut confirmed_fills = vec![];
         let mut relay_senders = BTreeSet::new();
-        let mut verified_ids = BTreeSet::new();
+        let mut verified = BTreeMap::new();
         for log in rows {
             if !log.address.eq_ignore_ascii_case(USDT) {
                 let id = log.id()?;
@@ -501,13 +632,13 @@ impl Network {
                         }
                     }
                 }
-                verified_ids.insert((
+                verified.insert(
                     id,
                     log.block_hash
                         .clone()
                         .unwrap_or_default()
                         .to_ascii_lowercase(),
-                ));
+                );
                 order_logs.push(log);
                 continue;
             }
@@ -528,7 +659,8 @@ impl Network {
         }
         let mut contracts = BTreeSet::new();
         for a in relay_senders {
-            if self.http.contract(&a, n).await? {
+            // The newest state: nodes no longer have that of a block far behind.
+            if self.http.contract(&a, confirmed).await? {
                 contracts.insert(a);
             }
         }
@@ -554,11 +686,14 @@ impl Network {
             }
         }
         let has_account_deposit = !incoming.is_empty();
-        let audit = g
-            .last_snapshot
-            .is_none_or(|last| n.saturating_sub(last) >= self.cfg.audit_blocks)
-            || previous.is_none();
-        let values = if audit {
+        let audit = confirmed - n <= AUDIT_DEPTH
+            && g.last_snapshot
+                .is_none_or(|last| n.saturating_sub(last) >= self.cfg.audit_blocks);
+        let values = if after.is_none() {
+            // Without the transfers up to here, no balance kept so far can be relied on.
+            let every = g.addresses(&self.watch);
+            Some(self.http.balances(&every, n).await?)
+        } else if audit {
             let all_addrs = g.addresses(&self.watch);
             let cfg_sel = self.cfg.clone();
             let w_sel = self.watch.clone();
@@ -591,15 +726,21 @@ impl Network {
         } else {
             Some(self.http.balances(&report, confirmed).await?)
         };
-        if self.http.header(n).await?.hash != end.hash {
-            self.reorg().await?;
-            bail!("确认期间发生重组")
-        }
+        // Nothing of this round is stored yet. The next one reads it again.
+        ensure!(
+            self.http.header(n).await?.hash == end.hash,
+            "核对期间区块头变化"
+        );
         let settings = self.cfg.clone();
         let w = self.watch.clone();
         let engine = self.engine.clone();
         let markets = self.cache.read().await.markets.clone();
-        let initial = previous.is_none();
+        let baseline = after.is_none();
+        let gap = previous.clone().filter(|_| restart).map(|from| Gap {
+            from,
+            to: end.clone(),
+        });
+        let after = after.cloned();
         let time = end.time;
         let result = self
             .db
@@ -609,7 +750,10 @@ impl Network {
                     "检查点已被其他事务更新"
                 );
                 let mut graph = Graph::load(c, &w)?;
-                if let Some(ref p) = previous {
+                // A restart lifts the stop with the record it starts, or not at all.
+                let reorged = db::flag(c, "reorg")?;
+                ensure!(!reorged || restart && db::flag(c, RECOVER)?, REORG_STOP);
+                if let Some(ref p) = after {
                     let mut q = c.prepare(
                         "SELECT id,block_hash,block FROM provisional WHERE block>? AND block<=?",
                     )?;
@@ -619,17 +763,26 @@ impl Network {
                             r.get::<_, i64>(2)?,
                         ))
                     })?;
-                    let mut missing = Vec::new();
+                    let (mut missing, mut moved) = (vec![], vec![]);
                     for row in observed {
-                        let (fill, block) = row?;
-                        if !verified_ids.contains(&fill) {
-                            missing.push((fill.0, fill.1, block as u64));
+                        let ((id, hash), block) = row?;
+                        match verified.get(&id) {
+                            Some(found) if *found == hash => {}
+                            // The same log, by transaction and number, in another block. It
+                            // still counts once.
+                            Some(_) => moved.push((id, hash, block as u64)),
+                            None => missing.push((id, hash, block as u64)),
                         }
                     }
                     if !missing.is_empty() {
                         return Ok(Err(missing));
                     }
+                    if !moved.is_empty() {
+                        db::audit(c, "provisional_moved", json!({"fills": moved}))?;
+                    }
                     c.execute("DELETE FROM provisional WHERE block<=?", [n as i64])?;
+                } else if let Some(gap) = &gap {
+                    leave_out(c, gap, reorged)?;
                 } else {
                     db::put(c, "first_snapshot", &end.time)?;
                 }
@@ -730,6 +883,9 @@ impl Network {
                 }
                 graph.save(c)?;
                 db::put(c, "head", &end)?;
+                if reorged {
+                    lift(c)?;
+                }
                 Ok(Ok(graph))
             })
             .await?;
@@ -739,26 +895,37 @@ impl Network {
                 // The range asks only for the wallets watched now. The fill of a wallet
                 // deleted since the realtime feed acted on it is not in that answer, and
                 // neither is one a node left out. Ask for each of them by its block.
-                for (id, hash, block) in &missing {
-                    if !self.still_on_chain(id, hash, *block).await? {
-                        self.reorg().await?;
-                        bail!("实时成交在确认后消失")
+                let (mut standing, mut revoked) = (vec![], vec![]);
+                for fill in missing {
+                    let (id, hash, block) = &fill;
+                    if self.fill_stands(id, hash, *block).await? {
+                        standing.push(fill);
+                    } else {
+                        revoked.push(fill);
                     }
                 }
-                // They stand. Nothing of this range was stored, so it is read again.
+                let tokens = self.cache.read().await.tokens.clone();
+                // Nothing of this range was stored, so it is read again without them. A fill
+                // revoked before it was confirmed spoils what is known of its round alone.
                 self.db
                     .atomic(move |c| {
-                        for (id, hash, _) in &missing {
+                        for (id, hash, _) in standing.iter().chain(&revoked) {
                             c.execute(
                                 "DELETE FROM provisional WHERE id=? AND block_hash=?",
                                 [id, hash],
                             )?;
                         }
-                        db::audit(
-                            c,
-                            "provisional_confirmed_by_block",
-                            json!({"fills": missing}),
-                        )
+                        for (id, _, block) in &revoked {
+                            freeze_revoked(c, id, *block, &tokens)?;
+                        }
+                        if !standing.is_empty() {
+                            db::audit(
+                                c,
+                                "provisional_confirmed_by_block",
+                                json!({"fills": standing}),
+                            )?;
+                        }
+                        Ok(())
                     })
                     .await?;
                 return Ok(true);
@@ -791,20 +958,95 @@ impl Network {
         }
         let mut cache = self.cache.write().await;
         cache.checkpoint = n;
-        if initial {
-            cache.first_snapshot = time;
+        if baseline {
+            cache.recorded_since = time;
         }
         cache.wallets(&self.watch, &graph);
         Ok(n < confirmed)
     }
+    /// The checkpoint, if the nodes refuse the logs of the block after it while they give
+    /// those of the newest confirmed block. After a long stop, that block is older than any
+    /// they still serve. An error that is not about its age leaves the newest failing too, or
+    /// the old one served.
+    pub(super) async fn next_block_refused(&self) -> Option<u64> {
+        let head = self
+            .db
+            .run(|c| {
+                if db::flag(c, "reorg")? {
+                    return Ok(None);
+                }
+                db::get::<Head>(c, "head")
+            })
+            .await
+            .ok()??;
+        let confirmed = self.http.tip().await.ok()?.checked_sub(self.cfg.blocks)?;
+        if confirmed.saturating_sub(head.height) <= SERVED_BLOCKS {
+            return None;
+        }
+        let served = async |n| {
+            self.http
+                .logs(n, n, json!(EXCHANGES), json!([*FILLED]))
+                .await
+                .is_ok()
+        };
+        (!served(head.height + 1).await && served(confirmed).await).then_some(head.height)
+    }
+    /// Lifts a reorganisation stop once the operator has asked for it. The record goes on
+    /// from the checkpoint if a node has that block after all, else from the newest confirmed
+    /// one. Buying and selling stay stopped until the operator resumes them. `None` when
+    /// there is no stop, and whether it was lifted otherwise.
+    async fn recover(&self, range: u64) -> Result<Option<bool>> {
+        let (stopped, asked, head) = self
+            .db
+            .run(|c| {
+                Ok((
+                    db::flag(c, "reorg")?,
+                    db::flag(c, RECOVER)?,
+                    db::get::<Head>(c, "head")?,
+                ))
+            })
+            .await?;
+        if !stopped || !asked {
+            return Ok(stopped.then_some(false));
+        }
+        if let Some(head) = head
+            && self.http.stands(&head).await?
+        {
+            self.db
+                .atomic(move |c| {
+                    lift(c)?;
+                    db::emit(
+                        c,
+                        &format!("reorg_lifted:{}", now()),
+                        RECORD,
+                        now(),
+                        &format!(
+                            "链重组停机已解除：最后确认的区块 {} 仍在链上，是节点之间一时不一致。链上记录从那里接着读，没有中断。\n{}",
+                            head.height,
+                            still_stopped(c)?
+                        ),
+                    )
+                })
+                .await?;
+        } else {
+            self.scan_blocks(range, true).await?;
+        }
+        Ok(Some(true))
+    }
     pub async fn sync_loop(&self) -> Result<()> {
+        self.scan_loop(PATIENCE).await
+    }
+    /// `patience` is [`PATIENCE`], shorter in tests.
+    pub(super) async fn scan_loop(&self, patience: Patience) -> Result<()> {
         let mut size = self.cfg.max_block_range;
         let mut failures = 0;
+        // What the nodes say about the checkpoint, and since when they do.
+        let mut stuck: Option<(Stuck, tokio::time::Instant)> = None;
         loop {
             match self.sync_once(size).await {
                 Ok(behind) => {
                     self.health("BSC RPC", true).await?;
-                    failures = 0;
+                    (failures, stuck) = (0, None);
                     size = (size + 1).min(self.cfg.max_block_range);
                     if behind {
                         continue;
@@ -814,11 +1056,191 @@ impl Network {
                 Err(e) => {
                     self.health_of("BSC RPC", Err(format!("{e:#}"))).await?;
                     size = (size / 2).max(1);
+                    match self.recover(size).await {
+                        Ok(None) => {}
+                        Ok(Some(true)) => {
+                            (failures, stuck) = (0, None);
+                            continue;
+                        }
+                        Ok(Some(false)) => {
+                            failures = 0;
+                            sleep(STOPPED_POLL).await;
+                            continue;
+                        }
+                        Err(e) => {
+                            eprintln!("解除链重组停机没有完成，稍后重试：{e:#}");
+                            backoff(&mut failures).await;
+                            continue;
+                        }
+                    }
+                    let what = match e.downcast_ref::<Replaced>() {
+                        Some(Replaced(at)) => Some(Stuck::Replaced(*at)),
+                        None => self.next_block_refused().await.map(Stuck::Refused),
+                    };
+                    stuck = what.map(|what| {
+                        stuck
+                            .filter(|(before, _)| *before == what)
+                            .unwrap_or((what, tokio::time::Instant::now()))
+                    });
+                    match stuck {
+                        Some((Stuck::Replaced(_), since))
+                            if since.elapsed() >= patience.replaced =>
+                        {
+                            self.reorg().await?;
+                            continue;
+                        }
+                        Some((Stuck::Refused(_), since)) if since.elapsed() >= patience.refused => {
+                            match self.scan_blocks(size, true).await {
+                                Ok(_) => {
+                                    self.health("BSC RPC", true).await?;
+                                    (failures, stuck) = (0, None);
+                                    continue;
+                                }
+                                Err(e) => eprintln!("重新开始链上记录失败，稍后重试：{e:#}"),
+                            }
+                        }
+                        _ => {}
+                    }
                     backoff(&mut failures).await;
                 }
             }
         }
     }
+}
+/// Freezes the round of a fill the chain has revoked, if the engine has acted on it: what the
+/// ledger holds of that account's shares is wrong, and the fill may come back under another
+/// number and count twice. `tokens` names the rounds that are loaded. Any other one is over.
+fn freeze_revoked(
+    c: &Connection,
+    id: &str,
+    block: u64,
+    tokens: &BTreeMap<String, String>,
+) -> Result<()> {
+    // One log can hold several fills. The first has the number of the log, and the others
+    // add to it.
+    let logs = c
+        .prepare_cached(
+            "SELECT payload FROM raw WHERE source='chain' AND (id=?1 OR id>?1||':' AND id<?1||';')",
+        )?
+        .query_map([id], |r| r.get::<_, String>(0))?
+        .map(|log| Ok(serde_json::from_str::<Log>(&log?)?))
+        .collect::<Result<Vec<_>>>()?;
+    if logs.is_empty() {
+        return Ok(());
+    }
+    let mut rounds = BTreeSet::new();
+    for log in &logs {
+        let traded = if log.is_orders_matched() {
+            let fills = log.raw_orders_matched()?;
+            fills.into_iter().map(|(_, _, token, ..)| token).collect()
+        } else {
+            vec![log.asset()?.0]
+        };
+        rounds.extend(traded.iter().filter_map(|token| tokens.get(token)));
+    }
+    for round in &rounds {
+        let detail = format!("区块 {block}。这一场停止自动买卖，已有持仓请到平台核对");
+        db::lock_with(c, round, REVOKED, &detail)?;
+    }
+    db::audit(
+        c,
+        "fill_revoked",
+        json!({"fill": id, "block": block, "markets": rounds}),
+    )
+}
+/// Ends a reorganisation stop. Pause and emergency stop stay until the operator resumes.
+fn lift(c: &Connection) -> Result<()> {
+    db::put(c, "reorg", &false)?;
+    c.execute("DELETE FROM kv WHERE key=?", [RECOVER])?;
+    db::audit(
+        c,
+        "reorg_lifted",
+        json!({"head": db::get::<Head>(c, "head")?}),
+    )
+}
+/// What the operator has to do after a reorganisation stop was lifted.
+fn still_stopped(c: &Connection) -> Result<String> {
+    Ok(format!(
+        "自动买卖仍然停着。核对平台持仓后，在服务器上执行 {} 恢复。",
+        resume_command(db::flag(c, "live")?)
+    ))
+}
+/// What the operator's `recover` answers. It only leaves the request in the ledger, and
+/// only when `confirmed`: the scan of the running bot does the rest. See `Network::recover`.
+pub fn request_recovery(c: &Connection, confirmed: bool) -> Result<String> {
+    ensure!(db::flag(c, "reorg")?, "没有链重组停机，不需要解除");
+    let live = db::flag(c, "live")?;
+    if !confirmed {
+        return Ok(format!(
+            "链重组停机中，自动买卖都停着。解除时机器人会这样做：\n\
+             1. 重新核对最后确认的区块。还在链上，就从那里接着记录。\n\
+             2. 不在链上，就从最新区块重新开始：中断期间的成交和转账不补录，余额全部重新读取，已经开始的场次不跟单。\n\
+             3. 跟单名单、资金设置、订单和复盘都保留。\n\
+             自动买卖不会马上恢复，要再执行 {}。\n\
+             请先在平台核对持仓。确认解除，执行：{} yes",
+            resume_command(live),
+            recover_command(live)
+        ));
+    }
+    db::put(c, RECOVER, &true)?;
+    db::audit(
+        c,
+        "recover_requested",
+        json!({"head": db::get::<Head>(c, "head")?}),
+    )?;
+    let next = if db::running(c, now())? {
+        "机器人会在几秒内重新核对，结果看“链上记录”提醒。"
+    } else {
+        "机器人没有在运行，启动后会重新核对，结果看“链上记录”提醒。"
+    };
+    Ok(format!("已收到解除请求。{next}\n{}", still_stopped(c)?))
+}
+/// Starts the confirmed record again after `gap`. Everything that relies on an unbroken one
+/// begins anew there: the fills waiting for confirmation, the time from which the REST
+/// fills of an account must have a chain fill to match, and which rounds may be traded.
+/// The gap comes from a long outage, or from a reorganisation the operator has reviewed.
+fn leave_out(c: &Connection, gap: &Gap, reorged: bool) -> Result<()> {
+    let unconfirmed = c.execute(
+        "DELETE FROM provisional WHERE block<=?",
+        [gap.to.height as i64],
+    )?;
+    c.execute(
+        "UPDATE kv SET value=?1 WHERE key>'tracked:' AND key<'tracked;' AND CAST(value AS INTEGER)<?1",
+        [gap.to.time],
+    )?;
+    db::put(c, &gap.key(), gap)?;
+    db::audit(
+        c,
+        "scan_gap",
+        json!({"gap": gap, "unconfirmed_fills": unconfirmed, "reorg": reorged}),
+    )?;
+    let (why, next) = if reorged {
+        (
+            "链重组停机已解除：之前确认的区块已不在链上，链上记录从最新区块重新开始。",
+            still_stopped(c)?,
+        )
+    } else {
+        (
+            "停机或节点中断太久，节点已不提供当时的区块，链上记录从最新区块重新开始。",
+            "这段时间已经开始的场次不跟单，之后开始的场次恢复正常。".to_owned(),
+        )
+    };
+    db::emit(
+        c,
+        &gap.key(),
+        RECORD,
+        now(),
+        &format!(
+            "{why}\n\
+             没有记录的区块：{} 到 {}（北京时间 {} 到 {}）\n\
+             这段时间里跟随钱包的成交、转账和新关联账号不会补录，余额已全部重新读取。\n{next}",
+            gap.from.height + 1,
+            gap.to.height,
+            bjt(gap.from.time),
+            bjt(gap.to.time)
+        ),
+    )?;
+    Ok(())
 }
 
 impl Network {
@@ -884,7 +1306,7 @@ impl Network {
                     books.insert(m.id.clone(), b.clone());
                 }
             }
-            let first_snapshot = cache.first_snapshot;
+            let recorded_since = cache.recorded_since;
             drop(cache);
             let engine = self.engine.clone();
             let can_trade = self.http.has_api();
@@ -958,8 +1380,8 @@ impl Network {
                         c.prepare_cached("INSERT OR IGNORE INTO timings VALUES(?,?,?,?)")?;
                     for (mi, f, log, seen) in items {
                         let m = &predict_markets[mi];
-                        if m.start <= first_snapshot {
-                            db::lock(c, &m.id, "首次启动时市场已开，目标初始仓位不完整")?;
+                        if m.start <= recorded_since {
+                            db::lock(c, &m.id, RECORDED_LATE)?;
                         }
                         timing.execute(rusqlite::params![
                             &f.id,
@@ -1033,7 +1455,7 @@ impl Network {
                 .await;
         };
         let b = cache.books.get(&m.id).cloned();
-        let missing_history = m.start <= cache.first_snapshot;
+        let missing_history = m.start <= cache.recorded_since;
         drop(cache);
         let engine = self.engine.clone();
         let can_trade = self.http.has_api();
@@ -1041,7 +1463,7 @@ impl Network {
         self.db
             .urgent(move |c| {
                 if missing_history {
-                    db::lock(c, &m.id, "首次启动时市场已开，目标初始仓位不完整")?;
+                    db::lock(c, &m.id, RECORDED_LATE)?;
                 }
                 let checkpoint = db::get::<Head>(c, "head")?.context("尚无基线")?;
                 let mut rows = Vec::with_capacity(events.len());
@@ -1297,60 +1719,23 @@ impl Network {
                 return Err(self.leave(&mut burst, e).await);
             };
             if log.removed {
-                // USDT transfers are never acted on at 0-conf; wake confirmed scanner instead of locking down.
-                if log.address.eq_ignore_ascii_case(USDT) {
-                    self.wake.notify_one();
-                    continue;
-                }
-                let removed_id = log.id().ok();
-                let mut dropped_from_burst = false;
-                if let Some(ref id) = removed_id {
-                    let before = burst.len();
-                    burst.retain(|(b, _)| b.id().ok().as_deref() != Some(id.as_str()));
-                    dropped_from_burst = burst.len() != before;
-                }
-                // Always check `provisional` even if this socket still held the log in `burst`:
-                // a peer WS node may have already flushed it into SQLite.
-                let in_provisional = if let Some(id) = removed_id {
-                    self.db
-                        .run(move |c| {
-                            Ok(
-                                c.query_row("SELECT 1 FROM provisional WHERE id=?", [&id], |r| {
-                                    r.get::<_, i64>(0)
-                                })
-                                .is_ok(),
-                            )
-                        })
-                        .await
-                        .unwrap_or(true)
-                } else {
-                    true
-                };
-                if dropped_from_burst && !in_provisional {
-                    self.wake.notify_one();
-                    continue;
-                }
-                // Only escalate to full reorg lockdown if this log affected a tracked target on a tracked market
-                // or was already committed into `provisional`. Use `*_any` helpers because `log.removed` is true.
-                let relevant = {
-                    let cache = self.cache.read().await;
-                    if log.is_orders_matched_any() {
-                        log.raw_orders_matched_any().map_or(true, |raw| {
-                            raw.iter().any(|r| {
-                                cache.targets.contains(&r.1) && cache.tokens.contains_key(&r.2)
-                            })
-                        })
-                    } else {
-                        log.owner().map_or(true, |o| cache.targets.contains(&o))
-                            && log
-                                .asset_any()
-                                .map_or(true, |(tok, _)| cache.tokens.contains_key(&tok))
+                let id = log.id().ok();
+                burst.retain(|(waiting, _)| id.is_none() || waiting.id().ok() != id);
+                // USDT transfers are read from confirmed blocks only. A fill counts as soon
+                // as a node pushes it, so its round must not go on with one that may not
+                // exist. One node says so here. The confirmed scan asks them all.
+                if let Some(id) = id.filter(|_| !log.address.eq_ignore_ascii_case(USDT)) {
+                    let block = log.order().map_or(0, |(block, _)| block);
+                    let tokens = self.cache.read().await.tokens.clone();
+                    let frozen = self
+                        .db
+                        .urgent(move |c| freeze_revoked(c, &id, block, &tokens))
+                        .await;
+                    if let Err(e) = frozen {
+                        return Err(self.leave(&mut burst, e).await);
                     }
-                };
-                if relevant || in_provisional {
-                    self.reorg().await?;
-                    bail!("订阅发现已撤销日志")
                 }
+                self.wake.notify_one();
                 continue;
             }
             if log.address.eq_ignore_ascii_case(USDT) {
@@ -1484,10 +1869,12 @@ impl Network {
                 Ok(block) => block,
                 Err(e) => return Err(self.leave(&mut burst, e).await),
             };
-            // Only a header from HTTPS can name another block.
+            // Only a header from HTTPS can name another block. Which of the two nodes is wrong
+            // is not known yet, so this fill is left to the confirmed scan.
             if hash.as_deref() != Some(block.head.hash.as_str()) {
-                self.reorg().await?;
-                bail!("WS 与 RPC 区块不一致")
+                self.wake.notify_one();
+                let e = ws_fault(anyhow::anyhow!("推送的成交与 HTTPS 节点的区块不一致"));
+                return Err(self.leave(&mut burst, e).await);
             }
             log.block_timestamp = Some(height((block.head.time / 1000) as u64));
             self.ws_hub.keep_head(block.clone());

@@ -1102,8 +1102,8 @@ impl App {
         let app = self.clone();
         Ok(
             match tokio::task::spawn_blocking(move || app.apply(action)).await?? {
-                Some(view) => json_reply(StatusCode::OK, &view),
-                None => error(StatusCode::CONFLICT, "链重组或订单未知，需先在服务器上核对"),
+                Ok(view) => json_reply(StatusCode::OK, &view),
+                Err(why) => error(StatusCode::CONFLICT, &why),
             },
         )
     }
@@ -1746,15 +1746,18 @@ impl App {
         let tx = r.transaction_with_behavior(TransactionBehavior::Deferred)?;
         report::overview_with_cached(&tx, &self.cfg, &self.w, None, cached_health)
     }
-    /// The same change and alert as the command line, marked as coming from the web.
+    /// The same change and alert as the command line, marked as coming from the web, or why
+    /// trading may not be resumed yet.
     /// Commits first and immediately releases the writer lock so emergency/pause actions
     /// are never delayed or turned into 500 errors by slow overview aggregation (UX-09).
-    fn apply(&self, action: Control) -> Result<Option<Value>> {
+    fn apply(&self, action: Control) -> Result<std::result::Result<Value, String>> {
         let state = {
             let mut c = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
-            let applied = db::write(&mut c, |c| {
-                if action == Control::Resume && (db::flag(c, "reorg")? || db::pending(c, None)?) {
-                    return Ok(false);
+            let refused = db::write(&mut c, |c| {
+                if action == Control::Resume
+                    && let Some(why) = db::resume_refused(c)?
+                {
+                    return Ok(Some(why));
                 }
                 db::control(c, action)?;
                 let time = now();
@@ -1779,10 +1782,10 @@ impl App {
                     time,
                     &format!("来自网页控制台\n{summary}"),
                 )?;
-                Ok(true)
+                Ok(None)
             })?;
-            if !applied {
-                return Ok(None);
+            if let Some(why) = refused {
+                return Ok(Err(why));
             }
             (db::flag(&c, "pause")?, db::flag(&c, "emergency")?)
         };
@@ -1808,7 +1811,7 @@ impl App {
             let tx = r.transaction_with_behavior(TransactionBehavior::Deferred)?;
             report::overview_with_cached(&tx, &self.cfg, &self.w, cached_perf, cached_health)
         })();
-        Ok(Some(match view {
+        Ok(Ok(match view {
             Ok(v) => v,
             Err(_) => json!({
                 "committed": true,

@@ -65,6 +65,7 @@ bash google-cloud.sh alerts
 | `bash google-cloud.sh pause` | 暂停开仓，允许减仓 |
 | `bash google-cloud.sh emergency` | 紧急停止全部模拟动作，重启后仍保留 |
 | `bash google-cloud.sh resume` | 本地恢复，拒绝绕过未决订单与链重组 |
+| `bash google-cloud.sh recover`、`recover-yes` | 前者只说明解除链重组停机会做什么，后者执行，之后再用 resume 恢复 |
 | `bash google-cloud.sh stop`、`start`、`restart` | 管理 systemd 进程 |
 | `bash google-cloud.sh rollback` | 切换至上次发布，保留配置和数据库 |
 | `bash google-cloud.sh shell` | 通过 IAP 登录虚拟机 |

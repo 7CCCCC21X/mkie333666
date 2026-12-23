@@ -1,5 +1,6 @@
 //! Synthetic archive for the as-of and missing data tests only.
 use super::*;
+use crate::net::chain::Head;
 use crate::{
     config::read_json,
     engine::Observation,

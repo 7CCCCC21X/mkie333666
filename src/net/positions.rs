@@ -156,10 +156,11 @@ impl Network {
         if snapshots.is_empty() {
             return Ok(());
         }
-        if self.http.header(head.height).await?.hash != head.hash {
-            self.reorg().await?;
-            anyhow::bail!("持仓核对期间发生重组");
-        }
+        // Whether that block is still on the chain is for the confirmed scan to decide.
+        ensure!(
+            self.http.header(head.height).await?.hash == head.hash,
+            "持仓核对期间区块头变化"
+        );
         let woke_any = self
             .db
             .atomic(move |c| {

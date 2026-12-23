@@ -344,6 +344,20 @@ pub fn terminal_reason_cn(reason: Option<&str>, status: Status, buy: bool) -> St
                 "未成交（接口未响应，签名过期且链上零成交）".into()
             }
         }
+        Some("UNUSABLE_EXPIRED") => {
+            if buy {
+                "未买上（交易所的回答用不了，签名过期且链上零成交）".into()
+            } else {
+                "未成交（交易所的回答用不了，签名过期且链上零成交）".into()
+            }
+        }
+        Some("SETTLED_BY_HAND") => {
+            if buy {
+                "未买上（没有等到结果，由人工了结）".into()
+            } else {
+                "未成交（没有等到结果，由人工了结）".into()
+            }
+        }
         Some(other) if other.starts_with("NOT_SENT:") => {
             let why = other.trim_start_matches("NOT_SENT:");
             if buy {
@@ -1630,9 +1644,20 @@ impl Status {
             Self::Failed => "FAILED",
         }
     }
-    fn open(self) -> bool {
+    pub(crate) fn open(self) -> bool {
         matches!(self, Self::Unknown | Self::Pending)
     }
+}
+/// Where the ledger keeps why a sent order still has no result, until it has one.
+pub(crate) fn unsettled_key(hash: &str) -> String {
+    format!("unsettled:{hash}")
+}
+/// Why a sent order still has no result. Nothing for one that has.
+pub(crate) fn unsettled(c: &Connection, i: &Intent) -> Result<Option<String>> {
+    if !i.status.open() {
+        return Ok(None);
+    }
+    db::get(c, &unsettled_key(&i.hash))
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Receipt {
@@ -1711,7 +1736,7 @@ pub struct Intent {
     /// Sanitized human-readable exchange/local error message (bounded, secrets stripped).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
-    /// Cancellation/void originator (`EXCHANGE`, `BOT`, `PREFLIGHT`, `TIMEOUT`).
+    /// Cancellation/void originator (`EXCHANGE`, `BOT`, `PREFLIGHT`, `TIMEOUT`, `OPERATOR`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancel_source: Option<String>,
     /// True when this BUY is a subsequent partial fill of the SAME target `order_hash` in
@@ -1964,9 +1989,10 @@ pub fn reconcile(
     {
         return Ok(ZERO);
     }
-    let delta = r.qty.minus(prev.qty)?;
-    let cash = r.cash.minus(prev.cash)?;
-    let fee = r.fee_asset.minus(prev.fee_asset)?;
+    let less = "确认的成交比已入账的少";
+    let delta = r.qty.minus(prev.qty).context(less)?;
+    let cash = r.cash.minus(prev.cash).context(less)?;
+    let fee = r.fee_asset.minus(prev.fee_asset).context(less)?;
     let (least, most) = intent
         .shares
         .unwrap_or((intent.expected.qty, intent.expected.qty));
@@ -2658,16 +2684,22 @@ pub fn reconcile(
         Status::Unknown | Status::Failed | Status::PartialCancelled
     ) && !exited
     {
+        let why = db::get::<String>(c, &unsettled_key(hash))?
+            .map_or(String::new(), |why| format!("\n原因：{why}"));
         db::pause(
             c,
             hash,
             &format!(
-                "{}，市场 {}，策略订单 {}，禁止重复提交，需核对剩余持仓",
+                "{}，市场 {}，策略订单 {}，禁止重复提交，需核对剩余持仓{why}",
                 status.name(),
                 intent.market,
                 hash
             ),
         )?;
+    }
+    if !status.open() {
+        c.prepare_cached("DELETE FROM kv WHERE key=?")?
+            .execute([unsettled_key(hash)])?;
     }
     Ok(delta)
 }

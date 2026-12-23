@@ -92,6 +92,53 @@ fn offline_instance_has_heartbeat_singleton_and_persistent_stop() -> Result<()> 
     Ok(())
 }
 
+/// Lifting a reorganisation stop takes two steps and the ledger alone: `recover` says what
+/// it would do, `recover yes` leaves the request for the resident process.
+#[test]
+fn a_reorganisation_stop_is_explained_first_and_lifted_only_on_yes() -> Result<()> {
+    use predict_cluster::db;
+    let dir = tempfile::tempdir()?;
+    let run = |args: &[&str]| -> Result<(bool, String)> {
+        let out = bot(dir.path())
+            // Not needed: a stop can be lifted while the settings do not load.
+            .args(["--config", "/does/not/exist"])
+            .args(args)
+            .output()?;
+        let text = [out.stdout, out.stderr].concat();
+        Ok((out.status.success(), String::from_utf8(text)?))
+    };
+    let refused = |args: &[&str], why: &str| -> Result<()> {
+        let (ok, text) = run(args)?;
+        assert!(!ok && text.contains(why), "{args:?}: {text}");
+        Ok(())
+    };
+    refused(&["recover", "yes"], "还没有账本")?;
+    assert!(dir.path().read_dir()?.next().is_none());
+    let c = db::open(dir.path().join(db::DATABASE))?;
+    refused(&["recover"], "没有链重组停机")?;
+    refused(&["recover", "yes"], "没有链重组停机")?;
+    for flag in ["reorg", "emergency", "pause"] {
+        db::put(&c, flag, &true)?;
+    }
+    refused(&["recover", "no"], "yes")?;
+    let resume = bot(dir.path()).arg("resume").output()?;
+    let text = String::from_utf8(resume.stderr)?;
+    assert!(
+        !resume.status.success() && text.contains("predict-cluster recover"),
+        "{text}"
+    );
+    let (ok, text) = run(&["recover"])?;
+    assert!(ok && text.contains("predict-cluster recover yes"), "{text}");
+    assert!(!db::flag(&c, "recover")?, "only explained");
+    let (ok, text) = run(&["recover", "yes"])?;
+    assert!(ok && text.contains("没有在运行"), "{text}");
+    assert!(db::flag(&c, "recover")?);
+    // The scan lifts the stop, not the command.
+    for flag in ["reorg", "emergency", "pause"] {
+        assert!(db::flag(&c, flag)?, "{flag}");
+    }
+    Ok(())
+}
 #[test]
 fn comparison_is_read_only_and_does_not_invent_missing_books() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -286,6 +333,50 @@ fn live_check_refuses_paper_and_bad_key_files_before_any_network_call() -> Resul
         assert!(!out.status.success() && !err.contains(&value[2..]));
     }
     assert!(dir.path().read_dir()?.next().is_none());
+    Ok(())
+}
+#[test]
+fn closing_orders_by_hand_is_for_a_live_ledger_only() -> Result<()> {
+    use predict_cluster::db;
+    let dir = tempfile::tempdir()?;
+    // Anything but yes is a typing error, not a preview.
+    let out = bot(dir.path()).args(["settle", "no"]).output()?;
+    assert_eq!(out.status.code(), Some(2));
+    for args in [&["settle"][..], &["settle", "yes"]] {
+        let out = bot(dir.path()).args(args).output()?;
+        assert!(!out.status.success());
+        assert!(String::from_utf8(out.stderr)?.contains("了结订单只用于实盘"));
+    }
+    assert!(dir.path().read_dir()?.next().is_none());
+    if !cfg!(feature = "exchange") {
+        return Ok(());
+    }
+    let secrets = tempfile::tempdir()?;
+    let risk = secrets.path().join("risk.json");
+    std::fs::copy("deploy/live/risk.json", &risk)?;
+    let wallet = "0x1111111111111111111111111111111111111111";
+    {
+        let c = db::open(dir.path().join("predict-rust-live.sqlite"))?;
+        db::put(&c, "live", &true)?;
+        db::put(&c, "executor", wallet)?;
+    }
+    for args in [&["settle"][..], &["settle", "yes"]] {
+        let out = bot(dir.path())
+            .env("MODE", "live")
+            .env("FEED", "network")
+            .env("EXECUTION_ADDRESS", wallet)
+            .env("LIVE_CONFIRM", format!("I_ACCEPT_REAL_ORDERS_FOR_{wallet}"))
+            .env("LIVE_RISK_FILE", &risk)
+            .env("LIVE_ALLOWLIST", "all")
+            .args(args)
+            .output()?;
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{err}");
+        assert_eq!(
+            String::from_utf8(out.stdout)?.trim(),
+            "没有等结果的订单，不需要了结"
+        );
+    }
     Ok(())
 }
 #[test]

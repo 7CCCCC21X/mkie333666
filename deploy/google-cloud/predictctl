@@ -23,10 +23,13 @@ case $1 in
       -p WorkingDirectory=/opt/predict-paper/current /opt/predict-paper/current/predict-cluster \
       --data-dir /var/lib/predict-paper --config /etc/predict-paper/config.json \
       --markets /etc/predict-paper/markets.json latency ;;
-  status|health|report|decisions|orders|review|quality|watch|balances|alerts|pause|emergency|resume|replay|compare|tg-test)
+  status|health|report|decisions|orders|review|quality|watch|balances|alerts|pause|emergency|resume|recover|recover-yes|replay|compare|tg-test)
+    # recover-yes is the confirmed form, `recover yes`.
+    args=("${1%-yes}")
+    [[ $1 != *-yes ]] || args+=(yes)
     exec runuser -u predict-paper -- env -i MODE=paper TELEGRAM_SEND=no FEED=offline \
       ./predict-cluster --data-dir /var/lib/predict-paper --config /etc/predict-paper/config.json \
-      --markets /etc/predict-paper/markets.json "$1" ;;
+      --markets /etc/predict-paper/markets.json "${args[@]}" ;;
   backup)
     # Online WAL-safe SQLite snapshot with owner-only permissions; keeps newest 14 backups.
     src=/var/lib/predict-paper/predict-rust-paper.sqlite

@@ -1,5 +1,5 @@
 use crate::units::{bjt, now};
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -342,12 +342,25 @@ pub enum Control {
     Emergency,
     Resume,
 }
+/// Why trading may not be resumed now, for the person who asks for it.
+pub fn resume_refused(db: &Connection) -> Result<Option<String>> {
+    if flag(db, "reorg")? {
+        let recover = crate::check::recover_command(flag(db, "live")?);
+        return Ok(Some(format!("链重组停机中，先在服务器上执行 {recover}")));
+    }
+    let waiting = pending(db, None)?;
+    Ok(waiting.then(|| {
+        format!(
+            "有订单还没有结果，核对完才能恢复。超过 10 分钟还没有结果，执行 {} 查看并人工了结",
+            crate::check::SETTLE
+        )
+    }))
+}
 pub fn control(db: &Connection, action: Control) -> Result<()> {
     if action == Control::Resume {
-        ensure!(
-            !flag(db, "reorg")? && !pending(db, None)?,
-            "链重组或订单未知，需先核对"
-        );
+        if let Some(why) = resume_refused(db)? {
+            bail!(why);
+        }
         put(db, "emergency", &false)?;
     }
     put(db, "pause", &(action != Control::Resume))?;

@@ -935,6 +935,22 @@ fn auto_wake_scheduler_master_switch_and_alerts() -> Result<()> {
         "failed woken wallet must re-enter priority queue once backoff expires"
     );
 
+    // An account whose balance is not known is read at once, however low its tier is.
+    let read = |g: &Graph| {
+        let none = BTreeSet::new();
+        tier::select_balance_audit_targets(&c, &cfg, &w, &all_targets, g, &none, now_ms + 9_000)
+    };
+    let mut known = g.clone();
+    for a in &all_targets {
+        known.balances.entry(a.clone()).or_insert(ZERO);
+    }
+    let chosen = read(&known)?;
+    let resting = all_targets.iter().find(|a| !chosen.contains(*a));
+    let resting = resting.expect("some account is not due yet");
+    known.balances.remove(resting);
+    let more = read(&known)?;
+    assert!(more.contains(resting) && more.len() == chosen.len() + 1);
+
     // Scenario 22: Master fallback switch `enabled = false` immediately disables smart dormancy!
     let off = TierConfig {
         enabled: false,

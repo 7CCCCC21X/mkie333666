@@ -1,5 +1,6 @@
 use crate::{telegram::secret, units::now};
 use anyhow::{Context, Result, bail, ensure};
+use futures_util::future::join_all;
 use reqwest::{
     Client, Response,
     header::{HeaderValue, RETRY_AFTER},
@@ -405,6 +406,37 @@ impl ReadClients {
         }
         // Every node failed or waits out a rate limit: the usual way reports or waits.
         self.rpc_opt(METHOD, params).await
+    }
+    /// Asks every node at once and returns the answers that hold data, each with the number
+    /// of its node. A node that fails, waits out a rate limit or has no data is left out.
+    /// An error when none is left.
+    pub(crate) async fn every(&self, method: &str, params: Value) -> Result<Vec<(usize, Value)>> {
+        let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+        let count = self.rpc.len();
+        let first = self.rpc_in_use.load(Ordering::Relaxed) % count;
+        let asked = (0..count).map(|i| self.answer(i, first, method, &body));
+        let (mut found, mut failure) = (vec![], None::<anyhow::Error>);
+        for (i, answer) in join_all(asked).await.into_iter().enumerate() {
+            match answer {
+                Ok(Answer::Data(v)) => found.push((i, v)),
+                Ok(Answer::Empty | Answer::Busy(_)) => {}
+                Err(e) => {
+                    failure.get_or_insert(e);
+                }
+            }
+        }
+        if found.is_empty() {
+            return Err(failure.unwrap_or_else(|| anyhow::anyhow!("没有节点能回答 RPC {method}")));
+        }
+        Ok(found)
+    }
+    /// Asks node `i` first from now on.
+    pub(crate) fn prefer(&self, i: usize, why: &str) {
+        self.lead(
+            i,
+            self.rpc_in_use.load(Ordering::Relaxed) % self.rpc.len(),
+            why,
+        );
     }
     /// The node asked first, for the tests.
     #[cfg(test)]

@@ -29,6 +29,11 @@ struct Calls {
     open: AtomicBool,
     /// Order lookups answer 404, as for an order the venue never recorded.
     missing: AtomicBool,
+    /// Fields that replace those of the venue's answer about an order. `Null` replaces the
+    /// whole answer.
+    answer: Mutex<Option<Value>>,
+    /// The fee in shares the chain shows for a buy, if not the usual one.
+    fee: Mutex<Option<Amount>>,
     /// Added to every block time, to move the chain past an order's expiration.
     clock: std::sync::atomic::AtomicI64,
     /// The book moved within the slippage: a buy gets 9.9 shares for its cost, not 10.
@@ -100,8 +105,14 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
                     "OPEN" if calls.partial_open.load(SeqCst) => "5000000000000000000".to_owned(),
                     _ => "0".to_owned(),
                 };
-                ok(json!({"marketId":77,"strategy":"MARKET","order":order,"status":status,
-                  "amountFilled":filled_str}))
+                let mut data=json!({"marketId":77,"strategy":"MARKET","order":order,"status":status,
+                  "amountFilled":filled_str});
+                match &*calls.answer.lock().unwrap(){
+                    None=>{},
+                    Some(Value::Object(fields))=>for (k,v) in fields{data[k]=v.clone()},
+                    Some(other)=>data=other.clone(),
+                }
+                ok(data)
             },
             "/" if b["method"]=="eth_getBlockByNumber"=>rpc(block(hex_height(&scalar(&b["params"][0]).unwrap()).unwrap(),now()+calls.clock.load(SeqCst))),
             "/" if b["method"]=="eth_chainId"=>rpc(json!("0x38")),
@@ -142,6 +153,9 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
                 let status = calls.status.lock().unwrap().clone();
                 let partial = status == "OPEN" && calls.partial_open.load(SeqCst);
                 if status != "FILLED" && !partial {return rpc(json!([]))}
+                let n=match calls.fill_block.load(SeqCst){0=>51,n=>n};
+                let asked=|k:&str|hex_height(filter[k].as_str().unwrap()).unwrap();
+                if !(asked("fromBlock")..=asked("toBlock")).contains(&n) {return rpc(json!([]))}
                 let token=o["tokenId"].as_str().unwrap().parse::<ethnum::U256>().unwrap();
                 let is_sell = o["side"] == 1;
                 let data = if is_sell {
@@ -158,9 +172,9 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
                     } else {
                         (amount("5").0, amount(if calls.fewer.load(SeqCst){"9.9"}else{"10"}).0, amount("0.03").0)
                     };
+                    let fee = calls.fee.lock().unwrap().map_or(fee, |fee| fee.0);
                     format!("0x{:064x}{token:064x}{cost:064x}{shares:064x}{fee:064x}", 0u8)
                 };
-                let n=match calls.fill_block.load(SeqCst){0=>51,n=>n};
                 let log=json!({"address":filter["address"],"transactionHash":keccak(if is_sell { "own-sell-fill" } else { "own-fill" }),"blockHash":keccak(n.to_string()),
                    "blockNumber":format!("0x{n:x}"),"logIndex":if is_sell { "0x7" } else { "0x6" },"topics":[*FILLED,o["hash"],filter["topics"][2],topic_address(filter["address"].as_str().unwrap())],
                    "data":data});
@@ -279,12 +293,36 @@ impl TestRun {
         db::put(&c, "execution_cash", &state.cash)?;
         db::write(&mut c, |c| Ok(self.net.engine.ingest(c, ob, &f)?.intent))
     }
+    /// The next confirmed block lies past the expiration of an order signed now, plus the
+    /// margin.
+    fn pass_expiration(&self, c: &Connection) -> Result<()> {
+        self.calls.clock.store(PAST, SeqCst);
+        let next = Head {
+            height: 52,
+            hash: keccak("52"),
+            time: now(),
+        };
+        db::put(c, "head", &next)
+    }
+    /// A sent order that the venue shows as open and that waits for a result for longer
+    /// than a pending answer may take. 5 of its 10 shares are filled on chain if `partly`.
+    async fn waiting(&self, partly: bool) -> Result<(Connection, String)> {
+        *self.calls.status.lock().unwrap() = "OPEN".to_owned();
+        self.calls.partial_open.store(partly, SeqCst);
+        let h = self.plan(amount("10"))?.unwrap();
+        self.x.dispatch(&self.net, &self.take()?.unwrap()).await?;
+        let c = db::open(&self.path)?;
+        age(&c, &h, self.net.cfg.reconcile_ms + 1)?;
+        Ok((c, h))
+    }
     fn take(&self) -> Result<Option<Job>> {
         // New connection mimics a new process observing a durable dispatch marker.
         let mut f = db::open(&self.path)?;
         db::write(&mut f, |c| claim(c, &self.net.cfg, now()))
     }
 }
+/// Milliseconds after which the signature of an order signed now has expired, with the margin.
+const PAST: i64 = 1000 * (300 + EXPIRY_MARGIN_S + 5);
 /// Lets `ms` pass for a sent order: its send time and speed bump end move into the past.
 fn age(c: &Connection, hash: &str, ms: i64) -> Result<()> {
     let k = format!("job:{hash}");
@@ -337,6 +375,75 @@ async fn timeout_then_confirmed_on_chain_never_resubmits_after_restart() -> Resu
         )?,
         0
     );
+    Ok(())
+}
+/// A fill of ours was read up to a block that is not on the chain any more. While the
+/// confirmed scan still relies on replaced blocks too, the order waits. Once the scan stands
+/// on the chain again, the fills of that order are read anew from where it was signed, and
+/// nothing else is touched.
+#[tokio::test]
+async fn a_replaced_block_makes_the_fills_of_its_order_read_again() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    *t.calls.status.lock().unwrap() = "OPEN".to_owned();
+    t.calls.partial_open.store(true, SeqCst);
+    let hash = t.plan(amount("10"))?.unwrap();
+    t.x.dispatch(&t.net, &t.take()?.unwrap()).await?;
+    t.x.poll(&t.net, &t.take()?.unwrap()).await?;
+    let c = db::open(&t.path)?;
+    let credited = || Ok::<_, anyhow::Error>(Intent::by_hash(&c, &hash)?.unwrap().filled.qty);
+    assert_eq!(credited()?, amount("5"));
+    let key = format!("proof:{hash}");
+    let proof = || Ok::<_, anyhow::Error>(db::get::<Evidence>(&c, &key)?.unwrap());
+    let own = || {
+        let rows = "SELECT id FROM raw WHERE source='own' ORDER BY id";
+        c.prepare(rows)?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+    };
+    let (read, before) = (proof()?, own()?);
+    assert_eq!((read.receipt.qty, before.len()), (amount("5"), 1));
+    // A fill of another order, whose id sorts next to these.
+    db::raw(&c, "own", &format!("{hash}x:other"), now(), &json!({}))?;
+    let replaced = Head {
+        height: 51,
+        hash: keccak("replaced"),
+        time: now(),
+    };
+    let put_proof = |checkpoint: &Head| {
+        let checkpoint = Some(checkpoint.clone());
+        let receipt = read.receipt.clone();
+        db::put(
+            &c,
+            &key,
+            &Evidence {
+                checkpoint,
+                receipt,
+            },
+        )
+    };
+    // The scan has not noticed yet: its last block is the replaced one as well.
+    let head = db::get::<Head>(&c, "head")?.unwrap();
+    put_proof(&replaced)?;
+    db::put(&c, "head", &replaced)?;
+    let e = t.x.poll(&t.net, &t.take()?.unwrap()).await.unwrap_err();
+    assert!(e.to_string().contains("区块头变化"), "{e}");
+    assert_eq!(proof()?.checkpoint.unwrap().hash, replaced.hash);
+    assert_eq!(own()?.len(), 2);
+    // It has started again from a block that stands.
+    db::put(&c, "head", &head)?;
+    t.x.poll(&t.net, &t.take()?.unwrap()).await?;
+    let read = proof()?;
+    assert_eq!(read.checkpoint.unwrap().hash, keccak("51"));
+    assert_eq!((read.receipt.qty, credited()?), (amount("5"), amount("5")));
+    let mut rows = before;
+    rows.push(format!("{hash}x:other"));
+    rows.sort();
+    assert_eq!(own()?, rows);
+    let restarts = "SELECT count(*) FROM audit WHERE kind='proof_restarted'";
+    assert_eq!(c.query_row(restarts, [], |r| r.get::<_, i64>(0))?, 1);
+    for flag in ["reorg", "emergency", "pause", "lock:77"] {
+        assert!(!db::flag(&c, flag)?, "{flag}");
+    }
     Ok(())
 }
 /// The leader paid 0.5, so the limit is 0.51 and the order may take up to 196 basis
@@ -798,7 +905,7 @@ async fn an_order_marked_unknown_before_it_was_sent_is_voided_not_stuck() -> Res
     let h = t.plan(amount("10"))?.unwrap();
     // A step before the send marker failed, which marks the order unknown.
     let j = t.take()?.unwrap();
-    t.x.unknown(&t.net, &j.hash).await?;
+    t.x.unknown(&t.net, &j.hash, "发送前出错").await?;
     let c = db::open(&t.path)?;
     assert_eq!(Intent::by_hash(&c, &h)?.unwrap().status, Status::Unknown);
     // Nothing was sent, so the next claim voids it rather than fail on every poll.
@@ -849,40 +956,340 @@ async fn an_unanswered_order_is_voided_only_once_the_chain_passes_its_expiration
         let j = t.take()?.unwrap();
         assert!(t.x.poll(&t.net, &j).await.is_err());
         assert_eq!(Intent::by_hash(&c, &h)?.unwrap().status, Status::Unknown);
-        // The next confirmed block lies past the expiration plus the margin.
-        t.calls
-            .clock
-            .store(1000 * (300 + EXPIRY_MARGIN_S + 5), SeqCst);
-        db::put(
-            &c,
-            "head",
-            &Head {
-                height: 52,
-                hash: keccak("52"),
-                time: now(),
-            },
-        )?;
+        t.pass_expiration(&c)?;
         let j = t.take()?.unwrap();
-        let result = t.x.poll(&t.net, &j).await;
-        let status = Intent::by_hash(&c, &h)?.unwrap().status;
+        t.x.poll(&t.net, &j).await?;
+        let ended = Intent::by_hash(&c, &h)?.unwrap();
+        assert!(!db::pending(&c, None)?);
+        let alert: String = c.query_row(
+            "SELECT body FROM alerts WHERE id LIKE 'receipt:%:expired'",
+            [],
+            |r| r.get(0),
+        )?;
         if filled {
-            // The chain shows a fill the venue does not know: left for a person to check.
-            assert!(result.is_err());
-            assert_eq!(status, Status::Unknown);
-            assert!(db::pending(&c, None)?);
+            // The chain shows a fill the venue does not know.
+            assert_eq!(ended.status, Status::Filled);
+            assert_eq!(ended.filled.qty, amount("10"));
+            assert!(alert.contains("已成交\n"), "{alert}");
         } else {
-            result?;
-            assert_eq!(status, Status::Cancelled);
-            assert!(!db::pending(&c, None)?);
-            let alert: String = c.query_row(
-                "SELECT body FROM alerts WHERE id LIKE 'receipt:%:expired'",
-                [],
-                |r| r.get(0),
-            )?;
-            assert!(alert.contains("签名已过期且链上没有成交"), "{alert}");
+            assert_eq!(ended.status, Status::Cancelled);
+            assert!(alert.contains("签名过期且链上零成交"), "{alert}");
         }
+        assert!(alert.contains("HTTP 404。签名已过期"), "{alert}");
         assert_eq!(t.calls.submits.load(SeqCst), 1);
     }
+    Ok(())
+}
+
+/// The venue answers, but its answer never settles the order. The order waits with the
+/// reason until its signature has expired, and then ends with what the chain shows.
+#[tokio::test]
+async fn an_answer_that_never_fits_is_settled_from_the_chain_after_the_expiration() -> Result<()> {
+    let ten = "10000000000000000000";
+    for (answer, partly, code, why) in [
+        (Value::Null, false, UNANSWERED, "交易所查不到这笔订单"),
+        (Value::Null, true, UNANSWERED, "交易所查不到这笔订单"),
+        (json!({}), false, UNUSABLE, "交易所显示还在挂单"),
+        (json!({}), true, UNUSABLE, "交易所显示还在挂单"),
+        (
+            json!({"status": "PAUSED"}),
+            false,
+            UNUSABLE,
+            "交易所给出的状态 PAUSED 对不上这笔订单",
+        ),
+        (
+            json!({"marketId": 78}),
+            true,
+            UNUSABLE,
+            "订单查询与签名意图不符",
+        ),
+        (
+            json!({"status": "FILLED", "amountFilled": ten}),
+            true,
+            UNUSABLE,
+            "交易所说成交 10 份，链上确认 5 份",
+        ),
+        (
+            json!({"status": "CANCELLED", "amountFilled": "0"}),
+            true,
+            UNUSABLE,
+            "交易所说成交 0 份，链上确认 5 份",
+        ),
+    ] {
+        let t = TestRun::init(false).await?;
+        let (c, h) = t.waiting(partly).await?;
+        *t.calls.answer.lock().unwrap() = Some(answer);
+        for _ in 0..2 {
+            if let Err(e) = t.x.poll(&t.net, &t.take()?.unwrap()).await {
+                t.x.unknown(&t.net, &h, &e.to_string()).await?;
+            }
+            let i = Intent::by_hash(&c, &h)?.unwrap();
+            assert_eq!(i.status, Status::Unknown, "{why}");
+            assert_eq!(orders::unsettled(&c, &i)?.as_deref(), Some(why));
+        }
+        // Told at once, with the pause.
+        let paused = format!("risk:{h}");
+        let alert = |id: &str| {
+            c.query_row("SELECT body FROM alerts WHERE id=?", [id], |r| {
+                r.get::<_, String>(0)
+            })
+        };
+        assert!(alert(&paused)?.ends_with(&format!("\n原因：{why}")));
+
+        t.pass_expiration(&c)?;
+        t.x.poll(&t.net, &t.take()?.unwrap()).await?;
+        let i = Intent::by_hash(&c, &h)?.unwrap();
+        let (status, qty, code) = if partly {
+            (Status::PartialCancelled, "5", None)
+        } else {
+            (Status::Cancelled, "0", Some(code))
+        };
+        assert_eq!((i.status, i.filled.qty), (status, amount(qty)), "{why}");
+        assert_eq!(i.terminal_reason.as_deref(), code, "{why}");
+        assert!(!db::pending(&c, None)?);
+        let kept = db::get::<String>(&c, &orders::unsettled_key(&h))?;
+        assert_eq!(kept, None, "the reason goes with the result");
+        let ended = alert(&format!("receipt:{h}:expired"))?;
+        assert!(ended.contains(&format!("\n{why}。签名已过期")), "{ended}");
+        assert_eq!(
+            ended.contains("请到平台核对"),
+            why != "交易所查不到这笔订单",
+            "{ended}"
+        );
+        // Nothing was sent again, and opening stays off until a person has looked.
+        assert_eq!(t.calls.submits.load(SeqCst), 1);
+        assert!(db::flag(&c, "pause")?);
+        db::control(&c, db::Control::Resume)?;
+    }
+    Ok(())
+}
+
+/// A fee the ledger cannot take is told once and never booked, whatever the venue answers.
+/// The order waits with that reason until a person closes it.
+#[tokio::test]
+async fn a_fee_the_ledger_cannot_take_leaves_the_order_to_a_person() -> Result<()> {
+    for missing in [false, true] {
+        let t = TestRun::init(false).await?;
+        let (mut c, h) = t.waiting(true).await?;
+        // As much as the shares it bought.
+        *t.calls.fee.lock().unwrap() = Some(amount("5"));
+        t.calls.missing.store(missing, SeqCst);
+        for expired in [false, true] {
+            if expired {
+                t.pass_expiration(&c)?;
+            }
+            for _ in 0..3 {
+                if let Err(e) = t.x.poll(&t.net, &t.take()?.unwrap()).await {
+                    t.x.unknown(&t.net, &h, &e.to_string()).await?;
+                }
+            }
+        }
+        let i = Intent::by_hash(&c, &h)?.unwrap();
+        assert_eq!((i.status, i.filled.qty), (Status::Unknown, ZERO));
+        let why = orders::unsettled(&c, &i)?.unwrap();
+        assert!(why.contains("异常手续费"), "{why}");
+        let told = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0));
+        for sql in [
+            "SELECT count(*) FROM audit WHERE kind='abnormal_fee'",
+            "SELECT count(*) FROM alerts WHERE kind='异常手续费告警'",
+        ] {
+            assert_eq!(told(sql)?, 1, "{sql}");
+        }
+        assert!(db::flag(&c, "pause")? && db::flag(&c, "lock:77")?);
+        let text = settle(&mut c, &t.net.cfg, true, now() + PAST)?;
+        assert!(text.contains("链上的成交入不了账") && text.contains(&why));
+        let i = Intent::by_hash(&c, &h)?.unwrap();
+        assert_eq!((i.status, i.filled.qty), (Status::Cancelled, ZERO));
+    }
+    Ok(())
+}
+
+/// A final answer first seen after the expiration needs no second look: the chain's record
+/// is complete, and the venue's own reason is kept.
+#[tokio::test]
+async fn a_final_answer_after_the_expiration_counts_at_once() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    let (c, h) = t.waiting(false).await?;
+    *t.calls.status.lock().unwrap() = "EXPIRED".to_owned();
+    t.x.poll(&t.net, &t.take()?.unwrap()).await?;
+    let i = Intent::by_hash(&c, &h)?.unwrap();
+    assert_eq!(
+        orders::unsettled(&c, &i)?.as_deref(),
+        Some("交易所已给出结果，等链上再次确认")
+    );
+    c.execute("DELETE FROM kv WHERE key LIKE 'terminal:%'", [])?;
+    t.pass_expiration(&c)?;
+    t.x.poll(&t.net, &t.take()?.unwrap()).await?;
+    let i = Intent::by_hash(&c, &h)?.unwrap();
+    assert_eq!(i.status, Status::Cancelled);
+    assert_eq!(i.terminal_reason.as_deref(), Some("EXPIRED"));
+    Ok(())
+}
+
+/// The order loop keeps the reason for the order and for the health report.
+#[tokio::test]
+async fn the_order_loop_says_why_an_order_has_no_result() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    let (c, h) = t.waiting(false).await?;
+    *t.calls.answer.lock().unwrap() = Some(json!({"marketId": 78}));
+    let told = async {
+        loop {
+            let why = db::get::<String>(&c, "why:本人订单检查")?;
+            if why.is_some() {
+                return Ok::<_, anyhow::Error>(why);
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let why = tokio::select! {
+        r = t.x.orders(&t.net) => { r?; None },
+        v = tokio::time::timeout(Duration::from_secs(5), told) => v??,
+    };
+    assert_eq!(why.as_deref(), Some("订单查询与签名意图不符"));
+    let i = Intent::by_hash(&c, &h)?.unwrap();
+    assert_eq!(i.status, Status::Unknown);
+    assert_eq!(orders::unsettled(&c, &i)?, why);
+    Ok(())
+}
+
+/// The kept parts of a ledger that closing an order touches.
+fn ledger(c: &Connection) -> Result<Vec<String>> {
+    let mut all = vec![];
+    for table in ["intents", "kv", "alerts", "audit", "delivery"] {
+        let mut q = c.prepare(&format!("SELECT * FROM {table} ORDER BY 1"))?;
+        let n = q.column_count();
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            let row = (0..n).map(|k| r.get::<_, rusqlite::types::Value>(k));
+            let row = row.collect::<rusqlite::Result<Vec<_>>>()?;
+            all.push(format!("{table} {row:?}"));
+        }
+    }
+    Ok(all)
+}
+
+/// Orders the bot cannot settle are explained to a person first, and closed only after a
+/// yes and only once nothing more can fill them.
+#[tokio::test]
+async fn an_order_is_closed_by_hand_only_after_its_expiration_and_a_yes() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    let cfg = &t.net.cfg;
+    let mut c = db::open(&t.path)?;
+    let none = "没有等结果的订单，不需要了结";
+    assert_eq!(settle(&mut c, cfg, true, now())?, none);
+    let (_, h) = t.waiting(false).await?;
+    t.x.unknown(&t.net, &h, "节点不再提供这些区块").await?;
+    // A yes changes nothing while the order can still fill.
+    let before = ledger(&c)?;
+    let early = settle(&mut c, cfg, true, now())?;
+    assert!(early.contains("现在不能了结") && early.contains("节点不再提供这些区块"));
+    assert!(!early.contains("yes") && !early.contains("已了结"));
+    assert_eq!(ledger(&c)?, before);
+    // Afterwards the text says what a yes would do, and does nothing of it.
+    let later = now() + PAST;
+    let text = settle(&mut c, cfg, false, later)?;
+    for part in [
+        "没有结果的原因：节点不再提供这些区块\n已入账 0 份，0 U\n了结后：0 份，0 U。链上记录一直没有读到",
+        "机器人没有在运行",
+        "sudo bash live.sh settle yes",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert_eq!(ledger(&c)?, before);
+    // The yes does it, once.
+    let text = settle(&mut c, cfg, true, later)?;
+    assert!(text.contains("已了结：0 份") && text.contains("live.sh resume"));
+    let i = Intent::by_hash(&c, &h)?.unwrap();
+    assert_eq!(i.status, Status::Cancelled);
+    assert_eq!(i.terminal_reason.as_deref(), Some(BY_HAND));
+    assert!(db::flag(&c, "pause")? && !db::pending(&c, None)?);
+    let audits = "SELECT count(*) FROM audit WHERE kind='order_settled_by_hand'";
+    assert_eq!(c.query_row(audits, [], |r| r.get::<_, i64>(0))?, 1);
+    assert_eq!(settle(&mut c, cfg, true, later)?, none);
+    // Neither an order nor a cancellation went out for it.
+    let sent = (&t.calls.submits, &t.calls.cancels);
+    assert_eq!((sent.0.load(SeqCst), sent.1.load(SeqCst)), (1, 0));
+    db::control(&c, db::Control::Resume)
+}
+
+/// What closing by hand books: the chain's record where the ledger can take it, and what
+/// is booked already where it cannot.
+#[tokio::test]
+async fn closing_by_hand_books_only_what_the_ledger_can_take() -> Result<()> {
+    let fills = |qty: &str, cash: &str, fee: &str| Receipt {
+        qty: amount(qty),
+        cash: amount(cash),
+        fee_asset: amount(fee),
+    };
+    // Fills booked before, the chain's record, what the order ends with, and the note.
+    for (partly, chain, ends, note) in [
+        (false, fills("5", "2.5", "0.015"), "5", "链上记录只查到"),
+        (true, fills("0", "0", "0"), "5", "比已入账的 5 份少"),
+        (false, fills("5", "2.5", "5"), "0", "Legacy 买入异常手续费"),
+        (false, fills("600", "2.5", "0"), "0", "累计成交超过委托份额"),
+    ] {
+        let t = TestRun::init(false).await?;
+        let (mut c, h) = t.waiting(partly).await?;
+        if partly {
+            t.x.poll(&t.net, &t.take()?.unwrap()).await?;
+        }
+        let read = Evidence {
+            checkpoint: Some(Head {
+                height: 51,
+                hash: keccak("51"),
+                time: now(),
+            }),
+            receipt: chain,
+        };
+        db::put(&c, &format!("proof:{h}"), &read)?;
+        let text = settle(&mut c, &t.net.cfg, true, now() + PAST)?;
+        assert!(text.contains(note), "{note}: {text}");
+        let i = Intent::by_hash(&c, &h)?.unwrap();
+        assert_eq!(i.filled.qty, amount(ends), "{note}");
+        let status = match ends {
+            "0" => Status::Cancelled,
+            _ => Status::PartialCancelled,
+        };
+        assert_eq!(i.status, status, "{note}");
+        let held = Portfolio::load(&c, &t.net.cfg, now())?;
+        let net = held.positions.get("77").map_or(ZERO, |p| p.qty);
+        assert_eq!(net > ZERO, ends != "0", "{note}");
+    }
+    // An order whose signature record cannot be read is not stuck either.
+    let t = TestRun::init(false).await?;
+    let (mut c, h) = t.waiting(false).await?;
+    db::put(&c, &format!("job:{h}"), &json!({"plan": "?"}))?;
+    let hour = 3_600_000;
+    let text = settle(&mut c, &t.net.cfg, true, now() + hour - 60_000)?;
+    assert!(text.contains("现在不能了结"), "{text}");
+    settle(&mut c, &t.net.cfg, true, now() + hour + 1000)?;
+    assert!(!db::pending(&c, None)?);
+    Ok(())
+}
+
+/// A check of an order that was under way while a person closed it changes nothing.
+#[tokio::test]
+async fn a_check_under_way_leaves_an_order_alone_that_a_person_closed() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    let (mut c, h) = t.waiting(false).await?;
+    let under_way = t.take()?.unwrap();
+    settle(&mut c, &t.net.cfg, true, now() + PAST)?;
+    let closed = |c: &Connection| -> Result<_> {
+        let i = serde_json::to_value(Intent::by_hash(c, &h)?)?;
+        let told = "SELECT count(*) FROM alerts WHERE kind='本人订单核对'";
+        Ok((i, c.query_row(told, [], |r| r.get::<_, i64>(0))?))
+    };
+    let before = closed(&c)?;
+    assert_eq!(before.1, 1);
+    // The venue shows a fill now, or nothing at all.
+    *t.calls.status.lock().unwrap() = "FILLED".to_owned();
+    t.x.poll(&t.net, &under_way).await?;
+    t.x.unknown(&t.net, &h, "迟到的错误").await?;
+    t.pass_expiration(&c)?;
+    t.calls.missing.store(true, SeqCst);
+    t.x.poll(&t.net, &under_way).await?;
+    assert_eq!(closed(&c)?, before);
+    assert_eq!(db::get::<String>(&c, &orders::unsettled_key(&h))?, None);
     Ok(())
 }
 
@@ -996,8 +1403,6 @@ async fn order_receipt_alert_includes_leader_username_and_chinese_status() -> Re
         body.contains("跟随 whale_live · 买涨 · 已成交") && body.contains(&h),
         "{body}"
     );
-    assert_eq!(status_cn(Status::Cancelled, true), "未买上（已作废）");
-    assert_eq!(status_cn(Status::Failed, true), "未买上（失败）");
     Ok(())
 }
 

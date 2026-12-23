@@ -723,6 +723,7 @@ pub fn positions(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
                 intent.side == crate::protocol::Side::Buy
             ));
             order["submitted_to_venue"] = json!(crate::orders::intent_submitted_to_venue(&intent));
+            order["unsettled"] = json!(crate::orders::unsettled(c, &intent)?);
         }
         if let Some(leader) = order["leader"].as_str() {
             order["name"] = json!(names.get(leader));
@@ -844,6 +845,10 @@ pub fn decisions_page(
                 i.side == crate::protocol::Side::Buy,
             )
         });
+        let unsettled = match &parsed {
+            Some(i) => crate::orders::unsettled(c, i)?,
+            None => None,
+        };
         let mut row = json!({
             "rowid":rowid,"id":id,"market":r.get::<_,String>(2)?,"name":names.get(wallet.as_str()),
             "wallet":wallet,"side":r.get::<_,String>(4)?,"dir":r.get::<_,String>(5)?,
@@ -859,6 +864,7 @@ pub fn decisions_page(
             "error_code":parsed.as_ref().and_then(|i| i.error_code.as_deref()),
             "error_message":parsed.as_ref().and_then(|i| i.error_message.as_deref()),
             "cancel_source":parsed.as_ref().and_then(|i| i.cancel_source.as_deref()),
+            "unsettled":unsettled,
         });
         if let Some(obj) = row.as_object_mut() {
             let extra = json!({

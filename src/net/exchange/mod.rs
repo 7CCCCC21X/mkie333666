@@ -109,6 +109,7 @@ fn signer(wallet: &str) -> Result<Signer> {
     Signer::load(&PathBuf::from(path), wallet, smart)
 }
 pub use preflight::PreflightContext;
+pub use reconcile::settle;
 
 /// `live-check`: what the resident process checks before trading, once, as a report.
 pub async fn check(cfg: &Config, w: &Watchlist, wallet: &str) -> Result<serde_json::Value> {

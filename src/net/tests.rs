@@ -6226,4 +6226,5 @@ async fn b15_compact_trailing_edge_and_pinned_decision_book_evidence() -> Result
     Ok(())
 }
 
+mod gas;
 mod reconnect;

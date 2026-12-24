@@ -1,6 +1,7 @@
 //! Read-only BSC and Predict feeds. An opt-in feature adds a separate authenticated client.
 #[cfg(feature = "exchange")]
 pub mod exchange;
+pub mod gas;
 pub mod http;
 pub mod latency;
 pub mod socket;
@@ -1053,6 +1054,7 @@ impl Network {
     async fn read_loop(&self) -> Result<()> {
         tokio::try_join!(
             self.sync_loop(),
+            self.gas_loop(),
             self.chain_race_loop(),
             self.mark_loop(),
             self.positions_loop(),

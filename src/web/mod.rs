@@ -361,6 +361,27 @@ struct FollowChange {
     revision: Option<String>,
 }
 
+/// Adds funding wallets, or with `remove` takes them off the list. With `check`, nothing is
+/// saved: the reply says what saving would do to each address.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FundersChange {
+    items: Vec<FunderItem>,
+    #[serde(default)]
+    remove: bool,
+    #[serde(default)]
+    check: bool,
+    #[serde(default)]
+    revision: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FunderItem {
+    address: String,
+    #[serde(default)]
+    name: String,
+}
+
 /// Sets or clears independent risk overrides for one watched wallet.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -808,6 +829,12 @@ impl App {
                 }
                 return self.follow_auto(req).await;
             }
+            "/api/funders" => {
+                if get {
+                    return Ok(not_allowed("POST"));
+                }
+                return self.funders(req).await;
+            }
             "/api/wallet-rule" => {
                 if get {
                     return Ok(not_allowed("POST"));
@@ -1160,6 +1187,44 @@ impl App {
         }
         let app = self.clone();
         match tokio::task::spawn_blocking(move || app.change_follow(&change)).await? {
+            Ok(view) => Ok(json_reply(StatusCode::OK, &view)),
+            Err(e) => match e.downcast_ref::<Refused>() {
+                Some(refused) => Ok(error(StatusCode::CONFLICT, &refused.0)),
+                None => Err(e),
+            },
+        }
+    }
+    /// Adds or removes funding wallets: the wallets whose gas and USDT going out are watched.
+    async fn funders(self: Arc<Self>, req: Request<Incoming>) -> Result<Reply> {
+        let body = match body(req, limit("/api/funders")).await {
+            Ok(body) => body,
+            Err(reply) => return Ok(reply),
+        };
+        let Ok(change) = serde_json::from_slice::<FundersChange>(&body) else {
+            return Ok(error(StatusCode::BAD_REQUEST, "资金钱包的格式不对"));
+        };
+        let most = crate::monitor::MOST_FUNDERS;
+        if change.items.is_empty() || change.items.len() > most {
+            return Ok(error(
+                StatusCode::BAD_REQUEST,
+                &format!("一次填 1 到 {most} 个地址"),
+            ));
+        }
+        let mut items = vec![];
+        for item in &change.items {
+            let Ok(address) = crate::units::address(&item.address) else {
+                return Ok(error(StatusCode::BAD_REQUEST, "钱包地址格式错误"));
+            };
+            items.push(Item {
+                address,
+                follow: false,
+                name: clip(&item.name, follow::NAME),
+            });
+        }
+        let app = self.clone();
+        let saved =
+            tokio::task::spawn_blocking(move || app.change_funders(&items, &change)).await?;
+        match saved {
             Ok(view) => Ok(json_reply(StatusCode::OK, &view)),
             Err(e) => match e.downcast_ref::<Refused>() {
                 Some(refused) => Ok(error(StatusCode::CONFLICT, &refused.0)),
@@ -1668,6 +1733,44 @@ impl App {
         view["changes"] = json!(lines);
         Ok(view)
     }
+    /// A check reads one snapshot and saves nothing. A change is checked again in the
+    /// transaction that saves it, against the list the check saw, and the reply is the
+    /// cluster page with the change.
+    fn change_funders(&self, items: &[Item], change: &FundersChange) -> Result<Value> {
+        use crate::monitor::{funders_change, funders_preview};
+        if change.check {
+            let mut c = self.lock_reader();
+            let tx = c.transaction()?;
+            let p = funders_preview(&tx, &self.cfg, &self.w, items, change.remove)?;
+            return Ok(json!({
+                "lines": p.lines, "save": p.save.len(), "count": p.count,
+                "problems": p.problems, "revision": p.revision,
+            }));
+        }
+        let told = {
+            let mut c = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let told = funders_change(
+                &tx,
+                &self.cfg,
+                &self.w,
+                items,
+                change.remove,
+                follow::By::Web,
+                now(),
+                change.revision.as_deref().unwrap_or(""),
+            )?;
+            tx.commit()?;
+            told
+        };
+        self.clear_caches();
+        let mut r = self.lock_reader();
+        let tx = r.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let mut view = report::watch(&tx, &self.cfg, &self.w)?;
+        // Without the line that says where the change came from.
+        view["changes"] = json!(told.lines().skip(1).collect::<Vec<_>>());
+        Ok(view)
+    }
     /// A check runs the change in a transaction that is rolled back, so that it refuses and
     /// lists exactly what saving would.
     fn change_limits(&self, change: &LimitsChange) -> Result<Value> {
@@ -1851,7 +1954,11 @@ impl App {
 fn limit(path: &str) -> usize {
     if matches!(
         path,
-        "/api/follow" | "/api/mute" | "/api/delete-accounts" | "/api/restore-accounts"
+        "/api/follow"
+            | "/api/funders"
+            | "/api/mute"
+            | "/api/delete-accounts"
+            | "/api/restore-accounts"
     ) {
         FOLLOW_LIMIT
     } else if matches!(

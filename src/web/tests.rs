@@ -1469,6 +1469,200 @@ async fn the_cluster_page_turns_automatic_following_on_and_off() -> Result<()> {
     Ok(())
 }
 
+/// The wallets whose gas and USDT going out are watched: checked first, saved only against
+/// the list the check saw, and only from the page.
+#[tokio::test]
+async fn the_cluster_page_adds_and_removes_funding_wallets() -> Result<()> {
+    let s = Console::start(false).await?;
+    let w = Watchlist::load("watchlist.json")?;
+    let c = db::open(&s.path)?;
+    let wallet = "0x00000000000000000000000000000000000000fd";
+    let other = "0x00000000000000000000000000000000000000fe";
+    let funders = || crate::monitor::funders(&c);
+    let a = s.get("/api/watch", Some(TOKEN)).await?;
+    assert_eq!(a.body["funders"], json!([]));
+    assert_eq!(a.body["funders_limit"], json!(20));
+    assert_eq!(a.body["builtin_funders"], json!(w.funding_and_relay.len()));
+
+    // Requests another site could make the browser send, and bodies the page never sends.
+    let add = json!({"items": [{"address": wallet, "name": "金主"}]});
+    let body = add.to_string();
+    let host = s.host();
+    for (extra, status) in [
+        (
+            "Sec-Fetch-Site: cross-site\r\nContent-Type: application/json\r\n",
+            403,
+        ),
+        (
+            "Origin: http://attacker.example\r\nContent-Type: application/json\r\n",
+            403,
+        ),
+        ("Content-Type: text/plain\r\n", 415),
+    ] {
+        let head = format!(
+            "POST /api/funders HTTP/1.1\r\nHost: {host}\r\n{extra}X-Console-Token: {TOKEN}\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        assert_eq!(s.send(&head, &body).await?.status, status, "{extra:?}");
+    }
+    let head = format!(
+        "POST /api/funders HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    assert_eq!(s.send(&head, &body).await?.status, 401);
+    let a = s.get("/api/funders", Some(TOKEN)).await?;
+    assert_eq!((a.status, a.header("allow")), (405, Some("POST")));
+    let many = (0..21)
+        .map(|i| json!({"address": format!("0x{:040x}", 0x1000 + i)}))
+        .collect::<Vec<_>>();
+    for bad in [
+        json!({}),
+        json!({"items": []}),
+        json!({"items": many}),
+        json!({"items": [{"address": "0x12"}]}),
+        json!({"items": [{"address": wallet, "follow": true}]}),
+        json!({"items": [{"address": wallet}], "on": true}),
+    ] {
+        let a = s.post_json("/api/funders", &bad).await?;
+        assert_eq!(a.status, 400, "{bad}");
+    }
+    // Saving without the list the check saw is refused.
+    let a = s.post_json("/api/funders", &add).await?;
+    assert_eq!(
+        (a.status, a.body["error"].as_str()),
+        (409, Some("资金钱包名单刚被改过，请重新发送"))
+    );
+    assert!(funders()?.is_empty());
+    assert!(s.alerts("资金钱包已修改")?.is_empty());
+
+    // A check says what saving would do and saves nothing.
+    let mut check = add.clone();
+    check["check"] = json!(true);
+    let plan = s.post_json("/api/funders", &check).await?;
+    assert_eq!(plan.status, 200, "{}", plan.body);
+    assert_eq!(
+        plan.body["lines"],
+        json!([format!("添加：{wallet}，备注 金主")])
+    );
+    assert_eq!(
+        (
+            &plan.body["save"],
+            &plan.body["count"],
+            &plan.body["problems"]
+        ),
+        (&json!(1), &json!(1), &json!([]))
+    );
+    assert!(funders()?.is_empty());
+    // What cannot be a funding wallet is named with the reason and is not counted.
+    let known = &w.accounts[0].address;
+    let refused = s
+        .post_json(
+            "/api/funders",
+            &json!({"items": [{"address": known}, {"address": &w.funding_and_relay[0]}], "check": true}),
+        )
+        .await?;
+    assert_eq!(refused.body["save"], json!(0), "{}", refused.body);
+    let lines = refused.body["lines"].as_array().unwrap();
+    assert!(
+        lines[0].as_str().unwrap().contains("不能添加")
+            && lines[0].as_str().unwrap().contains("Predict 账号"),
+        "{lines:?}"
+    );
+    assert!(lines[1].as_str().unwrap().contains("内置"), "{lines:?}");
+
+    // Saved against that list: the page shows it, Telegram is told, the audit says who.
+    let mut save = add.clone();
+    save["revision"] = plan.body["revision"].clone();
+    let a = s.post_json("/api/funders", &save).await?;
+    assert_eq!(a.status, 200, "{}", a.body);
+    assert_eq!(
+        a.body["changes"],
+        json!([
+            format!("添加：{wallet}，备注 金主"),
+            "现在盯 1 个资金钱包。从现在起，它转 Gas 或 USDT 给谁都会跟进，之前的转账不补查"
+        ])
+    );
+    let row = &a.body["funders"][0];
+    assert_eq!(
+        (&row["address"], &row["name"], &row["state"]),
+        (&json!(wallet), &json!("金主"), &json!("ok"))
+    );
+    assert_eq!(funders()?[wallet].name, "金主");
+    let sent = s.alerts("资金钱包已修改")?;
+    assert_eq!(sent.len(), 1);
+    assert!(
+        sent[0].contains("来自网页控制台：资金钱包已修改"),
+        "{}",
+        sent[0]
+    );
+    let audit: String = c.query_row(
+        "SELECT data FROM audit WHERE kind='funders' ORDER BY id DESC LIMIT 1",
+        [],
+        |r| r.get(0),
+    )?;
+    let audit: Value = serde_json::from_str(&audit)?;
+    assert_eq!(audit["by"], json!("web"));
+    // The same check again is stale: the list has changed since.
+    let again = json!({"items": [{"address": other}], "revision": plan.body["revision"]});
+    let a = s.post_json("/api/funders", &again).await?;
+    assert_eq!(a.status, 409, "{}", a.body);
+    assert_eq!(funders()?.len(), 1);
+
+    // Gas it hands out shows among the addresses under review as an amount of BNB. A
+    // wallet that links nothing any more shows as such.
+    let cfg = Config::load("config.json")?;
+    let fresh = "0x00000000000000000000000000000000000000fc";
+    let mut g = crate::monitor::Graph::load(&c, &w)?;
+    let hop = crate::protocol::Transfer {
+        token: crate::monitor::BNB.into(),
+        from: wallet.into(),
+        to: fresh.into(),
+        amount: "0.004".parse()?,
+        block: 9,
+        index: 0,
+        tx: crate::protocol::keccak("gas"),
+        time: now(),
+    };
+    assert!(crate::monitor::Tracker::new(&w, &cfg).gas(&c, &mut g, &hop, Some(0))?);
+    g.save(&c)?;
+    let a = s.get("/api/watch", Some(TOKEN)).await?;
+    let rows = a.body["candidates"].as_array().unwrap();
+    let row = rows.iter().find(|r| r["address"] == json!(fresh)).unwrap();
+    assert_eq!(
+        (&row["bnb"], &row["by_gas"], &row["amount"], &row["from"]),
+        (&json!(true), &json!(true), &json!("0.004"), &json!(wallet))
+    );
+    for state in ["public", "contract"] {
+        let mut g = crate::monitor::Graph::load(&c, &w)?;
+        g.public.clear();
+        match state {
+            "public" => g.public.insert(wallet.into()),
+            _ => g.contracts.insert(wallet.into()),
+        };
+        g.save(&c)?;
+        let a = s.get("/api/watch", Some(TOKEN)).await?;
+        assert_eq!(a.body["funders"][0]["state"], json!(state));
+    }
+
+    // Removing is checked and saved the same way.
+    let gone = json!({"items": [{"address": wallet}], "remove": true, "check": true});
+    let plan = s.post_json("/api/funders", &gone).await?;
+    assert_eq!(plan.body["lines"], json!(["移除：金主（0x00000000…）"]));
+    assert_eq!(plan.body["count"], json!(0));
+    assert_eq!(funders()?.len(), 1);
+    let a = s
+        .post_json(
+            "/api/funders",
+            &json!({"items": [{"address": wallet}], "remove": true, "revision": plan.body["revision"]}),
+        )
+        .await?;
+    assert_eq!(a.status, 200, "{}", a.body);
+    assert_eq!(a.body["funders"], json!([]));
+    assert!(funders()?.is_empty());
+    assert_eq!(s.alerts("资金钱包已修改")?.len(), 2);
+    Ok(())
+}
+
 #[tokio::test]
 async fn concurrent_follow_revision_conflict_and_review_cache_invalidation() -> Result<()> {
     let s = Console::start(false).await?;
@@ -3774,10 +3968,11 @@ async fn a_wallet_change_decided_on_other_global_limits_is_refused() -> Result<(
 /// until both are the same build the console only stops trading.
 #[tokio::test]
 async fn a_console_of_another_build_than_the_bot_changes_no_settings() -> Result<()> {
-    const WRITES: [&str; 12] = [
+    const WRITES: [&str; 13] = [
         "/api/limits",
         "/api/follow",
         "/api/follow-auto",
+        "/api/funders",
         "/api/wallet-rule",
         "/api/wallet-ratio",
         "/api/mute",

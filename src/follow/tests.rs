@@ -644,7 +644,7 @@ fn muting_unfollows_silences_alerts_and_preserves_cluster_discovery() -> Result<
 
     // Auto-follow and restart adoption must never re-follow a muted address.
     set_auto(&c, true, T)?;
-    let auto_msg = discovered(&c, &cfg, &target)?.unwrap_or_default();
+    let auto_msg = discovered(&c, &cfg, &target, false, T)?.unwrap_or_default();
     assert!(auto_msg.contains("已屏蔽"), "{auto_msg}");
     assert!(!next_start(&c, &cfg, &initial)?.contains(&target));
 

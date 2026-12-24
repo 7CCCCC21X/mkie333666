@@ -125,7 +125,7 @@ pub fn recorded(c: &Connection, start: i64, end: i64) -> Result<bool> {
             .iter()
             .all(|g| g.from.time >= end || g.to.time < start))
 }
-fn height(n: u64) -> String {
+pub(super) fn height(n: u64) -> String {
     format!("0x{n:x}")
 }
 /// Waits between asks for an announced block the HTTPS node has not seen yet, 620 ms in all.
@@ -825,6 +825,7 @@ impl Network {
                 && !g.public.contains(&h.from)
                 && (g.candidates.contains_key(&h.from)
                     || self.watch.funding_and_relay.contains(&h.from)
+                    || g.funders.contains_key(&h.from)
                     || grouped.iter().flatten().any(|prev| prev.to == h.from))
             {
                 relay_senders.insert(h.from.clone());
@@ -963,7 +964,7 @@ impl Network {
                 } else {
                     db::put(c, "first_snapshot", &end.time)?;
                 }
-                graph.contracts.extend(contracts);
+                graph.found_contracts(c, contracts, end.time)?;
                 let tracker = Tracker::new(&w, &settings);
                 let events = grouped.iter().flatten().cloned().collect::<Vec<_>>();
                 tracker.classify_batch(c, &mut graph, &events)?;

@@ -1277,11 +1277,28 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
         .into_iter()
         .map(|(a, x)| {
             let last = x.path.last();
+            // A hop of gas is an amount of BNB, every other one of USDT.
+            let gas = |t: &crate::protocol::Transfer| t.token == crate::monitor::BNB;
             json!({
                 "address":a,"reason":display(&x.reason),"attempts":x.attempts,"next_ms":x.next_ms,
                 "hops":x.path.len(),"amount":last.map(|t|t.amount),"time_ms":last.map(|t|t.time),
-                "from":last.map(|t|&t.from),
+                "from":last.map(|t|&t.from),"bnb":last.is_some_and(gas),
+                "by_gas":x.path.iter().any(gas),
             })
+        })
+        .collect::<Vec<_>>();
+    let funders = g
+        .funders
+        .iter()
+        .map(|(a, f)| {
+            let state = if g.public.contains(a) {
+                "public"
+            } else if g.contracts.contains(a) {
+                "contract"
+            } else {
+                "ok"
+            };
+            json!({"address":a,"name":clean(&f.name),"added_ms":f.added_ms,"state":state})
         })
         .collect::<Vec<_>>();
     let mut external = Map::new();
@@ -1308,6 +1325,8 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
         "monitor_summary":mon.summary,"tier_config":mon.config,"historical_trimmed":historical_trimmed,
         "today_bjt":today_day,
         "accounts":accounts,"candidates":candidates,"external_above":external,
+        "funders":funders,"funders_revision":crate::monitor::funders_revision(&g.funders)?,
+        "funders_limit":crate::monitor::MOST_FUNDERS,"builtin_funders":w.funding_and_relay.len(),
         "public":g.public.len(),"contracts":g.contracts.len(),"paths":g.paths.len(),
         "threshold":cfg.threshold,"head":db::get::<Value>(c,"head")?,
         "marks":db::get::<Value>(c,"balance_report")?,

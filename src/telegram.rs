@@ -228,7 +228,7 @@ const WALLET_RATIO_CONFIRM_TAG: &str = "confirm_wratio";
 /// A confirmation counts only this soon after the tap that asked for it.
 const CONFIRM_MS: i64 = 60_000;
 /// The list behind Telegram's menu button. Picking one sends it at once, like typing it.
-const MENU: [(&str, &str); 42] = [
+const MENU: [(&str, &str); 44] = [
     ("status", "查看数据源、暂停状态和持仓"),
     (
         "check",
@@ -346,6 +346,14 @@ const MENU: [(&str, &str); 42] = [
     ("follow", "加入跟单：发送后直接回复地址，核对后确认才保存"),
     ("unfollow", "取消跟单：发送后直接回复地址，核对后确认才保存"),
     ("watch", "只观察：发送后直接回复地址，核对后确认才保存"),
+    (
+        "fund",
+        "资金钱包：盯它转出的 Gas 和 USDT，发送后直接回复地址，核对后确认才保存",
+    ),
+    (
+        "unfund",
+        "移除资金钱包：发送后直接回复地址，核对后确认才保存",
+    ),
     ("pause", "暂停开仓，仍会跟随减仓（立即执行）"),
     ("emergency", "紧急停止全部自动交易，包括减仓（立即执行）"),
     ("menu", "显示按钮"),
@@ -372,6 +380,7 @@ const MENU_TEXT: &str = "按钮在输入框下方：
 输入框旁的“菜单”里也有这些指令，选中后立即执行，不再确认。
 私信机器人：
 • 改跟单名单：点“添加跟单”或发 /follow、/watch、/unfollow，核对后 60 秒内点确认保存。
+• 盯资金钱包：发 /fund 地址 备注 添加，/unfund 地址 移除，单发 /fund 看现在盯的。它给新地址转 Gas 或 USDT 会提醒，并继续盯收款地址转出的 USDT。
 • 唤醒与刷新：发 /wake 地址或名称 手动唤醒，/refresh 地址或名称 立即核验（不改跟单授权）。
 • 切跟单模式：发 /mode independent（多地址独立跟单）、/mode single（单地址先到先跟）或 /mode quorum 2（多钱包同向确认）。
 • 设全局跟单比例/固定金额：发 /ratio 5% 50 net（按目标实时净持仓 5%，上限 50 U）、/ratio 10% 50 或 /fixed 20。
@@ -428,20 +437,32 @@ impl Act {
         }
     }
 }
-/// A change of the follow list, asked for with addresses in a private chat.
+/// A change of the follow list or of the funding wallets, asked for with addresses in a
+/// private chat.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Follow,
     Watch,
     Unfollow,
+    /// A wallet whose gas and USDT going out are watched, see `monitor::funders_change`.
+    Fund,
+    Unfund,
 }
 impl Mode {
-    const ALL: [Self; 3] = [Self::Follow, Self::Watch, Self::Unfollow];
+    const ALL: [Self; 5] = [
+        Self::Follow,
+        Self::Watch,
+        Self::Unfollow,
+        Self::Fund,
+        Self::Unfund,
+    ];
     fn command(self) -> &'static str {
         match self {
             Self::Follow => "/follow",
             Self::Watch => "/watch",
             Self::Unfollow => "/unfollow",
+            Self::Fund => "/fund",
+            Self::Unfund => "/unfund",
         }
     }
     fn title(self) -> &'static str {
@@ -449,6 +470,8 @@ impl Mode {
             Self::Follow => "加入跟单",
             Self::Watch => "只观察",
             Self::Unfollow => "取消跟单",
+            Self::Fund => "添加资金钱包",
+            Self::Unfund => "移除资金钱包",
         }
     }
     fn confirm_button(self) -> &'static str {
@@ -456,6 +479,8 @@ impl Mode {
             Self::Follow => "确认跟单",
             Self::Watch => "确认只观察",
             Self::Unfollow => "确认取消跟单",
+            Self::Fund => "确认添加资金钱包",
+            Self::Unfund => "确认移除资金钱包",
         }
     }
     /// Ends the id of the reply that asks for a confirmation, and names the request.
@@ -464,6 +489,8 @@ impl Mode {
             Self::Follow => "confirm_follow",
             Self::Watch => "confirm_watch",
             Self::Unfollow => "confirm_unfollow",
+            Self::Fund => "confirm_fund",
+            Self::Unfund => "confirm_unfund",
         }
     }
     /// Ends the id of the prompt that asks for addresses, whose reply box opens by itself.
@@ -472,6 +499,8 @@ impl Mode {
             Self::Follow => "ask_follow",
             Self::Watch => "ask_watch",
             Self::Unfollow => "ask_unfollow",
+            Self::Fund => "ask_fund",
+            Self::Unfund => "ask_unfund",
         }
     }
     /// Opens that prompt. A reply to a message of this bot holding it is this change.
@@ -480,13 +509,27 @@ impl Mode {
             Self::Follow => "回复这条消息，发送要跟单的钱包地址",
             Self::Watch => "回复这条消息，发送只观察的钱包地址",
             Self::Unfollow => "回复这条消息，发送要取消跟单的钱包地址",
+            Self::Fund => "回复这条消息，发送要盯的资金钱包地址",
+            Self::Unfund => "回复这条消息，发送要移除的资金钱包地址",
         }
     }
     /// Shown in the empty reply box. Telegram allows 64 characters.
     fn placeholder(self) -> &'static str {
         match self {
-            Self::Unfollow => "0x 地址，一行一个",
-            Self::Follow | Self::Watch => "0x 地址 备注，一行一个",
+            Self::Unfollow | Self::Unfund => "0x 地址，一行一个",
+            Self::Follow | Self::Watch | Self::Fund => "0x 地址 备注，一行一个",
+        }
+    }
+    /// Whether the change is one of the funding wallets, and not of the follow list.
+    fn funding(self) -> bool {
+        matches!(self, Self::Fund | Self::Unfund)
+    }
+    /// What the change is made to, as a chat names it.
+    fn list(self) -> &'static str {
+        if self.funding() {
+            "资金钱包"
+        } else {
+            "跟单名单"
         }
     }
 }
@@ -2525,7 +2568,11 @@ fn checked(
             String::new(),
         ));
     }
-    let p = follow::preview(c, cfg, w, &items, mode == Mode::Unfollow)?;
+    let p = if mode.funding() {
+        crate::monitor::funders_preview(c, cfg, w, &items, mode == Mode::Unfund)?
+    } else {
+        follow::preview(c, cfg, w, &items, mode == Mode::Unfollow)?
+    };
     let mut reply = format!("{}前的核对：", mode.title());
     for line in &p.lines {
         reply.push('\n');
@@ -2542,12 +2589,20 @@ fn checked(
         reply.push_str("\n没有需要保存的改动。");
         return Ok((reply, vec![], String::new()));
     }
-    reply.push_str(&format!("\n保存后跟单 {} 个账号", p.count));
+    if mode.funding() {
+        reply.push_str(&format!("\n保存后盯 {} 个你添加的资金钱包", p.count));
+    } else {
+        reply.push_str(&format!("\n保存后跟单 {} 个账号", p.count));
+    }
     reply.push_str(match mode {
         Mode::Follow if db::flag(c, "live")? => "，满足跟单条件时用执行钱包的真钱下单。",
         Mode::Follow => "。",
         Mode::Watch => "。只观察的账号不跟单，只提醒资金往来和余额。",
         Mode::Unfollow => "。取消跟单的账号不再开新仓，已有持仓仍跟随它减仓。",
+        Mode::Fund => {
+            "。从保存起，它给新地址转 Gas 或 USDT 会提醒，并继续盯收款地址；它转给已知账号也会提醒。之前的转账不补查。"
+        }
+        Mode::Unfund => "。因它而在复核的地址会一并移除。",
     });
     reply.push_str(&format!(
         "\n60 秒内点“{} #{code}”保存，点“取消”放弃。",
@@ -2570,7 +2625,7 @@ fn checked(
 /// simply be sent. Leaving the list asks which accounts, so it shows them.
 fn prompt(c: &Connection, cfg: &Config, w: &Watchlist, mode: Mode) -> Result<String> {
     let mut s = format!("{}。\n一行一个 0x 地址", mode.prompt());
-    if mode != Mode::Unfollow {
+    if !matches!(mode, Mode::Unfollow | Mode::Unfund) {
         s.push_str("，地址后面可以空一格写备注");
     }
     s.push_str(&format!(
@@ -2588,6 +2643,16 @@ fn prompt(c: &Connection, cfg: &Config, w: &Watchlist, mode: Mode) -> Result<Str
                 s.push('\n');
                 s.push_str(&line);
             }
+        }
+        Mode::Fund => {
+            s.push_str(
+                "\n资金钱包是给目标的新号打钱或转 Gas 的钱包。它转出 BNB（Gas）或 USDT 给新地址，机器人会提醒并继续盯收款地址：收款地址转出的 USDT 到了谁手里、对方是不是 Predict 账号，都会提醒。它转给已知账号也会提醒。\n",
+            );
+            s.push_str(&crate::monitor::funders_text(c, w)?);
+        }
+        Mode::Unfund => {
+            s.push('\n');
+            s.push_str(&crate::monitor::funders_text(c, w)?);
         }
     }
     Ok(s)
@@ -2956,8 +3021,8 @@ impl Bot {
             let mut statement=c.prepare_cached("SELECT d.alert,d.chat,a.kind,a.body,d.attempts FROM delivery d JOIN alerts a ON a.id=d.alert
                 WHERE d.state='queued' AND d.due_ms<=? AND d.lease_until<=?
                 AND d.chat IN (SELECT value FROM json_each(?)) ORDER BY CASE
-                    WHEN a.kind IN ('紧急停止','暂停新开仓','自动恢复开仓','开仓仍在暂停','市场已冻结','链上记录','机器人状态','风控已修改','单钱包跟单比例已修改','跟单名单已修改') THEN 0
-                    WHEN a.kind IN ('余额超线','新关联账号','观察账号已添加','数据源状态','反向持仓提醒') THEN 1
+                    WHEN a.kind IN ('紧急停止','暂停新开仓','自动恢复开仓','开仓仍在暂停','市场已冻结','链上记录','机器人状态','风控已修改','单钱包跟单比例已修改','跟单名单已修改','资金钱包已修改') THEN 0
+                    WHEN a.kind IN ('余额超线','新关联账号','资金钱包动向','观察账号已添加','数据源状态','反向持仓提醒') THEN 1
                     ELSE 2 END,d.rowid LIMIT 1")?;
             let job = statement
                 .query_row(params![time, time, routes], |r| {
@@ -3698,9 +3763,15 @@ impl Bot {
                         ),
                     }
                 }
-                Ask::Change(_) | Ask::Paste | Ask::Apply(_, _) | Ask::Prompt(_) | Ask::Reply(_)
+                Ask::Change(mode) | Ask::Apply(mode, _) | Ask::Prompt(mode) | Ask::Reply(mode)
                     if !private =>
                 {
+                    format!(
+                        "{}只能在和机器人的私信里修改，请私信机器人。",
+                        mode.list()
+                    )
+                }
+                Ask::Paste if !private => {
                     "跟单名单只能在和机器人的私信里修改，请私信机器人。".to_owned()
                 }
                 Ask::Change(mode) | Ask::Apply(mode, _) | Ask::Prompt(mode) | Ask::Reply(mode)
@@ -3751,19 +3822,35 @@ impl Bot {
                     match parsed {
                         Some((items, revision)) => {
                             let (cfg, w) = self.settings.as_deref().context("缺少设置")?;
-                            match follow::change_checked(
-                                c,
-                                cfg,
-                                w,
-                                &items,
-                                By::Telegram(user),
-                                time,
-                                &revision,
-                            ) {
-                                Ok(_) => format!(
-                                    "已保存，下一笔决策起生效。现在跟单 {} 个账号。",
-                                    follow::list(c, cfg, w)?.len()
-                                ),
+                            let by = By::Telegram(user);
+                            let saved = if mode.funding() {
+                                let remove = mode == Mode::Unfund;
+                                crate::monitor::funders_change(
+                                    c, cfg, w, &items, remove, by, time, &revision,
+                                )
+                                .map(|_| {
+                                    let most = crate::monitor::MOST_FUNDERS;
+                                    crate::monitor::funders(c).map(|list| {
+                                        format!(
+                                            "已保存。现在盯 {} 个你添加的资金钱包（最多 {most} 个）。",
+                                            list.len()
+                                        )
+                                    })
+                                })
+                            } else {
+                                follow::change_checked(c, cfg, w, &items, by, time, &revision).map(
+                                    |_| {
+                                        follow::list(c, cfg, w).map(|list| {
+                                            format!(
+                                                "已保存，下一笔决策起生效。现在跟单 {} 个账号。",
+                                                list.len()
+                                            )
+                                        })
+                                    },
+                                )
+                            };
+                            match saved {
+                                Ok(told) => told?,
                                 // Checked again in this transaction: the list or the graph can
                                 // have changed since.
                                 Err(e) => match e.downcast_ref::<Refused>() {
@@ -4734,6 +4821,8 @@ mod tests {
                     "follow",
                     "unfollow",
                     "watch",
+                    "fund",
+                    "unfund",
                     "pause",
                     "emergency",
                     "menu"
@@ -5078,6 +5167,132 @@ mod tests {
             reply.contains(&format!("\n鲸鱼乙 {lower} · 最近投注 等待首次查询\n")),
             "{reply}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_private_chat_adds_and_removes_funding_wallets_on_their_buttons() -> Result<()> {
+        let mut c = db::memory()?;
+        let (bot, _, w) = follow_bot(&c)?;
+        let _ = bot.name.set("Predict_Bot".into());
+        let new = "0x00000000000000000000000000000000000000Fd";
+        let lower = new.to_ascii_lowercase();
+        let changes = |c: &Connection| -> Result<Vec<String>> {
+            let mut q =
+                c.prepare("SELECT body FROM alerts WHERE kind='资金钱包已修改' ORDER BY rowid")?;
+            let rows = q.query_map([], |r| r.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        };
+        // The command alone says what a funding wallet is, names those there are, and
+        // opens the reply box.
+        let (reply, keys) = dm(&bot, &mut c, 1, 7, "/fund")?.unwrap();
+        assert!(
+            reply.contains("\n回复这条消息，发送要盯的资金钱包地址。\n"),
+            "{reply}"
+        );
+        assert!(
+            reply.contains(&format!(
+                "\n资金钱包：你添加的 0 个（最多 20 个），内置 {} 个\n",
+                w.funding_and_relay.len()
+            )),
+            "{reply}"
+        );
+        assert_eq!(keys, ["回复：0x 地址 备注，一行一个"]);
+        // A reply to it is checked first. Nothing is saved.
+        let (reply, keys) =
+            dm_reply(&bot, &mut c, 2, 7, &format!("{new} 金主"), Some(&reply))?.unwrap();
+        assert!(
+            reply.contains(&format!(
+                "\n添加资金钱包前的核对：\n添加：{lower}，备注 金主\n保存后盯 1 个你添加的资金钱包。从保存起"
+            )),
+            "{reply}"
+        );
+        assert!(
+            reply.ends_with("60 秒内点“确认添加资金钱包 #2”保存，点“取消”放弃。"),
+            "{reply}"
+        );
+        assert_eq!(keys, ["确认添加资金钱包 #2", "取消"]);
+        assert!(crate::monitor::funders(&c)?.is_empty());
+        // The button of another change saves nothing.
+        let (reply, _) = dm(&bot, &mut c, 3, 7, "确认跟单 #2")?.unwrap();
+        assert!(reply.contains("没有保存"), "{reply}");
+        assert!(crate::monitor::funders(&c)?.is_empty());
+        // Checked again, its own button saves it, and the change is alerted with who asked.
+        let (_, keys) = dm(&bot, &mut c, 4, 7, &format!("/fund {new} 金主"))?.unwrap();
+        let (reply, _) = dm(&bot, &mut c, 5, 7, &keys[0])?.unwrap();
+        assert!(
+            reply.ends_with("已保存。现在盯 1 个你添加的资金钱包（最多 20 个）。"),
+            "{reply}"
+        );
+        assert_eq!(crate::monitor::funders(&c)?[&lower].name, "金主");
+        let alert = changes(&c)?;
+        assert_eq!(alert.len(), 1);
+        assert!(
+            alert[0].contains(&format!(
+                "\n来自 Telegram 私信：资金钱包已修改\n添加：{lower}，备注 金主\n现在盯 1 个资金钱包"
+            )),
+            "{}",
+            alert[0]
+        );
+        let audit: String = c.query_row(
+            "SELECT data FROM audit WHERE kind='funders' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let audit: Value = serde_json::from_str(&audit)?;
+        assert_eq!(
+            (audit["by"].as_str(), audit["user"].as_i64()),
+            (Some("telegram"), Some(7))
+        );
+        // The follow list is as it was: a funding wallet is not followed.
+        assert_eq!(follow::has(&c, &lower)?, Some(false));
+        // What cannot be one is named with the reason, and has no button to save it.
+        let account = &w.accounts[0].address;
+        let (reply, keys) = dm(&bot, &mut c, 6, 7, &format!("/fund {account}"))?.unwrap();
+        assert!(
+            reply.contains("不能添加：") && reply.contains("没有需要保存的改动"),
+            "{reply}"
+        );
+        assert!(!keys.iter().any(|k| k.starts_with("确认")), "{keys:?}");
+        // Removing names the wallets there are, checks, and saves on its own button.
+        let (reply, keys) = dm(&bot, &mut c, 7, 7, "/unfund")?.unwrap();
+        assert!(
+            reply.contains("\n回复这条消息，发送要移除的资金钱包地址。\n")
+                && reply.contains(&format!("\n{lower} 金主")),
+            "{reply}"
+        );
+        assert_eq!(keys, ["回复：0x 地址，一行一个"]);
+        let (reply, keys) = dm(&bot, &mut c, 8, 7, &format!("/unfund {new}"))?.unwrap();
+        assert!(
+            reply.contains("\n移除资金钱包前的核对：\n移除：金主（0x00000000…）\n保存后盯 0 个你添加的资金钱包。")
+                && reply.contains("因它而在复核的地址会一并移除"),
+            "{reply}"
+        );
+        assert_eq!(keys, ["确认移除资金钱包 #8", "取消"]);
+        let (reply, _) = dm(&bot, &mut c, 9, 7, &keys[0])?.unwrap();
+        assert!(
+            reply.ends_with("已保存。现在盯 0 个你添加的资金钱包（最多 20 个）。"),
+            "{reply}"
+        );
+        assert!(crate::monitor::funders(&c)?.is_empty());
+        assert_eq!(changes(&c)?.len(), 2);
+        // Outside a private chat the list cannot be changed.
+        let group = json!({"update_id":10,"message":{"message_id":10,"chat":{"id":-100,"type":"supergroup"},
+            "from":{"id":7},"text":format!("/fund@Predict_Bot {new}")}});
+        let mut shared = bot.clone();
+        shared.chats.push(-100);
+        shared.install(&c)?;
+        assert!(shared.handle(&mut c, &group)?);
+        let told: String = c.query_row(
+            "SELECT body FROM alerts WHERE kind='机器人状态' ORDER BY rowid DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )?;
+        assert!(
+            told.ends_with("资金钱包只能在和机器人的私信里修改，请私信机器人。"),
+            "{told}"
+        );
+        assert!(crate::monitor::funders(&c)?.is_empty());
         Ok(())
     }
 

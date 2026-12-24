@@ -326,17 +326,137 @@ pub fn resumed(db: &Connection) -> Result<Resumed> {
     Ok(get(db, RESUMED_KEY)?.unwrap_or_default())
 }
 
+/// The pauses in force: the alert each was told with, or one of the words below for a
+/// cause without an alert of its own. A person's resume ends them all.
+const CAUSES_KEY: &str = "pause_causes";
+/// A person's pause or emergency stop, as a cause.
+const BY_HAND: &str = "control";
+/// Whatever paused opening before causes were kept.
+const UNTOLD: &str = "untold";
+/// How many pauses in a row may end by themselves. More than that means something keeps
+/// orders from getting their result in time, and a person has to look.
+pub const LIFTS_IN_A_ROW: u32 = 3;
+/// How many have, since a person resumed or an order got its result in time.
+const LIFTS_KEY: &str = "pause_lifts";
+/// What the message is called that opening goes on by itself.
+pub const LIFTED: &str = "自动恢复开仓";
+/// How the end of a pause without a person is kept with the other changes of control.
+pub const LIFT: &str = "Lift";
+/// The last reminder that opening is still paused, with the resume it came after and its
+/// time: see `check::remind_paused`.
+pub(crate) const REMINDED_KEY: &str = "pause_reminded";
+
+/// The alert that tells of the pause `id`. A person's resume makes it another.
+fn pause_alert(db: &Connection, id: &str) -> Result<String> {
+    Ok(format!("risk:{id}@{}", resumed(db)?.epoch))
+}
+/// Adds `cause` to the pauses in force. Call it before the pause itself is kept.
+fn caused(db: &Connection, cause: &str) -> Result<()> {
+    let paused = flag(db, "pause")?;
+    let mut all: Vec<String> = match get(db, CAUSES_KEY)? {
+        Some(kept) if paused => kept,
+        // Paused by a version that kept no causes. Whatever it was still stands.
+        None if paused => vec![UNTOLD.to_owned()],
+        _ => vec![],
+    };
+    if !all.iter().any(|kept| kept == cause) {
+        all.push(cause.to_owned());
+        put(db, CAUSES_KEY, &all)?;
+    }
+    Ok(())
+}
+/// The alerts of the pauses in force, where the ledger knows them all.
+pub(crate) fn pauses_in_force(db: &Connection) -> Result<Option<Vec<String>>> {
+    let all = get::<Vec<String>>(db, CAUSES_KEY)?;
+    Ok(all.filter(|all| !all.iter().any(|cause| cause == UNTOLD)))
+}
+
 /// Pauses opening and says why. The same `id` is told once until a person resumes, and
-/// again when it pauses after that.
+/// again when it pauses after that. A person ends it, or [`unpause`] for this `id`.
 pub fn pause(db: &Connection, id: &str, message: &str) -> Result<()> {
     let t = now();
+    let alert = pause_alert(db, id)?;
+    caused(db, &alert)?;
     put(db, "pause", &true)?;
     // Automatic pauses (e.g. PartialCancelled / Unknown) immediately cancel all pending waits
     // and bump `control_epoch`, while leaving diagnostic `pending_gaps` inspectable until
     // `Control::Resume` clears all pre-pause gaps before reopening.
     invalidate_waits_on_pause(db)?;
-    let since = resumed(db)?.epoch;
-    emit(db, &format!("risk:{id}@{since}"), "暂停新开仓", t, message)?;
+    emit(db, &alert, "暂停新开仓", t, message)?;
+    Ok(())
+}
+/// Whether a pause that ends by itself may still do so: not after `LIFTS_IN_A_ROW` of them.
+pub fn lifts_left(db: &Connection) -> Result<bool> {
+    Ok(get::<u32>(db, LIFTS_KEY)?.unwrap_or(0) < LIFTS_IN_A_ROW)
+}
+/// Whether the pause in force can end without a person: each of its causes is an order
+/// that still has no result, and nothing else stops trading.
+pub fn may_end_by_itself(db: &Connection) -> Result<bool> {
+    if !flag(db, "pause")? || flag(db, "emergency")? || flag(db, "reorg")? || !lifts_left(db)? {
+        return Ok(false);
+    }
+    let Some(all) = get::<Vec<String>>(db, CAUSES_KEY)?.filter(|all| !all.is_empty()) else {
+        return Ok(false);
+    };
+    // Spelled like the partial index `unresolved`: see `pending`.
+    let mut q = db.prepare_cached(
+        "SELECT hash FROM intents WHERE status IN ('UNKNOWN','PENDING') AND status='UNKNOWN'",
+    )?;
+    let mut unknown = vec![];
+    for hash in q.query_map([], |r| r.get::<_, String>(0))? {
+        unknown.push(pause_alert(db, &crate::orders::unsettled_key(&hash?))?);
+    }
+    Ok(all.iter().all(|cause| unknown.contains(cause)))
+}
+/// Takes back the pause `id`: what it stood for has turned out well, as `note` tells. If
+/// nothing else keeps opening paused, opening goes on, and what the pause left over is
+/// dropped as after a person's resume. It does not go on under an emergency or
+/// reorganisation stop, nor when `LIFTS_IN_A_ROW` pauses before this one ended this way:
+/// then a person has to resume. Returns whether opening goes on.
+pub fn unpause(db: &Connection, id: &str, note: &str) -> Result<bool> {
+    if !flag(db, "pause")? || flag(db, "emergency")? || flag(db, "reorg")? {
+        return Ok(false);
+    }
+    let Some(mut all) = get::<Vec<String>>(db, CAUSES_KEY)? else {
+        return Ok(false);
+    };
+    let cause = pause_alert(db, id)?;
+    let Some(at) = all.iter().position(|kept| *kept == cause) else {
+        return Ok(false);
+    };
+    all.remove(at);
+    if !all.is_empty() {
+        put(db, CAUSES_KEY, &all)?;
+        return Ok(false);
+    }
+    let t = now();
+    let lifts = get::<u32>(db, LIFTS_KEY)?.unwrap_or(0);
+    if lifts >= LIFTS_IN_A_ROW {
+        let stays = pause_alert(db, "lifts")?;
+        put(db, CAUSES_KEY, &[&stays])?;
+        let resume = crate::check::resume_command(flag(db, "live")?);
+        let body = format!(
+            "连续 {} 笔订单的结果确认得太慢，已自动恢复 {lifts} 次，这次保持暂停\n{note}\n请检查网络、节点和 Predict 接口，核对持仓后在服务器上执行 {resume} 解除",
+            lifts + 1
+        );
+        emit(db, &stays, "暂停新开仓", t, &body)?;
+        return Ok(false);
+    }
+    put(db, "pause", &false)?;
+    put(db, LIFTS_KEY, &(lifts + 1))?;
+    db.prepare_cached("DELETE FROM kv WHERE key IN (?,?)")?
+        .execute([CAUSES_KEY, REMINDED_KEY])?;
+    let why = "订单结果已确认，自动恢复开仓，清理暂停期间旧待补漏单";
+    invalidate_pending_on_control(db, why, t)?;
+    audit(db, "control", LIFT)?;
+    let body = format!("{note}\n没有别的暂停原因，已自动恢复开仓");
+    emit(db, &format!("lift:{cause}"), LIFTED, t, &body)?;
+    Ok(true)
+}
+/// An order got its result in time. A pause for one that does not may end by itself again.
+pub fn settled_in_time(db: &Connection) -> Result<()> {
+    db.prepare_cached("DELETE FROM kv WHERE key=?")?
+        .execute([LIFTS_KEY])?;
     Ok(())
 }
 pub fn lock(db: &Connection, id: &str, why: &str) -> Result<()> {
@@ -391,6 +511,10 @@ pub fn control(db: &Connection, action: Control) -> Result<()> {
             bail!(why);
         }
         put(db, "emergency", &false)?;
+        db.prepare_cached("DELETE FROM kv WHERE key IN (?,?)")?
+            .execute([CAUSES_KEY, LIFTS_KEY])?;
+    } else {
+        caused(db, BY_HAND)?;
     }
     put(db, "pause", &(action != Control::Resume))?;
     if action == Control::Emergency {
@@ -1599,6 +1723,228 @@ mod tests {
         control(&c, Control::Resume)?;
         let second = resumed(&c)?;
         assert!(second.epoch > first.epoch && second.order == 2);
+        Ok(())
+    }
+
+    /// The alerts of one kind, the oldest first.
+    fn told(c: &Connection, kind: &str) -> Result<Vec<String>> {
+        let mut q = c.prepare("SELECT body FROM alerts WHERE kind=? ORDER BY rowid")?;
+        let rows = q.query_map([kind], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+    fn lifts(c: &Connection) -> Result<i64> {
+        let n = r#"SELECT count(*) FROM audit WHERE kind='control' AND data='"Lift"'"#;
+        Ok(c.query_row(n, [], |r| r.get(0))?)
+    }
+
+    /// A pause that is taken back ends when it was the only one, and what the pause left
+    /// over goes as after a person's resume. Any other cause keeps opening paused.
+    #[test]
+    fn a_pause_that_is_taken_back_ends_only_when_nothing_else_keeps_it() -> Result<()> {
+        let c = memory()?;
+        put(&c, "live", &true)?;
+        // Not paused: nothing to take back.
+        assert!(!unpause(&c, "a", "订单 a 全部成交")?);
+        assert!(told(&c, LIFTED)?.is_empty());
+
+        pause(&c, "a", "订单 a 结果不明")?;
+        put(&c, "pending_waits", &json!([1]))?;
+        put(&c, REMINDED_KEY, &(0u64, 5i64))?;
+        let (epoch, before) = (control_epoch(&c)?, resumed(&c)?);
+        assert_eq!(pauses_in_force(&c)?, Some(vec!["risk:a@0".to_owned()]));
+        // Another pause's name takes nothing back.
+        assert!(!unpause(&c, "b", "订单 b 全部成交")? && flag(&c, "pause")?);
+        assert!(unpause(&c, "a", "订单 a 全部成交")?);
+        assert!(!flag(&c, "pause")?);
+        let lifted = told(&c, LIFTED)?;
+        assert_eq!(lifted.len(), 1);
+        assert!(
+            lifted[0].ends_with("订单 a 全部成交\n没有别的暂停原因，已自动恢复开仓"),
+            "{lifted:?}"
+        );
+        // Waits from before are gone and new ones start over, as after a resume. The
+        // person's own resume is left as it was: nobody has looked.
+        assert!(control_epoch(&c)? > epoch && resumed(&c)? == before);
+        assert_eq!(get::<Value>(&c, "pending_waits")?, None);
+        assert_eq!(get::<Value>(&c, REMINDED_KEY)?, None);
+        assert_eq!((lifts(&c)?, pauses_in_force(&c)?), (1, None));
+        // Taken back twice: nothing happens.
+        assert!(!unpause(&c, "a", "订单 a 全部成交")?);
+        assert_eq!(told(&c, LIFTED)?.len(), 1);
+
+        // Whatever else pauses keeps it, in either order, until a person resumes.
+        for other_first in [false, true] {
+            let c = memory()?;
+            if other_first {
+                pause(&c, "exit", "退出没有全部成交")?;
+            }
+            pause(&c, "a", "订单 a 结果不明")?;
+            if !other_first {
+                pause(&c, "exit", "退出没有全部成交")?;
+            }
+            assert!(!unpause(&c, "a", "订单 a 全部成交")?);
+            assert!(flag(&c, "pause")? && told(&c, LIFTED)?.is_empty());
+            assert_eq!(pauses_in_force(&c)?, Some(vec!["risk:exit@0".to_owned()]));
+            assert!(!may_end_by_itself(&c)?);
+            control(&c, Control::Resume)?;
+            assert!(!flag(&c, "pause")? && pauses_in_force(&c)?.is_none());
+        }
+        // A person's pause or emergency stop, before or after.
+        for (by_hand, first) in [
+            (Control::Pause, false),
+            (Control::Pause, true),
+            (Control::Emergency, false),
+            (Control::Emergency, true),
+        ] {
+            let c = memory()?;
+            if first {
+                control(&c, by_hand)?;
+            }
+            pause(&c, "a", "订单 a 结果不明")?;
+            if !first {
+                control(&c, by_hand)?;
+            }
+            assert!(!unpause(&c, "a", "订单 a 全部成交")?, "{by_hand:?} {first}");
+            assert!(flag(&c, "pause")? && told(&c, LIFTED)?.is_empty());
+            assert_eq!(flag(&c, "emergency")?, by_hand == Control::Emergency);
+            control(&c, Control::Resume)?;
+            assert!(!flag(&c, "pause")? && !flag(&c, "emergency")?);
+            // The next pause starts with nothing left of the last.
+            pause(&c, "b", "订单 b 结果不明")?;
+            assert!(unpause(&c, "b", "订单 b 没有成交")?);
+        }
+        // A chain reorganisation stop, or an emergency stop that left no cause of its own.
+        for stop in ["reorg", "emergency"] {
+            let c = memory()?;
+            pause(&c, "a", "订单 a 结果不明")?;
+            put(&c, stop, &true)?;
+            let lifted = unpause(&c, "a", "订单 a 全部成交")?;
+            assert!(!lifted && flag(&c, "pause")?, "{stop}");
+        }
+        // Paused by a version that kept no causes: whatever it was still stands.
+        let c = memory()?;
+        put(&c, "pause", &true)?;
+        pause(&c, "a", "订单 a 结果不明")?;
+        assert_eq!(pauses_in_force(&c)?, None);
+        assert!(!unpause(&c, "a", "订单 a 全部成交")? && flag(&c, "pause")?);
+        assert!(told(&c, LIFTED)?.is_empty() && lifts(&c)? == 0);
+        // A list left over from a pause that a person ended in an older version does not
+        // count for the next one.
+        let c = memory()?;
+        put(&c, CAUSES_KEY, &["risk:old@0"])?;
+        pause(&c, "a", "订单 a 结果不明")?;
+        assert!(unpause(&c, "a", "订单 a 全部成交")?);
+        Ok(())
+    }
+
+    /// Three pauses in a row may end by themselves. The fourth stays, with the reason,
+    /// until a person resumes. An order that got its result in time starts the count anew.
+    #[test]
+    fn only_so_many_pauses_in_a_row_end_by_themselves() -> Result<()> {
+        let c = memory()?;
+        put(&c, "live", &true)?;
+        let round = |n: u32| -> Result<bool> {
+            pause(&c, &format!("o{n}"), "订单结果不明")?;
+            unpause(&c, &format!("o{n}"), &format!("订单 o{n} 全部成交"))
+        };
+        for n in 0..LIFTS_IN_A_ROW {
+            assert!(lifts_left(&c)?);
+            assert!(round(n)?, "{n}");
+        }
+        assert!(!lifts_left(&c)?);
+        assert!(!round(9)?);
+        assert!(flag(&c, "pause")?);
+        assert_eq!(told(&c, LIFTED)?.len(), LIFTS_IN_A_ROW as usize);
+        let stays = told(&c, "暂停新开仓")?;
+        let last = stays.last().unwrap();
+        assert!(
+            last.contains(
+                "连续 4 笔订单的结果确认得太慢，已自动恢复 3 次，这次保持暂停\n订单 o9 全部成交\n"
+            ) && last.ends_with("在服务器上执行 sudo bash live.sh resume 解除"),
+            "{last}"
+        );
+        assert_eq!(pauses_in_force(&c)?, Some(vec!["risk:lifts@0".to_owned()]));
+        // Nothing takes that back but a person.
+        assert!(!unpause(&c, "o9", "订单 o9 全部成交")? && !unpause(&c, "lifts", "")?);
+        assert!(!may_end_by_itself(&c)?);
+        control(&c, Control::Resume)?;
+        assert!(lifts_left(&c)? && round(10)?);
+        // It is told again when it happens after that resume.
+        for n in 11..13 {
+            assert!(round(n)?);
+        }
+        assert!(!round(13)?);
+        assert_eq!(
+            told(&c, "暂停新开仓")?
+                .iter()
+                .filter(|body| body.contains("这次保持暂停"))
+                .count(),
+            2
+        );
+        control(&c, Control::Resume)?;
+        // An order in time between them: the count starts anew.
+        for n in 20..22 {
+            assert!(round(n)?);
+        }
+        settled_in_time(&c)?;
+        for n in 22..25 {
+            assert!(round(n)?, "{n}");
+        }
+        assert!(!round(25)?);
+        Ok(())
+    }
+
+    /// The pause can end by itself while each of its causes is an order without a result.
+    #[test]
+    fn a_pause_may_end_by_itself_only_for_orders_without_a_result() -> Result<()> {
+        let c = memory()?;
+        let order = |hash: &str, status: &str| {
+            c.execute(
+                "INSERT INTO intents VALUES(?1,?1,?1,?2,'s','{}')",
+                params![hash, status],
+            )
+        };
+        assert!(!may_end_by_itself(&c)?);
+        order("0xa", "UNKNOWN")?;
+        order("0xb", "PENDING")?;
+        pause(&c, "unsettled:0xa", "订单结果不明")?;
+        assert!(may_end_by_itself(&c)?);
+        // Anything else stops trading as well.
+        for stop in ["emergency", "reorg"] {
+            put(&c, stop, &true)?;
+            assert!(!may_end_by_itself(&c)?, "{stop}");
+            put(&c, stop, &false)?;
+        }
+        // The count of pauses that ended by themselves is used up.
+        put(&c, LIFTS_KEY, &LIFTS_IN_A_ROW)?;
+        assert!(!may_end_by_itself(&c)?);
+        put(&c, LIFTS_KEY, &0u32)?;
+        assert!(may_end_by_itself(&c)?);
+        // The order ended in a way that a person has to look at: the pause under its name
+        // waits for them.
+        c.execute(
+            "UPDATE intents SET status='PARTIAL_CANCELLED' WHERE hash='0xa'",
+            [],
+        )?;
+        assert!(!may_end_by_itself(&c)?);
+        c.execute("UPDATE intents SET status='UNKNOWN' WHERE hash='0xa'", [])?;
+        assert!(may_end_by_itself(&c)?);
+        // What became of an order pauses under the order's own name, and so do buys that
+        // never left. Those wait for a person, and taking back the order's pause for
+        // having no result leaves them.
+        pause(&c, "0xa", "连续 3 笔买单没有发出")?;
+        assert!(!may_end_by_itself(&c)?);
+        assert!(!unpause(
+            &c,
+            "unsettled:0xa",
+            "订单 0xa 没有发出，没有成交"
+        )?);
+        assert!(flag(&c, "pause")?);
+        assert_eq!(pauses_in_force(&c)?, Some(vec!["risk:0xa@0".to_owned()]));
+        // So is a ledger that was paused before causes were kept.
+        let c = memory()?;
+        put(&c, "pause", &true)?;
+        assert!(!may_end_by_itself(&c)?);
         Ok(())
     }
 

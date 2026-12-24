@@ -1583,8 +1583,10 @@ fn now_lines(c: &Connection, cfg: &Config, t: i64) -> Result<Vec<String>> {
             "紧急停止中，全部自动交易已冻结。核对持仓后在服务器上执行 {resume} 解除"
         ));
     } else if db::flag(c, "pause")? {
+        let way = crate::check::ends_by_itself(c, resume)?
+            .unwrap_or_else(|| format!("核对持仓后在服务器上执行 {resume} 解除"));
         lines.push(format!(
-            "开仓已暂停：{}。仍会跟随减仓，核对持仓后在服务器上执行 {resume} 解除",
+            "开仓已暂停：{}。仍会跟随减仓，{way}",
             pause_reason(c, t)?
         ));
     }
@@ -1794,6 +1796,7 @@ fn events(c: &Connection, from: i64, to: i64) -> Result<Events> {
             "\"Pause\"" => "手动暂停开仓",
             "\"Emergency\"" => "紧急停止",
             "\"Resume\"" => "恢复开仓",
+            "\"Lift\"" => "自动恢复开仓（订单结果已确认）",
             _ => continue,
         };
         out.controls.push((at, what.to_owned()));

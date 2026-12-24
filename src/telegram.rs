@@ -2956,7 +2956,7 @@ impl Bot {
             let mut statement=c.prepare_cached("SELECT d.alert,d.chat,a.kind,a.body,d.attempts FROM delivery d JOIN alerts a ON a.id=d.alert
                 WHERE d.state='queued' AND d.due_ms<=? AND d.lease_until<=?
                 AND d.chat IN (SELECT value FROM json_each(?)) ORDER BY CASE
-                    WHEN a.kind IN ('紧急停止','暂停新开仓','开仓仍在暂停','市场已冻结','链上记录','机器人状态','风控已修改','单钱包跟单比例已修改','跟单名单已修改') THEN 0
+                    WHEN a.kind IN ('紧急停止','暂停新开仓','自动恢复开仓','开仓仍在暂停','市场已冻结','链上记录','机器人状态','风控已修改','单钱包跟单比例已修改','跟单名单已修改') THEN 0
                     WHEN a.kind IN ('余额超线','新关联账号','观察账号已添加','数据源状态','反向持仓提醒') THEN 1
                     ELSE 2 END,d.rowid LIMIT 1")?;
             let job = statement
@@ -5409,6 +5409,12 @@ mod tests {
             ("实盘意图", "实盘下单 5 U", false),
             ("紧急停止", "已冻结全部自动动作", false),
             ("暂停新开仓", "卖出信号过期", false),
+            // The bot buys again by itself: that is told as loudly as the pause was.
+            (
+                db::LIFTED,
+                "市场 1 · 跟随 0xabc… · 买涨\n这笔订单之前结果不明，现在已确认：全部成交\n没有别的暂停原因，已自动恢复开仓",
+                false,
+            ),
             // Opening stands still for a reason nobody chose: it rings.
             (
                 "开仓仍在暂停",

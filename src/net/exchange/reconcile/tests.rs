@@ -1735,14 +1735,64 @@ async fn an_order_marked_unknown_before_it_was_sent_is_voided_not_stuck() -> Res
     t.x.unknown(&t.net, &j.hash, "发送前出错").await?;
     let c = db::open(&t.path)?;
     assert_eq!(Intent::by_hash(&c, &h)?.unwrap().status, Status::Unknown);
+    assert!(db::flag(&c, "pause")?);
     // Nothing was sent, so the next claim voids it rather than fail on every poll.
     assert!(t.take()?.is_none());
     assert_eq!(Intent::by_hash(&c, &h)?.unwrap().status, Status::Cancelled);
-    assert!(!db::pending(&c, None)? && db::flag(&c, "pause")?);
+    assert!(!db::pending(&c, None)?);
     assert_eq!(t.calls.submits.load(SeqCst), 0);
-    // It paused as an order without a known result. What became of it is told as well.
-    assert!(told(&c, RESULT)?[0].ends_with("提交前已作废\n没有花钱"));
+    // It paused as an order without a known result. Nothing left and nothing was bought,
+    // so opening goes on without a person, and it counts like any buy that never left.
     assert_eq!(told(&c, PAUSED)?.len(), 1);
+    assert!(!db::flag(&c, "pause")?);
+    let lifted = told(&c, LIFTED)?;
+    assert_eq!(lifted.len(), 1);
+    assert!(
+        lifted[0].contains("这笔订单之前结果不明，现在已确认：没有发出，没有成交\n"),
+        "{lifted:?}"
+    );
+    let result = told(&c, RESULT)?;
+    assert!(
+        result[0].ends_with("提交前已作废\n没有花钱，也没有暂停开仓（连续第 1 笔，满 3 笔才暂停）"),
+        "{result:?}"
+    );
+    Ok(())
+}
+
+/// The third buy in a row that never left pauses opening, also when an error had marked it
+/// unknown first: the pause for its unknown result ends, and the one for the row stays.
+#[tokio::test]
+async fn a_row_of_unsent_buys_pauses_also_when_the_last_was_marked_unknown() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    let c = db::open(&t.path)?;
+    t.x.api.jwt().await?;
+    for n in 1..3 {
+        t.buy(n, amount("50"))?.context("no order")?;
+        t.x.api.back_off_until(now() + 60_000);
+        t.x.dispatch(&t.net, &t.take()?.unwrap()).await?;
+        t.x.api.back_off_until(0);
+    }
+    assert!(!db::flag(&c, "pause")?);
+    let h = t.buy(3, amount("50"))?.context("no order")?;
+    let j = t.take()?.unwrap();
+    t.x.unknown(&t.net, &j.hash, "发送前出错").await?;
+    assert_eq!(Intent::by_hash(&c, &h)?.unwrap().status, Status::Unknown);
+    assert!(db::flag(&c, "pause")? && db::may_end_by_itself(&c)?);
+    assert!(t.take()?.is_none());
+    assert_eq!(Intent::by_hash(&c, &h)?.unwrap().status, Status::Cancelled);
+    assert!(db::flag(&c, "pause")? && !db::may_end_by_itself(&c)?);
+    let why = told(&c, PAUSED)?;
+    assert_eq!(why.len(), 2, "{why:?}");
+    assert!(
+        why[1].contains("\n连续 3 笔买单没有发出，没有花钱。"),
+        "{why:?}"
+    );
+    let shown = crate::check::pause_reason(&c, now())?;
+    assert!(shown.starts_with("连续 3 笔买单没有发出"), "{shown}");
+    // Only a person ends that one.
+    assert!(t.buy(4, amount("50"))?.is_none());
+    db::control(&c, db::Control::Resume)?;
+    assert!(!db::flag(&c, "pause")?);
     Ok(())
 }
 
@@ -1807,7 +1857,326 @@ async fn an_unanswered_order_is_voided_only_once_the_chain_passes_its_expiration
         }
         assert!(alert.contains("HTTP 404。签名已过期"), "{alert}");
         assert_eq!(t.calls.submits.load(SeqCst), 1);
+        // The chain has all there is of it, a whole fill or nothing: opening goes on.
+        assert!(!db::flag(&c, "pause")?, "{filled}");
+        let lifted = told(&c, LIFTED)?;
+        let how = if filled {
+            "签名已过期，链上记录是全部成交"
+        } else {
+            "签名已过期，链上没有成交"
+        };
+        assert!(lifted.len() == 1 && lifted[0].contains(how), "{lifted:?}");
     }
+    Ok(())
+}
+
+const LIFTED: &str = db::LIFTED;
+/// How often opening went on by itself.
+fn lifts(c: &Connection) -> Result<i64> {
+    let n = r#"SELECT count(*) FROM audit WHERE kind='control' AND data='"Lift"'"#;
+    Ok(c.query_row(n, [], |r| r.get(0))?)
+}
+/// What the venue comes to say about an order that waited too long for its result.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Late {
+    /// All of it filled, and the next confirmed block shows the fill.
+    Filled,
+    /// Cancelled with nothing filled.
+    Unfilled,
+    /// Cancelled with half of it filled.
+    Half,
+    /// Refused by the venue's own checks, with nothing filled.
+    Invalid,
+}
+impl TestRun {
+    /// A sent order that the venue calls filled while the chain does not show all of it:
+    /// nothing if not `partly`, else half. It waited for longer than a result may take, so
+    /// it is unknown, and opening is paused for it alone.
+    async fn unknown_order(&self, partly: bool) -> Result<(Connection, String)> {
+        if partly {
+            *self.calls.status.lock().unwrap() = "OPEN".to_owned();
+            self.calls.partial_open.store(true, SeqCst);
+            let all = json!({"status": "FILLED", "amountFilled": "10000000000000000000"});
+            *self.calls.answer.lock().unwrap() = Some(all);
+        } else {
+            // The fill is in the block after the newest confirmed one.
+            self.calls.fill_block.store(52, SeqCst);
+        }
+        let h = self.plan(amount("10"))?.unwrap();
+        self.x.dispatch(&self.net, &self.take()?.unwrap()).await?;
+        let c = db::open(&self.path)?;
+        age(&c, &h, self.net.cfg.reconcile_ms + 1)?;
+        self.check_once(&h).await?;
+        let i = Intent::by_hash(&c, &h)?.unwrap();
+        assert_eq!(i.status, Status::Unknown);
+        let why = format!(
+            "交易所说成交 10 份，链上确认 {} 份",
+            if partly { "5" } else { "0" }
+        );
+        assert_eq!(orders::unsettled(&c, &i)?, Some(why));
+        assert!(db::flag(&c, "pause")? && told(&c, LIFTED)?.is_empty());
+        assert_eq!(told(&c, PAUSED)?.len(), 1);
+        Ok((c, h))
+    }
+    /// One round of the order check for `h`, as the loop over open orders does it.
+    async fn check_once(&self, h: &str) -> Result<()> {
+        let Some(j) = self.take()? else {
+            return Ok(());
+        };
+        if let Err(e) = self.x.poll(&self.net, &j).await {
+            self.x.unknown(&self.net, h, &e.to_string()).await?;
+        }
+        Ok(())
+    }
+    /// The venue's answer for `h` turns into `late`, and the order check sees it until it
+    /// counts.
+    async fn comes(&self, c: &Connection, h: &str, late: Late) -> Result<Status> {
+        if late == Late::Filled {
+            // The block with the fill is confirmed.
+            *self.calls.status.lock().unwrap() = "FILLED".to_owned();
+            self.calls.fill_block.store(52, SeqCst);
+            let next = Head {
+                height: 52,
+                hash: keccak("52"),
+                time: now(),
+            };
+            db::put(c, "head", &next)?;
+            self.check_once(h).await?;
+            return Ok(Intent::by_hash(c, h)?.unwrap().status);
+        }
+        let answer = match late {
+            Late::Half => json!({"status": "CANCELLED", "amountFilled": "5000000000000000000"}),
+            Late::Invalid => json!({"status": "INVALIDATED", "amountFilled": "0"}),
+            _ => json!({"status": "CANCELLED", "amountFilled": "0"}),
+        };
+        if late != Late::Half {
+            *self.calls.status.lock().unwrap() = "NONE".to_owned();
+        }
+        *self.calls.answer.lock().unwrap() = Some(answer);
+        // An end like this counts once it is seen twice, with the chain further on.
+        self.check_once(h).await?;
+        let i = Intent::by_hash(c, h)?.unwrap();
+        assert_eq!(i.status, Status::Unknown);
+        let why = "交易所已给出结果，等链上再次确认";
+        assert_eq!(orders::unsettled(c, &i)?.as_deref(), Some(why));
+        let key = format!("terminal:{h}");
+        let (state, qty, _) = db::get::<(String, Amount, i64)>(c, &key)?.context("seen")?;
+        db::put(c, &key, &(state, qty, now() - 10_000))?;
+        self.check_once(h).await?;
+        Ok(Intent::by_hash(c, h)?.unwrap().status)
+    }
+}
+
+/// An order whose result did not come in time pauses opening, so that nothing is sent
+/// twice. When the result then comes and is a whole fill or no fill at all, nothing is
+/// left for a person to look at: opening goes on, and a message says so. On 2026-12-24 a
+/// buy that had filled kept opening paused for hours, and 73 buys went by.
+#[tokio::test]
+async fn opening_goes_on_once_an_order_without_a_result_is_filled_or_not_at_all() -> Result<()> {
+    for (late, ends, how) in [
+        (Late::Filled, Status::Filled, "全部成交"),
+        (Late::Unfilled, Status::Cancelled, "没有成交"),
+    ] {
+        let t = TestRun::init(false).await?;
+        let (c, h) = t.unknown_order(false).await?;
+        let paused = told(&c, PAUSED)?;
+        let text = format!(
+            "\n订单结果不明：交易所说成交 10 份，链上确认 0 份\n市场 77，策略订单 {h}，禁止重复提交\n结果确认后，如果是全部成交或没有成交，又没有别的暂停原因，会自动恢复开仓。否则核对剩余持仓后人工解除"
+        );
+        assert!(paused[0].ends_with(&text), "{paused:?}");
+        assert!(db::may_end_by_itself(&c)?);
+        let (epoch, resumed) = (db::control_epoch(&c)?, db::resumed(&c)?);
+        assert_eq!(t.comes(&c, &h, late).await?, ends, "{late:?}");
+        assert!(!db::flag(&c, "pause")?, "{late:?}");
+        assert!(!db::pending(&c, None)?);
+        let lifted = told(&c, LIFTED)?;
+        assert_eq!((lifted.len(), lifts(&c)?), (1, 1), "{late:?}");
+        let body = format!(
+            "市场 77 · 跟随 {} · 买涨\n这笔订单之前结果不明，现在已确认：{how}\n订单 {h}\n没有别的暂停原因，已自动恢复开仓",
+            crate::monitor::display_name(&c, &t.net.watch.accounts[0].address)?
+        );
+        assert!(lifted[0].ends_with(&body), "{lifted:?}");
+        // What waited through the pause starts over, and nobody is taken to have looked.
+        assert!(db::control_epoch(&c)? > epoch && db::resumed(&c)? == resumed);
+        // The order is sent once, and its result is told as for any other.
+        assert_eq!(t.calls.submits.load(SeqCst), 1);
+        assert_eq!(
+            Intent::by_hash(&c, &h)?.unwrap().filled.qty,
+            amount(if late == Late::Filled { "10" } else { "0" })
+        );
+        // A later check of the same order changes nothing.
+        t.check_once(&h).await?;
+        assert_eq!((told(&c, LIFTED)?.len(), lifts(&c)?), (1, 1));
+    }
+    Ok(())
+}
+
+/// An end that leaves something to look at keeps opening paused: part of the order filled,
+/// or the venue refused it.
+#[tokio::test]
+async fn opening_stays_paused_when_an_order_without_a_result_ends_in_part_or_refused() -> Result<()>
+{
+    for (late, ends) in [
+        (Late::Half, Status::PartialCancelled),
+        (Late::Invalid, Status::Failed),
+    ] {
+        let t = TestRun::init(false).await?;
+        let (c, h) = t.unknown_order(late == Late::Half).await?;
+        assert_eq!(t.comes(&c, &h, late).await?, ends, "{late:?}");
+        assert!(db::flag(&c, "pause")?, "{late:?}");
+        assert!(told(&c, LIFTED)?.is_empty() && lifts(&c)? == 0, "{late:?}");
+        assert!(!db::may_end_by_itself(&c)?);
+        db::control(&c, db::Control::Resume)?;
+    }
+    Ok(())
+}
+
+/// Whatever else paused opening keeps it paused when the order turns out well: another
+/// automatic pause, a person's pause or emergency stop, a chain reorganisation stop, a
+/// pause from before the ledger kept its causes, and a market order that the venue left
+/// resting in its book.
+#[tokio::test]
+async fn an_order_that_turns_out_well_ends_no_pause_but_its_own() -> Result<()> {
+    for other in ["exit", "pause", "emergency", "reorg", "before", "resting"] {
+        let t = TestRun::init(false).await?;
+        let (c, h) = if other == "resting" {
+            // Shown as open for longer than a result may take: removed, and unknown.
+            let (c, h) = t.waiting(false).await?;
+            t.check_once(&h).await?;
+            assert_eq!(Intent::by_hash(&c, &h)?.unwrap().status, Status::Unknown);
+            assert_eq!(t.calls.cancels.load(SeqCst), 1);
+            (c, h)
+        } else {
+            t.unknown_order(false).await?
+        };
+        match other {
+            "exit" => db::pause(&c, "dust:0xother", "退出订单未全部成交，已暂停开仓")?,
+            "pause" => db::control(&c, db::Control::Pause)?,
+            "emergency" => db::control(&c, db::Control::Emergency)?,
+            "reorg" => db::put(&c, "reorg", &true)?,
+            // As a version without the list of causes left it.
+            "before" => {
+                c.execute("DELETE FROM kv WHERE key='pause_causes'", [])?;
+                db::pause(&c, "later", "退出订单未全部成交，已暂停开仓")?;
+            }
+            _ => {}
+        }
+        assert!(!db::may_end_by_itself(&c)?, "{other}");
+        assert_eq!(t.comes(&c, &h, Late::Filled).await?, Status::Filled);
+        assert!(db::flag(&c, "pause")?, "{other}");
+        assert!(told(&c, LIFTED)?.is_empty() && lifts(&c)? == 0, "{other}");
+        // The cause that is left is the one a person reads.
+        let why = crate::check::pause_reason(&c, now())?;
+        match other {
+            "exit" | "before" => assert!(why.starts_with("退出订单未全部成交"), "{why}"),
+            "pause" | "emergency" => assert!(why.starts_with(crate::check::BY_HAND), "{why}"),
+            "resting" => assert!(why.starts_with("保护性市价单仍在挂单"), "{why}"),
+            _ => assert!(why.starts_with("订单结果不明："), "{why}"),
+        }
+        // A person ends it as before.
+        if other == "reorg" {
+            assert!(db::control(&c, db::Control::Resume).is_err());
+            continue;
+        }
+        db::control(&c, db::Control::Resume)?;
+        assert!(!db::flag(&c, "pause")? && !db::flag(&c, "emergency")?);
+    }
+    Ok(())
+}
+
+/// Orders that keep getting their result too late point at something a person has to look
+/// at. After three pauses in a row that ended by themselves the next one stays, and says
+/// so from the start. A person's resume starts the count again, and so does an order that
+/// gets its result in time.
+#[tokio::test]
+async fn opening_stays_paused_once_too_many_orders_in_a_row_had_no_result_in_time() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    db::put(&db::open(&t.path)?, "pause_lifts", &db::LIFTS_IN_A_ROW)?;
+    let (c, h) = t.unknown_order(false).await?;
+    let paused = told(&c, PAUSED)?;
+    let stays = "\n之前几笔订单的结果也确认得太慢，这次不会自动恢复。请检查网络、节点和 Predict 接口，核对持仓后人工解除";
+    assert!(paused[0].ends_with(stays), "{paused:?}");
+    assert!(!db::may_end_by_itself(&c)?);
+    assert_eq!(t.comes(&c, &h, Late::Filled).await?, Status::Filled);
+    assert!(db::flag(&c, "pause")? && told(&c, LIFTED)?.is_empty() && lifts(&c)? == 0);
+    let paused = told(&c, PAUSED)?;
+    assert_eq!(paused.len(), 2, "{paused:?}");
+    assert!(
+        paused[1].contains("\n连续 4 笔订单的结果确认得太慢，已自动恢复 3 次，这次保持暂停\n")
+            && paused[1].contains("\n这笔订单之前结果不明，现在已确认：全部成交\n")
+            && paused[1].ends_with(
+                "\n请检查网络、节点和 Predict 接口，核对持仓后在服务器上执行 sudo bash live.sh resume 解除"
+            ),
+        "{paused:?}"
+    );
+    assert!(crate::check::pause_reason(&c, now())?.starts_with("连续 4 笔订单的结果确认得太慢"));
+    db::control(&c, db::Control::Resume)?;
+    assert!(!db::flag(&c, "pause")? && db::lifts_left(&c)?);
+
+    // One short of that, an order with its result in time starts the count again.
+    let t = TestRun::init(false).await?;
+    let c = db::open(&t.path)?;
+    db::put(&c, "pause_lifts", &(db::LIFTS_IN_A_ROW - 1))?;
+    let h = t.plan(amount("50"))?.unwrap();
+    t.x.dispatch(&t.net, &t.take()?.unwrap()).await?;
+    t.x.poll(&t.net, &t.take()?.unwrap()).await?;
+    assert_eq!(Intent::by_hash(&c, &h)?.unwrap().status, Status::Filled);
+    assert_eq!(db::get::<u32>(&c, "pause_lifts")?, None);
+    Ok(())
+}
+
+/// Two orders without a result: opening goes on with the second one's result, not the
+/// first one's.
+#[tokio::test]
+async fn opening_waits_for_every_order_without_a_result() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    let (c, h) = t.unknown_order(false).await?;
+    // Another order of the same kind, in a market of its own, as the ledger keeps it.
+    let mut other = Intent::by_hash(&c, &h)?.unwrap();
+    other.hash = keccak("another order");
+    other.id = keccak("another signal");
+    other.market = "78".to_owned();
+    other.status = Status::Pending;
+    c.execute(
+        "INSERT INTO intents VALUES (?,?,?,?,?,?)",
+        rusqlite::params![
+            other.id,
+            other.hash,
+            other.market,
+            "PENDING",
+            other.source,
+            serde_json::to_string(&other)?
+        ],
+    )?;
+    orders::reconcile(
+        &c,
+        &t.net.cfg,
+        &other.hash,
+        Status::Unknown,
+        Receipt::default(),
+        now(),
+    )?;
+    assert_eq!(told(&c, PAUSED)?.len(), 2);
+    assert!(db::may_end_by_itself(&c)?);
+    // The first one fills: the other still has no result.
+    c.execute("UPDATE intents SET status='FILLED' WHERE hash=?", [&h])?;
+    assert!(!settled_well(
+        &c,
+        &Intent::by_hash(&c, &h)?.unwrap(),
+        "全部成交"
+    )?);
+    assert!(db::flag(&c, "pause")? && told(&c, LIFTED)?.is_empty());
+    assert!(db::may_end_by_itself(&c)?);
+    orders::reconcile(
+        &c,
+        &t.net.cfg,
+        &other.hash,
+        Status::Cancelled,
+        Receipt::default(),
+        now(),
+    )?;
+    assert!(settled_well(&c, &other, "没有成交")?);
+    assert!(!db::flag(&c, "pause")? && told(&c, LIFTED)?.len() == 1);
     Ok(())
 }
 
@@ -1858,13 +2227,15 @@ async fn an_answer_that_never_fits_is_settled_from_the_chain_after_the_expiratio
             assert_eq!(orders::unsettled(&c, &i)?.as_deref(), Some(why));
         }
         // Told at once, with the pause.
-        let paused = format!("risk:{h}@0");
+        let paused = format!("risk:unsettled:{h}@0");
         let alert = |id: &str| {
             c.query_row("SELECT body FROM alerts WHERE id=?", [id], |r| {
                 r.get::<_, String>(0)
             })
         };
-        assert!(alert(&paused)?.ends_with(&format!("\n原因：{why}")));
+        let told_why = alert(&paused)?;
+        let start = format!("订单结果不明：{why}\n市场 77，策略订单 {h}，禁止重复提交\n");
+        assert!(told_why.contains(&start), "{told_why}");
 
         t.pass_expiration(&c)?;
         t.x.poll(&t.net, &t.take()?.unwrap()).await?;
@@ -1886,9 +2257,16 @@ async fn an_answer_that_never_fits_is_settled_from_the_chain_after_the_expiratio
             why != "交易所查不到这笔订单",
             "{ended}"
         );
-        // Nothing was sent again, and opening stays off until a person has looked.
+        // Nothing was sent again. Opening stays off until a person has looked, unless the
+        // venue never knew the order and nothing of it was filled: there is nothing to see.
         assert_eq!(t.calls.submits.load(SeqCst), 1);
-        assert!(db::flag(&c, "pause")?);
+        let clean = code == Some(UNANSWERED);
+        assert_eq!(db::flag(&c, "pause")?, !clean, "{why} {partly}");
+        assert_eq!(
+            told(&c, LIFTED)?.len(),
+            usize::from(clean),
+            "{why} {partly}"
+        );
         db::control(&c, db::Control::Resume)?;
     }
     Ok(())

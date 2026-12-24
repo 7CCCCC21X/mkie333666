@@ -2806,6 +2806,11 @@ fn quiet(kind: &str, text: &str) -> bool {
             .nth(1)
             .is_some_and(|line| line.contains(" 已恢复")),
         "未卖出" => text.contains(crate::engine::LEFT_ALONE),
+        // Real money stands still for a reason nobody chose. A pause a person asked for,
+        // and a paper ledger, are told without a sound.
+        crate::check::STILL_PAUSED => {
+            text.starts_with("【模拟") || crate::check::reminds_of_own_pause(text)
+        }
         // A daily report that found a problem rings.
         crate::check::DAILY => text.contains("\n结论：正常"),
         _ => false,
@@ -2951,7 +2956,7 @@ impl Bot {
             let mut statement=c.prepare_cached("SELECT d.alert,d.chat,a.kind,a.body,d.attempts FROM delivery d JOIN alerts a ON a.id=d.alert
                 WHERE d.state='queued' AND d.due_ms<=? AND d.lease_until<=?
                 AND d.chat IN (SELECT value FROM json_each(?)) ORDER BY CASE
-                    WHEN a.kind IN ('紧急停止','暂停新开仓','市场已冻结','链上记录','机器人状态','风控已修改','单钱包跟单比例已修改','跟单名单已修改') THEN 0
+                    WHEN a.kind IN ('紧急停止','暂停新开仓','开仓仍在暂停','市场已冻结','链上记录','机器人状态','风控已修改','单钱包跟单比例已修改','跟单名单已修改') THEN 0
                     WHEN a.kind IN ('余额超线','新关联账号','观察账号已添加','数据源状态','反向持仓提醒') THEN 1
                     ELSE 2 END,d.rowid LIMIT 1")?;
             let job = statement
@@ -4190,10 +4195,15 @@ mod tests {
     fn risk_and_deposit_alerts_preempt_split_fill_backlog() -> Result<()> {
         let mut c = db::memory()?;
         let bot = test_bot()?;
-        for (id, kind) in [("1", "模拟跟单"), ("2", "余额超线"), ("3", "紧急停止")] {
+        for (id, kind) in [
+            ("1", "模拟跟单"),
+            ("2", "余额超线"),
+            ("3", "紧急停止"),
+            ("4", crate::check::STILL_PAUSED),
+        ] {
             db::emit(&c, id, kind, 0, kind)?;
         }
-        for id in ["3", "2", "1"] {
+        for id in ["3", "4", "2", "1"] {
             let job = bot.claim(&mut c, 0)?.unwrap();
             assert_eq!(job.id, id);
             bot.finish(&c, &job, SendResult::Sent, 1)?;
@@ -5399,6 +5409,18 @@ mod tests {
             ("实盘意图", "实盘下单 5 U", false),
             ("紧急停止", "已冻结全部自动动作", false),
             ("暂停新开仓", "卖出信号过期", false),
+            // Opening stands still for a reason nobody chose: it rings.
+            (
+                "开仓仍在暂停",
+                "开仓从 21:02 起暂停，已经 1 小时 30 分钟。\n原因：退出没有全部成交\n刚才这笔买入没跟：0xabc… 买涨，市场 1。",
+                false,
+            ),
+            // A person asked for this pause and knows.
+            (
+                "开仓仍在暂停",
+                "开仓从 21:02 起暂停，已经 1 小时 30 分钟。\n原因：手动暂停\n刚才这笔买入没跟：0xabc… 买涨，市场 1。",
+                true,
+            ),
             ("市场已冻结", "持仓核对不一致", false),
             ("新关联账号", "0xabc", false),
             ("余额超线", "充值超过 1000 U", false),
@@ -5416,6 +5438,15 @@ mod tests {
         assert!(quiet(
             kind,
             &format!("【模拟 · {kind}】2026-12-16 22:31:34 北京时间\n{review}")
+        ));
+        // So does the reminder of a pause.
+        let kind = crate::check::STILL_PAUSED;
+        assert_eq!(kind, "开仓仍在暂停");
+        let paused = "开仓暂停中。\n原因：退出没有全部成交";
+        assert!(!quiet(kind, &(head(kind) + paused)));
+        assert!(quiet(
+            kind,
+            &format!("【模拟 · {kind}】2026-12-16 22:31:34 北京时间\n{paused}")
         ));
     }
 

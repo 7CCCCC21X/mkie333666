@@ -1079,6 +1079,125 @@ fn a_sell_under_the_buy_minimum_still_closes_the_position() -> Result<()> {
     // A buy under the minimum value is still refused: exact_price_protection_and_no_bump_to_meet_minimum.
     Ok(())
 }
+/// The alerts of one kind, oldest first.
+fn alerts_of(s: &Sim, kind: &str) -> Result<Vec<String>> {
+    let mut q =
+        s.c.prepare("SELECT body FROM alerts WHERE kind=?1 ORDER BY rowid")?;
+    let rows = q
+        .query_map([kind], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    Ok(rows)
+}
+/// Pauses opening the way the strategy does, at the simulated time.
+fn pause_at(s: &Sim, id: &str, why: &str) -> Result<()> {
+    db::put(&s.c, "pause", &true)?;
+    let epoch = db::resumed(&s.c)?.epoch;
+    db::emit(&s.c, &format!("risk:{id}@{epoch}"), "暂停新开仓", s.t, why)?;
+    Ok(())
+}
+#[test]
+fn buys_that_go_by_a_pause_are_told_together_every_four_hours_not_one_by_one() -> Result<()> {
+    let mut s = Sim::new()?;
+    assert!(s.e.cfg.telegram_notify_trades && s.e.cfg.telegram_notify_first_fill);
+    // The ledger records a resume by the real clock, so the rounds are placed around it:
+    // the first pause two days back, the second after the resume.
+    s.m.end = units::now() - 2 * DAY;
+    next_round(&mut s, 0);
+    pause_at(&s, "exit", "退出没有全部成交")?;
+    // The first buy that the pause holds back is told at once, with the way out.
+    assert_eq!(s.apply(s.f(2, 0, U, Buy, "1000"))?, "已暂停开仓");
+    let told = alerts_of(&s, check::STILL_PAUSED)?;
+    assert_eq!(told.len(), 1, "{told:?}");
+    for part in [
+        "【模拟 · 开仓仍在暂停】",
+        "\n开仓从 ",
+        " 起暂停。\n原因：退出没有全部成交\n刚才这笔买入没跟：",
+        &format!(" 买涨，市场 {}。\n已有持仓仍会跟随减仓。\n", s.m.id),
+        "核对持仓后在服务器上执行 predict-cluster resume 解除。\n",
+        "解除之前，再有买入没跟时每 4 小时提醒一次。",
+    ] {
+        assert!(told[0].contains(part), "{part}: {}", told[0]);
+    }
+    // The wallet's first fill is told as it was, in the same words.
+    let seen = alerts_of(&s, "首笔观察")?;
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(
+        seen[0].contains("\n未买上：已暂停开仓，只跟减仓\n"),
+        "{}",
+        seen[0]
+    );
+    // The next markets are not followed either, and none of them is a message.
+    for i in 3..=5 {
+        next_round(&mut s, 0);
+        assert_eq!(s.apply(s.f(i, 0, U, Buy, "1000"))?, "已暂停开仓");
+    }
+    assert_eq!(alerts_of(&s, check::STILL_PAUSED)?.len(), 1);
+    assert!(alerts_of(&s, "未买上")?.is_empty());
+    // Four hours after the first reminder, a buy that would not have been followed anyway
+    // is no reason to say anything. The next one that the pause holds back is, with the count.
+    next_round(&mut s, check::REMIND_EVERY_MS);
+    assert_eq!(s.apply(s.f(1, 0, U, Buy, "10"))?, "未首次跨线");
+    assert_eq!(alerts_of(&s, check::STILL_PAUSED)?.len(), 1);
+    assert_eq!(s.apply(s.f(6, 0, U, Buy, "1000"))?, "已暂停开仓");
+    let told = alerts_of(&s, check::STILL_PAUSED)?;
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(
+        told[1].contains("，已经 4 小时 20 分钟。\n")
+            && told[1].contains("\n这段时间有 5 笔买入没跟（5 场），最近一笔："),
+        "{}",
+        told[1]
+    );
+    // It does not hang on trades being told.
+    s.e.cfg.telegram_notify_trades = false;
+    next_round(&mut s, check::REMIND_EVERY_MS);
+    assert_eq!(s.apply(s.f(7, 0, U, Buy, "1000"))?, "已暂停开仓");
+    assert_eq!(alerts_of(&s, check::STILL_PAUSED)?.len(), 3);
+    s.e.cfg.telegram_notify_trades = true;
+    // Nor is such a buy told as a skip, where every skip is asked for.
+    s.e.cfg.telegram_notify_skips = true;
+    next_round(&mut s, 0);
+    assert_eq!(s.apply(s.f(9, 0, U, Buy, "10"))?, "未首次跨线");
+    assert_eq!(s.apply(s.f(10, 0, U, Buy, "1000"))?, "已暂停开仓");
+    assert!(alerts_of(&s, "跳过")?.is_empty());
+    s.e.cfg.telegram_notify_skips = false;
+    // The full check counts the same buys.
+    let check = check::text(&s.c, &s.e.cfg, &s.w, s.t)?;
+    assert!(
+        check.contains("这段时间有 7 笔买入没跟。核对后在服务器上执行 predict-cluster resume 解除"),
+        "{check}"
+    );
+    // After a resume the next pause is told with its first buy, and counts from there.
+    db::control(&s.c, db::Control::Resume)?;
+    s.m.end = units::now();
+    next_round(&mut s, 0);
+    pause_at(&s, "exit", "退出没有全部成交")?;
+    assert_eq!(s.apply(s.f(8, 0, U, Buy, "1000"))?, "已暂停开仓");
+    let told = alerts_of(&s, check::STILL_PAUSED)?;
+    assert_eq!(told.len(), 4, "{told:?}");
+    assert!(
+        told[3].contains(" 起暂停。\n原因：") && told[3].contains("\n刚才这笔买入没跟："),
+        "{}",
+        told[3]
+    );
+    assert!(alerts_of(&s, "未买上")?.is_empty());
+    Ok(())
+}
+/// A buy that some other hold turns away is still told market by market, as it was.
+#[test]
+fn a_buy_missed_for_another_reason_is_still_told_for_its_market() -> Result<()> {
+    let mut s = Sim::new()?;
+    s.c.execute(
+        "INSERT INTO intents VALUES('other','0xother','other','PENDING','test','{}')",
+        [],
+    )?;
+    assert_eq!(s.apply(s.f(1, 0, U, Buy, "1000"))?, "有未完成订单");
+    next_round(&mut s, 0);
+    assert_eq!(s.apply(s.f(2, 0, U, Buy, "1000"))?, "有未完成订单");
+    assert_eq!(alerts_of(&s, "未买上")?.len(), 1);
+    assert_eq!(alerts_of(&s, "首笔观察")?.len(), 1);
+    assert!(alerts_of(&s, check::STILL_PAUSED)?.is_empty());
+    Ok(())
+}
 #[test]
 fn each_hold_on_a_crossing_entry_has_its_own_reason() -> Result<()> {
     // Opening is paused.

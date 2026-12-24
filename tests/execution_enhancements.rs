@@ -1167,6 +1167,21 @@ fn limit_wait_p0_safety_guards_and_book_recovery() -> Result<()> {
             c.query_row::<i64, _, _>("SELECT count(*) FROM intents", [], |r| r.get(0))?,
             0
         );
+        // A wait that the pause called off is told on its own, with what it waited for.
+        // The reminder that opening is still paused is for buys that come after.
+        let mut q = c.prepare("SELECT kind,body FROM alerts ORDER BY rowid")?;
+        let told = q
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0].0, "未买上");
+        assert!(
+            told[0]
+                .1
+                .contains("\n未买上：已暂停开仓，只跟减仓（等待回落期间已暂停开仓｜已等 80ms"),
+            "{}",
+            told[0].1
+        );
     }
 
     // Case F: Expiry after 250ms emits detailed 未买上 with lowest seen ask (0.495) and never buys later!

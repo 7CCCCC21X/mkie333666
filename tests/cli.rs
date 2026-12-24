@@ -194,6 +194,56 @@ fn resuming_after_the_total_loss_limit_starts_a_new_count_and_says_so() -> Resul
     assert!(told.contains("\n累计亏损 0 / 50 U（"), "{told}");
     Ok(())
 }
+/// What `live.sh start` prints last: nothing while the bot trades, and otherwise every
+/// stop that a restart does not lift, each with its way out. It only reads.
+#[test]
+fn stops_says_nothing_while_trading_and_names_each_stop_with_the_way_out() -> Result<()> {
+    use predict_cluster::db;
+    let dir = tempfile::tempdir()?;
+    let run = |arg: &str| -> Result<(bool, String, String)> {
+        let out = bot(dir.path()).arg(arg).output()?;
+        Ok((
+            out.status.success(),
+            String::from_utf8(out.stdout)?,
+            String::from_utf8(out.stderr)?,
+        ))
+    };
+    // A ledger that trades: not a word, and no error.
+    let (ok, said, err) = run("stops")?;
+    assert!(ok && said.is_empty(), "{said}{err}");
+    // Paused by the strategy.
+    {
+        let c = db::open(dir.path().join(db::DATABASE))?;
+        db::pause(&c, "exit", "退出没有全部成交\n请核对剩余持仓")?;
+    }
+    let (ok, said, err) = run("stops")?;
+    assert!(ok, "{err}");
+    let lines: Vec<&str> = said.lines().collect();
+    assert_eq!(lines.len(), 2, "{said}");
+    assert_eq!(lines[0], "注意：机器人现在不会开新仓，重启也不会自己恢复。");
+    assert!(
+        lines[1].starts_with("· 已暂停开仓：退出没有全部成交；请核对剩余持仓，")
+            && lines[1].ends_with("。核对后在服务器上执行 predict-cluster resume 解除"),
+        "{said}"
+    );
+    // It changed nothing: the same again, and the pause is still on.
+    assert_eq!(run("stops")?.1, said);
+    let status: Value = serde_json::from_str(&run("status")?.1)?;
+    assert_eq!(status["paused"], true);
+    // An emergency stop by a person.
+    assert!(run("emergency")?.0);
+    let (ok, said, _) = run("stops")?;
+    assert!(
+        ok && said.lines().count() == 2
+            && said.contains("· 紧急停止中，全部自动交易已冻结。核对持仓后在服务器上执行 predict-cluster resume 解除\n"),
+        "{said}"
+    );
+    // Resumed: silent again.
+    assert!(run("resume")?.0);
+    let (ok, said, err) = run("stops")?;
+    assert!(ok && said.is_empty(), "{said}{err}");
+    Ok(())
+}
 #[test]
 fn comparison_is_read_only_and_does_not_invent_missing_books() -> Result<()> {
     let dir = tempfile::tempdir()?;

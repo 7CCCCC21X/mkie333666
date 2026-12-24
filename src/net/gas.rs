@@ -19,8 +19,14 @@
 //! stay out of reach are told as such and passed over: nodes keep the state of only the
 //! last hundred or so blocks.
 //!
+//! A wallet whose owner lets a contract act in its name (EIP-7702) is a wallet all the same:
+//! its key moves what it holds as before. An earlier version took such a wallet for a
+//! contract, and what counts as a contract links nothing again. So with every start, the
+//! addresses that count as contracts are read once more, a few with each look.
+//!
 //! Not seen: gas a contract hands on, gas for an address that pays USDT in the very block
-//! it got the gas in, and a second wallet in a row that only passes gas on.
+//! it got the gas in, a second wallet in a row that only passes gas on, and what the
+//! contract a wallet lends its name to pays out of it inside somebody else's transaction.
 use super::{
     Network,
     chain::{Head, height, parse_header},
@@ -31,7 +37,7 @@ use crate::{
     db,
     monitor::{BNB, Graph, Tracker},
     protocol::{TRANSFER, Transfer, scalar, topic_address},
-    units::{Amount, ZERO, address, hex, hex_height},
+    units::{Amount, ZERO, address, hex, hex_height, now},
 };
 use anyhow::{Context, Result, ensure};
 use futures_util::{StreamExt, TryStreamExt, stream};
@@ -40,6 +46,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    ops::Bound,
     time::Duration,
 };
 use tokio::time::{sleep, timeout};
@@ -58,7 +65,9 @@ pub(super) const SERVED_STATE: u64 = 100;
 /// the nodes no longer have the state of the block it stands at.
 pub(super) const NEAR: u64 = 40;
 /// A wallet that has sent more than this between two looks is not read transaction by
-/// transaction: it is an exchange's or a program's.
+/// transaction: it is an exchange's or a program's. What it sent before the blocks that the
+/// nodes still have the state of is left out of the count: the bot was stopped then, or the
+/// scan far behind, and that says nothing of the wallet.
 pub(super) const MOST_NEW: u64 = 8;
 /// Nor is one read further that has had this many transactions read within the hour. Each
 /// costs some ten requests, and the nodes are the ones that trading depends on.
@@ -72,8 +81,11 @@ const REACHES: usize = 6;
 const LOOK: Duration = Duration::from_secs(20);
 /// The longest finding one wallet's new transactions may take.
 const FIND: Duration = Duration::from_secs(8);
+/// How many of the addresses that count as contracts are read again with one look.
+pub(super) const MARKS: usize = 16;
 const HOUR_MS: i64 = 3_600_000;
 const COUNTS: &str = "节点返回的交易计数前后矛盾";
+const MISSING: &str = "节点返回的区块里没有预期的交易";
 
 /// A funding wallet at its last look.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,12 +110,16 @@ pub type Cursor = BTreeMap<String, Seen>;
 struct Sent {
     /// Transactions from before the blocks the nodes still have the state of.
     older: u64,
+    /// The others were too many to read one by one. Then nothing was read.
+    many: bool,
     /// The gas it handed out, with how many transactions each receiver had sent before.
     gas: Vec<(Transfer, Option<u64>)>,
     /// USDT the receivers have paid since, in blocks the scan has passed.
     late: Vec<Transfer>,
     /// Whose USDT was read for that, see [`Look::read`].
     read: BTreeMap<String, usize>,
+    /// Addresses they paid that are contracts, see [`Look::contracts`].
+    contracts: BTreeSet<String>,
 }
 
 /// What a look has read, before any of it is stored.
@@ -117,6 +133,9 @@ pub(super) struct Look {
     /// The addresses whose USDT was read here because the scan did not ask for them, each
     /// with how many transfers lie between it and the gas.
     read: BTreeMap<String, usize>,
+    /// Those of them that are contracts. What a contract pays on is nobody's own doing,
+    /// and nothing is followed through one.
+    contracts: BTreeSet<String>,
     /// The block that reading has reached. The scan takes over from the one after it.
     reach: Head,
     /// Wallets with transactions that were not read: how many, and the count after them.
@@ -144,6 +163,7 @@ impl Look {
         }
         let mut graph = Graph::load(c, w)?;
         let tracker = Tracker::new(w, cfg);
+        graph.found_contracts(c, self.contracts.iter().cloned(), self.head.time)?;
         let mut events: Vec<Transfer> = self.gas.iter().map(|(hop, _)| hop.clone()).collect();
         events.extend(self.late.iter().cloned());
         // A wallet that pays out to many addresses at once is public, gas or not.
@@ -192,6 +212,33 @@ fn plain_transfer(t: &Value, block: &Head) -> Result<Option<Transfer>> {
     }))
 }
 
+/// Whether a block accounts for the `count` that a wallet's count of transactions went up
+/// by in it, from `before`: with the wallet's `own` transactions there, and with what it
+/// signed for a contract to act in its name (EIP-7702). Such a permission takes a number of
+/// the count too, and whoever likes may send it. A block names who sent a transaction and
+/// not who signed a permission in it, so one stands for the wallet's when it bears the very
+/// number that is left over.
+fn accounted(own: &[&Value], block: &[Value], before: u64, count: u64) -> Result<bool> {
+    let sent = own.len() as u64;
+    if sent >= count {
+        return Ok(sent == count);
+    }
+    let number = |v: &Value| hex_height(&scalar(v)?);
+    let mut open: BTreeSet<u64> = (before..before.saturating_add(count)).collect();
+    for t in own {
+        open.remove(&number(&t["nonce"])?);
+    }
+    let lists = block
+        .iter()
+        .filter_map(|t| t["authorizationList"].as_array());
+    for permission in lists.flatten() {
+        if let Ok(n) = number(&permission["nonce"]) {
+            open.remove(&n);
+        }
+    }
+    Ok(open.is_empty())
+}
+
 impl ReadClients {
     /// How many transactions `a` had sent by the end of block `n`.
     pub(super) async fn sent(&self, a: &str, n: u64) -> Result<u64> {
@@ -200,9 +247,14 @@ impl ReadClients {
             &self.rpc("eth_getTransactionCount", params).await?,
         )?)
     }
-    /// The blocks after `from.0` up to `to.0` in which `a` sent transactions, each with how
-    /// many. `from.1` and `to.1` are its counts at both ends.
-    async fn sent_in(&self, a: &str, from: (u64, u64), to: (u64, u64)) -> Result<Vec<(u64, u64)>> {
+    /// The blocks after `from.0` up to `to.0` in which the count of `a` went up, each with
+    /// the count before it and by how much. `from.1` and `to.1` are its counts at both ends.
+    async fn sent_in(
+        &self,
+        a: &str,
+        from: (u64, u64),
+        to: (u64, u64),
+    ) -> Result<Vec<(u64, u64, u64)>> {
         let mut found = vec![];
         let mut open = vec![(from, to)];
         while let Some(((low, before), (high, after))) = open.pop() {
@@ -211,7 +263,7 @@ impl ReadClients {
                 continue;
             }
             if high == low + 1 {
-                found.push((high, after - before));
+                found.push((high, before, after - before));
                 continue;
             }
             let middle = low + (high - low) / 2;
@@ -246,21 +298,78 @@ impl Network {
     /// Looks at the funding wallets every few seconds, beside the scan. A look that fails is
     /// a data source that is down. Nothing else waits for it.
     pub(super) async fn gas_loop(&self) -> Result<()> {
+        // What counts as a contract is read again from the first address, with every start.
+        let mut marks = Some(String::new());
         loop {
             let began = tokio::time::Instant::now();
-            self.gas_look().await?;
+            self.gas_look(&mut marks).await?;
             let rest = EVERY.saturating_sub(began.elapsed());
             sleep(rest.max(Duration::from_secs(1))).await;
         }
     }
-    /// One look, and what it came to as the state of its data source.
-    pub(super) async fn gas_look(&self) -> Result<()> {
-        let state = match timeout(LOOK, self.gas_once()).await {
+    /// One look, and what it came to as the state of its data source. After a look that
+    /// went well, some of the addresses that count as contracts are read again, on from
+    /// `marks`. Reading them is in no hurry: what is cut short goes on with the next look.
+    pub(super) async fn gas_look(&self, marks: &mut Option<String>) -> Result<()> {
+        let mut state = match timeout(LOOK, self.gas_once()).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(format!("{e:#}")),
             Err(_) => Err("查询超时".to_owned()),
         };
+        if state.is_ok()
+            && let Ok(Err(e)) = timeout(FIND, self.marks_once(marks)).await
+        {
+            state = Err(format!("{e:#}"));
+        }
         self.health_of(SOURCE, state).await
+    }
+    /// Reads again whether the next few addresses that count as contracts are contracts, on
+    /// from the one after `after`, which is `None` once all have been read. One that is a
+    /// wallet links again from then on.
+    pub async fn marks_once(&self, after: &mut Option<String>) -> Result<()> {
+        let Some(last) = after.clone() else {
+            return Ok(());
+        };
+        let watch = self.watch.clone();
+        let marked = self
+            .db
+            .run(move |c| {
+                if db::flag(c, "reorg")? {
+                    return Ok(None);
+                }
+                let graph = Graph::load(c, &watch)?;
+                let rest = (Bound::Excluded(last), Bound::Unbounded);
+                let next = graph.contracts.range(rest).take(MARKS).cloned();
+                Ok(Some(next.collect::<Vec<String>>()))
+            })
+            .await?;
+        let Some(marked) = marked else {
+            return Ok(());
+        };
+        if marked.is_empty() {
+            *after = None;
+            return Ok(());
+        }
+        // The newest state: nodes no longer have that of a block far behind.
+        let top = self.http.tip().await?.saturating_sub(self.cfg.blocks);
+        for a in marked {
+            // Nothing that is no address can have been read as a contract.
+            if address(&a).is_ok() && !self.http.contract(&a, top).await? {
+                let (watch, wallet) = (self.watch.clone(), a.clone());
+                self.db
+                    .atomic(move |c| {
+                        let mut graph = Graph::load(c, &watch)?;
+                        if !db::flag(c, "reorg")? && graph.found_wallet(c, &wallet, now())? {
+                            graph.save(c)?;
+                        }
+                        Ok(())
+                    })
+                    .await?;
+            }
+            // Only now: a step that is cut short reads this address again.
+            *after = Some(a);
+        }
+        Ok(())
     }
     /// Looks at what the funding wallets have sent since the last look, up to the block the
     /// confirmed scan has reached, and stores what it finds.
@@ -315,6 +424,7 @@ impl Network {
             gas: vec![],
             late: vec![],
             read: BTreeMap::new(),
+            contracts: BTreeSet::new(),
             unseen: vec![],
             busy: vec![],
             graph,
@@ -350,12 +460,7 @@ impl Network {
                 continue;
             }
             let new = sent - old.nonce;
-            if new > MOST_NEW || spent + new > MOST_HOURLY {
-                look.busy.push((a.clone(), new));
-                look.next.insert(a.clone(), at(sent, top, 0, spent + new));
-                continue;
-            }
-            let found = self.sent_since(a, old, sent, top, &look.graph, &tracked);
+            let found = self.sent_since(a, old, (sent, spent), top, &look.graph, &tracked);
             let found = timeout(FIND, found).await;
             match found.unwrap_or_else(|_| Err(anyhow::anyhow!("查询超时"))) {
                 Ok(found) => {
@@ -363,8 +468,14 @@ impl Network {
                         let after = old.nonce + found.older;
                         look.unseen.push((a.clone(), found.older, after));
                     }
+                    // What was out of reach cost no request, and counts as nothing read.
+                    let new = new - found.older;
+                    if found.many {
+                        look.busy.push((a.clone(), new));
+                    }
                     look.gas.extend(found.gas);
                     look.late.extend(found.late);
+                    look.contracts.extend(found.contracts);
                     for (a, depth) in found.read {
                         let known = look.read.entry(a).or_insert(depth);
                         *known = depth.min(*known);
@@ -379,7 +490,7 @@ impl Network {
                 Err(e) => {
                     eprintln!("{SOURCE}：{a} 的新交易没能查到，不再重试：{e:#}");
                     look.unseen.push((a.clone(), new, sent));
-                    look.next.insert(a.clone(), at(sent, top, 0, spent + new));
+                    look.next.insert(a.clone(), at(sent, top, 0, spent));
                 }
             }
         }
@@ -408,7 +519,13 @@ impl Network {
             look = back;
             let (after, graph) = (look.reach.height, &look.graph);
             let more = self
-                .paid_since(&mut look.read, after, head.height, graph)
+                .paid_since(
+                    &mut look.read,
+                    &mut look.contracts,
+                    after,
+                    head.height,
+                    graph,
+                )
                 .await?;
             look.late.extend(more);
             look.reach = head;
@@ -416,17 +533,18 @@ impl Network {
         // Nothing is stored. The next look reads it all again.
         anyhow::bail!("扫描前进得太快，这次查到的没能存下")
     }
-    /// What `a` has sent since `old`, given that it has sent `sent` transactions by the end
-    /// of block `top`.
+    /// What `a` has sent since `old`, given that it has sent `sent.0` transactions by the end
+    /// of block `top`, and that `sent.1` of its transactions were read within the hour.
     async fn sent_since(
         &self,
         a: &str,
         old: &Seen,
-        sent: u64,
+        sent: (u64, u64),
         top: u64,
         graph: &Graph,
         tracked: &BTreeSet<String>,
     ) -> Result<Sent> {
+        let (sent, spent) = sent;
         let from = old.block.max(top.saturating_sub(SERVED_STATE));
         let at_from = if from == old.block {
             old.nonce
@@ -438,7 +556,13 @@ impl Network {
             older: at_from - old.nonce,
             ..Sent::default()
         };
-        for (n, count) in self.http.sent_in(a, (from, at_from), (top, sent)).await? {
+        // Only what it sent in the blocks in reach was sent in the time of some looks.
+        let new = sent - at_from;
+        if new > MOST_NEW || spent + new > MOST_HOURLY {
+            found.many = true;
+            return Ok(found);
+        }
+        for (n, before, count) in self.http.sent_in(a, (from, at_from), (top, sent)).await? {
             let (block, transactions) = self.http.block_of(n).await?;
             let own: Vec<&Value> = transactions
                 .iter()
@@ -448,7 +572,7 @@ impl Network {
                         .is_some_and(|x| x.eq_ignore_ascii_case(a))
                 })
                 .collect();
-            ensure!(own.len() as u64 == count, "节点返回的区块里没有预期的交易");
+            ensure!(accounted(&own, &transactions, before, count)?, MISSING);
             for t in own {
                 let Some(hop) = plain_transfer(t, &block)? else {
                     continue;
@@ -459,7 +583,9 @@ impl Network {
                         continue;
                     }
                     let mut read = BTreeMap::from([(hop.to.clone(), 0)]);
-                    let paid = self.paid_since(&mut read, n, top, graph).await?;
+                    let paid = self
+                        .paid_since(&mut read, &mut found.contracts, n, top, graph)
+                        .await?;
                     found.late.extend(paid);
                     for (a, depth) in read {
                         let known = found.read.entry(a).or_insert(depth);
@@ -477,9 +603,12 @@ impl Network {
     /// blocks without asking for these addresses. `read` names each address with how many
     /// transfers lie between it and the gas, and takes up those that are paid here. An
     /// address that far from the gas that nothing it pays can be linked is not asked for.
+    /// Nor is a contract, which `contracts` takes up: an exchange's or a pool's pays whoever
+    /// comes next, and that is nobody the gas has to do with.
     async fn paid_since(
         &self,
         read: &mut BTreeMap<String, usize>,
+        contracts: &mut BTreeSet<String>,
         after: u64,
         top: u64,
         graph: &Graph,
@@ -491,7 +620,7 @@ impl Network {
         let mut found = BTreeMap::new();
         let mut frontier: BTreeSet<String> = read
             .iter()
-            .filter(|(_, depth)| **depth < far)
+            .filter(|(a, depth)| **depth < far && !contracts.contains(*a))
             .map(|(a, _)| a.clone())
             .collect();
         while !frontier.is_empty() {
@@ -527,7 +656,14 @@ impl Network {
                 read.len() <= self.cfg.relay_max_candidates,
                 "本次中转地址过多，请缩小范围"
             );
-            frontier = next;
+            frontier = BTreeSet::new();
+            for a in next {
+                if self.http.contract(&a, top).await? {
+                    contracts.insert(a);
+                } else {
+                    frontier.insert(a);
+                }
+            }
         }
         let mut headers = BTreeMap::new();
         let mut paid = vec![];

@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     follow,
     monitor::{BNB, FUNDING_MOVE, GAS_GIVEN, GAS_PAID, funders_change, funders_preview},
-    net::gas::{Cursor, MOST_HOURLY, MOST_NEW, NEAR, SEEN, SERVED_STATE, SOURCE, TRIES},
+    net::gas::{Cursor, MARKS, MOST_HOURLY, MOST_NEW, NEAR, SEEN, SERVED_STATE, SOURCE, TRIES},
 };
 
 #[derive(Default)]
@@ -17,6 +17,11 @@ struct Chain {
     before: Mutex<BTreeMap<String, u64>>,
     logs: Mutex<Vec<Value>>,
     contracts: Mutex<BTreeSet<String>>,
+    /// Wallets that let a contract's code run in their name (EIP-7702).
+    delegated: Mutex<BTreeSet<String>>,
+    /// Counts that went up without a transaction of the wallet, by block: as a permission
+    /// does that the wallet signed for a contract to act in its name.
+    bumps: Mutex<Vec<(u64, String)>>,
     profiles: Mutex<BTreeSet<String>>,
     /// Blocks that the node gives with their transactions as those of another chain: under
     /// another hash than the header alone has.
@@ -27,10 +32,21 @@ struct Chain {
     restless: Mutex<Option<rusqlite::Connection>>,
     /// Every question asked: the method, or "full" for a block with transactions.
     asked: Mutex<Vec<String>>,
+    /// Whose transfers were asked for, as each such question named the senders.
+    senders: Mutex<Vec<String>>,
 }
 impl Chain {
+    /// How far the count of `a` has come with everything added so far.
+    fn count(&self, a: &str) -> u64 {
+        let before = self.before.lock().unwrap().get(a).copied().unwrap_or(0);
+        let sent = self.sent.lock().unwrap();
+        let own = sent.iter().filter(|(_, from, _)| from == a).count();
+        let bumps = self.bumps.lock().unwrap();
+        before + (own + bumps.iter().filter(|(_, wallet)| wallet == a).count()) as u64
+    }
     /// A transaction of `from` in `block`.
     fn send(&self, block: u64, from: &str, to: Option<&str>, bnb: &str, input: &str) {
+        let nonce = self.count(from);
         let mut sent = self.sent.lock().unwrap();
         let index = sent.len();
         let transaction = json!({
@@ -39,9 +55,26 @@ impl Chain {
             "to": to,
             "value": format!("0x{:x}", amount(bnb).0),
             "input": input,
+            "nonce": format!("0x{nonce:x}"),
             "transactionIndex": format!("0x{index:x}"),
         });
         sent.push((block, from.to_owned(), transaction));
+    }
+    /// A transaction of `sender` in `block` with the permission of `wallet` for a contract
+    /// to act in its name (EIP-7702). The permission takes the next number of the wallet's
+    /// count: the one after the transaction's own when the wallet sends it itself.
+    fn permits(&self, block: u64, sender: &str, wallet: &str) {
+        let number = self.count(wallet) + u64::from(sender == wallet);
+        self.send(block, sender, Some(wallet), "0", "0x");
+        let mut sent = self.sent.lock().unwrap();
+        let transaction = &mut sent.last_mut().unwrap().2;
+        transaction["type"] = json!("0x4");
+        transaction["authorizationList"] = json!([{
+            "chainId": "0x38", "address": made_up(0x7702), "nonce": format!("0x{number:x}"),
+            "yParity": "0x0", "r": keccak("r"), "s": keccak("s"),
+        }]);
+        drop(sent);
+        self.bumps.lock().unwrap().push((block, wallet.to_owned()));
     }
     fn pays(&self, block: u64, index: u64, from: &str, to: &str, usdt: &str) {
         self.pays_in(keccak(block.to_string()), block, index, from, to, usdt);
@@ -61,6 +94,13 @@ impl Chain {
     fn asked(&self, what: &str) -> usize {
         let asked = self.asked.lock().unwrap();
         asked.iter().filter(|a| a.as_str() == what).count()
+    }
+    /// Whether the transfers that `a` sent were ever asked for.
+    fn asked_what_sent(&self, a: &str) -> bool {
+        let senders = self.senders.lock().unwrap();
+        senders
+            .iter()
+            .any(|named| named.contains(&topic_address(a)))
     }
     fn answer(&self, path: &str, v: &Value) -> (u16, Value) {
         if let Some((_, a)) = path.split_once("/v1/account/") {
@@ -112,8 +152,13 @@ impl Chain {
                 let since = sent
                     .iter()
                     .filter(|(at, from, _)| *at <= n && from == a)
-                    .count() as u64;
-                rpc(json!(format!("0x{:x}", before + since)))
+                    .count();
+                let bumps = self.bumps.lock().unwrap();
+                let bumps = bumps.iter().filter(|(at, wallet)| *at <= n && wallet == a);
+                rpc(json!(format!(
+                    "0x{:x}",
+                    before + (since + bumps.count()) as u64
+                )))
             }
             "eth_getLogs" => {
                 if let Some(c) = self.restless.lock().unwrap().as_ref() {
@@ -122,16 +167,21 @@ impl Chain {
                     head.hash = keccak(head.height.to_string());
                     db::put(c, "head", &head).unwrap();
                 }
+                let senders = p[0]["topics"][1].to_string();
+                self.senders.lock().unwrap().push(senders);
                 rpc(filter_logs(&p[0], &self.logs.lock().unwrap()))
             }
             "eth_call" => rpc(json!(format!("0x{:064x}", 0))),
             "eth_getCode" => {
-                let code = self
-                    .contracts
-                    .lock()
-                    .unwrap()
-                    .contains(p[0].as_str().unwrap());
-                rpc(json!(if code { "0x60806040" } else { "0x" }))
+                let a = p[0].as_str().unwrap();
+                rpc(json!(if self.contracts.lock().unwrap().contains(a) {
+                    "0x60806040".to_owned()
+                } else if self.delegated.lock().unwrap().contains(a) {
+                    // The mark of a wallet that lets this contract act in its name.
+                    format!("0xEF0100{}", &made_up(0x7702)[2..])
+                } else {
+                    "0x".to_owned()
+                }))
             }
             _ => panic!("unexpected RPC method {method}"),
         }
@@ -368,6 +418,8 @@ async fn transactions_a_look_cannot_read_are_tried_again_and_then_told_as_not_se
         told[0]
     );
     assert!(b.graph()?.candidates.is_empty());
+    // What was not read does not count as read within the hour.
+    assert_eq!(b.cursor()?[&b.source].read, 0);
     // A try that works in between starts the count over.
     b.chain.send(112, &b.source, Some(&fresh), "0.0025", "0x");
     b.scan(115).await?;
@@ -397,6 +449,68 @@ async fn transactions_a_look_cannot_read_are_tried_again_and_then_told_as_not_se
             .any(|t| t.contains("有 2 笔新交易，没能自动查看")),
         "{told:?}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn what_a_wallet_sent_while_the_bot_was_away_is_not_taken_for_a_burst() -> Result<()> {
+    let b = Watching::start().await?;
+    let other = b.w.funding_and_relay[1].clone();
+    // The bot was away for longer than the nodes keep the state of. One wallet sent more
+    // in that time than is read in an hour, and one thing since. The other sent a little
+    // in that time, and since then more than is read between two looks.
+    let away = MOST_HOURLY + 4;
+    for i in 0..away {
+        let to = made_up(0x100 + i as u32);
+        b.chain.send(102 + i, &b.source, Some(&to), "0.0025", "0x");
+    }
+    for i in 0..3 {
+        let to = made_up(0x200 + i);
+        b.chain
+            .send(110 + u64::from(i), &other, Some(&to), "0.0025", "0x");
+    }
+    let top = 102 + away + 3 * SERVED_STATE;
+    let (late, later) = (made_up(0xf1), made_up(0xf2));
+    b.chain
+        .send(top - 5, &b.source, Some(&late), "0.0025", "0x");
+    for i in 0..=MOST_NEW {
+        let to = made_up(0x300 + i as u32);
+        b.chain
+            .send(top - 20 + i, &other, Some(&to), "0.0025", "0x");
+    }
+    b.scan(top).await?;
+    b.net.gas_once().await?;
+    assert_eq!(b.seen(&b.source)?, at(30 + away + 1, top, 0));
+    assert_eq!(b.seen(&other)?, at(3 + MOST_NEW + 1, top, 0));
+    let told = b.told()?;
+    let about = |a: &str, what: &str| {
+        let said = told.iter().filter(|t| t.contains(a) && t.contains(what));
+        said.count()
+    };
+    // What is out of reach is told as not read, however many there are, and is no burst.
+    let unread = format!("有 {away} 笔新交易，没能自动查看");
+    assert_eq!(about(&b.source, &unread), 1, "{told:?}");
+    assert_eq!(about(&b.source, "太多"), 0, "{told:?}");
+    // What is in reach is read as ever.
+    let g = b.graph()?;
+    assert!(g.candidates.contains_key(&late) && !g.candidates.contains_key(&made_up(0x100)));
+    assert_eq!(about(&b.source, &late), 1, "{told:?}");
+    // Only what is in reach makes a burst, and is told with its own number.
+    assert_eq!(about(&other, "有 3 笔新交易，没能自动查看"), 1, "{told:?}");
+    let burst = format!("发了 {} 笔交易，太多", MOST_NEW + 1);
+    assert_eq!(about(&other, &burst), 1, "{told:?}");
+    assert!(!g.candidates.contains_key(&made_up(0x300)));
+    assert_eq!(told.len(), 4, "{told:?}");
+    // None of what was out of reach counts as read within the hour: the wallet is read on.
+    assert_eq!(b.cursor()?[&b.source].read, 1);
+    assert_eq!(b.cursor()?[&other].read, MOST_NEW + 1);
+    b.chain
+        .send(top + 2, &b.source, Some(&later), "0.0025", "0x");
+    b.scan(top + 4).await?;
+    b.net.gas_once().await?;
+    assert!(b.graph()?.candidates.contains_key(&later));
+    assert_eq!(b.cursor()?[&b.source].read, 2);
+    assert_eq!(b.told()?.len(), 5);
     Ok(())
 }
 
@@ -459,14 +573,14 @@ async fn a_look_that_fails_is_a_data_source_that_is_down_and_stores_nothing() ->
     b.chain.send(105, &b.source, Some(&fresh), "0.0025", "0x");
     b.scan(110).await?;
     b.chain.refuse(&["eth_getTransactionCount"]);
-    b.net.gas_look().await?;
+    b.net.gas_look(&mut None).await?;
     assert_eq!(health()?, Some(false));
     let why = db::get::<String>(&b.c, &format!("why:{SOURCE}"))?.unwrap_or_default();
     assert!(why.contains("eth_getTransactionCount"), "{why}");
     assert_eq!(b.seen(&b.source)?, at(30, 100, 0));
     // When the node answers again, what was missed is found.
     b.chain.refuse(&[]);
-    b.net.gas_look().await?;
+    b.net.gas_look(&mut None).await?;
     assert_eq!(health()?, Some(true));
     assert!(b.graph()?.candidates.contains_key(&fresh));
     // While the chain is stopped for a reorganisation, nothing is looked at.
@@ -474,17 +588,17 @@ async fn a_look_that_fails_is_a_data_source_that_is_down_and_stores_nothing() ->
     b.chain
         .send(112, &b.source, Some(&made_up(0xf2)), "0.0025", "0x");
     let asked = b.chain.asked("eth_getTransactionCount");
-    b.net.gas_look().await?;
+    b.net.gas_look(&mut None).await?;
     assert_eq!(b.chain.asked("eth_getTransactionCount"), asked);
     assert_eq!(health()?, Some(true));
     db::put(&b.c, "reorg", &false)?;
     // Nor while the scan is far behind the newest block, as after a stop: the nodes no
     // longer have the state of the block it stands at.
     b.chain.tip.store(110 + NEAR + 1, SeqCst);
-    b.net.gas_look().await?;
+    b.net.gas_look(&mut None).await?;
     assert_eq!(b.chain.asked("eth_getTransactionCount"), asked);
     b.chain.tip.store(110 + NEAR, SeqCst);
-    b.net.gas_look().await?;
+    b.net.gas_look(&mut None).await?;
     assert!(b.chain.asked("eth_getTransactionCount") > asked);
     Ok(())
 }
@@ -756,5 +870,255 @@ async fn a_funding_wallet_that_hands_gas_to_many_is_public_from_then_on() -> Res
     b.net.gas_once().await?;
     assert!(!b.cursor()?.contains_key(&b.source));
     assert!(b.graph()?.candidates.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_wallet_that_lets_a_contract_act_in_its_name_is_still_a_wallet() -> Result<()> {
+    let b = Watching::start().await?;
+    let (fresh, paid, named, linked) = (made_up(0xd1), made_up(0xd2), made_up(0xd3), made_up(0xd4));
+    // Both have given a contract the say in their name (EIP-7702), and so have code. Their
+    // keys still move their money: they are wallets.
+    let wallets = [fresh.clone(), named.clone()];
+    b.chain.delegated.lock().unwrap().extend(wallets);
+    let (cfg, _) = settings()?;
+    let items = [follow::Item {
+        address: named.clone(),
+        follow: false,
+        name: "金主".into(),
+    }];
+    let checked = funders_preview(&b.c, &cfg, &b.w, &items, false)?;
+    let (by, revision) = (follow::By::Web, checked.revision.as_str());
+    funders_change(&b.c, &cfg, &b.w, &items, false, by, now(), revision)?;
+    // Gas for one is gas for a wallet, and USDT out of one links its receiver.
+    b.chain.send(105, &b.source, Some(&fresh), "0.003", "0x");
+    b.chain.pays(106, 1, &named, &linked, "700");
+    b.scan(110).await?;
+    b.net.gas_once().await?;
+    let g = b.graph()?;
+    assert!(g.contracts.is_empty(), "{:?}", g.contracts);
+    assert_eq!(g.candidates[&fresh].reason, GAS_GIVEN);
+    assert_eq!(g.candidates[&linked].reason, "直接资金关联");
+    let told = b.told()?;
+    assert!(
+        told.len() == 1 && told[0].contains("转出 0.003 BNB"),
+        "{told:?}"
+    );
+    assert!(b.cursor()?.contains_key(&named));
+    // What the wallet that got the gas pays on is linked as well.
+    b.chain.pays(112, 2, &fresh, &paid, "700");
+    b.scan(115).await?;
+    assert_eq!(b.graph()?.candidates[&paid].reason, GAS_PAID);
+    // A review that finds no Predict account at such an address leaves it a wallet.
+    b.net.review_once().await?;
+    let g = b.graph()?;
+    assert!(g.contracts.is_empty() && g.candidates.contains_key(&fresh));
+    Ok(())
+}
+
+#[tokio::test]
+async fn what_counts_as_a_contract_is_read_again_after_a_start() -> Result<()> {
+    let b = Watching::start().await?;
+    let (fresh, relay, paid, named) = (made_up(0xd1), made_up(0xd2), made_up(0xd3), made_up(0xd4));
+    let health = || db::get::<bool>(&b.c, &format!("health:{SOURCE}"));
+    // Three wallets that lend their name to a contract, and one with no code at all.
+    let (plain, lent) = (made_up(0xd5), [fresh.clone(), relay.clone(), named.clone()]);
+    b.chain.delegated.lock().unwrap().extend(lent.clone());
+    let real: BTreeSet<String> = (0..2 * MARKS as u32).map(|i| made_up(0xc000 + i)).collect();
+    b.chain.contracts.lock().unwrap().extend(real.clone());
+    let (cfg, _) = settings()?;
+    let items = [follow::Item {
+        address: named.clone(),
+        follow: false,
+        name: "金主".into(),
+    }];
+    let checked = funders_preview(&b.c, &cfg, &b.w, &items, false)?;
+    let (by, revision) = (follow::By::Web, checked.revision.as_str());
+    funders_change(&b.c, &cfg, &b.w, &items, false, by, now(), revision)?;
+    // The funding wallet pays one of them, which is then under review.
+    b.chain.pays(103, 1, &b.source, &relay, "900");
+    b.scan(104).await?;
+    assert!(b.graph()?.candidates.contains_key(&relay));
+    // The ledger as an earlier version left it: all of them taken for contracts.
+    let mut g = b.graph()?;
+    g.contracts.extend(real.iter().cloned().chain(lent));
+    g.contracts.insert(plain);
+    g.save(&b.c)?;
+    // While they count as contracts, they link nothing: no gas for one, and what the other
+    // pays on is not even asked for. Nor is the named wallet looked at.
+    b.chain.send(105, &b.source, Some(&fresh), "0.003", "0x");
+    b.chain.pays(106, 2, &relay, &paid, "899");
+    b.scan(110).await?;
+    b.net.gas_once().await?;
+    assert_eq!(b.graph()?.candidates.len(), 1);
+    assert!(b.told()?.is_empty() && !b.cursor()?.contains_key(&named));
+    // A start reads them again, a few with each look. Nothing is read twice.
+    let (mut marks, mut looks) = (Some(String::new()), 0);
+    let codes = b.chain.asked("eth_getCode");
+    b.net.gas_look(&mut marks).await?;
+    assert_eq!(b.chain.asked("eth_getCode") - codes, MARKS);
+    // A node that will not answer leaves the reading where it stands, as a source that is
+    // down. Nor is anything read while the chain is stopped for a reorganisation.
+    let stands = marks.clone();
+    b.chain.refuse(&["eth_getCode"]);
+    b.net.gas_look(&mut marks).await?;
+    assert_eq!((health()?, &marks), (Some(false), &stands));
+    b.chain.refuse(&[]);
+    db::put(&b.c, "reorg", &true)?;
+    let codes = b.chain.asked("eth_getCode");
+    b.net.gas_look(&mut marks).await?;
+    assert_eq!((b.chain.asked("eth_getCode"), &marks), (codes, &stands));
+    db::put(&b.c, "reorg", &false)?;
+    while marks.is_some() {
+        b.net.gas_look(&mut marks).await?;
+        looks += 1;
+        assert!(looks < 9, "{marks:?}");
+    }
+    // Two more looks for the rest, and one that finds none left.
+    assert_eq!((looks, health()?), (3, Some(true)));
+    assert_eq!(b.chain.asked("eth_getCode") - codes, MARKS + 4);
+    // Only the contracts still count as such. The named wallet is of use again, and told so.
+    assert_eq!(b.graph()?.contracts, real);
+    let told = b.told()?;
+    assert!(
+        told.len() == 1 && told[0].contains("金主") && told[0].contains("是普通钱包"),
+        "{told:?}"
+    );
+    assert!(b.cursor()?.contains_key(&named));
+    let codes = b.chain.asked("eth_getCode");
+    b.net.gas_look(&mut marks).await?;
+    assert_eq!(b.chain.asked("eth_getCode"), codes);
+    // From here on they link like any wallet.
+    b.chain.send(112, &b.source, Some(&fresh), "0.002", "0x");
+    b.chain.pays(113, 3, &relay, &paid, "898");
+    b.scan(115).await?;
+    b.net.gas_once().await?;
+    let g = b.graph()?;
+    assert_eq!(g.candidates[&fresh].reason, GAS_GIVEN);
+    assert!(g.candidates.contains_key(&paid));
+    assert_eq!(g.contracts, real);
+    Ok(())
+}
+
+#[tokio::test]
+async fn what_a_contract_pays_on_is_not_followed_from_the_gas() -> Result<()> {
+    let b = Watching::start().await?;
+    let (fresh, pool, stranger) = (made_up(0xa1), made_up(0xa2), made_up(0xa3));
+    let (wallet, friend) = (made_up(0xa4), made_up(0xa5));
+    b.chain.contracts.lock().unwrap().insert(pool.clone());
+    // A wallet gets gas and sells its USDT into a pool, and the pool pays whoever trades
+    // there next. It also pays a wallet, which pays on. All before the look.
+    b.chain.send(103, &b.source, Some(&fresh), "0.01", "0x");
+    b.chain.pays(110, 1, &fresh, &pool, "2000");
+    b.chain.pays(111, 2, &pool, &stranger, "1500");
+    b.chain.pays(112, 3, &fresh, &wallet, "300");
+    b.chain.pays(113, 4, &wallet, &friend, "299");
+    b.scan(120).await?;
+    b.net.gas_once().await?;
+    let g = b.graph()?;
+    assert!(!g.candidates.contains_key(&stranger), "{:?}", g.candidates);
+    assert_eq!(g.candidates[&friend].path.len(), 3);
+    assert_eq!(g.candidates.len(), 4);
+    // The pool counts as a contract from here on, and the scan does not ask for it.
+    assert_eq!(g.contracts, BTreeSet::from([pool.clone()]));
+    assert!(!g.addresses(&b.w).contains(&pool));
+    // Nor is anything followed through it in the blocks the scan passes meanwhile.
+    b.chain.pays(125, 5, &pool, &made_up(0xa6), "900");
+    b.scan(130).await?;
+    assert_eq!(b.graph()?.candidates.len(), 4);
+    // Nor in the blocks the scan passes between a look and its storing, which are read
+    // before it is stored.
+    let (late, market, other) = (made_up(0xa7), made_up(0xa8), made_up(0xa9));
+    b.chain.contracts.lock().unwrap().insert(market.clone());
+    b.chain.send(131, &b.source, Some(&late), "0.01", "0x");
+    b.chain.pays(133, 6, &late, &market, "700");
+    b.scan(135).await?;
+    let look = b.net.gas_find().await?.expect("gas to store");
+    b.chain.pays(137, 7, &market, &other, "650");
+    b.scan(140).await?;
+    b.net.gas_store(look).await?;
+    let g = b.graph()?;
+    assert!(!g.candidates.contains_key(&other), "{:?}", g.candidates);
+    assert!(g.candidates.contains_key(&late) && g.candidates.contains_key(&market));
+    // What the contracts have sent was not even asked for: that can be a great deal.
+    assert!(b.chain.asked_what_sent(&late));
+    assert!(!b.chain.asked_what_sent(&pool) && !b.chain.asked_what_sent(&market));
+    assert_eq!(g.contracts, BTreeSet::from([pool, market]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_loop_reads_what_counts_as_a_contract_again_from_its_start() -> Result<()> {
+    let b = Watching::start().await?;
+    let mut g = b.graph()?;
+    g.contracts.insert(made_up(0xd1));
+    g.save(&b.c)?;
+    // The first turn of the loop is a look, and after it the reading again.
+    let read = async {
+        while !b.graph()?.contracts.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        anyhow::Ok(())
+    };
+    tokio::select! {
+        ended = b.net.gas_loop() => panic!("the loop ended: {ended:?}"),
+        read = tokio::time::timeout(std::time::Duration::from_secs(10), read) => read??,
+    }
+    Ok(())
+}
+
+#[test]
+fn only_the_very_mark_of_a_lent_name_is_no_contract() {
+    use crate::net::chain::Code;
+    let mark = format!("0xef0100{:040x}", 7702);
+    assert_eq!(Code::of("0x"), Code::None);
+    assert_eq!(Code::of(&mark), Code::Lent);
+    assert_eq!(Code::of(&mark.replace("ef", "EF")), Code::Lent);
+    // Longer, shorter, or another first three bytes: code like any other.
+    let longer = format!("{mark}00");
+    let (other, older) = (
+        mark.replace("ef0100", "ef0101"),
+        mark.replace("ef0100", "ef0000"),
+    );
+    for code in [
+        "0x60806040",
+        "0x00",
+        "0xef0100",
+        &mark[..46],
+        &longer,
+        &other,
+        &older,
+    ] {
+        assert_eq!(Code::of(code), Code::Contract, "{code}");
+    }
+}
+
+#[tokio::test]
+async fn a_count_that_a_permission_raises_is_no_transaction_gone_missing() -> Result<()> {
+    let b = Watching::start().await?;
+    let (fresh, sponsor) = (made_up(0xe1), made_up(0xe2));
+    // The funding wallet lets a contract act in its name, in a transaction of its own: that
+    // takes two numbers of its count. In the same block it hands out gas. Later it does so
+    // anew in a transaction that somebody else sends: one number, and nothing sent by it.
+    b.chain.permits(104, &b.source, &b.source);
+    b.chain.send(104, &b.source, Some(&fresh), "0.003", "0x");
+    b.chain.permits(106, &sponsor, &b.source);
+    b.scan(110).await?;
+    b.net.gas_once().await?;
+    assert_eq!(b.seen(&b.source)?, at(34, 110, 0));
+    assert_eq!(b.graph()?.candidates[&fresh].reason, GAS_GIVEN);
+    let told = b.told()?;
+    assert!(
+        told.len() == 1 && told[0].contains("转出 0.003 BNB"),
+        "{told:?}"
+    );
+    // A count that nothing in its block accounts for is a node that leaves something out.
+    // The permission of another wallet, with a number of that wallet's count, is nothing.
+    b.chain.bumps.lock().unwrap().push((112, b.source.clone()));
+    b.chain.permits(112, &sponsor, &made_up(0xe3));
+    b.scan(115).await?;
+    b.net.gas_once().await?;
+    assert_eq!(b.seen(&b.source)?, at(34, 110, 1));
+    assert_eq!(b.told()?.len(), 1);
     Ok(())
 }

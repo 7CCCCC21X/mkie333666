@@ -1,12 +1,14 @@
 //! All HTTP calls terminate on loopback. No mainnet SDK provider, wallets or user tokens.
 use super::*;
 use crate::{
+    config::USDT,
     engine::{Engine, ExitWait, Observation, PendingExit, load_pending_exits},
     net::{
         exchange::{State, signing::Signer, venue::Venue},
         http::ReadClients,
         tests::{Mock, amount, block, local_ws, market, rpc, settings, upgrade},
     },
+    protocol::TRANSFER,
     protocol::{Book, Direction, Fill, keccak},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -59,6 +61,17 @@ struct Calls {
     refuse: AtomicUsize,
     /// New orders arrive at the venue, but its answer never does.
     lost: AtomicBool,
+    /// The node takes this many milliseconds to say where the tip is.
+    slow: std::sync::atomic::AtomicU64,
+    /// Blocks this node is behind: its tip is that much lower, it has nothing later, and its
+    /// blocks are as old as that many take to be made.
+    behind: std::sync::atomic::AtomicU64,
+    /// The node names the tip of the others although it is behind.
+    boasts: AtomicBool,
+    /// What addresses hold as code, where it is not what the bot's own wallet holds.
+    codes: Mutex<std::collections::BTreeMap<String, String>>,
+    /// USDT that came into the bot's wallet: who sent it, the block, and how much.
+    paid_in: Mutex<Vec<(String, u64, Amount)>>,
 }
 async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
     Mock::start(move|line,b|{
@@ -123,17 +136,34 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
                 }
                 ok(data)
             },
-            "/" if b["method"]=="eth_getBlockByNumber"=>rpc(block(hex_height(&scalar(&b["params"][0]).unwrap()).unwrap(),now()+calls.clock.load(SeqCst))),
+            "/" if b["method"]=="eth_getBlockByNumber"=>{
+                let n=hex_height(&scalar(&b["params"][0]).unwrap()).unwrap();
+                let behind=calls.behind.load(SeqCst);
+                if behind>0 && n>0x36-behind {return rpc(Value::Null)}
+                rpc(block(n,now()+calls.clock.load(SeqCst)-450*behind as i64))
+            },
             "/" if b["method"]=="eth_chainId"=>rpc(json!("0x38")),
-            "/" if b["method"]=="eth_blockNumber"=>rpc(json!("0x36")),
-            "/" if b["method"]=="eth_getCode"=>rpc(json!(if calls.owner.lock().unwrap().is_some(){"0x6012"}else{"0x"})),
+            "/" if b["method"]=="eth_blockNumber"=>{
+                std::thread::sleep(Duration::from_millis(calls.slow.load(SeqCst)));
+                let behind=if calls.boasts.load(SeqCst){0}else{calls.behind.load(SeqCst)};
+                rpc(json!(format!("0x{:x}",0x36-behind)))
+            },
+            "/" if b["method"]=="eth_getCode"=>{
+                let of=b["params"][0].as_str().unwrap().to_ascii_lowercase();
+                if let Some(code)=calls.codes.lock().unwrap().get(&of) {return rpc(json!(code))}
+                rpc(json!(if calls.owner.lock().unwrap().is_some(){"0x6012"}else{"0x"}))
+            },
             "/" if b["method"]=="eth_call"=>{
+                let behind=calls.behind.load(SeqCst);
+                if behind>0 && hex_height(b["params"][1].as_str().unwrap()).unwrap()>0x36-behind {
+                    return (200,json!({"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"header not found"}}));
+                }
                 let selector=&b["params"][0]["data"].as_str().unwrap()[..10];
                 if selector==&keccak("ecdsaValidatorStorage(address)")[..10] {
                     assert_eq!(b["params"][0]["to"],crate::net::exchange::signing::VALIDATOR);
                     return rpc(json!(topic_address(calls.owner.lock().unwrap().as_ref().unwrap())));
                 }
-                assert_eq!(b["params"][1],"0x33");
+                assert_eq!(b["params"][1],format!("0x{:x}",0x33-behind));
                 if selector==&keccak("balanceOfBatch(address[],uint256[])")[..10] {
                     return rpc(json!(format!("0x{:064x}{:064x}{:064x}{:064x}",32,2,amount("1.01").0,amount("2.02").0)));
                 }
@@ -154,6 +184,23 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
                     _ => panic!("unexpected view call")
                 };
                 rpc(json!(format!("0x{result:064x}")))
+            },
+            "/" if b["method"]=="eth_getLogs" && b["params"][0]["topics"][0]==json!(*TRANSFER)=>{
+                // What came into the wallet, as the wallet check asks for it.
+                let filter=&b["params"][0];
+                assert!(filter["address"]==USDT && filter["topics"][1].is_null());
+                let asked=|k:&str|hex_height(filter[k].as_str().unwrap()).unwrap();
+                let paid=calls.paid_in.lock().unwrap();
+                let logs:Vec<Value>=paid.iter().enumerate()
+                    .filter(|(_,(_,n,_))|(asked("fromBlock")..=asked("toBlock")).contains(n))
+                    .map(|(i,(from,n,amount))|json!({
+                        "address":USDT,"blockNumber":format!("0x{n:x}"),"blockHash":keccak(n.to_string()),
+                        "blockTimestamp":format!("0x{:x}",now()/1000),"logIndex":format!("0x{i:x}"),
+                        "transactionHash":keccak(format!("paid in {i}")),"removed":false,
+                        "topics":[*TRANSFER,topic_address(from),filter["topics"][2]],
+                        "data":format!("0x{:064x}",amount.0),
+                    })).collect();
+                rpc(json!(logs))
             },
             "/" if b["method"]=="eth_getLogs"=>{
                 let o=calls.order.lock().unwrap();
@@ -206,6 +253,10 @@ struct TestRun {
 }
 impl TestRun {
     async fn init(timeout: bool) -> Result<Self> {
+        Self::init_after(timeout, None).await
+    }
+    /// Like `init`. The node `first`, if there is one, is asked before the usual one.
+    async fn init_after(timeout: bool, first: Option<Url>) -> Result<Self> {
         let calls = Arc::new(Calls::default());
         *calls.status.lock().unwrap() = "FILLED".to_owned();
         let srv = server(timeout, calls.clone()).await?;
@@ -238,7 +289,8 @@ impl TestRun {
                 time: now(),
             },
         )?;
-        let rpc = ReadClients::local(srv.url.clone(), Url::parse("ws://127.0.0.1:1/")?)?;
+        let nodes = first.into_iter().chain([srv.url.clone()]).collect();
+        let rpc = ReadClients::local_nodes(nodes, vec![Url::parse("ws://127.0.0.1:1/")?])?;
         let mut net = Network::new(&path, cfg.clone(), w.clone(), rpc, vec![])?;
         net.engine = Arc::new(Engine::execution(&cfg, &w, x.clone()));
         Ok(Self {
@@ -724,10 +776,156 @@ async fn wallet_owner_collateral_and_manual_orders_are_checked_read_only() -> Re
     assert!(smart.verify_owner(&t.net.http).await.is_err());
     assert_eq!(t.calls.submits.load(SeqCst), 0);
     assert_eq!(t.calls.cancels.load(SeqCst), 0);
+    // A plain wallet that lets a contract act in its name is none to trade from: that
+    // contract could move what it holds.
+    *t.calls.owner.lock().unwrap() = None;
+    t.x.verify_owner(&t.net.http).await?;
+    let lent = format!("0xef0100{:040x}", 7702);
+    let wallet = t.x.api.signer.wallet.to_ascii_lowercase();
+    t.calls.codes.lock().unwrap().insert(wallet, lent);
+    let refused = t.x.verify_owner(&t.net.http).await.unwrap_err();
+    assert!(format!("{refused:#}").contains("钱包类型与链上状态不符"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn money_from_a_wallet_that_lends_its_name_is_a_deposit_and_no_payout() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    let c = db::open(&t.path)?;
+    let baseline = || db::get::<String>(&c, "live_cash_baseline");
+    // A round is won and not yet claimed.
+    db::put(&c, "live_cash_baseline", &amount("5").0.to_string())?;
+    db::put(&c, "unredeemed_lots", &vec![amount("7")])?;
+    crate::orders::write_unredeemed_lot_meta(&c, &[payout_lot(9001, 101, "7")])?;
+    let held = Some(amount("7"));
+    t.calls.winning.lock().unwrap().insert("101".into(), held);
+    // The wallet as it stood two blocks ago.
+    t.calls.behind.store(2, SeqCst);
+    t.x.snapshot(&t.net, vec![market()?]).await?;
+    assert_eq!(db::get::<u64>(&c, "execution_cash_height")?, Some(49));
+    assert_eq!(baseline()?, Some(amount("5").0.to_string()));
+    // Since then three have paid in: a plain wallet, a wallet that lets a contract act in
+    // its name, and a contract. What a person sends is a deposit. What a contract pays may
+    // be the payout of the round, and is left for the lot to explain.
+    let address = |i: u32| format!("0x{i:040x}");
+    let (plain, lent, contract) = (address(0xb1), address(0xb2), address(0xb3));
+    {
+        let mut codes = t.calls.codes.lock().unwrap();
+        codes.insert(plain.clone(), "0x".into());
+        codes.insert(lent.clone(), format!("0xEF0100{:040x}", 7702));
+        codes.insert(contract.clone(), "0x60806040".into());
+        let mut paid = t.calls.paid_in.lock().unwrap();
+        paid.push((plain, 50, amount("1")));
+        paid.push((lent, 51, amount("2")));
+        paid.push((contract, 51, amount("4")));
+    }
+    t.calls.behind.store(0, SeqCst);
+    t.x.snapshot(&t.net, vec![market()?]).await?;
+    assert_eq!(db::get::<u64>(&c, "execution_cash_height")?, Some(51));
+    assert_eq!(baseline()?, Some(amount("8").0.to_string()));
     Ok(())
 }
 
 /// A payout lot the ledger waits for, on the standard conditional tokens.
+/// Why a wallet check failed.
+async fn refused(t: &TestRun) -> Result<String> {
+    let failed = t.x.snapshot(&t.net, vec![market()?]).await;
+    Ok(format!(
+        "{:#}",
+        failed.expect_err("the wallet check went through")
+    ))
+}
+const BEHIND: &str = "执行钱包所在节点落后";
+
+#[tokio::test]
+async fn a_node_that_answers_late_is_not_taken_for_one_that_is_behind() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    let c = db::open(&t.path)?;
+    // The node needs longer to say where the tip is than a block may be ahead of the clock,
+    // whichever way its time is rounded to a second. The block it then names was made after
+    // the check began, and is as new as can be.
+    let late = 2 * CLOCK_SKEW_MS + 100;
+    t.calls.slow.store(late as u64, SeqCst);
+    let began = now();
+    t.x.snapshot(&t.net, vec![market()?]).await?;
+    let state = db::get::<State>(&c, "funds:77")?.unwrap();
+    assert_eq!((state.height, state.cash), (51, amount("12.34")));
+    // What the check found counts from when it began: it is good for that much less.
+    assert!(state.time - began < late, "{}", state.time - began);
+    assert!(now() - state.time >= late);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_wallet_check_takes_no_block_that_is_too_old_or_later_than_the_clock() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    let c = db::open(&t.path)?;
+    let limit = t.net.cfg.reconcile_ms.min(10_000);
+    // The node's tip is twenty seconds old, and no other node is there to ask.
+    t.calls.behind.store(45, SeqCst);
+    assert_eq!(refused(&t).await?, BEHIND);
+    t.calls.behind.store(0, SeqCst);
+    // A block a second past the limit is too old, one a second within it is not.
+    t.calls.clock.store(-limit - 1000, SeqCst);
+    assert_eq!(refused(&t).await?, BEHIND);
+    assert!(db::get::<State>(&c, "funds:77")?.is_none());
+    t.calls.clock.store(1000 - limit, SeqCst);
+    t.x.snapshot(&t.net, vec![market()?]).await?;
+    assert!(db::get::<State>(&c, "funds:77")?.is_some());
+    // A block may be ahead of the clock by what clocks differ, and no more: then the clock
+    // of this machine is behind, and nothing it calls new can be trusted to be.
+    t.calls.clock.store(CLOCK_SKEW_MS / 2, SeqCst);
+    t.x.snapshot(&t.net, vec![market()?]).await?;
+    t.calls.clock.store(3 * CLOCK_SKEW_MS, SeqCst);
+    let why = refused(&t).await?;
+    assert!(why.contains("服务器时间") && !why.contains("落后"), "{why}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_node_that_is_behind_hands_the_wallet_check_to_one_that_is_further() -> Result<()> {
+    // Twenty seconds behind, and asked first.
+    let lagging = Arc::new(Calls::default());
+    lagging.behind.store(45, SeqCst);
+    let behind = server(false, lagging.clone()).await?;
+    let t = TestRun::init_after(false, Some(behind.url.clone())).await?;
+    let c = db::open(&t.path)?;
+    assert_eq!(t.net.http.leader(), 0);
+    t.x.snapshot(&t.net, vec![market()?]).await?;
+    let state = db::get::<State>(&c, "funds:77")?.unwrap();
+    assert_eq!((state.height, state.cash), (51, amount("12.34")));
+    // The node that is further along is asked first from then on.
+    assert_eq!(t.net.http.leader(), 1);
+    t.x.snapshot(&t.net, vec![market()?]).await?;
+    assert_eq!(t.net.http.leader(), 1);
+    // Once that one is as far behind, no node has a block that is new enough.
+    t.calls.behind.store(45, SeqCst);
+    assert_eq!(refused(&t).await?, BEHIND);
+    assert_eq!(t.net.http.leader(), 1);
+    // A node that only says it is further along has no block to show for it, and the check
+    // stays with the node it has.
+    lagging.boasts.store(true, SeqCst);
+    assert_eq!(refused(&t).await?, BEHIND);
+    assert_eq!(t.net.http.leader(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_node_that_is_further_along_may_answer_late_as_well() -> Result<()> {
+    let lagging = Arc::new(Calls::default());
+    lagging.behind.store(45, SeqCst);
+    let behind = server(false, lagging).await?;
+    let t = TestRun::init_after(false, Some(behind.url.clone())).await?;
+    let c = db::open(&t.path)?;
+    // The block of the node that is further along was made while that node took its time
+    // to say where it stands: after the node that is behind had answered.
+    t.calls.slow.store(2 * CLOCK_SKEW_MS as u64 + 100, SeqCst);
+    t.x.snapshot(&t.net, vec![market()?]).await?;
+    assert_eq!(db::get::<State>(&c, "funds:77")?.unwrap().height, 51);
+    assert_eq!(t.net.http.leader(), 1);
+    Ok(())
+}
+
 fn payout_lot(market: u32, token: u32, qty: &str) -> crate::orders::UnredeemedLot {
     crate::orders::UnredeemedLot {
         market: market.to_string(),

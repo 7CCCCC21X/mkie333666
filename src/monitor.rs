@@ -231,6 +231,28 @@ impl Graph {
             _ => format!("{start}…"),
         }
     }
+    /// An address that counted as a contract is a wallet after all, and links like one from
+    /// here on. A funding wallet the user named was told as of no use, and that is taken
+    /// back. Returns whether it counted as a contract.
+    pub fn found_wallet(&mut self, db: &Connection, a: &str, time: i64) -> Result<bool> {
+        if !self.contracts.remove(a) {
+            return Ok(false);
+        }
+        db::audit(db, "wallet_after_all", json!({"address":a}))?;
+        if self.funders.contains_key(a) {
+            db::emit(
+                db,
+                &format!("funder-wallet:{a}"),
+                FUNDING_MOVE,
+                time,
+                &format!(
+                    "资金钱包 {} 之前被当成合约地址，重新核对后是普通钱包，已重新用它做资金关联\n{a}",
+                    self.funder_name(a)
+                ),
+            )?;
+        }
+        Ok(true)
+    }
     /// Takes down which senders turned out to be contracts. A funding wallet the user named
     /// that is one cannot link anything, and that is told once.
     pub fn found_contracts(

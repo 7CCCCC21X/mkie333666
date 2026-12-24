@@ -1,6 +1,7 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{
+    io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -551,13 +552,19 @@ fn a_stop_during_a_compaction_is_not_lost() -> Result<()> {
                 assert!(told.contains(&format!("{title}已经记下")), "{told}");
             }
             if next == "run" {
-                let mut resident = bot(dir.path()).arg("run").stdout(Stdio::null()).spawn()?;
-                let start = Instant::now();
-                let mut up = false;
-                while !up && start.elapsed() < Duration::from_secs(20) {
-                    std::thread::sleep(Duration::from_millis(5));
-                    up = bot(dir.path()).arg("health").output()?.status.success();
-                }
+                // The bot shows as running a moment before it has taken the stop in, so a
+                // health check that passes says nothing of it yet. The line it starts with
+                // comes after that, and before anything trades.
+                let mut resident = bot(dir.path()).arg("run").stdout(Stdio::piped()).spawn()?;
+                let said = resident.stdout.take().context("no output to read")?;
+                let (started, up) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let mut lines = BufReader::new(said).lines().map_while(Result::ok);
+                    let _ = started.send(lines.any(|line| line.contains(" 钱包 | ")));
+                    // The bot goes on writing until it is stopped.
+                    lines.for_each(drop);
+                });
+                let up = up.recv_timeout(Duration::from_secs(20)).unwrap_or(false);
                 resident.kill()?;
                 resident.wait()?;
                 assert!(up, "the bot does not start");

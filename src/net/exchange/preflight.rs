@@ -9,6 +9,7 @@ use crate::{
     db,
     net::{
         Network,
+        chain::Head,
         http::ReadClients,
         positions::{conditional_tokens, tokens_for},
         predict::{find_rounds, find_series, period},
@@ -64,17 +65,19 @@ async fn inspect(
     let mut problems: Vec<String> = vec![];
     let mut notes: Vec<String> = vec![];
     http.check_chain().await?;
-    // The confirmed height the resident process reads balances at.
-    let h = http
-        .tip()
-        .await?
-        .checked_sub(cfg.blocks)
-        .context("尚无确认高度")?;
-    let lag = now() - http.header(h).await?.time;
-    if lag > cfg.reconcile_ms.min(10000) {
+    // The confirmed height the resident process reads balances at, found as it finds it.
+    let (began, limit) = (now(), cfg.reconcile_ms.min(10000));
+    let (h, head, seen) = confirmed(http, cfg.blocks, began - limit).await?;
+    let lag = began - head.time;
+    if lag > limit {
         problems.push(format!("BSC 节点落后约 {} 秒，请换节点", lag / 1000));
     }
-    if http.contract(wallet, h).await? != signer.smart {
+    if head.time > seen + CLOCK_SKEW_MS {
+        problems.push(AHEAD_OF_CLOCK.to_owned());
+    }
+    // A wallet of the bot's own that lets a contract act in its name is no plain wallet:
+    // others could move what it holds.
+    if http.has_code(wallet, h).await? != signer.smart {
         problems.push(if signer.smart {
             "执行地址在链上不是合约钱包：Predict 账户请核对地址，普通钱包请改用 EXECUTION_KIND=eoa"
         } else {
@@ -300,6 +303,42 @@ fn burn_checks(n: usize, turn: usize) -> Vec<usize> {
     let start = (turn % n) * BURN_CHECKS % n;
     (0..BURN_CHECKS).map(|k| (start + k) % n).collect()
 }
+/// What a wallet check says of a block made later than this machine's clock shows.
+const AHEAD_OF_CLOCK: &str = "区块时间比服务器时钟还晚，请检查服务器时间";
+
+/// The block the wallet is read at, `depth` below the tip: its height, its header, and this
+/// machine's clock when a node said that the chain had come that far.
+///
+/// Any node can say where it stands, so a node that is behind answers for the tip like the
+/// others, and nothing hands that question on. When the block was made before `oldest`,
+/// every node is asked where it stands, and the block is read at the height of the node
+/// that is furthest along: a node that has it answers, and is asked first from then on.
+/// Whether the block is new enough is for the caller to say.
+async fn confirmed(http: &ReadClients, depth: u64, oldest: i64) -> Result<(u64, Head, i64)> {
+    let below = |tip: u64| tip.checked_sub(depth).context("尚无确认高度");
+    let tip = http.tip().await?;
+    let seen = now();
+    let h = below(tip)?;
+    let head = http.header(h).await?;
+    if head.time >= oldest {
+        return Ok((h, head, seen));
+    }
+    // Whatever goes wrong from here on leaves the caller the block that is too old.
+    let Ok(tips) = http.every("eth_blockNumber", json!([])).await else {
+        return Ok((h, head, seen));
+    };
+    let later = now();
+    let stands = |tip: &Value| hex_height(&scalar(tip).ok()?).ok();
+    let furthest = tips.iter().filter_map(|(_, tip)| stands(tip)).max();
+    let Some(ahead) = furthest.filter(|furthest| *furthest > tip) else {
+        return Ok((h, head, seen));
+    };
+    let ahead = below(ahead)?;
+    match http.header_opt(ahead).await {
+        Ok(Some(newer)) => Ok((ahead, newer, later)),
+        _ => Ok((h, head, seen)),
+    }
+}
 async fn erc1155_balance_of(
     http: &ReadClients,
     contract: &str,
@@ -335,7 +374,7 @@ impl Exchange {
         let height = http.tip().await?;
         let signer = &self.api.signer;
         ensure!(
-            http.contract(&signer.wallet, height).await? == signer.smart,
+            http.has_code(&signer.wallet, height).await? == signer.smart,
             "钱包类型与链上状态不符"
         );
         if signer.smart {
@@ -368,17 +407,13 @@ impl Exchange {
     ) -> Result<()> {
         let t = now();
         let account = &self.api.signer.wallet;
-        let h = net
-            .http
-            .tip()
-            .await?
-            .checked_sub(net.cfg.blocks)
-            .context("尚无确认高度")?;
-        let head = net.http.header(h).await?;
-        ensure!(
-            (-CLOCK_SKEW_MS..=net.cfg.reconcile_ms.min(10000)).contains(&(t - head.time)),
-            "执行钱包所在节点落后"
-        );
+        let limit = net.cfg.reconcile_ms.min(10000);
+        let (h, head, seen) = confirmed(&net.http, net.cfg.blocks, t - limit).await?;
+        ensure!(t - head.time <= limit, "执行钱包所在节点落后");
+        // A node that answers late names a block made after `t`, and that says nothing. A
+        // block made after a node said the chain had come that far says that this machine's
+        // clock is behind, and then nothing here that counts as new can be trusted to be.
+        ensure!(head.time <= seen + CLOCK_SKEW_MS, AHEAD_OF_CLOCK);
         let has_predict = ms.iter().any(|m| m.protocol == Protocol::Predict);
         let (cash, orders_clear) = tokio::try_join!(
             net.http.balance(account, h),
@@ -723,11 +758,18 @@ mod tests {
     #[derive(Default)]
     struct Chain {
         code: bool,
+        /// The wallet lets a contract act in its name (EIP-7702) and holds the mark of that.
+        lent: bool,
         owner: Option<String>,
         cash: u128,
         listed: Vec<Value>,
         open: bool,
         requests: Vec<String>,
+        /// Blocks this node is behind: its tip is that much lower, it has nothing later, and
+        /// its blocks are as old as that many take to be made.
+        behind: u64,
+        /// Added to every block time.
+        clock: i64,
     }
     /// ABI argument `i` of a call, as an address.
     fn argument(data: &str, i: usize) -> String {
@@ -758,15 +800,19 @@ mod tests {
                 "/v1/series/btc-updown-5m/rounds?first=4" => ok(json!(s.listed)),
                 "/" => match method {
                     "eth_chainId" => rpc(json!("0x38")),
-                    "eth_blockNumber" => rpc(json!("0x36")),
+                    "eth_blockNumber" => rpc(json!(format!("0x{:x}", 0x36 - s.behind))),
                     "eth_getBlockByNumber" => {
                         let n = hex_height(&scalar(&b["params"][0]).unwrap()).unwrap();
-                        rpc(block(n, now()))
+                        if n > 0x36 - s.behind {
+                            return rpc(Value::Null);
+                        }
+                        rpc(block(n, now() + s.clock - 450 * s.behind as i64))
                     }
+                    "eth_getCode" if s.lent => rpc(json!(format!("0xef0100{:040x}", 7702))),
                     "eth_getCode" => rpc(json!(if s.code { "0x6012" } else { "0x" })),
                     "eth_call" => {
                         // Reads at the confirmed height, three blocks below the tip.
-                        assert_eq!(b["params"][1], "0x33");
+                        assert_eq!(b["params"][1], format!("0x{:x}", 0x33 - s.behind));
                         let to = b["params"][0]["to"].as_str().unwrap();
                         let data = b["params"][0]["data"].as_str().unwrap();
                         let standard = || argument(data, 1) == EXCHANGES[0];
@@ -1043,6 +1089,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn live_check_reads_where_the_resident_process_would() -> Result<()> {
+        let (cfg, _) = settings()?;
+        let funded = || Chain {
+            cash: amount("12.34").0,
+            listed: vec![listing(now())],
+            ..Chain::default()
+        };
+        // The node asked first is twenty seconds behind, the other one is not.
+        let lagging = Arc::new(Mutex::new(Chain {
+            behind: 45,
+            ..funded()
+        }));
+        let state = Arc::new(Mutex::new(funded()));
+        let (behind, srv) = (server(lagging).await?, server(state.clone()).await?);
+        let nodes = vec![behind.url.clone(), srv.url.clone()];
+        let http = ReadClients::local_nodes(nodes, vec![Url::parse("ws://127.0.0.1:1/")?])?;
+        let venue = Venue::local(Signer::ephemeral(false)?, srv.url.join("v1/")?)?;
+        let r = inspect(&cfg, &http, venue, PreflightContext::default()).await?;
+        assert_eq!((&r["problems"], &r["ready"]), (&json!([]), &json!(true)));
+        assert_eq!(r["usdt"], "12.34");
+        assert_eq!(http.leader(), 1);
+        // With no other node to ask, the node that is behind is one to replace.
+        let r = run(&cfg, &behind, Signer::ephemeral(false)?).await?;
+        let problems = r["problems"].as_array().unwrap();
+        let why = problems[0].as_str().unwrap();
+        // A block time is in whole seconds.
+        assert!(
+            problems.len() == 1
+                && ["20", "21"]
+                    .map(|s| format!("BSC 节点落后约 {s} 秒，请换节点"))
+                    .contains(&why.to_owned()),
+            "{problems:?}"
+        );
+        assert_eq!(r["ready"], false);
+        // A block later than the clock: nothing is wrong with the node.
+        state.lock().unwrap().clock = 3 * CLOCK_SKEW_MS;
+        let r = run(&cfg, &srv, Signer::ephemeral(false)?).await?;
+        assert_eq!(r["problems"], json!([AHEAD_OF_CLOCK]));
+        state.lock().unwrap().clock = CLOCK_SKEW_MS / 2;
+        let r = run(&cfg, &srv, Signer::ephemeral(false)?).await?;
+        assert_eq!(r["problems"], json!([]));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn live_check_lists_every_gap_and_never_trades() -> Result<()> {
         let (cfg, _) = settings()?;
         let state = Arc::new(Mutex::new(Chain {
@@ -1090,6 +1181,18 @@ mod tests {
             ),
             (&json!("普通市场"), &json!(500))
         );
+
+        // A wallet that lets a contract act in its name is no plain wallet to trade from:
+        // that contract could move what it holds.
+        state.lock().unwrap().lent = true;
+        let r = run(&cfg, &srv, Signer::ephemeral(false)?).await?;
+        assert_eq!(r["ready"], false);
+        let problems = r["problems"].as_array().unwrap();
+        assert!(
+            problems.len() == 1 && problems[0].as_str().unwrap().contains("是合约钱包"),
+            "{problems:?}"
+        );
+        state.lock().unwrap().lent = false;
 
         // Short of funds, a manual order open, and no market list: all four types count.
         {

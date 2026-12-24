@@ -406,6 +406,30 @@ impl Behind {
         }
     }
 }
+/// What an address holds as code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Code {
+    None,
+    /// The mark of a wallet whose owner lets a contract's code run in the wallet's name
+    /// (EIP-7702). The wallet's key moves what it holds as before.
+    Lent,
+    Contract,
+}
+impl Code {
+    /// Reads what a node returned as the code of an address, in hex. The mark of a wallet
+    /// that lends its name is three fixed bytes and the address of the contract. No contract
+    /// can hold it: code may not begin with the first of those bytes (EIP-3541).
+    pub(super) fn of(hex: &str) -> Self {
+        match hex.get(2..) {
+            None | Some("") => Self::None,
+            Some(code) if code.len() == 46 && code[..6].eq_ignore_ascii_case("ef0100") => {
+                Self::Lent
+            }
+            Some(_) => Self::Contract,
+        }
+    }
+}
+
 impl ReadClients {
     pub async fn check_chain(&self) -> Result<()> {
         ensure!(
@@ -462,7 +486,7 @@ impl ReadClients {
         Ok(answers)
     }
     /// `None` while the node has not seen block `n` yet.
-    async fn header_opt(&self, n: u64) -> Result<Option<Head>> {
+    pub(super) async fn header_opt(&self, n: u64) -> Result<Option<Head>> {
         Ok(self.header_timed(n, false).await?.map(|(head, _)| head))
     }
     /// Like `header_opt`, with the block time to the millisecond. A `race` asks every
@@ -529,7 +553,7 @@ impl ReadClients {
             .try_collect()
             .await
     }
-    pub(super) async fn contract(&self, a: &str, n: u64) -> Result<bool> {
+    async fn code(&self, a: &str, n: u64) -> Result<Code> {
         let s = scalar(
             &self
                 .rpc("eth_getCode", json!([address(a)?, height(n)]))
@@ -539,7 +563,18 @@ impl ReadClients {
             s.starts_with("0x") && s[2..].bytes().all(|b| b.is_ascii_hexdigit()),
             "合约查询无效"
         );
-        Ok(s != "0x")
+        Ok(Code::of(&s))
+    }
+    /// Whether `a` is a contract at block `n`: an address that no key moves. A wallet that
+    /// lets a contract act in its name is none. Whatever leaves it, its owner has signed for.
+    pub(super) async fn contract(&self, a: &str, n: u64) -> Result<bool> {
+        Ok(self.code(a, n).await? == Code::Contract)
+    }
+    /// Whether `a` holds code of any kind at block `n`, be it only the mark of a wallet that
+    /// lets a contract act in its name: then others can move what it holds as well.
+    #[cfg(feature = "exchange")]
+    pub(super) async fn has_code(&self, a: &str, n: u64) -> Result<bool> {
+        Ok(self.code(a, n).await? != Code::None)
     }
     pub(super) async fn logs(
         &self,

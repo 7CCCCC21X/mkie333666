@@ -2807,14 +2807,15 @@
   // ---------- alerts ----------
   const KIND = {
     紧急停止: 'critical', 暂停新开仓: 'warning', 开仓仍在暂停: 'warning', 市场已冻结: 'serious', 本地恢复: 'good',
+    自动恢复开仓: 'good',
     数据源状态: 'neutral', 复核队列已满: 'warning', 未买上: 'warning', 未卖出: 'warning', 钱包风控冷却: 'warning',
     反向持仓提醒: 'warning', 链上记录: 'warning',
   };
   const ALERT_GROUPS = {
-    risk: new Set(['紧急停止', '暂停新开仓', '开仓仍在暂停', '市场已冻结', '链上记录', '数据源状态', '复核队列已满', '本地恢复', '机器人状态', '机器人启动', '每日巡检', '钱包风控冷却', '反向持仓提醒']),
+    risk: new Set(['紧急停止', '暂停新开仓', '自动恢复开仓', '开仓仍在暂停', '市场已冻结', '链上记录', '数据源状态', '复核队列已满', '本地恢复', '机器人状态', '机器人启动', '每日巡检', '钱包风控冷却', '反向持仓提醒']),
     missed: new Set(['未买上', '未卖出']),
     trade: new Set(['实盘意图', '模拟跟单', '本人订单核对', '本期复盘', '首笔观察', '跳过']),
-    follow: new Set(['跟单名单已修改', '观察账号已添加', '屏蔽名单已修改', '自动跟单已开启', '自动跟单已关闭', '新关联账号', '余额超线', '风控已修改', '关联路径待复核']),
+    follow: new Set(['跟单名单已修改', '观察账号已添加', '屏蔽名单已修改', '自动跟单已开启', '自动跟单已关闭', '新关联账号', '余额超线', '风控已修改', '关联路径待复核', '资金钱包动向', '资金钱包已修改']),
   };
   function renderAlerts(list) {
     alertRows = list || [];
@@ -3520,7 +3521,7 @@
     put('w-candidates', table([
       { label: '地址', cell: (c) => address(c.address) },
       { label: '原因', wrap: true, cell: (c) => c.reason },
-      { label: '最近转入', num: true, cell: (c) => usd(c.amount) },
+      { label: '最近转入', num: true, cell: (c) => (c.bnb ? (c.amount === null || c.amount === undefined ? '—' : num(c.amount, 6) + ' BNB') : usd(c.amount)) },
       { label: '来源', cell: (c) => address(c.from) },
       { label: '时间', cell: (c) => when(c.time_ms) },
       { label: '跳数', num: true, cell: (c) => c.hops },
@@ -3528,6 +3529,7 @@
       { label: '下次复核', cell: (c) => when(c.next_ms) },
       edit && { label: '操作', cell: (c) => mini('确认并跟单', { 'data-address': c.address, 'data-follow': 'true' }) },
     ].filter(Boolean), w.candidates, { empty: '没有待复核地址' }));
+    drawFunders(w);
     const external = Object.entries(w.external_above || {}).sort((a, b) => Number(b[1]) - Number(a[1]));
     put('w-external', table([
       { label: '地址', cell: (e) => address(e[0]) },
@@ -4705,6 +4707,115 @@
     }
   });
 
+  // ---------- funding wallets ----------
+  const FUNDER_STATE = {
+    ok: '在盯',
+    public: '短时间内给很多地址转过账，已判为公共钱包，不再用它做关联',
+    contract: '是合约地址，不能用它做关联',
+  };
+  // Bumped by every edit, check and logout, so a late reply cannot open a confirm box for
+  // text that has changed.
+  let fundersSeq = 0;
+  function fundersError(text) {
+    $('funders-error').textContent = text || '';
+    $('funders-error').hidden = !text;
+  }
+  function drawFunders(w) {
+    const list = w.funders || [];
+    const most = w.funders_limit || 20;
+    $('funders-count').textContent = '你添加的 ' + list.length + ' 个（最多 ' + most + ' 个），内置 ' + (w.builtin_funders || 0) + ' 个';
+    $('funders-note').textContent = '资金钱包是给新号打 Gas（BNB）或 USDT 的钱包。机器人盯它转出的每一笔：收到 Gas 的新地址进“待复核地址”，这个地址之后把 USDT 转给谁也一起跟进，核实是 Predict 账号后发“新关联账号”提醒。'
+      + '从添加时起生效，之前的转账不补查。Gas 关联比 USDT 关联弱，这样发现的账号自动跟单时单笔上限先设为 5 U。';
+    put('w-funders', table([
+      { label: '地址', cell: (f) => address(f.address) },
+      { label: '备注', wrap: true, cell: (f) => f.name || '—' },
+      { label: '状态', wrap: true, cell: (f) => (f.state === 'ok' ? FUNDER_STATE.ok : h('span', { class: 'error', text: FUNDER_STATE[f.state] || f.state })) },
+      { label: '添加时间', cell: (f) => when(f.added_ms) },
+      { label: '操作', cell: (f) => mini('移除', { 'data-funder': f.address }) },
+    ], list, { empty: '还没有添加资金钱包。内置的资金地址一直在盯。' }));
+  }
+  // Checks the change, asks, and saves it against the list the check saw.
+  async function saveFunders(items, remove, report) {
+    const seq = ++fundersSeq;
+    const session = token;
+    const sGen = sessionGen;
+    const valid = () => !!token && token === session && sGen === sessionGen && seq === fundersSeq;
+    try {
+      const plan = await api('/api/funders', 'POST', { items, remove, check: true });
+      if (!valid()) return false;
+      const lines = plan.lines || [];
+      const problems = plan.problems || [];
+      if (problems.length || !plan.save) {
+        report([...lines, ...problems, plan.save ? '' : '没有需要保存的改动。'].filter(Boolean).join('；'));
+        return false;
+      }
+      const text = [...lines, ''];
+      if (remove) {
+        text.push('移除后不再盯它转出的 Gas 和 USDT，因它而在复核的地址会一并移除。已经确认的关联账号不变。');
+      } else {
+        text.push('保存后盯 ' + plan.count + ' 个你添加的资金钱包。从保存起，它转 Gas 或 USDT 给谁都会跟进，之前的转账不补查。');
+        text.push('资金往来不能证明是同一个人。发现的新号只提醒' + (watchView && watchView.follow_auto ? '；自动跟单开着，核实后会自动加入跟单，因 Gas 关联的先按单笔 5 U' : '，自动跟单关着，不会自己跟单') + '。');
+      }
+      const ok = await confirmed({
+        title: remove ? '移除资金钱包？' : '添加资金钱包？',
+        text: text.join('\n'),
+        ok: remove ? '确认移除' : '确认添加',
+      });
+      if (!ok || !valid()) return false;
+      const view = await api('/api/funders', 'POST', { items, remove, revision: plan.revision });
+      if (!token || token !== session || sGen !== sessionGen) return false;
+      controlGen += 1;
+      drawn.delete('watch');
+      if (tab === 'watch') renderWatch(view);
+      // The last of these lines sums up, so a long list is told by what is watched now.
+      const done = view.changes || [];
+      flash(done.length > 3 ? '已保存，现在盯 ' + (view.funders || []).length + ' 个你添加的资金钱包' : '已保存：' + done.join('；'), 'ok');
+      refresh();
+      return true;
+    } catch (err) {
+      if (err instanceof AuthError) {
+        logout('令牌已失效，请重新输入');
+        return false;
+      }
+      if (valid()) report(err.message);
+      return false;
+    }
+  }
+  $('funders-text').addEventListener('input', () => {
+    fundersSeq += 1;
+    fundersError('');
+  });
+  $('funders-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    fundersError('');
+    const most = { items: (watchView && watchView.funders_limit) || 20, name: (watchView && watchView.name_chars) || 32 };
+    const { items, bad } = parseImport($('funders-text').value, most);
+    if (bad.length) {
+      fundersError('不是有效的钱包地址：' + bad.slice(0, 3).map((x) => (x.length > 46 ? x.slice(0, 46) + '…' : x)).join('、') + (bad.length > 3 ? ' 等 ' + bad.length + ' 处' : '') + '。地址是 0x 加 40 位十六进制。');
+      return;
+    }
+    if (!items.length) return fundersError('请先填地址');
+    if (items.length > most.items) return fundersError('一次最多 ' + most.items + ' 个地址，现在有 ' + items.length + ' 个');
+    const button = $('funders-add');
+    button.disabled = true;
+    try {
+      const saved = await saveFunders(items.map((i) => ({ address: i.address, name: i.name })), false, fundersError);
+      if (saved) $('funders-text').value = '';
+    } finally {
+      button.disabled = false;
+    }
+  });
+  $('w-funders').addEventListener('click', async (e) => {
+    const b = e.target.closest('button[data-funder]');
+    if (!b || !$('w-funders').contains(b)) return;
+    b.disabled = true;
+    try {
+      await saveFunders([{ address: b.dataset.funder, name: '' }], true, (text) => flash(text, 'bad'));
+    } finally {
+      b.disabled = false;
+    }
+  });
+
   // ---------- import ----------
   const STATE = { new: '新地址', candidate: '待复核地址', account: '已在观察', invalid: '地址无效' };
   // The rows of the last check, each with the person's choice.
@@ -5426,6 +5537,10 @@
     drawn.clear();
     watchSelected.clear();
     closeImport(true);
+    fundersSeq += 1;
+    fundersError('');
+    $('funders-text').value = '';
+    $('w-funders').replaceChildren();
     editBase = null;
     editWindowMs = null;
     limitsView = null;

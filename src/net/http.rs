@@ -347,6 +347,7 @@ impl ReadClients {
                     | "eth_getLogs"
                     | "eth_call"
                     | "eth_getCode"
+                    | "eth_getTransactionCount"
             ),
             "不支持的 RPC 方法"
         );

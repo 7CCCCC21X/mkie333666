@@ -11,14 +11,16 @@
 //! changes stay.
 //!
 //! With automatic following turned on from the console, a new associated account joins the
-//! list as soon as the bot confirms it. It is off until turned on.
+//! list as soon as the bot confirms it. It is off until turned on. An account that only the
+//! gas it was given links joins with a small cap of its own on each order.
 use crate::{
     config::{Account, Config, EXCLUDED, Watchlist},
     db,
     monitor::Graph,
-    risk::Refused,
+    risk::{Refused, WalletRule},
     units::{
-        CLOCK_SKEW_MS, MIN_ACTIVITY_MS, address, clip, format_activity_bjt, now, valid_activity_ts,
+        Amount, CLOCK_SKEW_MS, MIN_ACTIVITY_MS, SCALE, address, clip, format_activity_bjt, now,
+        short, valid_activity_ts,
     },
 };
 use anyhow::{Result, bail};
@@ -188,9 +190,22 @@ pub fn set_auto(c: &Connection, on: bool, time: i64) -> Result<()> {
     };
     db::emit(c, &alert_id(c), CHANGED, time, &text).map(|_| ())
 }
+/// The most a wallet spends on one order when it joined the list by itself and nothing but
+/// the gas it was given links it. Who paid an address its gas says less than who sent it
+/// funds. It is saved as that wallet's own rule, which the user changes like any other.
+pub const GAS_TRIAL: Amount = Amount(5 * SCALE);
 /// A new associated account the bot has just confirmed. With automatic following on, it joins
-/// the list in force. Returns a line for its alert: what was done, or why not.
-pub fn discovered(c: &Connection, cfg: &Config, a: &str) -> Result<Option<String>> {
+/// the list in force. `by_gas` says that gas is part of what links it: such an account
+/// joins with `GAS_TRIAL` as its cap on one order, unless it has a rule of its own already,
+/// and does not join when the cap cannot be saved. Returns a line for its alert: what was
+/// done, or why not.
+pub fn discovered(
+    c: &Connection,
+    cfg: &Config,
+    a: &str,
+    by_gas: bool,
+    time: i64,
+) -> Result<Option<String>> {
     if !auto(c)? {
         return Ok(None);
     }
@@ -221,16 +236,42 @@ pub fn discovered(c: &Connection, cfg: &Config, a: &str) -> Result<Option<String
     if list.len() >= MOST {
         return Ok(Some(format!("跟单账号已满 {MOST} 个，没有自动加入跟单")));
     }
+    let mut trial = String::new();
+    if by_gas {
+        if crate::risk::wallet_rules(c)?.contains_key(a) {
+            trial = "。它只有 Gas 关联，按它已有的单钱包风控跟".into();
+        } else {
+            let rule = WalletRule {
+                max_order: Some(GAS_TRIAL),
+                ..Default::default()
+            };
+            // A refusal comes before anything is written, so nothing is left half done.
+            match crate::risk::set_wallet_rule(c, a, Some(rule), time) {
+                Ok(_) => {}
+                Err(e) if e.downcast_ref::<Refused>().is_some() => {
+                    return Ok(Some(format!(
+                        "它只有 Gas 关联，没能给它设单笔上限 {} U，没有自动加入跟单",
+                        short(GAS_TRIAL)
+                    )));
+                }
+                Err(e) => return Err(e),
+            }
+            trial = format!(
+                "。它只有 Gas 关联，先按单笔上限 {} U 试跟，可在控制台“集群”页的单钱包风控里改",
+                short(GAS_TRIAL)
+            );
+        }
+    }
     let before = list.clone();
     list.insert(a.to_owned());
     db::put(c, IN_FORCE, &list)?;
     db::audit(
         c,
         "follow",
-        json!({"by": "auto", "address": a, "from": before, "to": list}),
+        json!({"by": "auto", "address": a, "from": before, "to": list, "by_gas": by_gas}),
     )?;
     Ok(Some(format!(
-        "已按控制台的设置自动加入跟单，现在跟单 {} 个账号。不想跟可在控制台“集群”页取消",
+        "已按控制台的设置自动加入跟单，现在跟单 {} 个账号{trial}。不想跟可在控制台“集群”页取消",
         list.len()
     )))
 }
@@ -419,7 +460,7 @@ pub enum By {
     Telegram(i64),
 }
 impl By {
-    fn text(self) -> &'static str {
+    pub(crate) fn text(self) -> &'static str {
         match self {
             By::Web => "来自网页控制台",
             By::Telegram(_) => "来自 Telegram 私信",

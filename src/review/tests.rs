@@ -873,6 +873,82 @@ fn manual_pause_is_not_double_counted_and_stopped_bot_is_reported() -> Result<()
 }
 
 #[test]
+fn a_pause_for_an_order_without_a_result_is_told_with_how_it_ends_and_that_it_ended() -> Result<()>
+{
+    let (c, cfg, w) = ledger()?;
+    db::put(&c, "live", &true)?;
+    let t = crate::units::now();
+    order(
+        &c,
+        "71",
+        1,
+        LEADER,
+        (Side::Buy, U),
+        "UNKNOWN",
+        ("0", "0", "0"),
+        t - 60_000,
+    )?;
+    let pause = crate::orders::unsettled_key("hash:71:1");
+    db::pause(
+        &c,
+        &pause,
+        "订单结果不明：交易所说成交 10 份，链上确认 0 份\n市场 71，策略订单 hash:71:1，禁止重复提交",
+    )?;
+    let by_itself = "仍会跟随减仓，订单结果确认后，如果是全部成交或没有成交，会自动恢复开仓。";
+    let s = page(&c, &cfg, &w, crate::units::now())?;
+    assert!(
+        s.lines()
+            .any(|l| l.contains("开仓已暂停：订单结果不明：") && l.contains(by_itself)),
+        "{s}"
+    );
+    // A second cause waits for a person, and so does the pause.
+    db::pause(&c, "exit", "退出没有全部成交")?;
+    let s = page(&c, &cfg, &w, crate::units::now())?;
+    assert!(
+        !s.contains(by_itself)
+            && s.contains("仍会跟随减仓，核对持仓后在服务器上执行 sudo bash live.sh resume 解除"),
+        "{s}"
+    );
+    // The order alone again: it is filled after all, and opening goes on by itself.
+    let (c, cfg, w) = ledger()?;
+    db::put(&c, "live", &true)?;
+    order(
+        &c,
+        "71",
+        1,
+        LEADER,
+        (Side::Buy, U),
+        "UNKNOWN",
+        ("0", "0", "0"),
+        t - 60_000,
+    )?;
+    db::pause(
+        &c,
+        &pause,
+        "订单结果不明\n市场 71，策略订单 hash:71:1，禁止重复提交",
+    )?;
+    c.execute(
+        "UPDATE intents SET status='FILLED' WHERE hash='hash:71:1'",
+        [],
+    )?;
+    assert!(db::unpause(
+        &c,
+        &pause,
+        "市场 71\n这笔订单之前结果不明，现在已确认：全部成交"
+    )?);
+    let s = page(&c, &cfg, &w, crate::units::now())?;
+    assert!(!s.contains("开仓已暂停"), "{s}");
+    for end in [
+        "暂停开仓：订单结果不明；市场 71，策略订单 hash:71:1，禁止重复提交",
+        "自动恢复开仓（订单结果已确认）",
+    ] {
+        assert!(s.lines().any(|l| l.ends_with(end)), "{end}\n{s}");
+    }
+    assert!(s.contains("暂停和恢复 2 次："), "{s}");
+    Ok(())
+}
+
+#[test]
 fn curve_leaderboard_rank_and_wallet_pages_summarize_performance() -> Result<()> {
     let (c, cfg, w) = ledger()?;
     // Round 1 (yesterday): LEADER wins +5 U (cost 5, payout 10).

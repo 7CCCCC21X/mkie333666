@@ -625,6 +625,19 @@
         <div id="w-candidates" class="scroll"></div>
       </div>
       <div class="card">
+        <div class="card-head"><h2>资金钱包</h2><span id="funders-count" class="muted small"></span></div>
+        <p id="funders-note" class="muted small auto-note"></p>
+        <div id="w-funders" class="scroll"></div>
+        <form id="funders-form" class="import-form funders-form" autocomplete="off" novalidate>
+          <label for="funders-text" class="muted small">每行一个钱包地址，后空一格可写备注。添加前先核对，确认后才保存。</label>
+          <textarea id="funders-text" rows="2" spellcheck="false" placeholder="0x… 备注"></textarea>
+          <p id="funders-error" class="error" role="alert" hidden></p>
+          <div class="form-actions">
+            <button id="funders-add" type="submit" class="primary">添加资金钱包</button>
+          </div>
+        </form>
+      </div>
+      <div class="card">
         <div class="card-head"><h2>导入地址</h2></div>
         <form id="import-form" class="import-form" autocomplete="off" novalidate>
           <label for="import-text" class="muted small" id="import-label">每行一个地址（支持裸地址、EIP-55 地址、Predict 资产页链接或 BscScan 地址页链接），后空一格可写备注名。检查后逐个选择只观察还是跟单，确认后才保存。</label>

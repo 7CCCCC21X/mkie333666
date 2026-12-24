@@ -395,6 +395,7 @@ button.mini { padding: 2px 10px; font-size: 12px; border-radius: 6px; }
   min-height: 6em;
   resize: vertical;
 }
+.funders-form textarea { min-height: 3.6em; }
 .import-result { display: grid; gap: 8px; border-top: 1px solid var(--grid); padding-top: 12px; }
 .import-result p { margin: 0; }
 .import-result select { padding: 2px 8px; }

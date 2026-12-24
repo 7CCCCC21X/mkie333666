@@ -386,6 +386,20 @@ fn check_unsent(
     }))
 }
 
+/// The order `i` had no result and paused opening for it. Now it has ended as `how` says,
+/// in a way that pauses nothing: a whole fill, or nothing bought or sold at all. If it
+/// alone kept opening paused, opening goes on. Returns whether it does.
+fn settled_well(c: &Connection, i: &Intent, how: &str) -> Result<bool> {
+    let note = format!(
+        "市场 {} · 跟随 {} · {}{}\n这笔订单之前结果不明，现在已确认：{how}\n订单 {}",
+        i.market,
+        crate::monitor::display_name(c, &i.leader)?,
+        i.side.cn(),
+        i.dir.cn(),
+        i.hash
+    );
+    db::unpause(c, &orders::unsettled_key(&i.hash), &note)
+}
 /// Voids an order that has not left. A buy is over with that. The exit a sale was for goes
 /// back into the queue if anything of it is still due; the venue takes requests at `from`.
 fn void_unsent(
@@ -412,6 +426,12 @@ fn void_unsent(
         Some(why.clone()),
         Some("PREFLIGHT".into()),
     )?;
+    // An error had marked it unknown before it left, and opening paused for that alone.
+    // That is over first, so that what follows counts and pauses as for any order that
+    // never left.
+    if i.status == Status::Unknown {
+        settled_well(c, i, "没有发出，没有成交")?;
+    }
     if sub.plan.buy {
         return buy_never_left(c, i, why, matches!(stop, Stop::Fault(_)), t);
     }
@@ -964,6 +984,18 @@ fn close(
         t,
         &body,
     )?;
+    // The venue never knew the order, and the chain has all of it: nothing is left to look
+    // at. An answer that did not fit is, and so is what a person closed.
+    if i.status == Status::Unknown && code == UNANSWERED {
+        let how = match status {
+            Status::Filled => Some("签名已过期，链上记录是全部成交"),
+            Status::Cancelled => Some("签名已过期，链上没有成交"),
+            _ => None,
+        };
+        if let Some(how) = how {
+            settled_well(c, &i, how)?;
+        }
+    }
     Ok(())
 }
 /// The signature record of an order, if it is there and can be read.
@@ -2080,6 +2112,17 @@ impl Exchange {
             db::emit(c,&format!("receipt:{hash}:{status:?}:{}",r.qty.0),"本人订单核对",t,
                 &format!("市场 {} · 跟随 {leader} · {}{} · {label}\n订单 {hash}\n本次 {delta} 份，累计 {} 份，{} U，费用 {} {fee_unit}{detail_line}\n{}",
                     current.market,current.side.cn(),current.dir.cn(),r.qty,r.cash,r.fee_asset,portfolio.summary()))?;
+            // Last, after all that this result itself can pause for.
+            match (current.status, status) {
+                (Status::Unknown, Status::Filled) => {
+                    settled_well(c, &current, "全部成交")?;
+                }
+                (Status::Unknown, Status::Cancelled) => {
+                    settled_well(c, &current, "没有成交")?;
+                }
+                (Status::Pending, Status::Filled | Status::Cancelled) => db::settled_in_time(c)?,
+                _ => {}
+            }
             Ok((!matches!(status,Status::Pending|Status::Unknown), shadow_rq))
         }).await?;
         if shadow_rq_recorded {

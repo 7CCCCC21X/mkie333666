@@ -1795,7 +1795,8 @@ impl Status {
         matches!(self, Self::Unknown | Self::Pending)
     }
 }
-/// Where the ledger keeps why a sent order still has no result, until it has one.
+/// Where the ledger keeps why a sent order still has no result, until it has one. The
+/// pause for such an order goes by the same name.
 pub(crate) fn unsettled_key(hash: &str) -> String {
     format!("unsettled:{hash}")
 }
@@ -2875,18 +2876,35 @@ pub fn reconcile(
         Status::Unknown | Status::Failed | Status::PartialCancelled
     ) && !exited
     {
-        let why = db::get::<String>(c, &unsettled_key(hash))?
-            .map_or(String::new(), |why| format!("\n原因：{why}"));
-        db::pause(
-            c,
-            hash,
-            &format!(
-                "{}，市场 {}，策略订单 {}，禁止重复提交，需核对剩余持仓{why}",
-                status.name(),
-                intent.market,
-                hash
-            ),
-        )?;
+        let kept = db::get::<String>(c, &unsettled_key(hash))?;
+        if status == Status::Unknown {
+            // The reason comes first: a list of pauses shows only the start of each.
+            let why = kept.map_or(String::new(), |why| format!("：{why}"));
+            let next = if db::lifts_left(c)? {
+                "结果确认后，如果是全部成交或没有成交，又没有别的暂停原因，会自动恢复开仓。否则核对剩余持仓后人工解除"
+            } else {
+                "之前几笔订单的结果也确认得太慢，这次不会自动恢复。请检查网络、节点和 Predict 接口，核对持仓后人工解除"
+            };
+            let text = format!(
+                "订单结果不明{why}\n市场 {}，策略订单 {hash}，禁止重复提交\n{next}",
+                intent.market
+            );
+            // Under a name of its own: this pause can end by itself, and one for what
+            // became of the order, or for buys that never left, must not end with it.
+            db::pause(c, &unsettled_key(hash), &text)?;
+        } else {
+            let why = kept.map_or(String::new(), |why| format!("\n原因：{why}"));
+            db::pause(
+                c,
+                hash,
+                &format!(
+                    "{}，市场 {}，策略订单 {}，禁止重复提交，需核对剩余持仓{why}",
+                    status.name(),
+                    intent.market,
+                    hash
+                ),
+            )?;
+        }
     }
     if !status.open() {
         c.prepare_cached("DELETE FROM kv WHERE key=?")?

@@ -3,7 +3,7 @@
 #   setup      首次设置：钱包、私钥（隐藏输入）、跟随名单、风控，可接着设置 Telegram
 #   telegram   设置或更换 Telegram 机器人
 #   check      只读预检：私钥、钱包类型、余额、授权和交易所登录，不下单
-#   start      预检通过后启动或重启实盘，读入改过的风控；同时停止模拟盘
+#   start      预检通过后启动或重启实盘，读入改过的风控；同时停止模拟盘。不会解除暂停
 #   status     查看状态              logs       查看最近日志
 #   report     全面检查：运行、版本、数据源、市场、资金、持仓、信号、延迟和提醒
 #   decisions  最近决策：跟随钱包最近 10 笔成交跟了没有、没跟的原因
@@ -261,6 +261,9 @@ start() {
   say "实盘已启动。以后更新请用 sudo bash live.sh update。"
   say "不要再执行不带服务名的 docker compose up -d，那会把模拟盘也启动起来。"
   cli status
+  # A pause or a stop from before outlives the restart. Say so in words, after the figures.
+  # An image from before this script knows no such command, and then says nothing.
+  cli stops 2>/dev/null || true
 }
 
 # Run a command in the live container, or in a one-off one when it is stopped.

@@ -229,26 +229,19 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
     let resume = resume_command(live);
     if db::flag(c, "emergency")? {
         s.push_str("开仓：紧急停止中，全部自动交易已冻结\n");
-        p.push(format!(
-            "紧急停止中，全部自动交易已冻结。核对持仓后在服务器上执行 {resume} 解除"
-        ));
+        p.push(emergency_line(resume));
         blocked.push("紧急停止中".to_owned());
     } else if db::flag(c, "pause")? {
-        let why = pause_reason(c, t)?;
-        writeln!(s, "开仓：已暂停（{why}），仍会跟随减仓")?;
-        p.push(format!(
-            "已暂停开仓：{why}。核对后在服务器上执行 {resume} 解除"
-        ));
+        let paused = Paused::load(c)?;
+        writeln!(s, "开仓：已暂停（{}），仍会跟随减仓", paused.told(t))?;
+        p.push(paused.line(c, t, resume)?);
         blocked.push("已暂停开仓".to_owned());
     } else {
         s.push_str("开仓：允许\n");
     }
     if db::flag(c, "reorg")? {
         s.push_str("链重组：停机中，等待人工解除\n");
-        p.push(format!(
-            "链重组停机中，自动交易已冻结。核对持仓后在服务器上先执行 {}，再执行 {resume}",
-            recover_command(live)
-        ));
+        p.push(reorg_line(live, resume));
         blocked.push("链重组冻结中".to_owned());
     }
     if db::flag(c, "reconcile_only")? {
@@ -2107,31 +2100,219 @@ pub fn daily(
     db::write(db, |c| Ok(!sent(c)? && db::emit(c, &id, DAILY, t, &body)?))
 }
 
-/// Why opening is paused: a person, or the newest automatic pause, whichever came last.
-pub(crate) fn pause_reason(c: &Connection, t: i64) -> Result<String> {
-    let auto: Option<(i64, String)> = c
-        .query_row(
-            "SELECT created_ms,body FROM alerts WHERE kind='暂停新开仓' ORDER BY rowid DESC LIMIT 1",
+/// What a pause by a person is called, as the cause of a pause.
+pub const BY_HAND: &str = "手动暂停";
+
+/// The pause in force: when it began, and its newest cause.
+pub(crate) struct Paused {
+    /// When opening stopped: the first cause since a person last resumed, as far as the
+    /// ledger still tells.
+    pub since: Option<i64>,
+    /// When the newest cause came.
+    at: Option<i64>,
+    /// The newest cause in a few words, without its time. `BY_HAND` for a person.
+    pub why: String,
+}
+impl Paused {
+    /// A person, or the newest automatic pause, whichever came last.
+    pub(crate) fn load(c: &Connection) -> Result<Self> {
+        // A pause from the command line or the console is told under the same kind, a
+        // moment after it is recorded. That alert carries the positions and no cause.
+        const AUTO: &str = "kind='暂停新开仓' AND id NOT LIKE 'control:%'";
+        // Pause and emergency stop from a chat, the console or the command line.
+        const MANUAL: &str = r#"kind='control' AND data IN ('"Pause"','"Emergency"')"#;
+        let auto: Option<(i64, String)> = c
+            .query_row(
+                &format!(
+                    "SELECT created_ms,body FROM alerts WHERE {AUTO} ORDER BY rowid DESC LIMIT 1"
+                ),
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let manual: Option<i64> = c
+            .query_row(
+                &format!("SELECT time_ms FROM audit WHERE {MANUAL} ORDER BY id DESC LIMIT 1"),
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        // A person has looked at everything from before their last resume.
+        let (resume, resumed_ms): (i64, i64) = c.query_row(
+            r#"SELECT ifnull(max(id),0),ifnull(max(time_ms),0) FROM audit
+               WHERE kind='control' AND data='"Resume"'"#,
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    // Pause and emergency stop from a chat, the console or the command line.
-    let manual: Option<i64> = c
-        .query_row(
-            "SELECT time_ms FROM audit WHERE kind='control' AND data IN ('\"Pause\"','\"Emergency\"')
-             ORDER BY id DESC LIMIT 1",
-            [],
+        )?;
+        let first_auto: Option<i64> = c.query_row(
+            &format!("SELECT min(created_ms) FROM alerts WHERE {AUTO} AND created_ms>=?"),
+            [resumed_ms],
             |r| r.get(0),
-        )
-        .optional()?;
-    Ok(match (auto, manual) {
-        (Some((at, body)), by) if by.is_none_or(|by| by < at) => {
-            format!("{}，{}", gist(&body, 60), when(t, at))
+        )?;
+        let first_manual: Option<i64> = c.query_row(
+            &format!("SELECT min(time_ms) FROM audit WHERE {MANUAL} AND id>?"),
+            [resume],
+            |r| r.get(0),
+        )?;
+        let since = [first_auto, first_manual].into_iter().flatten().min();
+        Ok(match (auto, manual) {
+            (Some((at, body)), by) if by.is_none_or(|by| by < at) => Self {
+                since,
+                at: Some(at),
+                why: gist(&body, 60),
+            },
+            (_, Some(at)) => Self {
+                since,
+                at: Some(at),
+                why: BY_HAND.into(),
+            },
+            _ => Self {
+                since,
+                at: None,
+                why: "原因未记录".into(),
+            },
+        })
+    }
+    /// The cause and when it came, the way the status names a pause.
+    pub(crate) fn told(&self, t: i64) -> String {
+        match self.at {
+            Some(at) => format!("{}，{}", self.why, when(t, at)),
+            None => self.why.clone(),
         }
-        (_, Some(at)) => format!("手动暂停，{}", when(t, at)),
-        _ => "原因未记录".into(),
-    })
+    }
+    /// The buys that went by because of it: how many, and in how many markets.
+    pub(crate) fn missed(&self, c: &Connection) -> Result<(i64, i64)> {
+        let Some(since) = self.since else {
+            return Ok((0, 0));
+        };
+        Ok(c.query_row(
+            "SELECT count(*),count(DISTINCT market) FROM decisions
+             WHERE observed_ms>=?1 AND history=0 AND side='BUY' AND reason=?2",
+            rusqlite::params![since, crate::engine::PAUSED],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+    /// The line about it for the full check and after a start: the cause, what it has
+    /// cost so far, and the way out.
+    fn line(&self, c: &Connection, t: i64, resume: &str) -> Result<String> {
+        let mut s = format!("已暂停开仓：{}。", self.told(t));
+        let (n, _) = self.missed(c)?;
+        if let Some(since) = self.since.filter(|_| n > 0) {
+            write!(
+                s,
+                "已经停了 {}，这段时间有 {n} 笔买入没跟。",
+                span(t - since)
+            )?;
+        }
+        write!(s, "核对后在服务器上执行 {resume} 解除")?;
+        Ok(s)
+    }
+}
+/// Why opening is paused: a person, or the newest automatic pause, whichever came last.
+pub(crate) fn pause_reason(c: &Connection, t: i64) -> Result<String> {
+    Ok(Paused::load(c)?.told(t))
+}
+fn emergency_line(resume: &str) -> String {
+    format!("紧急停止中，全部自动交易已冻结。核对持仓后在服务器上执行 {resume} 解除")
+}
+fn reorg_line(live: bool, resume: &str) -> String {
+    format!(
+        "链重组停机中，自动交易已冻结。核对持仓后在服务器上先执行 {}，再执行 {resume}",
+        recover_command(live)
+    )
+}
+/// What keeps the bot from trading by itself right now, each with the way out. None of
+/// these ends by itself, and a restart does not end them either.
+pub fn stops(c: &Connection, t: i64) -> Result<Vec<String>> {
+    let live = db::flag(c, "live")?;
+    let resume = resume_command(live);
+    let mut lines = vec![];
+    if db::flag(c, "emergency")? {
+        lines.push(emergency_line(resume));
+    } else if db::flag(c, "pause")? {
+        lines.push(Paused::load(c)?.line(c, t, resume)?);
+    }
+    if db::flag(c, "reorg")? {
+        lines.push(reorg_line(live, resume));
+    }
+    Ok(lines)
+}
+/// `stops` for a person who has just started or restarted the bot: nothing when it trades.
+pub fn stops_text(c: &Connection, t: i64) -> Result<String> {
+    let lines = stops(c, t)?;
+    if lines.is_empty() {
+        return Ok(String::new());
+    }
+    let mut s = "注意：机器人现在不会开新仓，重启也不会自己恢复。\n".to_owned();
+    for line in lines {
+        writeln!(s, "· {line}")?;
+    }
+    Ok(s)
+}
+
+/// What the reminder is called that opening is still paused while buys go by.
+pub const STILL_PAUSED: &str = "开仓仍在暂停";
+/// After one reminder the next waits this long.
+pub const REMIND_EVERY_MS: i64 = 4 * 3_600_000;
+/// The last reminder: the resume it came after, and its time.
+const REMINDED_KEY: &str = "pause_reminded";
+
+/// Whether a reminder tells of a pause that a person asked for.
+pub fn reminds_of_own_pause(text: &str) -> bool {
+    text.lines()
+        .any(|line| line.strip_prefix("原因：") == Some(BY_HAND))
+}
+
+/// Tells that opening is still paused when a buy has just gone by for that reason: the
+/// first time, and then at most every `REMIND_EVERY_MS`. It takes the place of an alert
+/// for every market, which said neither since when nor how to go on.
+pub(crate) fn remind_paused(c: &Connection, f: &crate::protocol::Fill, t: i64) -> Result<bool> {
+    let episode = db::resumed(c)?.epoch;
+    let last = db::get::<(u64, i64)>(c, REMINDED_KEY)?;
+    // A time before the last reminder means the clock was set back. Then it is due.
+    if last.is_some_and(|(of, at)| of == episode && (0..REMIND_EVERY_MS).contains(&(t - at))) {
+        return Ok(false);
+    }
+    let p = Paused::load(c)?;
+    let mut s = match p.since {
+        // Within the first minute the time says it all.
+        Some(since) if t - since < 60_000 => format!("开仓从 {} 起暂停。\n", when(t, since)),
+        Some(since) => format!(
+            "开仓从 {} 起暂停，已经 {}。\n",
+            when(t, since),
+            span(t - since)
+        ),
+        None => "开仓暂停中。\n".to_owned(),
+    };
+    writeln!(s, "原因：{}", p.why)?;
+    let who = crate::monitor::display_name(c, &f.wallet)?;
+    let latest = format!("{who} 买{}，市场 {}", f.dir.cn(), f.market);
+    match p.missed(c)? {
+        (n, markets) if n > 1 => writeln!(
+            s,
+            "这段时间有 {n} 笔买入没跟（{markets} 场），最近一笔：{latest}。"
+        )?,
+        _ => writeln!(s, "刚才这笔买入没跟：{latest}。")?,
+    }
+    s.push_str("已有持仓仍会跟随减仓。\n");
+    writeln!(
+        s,
+        "核对持仓后在服务器上执行 {} 解除。",
+        resume_command(db::flag(c, "live")?)
+    )?;
+    write!(
+        s,
+        "解除之前，再有买入没跟时每 {} 小时提醒一次。",
+        REMIND_EVERY_MS / 3_600_000
+    )?;
+    db::put(c, REMINDED_KEY, &(episode, t))?;
+    db::emit(
+        c,
+        &format!("still_paused:{episode}:{t}"),
+        STILL_PAUSED,
+        t,
+        &s,
+    )
 }
 
 #[cfg(test)]
@@ -2783,6 +2964,353 @@ mod tests {
         Ok(())
     }
 
+    /// The command line and the console tell a pause under the same kind as an automatic
+    /// one, a moment after recording it. That alert lists positions and is no cause.
+    #[test]
+    fn a_pause_by_a_person_reads_so_even_though_it_is_told_like_an_automatic_one() -> Result<()> {
+        let (c, _, _) = ledger(true)?;
+        db::put(&c, "pause", &true)?;
+        c.execute(
+            "INSERT INTO audit(time_ms,kind,data) VALUES(?,'control','\"Pause\"')",
+            [T - 3_600_000],
+        )?;
+        db::emit(
+            &c,
+            &format!("control:Pause:{}", T - 3_599_999),
+            "暂停新开仓",
+            T - 3_599_999,
+            "现金 100 U\n暂无策略持仓",
+        )?;
+        assert_eq!(pause_reason(&c, T)?, "手动暂停，21:32");
+        let p = Paused::load(&c)?;
+        assert_eq!((p.since, p.why.as_str()), (Some(T - 3_600_000), BY_HAND));
+        // An automatic pause after it is the newer cause. The pause began with the person.
+        db::emit(&c, "risk:a@0", "暂停新开仓", T - 60_000, "退出没有全部成交")?;
+        let p = Paused::load(&c)?;
+        assert_eq!(p.since, Some(T - 3_600_000));
+        assert_eq!(p.told(T), "退出没有全部成交，22:31");
+        Ok(())
+    }
+
+    /// A buy decided the way the engine records it, in a market of its own choosing.
+    fn went_by(c: &Connection, id: &str, market: &str, at: i64, reason: &str) -> Result<()> {
+        c.execute(
+            "INSERT INTO decisions VALUES(?1,?2,?3,'BUY','U',?4,?4,?4,0,?5,40,NULL,NULL,NULL)",
+            rusqlite::params![id, market, LEADER, at, reason],
+        )?;
+        Ok(())
+    }
+    fn bought(market: &str) -> crate::protocol::Fill {
+        crate::protocol::Fill {
+            id: format!("fill:{market}"),
+            tx: String::new(),
+            hash: String::new(),
+            wallet: LEADER.into(),
+            block: 1,
+            index: 0,
+            time: T,
+            market: market.into(),
+            side: Side::Buy,
+            dir: Direction::D,
+            taker: true,
+            qty: a("10"),
+            cash: a("5"),
+            fee: ZERO,
+            fee_in_cash: false,
+        }
+    }
+    /// The reminders sent so far, oldest first.
+    fn reminders(c: &Connection) -> Result<Vec<String>> {
+        let mut q = c.prepare("SELECT body FROM alerts WHERE kind=?1 ORDER BY rowid")?;
+        let rows = q
+            .query_map([STILL_PAUSED], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(rows)
+    }
+    const HOUR: i64 = 3_600_000;
+
+    #[test]
+    fn a_pause_counts_from_its_first_cause_after_the_last_resume() -> Result<()> {
+        let (c, _, _) = ledger(true)?;
+        // Nothing recorded: no beginning, and nothing to count.
+        db::put(&c, "pause", &true)?;
+        went_by(&c, "old", "m0", T - 30 * HOUR, crate::engine::PAUSED)?;
+        let p = Paused::load(&c)?;
+        assert_eq!((p.since, p.missed(&c)?), (None, (0, 0)));
+        assert_eq!(
+            stops(&c, T)?,
+            ["已暂停开仓：原因未记录。核对后在服务器上执行 sudo bash live.sh resume 解除"]
+        );
+        // An earlier pause that a person has resumed from is over, however it began.
+        c.execute(
+            "INSERT INTO audit(time_ms,kind,data) VALUES(?,'control','\"Pause\"')",
+            [T - 25 * HOUR],
+        )?;
+        db::emit(&c, "risk:a@0", "暂停新开仓", T - 20 * HOUR, "盘口过期")?;
+        went_by(&c, "then", "m1", T - 19 * HOUR, crate::engine::PAUSED)?;
+        c.execute(
+            "INSERT INTO audit(time_ms,kind,data) VALUES(?,'control','\"Resume\"')",
+            [T - 12 * HOUR],
+        )?;
+        // This one began eight hours ago, and a second cause came on top of it.
+        db::emit(
+            &c,
+            "risk:b@1",
+            "暂停新开仓",
+            T - 8 * HOUR,
+            "退出没有全部成交",
+        )?;
+        db::emit(&c, "risk:c@1", "暂停新开仓", T - HOUR, "卖出信号过期")?;
+        let p = Paused::load(&c)?;
+        assert_eq!(p.since, Some(T - 8 * HOUR));
+        assert_eq!(p.told(T), "卖出信号过期，21:32");
+        // No buy has gone by yet: the line is the one it always was.
+        assert_eq!(
+            stops(&c, T)?,
+            ["已暂停开仓：卖出信号过期，21:32。核对后在服务器上执行 sudo bash live.sh resume 解除"]
+        );
+        // Three buys in two markets went by. What was not a buy held back by the pause,
+        // what was replayed from history and what came before it are not among them.
+        went_by(&c, "1", "m2", T - 8 * HOUR, crate::engine::PAUSED)?;
+        went_by(&c, "2", "m2", T - 7 * HOUR, crate::engine::PAUSED)?;
+        went_by(&c, "3", "m3", T - 60_000, crate::engine::PAUSED)?;
+        went_by(&c, "4", "m3", T - 50_000, "未首次跨线")?;
+        went_by(&c, "5", "m4", T - 8 * HOUR - 1, crate::engine::PAUSED)?;
+        c.execute(
+            "INSERT INTO decisions VALUES('6','m5',?1,'SELL','U',?2,?2,?2,0,?3,40,NULL,NULL,NULL)",
+            rusqlite::params![LEADER, T - 40_000, crate::engine::PAUSED],
+        )?;
+        c.execute(
+            "INSERT INTO decisions VALUES('7','m6',?1,'BUY','U',?2,?2,?2,1,?3,40,NULL,NULL,NULL)",
+            rusqlite::params![LEADER, T - 30_000, crate::engine::PAUSED],
+        )?;
+        assert_eq!(Paused::load(&c)?.missed(&c)?, (3, 2));
+        assert_eq!(
+            stops(&c, T)?,
+            [
+                "已暂停开仓：卖出信号过期，21:32。已经停了 8 小时 0 分钟，这段时间有 3 笔买入没跟。\
+              核对后在服务器上执行 sudo bash live.sh resume 解除"
+            ]
+        );
+        // The full check says the same, and the status line keeps its few words.
+        let (_, cfg, w) = ledger(true)?;
+        let check = text(&c, &cfg, &w, T)?;
+        assert!(
+            check.contains(
+                "\n⚠️ 已暂停开仓：卖出信号过期，21:32。已经停了 8 小时 0 分钟，这段时间有 3 笔买入没跟。\
+                 核对后在服务器上执行 sudo bash live.sh resume 解除\n"
+            ) && check.contains("\n开仓：已暂停（卖出信号过期，21:32），仍会跟随减仓\n"),
+            "{check}"
+        );
+        // A person pausing on top of it changes the cause, not the beginning.
+        c.execute(
+            "INSERT INTO audit(time_ms,kind,data) VALUES(?,'control','\"Pause\"')",
+            [T - 1000],
+        )?;
+        let p = Paused::load(&c)?;
+        assert_eq!((p.since, p.why.as_str()), (Some(T - 8 * HOUR), BY_HAND));
+        Ok(())
+    }
+
+    #[test]
+    fn the_notice_after_a_start_names_every_stop_and_the_way_out() -> Result<()> {
+        for live in [true, false] {
+            let (c, _, _) = ledger(live)?;
+            let (resume, recover) = if live {
+                ("sudo bash live.sh resume", "sudo bash live.sh recover")
+            } else {
+                ("predict-cluster resume", "predict-cluster recover")
+            };
+            // Trading: not a word.
+            assert_eq!(stops_text(&c, T)?, "");
+            db::put(&c, "pause", &true)?;
+            db::emit(
+                &c,
+                "risk:a@0",
+                "暂停新开仓",
+                T - 2 * HOUR,
+                "退出没有全部成交",
+            )?;
+            went_by(&c, "1", "m1", T - HOUR, crate::engine::PAUSED)?;
+            assert_eq!(
+                stops_text(&c, T)?,
+                format!(
+                    "注意：机器人现在不会开新仓，重启也不会自己恢复。\n\
+                     · 已暂停开仓：退出没有全部成交，20:32。已经停了 2 小时 0 分钟，这段时间有 1 笔买入没跟。\
+                     核对后在服务器上执行 {resume} 解除\n"
+                )
+            );
+            // An emergency stop is the stronger of the two and is named alone.
+            db::put(&c, "emergency", &true)?;
+            assert_eq!(
+                stops_text(&c, T)?,
+                format!(
+                    "注意：机器人现在不会开新仓，重启也不会自己恢复。\n\
+                     · 紧急停止中，全部自动交易已冻结。核对持仓后在服务器上执行 {resume} 解除\n"
+                )
+            );
+            // A reorganisation stop takes its own command first.
+            db::put(&c, "reorg", &true)?;
+            let told = stops(&c, T)?;
+            assert_eq!(told.len(), 2, "{told:?}");
+            assert_eq!(
+                told[1],
+                format!(
+                    "链重组停机中，自动交易已冻结。核对持仓后在服务器上先执行 {recover}，再执行 {resume}"
+                )
+            );
+            // The full check words all three the same.
+            let (_, cfg, w) = ledger(live)?;
+            let check = text(&c, &cfg, &w, T)?;
+            for line in &told {
+                assert!(check.contains(&format!("\n⚠️ {line}\n")), "{line}: {check}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_reminder_comes_with_the_first_buy_that_goes_by_and_then_every_four_hours() -> Result<()>
+    {
+        let (c, _, _) = ledger(true)?;
+        db::put(&c, "pause", &true)?;
+        db::emit(
+            &c,
+            "risk:a@0",
+            "暂停新开仓",
+            T - 90 * 60_000,
+            "目标已经平仓，排队退出未能成交",
+        )?;
+        went_by(&c, "1", "5263346", T, crate::engine::PAUSED)?;
+        assert!(remind_paused(&c, &bought("5263346"), T)?);
+        assert_eq!(
+            reminders(&c)?,
+            ["【实盘 · 开仓仍在暂停】2026-12-16 22:32:28 北京时间\n\
+              开仓从 21:02 起暂停，已经 1 小时 30 分钟。\n\
+              原因：目标已经平仓，排队退出未能成交\n\
+              刚才这笔买入没跟：0x5b19aae9… 买跌，市场 5263346。\n\
+              已有持仓仍会跟随减仓。\n\
+              核对持仓后在服务器上执行 sudo bash live.sh resume 解除。\n\
+              解除之前，再有买入没跟时每 4 小时提醒一次。"]
+        );
+        // The buys of the next hours add nothing, up to the last millisecond.
+        for (i, later) in [1, 60_000, HOUR, 3 * HOUR, REMIND_EVERY_MS - 1]
+            .into_iter()
+            .enumerate()
+        {
+            went_by(
+                &c,
+                &format!("q{i}"),
+                &format!("m{i}"),
+                T + later,
+                crate::engine::PAUSED,
+            )?;
+            assert!(!remind_paused(&c, &bought("m"), T + later)?, "{later}");
+        }
+        assert_eq!(reminders(&c)?.len(), 1);
+        // Four hours on, the next one that goes by is told, with all of them counted and
+        // the wallet under the name it goes by.
+        db::put(&c, &format!("context:{LEADER}"), &"鲸鱼甲 · 胜率 60%")?;
+        let t = T + REMIND_EVERY_MS;
+        went_by(&c, "7", "5263999", t, crate::engine::PAUSED)?;
+        assert!(remind_paused(&c, &bought("5263999"), t)?);
+        let told = reminders(&c)?;
+        assert_eq!(told.len(), 2);
+        assert_eq!(
+            told[1],
+            "【实盘 · 开仓仍在暂停】2026-12-17 02:32:28 北京时间\n\
+             开仓从 12-16 21:02 起暂停，已经 5 小时 30 分钟。\n\
+             原因：目标已经平仓，排队退出未能成交\n\
+             这段时间有 7 笔买入没跟（7 场），最近一笔：鲸鱼甲 买跌，市场 5263999。\n\
+             已有持仓仍会跟随减仓。\n\
+             核对持仓后在服务器上执行 sudo bash live.sh resume 解除。\n\
+             解除之前，再有买入没跟时每 4 小时提醒一次。"
+        );
+        // Without a buy nothing is sent, however long the pause lasts: this is only
+        // ever called for one. A clock set back does not silence it for good.
+        assert!(remind_paused(&c, &bought("5263999"), t - 1)?);
+        assert!(!remind_paused(&c, &bought("5263999"), t)?);
+        assert_eq!(reminders(&c)?.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn a_pause_after_a_resume_is_reminded_of_at_once_and_counts_from_zero() -> Result<()> {
+        let (c, _, _) = ledger(false)?;
+        db::put(&c, "pause", &true)?;
+        db::emit(&c, "risk:a@0", "暂停新开仓", T - HOUR, "盘口过期")?;
+        went_by(&c, "1", "m1", T, crate::engine::PAUSED)?;
+        assert!(remind_paused(&c, &bought("m1"), T)?);
+        // A person resumed a minute later, and it paused again a minute after that.
+        c.execute(
+            "INSERT INTO audit(time_ms,kind,data) VALUES(?,'control','\"Resume\"')",
+            [T + 60_000],
+        )?;
+        db::put(&c, "resumed", &db::Resumed { epoch: 3, order: 0 })?;
+        db::emit(&c, "risk:a@3", "暂停新开仓", T + 120_000, "盘口过期")?;
+        went_by(&c, "2", "m2", T + 180_000, crate::engine::PAUSED)?;
+        assert!(remind_paused(&c, &bought("m2"), T + 180_000)?);
+        let told = reminders(&c)?;
+        assert_eq!(told.len(), 2);
+        assert_eq!(
+            told[1],
+            "【模拟 · 开仓仍在暂停】2026-12-16 22:35:28 北京时间\n\
+             开仓从 22:34 起暂停，已经 1 分钟。\n\
+             原因：盘口过期\n\
+             刚才这笔买入没跟：0x5b19aae9… 买跌，市场 m2。\n\
+             已有持仓仍会跟随减仓。\n\
+             核对持仓后在服务器上执行 predict-cluster resume 解除。\n\
+             解除之前，再有买入没跟时每 4 小时提醒一次。"
+        );
+        assert!(!remind_paused(&c, &bought("m2"), T + 200_000)?);
+        // Under a minute old, the time it began says enough.
+        let (c, _, _) = ledger(true)?;
+        db::put(&c, "pause", &true)?;
+        db::emit(&c, "risk:a@0", "暂停新开仓", T - 59_999, "盘口过期")?;
+        assert!(remind_paused(&c, &bought("m2"), T)?);
+        assert!(
+            reminders(&c)?[0].contains("北京时间\n开仓从 22:31 起暂停。\n原因：盘口过期\n"),
+            "{:?}",
+            reminders(&c)?
+        );
+        // Nothing recorded about its beginning: said without one, and still with the way out.
+        let (c, _, _) = ledger(true)?;
+        db::put(&c, "pause", &true)?;
+        assert!(remind_paused(&c, &bought("m3"), T)?);
+        let told = reminders(&c)?;
+        assert!(
+            told[0].contains("\n开仓暂停中。\n原因：原因未记录\n刚才这笔买入没跟：")
+                && told[0].contains("执行 sudo bash live.sh resume 解除"),
+            "{}",
+            told[0]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_reminder_says_whether_a_person_asked_for_the_pause() -> Result<()> {
+        let (c, _, _) = ledger(true)?;
+        db::put(&c, "pause", &true)?;
+        c.execute(
+            "INSERT INTO audit(time_ms,kind,data) VALUES(?,'control','\"Pause\"')",
+            [T - HOUR],
+        )?;
+        assert!(remind_paused(&c, &bought("m1"), T)?);
+        let own = reminders(&c)?.remove(0);
+        assert!(own.contains("\n原因：手动暂停\n"), "{own}");
+        assert!(reminds_of_own_pause(&own));
+        // A cause that only mentions a person's pause is not one.
+        for other in [
+            "开仓从 21:32 起暂停，已经 1 小时 0 分钟。\n原因：退出没有全部成交",
+            "原因：手动暂停之后又自动暂停",
+            "说明 原因：手动暂停",
+            "",
+        ] {
+            assert!(!reminds_of_own_pause(other), "{other}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn times_and_amounts_read_the_way_people_say_them() {
         for (then, said) in [
@@ -3091,6 +3619,7 @@ mod tests {
             "同时持仓已满",
             "当日亏损额度不足",
             orders::TOTAL_LOSS_SPENT,
+            crate::engine::PAUSED,
             "下单金额为 0",
             "钱包连亏冷却中",
             "单钱包日亏损已满",

@@ -2026,12 +2026,22 @@ impl Engine {
             db::put(c, &first, &true)?;
         }
         let trade = decision.intent.is_some() && self.cfg.telegram_notify_trades;
-        let missed = !muted
+        // A buy that goes by because opening is paused. A pause lasts until a person
+        // ends it, so one reminder every few hours stands for all of these: it says since
+        // when, how many and how to go on, whatever is set for single wallets and trades.
+        // A wait that the pause itself called off is told as before. Only a buy has this reason.
+        let paused = !post_wait && decision.reason == PAUSED;
+        if paused {
+            crate::check::remind_paused(c, f, now_ms)?;
+        }
+        let missed_buy = !muted
             && decision.intent.is_none()
             && f.side == Side::Buy
             && self.cfg.telegram_notify_trades
             && is_missed_buy_trigger(decision.reason);
+        let missed = missed_buy && !paused;
         let skip = !muted
+            && !paused
             && decision.intent.is_none()
             && self.cfg.telegram_notify_skips
             && !matches!(
@@ -2084,7 +2094,8 @@ impl Engine {
             };
             (id, "跳过")
         };
-        let outcome = if decision.intent.is_none() && missed {
+        // Worded the same when a wallet's first fill is told while opening is paused.
+        let outcome = if missed_buy {
             let eff_cfg = Risk::config(c, &self.cfg).unwrap_or_else(|_| self.cfg.clone());
             let plain = crate::check::explain(decision.reason, &eff_cfg);
             match &decision.note {
@@ -5058,7 +5069,7 @@ impl Engine {
             // Each its own reason, so that a review can say which one held an entry back.
             // Rows written before this kept them as one: 暂停、过期或临近结束.
             if db::flag(c, "pause")? {
-                return Ok(Decision::skip("已暂停开仓"));
+                return Ok(Decision::skip(PAUSED));
             }
             if held_up.is_none() && db::pending(c, None)? {
                 held_up = self.held_up(c, &risk, f, "有未完成订单")?;
@@ -5819,6 +5830,9 @@ fn max_fee_inclusive_add_tick(
     }
     Ok(Amount(lo * tick))
 }
+
+/// Why a buy that passed the entry rules is not followed while opening is paused.
+pub const PAUSED: &str = "已暂停开仓";
 
 /// Realtime BUY skip reasons after crossing the entry trigger: real followable signals that
 /// failed to open a position, unlike routine noise (passive fills, below trigger, watch-only)

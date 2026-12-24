@@ -81,6 +81,8 @@ enum Command {
     Review,
     /// 跟单质量与盈亏归因：目标原始 vs 我方跟单表现、滑点、手续费与亏钱原因诊断，与 Telegram /quality 相同
     Quality,
+    /// 停机提示：开仓暂停、紧急停止或链重组停机时，说明原因和解除办法；都没有就不输出
+    Stops,
     /// 检查常驻进程心跳
     Health,
     /// 查看观察名单和待复核路径
@@ -781,6 +783,10 @@ async fn main() -> Result<()> {
         }
         Command::Health | Command::Recover { .. } => unreachable!(),
         Command::Status => print(status(&c, &cfg, &w)?),
+        Command::Stops => {
+            print!("{}", check::stops_text(&c, now())?);
+            Ok(())
+        }
         Command::Report
         | Command::Decisions
         | Command::Orders

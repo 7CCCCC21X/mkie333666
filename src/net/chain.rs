@@ -52,6 +52,9 @@ const REVOKED: &str = "被跟账号的一笔成交已被链撤销";
 const RECOVER: &str = "recover";
 /// The kind of the alerts that say where the confirmed record goes on after a break.
 const RECORD: &str = "链上记录";
+/// Why a round fails when a fill the realtime feed has acted on cannot be looked up: no node
+/// that answers has the block the round ends in. The next round asks again.
+const NO_NODE_ON_CHAIN: &str = "没有与本轮区块一致的节点可核对实时成交";
 /// Why the scan stands still after a reorganisation stop. No retry ends that.
 pub(super) const REORG_STOP: &str = "链重组停机中，等待人工解除";
 /// How long the scan puts up with what the nodes say about its checkpoint before it acts.
@@ -79,12 +82,6 @@ impl std::fmt::Display for Replaced {
     }
 }
 impl std::error::Error for Replaced {}
-/// What keeps the scan from going on after its checkpoint, at this height.
-#[derive(Clone, Copy, PartialEq)]
-enum Stuck {
-    Refused(u64),
-    Replaced(u64),
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Head {
@@ -215,6 +212,10 @@ pub(super) fn parse_header(r: &Value) -> Result<(Head, i64)> {
         time: time as i64 * 1000,
     };
     Ok((head, block_ms(r, time)))
+}
+/// Whether a node's answer names the block with this hash.
+fn named(header: &Value, hash: &str) -> bool {
+    parse_header(header).is_ok_and(|(head, _)| head.hash.eq_ignore_ascii_case(hash))
 }
 /// The headers of recent blocks, by height and hash: pushed by any WebSocket node,
 /// or fetched over HTTPS when a fill came before its push. Every fill of a block uses
@@ -436,14 +437,29 @@ impl ReadClients {
     }
     /// The first node, of all that answer, that has the block with this hash at height `n`.
     async fn holder(&self, n: u64, hash: &str) -> Result<Option<usize>> {
+        Ok(self.holders(n, hash).await?.first().copied())
+    }
+    /// Every node, of all that answer, that has the block with this hash at height `n`.
+    async fn holders(&self, n: u64, hash: &str) -> Result<Vec<usize>> {
         let params = json!([height(n), false]);
         let answers = self.every("eth_getBlockByNumber", params).await?;
         Ok(answers
             .into_iter()
-            .find(|(_, v)| {
-                parse_header(v).is_ok_and(|(head, _)| head.hash.eq_ignore_ascii_case(hash))
-            })
-            .map(|(i, _)| i))
+            .filter(|(_, v)| named(v, hash))
+            .map(|(i, _)| i)
+            .collect())
+    }
+    /// What those of `nodes` that answer say to a question put to every node. An error when
+    /// none of them answers.
+    async fn asked(&self, nodes: &[usize], method: &str, params: Value) -> Result<Vec<Value>> {
+        let answers = self.every(method, params).await?;
+        let answers: Vec<Value> = answers
+            .into_iter()
+            .filter(|(node, _)| nodes.contains(node))
+            .map(|(_, answer)| answer)
+            .collect();
+        ensure!(!answers.is_empty(), NO_NODE_ON_CHAIN);
+        Ok(answers)
     }
     /// `None` while the node has not seen block `n` yet.
     async fn header_opt(&self, n: u64) -> Result<Option<Head>> {
@@ -676,12 +692,24 @@ impl Network {
         }
         Ok(found.into_values().collect())
     }
-    /// Whether a fill the realtime feed has acted on is on the chain. Some node has the
-    /// block it came from, or the block that took that one's place holds the same log, by
-    /// transaction and number, so that the fill still counts once. Unlike [`Self::range`]
-    /// this looks at every fill of the block, whoever made it.
-    async fn fill_stands(&self, id: &str, hash: &str, block: u64) -> Result<bool> {
-        if self.http.holder(block, hash).await?.is_some() {
+    /// Whether a fill the realtime feed has acted on is on the chain this round records, the
+    /// one that ends in `end`. A node with that block has the block the fill came from, or
+    /// the block that took that one's place holds the same log, by transaction and number, so
+    /// that the fill still counts once. A node without `end` is not asked: one that lags
+    /// behind still names a block that a reorganisation has replaced, fill and all. When no
+    /// node with `end` answers, the round fails and the next one asks again. Unlike
+    /// [`Self::range`] this looks at every fill of the block, whoever made it.
+    pub(super) async fn fill_stands(
+        &self,
+        id: &str,
+        hash: &str,
+        block: u64,
+        end: &Head,
+    ) -> Result<bool> {
+        let ours = self.http.holders(end.height, &end.hash).await?;
+        let header = json!([height(block), false]);
+        let headers = self.http.asked(&ours, "eth_getBlockByNumber", header);
+        if headers.await?.iter().any(|v| named(v, hash)) {
             return Ok(true);
         }
         for (contract, event) in [
@@ -690,7 +718,7 @@ impl Network {
         ] {
             let filter = json!([{"address":contract,"topics":[event],
                 "fromBlock":height(block),"toBlock":height(block)}]);
-            for (_, answer) in self.http.every("eth_getLogs", filter).await? {
+            for answer in self.http.asked(&ours, "eth_getLogs", filter).await? {
                 let logs: Vec<Log> = serde_json::from_value(answer)?;
                 if logs
                     .iter()
@@ -705,12 +733,17 @@ impl Network {
     pub async fn sync_once(&self, range: u64) -> Result<bool> {
         self.scan_blocks(range, false).await
     }
+    /// A round for a caller that does not ask what became of the checkpoint.
+    async fn scan_blocks(&self, range: u64, restart: bool) -> Result<bool> {
+        self.round(range, restart, &mut false).await
+    }
     /// One round of the confirmed scan: the next `range` blocks after the checkpoint, or the
     /// first baseline. A `restart` leaves out the blocks after the checkpoint, whatever became
     /// of it, and takes a new baseline at the newest confirmed block. That ends a
     /// reorganisation stop too, if the operator asked for it. Returns whether more blocks are
-    /// waiting.
-    async fn scan_blocks(&self, range: u64, restart: bool) -> Result<bool> {
+    /// waiting. `stood` is set once a node has shown the checkpoint's block, even if the round
+    /// fails after that.
+    async fn round(&self, range: u64, restart: bool, stood: &mut bool) -> Result<bool> {
         let watch = self.watch.clone();
         let (previous, g, has_provisional) = self
             .db
@@ -740,9 +773,12 @@ impl Network {
                 ensure!(p.height < confirmed, "还没有更新的确认区块");
             } else if !self.http.stands(p).await? {
                 return Err(Replaced(p.height).into());
-            } else if p.height == confirmed {
-                self.cache.write().await.checkpoint = confirmed;
-                return Ok(false);
+            } else {
+                *stood = true;
+                if p.height == confirmed {
+                    self.cache.write().await.checkpoint = confirmed;
+                    return Ok(false);
+                }
             }
         }
         // Where the scan goes on. `None` takes a baseline, which reads no logs.
@@ -882,7 +918,7 @@ impl Network {
             to: end.clone(),
         });
         let after = after.cloned();
-        let time = end.time;
+        let (time, last) = (end.time, end.clone());
         let result = self
             .db
             .atomic(move |c| {
@@ -1035,11 +1071,12 @@ impl Network {
             Err(missing) => {
                 // The range asks only for the wallets watched now. The fill of a wallet
                 // deleted since the realtime feed acted on it is not in that answer, and
-                // neither is one a node left out. Ask for each of them by its block.
+                // neither is one a node left out. Ask for each of them by its block, on the
+                // chain that this range is of.
                 let (mut standing, mut revoked) = (vec![], vec![]);
                 for fill in missing {
                     let (id, hash, block) = &fill;
-                    if self.fill_stands(id, hash, *block).await? {
+                    if self.fill_stands(id, hash, *block, &last).await? {
                         standing.push(fill);
                     } else {
                         revoked.push(fill);
@@ -1183,13 +1220,20 @@ impl Network {
     pub(super) async fn scan_loop(&self, patience: Patience) -> Result<()> {
         let mut size = self.cfg.max_block_range;
         let mut failures = 0;
-        // What the nodes say about the checkpoint, and since when they do.
-        let mut stuck: Option<(Stuck, tokio::time::Instant)> = None;
+        // Since when no node has had the checkpoint's block, and since when the nodes have
+        // refused the logs of the block after it. The checkpoint only moves with a round that
+        // goes through, and that ends both waits. A round that fails without finding out
+        // leaves them as they are: with public nodes such rounds are common, and a wait that
+        // each of them started over might never end. A round that finds the block on a node
+        // starts the first one over, even if it fails after that.
+        let (mut replaced, mut refused) = (None, None);
+        let now = tokio::time::Instant::now;
         loop {
-            match self.sync_once(size).await {
+            let mut stood = false;
+            match self.round(size, false, &mut stood).await {
                 Ok(behind) => {
                     self.health("BSC RPC", true).await?;
-                    (failures, stuck) = (0, None);
+                    (failures, replaced, refused) = (0, None, None);
                     size = (size + 1).min(self.cfg.max_block_range);
                     if behind {
                         continue;
@@ -1202,7 +1246,7 @@ impl Network {
                     match self.recover(size).await {
                         Ok(None) => {}
                         Ok(Some(true)) => {
-                            (failures, stuck) = (0, None);
+                            (failures, replaced, refused) = (0, None, None);
                             continue;
                         }
                         Ok(Some(false)) => {
@@ -1216,33 +1260,27 @@ impl Network {
                             continue;
                         }
                     }
-                    let what = match e.downcast_ref::<Replaced>() {
-                        Some(Replaced(at)) => Some(Stuck::Replaced(*at)),
-                        None => self.next_block_refused().await.map(Stuck::Refused),
-                    };
-                    stuck = what.map(|what| {
-                        stuck
-                            .filter(|(before, _)| *before == what)
-                            .unwrap_or((what, tokio::time::Instant::now()))
-                    });
-                    match stuck {
-                        Some((Stuck::Replaced(_), since))
-                            if since.elapsed() >= patience.replaced =>
-                        {
+                    if e.is::<Replaced>() {
+                        if replaced.get_or_insert_with(now).elapsed() >= patience.replaced {
                             self.reorg().await?;
                             continue;
                         }
-                        Some((Stuck::Refused(_), since)) if since.elapsed() >= patience.refused => {
+                    } else {
+                        if stood {
+                            replaced = None;
+                        }
+                        if self.next_block_refused().await.is_some()
+                            && refused.get_or_insert_with(now).elapsed() >= patience.refused
+                        {
                             match self.scan_blocks(size, true).await {
                                 Ok(_) => {
                                     self.health("BSC RPC", true).await?;
-                                    (failures, stuck) = (0, None);
+                                    (failures, replaced, refused) = (0, None, None);
                                     continue;
                                 }
                                 Err(e) => eprintln!("重新开始链上记录失败，稍后重试：{e:#}"),
                             }
                         }
-                        _ => {}
                     }
                     backoff(&mut failures).await;
                 }
@@ -1921,7 +1959,8 @@ impl Network {
                 held.retain(|(waiting, _)| id.is_none() || pushed_id(waiting) != id);
                 // USDT transfers are read from confirmed blocks only. A fill counts as soon
                 // as a node pushes it, so its round must not go on with one that may not
-                // exist. One node says so here. The confirmed scan asks them all.
+                // exist. One node says so here. The confirmed scan asks those that have the
+                // blocks it records.
                 if let Some(id) = id.filter(|_| !log.address.eq_ignore_ascii_case(USDT)) {
                     let block = log.order().map_or(0, |(block, _)| block);
                     let tokens = self.cache.read().await.tokens.clone();

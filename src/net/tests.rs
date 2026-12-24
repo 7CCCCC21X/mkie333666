@@ -578,6 +578,228 @@ async fn blocks_no_node_serves_any_more_are_left_out_and_the_scan_goes_on() -> R
     assert_eq!(again.cache.read().await.recorded_since, at(20_000));
     Ok(())
 }
+/// Runs the scan until it has either stopped everything over a reorganisation or read on
+/// from block `from`. Returns which of the two, and the block the record has reached.
+async fn settled(
+    net: &Network,
+    c: &rusqlite::Connection,
+    patience: Patience,
+    from: u64,
+) -> Result<(bool, u64)> {
+    let outcome = async {
+        loop {
+            let height = db::get::<Head>(c, "head")?.unwrap().height;
+            let stopped = db::flag(c, "reorg")?;
+            if stopped || height > from {
+                return anyhow::Ok((stopped, height));
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::select! {
+        ended = net.scan_loop(patience) => Err(ended.err().context("the scan ended")?),
+        outcome = timeout(Duration::from_secs(60), outcome) => outcome?,
+    }
+}
+/// How the round goes that comes between two that find the checkpoint's block replaced.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Between {
+    /// It fails before it looks at the block: the node is behind the ledger.
+    Blind,
+    /// It finds the block on the node, and fails on the logs after it.
+    Fails,
+    /// It finds the block on the node, and there is nothing new to read.
+    Passes,
+}
+/// A node for a ledger at block 1000. `step` says how far the scan has got, and every step
+/// ends with the request that shows it, so that no round depends on how long another took:
+/// 0 the ledger's own chain, for the baseline. 1 and 2, the first round: another block 1000.
+/// 3, the round `between`, if it finds the block. 4 and 5, the third round: another block
+/// 1000 again. 6: the ledger's own chain from then on.
+async fn replaced_twice(step: Arc<AtomicU64>, base: i64, between: Between) -> Result<Mock> {
+    Mock::start(move |_, v| {
+        let p = &v["params"];
+        let at = step.load(SeqCst);
+        match v["method"].as_str().unwrap() {
+            "eth_blockNumber" => {
+                let (next, tip) = match (at, between) {
+                    (0, _) => (0, 1_003),
+                    (2, Between::Blind) => (4, 1_001),
+                    (2, Between::Fails) => (3, 1_010),
+                    (2, Between::Passes) => (3, 1_003),
+                    (5, _) => (6, 1_010),
+                    _ => (at, 1_010),
+                };
+                step.store(next, SeqCst);
+                rpc(json!(format!("0x{tip:x}")))
+            }
+            "eth_getBlockByNumber" => {
+                let n = hex_height(p[0].as_str().unwrap()).unwrap();
+                let mut header = block(n, base + 450 * n as i64);
+                if [1, 2, 4, 5].contains(&at) && n >= 990 {
+                    header["hash"] = json!(keccak(format!("fork-{n}")));
+                }
+                if n == 1_000 {
+                    match (at, between) {
+                        (1, _) => step.store(2, SeqCst),
+                        (3, Between::Passes) => step.store(4, SeqCst),
+                        (4, _) => step.store(5, SeqCst),
+                        _ => {}
+                    }
+                }
+                rpc(header)
+            }
+            "eth_call" => rpc(json!(format!("0x{:064x}", amount("5000").0))),
+            "eth_getLogs" if at == 3 => {
+                step.store(4, SeqCst);
+                (
+                    200,
+                    json!({"jsonrpc":"2.0","id":1,"error":{"message":"busy"}}),
+                )
+            }
+            "eth_getLogs" => rpc(json!([])),
+            method => panic!("unexpected read {method}"),
+        }
+    })
+    .await
+}
+/// Whether everything was stopped when the checkpoint's block was found replaced a second
+/// time, more than the second of patience after the first, with a round `between`.
+async fn stopped_the_second_time(between: Between) -> Result<bool> {
+    let (cfg, w) = settings()?;
+    let step = Arc::new(AtomicU64::new(0));
+    let mock = replaced_twice(step.clone(), now() - 1_003 * 450, between).await?;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("test.sqlite");
+    let clients = ReadClients::local(mock.url.clone(), local_ws().await?.1)?;
+    let net = Network::new(&path, cfg, w.clone(), clients, vec![])?;
+    let c = db::open(&path)?;
+    stopped_at(&net, &c, &w, 1_000).await?;
+    step.store(1, SeqCst);
+    let (stopped, height) = settled(&net, &c, patience(60, 1), 1_000).await?;
+    assert_eq!(stopped, height == 1_000, "{between:?}");
+    Ok(stopped)
+}
+/// The wait before a reorganisation stop runs from the first round that finds the
+/// checkpoint's block on no node. A round that fails before it has looked says nothing
+/// against that, and the wait goes on: with two public nodes such rounds are common, and
+/// each of them used to start the wait over, so that the stop could fail to come at all. A
+/// round that finds the block on a node again does start it over, whether it then goes
+/// through or fails on something else.
+#[tokio::test]
+async fn the_wait_for_a_replaced_checkpoint_starts_over_only_when_a_node_has_it_again() -> Result<()>
+{
+    let (blind, fails, passes) = tokio::try_join!(
+        stopped_the_second_time(Between::Blind),
+        stopped_the_second_time(Between::Fails),
+        stopped_the_second_time(Between::Passes),
+    )?;
+    assert_eq!((blind, fails, passes), (true, false, false));
+    Ok(())
+}
+/// How the round goes that comes between two that find the blocks after the checkpoint
+/// refused.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Meanwhile {
+    /// The node does not say what its newest block is.
+    Silent,
+    /// The node shows another block in the checkpoint's place.
+    Replaced,
+    /// The node serves every block, and the round goes through.
+    Served,
+}
+/// Whether the scan left blocks out when it found those after block 1000 refused a second
+/// time, more than the 300 ms of patience after the first, with a round `between`.
+async fn left_out_the_second_time(between: Meanwhile) -> Result<bool> {
+    let (cfg, w) = settings()?;
+    let tip = Arc::new(AtomicU64::new(1_003));
+    let (height, base) = (tip.clone(), now() - 20_003 * 450);
+    // 1 and 3: logs older than the newest 10,000 blocks are refused. The round ends when the
+    // scan has seen that those of the newest block are not. 2, the round between: it ends
+    // with the second question for the newest block, which is the first of the round after
+    // it, or the scan's own when it looks at what was refused. 4, as 0: every block is
+    // served.
+    let step = Arc::new(AtomicU64::new(0));
+    let (script, asked) = (step.clone(), AtomicU64::new(0));
+    let mock = Mock::start(move |_, v| {
+        let p = &v["params"];
+        let tip = height.load(SeqCst);
+        let at = script.load(SeqCst);
+        let number = |v: &Value| hex_height(v.as_str().unwrap()).unwrap();
+        let error = |why: &str| (200, json!({"jsonrpc":"2.0","id":1,"error":{"message":why}}));
+        match v["method"].as_str().unwrap() {
+            "eth_blockNumber" => {
+                if at == 2 && asked.fetch_add(1, SeqCst) == 1 {
+                    script.store(3, SeqCst);
+                }
+                if at == 2 && between == Meanwhile::Silent {
+                    return error("busy");
+                }
+                rpc(json!(format!("0x{tip:x}")))
+            }
+            "eth_getBlockByNumber" => {
+                let n = number(&p[0]);
+                let mut header = block(n, base + 450 * n as i64);
+                if at == 2 && between == Meanwhile::Replaced && n >= 990 {
+                    header["hash"] = json!(keccak(format!("fork-{n}")));
+                }
+                rpc(header)
+            }
+            "eth_call" => rpc(json!(format!("0x{:064x}", amount("5000").0))),
+            "eth_getLogs" if [1, 3].contains(&at) => {
+                if number(&p[0]["fromBlock"]) + 10_000 < tip {
+                    return error("archive");
+                }
+                script.store(at + 1, SeqCst);
+                rpc(json!([]))
+            }
+            "eth_getLogs" => rpc(json!([])),
+            method => panic!("unexpected read {method}"),
+        }
+    })
+    .await?;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("test.sqlite");
+    let clients = ReadClients::local(mock.url.clone(), local_ws().await?.1)?;
+    let net = Network::new(&path, cfg, w.clone(), clients, vec![])?;
+    let c = db::open(&path)?;
+    stopped_at(&net, &c, &w, 1_000).await?;
+    tip.store(20_003, SeqCst);
+    step.store(1, SeqCst);
+    let patience = Patience {
+        refused: Duration::from_millis(300),
+        replaced: Duration::from_secs(60),
+    };
+    // The round that goes through reads half the usual range, after one failure: to 1006.
+    let (stopped, height) = settled(&net, &c, patience, 1_006).await?;
+    let told = "SELECT body FROM alerts WHERE kind='链上记录'";
+    let told: Vec<String> = c
+        .prepare(told)?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let told = told.first();
+    assert!(!stopped, "{between:?}");
+    assert_eq!(height == 20_000, told.is_some(), "{between:?} {height}");
+    if let Some(told) = told {
+        assert!(told.contains("1001 到 20000"), "{told}");
+    }
+    Ok(told.is_some())
+}
+/// The same for blocks the nodes no longer serve. A round in which the node cannot be asked,
+/// or shows another block in the checkpoint's place, does not start the wait over, and the
+/// scan leaves the refused blocks out as it says it does. A round that goes through has read
+/// the blocks after the checkpoint: whatever is refused after it is waited for from the
+/// start.
+#[tokio::test]
+async fn the_wait_for_refused_blocks_starts_over_only_when_a_round_goes_through() -> Result<()> {
+    let (silent, replaced, served) = tokio::try_join!(
+        left_out_the_second_time(Meanwhile::Silent),
+        left_out_the_second_time(Meanwhile::Replaced),
+        left_out_the_second_time(Meanwhile::Served),
+    )?;
+    assert_eq!((silent, replaced, served), (true, true, false));
+    Ok(())
+}
 /// A node at block `tip` without any logs. From block `fork` on, unless that is 0, its blocks
 /// are others than those of a node without one.
 async fn forked_node(tip: Arc<AtomicU64>, fork: Arc<AtomicU64>, base: i64) -> Result<Mock> {
@@ -1804,6 +2026,197 @@ async fn a_fill_of_a_wallet_deleted_before_its_block_is_confirmed_is_no_reorg() 
     assert_eq!(db::get::<Head>(&c, "head")?.unwrap().height, 12);
     assert_eq!(frozen(&c)?, 0);
     assert!(!db::flag(&c, "reorg")? && !db::flag(&c, "emergency")? && !db::flag(&c, "pause")?);
+    Ok(())
+}
+
+/// A node at block `tip`, with the block named `twelve` at height 12. Without `rows` it
+/// fails when asked for logs.
+async fn node_with(
+    tip: u64,
+    t: i64,
+    twelve: &'static str,
+    rows: Option<Vec<Value>>,
+) -> Result<Mock> {
+    Mock::start(move |_, v| {
+        let p = &v["params"];
+        match v["method"].as_str().unwrap() {
+            "eth_chainId" => rpc(json!("0x38")),
+            "eth_blockNumber" => rpc(json!(format!("0x{tip:x}"))),
+            "eth_getBlockByNumber" => {
+                let n = hex_height(p[0].as_str().unwrap()).unwrap();
+                if n > tip {
+                    return rpc(Value::Null);
+                }
+                let mut header = block(n, t);
+                if n == 12 {
+                    header["hash"] = json!(keccak(twelve));
+                }
+                rpc(header)
+            }
+            "eth_getLogs" => match &rows {
+                Some(rows) => rpc(filter_logs(&p[0], rows)),
+                None => (
+                    200,
+                    json!({"jsonrpc":"2.0","id":1,"error":{"message":"busy"}}),
+                ),
+            },
+            "eth_call" => rpc(json!(format!("0x{:064x}", 0))),
+            "eth_getCode" => rpc(json!("0x")),
+            method => panic!("unexpected read {method}"),
+        }
+    })
+    .await
+}
+/// One fill of the first followed wallet, in block `n`.
+fn fill_in(n: u64) -> Result<Value> {
+    let (w, m) = (settings()?.1, market()?);
+    let (up, _) = m.tokens.iter().find(|(_, d)| **d == Direction::U).unwrap();
+    let up = up.parse::<ethnum::U256>()?;
+    Ok(json!({
+        "blockNumber":format!("0x{n:x}"),"logIndex":"0x1","address":EXCHANGES[0],"blockHash":keccak(n.to_string()),"transactionHash":keccak(format!("trade-{n}")),
+        "topics":[*FILLED,keccak("o"),topic_address(&w.accounts[0].address),topic_address(EXCHANGES[0])],
+        "data":format!("0x{:064x}{:064x}{:064x}{:064x}{:064x}",0,up,amount("500").0,amount("1000").0,0)
+    }))
+}
+/// What `fill_in` is known as.
+fn fill_id(n: u64) -> String {
+    format!("56:{}:1", keccak(format!("trade-{n}")))
+}
+/// The word of a node counts for the chain a round records only if the node has the block
+/// that round ends in. Of two nodes, the first has a new block 12 and the second still the
+/// old one, with a fill in it.
+#[tokio::test]
+async fn a_fill_is_looked_up_on_the_nodes_that_have_the_block_the_round_ends_in() -> Result<()> {
+    let t = now();
+    let (eleven, twelve) = (fill_in(11)?, fill_in(12)?);
+    let net_of = async |nodes: [Mock; 2]| -> Result<_> {
+        let tmp = tempfile::tempdir()?;
+        let clients = ReadClients::local_nodes(
+            nodes.iter().map(|n| n.url.clone()).collect(),
+            vec![local_ws().await?.1],
+        )?;
+        let (cfg, w) = settings()?;
+        let net = Network::new(&tmp.path().join("test.sqlite"), cfg, w, clients, vec![])?;
+        Ok((net, nodes, tmp))
+    };
+    let behind = || node_with(12, t, "12", Some(vec![eleven.clone(), twelve.clone()]));
+    // Whether the fill of block `n`, which the feed had from the block named `block`, stands
+    // for a round that ends in the block 12 named `round`.
+    let stands = async |net: &Network, n: u64, block: &str, round: &str| {
+        let end = Head {
+            height: 12,
+            hash: keccak(round),
+            time: t,
+        };
+        net.fill_stands(&fill_id(n), &keccak(block), n, &end).await
+    };
+    let ahead = node_with(15, t, "replacement", Some(vec![eleven.clone()]));
+    let (net, _nodes, _tmp) = net_of([ahead.await?, behind().await?]).await?;
+    for (n, block, round, expected) in [
+        // Only the node on the old block has the fill of block 12, by its block ...
+        (12, "12", "replacement", false),
+        // ... and by its logs, when the fill came from yet another block.
+        (12, "other", "replacement", false),
+        // A round that records the old block goes by the node that has it.
+        (12, "12", "12", true),
+        // The first node has block 11 as the fill names it.
+        (11, "11", "replacement", true),
+        // The fill came from another block 11 than the one on the chain, which holds the
+        // same log: it counts once.
+        (11, "other", "replacement", true),
+    ] {
+        let found = stands(&net, n, block, round).await?;
+        assert_eq!(found, expected, "{n} {block} {round}");
+    }
+    // No node has the block the round ends in: nothing can be said, and nothing is.
+    let why = stands(&net, 12, "12", "gone").await.unwrap_err();
+    assert_eq!(why.to_string(), "没有与本轮区块一致的节点可核对实时成交");
+    // The node that has it does not answer for the logs. Its block 11 is the one the fill
+    // names, and that is enough. For block 12 the other node is not taken instead.
+    let silent = node_with(15, t, "replacement", None);
+    let (net, _nodes, _tmp) = net_of([silent.await?, behind().await?]).await?;
+    assert!(stands(&net, 11, "11", "replacement").await?);
+    let why = stands(&net, 12, "12", "replacement").await.unwrap_err();
+    assert_eq!(why.to_string(), "没有与本轮区块一致的节点可核对实时成交");
+    // Both nodes have the block the round ends in, and the first leaves the log out: the
+    // second one's word counts as much.
+    let (without, with) = (
+        node_with(15, t, "replacement", Some(vec![])),
+        node_with(15, t, "replacement", Some(vec![eleven.clone()])),
+    );
+    let (net, _nodes, _tmp) = net_of([without.await?, with.await?]).await?;
+    assert!(stands(&net, 11, "other", "replacement").await?);
+    assert!(!stands(&net, 12, "12", "replacement").await?);
+    Ok(())
+}
+/// A reorganisation replaced block 12 by one without the fill the realtime feed had acted
+/// on. The node the scan reads has the new block. A second node lags behind and still names
+/// the old one, with the fill in it. That is no word for the chain this round records: the
+/// fill is revoked and its round frozen, as it is with one node.
+#[tokio::test]
+async fn a_fill_only_a_node_on_another_block_still_has_is_revoked() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let m = market()?;
+    let t = now();
+    let nodes = [
+        node_with(15, t, "replacement", Some(vec![fill_in(11)?])).await?,
+        node_with(12, t, "12", Some(vec![fill_in(11)?, fill_in(12)?])).await?,
+    ];
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("test.sqlite");
+    let clients = ReadClients::local_nodes(
+        nodes.iter().map(|n| n.url.clone()).collect(),
+        vec![local_ws().await?.1],
+    )?;
+    let net = Network::new(&path, cfg, w, clients, vec![m])?;
+    let c = db::open(&path)?;
+    db::put(
+        &c,
+        "head",
+        &Head {
+            height: 10,
+            hash: keccak("10"),
+            time: t - 120_000,
+        },
+    )?;
+    for n in [11, 12] {
+        db::raw(&c, "chain", &fill_id(n), t, &fill_in(n)?)?;
+        c.execute(
+            "INSERT INTO provisional VALUES(?,?,?)",
+            rusqlite::params![fill_id(n), n as i64, keccak(n.to_string())],
+        )?;
+    }
+    assert!(net.sync_once(1).await?);
+    assert_eq!(db::get::<Head>(&c, "head")?.unwrap().height, 11);
+    assert!(!db::flag(&c, "lock:77")?);
+    assert!(net.sync_once(1).await?, "the range is read again");
+    assert!(!net.sync_once(1).await?);
+    let head = db::get::<Head>(&c, "head")?.unwrap();
+    assert_eq!((head.height, head.hash), (12, keccak("replacement")));
+    let audited = |kind: &str| {
+        c.query_row("SELECT count(*) FROM audit WHERE kind=?", [kind], |r| {
+            r.get::<_, i64>(0)
+        })
+    };
+    assert_eq!(
+        (
+            audited("fill_revoked")?,
+            audited("provisional_confirmed_by_block")?
+        ),
+        (1, 0)
+    );
+    let why: String = c.query_row(
+        "SELECT body FROM alerts WHERE kind='市场已冻结'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(
+        why.contains("已被链撤销") && why.contains("区块 12"),
+        "{why}"
+    );
+    assert!(db::flag(&c, "lock:77")?);
+    assert!(!db::flag(&c, "reorg")? && !db::flag(&c, "emergency")? && !db::flag(&c, "pause")?);
+    assert_eq!(net.http.leader(), 0);
     Ok(())
 }
 

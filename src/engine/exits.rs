@@ -368,8 +368,18 @@ pub(crate) enum Again<'a> {
         why: &'a str,
         from: i64,
     },
+    /// The order `hash` was for more than is due by now, as `why` says, and did not leave.
+    Less { hash: &'a str, why: &'a str },
     /// The order sold what the book took. It never held the rest.
     Rest,
+}
+/// What has become of an exit while its order was on its way.
+#[cfg(feature = "exchange")]
+pub(crate) enum Changed {
+    /// Nothing is left to sell: the reason for the decision, and more in words.
+    Over(&'static str, String),
+    /// Less is due than the order is for, as this says.
+    Less(String),
 }
 
 pub fn load_pending_exits(c: &Connection) -> Result<Vec<PendingExit>> {
@@ -519,6 +529,44 @@ pub(crate) fn bids_taken(c: &Connection, i: &Intent, matched: i64) -> Result<()>
     Ok(())
 }
 
+/// Takes the order `hash`, which never left, back out of the decision on the sale `id`.
+#[cfg(feature = "exchange")]
+fn undo_order(c: &Connection, id: &str, reason: &str, hash: &str) -> Result<()> {
+    c.prepare_cached(
+        "UPDATE decisions SET reason=?,intent=NULL,submit_us=NULL,fill_us=NULL WHERE id=? AND intent=?",
+    )?
+    .execute(params![reason, id, hash])?;
+    Ok(())
+}
+/// Ends the exit `pe` whose order `hash` did not leave because nothing is left to sell. The
+/// person was told of the sale, so they are told of this as well.
+#[cfg(feature = "exchange")]
+pub(crate) fn call_off(
+    c: &Connection,
+    pe: &PendingExit,
+    hash: &str,
+    (reason, note): (&str, &str),
+    time: i64,
+) -> Result<()> {
+    let f = &pe.fill;
+    undo_order(c, &f.id, reason, hash)?;
+    write_note(c, &f.id, note)?;
+    let text = format!(
+        "市场 {} · 跟随 {} · 卖{} · 不用卖了，{note}",
+        pe.market_id,
+        crate::monitor::display_name(c, &f.wallet)?,
+        f.dir.cn(),
+    );
+    db::emit(
+        c,
+        &format!("receipt:{hash}:unsent"),
+        "本人订单核对",
+        time,
+        &text,
+    )?;
+    Ok(())
+}
+
 /// Puts an exit back into the queue after an order was made for it, in the time it had
 /// left. False when it must not be tried again: trading is stopped, the market is frozen,
 /// the time is up, or there is no room.
@@ -546,6 +594,12 @@ pub(crate) fn queue_again(
             next.waiting = ExitWait::Unsent;
             next.detail = why.to_owned();
             format!("订单没有发出去（{why}），{secs} 秒内自动重试")
+        }
+        // Nothing has failed, so the next order goes at once.
+        Again::Less { why, .. } => {
+            next.waiting = ExitWait::Unsent;
+            next.detail = why.to_owned();
+            format!("{why}，重新下单")
         }
         Again::Rest => {
             next.waiting = ExitWait::Depth;
@@ -575,11 +629,8 @@ pub(crate) fn queue_again(
     }
     save_pending_exits(c, &exits)?;
     // The decision is back where it was before the order, unless an earlier order sold a part.
-    if let Again::Unsent { hash, .. } = again {
-        c.prepare_cached(
-            "UPDATE decisions SET reason=?,intent=NULL,submit_us=NULL,fill_us=NULL WHERE id=? AND intent=?",
-        )?
-        .execute(params![WAITING, f.id, hash])?;
+    if let Again::Unsent { hash, .. } | Again::Less { hash, .. } = again {
+        undo_order(c, &f.id, WAITING, hash)?;
     }
     if later.is_some() {
         close_merged(c, &f.id)?;
@@ -902,6 +953,28 @@ impl Engine {
             Due::Nothing(BOUGHT_BACK, format!("目标又买回到 {} 份", short(holds)))
         } else {
             Due::Nothing("深度、限价或起订量", "剩下要卖的不到最小下单量".to_owned())
+        })
+    }
+
+    /// Looks once more at the exit `pe`, whose order for `amount` shares is about to leave:
+    /// the trader may have bought back since it was made. `None` when it still fits.
+    #[cfg(feature = "exchange")]
+    pub(crate) fn exit_changed(
+        &self,
+        c: &Connection,
+        pe: &PendingExit,
+        market: &Market,
+        amount: Amount,
+        time: i64,
+    ) -> Result<Option<Changed>> {
+        Ok(match self.due(c, pe, Limits::of(market), time)? {
+            Due::Nothing(reason, note) => Some(Changed::Over(reason, note)),
+            Due::Sell(open) if open.unsold() < amount => Some(Changed::Less(format!(
+                "目标又买回了一部分，要卖的从 {} 份减到 {} 份",
+                short(amount),
+                short(open.unsold())
+            ))),
+            Due::Sell(_) => None,
         })
     }
 

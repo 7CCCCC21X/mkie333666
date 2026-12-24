@@ -1,6 +1,6 @@
 //! One confirmed cursor for USDT and backfill. Only new, contiguous WS fills are eligible to trade.
 use super::{
-    Network, backoff,
+    Network, WsHub, backoff,
     http::{ReadClients, host},
     socket,
 };
@@ -16,15 +16,24 @@ use crate::{
     units::*,
 };
 use anyhow::{Context, Result, bail, ensure};
-use futures_util::{StreamExt, TryStreamExt, stream, stream::BoxStream};
+use futures_util::{
+    FutureExt, StreamExt, TryStreamExt, future::BoxFuture, stream, stream::BoxStream,
+};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
-use tokio::time::{MissedTickBehavior, interval, sleep, sleep_until};
+use tokio::{
+    sync::Notify,
+    time::{MissedTickBehavior, interval, sleep, sleep_until},
+};
 
 const MAX_INBOX_BACKLOG: usize = 8192;
 
@@ -127,6 +136,23 @@ pub(super) const ANNOUNCED_RETRY_MS: [u64; 5] = [20, 40, 80, 160, 320];
 /// A WebSocket session that has lasted this long was working: when it drops, the same
 /// node is tried again first.
 const SESSION_SETTLED: Duration = Duration::from_secs(30);
+/// How a session keeps up with the wallets to watch.
+#[derive(Clone, Copy)]
+pub(super) struct Pace {
+    /// How often it looks whether they have changed.
+    pub poll: Duration,
+    /// How long a new connection may take to confirm its subscriptions, and a second one to
+    /// push something after that. A block comes twice a second.
+    pub answer: Duration,
+}
+const PACE: Pace = Pace {
+    poll: Duration::from_secs(10),
+    answer: Duration::from_secs(12),
+};
+/// A node that has failed this often in a row to take a second connection next to the one in
+/// use may not allow two. The session then ends for a new one: wallets added since would
+/// never be watched otherwise.
+const REFUSED_LINES: u32 = 3;
 /// An error of the WebSocket node itself: it could not be reached, refused the
 /// subscriptions or dropped them. Only these move the feed to the next WebSocket node.
 /// Shown as the error it wraps.
@@ -209,13 +235,13 @@ impl Heads {
         }
     }
 }
-/// A fill that waits for the header of its block `n`: the block hash it names, when it
-/// was read, and the subscription that pushes headers.
+/// A fill that waits for the header of its block `n`: the block hash it names, since when
+/// it has been its turn, and the subscription that pushes headers.
 struct Wait<'a> {
     node: usize,
     n: u64,
     hash: Option<&'a str>,
-    seen: i64,
+    since: i64,
     heads_sub: &'a str,
 }
 /// A `newHeads` push, read at `seen`. One that cannot be read is the node's fault, as a
@@ -234,6 +260,85 @@ fn pushed(message: &Value, seen: i64) -> Result<Announced> {
 /// The next message of a session's socket stream, which only ends with the socket.
 fn read(next: Option<Result<Value>>) -> Result<Value> {
     next.unwrap_or_else(|| Err(anyhow::anyhow!("WebSocket 连接断开")))
+}
+/// The block of a pushed header or log.
+fn pushed_block(message: &Value) -> Option<u64> {
+    let result = &message["params"]["result"];
+    let number = result["blockNumber"]
+        .as_str()
+        .or(result["number"].as_str())?;
+    hex_height(number).ok()
+}
+/// The id of a pushed log.
+fn pushed_id(message: &Value) -> Option<String> {
+    let log = serde_json::from_value::<Log>(message["params"]["result"].clone());
+    log.ok().and_then(|log| log.id().ok())
+}
+/// Whom a connection to a WebSocket node is subscribed for. It stays the same for as long
+/// as the connection lasts.
+#[derive(Clone, PartialEq)]
+struct Watched {
+    targets: BTreeSet<String>,
+    addresses: BTreeSet<String>,
+    /// Whether a Predict v2 market is listed.
+    predict: bool,
+}
+impl Watched {
+    /// What to subscribe to: the fills of the targets, then the transfers of the addresses.
+    fn filters(&self) -> Vec<Value> {
+        let topics = |of: &BTreeSet<String>| {
+            let topics = of.iter().map(|x| topic_address(x));
+            topics.collect::<Vec<_>>()
+        };
+        let mut filters = vec![];
+        for owners in topics(&self.targets).chunks(64) {
+            filters.push(json!({"address":EXCHANGES,"topics":[*FILLED,null,owners]}));
+        }
+        if self.predict {
+            filters.push(json!({"address":PREDICT_EXCHANGE,"topics":[*ORDERS_MATCHED]}));
+        }
+        for seeds in topics(&self.addresses).chunks(64) {
+            filters.push(json!({"address":USDT,"topics":[*TRANSFER,seeds]}));
+            filters.push(json!({"address":USDT,"topics":[*TRANSFER,null,seeds]}));
+        }
+        filters
+    }
+}
+/// How a connection learns that a later one has every fill from here on.
+#[derive(Default)]
+struct Relief {
+    given: AtomicBool,
+    ready: Notify,
+}
+impl Relief {
+    fn give(&self) {
+        self.given.store(true, Ordering::Release);
+        self.ready.notify_one();
+    }
+    fn given(&self) -> bool {
+        self.given.load(Ordering::Acquire)
+    }
+}
+/// The connection that counts for its node: whether the node is up, and which fills it has
+/// pushed.
+struct Seat<'a> {
+    hub: &'a WsHub,
+    node: usize,
+    reconnect: Arc<Notify>,
+}
+impl Seat<'_> {
+    /// Waits until the node turns out to have left out a fill.
+    async fn deaf(seat: &Option<Self>) {
+        match seat {
+            Some(seat) => seat.reconnect.notified().await,
+            None => std::future::pending().await,
+        }
+    }
+}
+impl Drop for Seat<'_> {
+    fn drop(&mut self) {
+        self.hub.clear_connected(self.node, &self.reconnect);
+    }
 }
 /// What a session has read from its socket and not handled yet.
 struct Inbox {
@@ -642,7 +747,10 @@ impl Network {
         }
         // Where the scan goes on. `None` takes a baseline, which reads no logs.
         let after = previous.as_ref().filter(|_| !restart);
-        let n = after.map_or(confirmed, |p| (p.height + range).min(confirmed));
+        let n = after.map_or(confirmed, |p| {
+            let to = (p.height + range).min(confirmed);
+            self.ws_hub.scan_to(p.height, to)
+        });
         let end = self.http.header(n).await?;
         let has_predict = self.cache.read().await.has_predict() || has_provisional;
         let rows = if let Some(p) = after {
@@ -995,6 +1103,8 @@ impl Network {
             cache.recorded_since = time;
         }
         cache.wallets(&self.watch, &graph);
+        drop(cache);
+        self.ws_hub.scanned.send_replace(());
         Ok(n < confirmed)
     }
     /// The checkpoint, if the nodes refuse the logs of the block after it while they give
@@ -1290,6 +1400,7 @@ impl Network {
         if pending.is_empty() {
             return Ok(());
         }
+        let _turn = self.ws_hub.turn.lock().await;
         let events = std::mem::take(pending);
         let opt_ids = events
             .iter()
@@ -1524,10 +1635,102 @@ impl Network {
             // The engine may have noted a waiting exit that was then rolled back.
             .inspect_err(|_| self.engine.mark_exits_dirty())
     }
-    /// A reconnect is an epoch boundary. Do not act until the confirmed scanner
-    /// has reached the block at which subscriptions were established.
-    /// Errors of the WebSocket node itself are `WsFault`.
+    async fn watched(&self) -> Watched {
+        let cache = self.cache.read().await;
+        Watched {
+            targets: cache.targets.clone(),
+            addresses: cache.addresses.clone(),
+            predict: cache.has_predict(),
+        }
+    }
+    /// Keeps a connection to `node` until it fails. When the wallets to watch change, a
+    /// second one subscribes for the new ones. The first only hangs up once the second has
+    /// every fill, so that none falls between the two.
     pub(super) async fn chain_session(&self, node: usize) -> Result<()> {
+        self.chain_lines(node, PACE).await
+    }
+    /// `pace` is [`PACE`], quicker in tests.
+    pub(super) async fn chain_lines(&self, node: usize, pace: Pace) -> Result<()> {
+        let label = host(&self.http.bsc_ws[node]);
+        let mut watched = self.watched().await;
+        let mut relief = Arc::new(Relief::default());
+        let mut line = self
+            .chain_line(node, watched.clone(), relief.clone(), None, pace.answer)
+            .boxed();
+        let mut next: Option<(Watched, Arc<Relief>, BoxFuture<'_, Result<()>>)> = None;
+        let mut refused = 0;
+        let mut poll = interval(pace.poll);
+        poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            let alone = next.is_none();
+            let second = async {
+                match &mut next {
+                    Some((.., second)) => second.await,
+                    None => std::future::pending().await,
+                }
+            };
+            // Part of the `select!`, so that the connections go on meanwhile. One that stands
+            // in line for the cache before this would block it for good otherwise.
+            let look = async {
+                poll.tick().await;
+                self.watched().await
+            };
+            tokio::select! {
+                // It failed, or the second one has taken over.
+                ended = &mut line => match next.take().filter(|_| relief.given()) {
+                    Some(second) => {
+                        (watched, relief, line) = second;
+                        eprintln!("BSC WS 节点 {label} 的关注地址有变化，已换到新连接，中间没有断开");
+                    }
+                    None => return ended,
+                },
+                ended = second => {
+                    next = None;
+                    if relief.given() {
+                        // It was in charge already. The first one is just about to end.
+                        let _ = line.await;
+                        return ended;
+                    }
+                    if let Err(e) = ended {
+                        // An HTTPS node that does not answer says nothing about this one.
+                        refused += u32::from(e.downcast_ref::<WsFault>().is_some());
+                        eprintln!("BSC WS 节点 {label} 按新地址另开的连接没有接上，旧连接继续用：{e:#}");
+                    }
+                }
+                now = look, if alone => {
+                    if now == watched {
+                        refused = 0;
+                    } else if refused == REFUSED_LINES {
+                        eprintln!("BSC WS 节点 {label} 一直开不了第二条连接，断开后按新地址重连");
+                        relief.give();
+                    } else {
+                        let (after, first) = (Arc::new(Relief::default()), Some(relief.clone()));
+                        let second = self
+                            .chain_line(node, now.clone(), after.clone(), first, pace.answer)
+                            .boxed();
+                        next = Some((now, after, second));
+                    }
+                }
+            }
+        }
+    }
+    /// One connection to `node`, for the same wallets throughout. It ends when it fails, or
+    /// when it is given `relief`. A second connection `relieves` the first one.
+    ///
+    /// A connection only has every fill after some block, its floor. Those up to there come
+    /// from the confirmed scan. Until the scan has reached the floor, the fills that are
+    /// pushed are held: the fills of an account have to be handled in the order of the
+    /// chain, and one that turns up after a later one freezes the round.
+    ///
+    /// Errors of the WebSocket node itself are `WsFault`.
+    async fn chain_line(
+        &self,
+        node: usize,
+        watched: Watched,
+        relief: Arc<Relief>,
+        mut relieves: Option<Arc<Relief>>,
+        answer: Duration,
+    ) -> Result<()> {
         let mut ws = socket::connect(self.http.bsc_ws[node].clone(), false, None)
             .await
             .map_err(ws_fault)?;
@@ -1542,32 +1745,7 @@ impl Network {
         if identity["id"] != 1 || chain.ok() != Some(56) {
             return Err(ws_fault(anyhow::anyhow!("WSS 链 ID 不符")));
         }
-        let cache = self.cache.read().await;
-        let targets = cache.targets.clone();
-        let addresses = cache.addresses.clone();
-        let has_predict = cache.has_predict();
-        drop(cache);
-        let mut filters = vec![];
-        for owners in targets
-            .iter()
-            .map(|x| topic_address(x))
-            .collect::<Vec<_>>()
-            .chunks(64)
-        {
-            filters.push(json!({"address":EXCHANGES,"topics":[*FILLED,null,owners]}));
-        }
-        if has_predict {
-            filters.push(json!({"address":PREDICT_EXCHANGE,"topics":[*ORDERS_MATCHED]}));
-        }
-        for seeds in addresses
-            .iter()
-            .map(|x| topic_address(x))
-            .collect::<Vec<_>>()
-            .chunks(64)
-        {
-            filters.push(json!({"address":USDT,"topics":[*TRANSFER,seeds]}));
-            filters.push(json!({"address":USDT,"topics":[*TRANSFER,null,seeds]}));
-        }
+        let filters = watched.filters();
         // Then the header of each new block. A fill whose header has been pushed needs
         // no HTTPS round trip before its decision.
         let heads_request = 2 + filters.len() as u64;
@@ -1590,9 +1768,12 @@ impl Network {
         .await
         .map_err(ws_fault)?;
         let (mut subscriptions, mut heads_sub) = (BTreeSet::new(), String::new());
-        tokio::time::timeout(Duration::from_secs(12), async {
+        let mut floor = 0;
+        tokio::time::timeout(answer, async {
             while !pending.is_empty() {
                 let v = socket::next(&mut ws).await?;
+                // A subscription that is not confirmed yet may have missed this block.
+                floor = floor.max(pushed_block(&v).unwrap_or(0));
                 if let Some(id) = v["id"].as_u64()
                     && pending.remove(&id)
                 {
@@ -1611,24 +1792,23 @@ impl Network {
         .map_err(|_| anyhow::anyhow!("订阅确认超时"))
         .flatten()
         .map_err(ws_fault)?;
-        let start = self.http.tip().await?;
-        let reconnect = self.ws_hub.set_connected(node, start, targets.clone());
-        struct SessionGuard<'a> {
-            hub: &'a super::WsHub,
-            node: usize,
-        }
-        impl Drop for SessionGuard<'_> {
-            fn drop(&mut self) {
-                self.hub.clear_connected(self.node);
-            }
-        }
-        let _guard = SessionGuard {
+        floor = floor.max(self.http.tip().await?);
+        self.ws_hub.await_scan(floor);
+        // `from` is a block whose fills have all been pushed: only later ones are noted.
+        let sit = |from: u64| Seat {
             hub: &self.ws_hub,
             node,
+            reconnect: self
+                .ws_hub
+                .set_connected(node, from, watched.targets.clone()),
         };
-        self.wake.notify_one();
-        self.health("BSC WS", true).await?;
-        self.sync_ws_degraded().await;
+        // A second connection does not count for the node before it takes over.
+        let mut seat = None;
+        if relieves.is_none() {
+            seat = Some(sit(floor));
+            self.health("BSC WS", true).await?;
+            self.sync_ws_degraded().await;
+        }
         let mut inbox = Inbox {
             messages: stream::unfold(ws, |mut ws| async move {
                 let next = socket::next(&mut ws).await;
@@ -1641,9 +1821,29 @@ impl Network {
         let mut heads = Heads::default();
         let mut burst: Vec<(Log, Seen)> = Vec::new();
         let mut deadline = tokio::time::Instant::now();
-        let mut refresh = interval(Duration::from_secs(10));
-        refresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        loop {
+        // The newest block pushed, 0 before the first push.
+        let mut newest = 0;
+        let silent = tokio::time::Instant::now() + answer;
+        // What waits until the scan has reached the floor, and when that was.
+        let mut held: VecDeque<(Value, i64)> = VecDeque::new();
+        let (mut open, mut released) = (false, 0);
+        let mut scanned = self.ws_hub.scanned.subscribe();
+        'session: loop {
+            // The first connection works. Another one relieves it only if it pushes too.
+            if !open
+                && (relieves.is_none() || newest > 0)
+                && self.cache.read().await.checkpoint >= floor
+            {
+                (open, released) = (true, now());
+                if let Some(first) = relieves.take() {
+                    seat = Some(sit(floor.max(newest)));
+                    first.give();
+                }
+                // Ahead of anything that was read later.
+                for fill in held.drain(..).rev() {
+                    inbox.backlog.push_front(fill);
+                }
+            }
             let (message, seen) = match inbox.backlog.pop_front() {
                 Some(read) => read,
                 None if inbox.lost.is_some() => {
@@ -1655,24 +1855,20 @@ impl Network {
                 }
                 None => loop {
                     tokio::select! {
-                        _=reconnect.notified()=>{
+                        _=relief.ready.notified()=>{
+                            self.flush_burst(&mut burst).await?;
+                            return Ok(());
+                        },
+                        _=Seat::deaf(&seat)=>{
                             let e = ws_fault(anyhow::anyhow!("WS 订阅静默漏推成交，已强制重连"));
                             return Err(self.leave(&mut burst, e).await);
                         },
                         _=sleep_until(deadline),if !burst.is_empty()=>{
                             self.flush_burst(&mut burst).await?;
                         },
-                        _=refresh.tick()=>{
-                            let cache=self.cache.read().await;
-                            if cache.targets!=targets
-                                || cache.addresses!=addresses
-                                || cache.has_predict()!=has_predict
-                            {
-                                drop(cache);
-                                self.flush_burst(&mut burst).await?;
-                                return Ok(())
-                            }
-                            continue
+                        _=scanned.changed(),if !open=>continue 'session,
+                        _=sleep_until(silent),if relieves.is_some()&&newest==0=>{
+                            return Err(ws_fault(anyhow::anyhow!("新连接没有推送任何区块")));
                         },
                         next=inbox.messages.next()=>match read(next) {
                             Ok(message)=>break (message, now()),
@@ -1685,6 +1881,18 @@ impl Network {
                 continue;
             }
             let subscription = message["params"]["subscription"].as_str().unwrap_or("");
+            if subscription != heads_sub && !subscriptions.contains(subscription) {
+                continue;
+            }
+            if let Some(block) = pushed_block(&message) {
+                // The first push tells from which block on nothing is missing. The HTTPS
+                // node that gave the height can be some blocks behind.
+                if newest == 0 && block > floor + 1 {
+                    (floor, open) = (block - 1, false);
+                    self.ws_hub.await_scan(floor);
+                }
+                newest = newest.max(block);
+            }
             if subscription == heads_sub {
                 match pushed(&message, seen) {
                     Ok(block) => {
@@ -1694,9 +1902,11 @@ impl Network {
                     }
                     Err(e) => return Err(self.leave(&mut burst, e).await),
                 }
-                continue;
-            }
-            if !subscriptions.contains(subscription) {
+                if !open {
+                    // The scan should not wait for its next poll: what is held here is only
+                    // followed for a few seconds.
+                    self.wake.notify_one();
+                }
                 continue;
             }
             // PublicNode pushes an empty result when it drops a subscription. Reconnect.
@@ -1708,6 +1918,7 @@ impl Network {
             if log.removed {
                 let id = log.id().ok();
                 burst.retain(|(waiting, _)| id.is_none() || waiting.id().ok() != id);
+                held.retain(|(waiting, _)| id.is_none() || pushed_id(waiting) != id);
                 // USDT transfers are read from confirmed blocks only. A fill counts as soon
                 // as a node pushes it, so its round must not go on with one that may not
                 // exist. One node says so here. The confirmed scan asks them all.
@@ -1732,34 +1943,69 @@ impl Network {
             if let Ok(id) = log.id() {
                 self.ws_hub.mark_node_seen(node, &id);
             }
-            if self.cache.read().await.checkpoint < start {
-                continue;
-            }
-            let (n, _) = match log.order() {
+            let place = match log.order() {
                 Ok(order) => order,
                 Err(e) => return Err(self.leave(&mut burst, e).await),
             };
-            if n <= start {
+            let n = place.0;
+            if n <= floor {
                 continue;
             }
             // Only a fill of a traded market needs its block header now. Others are
-            // archived from confirmed blocks and must not hold up the next fill.
+            // archived from confirmed blocks and must not hold up the next fill. So are
+            // those of a wallet added since: the next connection has all of its fills.
             let untraded = {
                 let cache = self.cache.read().await;
+                let ours = |wallet: &String| {
+                    watched.targets.contains(wallet) && cache.targets.contains(wallet)
+                };
                 if log.is_orders_matched() {
                     log.raw_orders_matched().is_ok_and(|raw| {
-                        !raw.iter().any(|r| {
-                            cache.targets.contains(&r.1) && cache.tokens.contains_key(&r.2)
-                        })
+                        !raw.iter()
+                            .any(|r| ours(&r.1) && cache.tokens.contains_key(&r.2))
                     })
                 } else {
-                    log.owner().is_ok_and(|o| !cache.targets.contains(&o))
+                    log.owner().is_ok_and(|o| !ours(&o))
                         || log
                             .asset()
                             .is_ok_and(|(token, _)| !cache.tokens.contains_key(&token))
                 }
             };
             if untraded {
+                continue;
+            }
+            // BUG 06: Notify `Engine` at once, before the fill is held or batched and before its
+            // header is awaited, so that no BUY for this wallet/dir goes out meanwhile.
+            if log.is_orders_matched() {
+                if let Ok(raws) = log.raw_orders_matched() {
+                    let cache = self.cache.read().await;
+                    for (_, maker, pos_id, side, ..) in raws {
+                        if side == Side::Sell
+                            && cache.targets.contains(&maker)
+                            && let Some(m_id) = cache.tokens.get(&pos_id)
+                            && let Some(dir) =
+                                cache.markets.get(m_id).and_then(|m| m.tokens.get(&pos_id))
+                        {
+                            self.engine
+                                .notify_target_sell_seen(m_id, &maker, *dir, place, seen);
+                        }
+                    }
+                }
+            } else if let (Ok(owner), Ok((token, Side::Sell))) = (log.owner(), log.asset()) {
+                let cache = self.cache.read().await;
+                if cache.targets.contains(&owner)
+                    && let Some(m_id) = cache.tokens.get(&token)
+                    && let Some(dir) = cache.markets.get(m_id).and_then(|m| m.tokens.get(&token))
+                {
+                    self.engine
+                        .notify_target_sell_seen(m_id, &owner, *dir, place, seen);
+                }
+            }
+            if !open {
+                if held.len() >= MAX_INBOX_BACKLOG {
+                    return Err(ws_fault(anyhow::anyhow!("WS 积压消息过多，主动重连")));
+                }
+                held.push_back((message, seen));
                 continue;
             }
             // Contiguous fragments of one legacy sell (`same_sale` within `sell_batch_ms`) or one
@@ -1779,33 +2025,6 @@ impl Network {
             } else {
                 0
             };
-            // BUG 06: Immediately notify `Engine` BEFORE `sell_batch_ms` aggregation or header
-            // await so no queued `PendingWait` BUY for this wallet/dir can fill during the batch delay.
-            if log.is_orders_matched() {
-                if let Ok(raws) = log.raw_orders_matched() {
-                    let cache = self.cache.read().await;
-                    for (_, maker, pos_id, side, ..) in raws {
-                        if side == Side::Sell
-                            && cache.targets.contains(&maker)
-                            && let Some(m_id) = cache.tokens.get(&pos_id)
-                            && let Some(dir) =
-                                cache.markets.get(m_id).and_then(|m| m.tokens.get(&pos_id))
-                        {
-                            self.engine
-                                .notify_target_sell_seen(m_id, &maker, *dir, seen);
-                        }
-                    }
-                }
-            } else if let (Ok(owner), Ok((token, Side::Sell))) = (log.owner(), log.asset()) {
-                let cache = self.cache.read().await;
-                if cache.targets.contains(&owner)
-                    && let Some(m_id) = cache.tokens.get(&token)
-                    && let Some(dir) = cache.markets.get(m_id).and_then(|m| m.tokens.get(&token))
-                {
-                    self.engine
-                        .notify_target_sell_seen(m_id, &owner, *dir, seen);
-                }
-            }
             let flush = burst.first().is_some_and(|(first, arrival)| {
                 let same_group = if sale {
                     log.same_sale(first)
@@ -1843,7 +2062,7 @@ impl Network {
                                 node,
                                 n,
                                 hash: hash.as_deref(),
-                                seen,
+                                since: seen.max(released),
                                 heads_sub: &heads_sub,
                             };
                             self.header_for(wait, &mut inbox, &mut heads).await
@@ -1901,12 +2120,12 @@ impl Network {
         let https = self.ws_hub.announced_singleflight(&self.http, wait.n);
         tokio::pin!(https);
         let budget = ANNOUNCED_RETRY_MS.iter().sum::<u64>() as i64;
-        let left = (wait.seen + budget - now()).max(0) as u64;
+        let left = (wait.since + budget - now()).max(0) as u64;
         let give_up = tokio::time::Instant::now() + Duration::from_millis(left);
         // Unconditional absolute ceiling so a stalled HTTPS RPC node can never block WS
         // ingestion past signal expiry (R16/NET-04).
         let hard_limit = self.cfg.expiry.clamp(budget, 5_000);
-        let hard_left = (wait.seen + hard_limit - now()).max(0) as u64;
+        let hard_left = (wait.since + hard_limit - now()).max(0) as u64;
         let hard_give_up = tokio::time::Instant::now() + Duration::from_millis(hard_left);
         let mut failed = None;
         loop {

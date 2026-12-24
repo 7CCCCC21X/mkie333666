@@ -10,7 +10,7 @@ use crate::{
     config::{Config, Watchlist, read_json},
     db,
     engine::{Engine, Observation, PendingExit},
-    orders::{Intent, Portfolio},
+    orders::{Intent, Portfolio, Room},
     protocol::Market,
     risk::Risk,
     units::{Amount, CLOCK_SKEW_MS, ONE, ZERO, address, now},
@@ -315,17 +315,18 @@ impl Exchange {
         let risk = Risk::load(c, cfg)?;
         let portfolio = Portfolio::load(c, cfg, ob.now)?;
         if plan.buy {
+            let rules = crate::risk::wallet_rules(c)?;
+            let rule = rules.get(&i.leader);
+            let place = (i.market.as_str(), i.leader.as_str());
+            let room = Room::load(c, &risk, rule, &portfolio, place, None, ob.now)?;
             if i.shrunk && risk.dynamic_shrink {
                 let min_fill = risk.effective_min_fill_ratio();
-                let rules_now = crate::risk::wallet_rules(c)?;
-                let (pending_total, _, _) = crate::orders::pending_buy_exposure_all(c)?;
-                let free_cash = portfolio.cash.saturating_sub(pending_total);
                 let (mut orig_budget, share_cap, _) = risk.budget_for_wallet(
                     i.target_cash.unwrap_or(ob.fill.cash),
                     i.target_qty,
                     i.limit,
-                    free_cash,
-                    rules_now.get(&i.leader),
+                    room.free_cash(),
+                    rule,
                 )?;
                 if i.is_add && risk.add_max_order > ZERO {
                     orig_budget = orig_budget.min(risk.add_max_order);
@@ -352,77 +353,15 @@ impl Exchange {
                 ZERO
             };
             let required_cash = plan.maker.plus(max_fee)?;
+            // Every limit with that hold, so that the fee cannot take it over one (A09/R07).
             if state.cash < required_cash
                 || state.allowance < required_cash
                 || !state.can_sell
-                || portfolio
-                    .check_open_with_fee(c, &risk, &i.market, i.requested, max_fee)?
+                || room
+                    .refuses(plan.maker.max(i.requested), max_fee)?
                     .is_some()
             {
                 return Ok(false);
-            }
-            // Enforce per-wallet max_market, max_open_cost, and daily_loss caps with the exact
-            // same `max_fee` hold so Predict v2 fee reserves can never push exposure over cap (A09/R07).
-            let rules = crate::risk::wallet_rules(c)?;
-            if let Some(rule) = rules.get(&i.leader) {
-                let mut cached_pending_w: Option<Amount> = None;
-                let mut get_pending_w = || -> Result<Amount> {
-                    if let Some(v) = cached_pending_w {
-                        return Ok(v);
-                    }
-                    let (_, _, pending_by_wallet) = crate::orders::pending_buy_exposure_all(c)?;
-                    let v = pending_by_wallet.get(&i.leader).copied().unwrap_or(ZERO);
-                    cached_pending_w = Some(v);
-                    Ok(v)
-                };
-                let reserved_cost = required_cash.max(i.requested.plus(max_fee)?);
-                if let Some(cap) = rule.max_market {
-                    let spent = portfolio
-                        .position_for(c, &i.market, &i.leader)?
-                        .map_or(ZERO, |(_, p)| p.spent);
-                    let pending_mw = crate::orders::pending_buy_exposure_for_market_wallet(
-                        c, &i.market, &i.leader,
-                    )?;
-                    if spent.plus(pending_mw)?.plus(reserved_cost)? > cap {
-                        return Ok(false);
-                    }
-                }
-                if let Some(cap) = rule.max_open_cost {
-                    let open_basis = portfolio
-                        .positions
-                        .values()
-                        .filter(|p| p.qty >= crate::protocol::MIN_SHARES && p.leader == i.leader)
-                        .try_fold(ZERO, |acc, p| acc.plus(p.basis))?;
-                    let pending_w = get_pending_w()?;
-                    if open_basis.plus(pending_w)?.plus(reserved_cost)? > cap {
-                        return Ok(false);
-                    }
-                }
-                if let Some(cap) = rule.daily_loss {
-                    let streaks = crate::risk::StreakState::load(c, ob.now)?;
-                    let today_loss = streaks
-                        .wallet_daily_loss
-                        .get(&i.leader)
-                        .copied()
-                        .unwrap_or(ZERO);
-                    let pending_w = get_pending_w()?;
-                    let today_day = crate::units::beijing_day(ob.now);
-                    let wallet_open_risk = portfolio
-                        .positions
-                        .iter()
-                        .filter(|(_, p)| {
-                            p.qty >= crate::protocol::MIN_SHARES && p.leader == i.leader
-                        })
-                        .try_fold(ZERO, |acc, (pk, p)| {
-                            acc.plus(crate::orders::wallet_open_risk_for_day(
-                                c, pk, p, today_day,
-                            )?)
-                        })?
-                        .plus(pending_w)?;
-                    if today_loss.plus(wallet_open_risk)?.plus(reserved_cost)? > cap {
-                        return Ok(false);
-                    }
-                }
             }
             i.fee_hold = max_fee;
             i.pre_buy_shares = if i.dir == crate::protocol::Direction::U {

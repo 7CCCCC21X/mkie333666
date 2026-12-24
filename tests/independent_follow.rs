@@ -1107,6 +1107,268 @@ fn settlement_global_streak_is_order_independent_across_wallets() -> Result<()> 
     Ok(())
 }
 
+/// A market is one round, whoever trades in it and whenever: once a first wallet is out, a
+/// second one can still come and turn the result of the market around.
+#[test]
+fn a_market_counts_once_by_all_that_was_made_in_it() -> Result<()> {
+    let cfg = Config::load("config.json")?;
+    let w = Watchlist::load("watchlist.json")?;
+    let e = Engine::new(&cfg, &w);
+    let (early, late) = (&w.accounts[0].address, &w.accounts[1].address);
+    // How the first wallet leaves the market before its end, what the second one makes of it
+    // later on, and the rounds that are counted meanwhile. Two were lost before.
+    // The limit is three. A market that was lost before stays one loss, and does not pause
+    // opening again after a person has let it go on.
+    for (first, then, second, streak, paused) in [
+        ("0.6", &[][..], "lost", 3, true),
+        ("0.6", &[], "won", 0, false),
+        ("0.6", &[], "stays out", 0, false),
+        ("0.4", &[], "lost", 3, false),
+        ("0.4", &[], "won", 0, false),
+        ("0.4", &[], "stays out", 3, false),
+        ("0.6", &["lost"], "lost", 4, true),
+        ("0.6", &["lost"], "won", 1, false),
+        ("0.6", &["won"], "lost", 0, false),
+        ("0.6", &["lost", "won", "lost"], "lost", 1, false),
+        ("0.4", &["lost"], "won", 1, false),
+        ("0.4", &["won"], "won", 0, false),
+    ] {
+        let case = format!("{first} {then:?} {second}");
+        let mut c = db::memory()?;
+        db::put(&c, "capital", &a("500"))?;
+        save_risk(
+            &c,
+            &cfg,
+            &Risk {
+                copy_mode: CopyMode::Independent,
+                capital: a("500"),
+                fixed: a("10"),
+                ratio: ZERO,
+                max_order: a("50"),
+                max_market: a("200"),
+                max_markets: 5,
+                loss: a("500"),
+                max_loss_streak: 3,
+                instant_follow: true,
+                ..Risk::of(&cfg)
+            },
+        )?;
+        let mut seq = 0;
+        let mut trade = |c: &mut Connection, m: &Market, who: &str, side: Side, price: &str| {
+            seq += 1;
+            let time = m.start + 30_000 + seq as i64 * 1_000;
+            let b = book_up(time, &[("0.5", "5000")], &[(price, "5000")]);
+            let cash = a("1000").cost(a(price))?.to_string();
+            let f = mk_fill(m, who, seq, Direction::U, side, &cash, price, time);
+            ingest(c, &e, m, &b, &f, time)
+        };
+        let settle = |c: &mut Connection, m: &Market, won: bool| {
+            let side = if won { Direction::U } else { Direction::D };
+            db::write(c, |c| orders::settle(c, &cfg, m, side, m.end + 1_000))
+        };
+        let resume = |c: &mut Connection| db::write(c, |c| db::control(c, db::Control::Resume));
+        for id in ["5410001", "5410002"] {
+            let m = market_zero_fee(id)?;
+            assert_eq!(trade(&mut c, &m, early, Side::Buy, "0.5")?, "BUY", "{case}");
+            settle(&mut c, &m, false)?;
+        }
+        let streak_now = |c: &Connection| anyhow::Ok(risk::StreakState::load(c, 0)?.global_losses);
+        assert_eq!(streak_now(&c)?, 2, "{case}");
+
+        let m = market_zero_fee("5410010")?;
+        assert_eq!(trade(&mut c, &m, early, Side::Buy, "0.5")?, "BUY", "{case}");
+        assert_eq!(
+            trade(&mut c, &m, early, Side::Sell, first)?,
+            "SELL",
+            "{case}"
+        );
+        // It counts at once: the limit may have been reached with it.
+        let at_once = if first == "0.4" { 3 } else { 0 };
+        assert_eq!(streak_now(&c)?, at_once, "{case}");
+        assert_eq!(db::flag(&c, "pause")?, at_once == 3, "{case}");
+        // A person has another look and goes on.
+        resume(&mut c)?;
+        if second != "stays out" {
+            assert_eq!(trade(&mut c, &m, late, Side::Buy, "0.5")?, "BUY", "{case}");
+        }
+        for (i, how) in then.iter().enumerate() {
+            let m = market_zero_fee(&format!("541002{i}"))?;
+            assert_eq!(trade(&mut c, &m, early, Side::Buy, "0.5")?, "BUY", "{case}");
+            settle(&mut c, &m, *how == "won")?;
+            resume(&mut c)?;
+        }
+        settle(&mut c, &m, second == "won")?;
+        assert_eq!(streak_now(&c)?, streak, "{case}");
+        assert_eq!(db::flag(&c, "pause")?, paused, "{case}");
+    }
+    Ok(())
+}
+
+/// A streak is counted to its end however long it gets, and goes on from the number that an
+/// older version has left, which kept nothing else.
+#[test]
+fn a_long_streak_is_counted_to_its_end() -> Result<()> {
+    let cfg = Config::load("config.json")?;
+    let c = db::memory()?;
+    let mut left = risk::StreakState::load(&c, 0)?;
+    left.global_losses = 3;
+    left.save(&c)?;
+    let ends = |n: u32, counted: bool, won: bool| {
+        let (market, credit) = (n.to_string(), if won { a("10") } else { ZERO });
+        risk::record_global_round_result(&c, &cfg, (&market, counted), a("5"), credit, 0)?;
+        anyhow::Ok(risk::StreakState::load(&c, 0)?.global_losses)
+    };
+    for n in 4..=200 {
+        assert_eq!(ends(n, false, false)?, n);
+    }
+    // One of the latest turns around, and back again. One that long ago changes nothing.
+    assert_eq!(ends(190, true, true)?, 10);
+    assert_eq!(ends(20, true, true)?, 10);
+    assert_eq!(ends(190, true, false)?, 200);
+    assert_eq!(ends(201, false, true)?, 0);
+    Ok(())
+}
+
+/// Until its result is known an open buy takes up all that it can still cost, its fee
+/// included: of the limits for all wallets, and of those of the wallet that it follows.
+#[test]
+fn an_open_buy_takes_up_what_it_can_still_cost() -> Result<()> {
+    let cfg = Config::load("config.json")?;
+    let w = Watchlist::load("watchlist.json")?;
+    let (who, other) = (&w.accounts[0].address, &w.accounts[1].address);
+    let here = "5410060";
+    for (market, leader) in [
+        (here, who),
+        (here, other),
+        ("5410061", who),
+        ("5410061", other),
+    ] {
+        let (same_market, same_wallet) = (market == here, leader == who);
+        let c = db::memory()?;
+        let m = market_zero_fee(market)?;
+        let t = m.start + 30_000;
+        let b = book_up(t, &[("0.5", "5000")], &[("0.5", "5000")]);
+        let f = mk_fill(&m, leader, 1, Direction::U, Side::Buy, "500", "0.5", t);
+        let q = orders::quote(&m, &b, Direction::U, Side::Buy, a("10"), a("0.5"))?;
+        let mut i = orders::Intent::plan(&f, 1, a("10"), a("0.5"), a("0.5"), q);
+        // 10 U and 0.5 U at most in fees. 4 U and 0.2 U of that are spent, 6.3 U can follow.
+        (i.fee_in_cash, i.fee_hold) = (true, a("0.5"));
+        i.filled = orders::Receipt {
+            cash: a("4"),
+            qty: a("8"),
+            fee_asset: a("0.2"),
+        };
+        assert!(i.reserve(&c)?);
+        type Set = fn(&mut Risk, &mut WalletRule, Amount);
+        let limits: [(&str, Set, bool); 6] = [
+            ("单场累计已满", |r, _, x| r.max_market = x, same_market),
+            ("当日亏损额度不足", |r, _, x| r.loss = x, true),
+            ("累计亏损额度不足", |r, _, x| r.total_loss = x, true),
+            (
+                orders::WALLET_MARKET_FULL,
+                |_, w, x| w.max_market = Some(x),
+                same_market && same_wallet,
+            ),
+            (
+                orders::WALLET_OPEN_FULL,
+                |_, w, x| w.max_open_cost = Some(x),
+                same_wallet,
+            ),
+            (
+                orders::WALLET_DAY_LOST,
+                |_, w, x| w.daily_loss = Some(x),
+                same_wallet,
+            ),
+        ];
+        db::put(
+            &c,
+            "total_loss",
+            &serde_json::json!({"since": 1, "net_wei": 0}),
+        )?;
+        let portfolio = orders::Portfolio::load(&c, &cfg, t)?;
+        for (reason, set, counts) in limits {
+            // For another buy of 5 U in `here`.
+            let needs = a(if counts { "11.3" } else { "5" });
+            for (cap, goes) in [(needs, true), (Amount(needs.0 - 1), false)] {
+                let mut risk = Risk {
+                    max_order: a("50"),
+                    max_market: a("200"),
+                    max_markets: 5,
+                    loss: a("500"),
+                    ..Risk::of(&cfg)
+                };
+                let mut rule = WalletRule::default();
+                set(&mut risk, &mut rule, cap);
+                let place = (here, who.as_str());
+                let room = orders::Room::load(&c, &risk, Some(&rule), &portfolio, place, None, t)?;
+                assert_eq!(room.free_cash(), portfolio.cash.minus(a("6.3"))?);
+                let refused = room.refuses(a("5"), ZERO)?.map(|(why, _)| why);
+                let want = (!goes).then_some(reason);
+                assert_eq!(refused, want, "{market} {leader} {reason} {cap}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What was spent in a market includes the positions that are closed and put aside. One of
+/// them that cannot be read must not make room for another buy.
+#[test]
+fn a_closed_position_that_cannot_be_read_leaves_no_room() -> Result<()> {
+    let cfg = Config::load("config.json")?;
+    let w = Watchlist::load("watchlist.json")?;
+    let e = Engine::new(&cfg, &w);
+    let (gone, wallet) = (&w.accounts[0].address, &w.accounts[1].address);
+    let m = market_zero_fee("5410050")?;
+    let t = m.start + 30_000;
+    let b = book_up(t, &[("0.5", "5000")], &[("0.5", "5000")]);
+    let f = mk_fill(&m, wallet, 1, Direction::U, Side::Buy, "500", "0.5", t);
+    for (mode, spent, damaged, reason) in [
+        (CopyMode::Independent, "5", false, "BUY"),
+        (CopyMode::Independent, "95", false, "单场累计已满"),
+        (CopyMode::Independent, "95", true, "资金或风控限额"),
+        (CopyMode::Independent, "5", true, "资金或风控限额"),
+        (CopyMode::SingleLeader, "5", false, "集群去重或反手次数已满"),
+        (CopyMode::SingleLeader, "5", true, "资金或风控限额"),
+    ] {
+        let case = format!("{mode:?} {spent} {damaged}");
+        let mut c = db::memory()?;
+        db::put(&c, "capital", &a("500"))?;
+        save_risk(
+            &c,
+            &cfg,
+            &Risk {
+                copy_mode: mode,
+                capital: a("500"),
+                fixed: a("10"),
+                ratio: ZERO,
+                max_order: a("50"),
+                max_market: a("100"),
+                loss: a("500"),
+                instant_follow: true,
+                ..Risk::of(&cfg)
+            },
+        )?;
+        let mut closed = serde_json::json!({
+            "leader": gone, "dir": "U", "qty": "0", "basis": "0", "spent": spent,
+            "opens": 1, "sold": true, "seq": 1,
+        });
+        if damaged {
+            closed.as_object_mut().expect("a row").remove("seq");
+        }
+        db::put(&c, &format!("closed_pos:{}#{gone}", m.id), &closed)?;
+        assert_eq!(ingest(&mut c, &e, &m, &b, &f, t)?, reason, "{case}");
+        let note: Option<String> =
+            c.query_row("SELECT max(detail) FROM decision_notes", [], |r| r.get(0))?;
+        assert_eq!(
+            note.is_some_and(|n| n.contains("读不出")),
+            damaged,
+            "{case}"
+        );
+    }
+    Ok(())
+}
+
 /// 9. P1 audit regression: `db::prune` extracts bare market IDs from composite `"{market}#{leader}"`
 ///    open position keys so orderbook snapshots of open independent markets are never pruned.
 #[test]

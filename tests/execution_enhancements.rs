@@ -1587,7 +1587,7 @@ fn legacy_risk_json_backward_compat_and_new_fields_validation() -> Result<()> {
     let changes = r.changes(&next);
     let joined = changes.join("\n");
     assert!(
-        joined.contains("目标买入份额 × 0.1")
+        joined.contains("目标买入份额 × 10%")
             && joined.contains("单笔余额占比上限：关闭 → 不超过可用余额 10%")
             && joined.contains("相对追价上限：关闭（仅用固定追价） → 不超过目标均价 +20%")
             && joined.contains("盘口不足动态缩单：关闭（必须全额凑齐） → 开启（最低凑齐 90%）")

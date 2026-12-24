@@ -368,6 +368,8 @@ async fn serve(
         }
         Ok(signals)
     })?;
+    // Before anything trades.
+    db::take_stops(&mut c, path, None, now())?;
     println!(
         "{label} | {feed} | {} 钱包 | 跟单 {signals} 个账号 | Telegram {} | 版本 {}",
         w.seeds().len(),
@@ -413,6 +415,25 @@ fn settings(config: &Path, watchlist: &Path, live: bool) -> Result<Settings> {
     Ok((cfg, w, None))
 }
 const LIVE_DATABASE: &str = "predict-rust-live.sqlite";
+/// Opens the ledger for one command, with the lock that keeps a compaction from replacing
+/// the file meanwhile. A compaction does not turn a `stop` away: that is kept beside the
+/// ledger, so that it holds even if this is closed, and goes in as soon as it can.
+fn ledger(path: &Path, stop: Option<Control>) -> Result<(fs::File, rusqlite::Connection)> {
+    let lock = match (db::lock_shared(path), stop) {
+        (Err(_), Some(stop)) => {
+            db::leave_stop(path, stop)?;
+            eprintln!(
+                "正在压缩数据库。{}已经记下，压缩完成后写入账本，请稍候。现在关掉窗口也不会丢。",
+                stop.title()
+            );
+            db::wait_shared(path)?
+        }
+        (lock, _) => lock?,
+    };
+    let mut c = db::open(path)?;
+    db::take_stops(&mut c, path, stop, now())?;
+    Ok((lock, c))
+}
 /// Live pause, emergency stop and the health check act on the live ledger alone. A risk
 /// file, allowlist or confirmation that no longer loads must not keep the local kill
 /// switch or the container health check from working while the resident process trades
@@ -426,12 +447,13 @@ fn live_control(dir: &Path, command: &Command, settings: Result<Settings>) -> Re
         ensure!(db::running(&c, now())?, "运行心跳失效");
         return Ok(());
     }
-    let mut c = db::open(&path)?;
-    ensure!(db::flag(&c, "live")?, "账本模式不符");
-    let (action, title) = match command {
-        Command::Pause => (Control::Pause, "暂停新开仓"),
-        _ => (Control::Emergency, "紧急停止"),
+    let action = match command {
+        Command::Pause => Control::Pause,
+        _ => Control::Emergency,
     };
+    let title = action.title();
+    let (_lock, mut c) = ledger(&path, Some(action))?;
+    ensure!(db::flag(&c, "live")?, "账本模式不符");
     db::write(&mut c, |c| {
         db::control(c, action)?;
         let time = now();
@@ -466,7 +488,7 @@ fn live_control(dir: &Path, command: &Command, settings: Result<Settings>) -> Re
 /// the kill switch, this needs the ledger alone.
 fn recover(path: &Path, live: bool, confirmed: bool) -> Result<()> {
     ensure!(path.is_file(), "还没有账本");
-    let mut c = db::open(path)?;
+    let (_lock, mut c) = ledger(path, None)?;
     ensure!(db::flag(&c, "live")? == live, "账本模式不符");
     println!(
         "{}",
@@ -504,7 +526,9 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|| PathBuf::from("data"));
     if let Command::Compact { keep_books_hours } = command {
         let path = dir.join(if live { LIVE_DATABASE } else { db::DATABASE });
-        return print(db::compact_without_books(&path, keep_books_hours, now())?);
+        // Another command may just be running. It is done in a moment.
+        let wait = Duration::from_secs(15);
+        return print(db::compact(&path, keep_books_hours, now(), wait)?);
     }
     if let Command::Recover { confirm } = &command {
         let path = dir.join(if live { LIVE_DATABASE } else { db::DATABASE });
@@ -704,11 +728,38 @@ async fn main() -> Result<()> {
     if live {
         ensure!(path.is_file(), "未初始化实盘账本");
     }
-    let mut c = db::open(&path)?;
+    let action = match command {
+        Command::Pause => Some(Control::Pause),
+        Command::Emergency => Some(Control::Emergency),
+        Command::Resume => Some(Control::Resume),
+        _ => None,
+    };
+    let stop = action.filter(|a| *a != Control::Resume);
+    // The web console keeps this lock for as long as it runs (A14).
+    let (_lock, mut c) = ledger(&path, stop)?;
     ensure!(
         db::flag(&c, "live")? == live && db::get::<String>(&c, "executor")? == executor,
         "账本模式或执行钱包不符"
     );
+    if let Some(action) = action {
+        db::write(&mut c, |c| {
+            db::control(c, action)?;
+            let time = now();
+            db::emit(
+                c,
+                &format!("control:{action:?}:{time}"),
+                action.title(),
+                time,
+                &format!(
+                    "{}{}",
+                    Portfolio::load(c, &cfg, time)?.summary(),
+                    risk::TotalLoss::below(c)
+                ),
+            )?;
+            Ok(())
+        })?;
+        return print(status(&c, &cfg, &w)?);
+    }
     match command {
         Command::Watch => {
             let g = Graph::load(&c, &w)?;
@@ -729,35 +780,6 @@ async fn main() -> Result<()> {
             print(json!(rows))
         }
         Command::Health | Command::Recover { .. } => unreachable!(),
-        Command::Pause | Command::Emergency | Command::Resume => {
-            let action = match command {
-                Command::Pause => Control::Pause,
-                Command::Emergency => Control::Emergency,
-                _ => Control::Resume,
-            };
-            db::write(&mut c, |c| {
-                db::control(c, action)?;
-                let time = now();
-                let status = match action {
-                    Control::Pause => "暂停新开仓",
-                    Control::Emergency => "紧急停止",
-                    Control::Resume => "本地恢复",
-                };
-                db::emit(
-                    c,
-                    &format!("control:{action:?}:{time}"),
-                    status,
-                    time,
-                    &format!(
-                        "{}{}",
-                        Portfolio::load(c, &cfg, time)?.summary(),
-                        risk::TotalLoss::below(c)
-                    ),
-                )?;
-                Ok(())
-            })?;
-            print(status(&c, &cfg, &w)?)
-        }
         Command::Status => print(status(&c, &cfg, &w)?),
         Command::Report
         | Command::Decisions
@@ -795,9 +817,6 @@ async fn main() -> Result<()> {
                 println!("{token}");
                 return Ok(());
             }
-            // A14: Hold shared flock for the full web-console lifetime so `compact` cannot swap
-            // the underlying SQLite inode while web readers/writers still hold open handles.
-            let _web_lock = db::lock_shared(&path)?;
             let hosts = web::extra_hosts(&env::var("WEB_HOSTS").unwrap_or_default())?;
             let app = web::App::new(&path, cfg, w, live, &token, bind, hosts)?;
             drop(c);

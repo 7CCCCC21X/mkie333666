@@ -34,7 +34,8 @@ pub const SUGGESTED_DEFAULT_RATIO: Amount = Amount(5 * ONE.0 / 100);
 /// Default missed-fill catch-up max age (30 seconds) when `catchup_enabled` is turned on.
 pub const DEFAULT_CATCHUP_MAX_AGE_MS: u32 = 30_000;
 /// Maximum age (15 seconds) for auto-syncing target buys blocked solely by our own in-flight
-/// confirmation lock (`"同市场有在途订单"` / `"有未完成订单"`).
+/// confirmation lock (`"同市场有在途订单"` / `"有未完成订单"`). A shorter `catchup_max_age_ms`
+/// holds for them as well; a longer one is for catching up with the next buy only.
 pub const IN_FLIGHT_GAP_MAX_AGE_MS: u32 = 15_000;
 /// Hard upper bound for `catchup_max_age_ms` (5 minutes).
 pub const MAX_CATCHUP_AGE_MS: u32 = 300_000;
@@ -49,6 +50,44 @@ pub const MAX_DEVIATION_ALERT_BPS: u32 = 10_000;
 /// exchange/BSC confirmation (not due to price/risk/book rejection).
 pub fn is_in_flight_gap_reason(reason: &str) -> bool {
     matches!(reason, "同市场有在途订单" | "有未完成订单")
+}
+
+/// What a buy of the trader was like when it came, so that the entry rules can be asked again
+/// before it is made up for: they may have changed since.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BuySignal {
+    /// The trader's average price, which the chase is added to.
+    pub vwap: Amount,
+    /// What the trader had bought for within `window_ms`, this buy included.
+    pub cash: Amount,
+    /// 0 for a buy that was followed as it came (instant follow).
+    pub window_ms: i64,
+    /// Wallets that agreed on the side, this one included.
+    pub votes: usize,
+    /// Some of it was bought with resting orders.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub passive: bool,
+}
+impl BuySignal {
+    /// Whether the entry rules in force would let this buy through. `leads`: we hold this side
+    /// with the wallet, so that nobody else has to agree.
+    fn passes(&self, risk: &Risk, cfg: &Config, leads: bool) -> bool {
+        (!self.passive || risk.follow_maker_buys)
+            && (risk.instant_follow
+                || (self.cash >= risk.effective_trigger(cfg)
+                    && self.window_ms <= risk.effective_window_ms(cfg)))
+            && (leads || self.votes >= risk.effective_confirmations(cfg))
+    }
+    /// Whether one note can stand for both buys.
+    fn like(&self, other: &Self) -> bool {
+        self.votes == other.votes && self.passive == other.passive
+    }
+    /// Makes this the note for both buys. It says what holds for each of them.
+    fn merge(&mut self, other: &Self) {
+        self.vwap = self.vwap.min(other.vwap);
+        self.cash = self.cash.min(other.cash);
+        self.window_ms = self.window_ms.max(other.window_ms);
+    }
 }
 
 /// One structured missed-fill catch-up lot recorded when a qualified target BUY could not be
@@ -68,6 +107,33 @@ pub struct GapLot {
     pub reason: String,
     #[serde(default)]
     pub target_qty_at_miss: Amount,
+    /// None in lots of older versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<BuySignal>,
+}
+impl GapLot {
+    /// Whether this buy may still be made up for under the rules in force. Older versions noted
+    /// a buy that an open order held up before they had asked the entry rules at all.
+    pub fn allowed(&self, risk: &Risk, cfg: &Config, leads: bool) -> bool {
+        match &self.signal {
+            Some(signal) => signal.passes(risk, cfg, leads),
+            None => !is_in_flight_gap_reason(&self.reason),
+        }
+    }
+    /// The most to pay for it: what it could cost when it came, or less when the chase has
+    /// been made smaller since.
+    pub fn price_cap(
+        &self,
+        risk: &Risk,
+        cfg: &Config,
+        rule: Option<&WalletRule>,
+    ) -> Result<Amount> {
+        let Some(signal) = &self.signal else {
+            return Ok(self.max_price);
+        };
+        let chase = risk.effective_chase_for_rule(cfg, signal.vwap, rule)?;
+        Ok(self.max_price.min(signal.vwap.plus(chase)?))
+    }
 }
 
 /// Opt-in small-fill accumulator (`small_fill_accumulate`, default OFF) that collects consecutive
@@ -269,6 +335,7 @@ impl NetTrackState {
             existing.remaining_shares = lot.remaining_shares;
             existing.max_price = existing.max_price.min(lot.max_price);
             existing.reason = lot.reason;
+            existing.signal = lot.signal;
             return;
         }
         if is_in_flight_gap_reason(&lot.reason) {
@@ -279,8 +346,15 @@ impl NetTrackState {
                     && g.max_price == lot.max_price
                     && lot.created_ms.saturating_sub(g.created_ms) <= 5_000
                     && !drained.iter().any(|id| id == &g.source_fill_id)
+                    && match (&g.signal, &lot.signal) {
+                        (Some(a), Some(b)) => a.like(b),
+                        (a, b) => a.is_none() && b.is_none(),
+                    }
             }) && let Ok(sum) = existing.remaining_shares.plus(lot.remaining_shares)
             {
+                if let (Some(a), Some(b)) = (&mut existing.signal, &lot.signal) {
+                    a.merge(b);
+                }
                 existing.remaining_shares = sum;
                 existing.source_fill_id = lot.source_fill_id;
                 existing.target_qty_at_miss =
@@ -650,6 +724,14 @@ pub fn effective_catchup(risk: &Risk, rule: Option<&WalletRule>) -> bool {
         return false;
     }
     rule.and_then(|r| r.catchup_enabled).unwrap_or(true)
+}
+
+/// Whether buys that an open order of ours holds up are made up for once it is through, without
+/// waiting for the next buy.
+pub fn refills_alone(risk: &Risk, rule: Option<&WalletRule>) -> bool {
+    risk.net_continuous_add
+        && risk.auto_sync_in_flight
+        && rule.and_then(|r| r.catchup_enabled) != Some(false)
 }
 
 /// Effective `small_fill_accumulate` flag for a wallet (global `small_fill_accumulate == false` is a hard kill switch).

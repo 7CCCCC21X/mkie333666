@@ -606,6 +606,14 @@ fn limits(c: &Connection, cfg: &Config) -> Result<Value> {
         );
         map.insert("catchup_max_order".into(), json!(risk.catchup_max_order));
         map.insert("net_continuous_add".into(), json!(risk.net_continuous_add));
+        let adds = match risk.add_limit(None) {
+            risk::AddLimit::Disabled => "off",
+            risk::AddLimit::Max(_) => "limited",
+            risk::AddLimit::Unlimited => "unlimited",
+        };
+        map.insert("adds".into(), json!(adds));
+        let note = risk.unlimited_note(&risk::wallet_rules(c)?);
+        map.insert("adds_note".into(), json!(note));
         map.insert(
             "small_fill_accumulate".into(),
             json!(risk.small_fill_accumulate),
@@ -1121,9 +1129,7 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
                 .and_then(|r| r.allow_reversal)
                 .unwrap_or(cfg.reversals > 0);
             let eff_max_adds = risk.effective_max_adds_for(rule);
-            let net_mode_active =
-                crate::net_pos::is_net_position_mode(&risk, rule).is_some();
-            let add_limit_text = match risk.effective_add_limit(net_mode_active, rule) {
+            let add_limit_text = match risk.add_limit(rule) {
                 risk::AddLimit::Disabled => "禁加仓".to_owned(),
                 risk::AddLimit::Max(n) => format!("最多加仓 {n} 次"),
                 risk::AddLimit::Unlimited => "连续加仓（不限次，受单场/单笔/余额上限约束）".to_owned(),

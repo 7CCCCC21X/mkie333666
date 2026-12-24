@@ -370,6 +370,24 @@ struct WalletRuleChange {
     rule: Option<risk::WalletRule>,
     #[serde(default)]
     revision: Option<String>,
+    #[serde(default)]
+    global_risk_revision: Option<String>,
+}
+
+/// What a change to one wallet's settings was decided on: the rules of single wallets, and the
+/// limits that apply wherever a wallet has none. A page that leaves one out is too old.
+fn decided_on(rules: Option<&str>, limits: Option<&str>) -> std::result::Result<String, Reply> {
+    let [rules, limits] = [rules, limits].map(|r| r.unwrap_or("").trim());
+    if rules.contains(':') {
+        return Ok(rules.to_owned());
+    }
+    if rules.is_empty() || limits.is_empty() {
+        return Err(error(
+            StatusCode::CONFLICT,
+            "缺少风控版本号，页面可能来自旧版本，请刷新页面后再保存",
+        ));
+    }
+    Ok(format!("{rules}:{limits}"))
 }
 
 /// Previews (`check: true`) or saves (`check: false`) a ratio-only change for one watched wallet,
@@ -1191,6 +1209,13 @@ impl App {
         let Ok(wallet) = crate::units::address(&change.wallet) else {
             return Ok(error(StatusCode::BAD_REQUEST, "钱包地址格式错误"));
         };
+        let revision = match decided_on(
+            change.revision.as_deref(),
+            change.global_risk_revision.as_deref(),
+        ) {
+            Ok(revision) => revision,
+            Err(reply) => return Ok(reply),
+        };
         let app = self.clone();
         let saved = tokio::task::spawn_blocking(move || {
             {
@@ -1201,7 +1226,7 @@ impl App {
                     &app.cfg,
                     &wallet,
                     change.rule,
-                    change.revision.as_deref().unwrap_or(""),
+                    &revision,
                     now(),
                 )?;
                 tx.commit()?;
@@ -1268,17 +1293,12 @@ impl App {
                 },
             };
         }
-        let expected_rev = match (
-            change.revision.as_deref().map(str::trim),
-            change.global_risk_revision.as_deref().map(str::trim),
+        let expected_rev = match decided_on(
+            change.revision.as_deref(),
+            change.global_risk_revision.as_deref(),
         ) {
-            (Some(rev), Some(g_rev))
-                if !rev.is_empty() && !g_rev.is_empty() && !rev.contains(':') =>
-            {
-                format!("{rev}:{g_rev}")
-            }
-            (Some(rev), _) => rev.to_owned(),
-            (None, _) => String::new(),
+            Ok(revision) => revision,
+            Err(reply) => return Ok(reply),
         };
         let saved = tokio::task::spawn_blocking(move || {
             let (summary, preview) = {
@@ -1769,11 +1789,7 @@ impl App {
                 }
                 db::control(c, action)?;
                 let time = now();
-                let kind = match action {
-                    Control::Pause => "暂停新开仓",
-                    Control::Emergency => "紧急停止",
-                    Control::Resume => "本地恢复",
-                };
+                let kind = action.title();
                 // A stop is recorded whether or not the positions for its alert can be read,
                 // as on the command line. A resume has no business going ahead without them.
                 let summary = match Portfolio::load(c, &self.cfg, time) {

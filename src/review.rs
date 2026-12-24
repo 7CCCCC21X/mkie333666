@@ -1000,12 +1000,18 @@ fn missed_side(
                 meta_parts.push(tp.join(" · "));
             }
         }
+        let held_back = i.held_back();
         if let Some(ref src) = i.cancel_source
             && !src.is_empty()
+            && held_back.is_none()
         {
             meta_parts.push(format!("来源 {src}"));
         }
-        if let Some(ref code) = i.error_code
+        if let Some(why) = held_back {
+            if !reason.contains(why) {
+                meta_parts.push(format!("没有发出：{why}"));
+            }
+        } else if let Some(ref code) = i.error_code
             && !code.is_empty()
         {
             match i.error_message.as_deref().filter(|m| !m.is_empty()) {
@@ -2992,7 +2998,6 @@ pub struct StatsStamp {
     alerts_max_rowid: i64,
     winners_count: i64,
     locks_count: i64,
-    metas_count: i64,
     kv_hash: u64,
 }
 impl StatsStamp {
@@ -3011,11 +3016,11 @@ impl StatsStamp {
         let winners_count = one("SELECT count(*) FROM kv WHERE key>'winner:' AND key<'winner;'")?;
         let locks_count =
             one("SELECT count(*) FROM kv WHERE key>'lock:' AND key<'lock;' AND value='true'")?;
-        let metas_count =
-            one("SELECT count(*) FROM kv WHERE key>'market_meta:' AND key<'market_meta;'")?;
         let mut h = DefaultHasher::new();
         // Use UNION ALL so SQLite executes every branch via PRIMARY KEY seek/range instead of
-        // falling back to a full `SCAN kv` across a multi-gigabyte database.
+        // falling back to a full `SCAN kv` across a multi-gigabyte database. What is kept for
+        // every market or day is not read as a whole: this runs each time the page asks.
+        // `markets_recent` changes with every new market, and the days before do not change.
         let mut q = c.prepare_cached(
             "SELECT key, value FROM (
                 SELECT key, value FROM kv WHERE key IN (
@@ -3023,14 +3028,17 @@ impl StatsStamp {
                     'muted_accounts','deleted_accounts','watch_graph','execution_cash',
                     'cash_dirty','funds_ready','wallet_ready','streak_state','wallet_rules',
                     'unredeemed_pending','unredeemed_ref_cash','live_cash_baseline',
-                    'monitor_tier_cfg','pending_waits'
+                    'monitor_tier_cfg','pending_waits','markets_recent'
                 )
                 UNION ALL
                 SELECT key, value FROM kv WHERE key>='last_bet_' AND key<'last_bet`'
                 UNION ALL
                 SELECT key, value FROM kv WHERE key>'activity_status:' AND key<'activity_status;'
                 UNION ALL
-                SELECT key, value FROM kv WHERE key>'other_day:' AND key<'other_day;'
+                SELECT key, value FROM (
+                    SELECT key, value FROM kv WHERE key>'other_day:' AND key<'other_day;'
+                    ORDER BY key DESC LIMIT 1000
+                )
                 UNION ALL
                 SELECT key, value FROM kv WHERE key>'predict_exists:' AND key<'predict_exists;'
                 UNION ALL
@@ -3055,7 +3063,6 @@ impl StatsStamp {
             alerts_max_rowid,
             winners_count,
             locks_count,
-            metas_count,
             kv_hash: h.finish(),
         })
     }
@@ -3456,7 +3463,8 @@ pub fn wallet_page(
         }
         (_, Some(f)) => format!("每单 {} U（独立）", short(f)),
         _ if risk.ratio > ZERO => {
-            format!("按比例 ×{}（上限 {} U）", risk.ratio, short(eff_max_order))
+            let ratio = crate::risk::format_pct(risk.ratio);
+            format!("按比例 × {ratio}（上限 {} U）", short(eff_max_order))
         }
         _ => format!("每单 {} U（全局）", short(risk.fixed.min(eff_max_order))),
     };

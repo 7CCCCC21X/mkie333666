@@ -4,14 +4,14 @@ use crate::{
     db,
     protocol::{Book, Direction, Fill, MIN_SHARES, Market, Protocol, Side, keccak},
     review,
-    risk::{Risk, TotalLoss},
+    risk::{Risk, TotalLoss, WalletRule},
     units::{Amount, ONE, ZERO, beijing_day, now},
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 
 /// The alert sent when a market the bot traded settles: what the round made.
 pub const REVIEW: &str = "本期复盘";
@@ -557,9 +557,22 @@ struct MarketRoundAcc {
     credit: Amount,
     global_counted: bool,
 }
+impl MarketRoundAcc {
+    /// Counts the market with what has been made in it so far, or puts its result right.
+    fn count(&mut self, c: &Connection, cfg: &Config, market: &str, time: i64) -> Result<()> {
+        let round = (market, self.global_counted);
+        crate::risk::record_global_round_result(c, cfg, round, self.cost, self.credit, time)?;
+        self.global_counted |= self.cost > ZERO;
+        Ok(())
+    }
+}
 
 /// The refusal of the total loss limit. Unlike the daily one it does not end by itself.
 pub const TOTAL_LOSS_SPENT: &str = "累计亏损额度不足";
+/// The refusals of the limits that one wallet has of its own.
+pub const WALLET_MARKET_FULL: &str = "单钱包单场累计已满";
+pub const WALLET_OPEN_FULL: &str = "单钱包最大持仓成本已满";
+pub const WALLET_DAY_LOST: &str = "单钱包日亏损已满";
 
 /// Order-independent daily global PnL tracker (`kv["portfolio_day_pnl"]`) so winning then losing
 /// vs losing then winning inside the same Beijing day produce identical `Portfolio.loss` (B10).
@@ -1025,46 +1038,47 @@ pub fn reconcile_unredeemed_burned(
 /// Aggregated unresolved BUY exposure: `(global_total, by_market, by_wallet)`.
 pub type PendingBuyExposure = (Amount, BTreeMap<String, Amount>, BTreeMap<String, Amount>);
 
+/// The open buys, `except` the one with this hash, each with what it can still cost.
+fn open_buys(c: &Connection, except: Option<&str>) -> Result<Vec<(Intent, Amount)>> {
+    let mut q =
+        c.prepare_cached("SELECT data FROM intents WHERE status IN ('UNKNOWN','PENDING')")?;
+    let mut open = Vec::new();
+    for row in q.query_map([], |r| r.get::<_, String>(0))? {
+        let i: Intent = serde_json::from_str(&row?)?;
+        if i.side != Side::Buy || except == Some(i.hash.as_str()) {
+            continue;
+        }
+        // On Predict v2 the buyer pays the fee in USDT on top.
+        let (most, spent) = if i.fee_in_cash {
+            (
+                i.requested.plus(i.fee_hold.max(i.expected.fee))?,
+                i.filled.cash.plus(i.filled.fee_asset)?,
+            )
+        } else {
+            (i.requested, i.filled.cash)
+        };
+        let left = most.saturating_sub(spent);
+        if left > ZERO {
+            open.push((i, left));
+        }
+    }
+    Ok(open)
+}
+
 /// Sums USDT capital reserved by unresolved (`PENDING` / `UNKNOWN`) BUY intents globally,
 /// per market, and per target wallet so concurrent entries never breach global or wallet caps.
 pub fn pending_buy_exposure_all(c: &Connection) -> Result<PendingBuyExposure> {
     let mut total = ZERO;
     let mut by_market: BTreeMap<String, Amount> = BTreeMap::new();
     let mut by_wallet: BTreeMap<String, Amount> = BTreeMap::new();
-    let mut q =
-        c.prepare_cached("SELECT data FROM intents WHERE status IN ('UNKNOWN','PENDING')")?;
-    for row in q.query_map([], |r| r.get::<_, String>(0))? {
-        let i: Intent = serde_json::from_str(&row?)?;
-        if i.side == Side::Buy {
-            // Remaining unbooked exposure of this open buy intent (including USDT buyer fee on Predict v2).
-            let cap = if i.fee_in_cash {
-                i.requested.plus(i.fee_hold.max(i.expected.fee))?
-            } else {
-                i.requested
-            };
-            let spent = if i.fee_in_cash {
-                i.filled.cash.plus(i.filled.fee_asset)?
-            } else {
-                i.filled.cash
-            };
-            let rem = cap.saturating_sub(spent);
-            if rem > ZERO {
-                total = total.plus(rem)?;
-                let entry = by_market.entry(i.market).or_insert(ZERO);
-                *entry = entry.plus(rem)?;
-                let wentry = by_wallet.entry(i.leader).or_insert(ZERO);
-                *wentry = wentry.plus(rem)?;
-            }
-        }
+    for (i, left) in open_buys(c, None)? {
+        total = total.plus(left)?;
+        let entry = by_market.entry(i.market).or_insert(ZERO);
+        *entry = entry.plus(left)?;
+        let wentry = by_wallet.entry(i.leader).or_insert(ZERO);
+        *wentry = wentry.plus(left)?;
     }
     Ok((total, by_market, by_wallet))
-}
-
-/// Sums USDT capital reserved by unresolved (`PENDING` / `UNKNOWN`) BUY intents globally
-/// and per market.
-pub fn pending_buy_exposure(c: &Connection) -> Result<(Amount, BTreeMap<String, Amount>)> {
-    let (total, by_market, _) = pending_buy_exposure_all(c)?;
-    Ok((total, by_market))
 }
 
 /// Splits unresolved (`PENDING` / `UNKNOWN`) BUY reservations into `(principal_hold, max_fee_hold)`
@@ -1091,36 +1105,18 @@ pub fn pending_buy_breakdown(c: &Connection) -> Result<(Amount, Amount)> {
     Ok((principal, fee_hold))
 }
 
-/// Sums USDT capital reserved by unresolved (`PENDING` / `UNKNOWN`) BUY intents for one `(market, wallet)`.
-pub fn pending_buy_exposure_for_market_wallet(
-    c: &Connection,
-    market: &str,
-    wallet: &str,
-) -> Result<Amount> {
-    let mut total = ZERO;
+/// Whether a buy that follows `leader` on this side is still open.
+pub fn buying(c: &Connection, market: &str, leader: &str, dir: Direction) -> Result<bool> {
     let mut q = c.prepare_cached(
         "SELECT data FROM intents WHERE market=? AND status IN ('UNKNOWN','PENDING')",
     )?;
     for row in q.query_map([market], |r| r.get::<_, String>(0))? {
         let i: Intent = serde_json::from_str(&row?)?;
-        if i.side == Side::Buy && i.leader == wallet {
-            let cap = if i.fee_in_cash {
-                i.requested.plus(i.fee_hold.max(i.expected.fee))?
-            } else {
-                i.requested
-            };
-            let spent = if i.fee_in_cash {
-                i.filled.cash.plus(i.filled.fee_asset)?
-            } else {
-                i.filled.cash
-            };
-            let rem = cap.saturating_sub(spent);
-            if rem > ZERO {
-                total = total.plus(rem)?;
-            }
+        if i.side == Side::Buy && i.leader == leader && i.dir == dir {
+            return Ok(true);
         }
     }
-    Ok(total)
+    Ok(false)
 }
 
 /// Composite position key for a `(market, leader)` slot:
@@ -1171,6 +1167,16 @@ pub struct Portfolio {
 }
 impl Portfolio {
     pub fn load(c: &Connection, cfg: &Config, time: i64) -> Result<Self> {
+        Self::load_but(c, cfg, time, None)
+    }
+    /// The portfolio as the order `own` found it, which is open but not sent yet: while any
+    /// other order is open the cash does not follow the wallet.
+    pub(crate) fn load_but(
+        c: &Connection,
+        cfg: &Config,
+        time: i64,
+        own: Option<&str>,
+    ) -> Result<Self> {
         let day = beijing_day(time);
         let live = db::flag(c, "live")?;
         let mut p = match db::get::<Self>(c, "portfolio")? {
@@ -1192,7 +1198,7 @@ impl Portfolio {
         // In live mode there is no separate virtual strategy capital cap: the execution wallet's
         // confirmed on-chain USDT balance is directly spendable whenever no fill is awaiting sync.
         if live
-            && !db::pending(c, None)?
+            && !db::pending_but(c, own)?
             && !db::flag(c, "cash_dirty")?
             && let Some(wallet) = live_cash(c)?
         {
@@ -1267,6 +1273,7 @@ impl Portfolio {
     }
 
     /// Returns every position (inline + archived) belonging to `market` across all followed wallets.
+    /// It fails with [`unreadable`] rather than leave out one that cannot be read.
     pub fn positions_in_market_with_archived(
         &self,
         c: &Connection,
@@ -1291,10 +1298,8 @@ impl Portfolio {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })? {
             let (k, raw) = row?;
-            if !out.contains_key(&k)
-                && let Ok(p) = serde_json::from_str::<Position>(&raw)
-            {
-                out.insert(k, p);
+            if let Entry::Vacant(place) = out.entry(k) {
+                place.insert(serde_json::from_str::<Position>(&raw)?);
             }
         }
         Ok(out.into_iter().collect())
@@ -1462,30 +1467,7 @@ impl Portfolio {
         id: &str,
         budget: Amount,
     ) -> Result<Option<(&'static str, String)>> {
-        self.check_open_with_fee(c, risk, id, budget, ZERO)
-    }
-    /// Like `check_open_in`, also including an extra USDT fee charged on top of `budget`
-    /// (Predict v2 BUY taker fee) against free cash, global per-market cap, and daily loss limits.
-    pub fn check_open_with_fee(
-        &self,
-        c: &Connection,
-        risk: &Risk,
-        id: &str,
-        budget: Amount,
-        extra_fee: Amount,
-    ) -> Result<Option<(&'static str, String)>> {
-        let (pending_total, pending_by_market) = pending_buy_exposure(c)?;
-        let prior_spent = self.market_spent(c, id)?;
-        self.check_open_reserved(
-            risk,
-            id,
-            budget,
-            extra_fee,
-            prior_spent,
-            pending_total,
-            &pending_by_market,
-            TotalLoss::load(c, risk)?,
-        )
+        Room::load(c, risk, None, self, (id, ""), None, 0)?.refuses(budget, ZERO)
     }
     /// Returns `Ok(None)` when `budget` fits every cash and risk limit, or
     /// `Ok(Some((reason, detail)))` naming the exact limit that rejected the entry.
@@ -1495,141 +1477,12 @@ impl Portfolio {
         id: &str,
         budget: Amount,
     ) -> Result<Option<(&'static str, String)>> {
-        let prior_spent = self
+        let spent = self
             .positions
             .iter()
             .filter(|(k, _)| pos_market(k) == id)
             .try_fold(ZERO, |acc, (_, p)| acc.plus(p.spent))?;
-        self.check_open_reserved(
-            risk,
-            id,
-            budget,
-            ZERO,
-            prior_spent,
-            ZERO,
-            &BTreeMap::new(),
-            None,
-        )
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn check_open_reserved(
-        &self,
-        risk: &Risk,
-        id: &str,
-        budget: Amount,
-        extra_fee: Amount,
-        prior_spent: Amount,
-        pending_total: Amount,
-        pending_by_market: &BTreeMap<String, Amount>,
-        total: Option<TotalLoss>,
-    ) -> Result<Option<(&'static str, String)>> {
-        use crate::units::short;
-        if budget == ZERO {
-            return Ok(Some(("下单金额为 0", "计算出的下单金额为 0 U".into())));
-        }
-        let total_cost = budget.plus(extra_fee)?;
-        let free_cash = self.cash.saturating_sub(pending_total);
-        if total_cost > free_cash {
-            let reason = if self.live {
-                "钱包余额不足"
-            } else {
-                "策略现金不足"
-            };
-            return Ok(Some((
-                reason,
-                format!(
-                    "{} {} U（在途预占 {} U），需要 {} U",
-                    if self.live {
-                        "钱包余额"
-                    } else {
-                        "策略现金"
-                    },
-                    short(self.cash),
-                    short(pending_total),
-                    short(total_cost)
-                ),
-            )));
-        }
-        if budget > risk.max_order {
-            return Ok(Some((
-                "单笔金额超限",
-                format!(
-                    "需 {} U，单笔上限 {} U",
-                    short(budget),
-                    short(risk.max_order)
-                ),
-            )));
-        }
-        let spent = prior_spent.plus(pending_by_market.get(id).copied().unwrap_or(ZERO))?;
-        if spent.plus(total_cost)? > risk.max_market {
-            return Ok(Some((
-                "单场累计已满",
-                format!(
-                    "本场已买/预占 {} U + {} U 超过上限 {} U",
-                    short(spent),
-                    short(total_cost),
-                    short(risk.max_market)
-                ),
-            )));
-        }
-        // Count DISTINCT active markets (in independent mode, multiple wallets in the same
-        // market share that 1 market slot while sharing the global `max_market` USDT cap above).
-        let mut active_markets: std::collections::BTreeSet<&str> = self
-            .positions
-            .iter()
-            .filter(|(_, p)| p.qty >= MIN_SHARES)
-            .map(|(k, _)| pos_market(k))
-            .collect();
-        for mid in pending_by_market.keys() {
-            active_markets.insert(mid.as_str());
-        }
-        let market_already_active = active_markets.contains(id);
-        let active = active_markets.len();
-        if !market_already_active && active >= risk.max_markets {
-            return Ok(Some((
-                "同时持仓已满",
-                format!("当前已持仓/预占 {active} / {} 个市场", risk.max_markets),
-            )));
-        }
-        let open_basis = self
-            .positions
-            .values()
-            .filter(|p| p.qty >= MIN_SHARES)
-            .try_fold(ZERO, |acc, p| acc.plus(p.basis))?;
-        // Before the daily limit: this one lasts until a person makes room.
-        if let Some(t) = total
-            && total_cost > t.room(risk, open_basis.plus(pending_total)?)?
-        {
-            return Ok(Some((
-                TOTAL_LOSS_SPENT,
-                format!(
-                    "从 {} 起累计已亏 {} U + 持仓/预占 {} U + 本单 {} U 超过上限 {} U",
-                    t.since_text(),
-                    short(t.lost()),
-                    short(open_basis.plus(pending_total)?),
-                    short(total_cost),
-                    short(risk.total_loss)
-                ),
-            )));
-        }
-        let worst = self
-            .loss
-            .plus(open_basis)?
-            .plus(pending_total)?
-            .plus(total_cost)?;
-        if worst > risk.loss {
-            return Ok(Some((
-                "当日亏损额度不足",
-                format!(
-                    "今日已亏 {} U + 持仓/预占 {} U + 本单 {} U 超过上限 {} U",
-                    short(self.loss),
-                    short(open_basis.plus(pending_total)?),
-                    short(total_cost),
-                    short(risk.loss)
-                ),
-            )));
-        }
-        Ok(None)
+        Room::of(risk, self, id, spent).refuses(budget, ZERO)
     }
     pub fn can_open(&self, risk: &Risk, id: &str, budget: Amount) -> Result<bool> {
         Ok(self.check_open(risk, id, budget)?.is_none())
@@ -1655,6 +1508,264 @@ impl Portfolio {
         Ok(())
     }
 }
+/// Whether a row of the ledger is there but makes no sense, while the ledger itself is fine.
+pub fn unreadable(e: &anyhow::Error) -> bool {
+    e.is::<serde_json::Error>()
+}
+/// What a buy has to fit into: the limits in force, for all wallets and for the one it
+/// follows, and what is used of them. Every buy is held against this when it is planned,
+/// when it is reserved and right before it is sent.
+pub struct Room<'a> {
+    risk: &'a Risk,
+    portfolio: &'a Portfolio,
+    market: &'a str,
+    /// What the market has cost, with what open buys there can still cost. None if a
+    /// position there cannot be read.
+    spent: Option<Amount>,
+    /// What all open buys can still cost, and where they are.
+    open_total: Amount,
+    open_markets: Vec<String>,
+    total: Option<TotalLoss>,
+    /// The limits of the wallet alone, each after what is used of it.
+    wallet_market: Option<(Amount, Amount)>,
+    wallet_open: Option<(Amount, Amount)>,
+    /// Lost today, still at risk, and the limit.
+    wallet_day: Option<(Amount, Amount, Amount)>,
+}
+impl<'a> Room<'a> {
+    fn of(risk: &'a Risk, portfolio: &'a Portfolio, market: &'a str, spent: Amount) -> Self {
+        Self {
+            risk,
+            portfolio,
+            market,
+            spent: Some(spent),
+            open_total: ZERO,
+            open_markets: vec![],
+            total: None,
+            wallet_market: None,
+            wallet_open: None,
+            wallet_day: None,
+        }
+    }
+    /// For a buy that follows `leader`, whose own settings are `rule`. `own` is the hash of
+    /// this buy if it is among the open ones already. It is not counted twice then.
+    pub fn load(
+        c: &Connection,
+        risk: &'a Risk,
+        rule: Option<&WalletRule>,
+        portfolio: &'a Portfolio,
+        (market, leader): (&'a str, &str),
+        own: Option<&str>,
+        time: i64,
+    ) -> Result<Self> {
+        let mut room = Self::of(risk, portfolio, market, ZERO);
+        room.spent = match portfolio.market_spent(c, market) {
+            Err(e) if unreadable(&e) => None,
+            spent => Some(spent?),
+        };
+        room.total = TotalLoss::load(c, risk)?;
+        let (mut wallet_here, mut wallet_all) = (ZERO, ZERO);
+        for (i, left) in open_buys(c, own)? {
+            room.open_total = room.open_total.plus(left)?;
+            if i.market == market {
+                room.spent = room.spent.map(|s| s.plus(left)).transpose()?;
+            }
+            if i.leader == leader {
+                wallet_all = wallet_all.plus(left)?;
+                if i.market == market {
+                    wallet_here = wallet_here.plus(left)?;
+                }
+            }
+            room.open_markets.push(i.market);
+        }
+        let Some(rule) = rule else {
+            return Ok(room);
+        };
+        let held = || {
+            let all = portfolio.positions.iter();
+            all.filter(|(_, p)| p.qty >= MIN_SHARES && p.leader == leader)
+        };
+        if let Some(cap) = rule.max_market {
+            let spent = portfolio
+                .position_for(c, market, leader)?
+                .map_or(ZERO, |(_, p)| p.spent);
+            room.wallet_market = Some((spent.plus(wallet_here)?, cap));
+        }
+        if let Some(cap) = rule.max_open_cost {
+            let basis = held().try_fold(wallet_all, |sum, (_, p)| sum.plus(p.basis))?;
+            room.wallet_open = Some((basis, cap));
+        }
+        if let Some(cap) = rule.daily_loss {
+            let streaks = crate::risk::StreakState::load(c, time)?;
+            let lost = streaks.wallet_daily_loss.get(leader).copied();
+            let day = beijing_day(time);
+            let at_risk = held().try_fold(wallet_all, |sum, (key, p)| {
+                sum.plus(wallet_open_risk_for_day(c, key, p, day)?)
+            })?;
+            room.wallet_day = Some((lost.unwrap_or(ZERO), at_risk, cap));
+        }
+        Ok(room)
+    }
+    /// The cash that no open buy can still take.
+    pub fn free_cash(&self) -> Amount {
+        self.portfolio.cash.saturating_sub(self.open_total)
+    }
+    /// The first limit that a buy of `budget` plus `fee` would break, and by how much.
+    pub fn refuses(&self, budget: Amount, fee: Amount) -> Result<Option<(&'static str, String)>> {
+        use crate::units::short;
+        let p = self.portfolio;
+        let cost = budget.plus(fee)?;
+        let this = if fee > ZERO { "本单含费" } else { "本单" };
+        let Some(spent) = self.spent else {
+            let why = "这一场有旧仓位记录读不出，已经花了多少算不准，先不买";
+            return Ok(Some(("资金或风控限额", why.to_owned())));
+        };
+        if let Some((used, cap)) = self.wallet_market
+            && used.plus(cost)? > cap
+        {
+            return Ok(Some((
+                WALLET_MARKET_FULL,
+                format!(
+                    "该钱包本市场已投入 {} U + {this} {} U 超过独立上限 {} U",
+                    short(used),
+                    short(cost),
+                    short(cap)
+                ),
+            )));
+        }
+        if let Some((used, cap)) = self.wallet_open
+            && used.plus(cost)? > cap
+        {
+            return Ok(Some((
+                WALLET_OPEN_FULL,
+                format!(
+                    "该钱包当前持仓成本 {} U + {this} {} U 超过独立持仓成本上限 {} U",
+                    short(used),
+                    short(cost),
+                    short(cap)
+                ),
+            )));
+        }
+        if let Some((lost, at_risk, cap)) = self.wallet_day
+            && lost.plus(at_risk)?.plus(cost)? > cap
+        {
+            let at_risk = match at_risk {
+                ZERO => String::new(),
+                a => format!("在途风险 {} U + ", short(a)),
+            };
+            return Ok(Some((
+                WALLET_DAY_LOST,
+                format!(
+                    "该钱包今日已亏 {} U + {at_risk}{this} {} U 超过独立上限 {} U",
+                    short(lost),
+                    short(cost),
+                    short(cap)
+                ),
+            )));
+        }
+        if budget == ZERO {
+            return Ok(Some(("下单金额为 0", "计算出的下单金额为 0 U".into())));
+        }
+        if cost > self.free_cash() {
+            let reason = if p.live {
+                "钱包余额不足"
+            } else {
+                "策略现金不足"
+            };
+            return Ok(Some((
+                reason,
+                format!(
+                    "{} {} U（在途预占 {} U），需要 {} U",
+                    if p.live {
+                        "钱包余额"
+                    } else {
+                        "策略现金"
+                    },
+                    short(p.cash),
+                    short(self.open_total),
+                    short(cost)
+                ),
+            )));
+        }
+        if budget > self.risk.max_order {
+            return Ok(Some((
+                "单笔金额超限",
+                format!(
+                    "需 {} U，单笔上限 {} U",
+                    short(budget),
+                    short(self.risk.max_order)
+                ),
+            )));
+        }
+        if spent.plus(cost)? > self.risk.max_market {
+            return Ok(Some((
+                "单场累计已满",
+                format!(
+                    "本场已买/预占 {} U + {} U 超过上限 {} U",
+                    short(spent),
+                    short(cost),
+                    short(self.risk.max_market)
+                ),
+            )));
+        }
+        // Count DISTINCT active markets (in independent mode, multiple wallets in the same
+        // market share that 1 market slot while sharing the global `max_market` USDT cap above).
+        let mut active_markets: std::collections::BTreeSet<&str> = p
+            .positions
+            .iter()
+            .filter(|(_, p)| p.qty >= MIN_SHARES)
+            .map(|(k, _)| pos_market(k))
+            .collect();
+        active_markets.extend(self.open_markets.iter().map(String::as_str));
+        let market_already_active = active_markets.contains(self.market);
+        let active = active_markets.len();
+        if !market_already_active && active >= self.risk.max_markets {
+            return Ok(Some((
+                "同时持仓已满",
+                format!(
+                    "当前已持仓/预占 {active} / {} 个市场",
+                    self.risk.max_markets
+                ),
+            )));
+        }
+        let open_basis = p
+            .positions
+            .values()
+            .filter(|p| p.qty >= MIN_SHARES)
+            .try_fold(ZERO, |acc, p| acc.plus(p.basis))?;
+        // Before the daily limit: this one lasts until a person makes room.
+        if let Some(t) = self.total
+            && cost > t.room(self.risk, open_basis.plus(self.open_total)?)?
+        {
+            return Ok(Some((
+                TOTAL_LOSS_SPENT,
+                format!(
+                    "从 {} 起累计已亏 {} U + 持仓/预占 {} U + 本单 {} U 超过上限 {} U",
+                    t.since_text(),
+                    short(t.lost()),
+                    short(open_basis.plus(self.open_total)?),
+                    short(cost),
+                    short(self.risk.total_loss)
+                ),
+            )));
+        }
+        let worst = p.loss.plus(open_basis)?.plus(self.open_total)?.plus(cost)?;
+        if worst > self.risk.loss {
+            return Ok(Some((
+                "当日亏损额度不足",
+                format!(
+                    "今日已亏 {} U + 持仓/预占 {} U + 本单 {} U 超过上限 {} U",
+                    short(p.loss),
+                    short(open_basis.plus(self.open_total)?),
+                    short(cost),
+                    short(self.risk.loss)
+                ),
+            )));
+        }
+        Ok(None)
+    }
+}
+
 /// Why an order ended that never left for the venue: a check failed before it was sent,
 /// or the request did not get out or was refused at the door. What refused it follows.
 pub(crate) const VOID_BEFORE_SEND: &str = "VOID_BEFORE_SEND";
@@ -1824,6 +1935,10 @@ pub struct Intent {
     /// Originating target signal timestamp (ms) so gap expiry always measures from signal time (B02).
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub signal_time_ms: i64,
+    /// The trader's buy, for what this one may leave to be bought later. Only in net position
+    /// mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<crate::net_pos::BuySignal>,
 }
 impl Intent {
     pub fn plan(
@@ -1887,6 +2002,7 @@ impl Intent {
             net_limit_reason: None,
             net_round_id: None,
             signal_time_ms: f.time,
+            signal: None,
         }
     }
     /// Atomically updates non-accounting telemetry/terminal metadata on an existing intent row.
@@ -1919,6 +2035,14 @@ impl Intent {
         c.prepare_cached("UPDATE intents SET data=? WHERE hash=?")?
             .execute(params![serde_json::to_string(&intent)?, hash])?;
         Ok(())
+    }
+    /// Why the bot itself did not send the order. The code stored with it is only for the
+    /// program, unlike one that the venue answered with.
+    pub fn held_back(&self) -> Option<&str> {
+        let own = self.cancel_source.as_deref() == Some("PREFLIGHT");
+        self.error_message
+            .as_deref()
+            .filter(|m| own && !m.is_empty())
     }
     /// Atomically persists sanitized venue lifecycle diagnostics (`raw_venue_status`,
     /// `error_code`, `error_message`, `cancel_source`) on an existing intent row.
@@ -2649,6 +2773,7 @@ pub fn reconcile(
                             "买单成交份额低于计划".to_owned()
                         },
                         target_qty_at_miss: st.last_target_qty,
+                        signal: intent.signal.clone(),
                     });
                 }
                 st.last_action = if st.price_improved_overbuy {
@@ -2679,6 +2804,7 @@ pub fn reconcile(
                         round_id: st.round_id,
                         reason: "下单后零成交作废".to_owned(),
                         target_qty_at_miss: st.last_target_qty,
+                        signal: intent.signal.clone(),
                     });
                 }
                 st.last_action = "下单后零成交作废（已记入待补齐）".to_owned();
@@ -2729,13 +2855,8 @@ pub fn reconcile(
             .iter()
             .any(|(k, x)| pos_market(k) == intent.market && x.qty >= MIN_SHARES);
         let other_pending_in_market = db::pending(c, Some(&intent.market))?;
-        if !other_open_in_market
-            && !other_pending_in_market
-            && !acc.global_counted
-            && acc.cost > ZERO
-        {
-            crate::risk::record_global_round_result(c, cfg, acc.cost, acc.credit, time)?;
-            acc.global_counted = true;
+        if !other_open_in_market && !other_pending_in_market {
+            acc.count(c, cfg, &intent.market, time)?;
         }
         db::put(c, &mr_key, &acc)?;
     }
@@ -3174,11 +3295,8 @@ pub fn settle(
     let mut acc = db::get::<MarketRoundAcc>(c, &mr_key)?.unwrap_or_default();
     acc.cost = acc.cost.plus(combined_cost)?;
     acc.credit = acc.credit.plus(combined_credit)?;
-    if !acc.global_counted && acc.cost > ZERO {
-        crate::risk::record_global_round_result(c, cfg, acc.cost, acc.credit, time)?;
-        acc.global_counted = true;
-    }
     if acc.cost > ZERO {
+        acc.count(c, cfg, &m.id, time)?;
         db::put(c, &mr_key, &acc)?;
     }
     TotalLoss::check(c)?;

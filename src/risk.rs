@@ -17,7 +17,10 @@ use anyhow::{Context, Result, bail};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{collections::BTreeMap, fmt};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fmt,
+};
 
 /// The limits in force.
 const IN_FORCE: &str = "risk";
@@ -33,6 +36,7 @@ const CAPITAL: &str = "capital";
 const WALLET_RULES: &str = "wallet_rules";
 /// Runtime consecutive-loss and per-wallet daily loss tracker.
 const STREAK_STATE: &str = "streak_state";
+const STREAK_ROUNDS: &str = "streak_rounds";
 /// What the total loss limit counts, while there is one.
 const TOTAL_LOSS: &str = "total_loss";
 /// Monotonic counter bumped whenever global risk or any per-wallet rule changes (BUG 05).
@@ -701,6 +705,43 @@ impl StreakState {
     }
 }
 
+/// The latest rounds behind `StreakState::global_losses`, in the order in which they were
+/// first counted. A market is one round, whoever trades in it. When one wallet is out and
+/// another one still comes, the market keeps its place and its result can turn around.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Rounds {
+    /// Lost in a row before the first of these.
+    before: u32,
+    /// Each market, and whether it was lost.
+    last: VecDeque<(String, bool)>,
+}
+impl Rounds {
+    /// More than the longest streak that can be set, and than the markets open at a time.
+    const KEPT: usize = 128;
+    fn lost_in_a_row(&self) -> u32 {
+        let lost = self.last.iter().rev().take_while(|(_, lost)| *lost);
+        let lost = lost.count();
+        let before = if lost == self.last.len() {
+            self.before
+        } else {
+            0
+        };
+        before.saturating_add(lost as u32)
+    }
+    fn push(&mut self, market: &str, lost: bool) {
+        if self.last.len() == Self::KEPT
+            && let Some((_, lost)) = self.last.pop_front()
+        {
+            self.before = if lost {
+                self.before.saturating_add(1)
+            } else {
+                0
+            };
+        }
+        self.last.push_back((market.to_owned(), lost));
+    }
+}
+
 /// The results booked since the total loss limit was set, for that limit alone. A new day,
 /// a restart or another number for the limit does not clear it. A person's resume does,
 /// once it has paused opening.
@@ -904,6 +945,25 @@ pub enum AddLimit {
     Max(u32),
     Unlimited,
 }
+impl AddLimit {
+    /// The most times it lets us add.
+    pub(crate) fn most(self) -> u32 {
+        match self {
+            Self::Disabled => 0,
+            Self::Max(n) => n,
+            Self::Unlimited => u32::MAX,
+        }
+    }
+}
+impl fmt::Display for AddLimit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Disabled => f.write_str("禁止同向加仓"),
+            Self::Max(n) => write!(f, "最多加仓 {n} 次"),
+            Self::Unlimited => f.write_str("不限次数"),
+        }
+    }
+}
 
 impl Risk {
     pub fn of(cfg: &Config) -> Self {
@@ -1081,6 +1141,23 @@ impl Risk {
             (0, Some(x)) => AddLimit::Max(x),
             (g, None) => AddLimit::Max(g),
             (g, Some(x)) => AddLimit::Max(g.min(x)),
+        }
+    }
+    /// That for a wallet, by how it is followed under these settings. None: without rules of
+    /// its own.
+    pub fn add_limit(&self, rule: Option<&WalletRule>) -> AddLimit {
+        let net = crate::net_pos::is_net_position_mode(self, rule).is_some();
+        self.effective_add_limit(net, rule)
+    }
+    /// Empty, or that some wallets have no limit on adding although the others do. They are
+    /// followed by net position on their own.
+    pub fn unlimited_note(&self, rules: &BTreeMap<String, WalletRule>) -> String {
+        let unlimited = |rule| self.add_limit(rule) == AddLimit::Unlimited;
+        match rules.values().filter(|rule| unlimited(Some(rule))).count() {
+            n if n > 0 && !unlimited(None) => {
+                format!("（{n} 个单独按净持仓跟的钱包不限次数）")
+            }
+            _ => String::new(),
         }
     }
     /// Compares two configured snapshots, ignoring deprecated `capital` in live mode
@@ -1420,6 +1497,12 @@ impl Risk {
                     ),
                 ));
             }
+            // What the change does to all the others is in the list of changes.
+            let (from, to) = (self.add_limit(Some(r)), new.add_limit(Some(r)));
+            if to.most() > from.most() && (from, to) != (self.add_limit(None), new.add_limit(None))
+            {
+                impacts.push((addr.clone(), format!("该钱包同向加仓：{from} → {to}")));
+            }
         }
         impacts
     }
@@ -1610,7 +1693,8 @@ impl Risk {
                 && new.confirmations.unwrap_or(2) < self.confirmations.unwrap_or(2));
         (!live && new.capital > self.capital)
             || looser_mode
-            || new.max_adds > self.max_adds
+            // No limit is 0 as well, when following by net position.
+            || new.add_limit(None).most() > self.add_limit(None).most()
             || (!self.requote_on_zero_fill && new.requote_on_zero_fill)
             || (!self.exact_tick_recovery && new.exact_tick_recovery)
             || (!self.allow_pre_round && new.allow_pre_round)
@@ -1683,10 +1767,12 @@ impl Risk {
         let size = |r: &Self| {
             if r.ratio > ZERO {
                 match r.sizing_mode {
-                    SizingMode::TargetCash => format!("目标买入额 × {}", r.ratio),
-                    SizingMode::TargetShares => format!("目标买入份额 × {}", r.ratio),
-                    SizingMode::Balance => format!("可用余额 × {}", r.ratio),
-                    SizingMode::TargetNetPosition => format!("目标实时净持仓 × {}", r.ratio),
+                    SizingMode::TargetCash => format!("目标买入额 × {}", format_pct(r.ratio)),
+                    SizingMode::TargetShares => format!("目标买入份额 × {}", format_pct(r.ratio)),
+                    SizingMode::Balance => format!("可用余额 × {}", format_pct(r.ratio)),
+                    SizingMode::TargetNetPosition => {
+                        format!("目标实时净持仓 × {}", format_pct(r.ratio))
+                    }
                 }
             } else {
                 format!("{} U", r.fixed)
@@ -1884,18 +1970,13 @@ impl Risk {
                 fmt_mode(new)
             ));
         }
-        if self.max_adds != new.max_adds {
-            let fmt_a = |n: u32| {
-                if n == 0 {
-                    "禁止同向加仓".to_owned()
-                } else {
-                    format!("最多加仓 {n} 次")
-                }
-            };
+        let (from, to) = (self.add_limit(None), new.add_limit(None));
+        if from != to {
+            lines.push(format!("同地址同向加仓：{from} → {to}"));
+        } else if self.max_adds != new.max_adds {
             lines.push(format!(
-                "同地址同向加仓：{} → {}",
-                fmt_a(self.max_adds),
-                fmt_a(new.max_adds)
+                "同地址同向加仓上限：{} 次 → {} 次（净持仓连续加仓关着，仍是{to}）",
+                self.max_adds, new.max_adds
             ));
         }
         if self.requote_on_zero_fill != new.requote_on_zero_fill {
@@ -2601,6 +2682,31 @@ pub fn wallet_ratio_revision(c: &Connection, cfg: &Config) -> Result<String> {
     Ok(format!("{rules_rev}:{risk_rev}"))
 }
 
+/// Refuses a change to one wallet's settings that was decided on others than those in force:
+/// the rules of single wallets, and the limits `risk` that apply wherever a wallet has none.
+fn check_revision(c: &Connection, risk: Option<&Risk>, expected: &str) -> Result<()> {
+    if expected.trim().is_empty() {
+        bail!(Refused(
+            "缺少单钱包风控版本号，页面可能来自旧版本，请刷新页面后再保存".into()
+        ));
+    }
+    let (rules, limits) = expected.split_once(':').unwrap_or((expected, ""));
+    let changed = if rules != wallet_rules_revision(c)? {
+        "单钱包风控"
+    } else if risk
+        .map(global_risk_hash)
+        .transpose()?
+        .is_some_and(|in_force| in_force != limits)
+    {
+        "全局风控或跟单比例"
+    } else {
+        return Ok(());
+    };
+    bail!(Refused(format!(
+        "{changed}刚才已在其他窗口或设备修改，已刷新最新配置，请重新核对后再保存"
+    )))
+}
+
 /// Sets or clears one wallet's independent risk rule after checking `expected_revision`
 /// so concurrent edits in separate windows never silently wipe each other.
 pub fn set_wallet_rule_checked(
@@ -2614,7 +2720,8 @@ pub fn set_wallet_rule_checked(
 }
 
 /// Like [`set_wallet_rule_checked`], also loading full `Risk::load(c, cfg)` to enforce
-/// cross-field `WalletRule::problems_with_risk` (A13).
+/// cross-field `WalletRule::problems_with_risk` (A13). What the rule leaves open falls back to
+/// those limits, so the revision is [`wallet_ratio_revision`], which covers them too.
 pub fn set_wallet_rule_checked_with_risk(
     c: &Connection,
     cfg: &Config,
@@ -2634,17 +2741,8 @@ fn set_wallet_rule_checked_inner(
     expected_revision: &str,
     time: i64,
 ) -> Result<String> {
-    if expected_revision.trim().is_empty() {
-        bail!(Refused(
-            "缺少单钱包风控版本号，页面可能来自旧版本，请刷新页面后再保存".into()
-        ));
-    }
-    let current = wallet_rules_revision(c)?;
-    if expected_revision != current {
-        bail!(Refused(
-            "单钱包风控刚才已在其他窗口或设备修改，已刷新最新配置，请重新核对后再保存".into()
-        ));
-    }
+    let risk = cfg.map(|cfg| Risk::load(c, cfg)).transpose()?;
+    check_revision(c, risk.as_ref(), expected_revision)?;
     set_wallet_rule_inner(c, cfg, wallet, rule, time)
 }
 
@@ -3051,31 +3149,8 @@ pub fn set_wallet_ratio_checked(
     by: &str,
     time: i64,
 ) -> Result<(String, serde_json::Value)> {
-    if expected_revision.trim().is_empty() {
-        bail!(Refused(
-            "缺少单钱包风控版本号，页面可能来自旧版本，请刷新后再修改比例".into()
-        ));
-    }
     let risk = Risk::load(c, cfg)?;
-    let current_rules_rev = wallet_rules_revision(c)?;
-    let current_risk_rev = global_risk_hash(&risk)?;
-    if let Some((exp_rules, exp_risk)) = expected_revision.split_once(':') {
-        if exp_rules != current_rules_rev {
-            bail!(Refused(
-                "单钱包风控刚才已在其他窗口或设备修改，已刷新最新配置，请重新核对后再保存".into()
-            ));
-        }
-        if exp_risk != current_risk_rev {
-            bail!(Refused(
-                "全局风控或跟单比例刚才已在其他窗口或设备修改，已刷新最新配置，请重新核对后再保存"
-                    .into()
-            ));
-        }
-    } else if expected_revision != current_rules_rev {
-        bail!(Refused(
-            "单钱包风控刚才已在其他窗口或设备修改，已刷新最新配置，请重新核对后再保存".into()
-        ));
-    }
+    check_revision(c, Some(&risk), expected_revision)?;
     let preview = preview_wallet_ratio_change(c, cfg, wallet, next_ratio, effective_mode, time)?;
     let addr = preview["wallet"]
         .as_str()
@@ -3279,11 +3354,13 @@ pub fn record_wallet_round_result_with_day(
     state.save(c)
 }
 
-/// Updates the global consecutive-loss streak and triggers auto-pause once per finished market/exit,
-/// independent of wallet address iteration order in multi-wallet independent mode.
+/// Updates the global losing streak with what all wallets together have made in `market` so
+/// far, and pauses opening when a loss reaches the limit. A market that has been `counted`
+/// is not counted again. Its result is put right if it has turned around since.
 pub fn record_global_round_result(
     c: &Connection,
     cfg: &Config,
+    (market, counted): (&str, bool),
     cost: Amount,
     credit: Amount,
     time: i64,
@@ -3291,23 +3368,38 @@ pub fn record_global_round_result(
     if cost == ZERO {
         return Ok(());
     }
-    let risk = Risk::load(c, cfg)?;
+    let lost = credit < cost;
     let mut state = StreakState::load(c, time)?;
-    if credit >= cost {
-        state.global_losses = 0;
-    } else {
-        state.global_losses = state.global_losses.saturating_add(1);
-        if risk.max_loss_streak > 0 && state.global_losses >= risk.max_loss_streak {
-            db::pause(
-                c,
-                &format!("streak:{}:{time}", state.global_losses),
-                &format!(
-                    "全局连续亏损 {} 期（已达上限 {} 期），已自动暂停开仓，仍会跟随减仓",
-                    state.global_losses, risk.max_loss_streak
-                ),
-            )?;
-        }
+    let mut rounds = db::get::<Rounds>(c, STREAK_ROUNDS)?.unwrap_or_default();
+    if rounds.lost_in_a_row() != state.global_losses {
+        // An older version has counted since. It kept the number alone.
+        rounds = Rounds {
+            before: state.global_losses,
+            last: VecDeque::new(),
+        };
     }
+    if !counted {
+        rounds.push(market, lost);
+    } else if let Some(round) = rounds.last.iter_mut().find(|(m, _)| m == market)
+        && round.1 != lost
+    {
+        round.1 = lost;
+    } else {
+        return Ok(());
+    }
+    state.global_losses = rounds.lost_in_a_row();
+    let limit = Risk::load(c, cfg)?.max_loss_streak;
+    if lost && limit > 0 && state.global_losses >= limit {
+        db::pause(
+            c,
+            &format!("streak:{}:{time}", state.global_losses),
+            &format!(
+                "全局连续亏损 {} 期（已达上限 {limit} 期），已自动暂停开仓，仍会跟随减仓",
+                state.global_losses
+            ),
+        )?;
+    }
+    db::put(c, STREAK_ROUNDS, &rounds)?;
     state.save(c)
 }
 
@@ -3325,7 +3417,7 @@ pub fn record_round_result(
         return Ok(());
     }
     record_wallet_round_result(c, cfg, leader, cost, credit, time)?;
-    record_global_round_result(c, cfg, cost, credit, time)
+    record_global_round_result(c, cfg, ("", false), cost, credit, time)
 }
 
 /// Named after the audit row just written, which no other change shares, even within

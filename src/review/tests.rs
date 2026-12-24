@@ -91,6 +91,7 @@ fn order(
         net_limit_reason: None,
         net_round_id: None,
         signal_time_ms: 0,
+        signal: None,
         status: serde_json::from_value(json!(status))?,
         filled: Receipt {
             cash: a(cash),
@@ -710,6 +711,7 @@ fn missed_buys_appear_in_review_page_and_console_view() -> Result<()> {
         net_limit_reason: None,
         net_round_id: None,
         signal_time_ms: 0,
+        signal: None,
         status: crate::orders::Status::Cancelled,
         filled: Receipt::default(),
     };
@@ -1898,5 +1900,53 @@ fn a_sale_that_was_tried_again_is_missed_once_or_not_at_all() -> Result<()> {
     assert_eq!(missed.len(), 2, "{missed:?}");
     assert_eq!(missed[0], ("8802".to_owned(), given_up.to_owned()));
     assert_eq!(missed[1].0, "8803");
+    Ok(())
+}
+
+/// The page asks for it with every refresh. It has to notice each new market and each
+/// change of the last days, without counting through what is kept for every market.
+#[test]
+fn the_stamp_notices_a_new_market_and_a_change_of_the_last_days() -> Result<()> {
+    let c = db::memory()?;
+    let mut m = crate::config::read_json::<crate::replay::Simulation>("simulation.json")?
+        .market(std::path::Path::new("fixtures"))?;
+    let mut seen = StatsStamp::load(&c)?;
+    let mut moved = |c: &Connection| -> Result<bool> {
+        let now = StatsStamp::load(c)?;
+        let moved = now != seen;
+        seen = now;
+        Ok(moved)
+    };
+    for id in ["7000001", "7000002", "7000003"] {
+        m.id = id.into();
+        m.start += 300_000;
+        m.end += 300_000;
+        db::put_market(&c, &m, m.start)?;
+        assert!(moved(&c)?, "market {id}");
+        db::put_market(&c, &m, m.start)?;
+        assert!(!moved(&c)?, "market {id} again");
+    }
+    let day = |date: &str, wallet: u32, n: u32| {
+        db::put(
+            &c,
+            &format!("other_day:{date}:0x{wallet:040x}"),
+            &json!({"buy_count": n}),
+        )
+    };
+    // A year of days with 60 wallets each, and one change today and one yesterday.
+    for d in 0..365 {
+        for wallet in 0..60 {
+            day(
+                &format!("2026-{:02}-{:02}", d / 31 + 1, d % 31 + 1),
+                wallet,
+                1,
+            )?;
+        }
+    }
+    moved(&c)?;
+    for date in ["2026-12-24", "2026-12-23"] {
+        day(date, 7, 2)?;
+        assert!(moved(&c)?, "{date}");
+    }
     Ok(())
 }

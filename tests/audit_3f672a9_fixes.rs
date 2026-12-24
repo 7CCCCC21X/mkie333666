@@ -474,7 +474,7 @@ fn bug05_06_limit_wait_invalidation_and_sell_batch_race() -> Result<()> {
     // flush -> queued BUY wait MUST immediately cancel on the favorable book tick instead of buying!
     let (mut c, engine, _) = setup()?;
     queue_wait(&mut c, &engine, 4, t0)?;
-    engine.notify_target_sell_seen(&m.id, &wa, Direction::U, t0 + 50);
+    engine.notify_target_sell_seen(&m.id, &wa, Direction::U, (1_000_000, 1), t0 + 50);
     let out = db::write(&mut c, |tx| {
         engine.on_book_update(tx, &m, &b_good, t0 + 100)
     })?;

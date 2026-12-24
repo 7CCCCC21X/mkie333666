@@ -185,7 +185,7 @@
             <div class="field-row" id="row-ratio" hidden>
               <label for="f-ratio">跟单比例</label>
               <span class="field"><input id="f-ratio" inputmode="decimal" spellcheck="false" aria-describedby="h-ratio" placeholder="如 5（代表 5%）"><span class="unit">%</span></span>
-              <span class="hint" id="h-ratio">统一填百分比，例如 5（即 5%，内部值 0.05）或 10（10%）：按所选口径计算预算，且不超过单笔上限（实盘 FOK 成交价更优时可能成交更多份额，金额绝不超限）</span>
+              <span class="hint" id="h-ratio">统一填百分比，例如 5 就是 5%，0.5 就是 0.5%：按所选口径计算预算，且不超过单笔上限（实盘 FOK 成交价更优时可能成交更多份额，金额绝不超限）</span>
             </div>
             <div id="net-pos-note" class="net-disclaimer" hidden>
               <strong>按目标实时净持仓比例说明：</strong>推荐先在模拟盘按 5% 验证。机器人以目标钱包实时净持仓 <code>T × R</code> 为目标，支持连续加仓与等比例跟卖；开启时若目标已有旧持仓，默认等待其清仓后从新轮开始，绝不盲目追买旧仓或认领执行钱包手工持仓。实盘 FOK 买单若撮合瞬间出现价格改善，实际成交份额可能略高于目标比例，后续不会自动卖出多余份额。
@@ -229,7 +229,7 @@
                 <option value="on">开启（默认，前笔确认后自动补齐在途期间新增净持仓差额）</option>
                 <option value="off">关闭（前笔确认后不自动补单）</option>
               </select></span>
-              <span class="hint">无需等待目标下一波新买单，单笔一次性补齐不循环，若目标已卖出自动取消</span>
+              <span class="hint">无需等待目标下一波新买单，15 秒内有效，单笔一次性补齐不循环，若目标已卖出自动取消。只补本来就会跟的买入：门槛、同向确认、被动买入和追价，补之前按当时的设置再核对一遍</span>
             </div>
             <div class="field-row" id="row-small-fill-accum" hidden>
               <label for="f-small-fill-accum">小额合并累计（默认关闭）</label>
@@ -317,7 +317,8 @@
             <div class="field-row">
               <label for="f-max-adds">同地址同向加仓上限</label>
               <span class="field"><input id="f-max-adds" inputmode="numeric" spellcheck="false" aria-describedby="h-max-adds"><span class="unit">次</span></span>
-              <span class="hint" id="h-max-adds">非净持仓模式：0 为总开关关闭（同时禁用所有单钱包加仓），1–10 为单场最多加仓次数；净持仓模式：0 且开启「净持仓连续加仓」时为不限次连续同步（若填 1–10 则为总次数封顶，与单钱包上限取更严）</span>
+              <span class="hint" id="h-max-adds">非净持仓模式：0 为禁止加仓（同时禁用所有单钱包加仓），1–10 为单场最多加仓次数；净持仓模式：0 为不限次数，1–10 为总次数封顶（与单钱包上限取更严），禁止加仓请把「净持仓连续加仓」选成关闭</span>
+              <span class="hint" id="add-limit-now" role="status"></span>
             </div>
             <div class="field-row" id="row-add-min-interval" hidden>
               <label for="f-add-min-interval">加仓最小间隔</label>
@@ -703,7 +704,7 @@
       <div class="field-row">
         <label for="ratio-pct-input">独立跟单比例</label>
         <span class="field"><input id="ratio-pct-input" inputmode="decimal" spellcheck="false" placeholder="如 5（代表 5%）"><span class="unit">%</span></span>
-        <span class="hint">填 5 或 5% 均按 5%（0.05）保存，不会误存为 500%；不可设为 0（不自动切回固定金额）</span>
+        <span class="hint">填百分比：5 和 5% 都是 5%，0.5 是 0.5%。不能为 0（不会自动切回固定金额）</span>
       </div>
       <div class="preset-row" role="group" aria-label="快捷比例">
         <span class="muted small">快捷比例：</span>

@@ -7,11 +7,12 @@ use super::{
 use crate::{
     config::{Config, PREDICT_EXCHANGE},
     db,
-    engine::{Again, bids_taken, exit_waits, queue_again, sold_short},
+    engine::{Again, Changed, bids_taken, call_off, exit_waits, queue_again, sold_short},
     follow,
     net::{Network, chain::Head},
-    orders::{self, Intent, NOT_SENT, Portfolio, Receipt, Status, VOID_BEFORE_SEND},
+    orders::{self, Intent, NOT_SENT, Portfolio, Receipt, Room, Status, VOID_BEFORE_SEND},
     protocol::{FILLED, Log, Market, ORDERS_MATCHED, Protocol, Side, scalar, topic_address},
+    risk::Risk,
     units::*,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -71,18 +72,21 @@ struct Job {
     send: bool,
 }
 
-#[cfg(test)]
-fn allowed(c: &Connection, i: &Intent, sub: &Submission, t: i64) -> Result<bool> {
-    allowed_with_cfg(c, None, i, sub, t)
+/// Why an order that was made does not go out.
+enum Stop {
+    /// Something it needs is missing. If that lasts, no order gets through.
+    Fault(String),
+    /// A buy that is right not to go: the trader sells already, or it breaks a limit. This
+    /// says nothing about the next one.
+    Overtaken(String),
+    /// A sale that is no longer due in this size.
+    Exit(Changed),
 }
+/// The code of an order that ended with [`Stop::Overtaken`].
+const OVERTAKEN: &str = "OVERTAKEN";
+const SELLS_ALREADY: &str = "对方已经开始卖出，本单没有发送";
 
-fn allowed_with_cfg(
-    c: &Connection,
-    cfg: Option<&Config>,
-    i: &Intent,
-    sub: &Submission,
-    t: i64,
-) -> Result<bool> {
+fn allowed(c: &Connection, i: &Intent, sub: &Submission, t: i64) -> Result<bool> {
     // Verify execution lease ownership right before sending (C03/A03).
     if let Some(lid) = sub.lease_id.as_deref()
         && !db::verify_exec_lease(c, lid, t)?
@@ -120,60 +124,95 @@ fn allowed_with_cfg(
     if tgt.get(i.dir.opposite()) >= sub.market.leftover() {
         return Ok(false);
     }
+    Ok(!trader_sold(c, i, sub)?)
+}
+
+/// Whether the ledger has a sale of the trader that is newer than the buy `i` after them.
+fn trader_sold(c: &Connection, i: &Intent, sub: &Submission) -> Result<bool> {
+    let tgt = db::get::<crate::engine::Target>(c, &format!("target:{}:{}", i.market, i.leader))?
+        .unwrap_or_default();
     if let Some(prev_t) = sub.target_qty_at_reserve
         && tgt.get(i.dir) < prev_t
     {
-        return Ok(false);
+        return Ok(true);
     }
     let if_key = orders::in_flight_buy_sell_key(&i.market, &i.leader, i.dir);
     if db::get::<orders::InFlightBuySell>(c, &if_key)?.is_some() {
-        return Ok(false);
+        return Ok(true);
     }
-    let recent_sell: bool = c
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM decisions WHERE market=?1 AND wallet=?2 AND side='SELL' AND outcome=?3 AND decided_ms>=?4)",
-        )?
-        .query_row(
-            params![i.market, i.leader, i.dir.to_string(), sub.created],
-            |r| r.get(0),
-        )?;
-    if recent_sell {
-        return Ok(false);
+    Ok(c.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM decisions WHERE market=?1 AND wallet=?2 AND side='SELL' AND outcome=?3 AND decided_ms>=?4)",
+    )?
+    .query_row(
+        params![i.market, i.leader, i.dir.to_string(), sub.created],
+        |r| r.get(0),
+    )?)
+}
+
+/// Which limit a buy that is about to be sent would break. It was made within the limits of
+/// its moment. A person can have tightened one since, and a loss can have been booked.
+fn over_limit(
+    c: &Connection,
+    cfg: &Config,
+    i: &Intent,
+    sub: &Submission,
+    t: i64,
+) -> Result<Option<String>> {
+    let plan = &sub.plan;
+    if !plan.buy {
+        return Ok(None);
     }
-    let live_risk = match cfg {
-        Some(c_cfg) => Some(crate::risk::Risk::load(c, c_cfg)?),
-        None => db::get::<crate::risk::Risk>(c, "risk")?,
+    let no = |reason: &str, detail: String| {
+        Ok(Some(format!("发出前复核没有通过：{reason}（{detail}）")))
     };
-    if let Some(risk) = live_risk {
-        let rules = crate::risk::wallet_rules(c)?;
-        let rule = rules.get(&i.leader);
-        let eff_max_price = match cfg {
-            Some(c_cfg) => risk.effective_max_price_for(c_cfg, rule),
-            None => {
-                let g = risk.max_price.unwrap_or(ONE);
-                rule.and_then(|r| r.max_price).map_or(g, |w| w.min(g))
-            }
-        };
-        if sub.plan.price > eff_max_price {
-            return Ok(false);
+    let risk = Risk::load(c, cfg)?;
+    let rules = crate::risk::wallet_rules(c)?;
+    let rule = rules.get(&i.leader);
+    let highest = risk.effective_max_price_for(cfg, rule);
+    if plan.price > highest {
+        let detail = format!("买价 {}，最高买价 {}", short(plan.price), short(highest));
+        return no("超过最高买价", detail);
+    }
+    let own = Some(i.hash.as_str());
+    let portfolio = Portfolio::load_but(c, cfg, t, own)?;
+    let place = (i.market.as_str(), i.leader.as_str());
+    let room = Room::load(c, &risk, rule, &portfolio, place, own, t)?;
+    let mut caps = vec![("单笔金额超限", risk.effective_max_order_for(rule))];
+    let share = risk.effective_max_balance_pct_for(rule);
+    if share > ZERO {
+        caps.push(("单笔余额占比超限", room.free_cash().cost(share)?));
+    }
+    if i.is_add {
+        let held = portfolio.position_for(c, &i.market, &i.leader)?;
+        let adds = held.map_or(0, |(_, p)| p.adds);
+        // Another part of the order that opened the position is not a further buy.
+        let limit = risk.add_limit(rule);
+        if !i.same_order_partial && adds >= limit.most() {
+            return no("同向加仓次数已满", format!("已加仓 {adds} 次，现在{limit}"));
         }
-        let mut eff_max_order = risk.effective_max_order_for(rule);
-        if i.is_add && risk.add_max_order > ZERO {
-            eff_max_order = eff_max_order.min(risk.add_max_order);
+        caps.push(("单次加仓金额超限", risk.effective_add_max_order_for(rule)));
+    }
+    if t < sub.market.start {
+        let window = i64::from(risk.pre_round_secs) * 1000;
+        if !risk.allow_pre_round
+            || (window > 0 && sub.market.start - t > window)
+            || (i.is_add && !risk.pre_round_allow_add)
+        {
+            return no("盘前禁开", "现在不允许盘前这样买".to_owned());
         }
-        if t < sub.market.start {
-            if !risk.allow_pre_round || (i.is_add && !risk.pre_round_allow_add) {
-                return Ok(false);
-            }
-            if risk.pre_round_max_order > ZERO {
-                eff_max_order = eff_max_order.min(risk.pre_round_max_order);
-            }
-        }
-        if sub.plan.maker > eff_max_order {
-            return Ok(false);
+        caps.push(("盘前单笔金额超限", risk.pre_round_max_order));
+    }
+    // The first one always counts. The others are off at 0.
+    for (n, (reason, cap)) in caps.into_iter().enumerate() {
+        if plan.maker > cap && (n == 0 || cap > ZERO) {
+            let detail = format!("本单 {} U，上限 {} U", short(plan.maker), short(cap));
+            return no(reason, detail);
         }
     }
-    Ok(true)
+    match room.refuses(plan.maker, i.fee_hold)? {
+        Some((reason, detail)) => no(reason, detail),
+        None => Ok(None),
+    }
 }
 
 /// Synchronizes `exit_gap:{pk}` after ANY live SELL terminal/abort path (claim void, dispatch
@@ -267,7 +306,8 @@ fn exit_goes_on(
 const UNSENT_BUYS: usize = 3;
 
 /// How many buys in a row never left, from the newest back and `UNSENT_BUYS` at most. A buy
-/// that the venue took ends the row, and so does a person's resume.
+/// that the venue took ends the row, and so does a person's resume. One that was overtaken
+/// ([`Stop::Overtaken`]) neither counts nor ends it.
 fn unsent_in_a_row(c: &Connection) -> Result<usize> {
     let mut q = c.prepare_cached("SELECT data FROM intents WHERE rowid>? ORDER BY rowid DESC")?;
     let mut rows = q.query([db::resumed(c)?.order])?;
@@ -279,7 +319,7 @@ fn unsent_in_a_row(c: &Connection) -> Result<usize> {
         let Ok(i) = serde_json::from_str::<Intent>(r.get_ref(0)?.as_str()?) else {
             break;
         };
-        if i.side == Side::Sell {
+        if i.side == Side::Sell || i.error_code.as_deref() == Some(OVERTAKEN) {
             continue;
         }
         if orders::intent_submitted_to_venue(&i) {
@@ -291,8 +331,9 @@ fn unsent_in_a_row(c: &Connection) -> Result<usize> {
 }
 
 /// Tells how the buy `i` ended, which was voided before the venue took it, as `why` says.
-/// It cost nothing and is not sent again, so opening goes on unless this keeps happening.
-fn buy_never_left(c: &Connection, i: &Intent, why: &str, t: i64) -> Result<()> {
+/// It cost nothing and is not sent again, so opening goes on. If a `fault` keeps stopping
+/// buys it does not.
+fn buy_never_left(c: &Connection, i: &Intent, why: &str, fault: bool, t: i64) -> Result<()> {
     let about = format!(
         "市场 {} · 跟随 {} · {}{}",
         i.market,
@@ -302,6 +343,9 @@ fn buy_never_left(c: &Connection, i: &Intent, why: &str, t: i64) -> Result<()> {
     );
     let mut open = String::new();
     if !db::flag(c, "pause")? && !db::flag(c, "emergency")? {
+        open = "，也没有暂停开仓".to_owned();
+    }
+    if fault && !open.is_empty() {
         let n = unsent_in_a_row(c)?;
         if n >= UNSENT_BUYS {
             return db::pause(
@@ -310,7 +354,7 @@ fn buy_never_left(c: &Connection, i: &Intent, why: &str, t: i64) -> Result<()> {
                 &format!("连续 {n} 笔买单没有发出，没有花钱。最近一笔：{why}\n{about}"),
             );
         }
-        open = format!("，也没有暂停开仓（连续第 {n} 笔，满 {UNSENT_BUYS} 笔才暂停）");
+        open.push_str(&format!("（连续第 {n} 笔，满 {UNSENT_BUYS} 笔才暂停）"));
     }
     db::emit(
         c,
@@ -320,6 +364,84 @@ fn buy_never_left(c: &Connection, i: &Intent, why: &str, t: i64) -> Result<()> {
         &format!("{about} · 未买上，{why}\n没有花钱{open}"),
     )?;
     Ok(())
+}
+
+/// Whether an order that has not left yet still may. `fault` says what is wrong when it is
+/// not `ready`, or when one of the checks that every order has to pass fails.
+fn check_unsent(
+    c: &Connection,
+    cfg: &Config,
+    (i, sub): (&Intent, &Submission),
+    ready: bool,
+    fault: &str,
+    t: i64,
+) -> Result<Option<Stop>> {
+    if ready && allowed(c, i, sub, t)? && funds_ok_for(c, cfg, i, sub, t)? {
+        return Ok(over_limit(c, cfg, i, sub, t)?.map(Stop::Overtaken));
+    }
+    Ok(Some(if sub.plan.buy && trader_sold(c, i, sub)? {
+        Stop::Overtaken(SELLS_ALREADY.to_owned())
+    } else {
+        Stop::Fault(fault.to_owned())
+    }))
+}
+
+/// Voids an order that has not left. A buy is over with that. The exit a sale was for goes
+/// back into the queue if anything of it is still due; the venue takes requests at `from`.
+fn void_unsent(
+    c: &Connection,
+    cfg: &Config,
+    (i, sub): (&Intent, &Submission),
+    stop: &Stop,
+    from: i64,
+    t: i64,
+) -> Result<()> {
+    let hash = i.hash.as_str();
+    let (code, why) = match stop {
+        Stop::Fault(why) => (VOID_BEFORE_SEND, why),
+        Stop::Overtaken(why) => (OVERTAKEN, why),
+        Stop::Exit(Changed::Over(_, why) | Changed::Less(why)) => (OVERTAKEN, why),
+    };
+    orders::reconcile(c, cfg, hash, Status::Cancelled, Receipt::default(), t)?;
+    Intent::update_meta(c, hash, Some(VOID_BEFORE_SEND.into()), None, None, None)?;
+    Intent::update_lifecycle(
+        c,
+        hash,
+        None,
+        Some(code.into()),
+        Some(why.clone()),
+        Some("PREFLIGHT".into()),
+    )?;
+    if sub.plan.buy {
+        return buy_never_left(c, i, why, matches!(stop, Stop::Fault(_)), t);
+    }
+    let again = match (stop, &sub.exit) {
+        (Stop::Exit(Changed::Over(reason, note)), Some(pe)) => {
+            return call_off(c, pe, hash, (reason, note), t);
+        }
+        (Stop::Exit(_), _) => Again::Less { hash, why },
+        _ => Again::Unsent { hash, why, from },
+    };
+    if exit_goes_on(c, cfg, sub, &again, t)? {
+        return Ok(());
+    }
+    sync_sell_exit_gap(
+        c,
+        cfg,
+        i,
+        Status::Cancelled,
+        sub.plan.amount,
+        t,
+        Some("实盘跟卖提交前作废，存在未平余仓，请核对"),
+    )?;
+    let about = format!(
+        "市场 {} · 跟随 {} · {}{} · {why}",
+        i.market,
+        crate::monitor::display_name(c, &i.leader)?,
+        i.side.cn(),
+        i.dir.cn()
+    );
+    sold_short(c, i, ZERO, why, (hash, &about), t)
 }
 
 /// Checks whether a chain receipt's fee violates the market's fee schedule or `intent.fee_hold`
@@ -600,48 +722,15 @@ fn claim_all_and_voided(
         // that makes the last checks. An order without it was never sent, even if an error
         // marked it unknown, so it can be voided. Claiming it writes nothing.
         let send = sub.attempted.is_none();
-        if send
-            && (intent.status != Status::Pending
-                || !allowed_with_cfg(c, Some(cfg), &intent, &sub, time)?
-                || !funds_ok_for(c, cfg, &intent, &sub, time)?)
-        {
-            const WHY: &str = "保护状态变化或信号已过期，提交前已作废";
-            orders::reconcile(c, cfg, &hash, Status::Cancelled, Receipt::default(), time)?;
-            Intent::update_meta(c, &hash, Some(VOID_BEFORE_SEND.into()), None, None, None)?;
-            Intent::update_lifecycle(
-                c,
-                &hash,
-                None,
-                Some(VOID_BEFORE_SEND.into()),
-                Some(WHY.into()),
-                Some("PREFLIGHT".into()),
-            )?;
-            let again = Again::Unsent {
-                hash: &hash,
-                why: WHY,
-                from: time,
-            };
-            if p.buy {
-                buy_never_left(c, &intent, WHY, time)?;
-            } else if !exit_goes_on(c, cfg, &sub, &again, time)? {
-                sync_sell_exit_gap(
-                    c,
-                    cfg,
-                    &intent,
-                    Status::Cancelled,
-                    p.amount,
-                    time,
-                    Some("实盘跟卖提交前作废，存在未平余仓，请核对"),
-                )?;
-                let leader = crate::monitor::display_name(c, &intent.leader)?;
-                let stop = format!(
-                    "市场 {} · 跟随 {leader} · {}{} · {WHY}",
-                    intent.market,
-                    intent.side.cn(),
-                    intent.dir.cn()
-                );
-                sold_short(c, &intent, ZERO, WHY, (&hash, &stop), time)?;
-            }
+        let stop = if send {
+            let ready = intent.status == Status::Pending;
+            let fault = "保护状态变化或信号已过期，提交前已作废";
+            check_unsent(c, cfg, (&intent, &sub), ready, fault, time)?
+        } else {
+            None
+        };
+        if let Some(stop) = stop {
+            void_unsent(c, cfg, (&intent, &sub), &stop, time, time)?;
             if !voided_markets.iter().any(|m| m == &intent.market) {
                 voided_markets.push(intent.market.clone());
             }
@@ -1293,6 +1382,7 @@ impl Exchange {
         let hash = j.hash.clone();
         let sub = j.submission.clone();
         let cfg = net.cfg.clone();
+        let engine = net.engine.clone();
         let lease_id = self.lease_id.clone();
         let (transmit, voided) = net
             .db
@@ -1307,40 +1397,24 @@ impl Exchange {
                     Some(lid) => db::verify_exec_lease(c, lid, t)?,
                     None => true,
                 };
-                if !fresh
-                    || !lease_ok
-                    || !allowed_with_cfg(c, Some(&cfg), &intent, &sub, t)?
-                    || !funds_ok_for(c, &cfg, &intent, &sub, t)?
-                {
-                    orders::reconcile(c, &cfg, &hash, Status::Cancelled, Receipt::default(), t)?;
-                    Intent::update_meta(c, &hash, Some(VOID_BEFORE_SEND.into()), None, None, None)?;
-                    Intent::update_lifecycle(
-                        c,
-                        &hash,
-                        None,
-                        Some(VOID_BEFORE_SEND.into()),
-                        Some(why.clone()),
-                        Some("PREFLIGHT".into()),
-                    )?;
-                    let again = Again::Unsent {
-                        hash: &hash,
-                        why: &why,
-                        from,
-                    };
+                let order = (&intent, &sub);
+                let mut stop = check_unsent(c, &cfg, order, fresh && lease_ok, &why, t)?;
+                if stop.is_none() {
+                    // What the trader has done since. The feed brings a sale of theirs a
+                    // while before the ledger has it.
+                    let i = &intent;
                     if sub.plan.buy {
-                        buy_never_left(c, &intent, &why, t)?;
-                    } else if !exit_goes_on(c, &cfg, &sub, &again, t)? {
-                        sync_sell_exit_gap(
-                            c,
-                            &cfg,
-                            &intent,
-                            Status::Cancelled,
-                            sub.plan.amount,
-                            t,
-                            Some("实盘跟卖签名前保护检查未通过，存在未平余仓，请核对"),
-                        )?;
-                        sold_short(c, &intent, ZERO, &why, (&hash, &why), t)?;
+                        stop = engine
+                            .sale_on_its_way(&i.market, &i.leader, i.dir, t)
+                            .then(|| Stop::Overtaken(SELLS_ALREADY.to_owned()));
+                    } else if let Some(pe) = &sub.exit {
+                        stop = engine
+                            .exit_changed(c, pe, &sub.market, sub.plan.amount, t)?
+                            .map(Stop::Exit);
                     }
+                }
+                if let Some(stop) = stop {
+                    void_unsent(c, &cfg, order, &stop, from, t)?;
                     return Ok((false, true));
                 }
                 // Commit the once-only send marker *before* the request. A crashed
@@ -1466,7 +1540,7 @@ impl Exchange {
                     let why = format!("{reason}{detail_suffix}");
                     let what = format!("订单未发出（{why}），已作废");
                     if i.side == Side::Buy {
-                        buy_never_left(c, &i, &what, t)?;
+                        buy_never_left(c, &i, &what, true, t)?;
                         return Ok(Some(i.market));
                     }
                     let again = Again::Unsent {

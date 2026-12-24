@@ -400,7 +400,7 @@ fn a_ratio_set_on_the_console_sizes_entries_from_the_leaders_buy() -> Result<()>
     let mut s = Sim::new()?;
     start(&mut s)?;
     let lines = console(&mut s, |r| r.ratio = a("0.01"))?;
-    assert_eq!(lines, ["每单金额：5 U → 目标买入额 × 0.01"]);
+    assert_eq!(lines, ["每单金额：5 U → 目标买入额 × 1%"]);
     // 1% of the leader's 500 U is 5 U; of 300 U more it would be 8, capped at 5.
     let mut f = s.f(1, 0, U, Buy, "800");
     f.cash = a("400");

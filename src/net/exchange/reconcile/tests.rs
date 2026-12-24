@@ -1052,6 +1052,95 @@ async fn a_buy_whose_connection_hangs_has_not_been_sent() -> Result<()> {
     Ok(())
 }
 
+/// A buy that was right not to go says nothing about the others: it does not count towards
+/// the pause, and the faults before and after it still make one row.
+#[tokio::test]
+async fn a_buy_that_was_overtaken_does_not_count_as_a_fault() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    let mut c = db::open(&t.path)?;
+    let engine = &t.net.engine;
+    t.x.api.jwt().await?;
+    let mut faults = 0;
+    for (n, what) in [
+        "fault", "sale", "limit", "sale", "limit", "fault", "sale", "fault",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // The sales come between the buys.
+        let n = 2 * n as u64 + 1;
+        let mut risk = crate::risk::Risk::of(&t.net.cfg);
+        db::put(&c, "risk", &risk)?;
+        t.x.api.back_off_until(0);
+        t.buy(n, amount("50"))?
+            .with_context(|| format!("no order {n}"))?;
+        let j = t.take()?.unwrap();
+        match what {
+            "sale" => {
+                let i = &j.intent;
+                let place = (45, 4 + n);
+                engine.notify_target_sell_seen(&i.market, &i.leader, i.dir, place, now());
+            }
+            "limit" => {
+                risk.max_order = ONE;
+                db::put(&c, "risk", &risk)?;
+            }
+            _ => t.x.api.back_off_until(now() + 60_000),
+        }
+        faults += usize::from(what == "fault");
+        t.x.dispatch(&t.net, &j).await?;
+        assert_eq!(db::flag(&c, "pause")?, faults == 3, "{n}");
+        if faults < 3 {
+            let text = told(&c, RESULT)?.pop().unwrap();
+            let end = match what {
+                "fault" => format!("（连续第 {faults} 笔，满 3 笔才暂停）"),
+                _ => "\n没有花钱，也没有暂停开仓".to_owned(),
+            };
+            assert!(text.ends_with(&end), "{n}: {text}");
+        }
+        if what == "sale" {
+            // The ledger has it a moment later.
+            let mut sale = leader_sale(&j.intent.leader, now());
+            (sale.id, sale.block, sale.index) = (format!("sale:{n}"), 45, 4 + n);
+            let m = market()?;
+            let ob = Observation {
+                fill: &sale,
+                market: &m,
+                book: None,
+                observed: sale.time,
+                now: sale.time,
+                history: false,
+            };
+            db::write(&mut c, |c| engine.ingest(c, ob, &sale))?;
+        }
+    }
+    assert_eq!(t.calls.submits.load(SeqCst), 0);
+    // A reader gets the reason, and not the code that only the program needs.
+    let (cfg, w) = (&t.net.cfg, &t.net.watch);
+    let pages = [
+        crate::check::orders(&c, cfg, w, now())?,
+        crate::check::decisions(&c, cfg, w, now())?,
+        crate::review::page(&c, cfg, w, now())?,
+    ];
+    for page in pages {
+        assert!(
+            !page.contains("OVERTAKEN") && !page.contains("PREFLIGHT"),
+            "{page}"
+        );
+        assert!(!page.contains("VOID_BEFORE_SEND"), "{page}");
+        // What its state says is not said again after it.
+        let why = "交易接口退避中";
+        assert!(page.contains(why), "{page}");
+        assert!(page.lines().all(|l| l.matches(why).count() < 2), "{page}");
+    }
+    let page = crate::check::orders(&c, cfg, w, now())?;
+    assert!(page.contains(&format!("（{SELLS_ALREADY}）")), "{page}");
+    let page = crate::check::decisions(&c, cfg, w, now())?;
+    let sent = "→ 跟单买入，未买上（提交前保护检查未通过，已作废）：";
+    assert!(page.contains(&format!("{sent}{SELLS_ALREADY}\n")), "{page}");
+    Ok(())
+}
+
 /// Several buys in a row that never left mean that none gets through. A buy that the venue
 /// took starts the row again, with or without a fill, and so does a person's resume.
 #[tokio::test]
@@ -1193,6 +1282,446 @@ async fn a_buy_voided_by_a_persons_stop_leaves_it_theirs() -> Result<()> {
             let why = crate::check::pause_reason(&c, now())?;
             assert!(why.starts_with("手动暂停"), "{stop} {claimed}: {why}");
         }
+    }
+    Ok(())
+}
+
+/// A money limit becomes tighter while a buy of 5 U is on its way. The buy was made under the
+/// old one and must not go out any more. What still leaves room for it does not stop it.
+#[tokio::test]
+async fn a_limit_tightened_before_a_buy_is_sent_stops_it() -> Result<()> {
+    use crate::risk::{Risk, WalletRule};
+    type Change = fn(&mut Risk, &mut WalletRule);
+    async fn case((name, room, tight, why): (&str, Change, Change, &str)) -> Result<()> {
+        // Looked at when the loop takes the order, and again right before it is sent.
+        for (goes, claimed) in [(false, false), (false, true), (true, false), (true, true)] {
+            let case = format!("{name}, claimed {claimed}, room {goes}");
+            let t = TestRun::init(false).await?;
+            let c = db::open(&t.path)?;
+            let mut risk = Risk::of(&t.net.cfg);
+            risk.total_loss = amount("20");
+            db::put(&c, "risk", &risk)?;
+            // 3 U are lost already, today and since the total loss limit was set.
+            db::put(
+                &c,
+                "total_loss",
+                &json!({"since": now() - 60_000, "net_wei": -3_000_000_000_000_000_000_i64}),
+            )?;
+            let mut portfolio = Portfolio::load(&c, &t.net.cfg, now())?;
+            portfolio.loss = amount("3");
+            portfolio.save(&c)?;
+            let h = t.plan(amount("50"))?.context("no order")?;
+            let j = if claimed { t.take()? } else { None };
+            let text = told(&c, RESULT)?;
+            assert_eq!(j.is_some(), claimed, "{case}: {text:?}");
+            let mut rule = WalletRule::default();
+            if goes {
+                room(&mut risk, &mut rule);
+            } else {
+                tight(&mut risk, &mut rule);
+            }
+            db::put(&c, "risk", &risk)?;
+            let leader = t.net.watch.accounts[0].address.clone();
+            crate::risk::set_wallet_rule(&c, &leader, Some(rule), now())?;
+            let j = match claimed {
+                true => j,
+                false => t.take()?,
+            };
+            let text = told(&c, RESULT)?;
+            assert_eq!(j.is_some(), claimed || goes, "{case}: {text:?}");
+            if let Some(j) = j {
+                t.x.dispatch(&t.net, &j).await?;
+            }
+            assert_eq!(t.calls.submits.load(SeqCst), usize::from(goes), "{case}");
+            if goes {
+                continue;
+            }
+            assert_eq!(
+                Intent::by_hash(&c, &h)?.unwrap().status,
+                Status::Cancelled,
+                "{case}"
+            );
+            let text = told(&c, RESULT)?;
+            assert_eq!(text.len(), 1, "{case}: {text:?}");
+            assert!(
+                text[0].contains(&format!("未买上，发出前复核没有通过：{why}")),
+                "{case}: {text:?}"
+            );
+        }
+        Ok(())
+    }
+    let cases: [(&str, Change, Change, &str); 11] = [
+        (
+            "one order",
+            |r, _| r.max_order = amount("6"),
+            |r, _| r.max_order = ONE,
+            "单笔金额超限",
+        ),
+        (
+            "one market",
+            |r, _| r.max_market = amount("6"),
+            |r, _| r.max_market = ONE,
+            "单场累计已满",
+        ),
+        (
+            "the day's loss",
+            |r, _| r.loss = amount("9"),
+            |r, _| r.loss = amount("6"),
+            "当日亏损额度不足",
+        ),
+        (
+            "the total loss",
+            |r, _| r.total_loss = amount("9"),
+            |r, _| r.total_loss = amount("6"),
+            "累计亏损额度不足",
+        ),
+        (
+            "share of the balance",
+            |r, _| r.max_balance_pct = amount("0.5"),
+            |r, _| r.max_balance_pct = amount("0.02"),
+            "单笔余额占比超限",
+        ),
+        (
+            "the wallet's order",
+            |_, w| w.max_order = Some(amount("6")),
+            |_, w| w.max_order = Some(ONE),
+            "单笔金额超限",
+        ),
+        (
+            "the wallet's market",
+            |_, w| w.max_market = Some(amount("6")),
+            |_, w| w.max_market = Some(ONE),
+            "单钱包单场累计已满",
+        ),
+        (
+            "the wallet's open cost",
+            |_, w| w.max_open_cost = Some(amount("6")),
+            |_, w| w.max_open_cost = Some(ONE),
+            "单钱包最大持仓成本已满",
+        ),
+        (
+            "the wallet's day",
+            |_, w| w.daily_loss = Some(amount("6")),
+            |_, w| w.daily_loss = Some(ONE),
+            "单钱包日亏损已满",
+        ),
+        (
+            "the wallet's share of the balance",
+            |_, w| w.max_balance_pct = Some(amount("0.5")),
+            |_, w| w.max_balance_pct = Some(amount("0.02")),
+            "单笔余额占比超限",
+        ),
+        (
+            "the price",
+            |r, _| r.max_price = Some(amount("0.6")),
+            |r, _| r.max_price = Some(amount("0.3")),
+            "超过最高买价",
+        ),
+    ];
+    for (one, r) in cases
+        .iter()
+        .zip(futures_util::future::join_all(cases.map(case)).await)
+    {
+        r.with_context(|| one.0.to_owned())?;
+    }
+    Ok(())
+}
+
+/// While nothing has changed the last check lets every buy go that was just made, whatever
+/// the settings are. Then each limit in turn is set to exactly what the buy needs, which
+/// lets it go, and to a hair less, which does not.
+#[tokio::test]
+async fn the_last_check_agrees_with_the_one_that_made_the_buy() -> Result<()> {
+    use crate::orders::Position;
+    use crate::risk::{CopyMode, Risk, SizingMode, StreakState, WalletRule};
+    struct Dice(u64);
+    impl Dice {
+        fn of<T: Clone>(&mut self, faces: &[T]) -> T {
+            self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005);
+            self.0 = self.0.wrapping_add(1_442_695_040_888_963_407);
+            faces[(self.0 >> 33) as usize % faces.len()].clone()
+        }
+        fn u(&mut self, faces: &[&str]) -> Amount {
+            amount(self.of(faces))
+        }
+        fn maybe(&mut self, faces: &[&str]) -> Option<Amount> {
+            let on = self.of(&[true, false, false]);
+            let u = self.u(faces);
+            on.then_some(u)
+        }
+    }
+    let (mut made, mut adds, mut fees, mut rules, mut parts, mut early) = (0, 0, 0, 0, 0, 0);
+    for seed in 0..240_u64 {
+        let mut d = Dice(seed);
+        let t = TestRun::init(false).await?;
+        let cfg = &t.net.cfg;
+        let c = db::open(&t.path)?;
+        let leader = t.net.watch.accounts[0].address.clone();
+        let mut m = market()?;
+        if d.of(&[false, true]) {
+            m.protocol = Protocol::Predict;
+            m.exchange = PREDICT_EXCHANGE.to_owned();
+        }
+        // It started a minute ago, or starts in half a minute.
+        let before = d.of(&[false, false, true]);
+        if before {
+            (m.start, m.end) = (m.start + 90_000, m.end + 90_000);
+        }
+        m.valid_until = m.end;
+        t.net.cache.write().await.install(m)?;
+        let mut r = Risk::of(cfg);
+        (r.sizing_mode, r.ratio) = d.of(&[
+            (SizingMode::TargetCash, ZERO),
+            (SizingMode::TargetCash, amount("0.012")),
+            (SizingMode::TargetShares, amount("0.0137")),
+            (SizingMode::Balance, amount("0.13")),
+            (SizingMode::TargetNetPosition, amount("0.0173")),
+            (SizingMode::TargetNetPosition, amount("0.01")),
+        ]);
+        r.copy_mode = d.of(&[CopyMode::SingleLeader, CopyMode::Independent]);
+        r.fixed = d.u(&["3.7", "5"]);
+        r.max_order = d.u(&["4.1", "5", "8.8", "60"]);
+        r.max_market = d.u(&["9.3", "14", "80"]);
+        r.loss = d.u(&["13", "17.5", "90"]);
+        r.total_loss = d.u(&["0", "0", "15", "70"]);
+        r.max_balance_pct = d.u(&["0", "0", "0.09", "0.2"]);
+        r.dynamic_shrink = d.of(&[false, true]);
+        r.max_adds = d.of(&[0, 2, 3]);
+        r.add_max_order = d.u(&["0", "0", "3.3"]);
+        r.pre_round_max_order = d.u(&["0", "0", "3.6"]);
+        r.pre_round_allow_add = d.of(&[true, true, false]);
+        db::put(&c, "risk", &r)?;
+        let rule = WalletRule {
+            max_order: d.maybe(&["3.9", "6"]),
+            max_market: d.maybe(&["9.7", "30"]),
+            max_open_cost: d.maybe(&["9.1", "30"]),
+            daily_loss: d.maybe(&["9.9", "30"]),
+            max_balance_pct: d.maybe(&["0.08", "0.3"]),
+            add_max_order: d.maybe(&["3.1", "7"]),
+            ..Default::default()
+        };
+        // Directly: what a person may enter does not matter here.
+        db::put(&c, "wallet_rules", &json!({ &leader: &rule }))?;
+        let mut streaks = StreakState::load(&c, now())?;
+        streaks
+            .wallet_daily_loss
+            .insert(leader.clone(), d.u(&["0", "1.9"]));
+        streaks.save(&c)?;
+        let lost = d.u(&["0", "2.3"]);
+        let since = json!({"since": now() - 60_000, "net_wei": -(lost.0 as i64)});
+        db::put(&c, "total_loss", &since)?;
+        // Another position of the same wallet, or a part of this one, bought before.
+        let (held, basis) = (d.of(&["", "77", "78"]), d.u(&["1.1", "2.6"]));
+        let mut folio = Portfolio::load(&c, cfg, now())?;
+        folio.cash = amount("50");
+        folio.loss = lost;
+        if !held.is_empty() {
+            folio.positions.insert(
+                format!("{held}#{leader}"),
+                Position {
+                    leader: leader.clone(),
+                    dir: Direction::U,
+                    qty: basis.plus(basis)?,
+                    basis,
+                    spent: basis,
+                    opens: 1,
+                    adds: d.of(&[0, 1, 3]),
+                    last_buy_ms: 0,
+                    // The order that the next fill belongs to as well.
+                    buy_order_hashes: d.of(&[vec![], vec![keccak("source")]]),
+                    sold: false,
+                    seq: 1,
+                    leg_cost: basis,
+                    leg_proceeds: ZERO,
+                    buy_fee_shares: ZERO,
+                    rebate_shares: ZERO,
+                    buy_proof_height: 0,
+                    rebate_checked_height: 0,
+                    pre_buy_shares: ZERO,
+                },
+            );
+        }
+        folio.save(&c)?;
+        let Some(h) = t.plan(amount("50"))? else {
+            continue;
+        };
+        let i = Intent::by_hash(&c, &h)?.context("no order")?;
+        let sub = db::get::<Submission>(&c, &format!("job:{h}"))?.context("no job")?;
+        let at = sub.created;
+        let what = format!("seed {seed}: {r:?} {rule:?} holds {held:?} at {basis}");
+        let check = || over_limit(&c, cfg, &i, &sub, at);
+        assert_eq!(check()?, None, "{what}");
+        made += 1;
+        adds += usize::from(i.is_add);
+        fees += usize::from(i.fee_hold > ZERO);
+        rules += usize::from(rule != WalletRule::default());
+        parts += usize::from(i.same_order_partial && r.add_limit(Some(&rule)).most() <= 3);
+        early += usize::from(before);
+
+        // What it needs of each limit.
+        let (order, cost) = (sub.plan.maker, sub.plan.maker.plus(i.fee_hold)?);
+        let (all, here) = match held {
+            "" => (ZERO, ZERO),
+            "77" => (basis, basis),
+            _ => (basis, ZERO),
+        };
+        let wallet_lost = streaks.wallet_daily_loss[&leader];
+        type Set = fn(&mut Risk, &mut WalletRule, Amount);
+        let limits: [(&str, Set, Amount); 10] = [
+            ("单笔金额超限", |r, _, x| r.max_order = x, order),
+            ("单笔金额超限", |_, w, x| w.max_order = Some(x), order),
+            ("单场累计已满", |r, _, x| r.max_market = x, here.plus(cost)?),
+            (
+                "当日亏损额度不足",
+                |r, _, x| r.loss = x,
+                lost.plus(all)?.plus(cost)?,
+            ),
+            (
+                "累计亏损额度不足",
+                |r, _, x| r.total_loss = x,
+                lost.plus(all)?.plus(cost)?,
+            ),
+            (
+                "单钱包单场累计已满",
+                |_, w, x| w.max_market = Some(x),
+                here.plus(cost)?,
+            ),
+            (
+                "单钱包最大持仓成本已满",
+                |_, w, x| w.max_open_cost = Some(x),
+                all.plus(cost)?,
+            ),
+            (
+                "单钱包日亏损已满",
+                |_, w, x| w.daily_loss = Some(x),
+                wallet_lost.plus(all)?.plus(cost)?,
+            ),
+            (
+                "单次加仓金额超限",
+                |_, w, x| w.add_max_order = Some(x),
+                order,
+            ),
+            (
+                "盘前单笔金额超限",
+                |r, _, x| r.pre_round_max_order = x,
+                order,
+            ),
+        ];
+        for (reason, set, needs) in limits {
+            if reason == "单次加仓金额超限" && !i.is_add || reason == "盘前单笔金额超限" && !before
+            {
+                continue;
+            }
+            for (cap, goes) in [(needs, true), (Amount(needs.0 - 1), false)] {
+                let (mut r, mut w) = (r.clone(), rule.clone());
+                set(&mut r, &mut w, cap);
+                db::put(&c, "risk", &r)?;
+                db::put(&c, "wallet_rules", &json!({ &leader: w }))?;
+                match check()? {
+                    None => assert!(goes, "{reason} {cap}: {what}"),
+                    Some(why) => {
+                        let expected = format!("发出前复核没有通过：{reason}（");
+                        assert!(
+                            !goes && why.starts_with(&expected),
+                            "{reason} {cap}: {why}, {what}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    eprintln!(
+        "{made} buys, {adds} add to a position, {fees} hold a fee, {rules} with own rules, \
+         {parts} belong to an order that was followed already, {early} come before the start"
+    );
+    assert!(
+        made >= 80 && adds >= 40 && fees >= 40 && rules >= 70 && parts >= 5 && early >= 15,
+        "{made} {adds} {fees} {rules} {parts} {early}"
+    );
+    Ok(())
+}
+
+/// The switches for the time before a round starts hold for a buy on its way too.
+#[tokio::test]
+async fn a_buy_before_the_start_does_not_leave_once_that_is_off() -> Result<()> {
+    use crate::risk::Risk;
+    type Change = fn(&mut Risk);
+    // Half a minute before the start.
+    let cases: [(Change, bool, bool); 5] = [
+        (|_| {}, true, true),
+        (|r| r.pre_round_secs = 60, true, true),
+        (|r| r.pre_round_secs = 10, false, false),
+        (|r| r.allow_pre_round = false, false, false),
+        (|r| r.pre_round_allow_add = false, true, false),
+    ];
+    for (n, (change, opens, adds)) in cases.into_iter().enumerate() {
+        let t = TestRun::init(false).await?;
+        let mut m = market()?;
+        (m.start, m.end) = (m.start + 90_000, m.end + 90_000);
+        t.net.cache.write().await.install(m)?;
+        let h = t.plan(amount("50"))?.context("no order")?;
+        let c = db::open(&t.path)?;
+        let mut risk = Risk::of(&t.net.cfg);
+        risk.max_adds = 1;
+        change(&mut risk);
+        db::put(&c, "risk", &risk)?;
+        let mut i = Intent::by_hash(&c, &h)?.unwrap();
+        let sub = db::get::<Submission>(&c, &format!("job:{h}"))?.unwrap();
+        for (is_add, goes) in [(false, opens), (true, adds)] {
+            i.is_add = is_add;
+            let stop = over_limit(&c, &t.net.cfg, &i, &sub, sub.created)?;
+            assert_eq!(stop.is_none(), goes, "{n} {is_add}: {stop:?}");
+            assert!(stop.is_none_or(|why| why.contains("：盘前禁开（")));
+        }
+        // Once the round has started none of this matters.
+        i.is_add = false;
+        let started = over_limit(&c, &t.net.cfg, &i, &sub, sub.market.start)?;
+        assert_eq!(started, None);
+    }
+    Ok(())
+}
+
+/// What a buy did not get may be bought along with the next one. That is asked by the signal
+/// it came by, so the order has to carry it to the end.
+#[tokio::test]
+async fn what_a_buy_did_not_get_keeps_its_signal() -> Result<()> {
+    use crate::net_pos::{BuySignal, NetTrackState};
+    use crate::risk::{Risk, SizingMode};
+    // Of 10 shares for 5 U.
+    for (status, qty, cash) in [
+        (Status::Cancelled, "0", "0"),
+        (Status::PartialCancelled, "6", "3"),
+        (Status::Filled, "9.9", "5"),
+    ] {
+        let t = TestRun::init(false).await?;
+        let mut c = db::open(&t.path)?;
+        let cfg = &t.net.cfg;
+        let mut risk = Risk::of(cfg);
+        (risk.sizing_mode, risk.ratio) = (SizingMode::TargetNetPosition, amount("0.01"));
+        db::put(&c, "risk", &risk)?;
+        let h = t.plan(amount("50"))?.context("no order")?;
+        let i = Intent::by_hash(&c, &h)?.unwrap();
+        let came = BuySignal {
+            vwap: amount("0.5"),
+            cash: amount("500"),
+            window_ms: cfg.window_ms,
+            votes: 1,
+            passive: false,
+        };
+        assert_eq!(i.signal.as_ref(), Some(&came));
+        let receipt = Receipt {
+            cash: amount(cash),
+            qty: amount(qty),
+            fee_asset: ZERO,
+        };
+        db::write(&mut c, |c| {
+            orders::reconcile(c, cfg, &h, status, receipt, now())
+        })?;
+        let left = NetTrackState::load(&c, "77", &i.leader, i.dir)?.unwrap();
+        let left: Vec<_> = left.pending_gaps.into_iter().collect();
+        assert_eq!(left.len(), 1, "{status:?}: {left:?}");
+        assert_eq!(left[0].remaining_shares, amount("10").minus(amount(qty))?);
+        assert_eq!(left[0].signal, Some(came), "{status:?}");
     }
     Ok(())
 }
@@ -1851,6 +2380,7 @@ async fn claim_all_prioritizes_unsent_protective_sell_ahead_of_stale_unknown_ord
         net_limit_reason: None,
         net_round_id: None,
         signal_time_ms: 0,
+        signal: None,
     };
     let sell_sub = Submission {
         plan: sell_plan,
@@ -2109,6 +2639,7 @@ async fn predict_v2_malformed_evidence_log_errors_without_advancing_checkpoint()
             net_limit_reason: None,
             net_round_id: None,
             signal_time_ms: 0,
+            signal: None,
         },
         submission: Submission {
             plan,
@@ -2559,7 +3090,7 @@ async fn a_leftover_on_the_other_side_does_not_void_a_buy_before_it_is_sent() ->
                 &format!("target:77:{wa}"),
                 &json!({"up": amount("1000"), "down": other, "last": [52u64, 1u64], "last_sub": 0u64}),
             )?;
-            allowed_with_cfg(tx, Some(&t.net.cfg), &j.intent, &j.submission, at)
+            allowed(tx, &j.intent, &j.submission, at)
         })
     };
     assert!(held(ZERO)?);
@@ -2572,7 +3103,7 @@ async fn a_leftover_on_the_other_side_does_not_void_a_buy_before_it_is_sent() ->
     Ok(())
 }
 
-/// A03 & C03: Pre-send `allowed_with_cfg` aborts when leader is muted, target sells/reduces
+/// A03 & C03: Pre-send `allowed` aborts when leader is muted, target sells/reduces
 /// balance, or `exec_lease` is lost; `reconcile_only` blocks dispatch and skips venue cancels.
 #[tokio::test]
 async fn a03_c03_pre_send_recheck_reconcile_only_and_exec_lease_guards() -> Result<()> {
@@ -2593,13 +3124,7 @@ async fn a03_c03_pre_send_recheck_reconcile_only_and_exec_lease_guards() -> Resu
     j.submission.target_qty_at_reserve = Some(amount("1000"));
 
     // Baseline: allowed when unmuted, target still >= 1000, and lease held.
-    assert!(allowed_with_cfg(
-        &c,
-        Some(&t.net.cfg),
-        &j.intent,
-        &j.submission,
-        check_ms
-    )?);
+    assert!(allowed(&c, &j.intent, &j.submission, check_ms)?);
 
     // A03 (1): Target sells down below `target_qty_at_reserve` -> abort pre-send!
     db::write(&mut c, |tx| {
@@ -2610,13 +3135,7 @@ async fn a03_c03_pre_send_recheck_reconcile_only_and_exec_lease_guards() -> Resu
         )
     })?;
     assert!(
-        !allowed_with_cfg(
-            &c,
-            Some(&t.net.cfg),
-            &j.intent,
-            &j.submission,
-            check_ms + 10
-        )?,
+        !allowed(&c, &j.intent, &j.submission, check_ms + 10)?,
         "A03: decreased target balance must abort pre-send"
     );
 
@@ -2641,13 +3160,7 @@ async fn a03_c03_pre_send_recheck_reconcile_only_and_exec_lease_guards() -> Resu
         Ok(())
     })?;
     assert!(
-        !allowed_with_cfg(
-            &c,
-            Some(&t.net.cfg),
-            &j.intent,
-            &j.submission,
-            check_ms + 20
-        )?,
+        !allowed(&c, &j.intent, &j.submission, check_ms + 20)?,
         "A03: muted leader must abort pre-send"
     );
 
@@ -2669,17 +3182,11 @@ async fn a03_c03_pre_send_recheck_reconcile_only_and_exec_lease_guards() -> Resu
         Ok(())
     })?;
     assert!(
-        !allowed_with_cfg(
-            &c,
-            Some(&t.net.cfg),
-            &j.intent,
-            &j.submission,
-            check_ms + 30
-        )?,
+        !allowed(&c, &j.intent, &j.submission, check_ms + 30)?,
         "C03: lost exec_lease must abort pre-send"
     );
 
-    // C03 (2): `reconcile_only = true` blocks pre-send `allowed_with_cfg` and `dispatch`
+    // C03 (2): `reconcile_only = true` blocks pre-send `allowed` and `dispatch`
     // without calling venue submit or cancel endpoints.
     db::write(&mut c, |tx| {
         db::release_exec_lease(tx, "inst-other")?;
@@ -2688,13 +3195,7 @@ async fn a03_c03_pre_send_recheck_reconcile_only_and_exec_lease_guards() -> Resu
         Ok(())
     })?;
     assert!(
-        !allowed_with_cfg(
-            &c,
-            Some(&t.net.cfg),
-            &j.intent,
-            &j.submission,
-            check_ms + 40
-        )?,
+        !allowed(&c, &j.intent, &j.submission, check_ms + 40)?,
         "C03: reconcile_only flag must block pre-send"
     );
     let ro_x = Exchange {
@@ -3139,8 +3640,15 @@ struct Exit {
 }
 impl Exit {
     async fn new() -> Result<Self> {
+        Self::with(|_| {}).await
+    }
+    /// With these settings.
+    async fn with(set: fn(&mut crate::risk::Risk)) -> Result<Self> {
         let t = TestRun::init(false).await?;
         let c = db::open(&t.path)?;
+        let mut risk = crate::risk::Risk::of(&t.net.cfg);
+        set(&mut risk);
+        db::put(&c, "risk", &risk)?;
         t.plan(amount("50"))?.expect("buy intent");
         t.x.dispatch(&t.net, &t.take()?.unwrap()).await?;
         t.x.poll(&t.net, &t.take()?.unwrap()).await?;
@@ -3207,6 +3715,31 @@ impl Exit {
             history: false,
         };
         db::write(&mut self.c, |c| self.t.net.engine.ingest(c, ob, &sale))
+    }
+    /// The account buys `qty` shares of the side again.
+    async fn buys_back(&mut self, qty: &str) -> Result<()> {
+        if amount(qty) > ZERO {
+            self.buys(qty, None).await?;
+        }
+        Ok(())
+    }
+    async fn buys(&mut self, qty: &str, book: Option<&Book>) -> Result<crate::engine::Decision> {
+        let at = now();
+        let mut f = leader_sale(&self.leader, at);
+        f.qty = amount(qty);
+        (f.id, f.side, f.block) = ("back:77".into(), Side::Buy, 48);
+        (f.tx, f.hash) = (keccak("back"), keccak("back order"));
+        f.cash = f.qty.cost(amount("0.5"))?;
+        let m = self.t.net.cache.read().await.markets["77"].clone();
+        let ob = Observation {
+            fill: &f,
+            market: &m,
+            book,
+            observed: at,
+            now: at,
+            history: false,
+        };
+        db::write(&mut self.c, |c| self.t.net.engine.ingest(c, ob, &f))
     }
     /// One turn of the order loop: takes the next order and sends it.
     async fn send(&self) -> Result<()> {
@@ -3367,6 +3900,323 @@ async fn a_follow_sell_that_never_left_is_made_again_and_sent_once() -> Result<(
         .zip(futures_util::future::join_all(faults.map(case)).await)
     {
         r.with_context(|| (*fault).to_owned())?;
+    }
+    Ok(())
+}
+
+/// Adding to a position is turned off, or its number is used up, while an add is on its way.
+#[tokio::test]
+async fn an_add_does_not_leave_once_adding_is_over() -> Result<()> {
+    use crate::risk::{Risk, WalletRule};
+    type Change = fn(&mut Risk, &mut WalletRule);
+    let cases: [(Option<&str>, Change); 5] = [
+        (Some("禁止同向加仓"), |r, _| {
+            (r.net_continuous_add, r.max_adds) = (false, 0);
+        }),
+        (Some("禁止同向加仓"), |_, w| w.max_adds = Some(0)),
+        // The one on its way is the first.
+        (None, |r, _| r.max_adds = 1),
+        (None, |_, w| w.max_adds = Some(1)),
+        (None, |_, _| {}),
+    ];
+    for (n, (now_is, change)) in cases.into_iter().enumerate() {
+        let mut s = Exit::with(|r| {
+            r.sizing_mode = crate::risk::SizingMode::TargetNetPosition;
+            r.ratio = amount("0.01");
+            (r.instant_follow, r.auto_sync_in_flight) = (true, false);
+        })
+        .await?;
+        s.venue_sizes().await?;
+        db::put(&s.c, "funds_ready", &true)?;
+        let book = Book {
+            time: now(),
+            asks: vec![(amount("0.5"), amount("50"))],
+            bids: vec![(amount("0.48"), amount("50"))],
+        };
+        let d = s.buys("600", Some(&book)).await?;
+        let j = s.t.take()?.with_context(|| format!("{d:?}"))?;
+        assert!(j.intent.is_add);
+        let mut risk = Risk::load(&s.c, &s.t.net.cfg)?;
+        let mut rule = WalletRule::default();
+        change(&mut risk, &mut rule);
+        db::put(&s.c, "risk", &risk)?;
+        crate::risk::set_wallet_rule(&s.c, &s.leader, Some(rule), now())?;
+        s.t.x.dispatch(&s.t.net, &j).await?;
+        assert_eq!(s.sent(), usize::from(now_is.is_none()), "{n}");
+        if let Some(now_is) = now_is {
+            let text = told(&s.c, RESULT)?.pop().unwrap();
+            let why = format!(
+                "未买上，发出前复核没有通过：同向加仓次数已满（已加仓 0 次，现在{now_is}）\n没有花钱，也没有暂停开仓"
+            );
+            assert!(text.ends_with(&why), "{n}: {text}");
+        }
+        s.untroubled()?;
+    }
+    Ok(())
+}
+
+/// The limits are for buying. However tight they are by now, a sale goes out.
+#[tokio::test]
+async fn no_limit_keeps_a_follow_sell_from_leaving() -> Result<()> {
+    let mut s = Exit::new().await?;
+    s.sells(1, "1000").await?.intent.expect("order");
+    let least = Amount(1);
+    let mut risk = crate::risk::Risk::load(&s.c, &s.t.net.cfg)?;
+    (risk.max_order, risk.max_market, risk.loss) = (least, least, least);
+    risk.max_balance_pct = least;
+    (risk.max_price, risk.max_markets) = (Some(least), 0);
+    db::put(&s.c, "risk", &risk)?;
+    let rule = crate::risk::WalletRule {
+        max_order: Some(least),
+        max_market: Some(least),
+        max_open_cost: Some(least),
+        max_price: Some(least),
+        max_balance_pct: Some(least),
+        daily_loss: Some(least),
+        add_max_order: Some(least),
+        max_adds: Some(0),
+        ..Default::default()
+    };
+    let rules = std::collections::BTreeMap::from([(s.leader.clone(), rule)]);
+    db::put(&s.c, "wallet_rules", &rules)?;
+    s.send().await?;
+    s.check().await?;
+    assert_eq!((s.sent(), s.holds()?), (1, ZERO));
+    s.untroubled()
+}
+
+/// The trader buys back after their sale, while our order for it has not left yet. Shares
+/// they hold again are not sold: the order is voided, and what is still due goes at once.
+#[tokio::test]
+async fn a_follow_sell_does_not_leave_with_shares_the_trader_has_bought_back() -> Result<()> {
+    /// How much they sell of their 1000 shares, how much they buy back, and what we sell of
+    /// every 1000 of ours in the end.
+    async fn case((sold, back, ours): (&str, &str, u128)) -> Result<()> {
+        let mut s = Exit::new().await?;
+        let d = s.sells(1, sold).await?;
+        assert_eq!(d.reason, "SELL");
+        let first = d.intent.expect("order");
+        let asked = Intent::by_hash(&s.c, &first)?.unwrap().expected.qty;
+        s.buys_back(back).await?;
+        s.send().await?;
+        let order = Intent::by_hash(&s.c, &first)?.unwrap();
+        let due = Amount(s.held.0 * ours / 1000);
+        let (reason, now_for) = s.decision(1)?;
+        if due == asked {
+            assert_eq!((s.sent(), reason.as_str()), (1, "SELL"));
+            assert_eq!(now_for.as_ref(), Some(&first));
+        } else {
+            assert_eq!((order.status, order.filled.qty), (Status::Cancelled, ZERO));
+            assert!(!orders::intent_submitted_to_venue(&order));
+            assert_eq!(s.sent(), 0);
+        }
+        if due == ZERO {
+            // It is over. The person was told of the sale, so they are told that it is off.
+            assert_eq!((reason.as_str(), now_for), ("目标已买回", None));
+            assert!(s.queue()?.is_empty());
+            let text = told(&s.c, RESULT)?.pop().unwrap();
+            assert!(text.contains(" · 卖涨 · 不用卖了，目标又买回到 "), "{text}");
+        } else {
+            if due != asked {
+                // The next order is there already, for what is due now.
+                assert_eq!(reason, "SELL");
+                let next = Intent::by_hash(&s.c, &now_for.unwrap())?.unwrap();
+                assert!(next.hash != first && next.status == Status::Pending);
+                assert_eq!(next.requested, due);
+                s.send().await?;
+            }
+            s.check().await?;
+        }
+        assert_eq!(s.sent(), usize::from(due > ZERO));
+        assert_eq!(s.holds()?, s.held.minus(due)?);
+        s.untroubled()?;
+        // Nothing is left that could sell once more.
+        s.ready("50").await?;
+        assert_eq!(s.retry().await?, 0);
+        assert!(s.t.take()?.is_none());
+        Ok(())
+    }
+    let cases = [
+        // All of it, and more.
+        ("500", "500", 0),
+        ("1000", "1300", 0),
+        // A part of it.
+        ("1000", "500", 500),
+        ("500", "250", 250),
+        // Too little to keep a rest open for, as a fee refund is, or nothing.
+        ("1000", "5", 1000),
+        ("1000", "0", 1000),
+    ];
+    for (what, r) in cases
+        .iter()
+        .zip(futures_util::future::join_all(cases.map(case)).await)
+    {
+        r.with_context(|| format!("{what:?}"))?;
+    }
+    Ok(())
+}
+
+/// The same with the trader's net position followed. Their purchase came while our order was
+/// open, so it is noted to be made up for. With that order off, only what they have bought
+/// beyond their old holding is.
+#[tokio::test]
+async fn a_follow_sell_that_is_off_is_not_bought_back_either() -> Result<()> {
+    for (back, bought) in [("500", "0"), ("700", "2")] {
+        let mut s = Exit::with(|r| {
+            r.sizing_mode = crate::risk::SizingMode::TargetNetPosition;
+            r.ratio = amount("0.01");
+            r.instant_follow = true;
+            r.catchup_enabled = true;
+        })
+        .await?;
+        // What the first buy fell short of its plan is too little to buy, as on the venue.
+        s.venue_sizes().await?;
+        let first = s.sells(1, "500").await?.intent.expect("order");
+        s.buys_back(back).await?;
+        let st = crate::net_pos::NetTrackState::load(&s.c, "77", &s.leader, Direction::U)?;
+        let gaps = st.context("no state")?.pending_gaps;
+        assert!(
+            gaps.iter().any(|g| g.source_fill_id == "back:77"),
+            "{gaps:?}"
+        );
+        s.send().await?;
+        let order = Intent::by_hash(&s.c, &first)?.unwrap();
+        assert_eq!((order.status, s.sent()), (Status::Cancelled, 0));
+        s.ready("50").await?;
+        db::put(&s.c, "funds_ready", &true)?;
+        let made = s.retry().await?;
+        assert_eq!(made, usize::from(bought != "0"), "{back}");
+        if let Some(j) = s.t.take()? {
+            // Now it comes with the rest.
+            let more = j.intent.expected.qty.minus(amount(bought))?;
+            assert!(j.submission.plan.buy && more < amount("0.05"), "{more}");
+        }
+        assert_eq!((s.sent(), s.holds()?), (0, s.held));
+        s.untroubled()?;
+    }
+    Ok(())
+}
+
+/// Following the sales of a wallet is turned off while an order for one is on its way.
+#[tokio::test]
+async fn a_follow_sell_does_not_leave_once_sales_are_no_longer_followed() -> Result<()> {
+    let mut s = Exit::new().await?;
+    let first = s.sells(1, "1000").await?.intent.expect("order");
+    let rule = crate::risk::WalletRule {
+        follow_sell: Some(false),
+        ..Default::default()
+    };
+    crate::risk::set_wallet_rule(&s.c, &s.leader, Some(rule), now())?;
+    s.send().await?;
+    let order = Intent::by_hash(&s.c, &first)?.unwrap();
+    assert_eq!((order.status, s.sent()), (Status::Cancelled, 0));
+    assert_eq!(s.decision(1)?, ("该钱包已关闭跟卖".to_owned(), None));
+    assert_eq!(s.holds()?, s.held);
+    assert!(s.queue()?.is_empty());
+    s.untroubled()
+}
+
+/// The trader sells while our buy after them is on its way. The ledger only has the sale
+/// after its block's header and the merge window, and the buy must not go out meanwhile: it
+/// would hold shares they no longer do, and opening would pause over it.
+#[tokio::test]
+async fn a_buy_does_not_leave_once_a_sale_of_the_trader_has_come() -> Result<()> {
+    let place = |n: u64| (45, 3 + n);
+    for (what, goes) in [
+        ("sale", false),
+        ("sale before the order was made", false),
+        ("sale in the ledger", false),
+        ("sale of another wallet", true),
+        ("sale of the other side", true),
+        ("sale in another round", true),
+        ("sale that a slower node repeats", true),
+        ("sale whose block was dropped", true),
+        ("nothing", true),
+    ] {
+        let t = TestRun::init(false).await?;
+        let mut c = db::open(&t.path)?;
+        let (engine, leader) = (
+            t.net.engine.clone(),
+            t.net.watch.accounts[0].address.clone(),
+        );
+        let comes = |place, at| {
+            engine.notify_target_sell_seen("77", &leader, Direction::U, place, at);
+        };
+        match what {
+            "sale before the order was made" => comes(place(1), now() - 40),
+            "sale whose block was dropped" => comes(place(1), now() - 11_000),
+            "sale that a slower node repeats" => {
+                // It is in the ledger, and they have bought since.
+                comes((44, 9), now() - 700);
+                let mut sale = leader_sale(&leader, now() - 600);
+                (sale.block, sale.index) = (44, 9);
+                let m = market()?;
+                let ob = Observation {
+                    fill: &sale,
+                    market: &m,
+                    book: None,
+                    observed: now() - 600,
+                    now: now() - 600,
+                    history: false,
+                };
+                db::write(&mut c, |c| engine.ingest(c, ob, &sale))?;
+                // The ledger does not know what they held before that sale.
+                db::put(&c, "lock:77", &false)?;
+                c.execute("DELETE FROM kv WHERE key LIKE 'target:%'", [])?;
+            }
+            _ => {}
+        }
+        let h = t
+            .plan(amount("50"))?
+            .with_context(|| format!("no order: {what}"))?;
+        let j = t.take()?.unwrap();
+        let other = &t.net.watch.accounts[1].address;
+        match what {
+            "sale" => comes(place(1), now()),
+            "sale that a slower node repeats" => comes((44, 9), now()),
+            "sale of another wallet" => {
+                engine.notify_target_sell_seen("77", other, Direction::U, place(1), now());
+            }
+            "sale of the other side" => {
+                engine.notify_target_sell_seen("77", &leader, Direction::D, place(1), now());
+            }
+            "sale in another round" => {
+                engine.notify_target_sell_seen("78", &leader, Direction::U, place(1), now());
+            }
+            "sale in the ledger" => {
+                let sale = leader_sale(&leader, now());
+                let m = t.net.cache.read().await.markets["77"].clone();
+                let ob = Observation {
+                    fill: &sale,
+                    market: &m,
+                    book: None,
+                    observed: now(),
+                    now: now(),
+                    history: false,
+                };
+                db::write(&mut c, |c| engine.ingest(c, ob, &sale))?;
+            }
+            _ => {}
+        }
+        t.x.dispatch(&t.net, &j).await?;
+        assert_eq!(t.calls.submits.load(SeqCst), usize::from(goes), "{what}");
+        if goes {
+            continue;
+        }
+        let i = Intent::by_hash(&c, &h)?.unwrap();
+        assert_eq!((i.status, i.filled.qty), (Status::Cancelled, ZERO));
+        assert!(!orders::intent_submitted_to_venue(&i));
+        // Nothing has failed, so it does not count towards the pause either.
+        let text = told(&c, RESULT)?;
+        let end = " · 买涨 · 未买上，对方已经开始卖出，本单没有发送\n没有花钱，也没有暂停开仓";
+        assert!(
+            text.len() == 1 && text[0].ends_with(end),
+            "{what}: {text:?}"
+        );
+        assert!(
+            !db::flag(&c, "pause")? && told(&c, PAUSED)?.is_empty(),
+            "{what}"
+        );
     }
     Ok(())
 }

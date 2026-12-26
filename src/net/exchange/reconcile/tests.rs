@@ -1126,7 +1126,7 @@ async fn a_buy_that_never_left_is_told_and_opening_goes_on() -> Result<()> {
             "book" => t.net.cache.write().await.books.clear(),
             "terms" => {
                 let mut cache = t.net.cache.write().await;
-                cache.markets.get_mut("77").unwrap().valid_until = now() - 1;
+                cache.markets.get_mut("77").unwrap().valid_until = 0;
             }
             "login" => t.x.api.back_off_until(now() + 60_000),
             "rate limit" => {
@@ -1176,10 +1176,19 @@ async fn a_buy_that_never_left_is_told_and_opening_goes_on() -> Result<()> {
         Ok(())
     }
     let faults = [
-        ("wallet check", "保护状态变化或信号已过期，提交前已作废"),
-        ("restart", "保护状态变化或信号已过期，提交前已作废"),
-        ("book", "签名前保护检查未通过，未提交订单"),
-        ("terms", "签名前保护检查未通过，未提交订单"),
+        (
+            "wallet check",
+            "上一笔订单刚发出或钱包核对刚失败，执行钱包还没重新核对好，提交前已作废",
+        ),
+        ("restart", "程序重启前没发出的订单不再补发，提交前已作废"),
+        (
+            "book",
+            "签名前保护检查未通过（这一场当时没有盘口数据），未提交订单",
+        ),
+        (
+            "terms",
+            "签名前保护检查未通过（这一场的市场信息没有刷新成功，或平台显示还不能交易），未提交订单",
+        ),
         ("login", "登录交易所失败（交易接口退避中），未提交订单"),
         ("rate limit", "订单未发出（交易接口退避中），已作废"),
         // With what the venue answered.
@@ -1203,6 +1212,427 @@ async fn a_buy_that_never_left_is_told_and_opening_goes_on() -> Result<()> {
         r.with_context(|| fault.0.to_owned())?;
     }
     Ok(())
+}
+
+/// A buy that is stopped right before it is signed says which check stopped it. One
+/// sentence used to stand for all of them, so that nobody could tell a book that had gone
+/// stale from a wallet that had not been checked again. What is stopped is as before.
+#[tokio::test]
+async fn a_buy_stopped_before_it_was_signed_names_the_check_that_stopped_it() -> Result<()> {
+    async fn case(what: &'static str) -> Result<()> {
+        let t = TestRun::init(false).await?;
+        let c = db::open(&t.path)?;
+        let h = t.plan(amount("50"))?.context("no order")?;
+        let wa = t.net.watch.accounts[0].address.clone();
+        let mut j = t.take()?.context("no job")?;
+        let limit = j.intent.limit;
+        let needs = short(j.submission.plan.maker.plus(j.intent.fee_hold)?);
+        let asks = |levels: &[(&str, &str)]| Book {
+            time: now(),
+            asks: levels.iter().map(|l| (amount(l.0), amount(l.1))).collect(),
+            bids: vec![(amount("0.48"), amount("50"))],
+        };
+        let wallet = |change: &dyn Fn(&mut State)| {
+            let mut state = db::get::<State>(&c, "funds:77")?.context("no wallet state")?;
+            change(&mut state);
+            db::put(&c, "funds:77", &state)
+        };
+        let mut process = None;
+        // What is told, and what follows a number in it that depends on the clock.
+        let (head, tail): (String, &str) = match what {
+            // The market and its book, which only this process knows.
+            "untracked" => {
+                t.net.cache.write().await.markets.remove("77");
+                ("这一场已经不在跟踪的市场里".into(), "")
+            }
+            "fee" => {
+                let mut cache = t.net.cache.write().await;
+                cache.markets.get_mut("77").unwrap().fee_rate_bps += 1;
+                ("这一场的手续费在决策后变了".into(), "")
+            }
+            "tick and smallest order" => {
+                let mut cache = t.net.cache.write().await;
+                let m = cache.markets.get_mut("77").unwrap();
+                m.precision += 1;
+                m.min_value = m.min_value.plus(ONE)?;
+                ("这一场的价格精度、最小下单量在决策后变了".into(), "")
+            }
+            "times" | "tokens" | "contract" | "asset" => {
+                let mut cache = t.net.cache.write().await;
+                let m = cache.markets.get_mut("77").unwrap();
+                let which = match what {
+                    "times" => {
+                        (m.start, m.end) = (m.start - 1000, m.end - 1000);
+                        "时间"
+                    }
+                    "tokens" => {
+                        for dir in m.tokens.values_mut() {
+                            *dir = match *dir {
+                                Direction::U => Direction::D,
+                                Direction::D => Direction::U,
+                            };
+                        }
+                        "涨跌代币"
+                    }
+                    "contract" => {
+                        m.is_neg_risk = !m.is_neg_risk;
+                        "交易合约"
+                    }
+                    // In none of the groups that have a name.
+                    _ => {
+                        m.asset.push('x');
+                        "参数"
+                    }
+                };
+                (format!("这一场的{which}在决策后变了"), "")
+            }
+            "not open" => {
+                let mut cache = t.net.cache.write().await;
+                cache.markets.get_mut("77").unwrap().valid_until = 0;
+                (
+                    "这一场的市场信息没有刷新成功，或平台显示还不能交易".into(),
+                    "",
+                )
+            }
+            "old terms" => {
+                let mut cache = t.net.cache.write().await;
+                cache.markets.get_mut("77").unwrap().valid_until = now() - 5;
+                ("这一场的市场信息过期了 ".into(), " 毫秒")
+            }
+            "closed" | "not yet" => {
+                let mut cache = t.net.cache.write().await;
+                let m = cache.markets.get_mut("77").unwrap();
+                // The same market for both, moved as a whole, so that only the time differs.
+                let by = if what == "closed" {
+                    -(m.end - now() + 1000)
+                } else {
+                    m.seconds * 3000
+                };
+                for m in [m, &mut j.submission.market] {
+                    (m.start, m.end) = (m.start + by, m.end + by);
+                }
+                let which = if what == "closed" {
+                    "这一场已经收盘"
+                } else {
+                    "这一场还没到能交易的时间"
+                };
+                (which.into(), "")
+            }
+            "no book" => {
+                t.net.cache.write().await.books.clear();
+                ("这一场当时没有盘口数据".into(), "")
+            }
+            "old book" => {
+                let mut cache = t.net.cache.write().await;
+                cache.books.get_mut("77").unwrap().time = now() - 20_000;
+                ("盘口已 ".into(), " 毫秒没有更新，最多 15000 毫秒")
+            }
+            "book ahead" => {
+                let mut cache = t.net.cache.write().await;
+                cache.books.get_mut("77").unwrap().time = now() + 5000;
+                ("盘口时间比本机时间晚 ".into(), " 毫秒")
+            }
+            "ask above" => {
+                let book = asks(&[("0.9", "50")]);
+                t.net.cache.write().await.books.insert("77".into(), book);
+                (format!("卖一 0.9 已高于限价 {limit}"), "")
+            }
+            "thin" => {
+                let book = asks(&[("0.5", "0.01"), ("0.9", "50")]);
+                t.net.cache.write().await.books.insert("77".into(), book);
+                (format!("限价 {limit} 以内的卖单不够买本单"), "")
+            }
+            "no asks" => {
+                let book = asks(&[]);
+                t.net.cache.write().await.books.insert("77".into(), book);
+                ("盘口没有卖单".into(), "")
+            }
+            "off tick" => {
+                let book = asks(&[("0.5000001", "50")]);
+                t.net.cache.write().await.books.insert("77".into(), book);
+                ("盘口价 0.5000001 不在最小价位上".into(), "")
+            }
+            // The ledger's switches and lists.
+            "lease of the order" | "lease of the process" => {
+                if what == "lease of the order" {
+                    j.submission.lease_id = Some("gone".into());
+                } else {
+                    process = Some(Exchange {
+                        api: Venue::local(Signer::ephemeral(false)?, t._server.url.join("v1/")?)?,
+                        wake: Notify::new(),
+                        recheck: Notify::new(),
+                        lease_id: Some("gone".into()),
+                        reconcile_only: false,
+                    });
+                }
+                ("本进程已不是当前的下单进程".into(), "")
+            }
+            "restart" => {
+                j.submission.expires = 0;
+                ("程序重启前没发出的订单不再补发".into(), "")
+            }
+            "late" => {
+                let made = now() - 20_000;
+                (j.submission.created, j.submission.expires) = (made, made + 15_000);
+                ("决策后 ".into(), " 毫秒才轮到发出，有效期只有 15000 毫秒")
+            }
+            "clock went back" => {
+                let made = now() + 60_000;
+                (j.submission.created, j.submission.expires) = (made, made + 15_000);
+                ("本机时间比决策时还早".into(), "")
+            }
+            "not live" => {
+                db::put(&c, "live", &false)?;
+                ("账本不在实盘状态".into(), "")
+            }
+            "reconcile only" => {
+                db::put(&c, "reconcile_only", &true)?;
+                ("当前只对账不下单".into(), "")
+            }
+            "emergency" => {
+                db::put(&c, "emergency", &true)?;
+                ("已紧急停止".into(), "")
+            }
+            "reorg" => {
+                db::put(&c, "reorg", &true)?;
+                ("链重组停机中".into(), "")
+            }
+            "frozen" => {
+                db::put(&c, "lock:77", &true)?;
+                ("这一场已被冻结".into(), "")
+            }
+            "wallet feed" => {
+                db::put(&c, "wallet_ready", &false)?;
+                ("执行钱包的订单推送没连上".into(), "")
+            }
+            "unlisted" => {
+                db::put(&c, follow::IN_FORCE, &Vec::<String>::new())?;
+                ("对方已不在跟单名单里".into(), "")
+            }
+            "paused" => {
+                db::put(&c, "pause", &true)?;
+                ("已暂停开仓".into(), "")
+            }
+            "muted" => {
+                db::put(&c, follow::MUTED, &vec![wa.clone()])?;
+                ("对方已被屏蔽".into(), "")
+            }
+            "both sides" => {
+                let both = json!({"up": amount("1000"), "down": amount("1000"),
+                    "last": [45u64, 3u64], "last_sub": 0u64});
+                db::put(&c, &format!("target:77:{wa}"), &both)?;
+                ("对方现在同时持有另一个方向".into(), "")
+            }
+            // The last check of the execution wallet.
+            "no wallet check" => {
+                c.execute("DELETE FROM kv WHERE key='funds:77'", [])?;
+                ("这一场还没有执行钱包的核对结果".into(), "")
+            }
+            "old wallet check" => {
+                wallet(&|s| s.time = now() - 20_000)?;
+                ("执行钱包已 ".into(), " 毫秒没有核对成功，最多 10000 毫秒")
+            }
+            "wallet check ahead" => {
+                wallet(&|s| s.time = now() + 5000)?;
+                ("执行钱包的核对结果比本机时间还新".into(), "")
+            }
+            "no sale approval" => {
+                wallet(&|s| s.can_sell = false)?;
+                ("执行钱包没有给交易合约卖出授权".into(), "")
+            }
+            "nonce" => {
+                wallet(&|s| s.nonce = "7".into())?;
+                ("执行钱包的订单序号变了".into(), "")
+            }
+            "wallet not checked again" => {
+                db::put(&c, "funds_ready", &false)?;
+                (
+                    "上一笔订单刚发出或钱包核对刚失败，执行钱包还没重新核对好".into(),
+                    "",
+                )
+            }
+            "open orders" => {
+                wallet(&|s| s.orders_clear = false)?;
+                ("执行钱包在平台上还有别的挂单".into(), "")
+            }
+            "cash" => {
+                wallet(&|s| s.cash = amount("1.5"))?;
+                (format!("执行钱包现金 1.5 U 不够，本单要 {needs} U"), "")
+            }
+            "allowance" => {
+                wallet(&|s| s.allowance = amount("2"))?;
+                (
+                    format!("执行钱包给交易合约的 USDT 授权只有 2 U，本单要 {needs} U"),
+                    "",
+                )
+            }
+            other => bail!("no such case: {other}"),
+        };
+        match &process {
+            Some(other) => other.dispatch(&t.net, &j).await?,
+            None => t.x.dispatch(&t.net, &j).await?,
+        }
+        let i = Intent::by_hash(&c, &h)?.unwrap();
+        assert_eq!((i.status, i.filled.qty), (Status::Cancelled, ZERO));
+        assert!(!orders::intent_submitted_to_venue(&i));
+        assert_eq!(t.calls.submits.load(SeqCst), 0);
+        let why = i.held_back().context("no reason is kept")?;
+        let start = format!("签名前保护检查未通过（{head}");
+        let end = format!("{tail}），未提交订单");
+        assert!(why.starts_with(&start) && why.ends_with(&end), "{why}");
+        // Nothing else stands between them than the number, if there is one.
+        let between = &why[start.len()..why.len() - end.len()];
+        assert_eq!(between.is_empty(), tail.is_empty(), "{why}");
+        assert!(between.bytes().all(|b| b.is_ascii_digit()), "{why}");
+        // The message says the same, and so does a second look at the order.
+        let text = told(&c, RESULT)?;
+        let line = format!(" · 买涨 · 未买上，{why}\n没有花钱");
+        assert!(text.len() == 1 && text[0].contains(&line), "{text:?}");
+        assert!(t.take()?.is_none());
+        Ok(())
+    }
+    let all = [
+        "untracked",
+        "fee",
+        "tick and smallest order",
+        "times",
+        "tokens",
+        "contract",
+        "asset",
+        "not open",
+        "old terms",
+        "closed",
+        "not yet",
+        "no book",
+        "old book",
+        "book ahead",
+        "ask above",
+        "thin",
+        "no asks",
+        "off tick",
+        "lease of the order",
+        "lease of the process",
+        "restart",
+        "late",
+        "clock went back",
+        "not live",
+        "reconcile only",
+        "emergency",
+        "reorg",
+        "frozen",
+        "wallet feed",
+        "unlisted",
+        "paused",
+        "muted",
+        "both sides",
+        "no wallet check",
+        "old wallet check",
+        "wallet check ahead",
+        "no sale approval",
+        "nonce",
+        "wallet not checked again",
+        "open orders",
+        "cash",
+        "allowance",
+    ];
+    // A few at a time: each has a venue and a node of its own.
+    for some in all.chunks(8) {
+        let results = futures_util::future::join_all(some.iter().copied().map(case)).await;
+        for (what, r) in some.iter().zip(results) {
+            r.with_context(|| (*what).to_owned())?;
+        }
+    }
+    Ok(())
+}
+
+/// A sale that is stopped right before it is signed names the check as well, in the words
+/// of a sale: bids where a buy has asks, and shares where a buy has cash.
+#[tokio::test]
+async fn a_follow_sell_stopped_before_it_was_signed_names_the_check_that_stopped_it() -> Result<()>
+{
+    async fn case(what: &'static str) -> Result<()> {
+        let mut s = Exit::new().await?;
+        let d = s.sells(1, "1000").await?;
+        assert_eq!(d.reason, "SELL");
+        let first = d.intent.expect("order");
+        let mut j = s.t.take()?.context("no job")?;
+        let limit = j.intent.limit;
+        let book = |levels: &[(&str, &str)]| Book {
+            time: now(),
+            asks: vec![(amount("0.50"), amount("50"))],
+            bids: levels.iter().map(|l| (amount(l.0), amount(l.1))).collect(),
+        };
+        let why = match what {
+            "no bids" => {
+                let mut cache = s.t.net.cache.write().await;
+                cache.books.insert("77".into(), book(&[]));
+                "盘口没有买单".to_owned()
+            }
+            "bid below" => {
+                let mut cache = s.t.net.cache.write().await;
+                cache.books.insert("77".into(), book(&[("0.01", "50")]));
+                format!("买一 0.01 已低于限价 {limit}")
+            }
+            "thin" => {
+                let mut cache = s.t.net.cache.write().await;
+                let few = book(&[("0.48", "0.01"), ("0.01", "50")]);
+                cache.books.insert("77".into(), few);
+                format!("限价 {limit} 以上的买单不够卖本单")
+            }
+            "off tick" => {
+                let mut cache = s.t.net.cache.write().await;
+                cache
+                    .books
+                    .insert("77".into(), book(&[("0.4800001", "50")]));
+                "盘口价 0.4800001 不在最小价位上".to_owned()
+            }
+            "less than its least" => {
+                // The order was signed for more than these bids pay.
+                j.submission.plan.taker = amount("1000");
+                "按现在的买单卖出，到手不到本单的最低金额".to_owned()
+            }
+            "shares" => {
+                wallet_check(&s.c, amount("1"), now())?;
+                format!("执行钱包链上可卖 1 份，不够要卖的 {} 份", short(s.held))
+            }
+            other => bail!("no such case: {other}"),
+        };
+        s.t.x.dispatch(&s.t.net, &j).await?;
+        let order = Intent::by_hash(&s.c, &first)?.unwrap();
+        assert_eq!((order.status, order.filled.qty), (Status::Cancelled, ZERO));
+        assert_eq!((s.sent(), s.holds()?), (0, s.held));
+        let told = format!("签名前保护检查未通过（{why}），未提交订单");
+        assert_eq!(order.held_back(), Some(told.as_str()));
+        assert_eq!(order.held_back_by(), Some(why.as_str()));
+        Ok(())
+    }
+    let all = [
+        "no bids",
+        "bid below",
+        "thin",
+        "off tick",
+        "less than its least",
+        "shares",
+    ];
+    let results = futures_util::future::join_all(all.iter().copied().map(case)).await;
+    for (what, r) in all.iter().zip(results) {
+        r.with_context(|| (*what).to_owned())?;
+    }
+    Ok(())
+}
+
+/// Two amounts that differ are never shown as the same number: with two decimals where
+/// that tells them apart, and in full where it does not.
+#[test]
+fn amounts_that_differ_are_shown_apart() {
+    let both = |a: &str, b: &str| apart(amount(a), amount(b));
+    let text = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+    assert_eq!(both("1.5", "4.981"), text("1.5", "4.98"));
+    assert_eq!(both("4.9805", "4.981"), text("4.9805", "4.981"));
+    assert_eq!(
+        both("0", "0.000000000000000001"),
+        text("0", "0.000000000000000001")
+    );
 }
 
 /// The venue's address takes the connection and never answers on it. No buy can have
@@ -1332,7 +1762,8 @@ async fn a_buy_that_was_overtaken_does_not_count_as_a_fault() -> Result<()> {
         assert!(page.lines().all(|l| l.matches(why).count() < 2), "{page}");
     }
     let page = crate::check::orders(&c, cfg, w, now())?;
-    assert!(page.contains(&format!("（{SELLS_ALREADY}）")), "{page}");
+    let sent = "→ 未买上（提交前保护检查未通过，已作废）：";
+    assert!(page.contains(&format!("{sent}{SELLS_ALREADY}\n")), "{page}");
     let page = crate::check::decisions(&c, cfg, w, now())?;
     let sent = "→ 跟单买入，未买上（提交前保护检查未通过，已作废）：";
     assert!(page.contains(&format!("{sent}{SELLS_ALREADY}\n")), "{page}");

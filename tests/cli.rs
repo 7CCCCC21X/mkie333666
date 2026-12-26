@@ -245,6 +245,29 @@ fn stops_says_nothing_while_trading_and_names_each_stop_with_the_way_out() -> Re
     assert!(ok && said.is_empty(), "{said}{err}");
     Ok(())
 }
+/// 份额核对 takes its day as a plain word, the way every action of live.sh takes what it
+/// needs: the person at the server cannot type an option with dashes.
+#[test]
+fn the_share_check_takes_its_day_as_a_plain_word() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let run = |args: &[&str]| -> Result<(bool, String)> {
+        let out = bot(dir.path()).args(args).output()?;
+        Ok((out.status.success(), String::from_utf8(out.stdout)?))
+    };
+    let (ok, said) = run(&["shares"])?;
+    assert!(ok && said.starts_with("份额核对 · 今天 "), "{said}");
+    assert!(
+        said.contains("\n这一天没有看到名单里的账号买入。\n"),
+        "{said}"
+    );
+    let (ok, said) = run(&["shares", "2026-12-01"])?;
+    assert!(ok && said.starts_with("份额核对 · 2026-12-01\n"), "{said}");
+    let (ok, said) = run(&["shares", "昨天"])?;
+    assert!(ok && said.starts_with("份额核对 · 20"), "{said}");
+    let (ok, said) = run(&["shares", "x"])?;
+    assert!(ok && said.starts_with("用法：/shares"), "{said}");
+    Ok(())
+}
 #[test]
 fn comparison_is_read_only_and_does_not_invent_missing_books() -> Result<()> {
     let dir = tempfile::tempdir()?;

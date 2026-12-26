@@ -1130,6 +1130,9 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
 /// How many decisions 最近决策 lists, and how many orders 订单持仓 lists.
 const RECENT_DECISIONS: i64 = 10;
 const RECENT_ORDERS: i64 = 8;
+/// How much is shown of the check that stopped an order before it was sent. The longest
+/// that the bot writes itself fits.
+const HELD_BACK: usize = 64;
 
 /// What a recorded decision means, in plain words with this strategy's settings.
 pub(crate) fn explain(reason: &str, cfg: &Config) -> String {
@@ -1321,9 +1324,9 @@ pub fn decisions(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<
                 None => format!("订单{}", order_state(&status)),
             };
             write!(s, "，{state}")?;
-            let why = i.and_then(Intent::held_back);
+            let why = i.and_then(Intent::held_back_by);
             if let Some(why) = why.filter(|why| !state.contains(why)) {
-                write!(s, "：{}", clip(why, 48))?;
+                write!(s, "：{}", clip(why, HELD_BACK))?;
             }
         }
         s.push('\n');
@@ -1472,9 +1475,9 @@ pub fn orders(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Str
             clip(&i.market, 20),
             names.of(&i.leader),
         )?;
-        if let Some(why) = i.held_back() {
+        if let Some(why) = i.held_back_by() {
             if !state_label.contains(why) {
-                write!(s, "（{}）", clip(why, 48))?;
+                write!(s, "：{}", clip(why, HELD_BACK))?;
             }
         } else if let Some(ref code) = i.error_code {
             if let Some(ref msg) = i.error_message {
@@ -3951,6 +3954,109 @@ mod tests {
         // Paper has no execution wallet.
         db::put(&c, "live", &false)?;
         assert!(!orders(&c, &cfg, &w, T)?.contains("执行钱包"));
+        Ok(())
+    }
+
+    /// An order that the bot stopped itself shows which check stopped it, once, and
+    /// without the sentence around it that its state has said already. One written by a
+    /// version that named no check reads as it did.
+    #[test]
+    fn an_order_the_bot_held_back_shows_the_check_that_stopped_it() -> Result<()> {
+        let (c, cfg, w) = ledger(true)?;
+        healthy(&c)?;
+        let name = Graph::load(&c, &w)?.accounts[LEADER].name.clone();
+        let held = |n: u8, why: &str| -> Result<()> {
+            let (hash, id) = (format!("h{n}"), n.to_string());
+            let at = T - 60_000 * i64::from(n);
+            decide(
+                &c,
+                &id,
+                LEADER,
+                ("BUY", "U"),
+                (at, false),
+                "BUY",
+                Some(&hash),
+            )?;
+            order(
+                &c,
+                (&hash, &id, "5263346"),
+                (Side::Buy, Direction::U, LEADER),
+                "5",
+                Status::Cancelled,
+                ("0", "0"),
+            )?;
+            Intent::update_meta(&c, &hash, Some("VOID_BEFORE_SEND".into()), None, None, None)?;
+            let source = Some("PREFLIGHT".to_owned());
+            Intent::update_lifecycle(&c, &hash, None, None, Some(why.to_owned()), source)
+        };
+        let (before, after) = orders::UNSIGNED;
+        held(
+            1,
+            &format!("{before}盘口已 1200 毫秒没有更新，最多 1000 毫秒{after}"),
+        )?;
+        held(2, &format!("已暂停开仓{}", orders::UNTAKEN))?;
+        held(3, "签名前保护检查未通过，未提交订单")?;
+        let long = "很".repeat(70);
+        held(4, &format!("{before}{long}{after}"))?;
+        // What the venue answered about an order it cancelled is not a check of the bot's.
+        decide(
+            &c,
+            "5",
+            LEADER,
+            ("BUY", "U"),
+            (T - 300_000, false),
+            "BUY",
+            Some("h5"),
+        )?;
+        order(
+            &c,
+            ("h5", "5", "5263346"),
+            (Side::Buy, Direction::U, LEADER),
+            "5",
+            Status::Cancelled,
+            ("0", "0"),
+        )?;
+        let (code, said) = (Some("E42".to_owned()), Some("平台说不行".to_owned()));
+        Intent::update_lifecycle(&c, "h5", None, code, said, Some("EXCHANGE".to_owned()))?;
+        let state = "未买上（提交前保护检查未通过，已作废）";
+        let causes = [
+            "盘口已 1200 毫秒没有更新，最多 1000 毫秒".to_owned(),
+            "已暂停开仓".to_owned(),
+            "签名前保护检查未通过，未提交订单".to_owned(),
+            "很".repeat(HELD_BACK),
+        ];
+        let listed = orders(&c, &cfg, &w, T)?;
+        let decided = decisions(&c, &cfg, &w, T)?;
+        for cause in &causes {
+            let line = format!("→ {state}：{cause}");
+            assert!(listed.lines().any(|l| l == line), "{listed}");
+            let line = format!("→ 跟单买入，{state}：{cause}");
+            assert!(decided.lines().any(|l| l == line), "{decided}");
+        }
+        assert_eq!(
+            listed
+                .matches(&format!("，跟随 {name}\n→ {state}："))
+                .count(),
+            4
+        );
+        assert!(
+            listed.contains("\n→ 未成交，已作废（E42: 平台说不行）"),
+            "{listed}"
+        );
+        assert!(
+            decided
+                .lines()
+                .any(|l| l == "→ 跟单买入，订单未成交，已作废"),
+            "{decided}"
+        );
+        for page in [&listed, &decided] {
+            assert!(!page.contains("：平台说不行"), "{page}");
+            assert!(
+                !page.contains("未提交订单）") && !page.contains("PREFLIGHT"),
+                "{page}"
+            );
+            assert_eq!(page.matches("提交前已作废").count(), 0, "{page}");
+        }
         Ok(())
     }
 

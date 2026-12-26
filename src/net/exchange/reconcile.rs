@@ -65,6 +65,38 @@ impl Evidence {
             .is_some_and(|h| h.time / 1000 > plan.expiration + EXPIRY_MARGIN_S)
     }
 }
+/// Which terms of a market differ between `a` and `b`, named for a person.
+fn terms_changed(a: &Market, b: &Market) -> String {
+    let kind = |m: &Market| (m.is_neg_risk, m.is_yield_bearing, m.protocol);
+    let groups = [
+        (
+            "时间",
+            (a.seconds, a.start, a.end) != (b.seconds, b.start, b.end),
+        ),
+        ("涨跌代币", a.tokens != b.tokens),
+        ("交易合约", a.exchange != b.exchange || kind(a) != kind(b)),
+        ("价格精度", a.precision != b.precision),
+        (
+            "手续费",
+            (a.fee_rate_bps, a.maker_fee_bps, a.fee_exponent)
+                != (b.fee_rate_bps, b.maker_fee_bps, b.fee_exponent),
+        ),
+        (
+            "最小下单量",
+            (a.min_qty, a.min_value) != (b.min_qty, b.min_value),
+        ),
+    ];
+    let names = groups
+        .iter()
+        .filter(|g| g.1)
+        .map(|g| g.0)
+        .collect::<Vec<_>>();
+    if names.is_empty() {
+        "参数".to_owned()
+    } else {
+        names.join("、")
+    }
+}
 struct Job {
     hash: String,
     submission: Submission,
@@ -85,36 +117,89 @@ enum Stop {
 /// The code of an order that ended with [`Stop::Overtaken`].
 const OVERTAKEN: &str = "OVERTAKEN";
 const SELLS_ALREADY: &str = "对方已经开始卖出，本单没有发送";
+/// Another process holds the ledger's execution lease now, or this one's ran out.
+const LEASE_LOST: &str = "本进程已不是当前的下单进程";
 
+/// Two amounts that differ, as short as still shows them apart.
+fn apart(a: Amount, b: Amount) -> (String, String) {
+    let (x, y) = (short(a), short(b));
+    if x == y {
+        (a.to_string(), b.to_string())
+    } else {
+        (x, y)
+    }
+}
+
+/// How an order that was stopped right before it was signed is told. `which` is the check
+/// that it did not pass.
+fn unsigned(which: &str) -> String {
+    let (before, after) = orders::UNSIGNED;
+    format!("{before}{which}{after}")
+}
+/// How an order that was stopped when the order loop took it is told.
+fn untaken(which: &str) -> String {
+    format!("{which}{}", orders::UNTAKEN)
+}
+
+#[cfg(test)]
 fn allowed(c: &Connection, i: &Intent, sub: &Submission, t: i64) -> Result<bool> {
+    Ok(barred(c, i, sub, t)?.is_none())
+}
+
+/// What keeps the order `i` from going out now, in words for the person who reads why it
+/// did not. `None` if nothing does. The first thing found is named; the order is stopped
+/// by any of them alike.
+fn barred(c: &Connection, i: &Intent, sub: &Submission, t: i64) -> Result<Option<String>> {
+    let buy = sub.plan.buy;
     // Verify execution lease ownership right before sending (C03/A03).
     if let Some(lid) = sub.lease_id.as_deref()
         && !db::verify_exec_lease(c, lid, t)?
     {
-        return Ok(false);
+        return Ok(Some(LEASE_LOST.to_owned()));
     }
     // The list in force when the order goes out. Every live start stores one.
     let listed = follow::has(c, &i.leader)?.unwrap_or(false);
-    let base_ok = (sub.created..=sub.expires).contains(&t)
-        && db::flag(c, "live")?
-        && !db::flag(c, "reconcile_only")?
-        && !db::flag(c, "emergency")?
-        && !db::flag(c, "reorg")?
-        && !db::flag(c, &format!("lock:{}", i.market))?
-        && db::flag(c, "wallet_ready")?
-        // An exit only reduces a position the engine opened after an allowed account.
-        && (listed || !sub.plan.buy)
-        && (!sub.plan.buy || !db::flag(c, "pause")?);
-    if !base_ok {
-        return Ok(false);
+    if !(sub.created..=sub.expires).contains(&t) {
+        // `expires` is 0 for an order that a restart found unsent.
+        return Ok(Some(if sub.expires == 0 {
+            "程序重启前没发出的订单不再补发".to_owned()
+        } else if t > sub.expires {
+            let (age, span) = (t - sub.created, sub.expires - sub.created);
+            format!("决策后 {age} 毫秒才轮到发出，有效期只有 {span} 毫秒")
+        } else {
+            "本机时间比决策时还早".to_owned()
+        }));
     }
-    if !sub.plan.buy {
-        return Ok(true);
+    let stopped = if !db::flag(c, "live")? {
+        Some("账本不在实盘状态")
+    } else if db::flag(c, "reconcile_only")? {
+        Some("当前只对账不下单")
+    } else if db::flag(c, "emergency")? {
+        Some("已紧急停止")
+    } else if db::flag(c, "reorg")? {
+        Some("链重组停机中")
+    } else if db::flag(c, &format!("lock:{}", i.market))? {
+        Some("这一场已被冻结")
+    } else if !db::flag(c, "wallet_ready")? {
+        Some("执行钱包的订单推送没连上")
+    } else if buy && !listed {
+        // An exit only reduces a position the engine opened after an allowed account.
+        Some("对方已不在跟单名单里")
+    } else if buy && db::flag(c, "pause")? {
+        Some("已暂停开仓")
+    } else {
+        None
+    };
+    if let Some(why) = stopped {
+        return Ok(Some(why.to_owned()));
+    }
+    if !buy {
+        return Ok(None);
     }
     // A03: Re-check live BUY safety invariants right before signing/sending so changes
     // arriving during JWT auth or scheduling can never send a stale/oversized BUY.
     if follow::is_muted(c, &i.leader)? {
-        return Ok(false);
+        return Ok(Some("对方已被屏蔽".to_owned()));
     }
     let tgt = db::get::<crate::engine::Target>(c, &format!("target:{}:{}", i.market, i.leader))?
         .unwrap_or_default();
@@ -122,9 +207,9 @@ fn allowed(c: &Connection, i: &Intent, sub: &Submission, t: i64) -> Result<bool>
     // the trader's order rounding on the side they sold out of, is not one: refusing it here
     // voided a buy the engine had just accepted and paused opening over it.
     if tgt.get(i.dir.opposite()) >= sub.market.leftover() {
-        return Ok(false);
+        return Ok(Some("对方现在同时持有另一个方向".to_owned()));
     }
-    Ok(!trader_sold(c, i, sub)?)
+    Ok(trader_sold(c, i, sub)?.then(|| SELLS_ALREADY.to_owned()))
 }
 
 /// Whether the ledger has a sale of the trader that is newer than the buy `i` after them.
@@ -366,23 +451,42 @@ fn buy_never_left(c: &Connection, i: &Intent, why: &str, fault: bool, t: i64) ->
     Ok(())
 }
 
-/// Whether an order that has not left yet still may. `fault` says what is wrong when it is
-/// not `ready`, or when one of the checks that every order has to pass fails.
+/// What the caller knows of an order that has not left yet, before the checks here.
+enum Before<'a> {
+    /// Nothing wrong. If one of the checks that every order has to pass fails, this tells
+    /// it, given which one.
+    Fine(fn(&str) -> String),
+    /// This is wrong already, said in full. The checks are not made then.
+    Wrong(&'a str),
+}
+
+/// Whether an order that has not left yet still may. A fault names what stopped it.
 fn check_unsent(
     c: &Connection,
     cfg: &Config,
     (i, sub): (&Intent, &Submission),
-    ready: bool,
-    fault: &str,
+    before: Before<'_>,
     t: i64,
 ) -> Result<Option<Stop>> {
-    if ready && allowed(c, i, sub, t)? && funds_ok_for(c, cfg, i, sub, t)? {
-        return Ok(over_limit(c, cfg, i, sub, t)?.map(Stop::Overtaken));
-    }
+    let fault = match before {
+        Before::Wrong(fault) => fault.to_owned(),
+        Before::Fine(tell) => {
+            // The wallet is only looked at for an order that may go, as it always was: for
+            // a sale that look can freeze the market.
+            let found = match barred(c, i, sub, t)? {
+                None => funds_short(c, cfg, i, sub, t)?,
+                found => found,
+            };
+            let Some(which) = found else {
+                return Ok(over_limit(c, cfg, i, sub, t)?.map(Stop::Overtaken));
+            };
+            tell(&which)
+        }
+    };
     Ok(Some(if sub.plan.buy && trader_sold(c, i, sub)? {
         Stop::Overtaken(SELLS_ALREADY.to_owned())
     } else {
-        Stop::Fault(fault.to_owned())
+        Stop::Fault(fault)
     }))
 }
 
@@ -636,6 +740,7 @@ fn record_abnormal_fee_if_any(
     Ok(None)
 }
 
+#[cfg(test)]
 fn funds_ok_for(
     c: &Connection,
     cfg: &Config,
@@ -643,19 +748,52 @@ fn funds_ok_for(
     sub: &Submission,
     t: i64,
 ) -> Result<bool> {
+    Ok(funds_short(c, cfg, i, sub, t)?.is_none())
+}
+
+/// What in the last check of the execution wallet keeps the order `i` from going out, in
+/// words for the person who reads why it did not. `None` if the wallet covers it.
+fn funds_short(
+    c: &Connection,
+    cfg: &Config,
+    i: &Intent,
+    sub: &Submission,
+    t: i64,
+) -> Result<Option<String>> {
     let Some(state) = db::get::<State>(c, &format!("funds:{}", i.market))? else {
-        return Ok(false);
+        return Ok(Some("这一场还没有执行钱包的核对结果".to_owned()));
     };
-    let fresh = (-CLOCK_SKEW_MS..=cfg.reconcile_ms.min(10_000)).contains(&(t - state.time));
-    if !fresh || !state.can_sell || state.nonce != sub.plan.nonce {
-        return Ok(false);
+    let (age, most) = (t - state.time, cfg.reconcile_ms.min(10_000));
+    if !(-CLOCK_SKEW_MS..=most).contains(&age) {
+        return Ok(Some(if age < 0 {
+            "执行钱包的核对结果比本机时间还新".to_owned()
+        } else {
+            format!("执行钱包已 {age} 毫秒没有核对成功，最多 {most} 毫秒")
+        }));
+    }
+    if !state.can_sell {
+        return Ok(Some("执行钱包没有给交易合约卖出授权".to_owned()));
+    }
+    if state.nonce != sub.plan.nonce {
+        return Ok(Some("执行钱包的订单序号变了".to_owned()));
     }
     if sub.plan.buy {
         let required_cash = sub.plan.maker.plus(i.fee_hold)?;
-        Ok(db::flag(c, "funds_ready")?
-            && state.orders_clear
-            && state.cash >= required_cash
-            && state.allowance >= required_cash)
+        Ok(if !db::flag(c, "funds_ready")? {
+            Some("上一笔订单刚发出或钱包核对刚失败，执行钱包还没重新核对好".to_owned())
+        } else if !state.orders_clear {
+            Some("执行钱包在平台上还有别的挂单".to_owned())
+        } else if state.cash < required_cash {
+            let (has, needs) = apart(state.cash, required_cash);
+            Some(format!("执行钱包现金 {has} U 不够，本单要 {needs} U"))
+        } else if state.allowance < required_cash {
+            let (has, needs) = apart(state.allowance, required_cash);
+            Some(format!(
+                "执行钱包给交易合约的 USDT 授权只有 {has} U，本单要 {needs} U"
+            ))
+        } else {
+            None
+        })
     } else {
         // A protective SELL exit must not be blocked merely because an unrelated manual order
         // set `orders_clear = false`, YET must verify on-chain balance covers ALL open strategy
@@ -683,9 +821,12 @@ fn funds_ok_for(
                     )?;
                 }
             }
-            return Ok(false);
+            let (has, needs) = apart(available, required);
+            return Ok(Some(format!(
+                "执行钱包链上可卖 {has} 份，不够要卖的 {needs} 份"
+            )));
         }
-        Ok(true)
+        Ok(None)
     }
 }
 
@@ -743,9 +884,12 @@ fn claim_all_and_voided(
         // marked it unknown, so it can be voided. Claiming it writes nothing.
         let send = sub.attempted.is_none();
         let stop = if send {
-            let ready = intent.status == Status::Pending;
-            let fault = "保护状态变化或信号已过期，提交前已作废";
-            check_unsent(c, cfg, (&intent, &sub), ready, fault, time)?
+            let before = if intent.status == Status::Pending {
+                Before::Fine(untaken)
+            } else {
+                Before::Wrong("保护状态变化或信号已过期，提交前已作废")
+            };
+            check_unsent(c, cfg, (&intent, &sub), before, time)?
         } else {
             None
         };
@@ -1319,28 +1463,56 @@ impl Exchange {
             })
             .await
     }
-    async fn current_market(net: &Network, j: &Job) -> bool {
+    /// Why the market and its book no longer carry the order of `j` as it was made, in
+    /// words for the person who reads why it was not sent. `None` if they still do.
+    async fn stale_market(net: &Network, j: &Job) -> Option<String> {
         let t = now();
         let cache = net.cache.read().await;
         let Some(m) = cache.markets.get(&j.intent.market) else {
-            return false;
+            return Some("这一场已经不在跟踪的市场里".to_owned());
         };
         let mut terms = j.submission.market.clone();
         // valid_until is not serialized. Only fresh venue state may extend it.
         terms.valid_until = m.valid_until;
-        if m != &terms || t > m.valid_until || !(m.trade_open()..m.end).contains(&t) {
-            return false;
+        if m != &terms {
+            let which = terms_changed(m, &terms);
+            return Some(format!("这一场的{which}在决策后变了"));
+        }
+        if t > m.valid_until {
+            return Some(if m.valid_until == 0 {
+                "这一场的市场信息没有刷新成功，或平台显示还不能交易".to_owned()
+            } else {
+                let late = t - m.valid_until;
+                format!("这一场的市场信息过期了 {late} 毫秒")
+            });
+        }
+        if !(m.trade_open()..m.end).contains(&t) {
+            let which = if t >= m.end {
+                "这一场已经收盘"
+            } else {
+                "这一场还没到能交易的时间"
+            };
+            return Some(which.to_owned());
         }
         let Some(book) = cache.books.get(&m.id) else {
-            return false;
+            return Some("这一场当时没有盘口数据".to_owned());
         };
-        if !(-CLOCK_SKEW_MS..=net.cfg.book_age).contains(&(t - book.time)) {
-            return false;
+        let (age, most) = (t - book.time, net.cfg.book_age);
+        if !(-CLOCK_SKEW_MS..=most).contains(&age) {
+            return Some(if age < 0 {
+                format!("盘口时间比本机时间晚 {} 毫秒", -age)
+            } else {
+                format!("盘口已 {age} 毫秒没有更新，最多 {most} 毫秒")
+            });
         }
         let p = &j.submission.plan;
         let Ok(levels) = book.levels(j.intent.dir, j.intent.side) else {
-            return false;
+            return Some("盘口数据无效".to_owned());
         };
+        let limit = j.intent.limit;
+        let off_tick = |price: Amount| format!("盘口价 {price} 不在最小价位上");
+        // The best price there is against the order's limit.
+        let best = levels.first().map(|l| l.0);
         if p.buy {
             // Exact integer sweep: spending up to `p.maker` across valid ask levels `<= limit`
             // must yield at least the signed minimum `p.taker` shares.
@@ -1350,9 +1522,9 @@ impl Exchange {
             let target = U256::from(p.taker.0);
             for (price, size) in levels {
                 if !price.0.is_multiple_of(m.tick()) {
-                    return false;
+                    return Some(off_tick(price));
                 }
-                if price > j.intent.limit {
+                if price > limit {
                     break;
                 }
                 let p_u = U256::from(price.0);
@@ -1368,10 +1540,17 @@ impl Exchange {
                 cash_left -= cost;
                 shares += take;
                 if shares >= target {
-                    return true;
+                    return None;
                 }
             }
-            shares >= target
+            if shares >= target {
+                return None;
+            }
+            Some(match best {
+                None => "盘口没有卖单".to_owned(),
+                Some(ask) if ask > limit => format!("卖一 {ask} 已高于限价 {limit}"),
+                Some(_) => format!("限价 {limit} 以内的卖单不够买本单"),
+            })
         } else {
             // Exact integer sweep: selling `p.maker` shares across valid bid levels `>= limit`
             // must yield at least `p.taker` USDT.
@@ -1381,19 +1560,24 @@ impl Exchange {
             let min_usdt = U256::from(p.taker.0);
             for (price, size) in levels {
                 if !price.0.is_multiple_of(m.tick()) {
-                    return false;
+                    return Some(off_tick(price));
                 }
-                if price < j.intent.limit {
+                if price < limit {
                     break;
                 }
                 let take = left.min(U256::from(size.0));
                 proceeds += (take * U256::from(price.0)) / one;
                 left -= take;
                 if left == U256::ZERO {
-                    return proceeds >= min_usdt;
+                    return (proceeds < min_usdt)
+                        .then(|| "按现在的买单卖出，到手不到本单的最低金额".to_owned());
                 }
             }
-            false
+            Some(match best {
+                None => "盘口没有买单".to_owned(),
+                Some(bid) if bid < limit => format!("买一 {bid} 已低于限价 {limit}"),
+                Some(_) => format!("限价 {limit} 以上的买单不够卖本单"),
+            })
         }
     }
     async fn dispatch(&self, net: &Network, j: &Job) -> Result<()> {
@@ -1404,10 +1588,15 @@ impl Exchange {
         // Authentication can involve two network round trips. Recheck controls, book,
         // market terms and the durable reservation *after* authentication and before signing.
         let session = self.api.jwt().await;
-        let fresh = session.is_ok() && Self::current_market(net, j).await;
-        let why = match &session {
-            Ok(_) => "签名前保护检查未通过，未提交订单".to_owned(),
-            Err(e) => format!("登录交易所失败（{}），未提交订单", clip(&e.to_string(), 80)),
+        // What is wrong before the ledger is looked at, if anything.
+        let wrong = match &session {
+            Ok(_) => Self::stale_market(net, j)
+                .await
+                .map(|which| unsigned(&which)),
+            Err(e) => Some(format!(
+                "登录交易所失败（{}），未提交订单",
+                clip(&e.to_string(), 80)
+            )),
         };
         // A login the venue has put off fails again until then.
         let from = self.api.wait_until();
@@ -1430,7 +1619,13 @@ impl Exchange {
                     None => true,
                 };
                 let order = (&intent, &sub);
-                let mut stop = check_unsent(c, &cfg, order, fresh && lease_ok, &why, t)?;
+                let lost = unsigned(LEASE_LOST);
+                let before = match (&wrong, lease_ok) {
+                    (Some(wrong), _) => Before::Wrong(wrong),
+                    (None, false) => Before::Wrong(&lost),
+                    (None, true) => Before::Fine(unsigned),
+                };
+                let mut stop = check_unsent(c, &cfg, order, before, t)?;
                 if stop.is_none() {
                     // What the trader has done since. The feed brings a sale of theirs a
                     // while before the ledger has it.

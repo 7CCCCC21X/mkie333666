@@ -308,6 +308,11 @@ pub struct ExecTiming {
 
 /// Human-readable Chinese description of an order's exact terminal outcome, distinguishing
 /// exchange `EXPIRED`, exchange `CANCELLED`, bot-initiated cancel, `INVALIDATED`, and pre-send void.
+/// What stands around the check that stopped an order right before it was signed.
+pub const UNSIGNED: (&str, &str) = ("签名前保护检查未通过（", "），未提交订单");
+/// What follows the check that stopped an order when the order loop took it.
+pub const UNTAKEN: &str = "，提交前已作废";
+
 pub fn terminal_reason_cn(reason: Option<&str>, status: Status, buy: bool) -> String {
     match reason {
         Some("EXPIRED") => match status {
@@ -2044,6 +2049,14 @@ impl Intent {
         self.error_message
             .as_deref()
             .filter(|m| own && !m.is_empty())
+    }
+    /// The same without the words around it that the order's state says already: only
+    /// which check it was. A list of orders has a line for each.
+    pub fn held_back_by(&self) -> Option<&str> {
+        let why = self.held_back()?;
+        let (before, after) = UNSIGNED;
+        let within = why.strip_prefix(before).and_then(|x| x.strip_suffix(after));
+        Some(within.or_else(|| why.strip_suffix(UNTAKEN)).unwrap_or(why))
     }
     /// Atomically persists sanitized venue lifecycle diagnostics (`raw_venue_status`,
     /// `error_code`, `error_message`, `cancel_source`) on an existing intent row.

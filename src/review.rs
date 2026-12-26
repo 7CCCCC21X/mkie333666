@@ -51,7 +51,9 @@ pub struct Round {
     /// One USDT a share of the winner still held at the end. Known once the market settled,
     /// or once every share was sold.
     pub payout: Option<Amount>,
-    /// The followed account's average price in the window that triggered the first entry.
+    /// What the followed account paid a share in the buys that our filled orders of the first
+    /// direction followed, weighted by the shares each of ours got. That of the first order
+    /// while none has filled.
     pub leader_price: Amount,
     /// Our average price for the shares of the first direction.
     pub price: Option<Amount>,
@@ -147,6 +149,8 @@ struct Scan {
     sold_dir: [Amount; 2],
     /// Cost and gross shares of the first direction's buys.
     entry: (Amount, Amount),
+    /// What the same shares cost the trader, and how many of them have a price of theirs.
+    theirs: (Amount, Amount),
 }
 
 /// Loads all saved market winners in one prefix scan instead of one query per round.
@@ -249,6 +253,7 @@ pub fn rounds(c: &Connection, market: Option<&str>) -> Result<Vec<Round>> {
                     bought_net: [ZERO; 2],
                     sold_dir: [ZERO; 2],
                     entry: (ZERO, ZERO),
+                    theirs: (ZERO, ZERO),
                 });
                 at.insert(round_key, found.len() - 1);
                 found.len() - 1
@@ -278,6 +283,12 @@ pub fn rounds(c: &Connection, market: Option<&str>) -> Result<Vec<Round>> {
                 s.x.bought = s.x.bought.plus(f.qty)?;
                 if i.dir == s.x.dir {
                     s.entry = (s.entry.0.plus(f.cash)?, s.entry.1.plus(f.qty)?);
+                    // Every order followed a buy at a price of its own. Ours is an average
+                    // over all of them, and so theirs has to be one over the same shares.
+                    if i.vwap > ZERO {
+                        let cash = f.qty.ratio(i.vwap, ONE)?;
+                        s.theirs = (s.theirs.0.plus(cash)?, s.theirs.1.plus(f.qty)?);
+                    }
                 } else {
                     s.x.reversed = true;
                 }
@@ -309,6 +320,7 @@ pub fn rounds(c: &Connection, market: Option<&str>) -> Result<Vec<Round>> {
         bought_net,
         sold_dir,
         entry,
+        theirs,
     } in found
     {
         let indep_rebate_key = format!("{}#{}", x.market, x.leader);
@@ -397,6 +409,9 @@ pub fn rounds(c: &Connection, market: Option<&str>) -> Result<Vec<Round>> {
         };
         if entry.1 > ZERO {
             x.price = entry.0.ratio(ONE, entry.1).ok();
+        }
+        if theirs.1 > ZERO {
+            x.leader_price = theirs.0.ratio(ONE, theirs.1)?;
         }
         out.push(x);
     }
@@ -1000,7 +1015,7 @@ fn missed_side(
                 meta_parts.push(tp.join(" · "));
             }
         }
-        let held_back = i.held_back();
+        let held_back = i.held_back_by();
         if let Some(ref src) = i.cancel_source
             && !src.is_empty()
             && held_back.is_none()
@@ -1974,12 +1989,22 @@ pub fn page_for(c: &Connection, cfg: &Config, w: &Watchlist, arg: &str, t: i64) 
     }
     let mut tally = Tally::default();
     of(day).for_each(|x| tally.add(x));
+    // Who bought how much and how much of it we got, whether or not anything was bought.
+    let mut bought = String::new();
+    let share_lines = shares::review_lines(&shares::shares(c, cfg, &followed, from, to)?, &names);
+    if !share_lines.is_empty() {
+        bought.push_str("\n\n份额核对（对方买入 → 我们买上，发 /shares 看份额去了哪）：");
+        for line in share_lines {
+            write!(bought, "\n{line}").ok();
+        }
+    }
     if tally.rounds == 0 {
         s.push_str(if is_today {
             "还没有下单的场次"
         } else {
             "没有下单的场次"
         });
+        s.push_str(&bought);
     } else {
         write!(s, "{}，共花 {} U", tally.line(), short(tally.cost)).ok();
         let mut delays = of(day).filter_map(|x| x.delay_ms).collect::<Vec<_>>();
@@ -1991,6 +2016,7 @@ pub fn page_for(c: &Connection, cfg: &Config, w: &Watchlist, arg: &str, t: i64) 
         for (a, x) in by_leader(of(day)) {
             write!(s, "\n{}：{}", names.of(&a), x.line()).ok();
         }
+        s.push_str(&bought);
         let day_list = of(day).collect::<Vec<_>>();
         let bands = price_band_tallies(&day_list);
         if bands.len() > 1 {
@@ -2131,7 +2157,7 @@ pub fn page_for(c: &Connection, cfg: &Config, w: &Watchlist, arg: &str, t: i64) 
         }
     }
     s.push_str(
-        "\n\n发 /missed 看完整未跟排查，/review 昨天 或 /review YYYY-MM-DD 按天复盘，/wallet 用户名或地址 查单钱包。",
+        "\n\n发 /missed 看完整未跟排查，/shares 核对份额，/review 昨天 或 /review YYYY-MM-DD 按天复盘，/wallet 用户名或地址 查单钱包。",
     );
     Ok(s)
 }
@@ -2621,8 +2647,8 @@ pub fn missed_page(
                         )
                         .ok();
                         for row in by_m.iter().take(6) {
-                            let filled_tag = if row.filled_rounds > 0 {
-                                format!("已成交 {} 笔，", row.filled_rounds)
+                            let filled_tag = if row.filled_buys > 0 {
+                                format!("已成交 {} 笔，", row.filled_buys)
                             } else {
                                 String::new()
                             };
@@ -3759,6 +3785,7 @@ pub fn view(
                 "market": row.market,
                 "window": row.window,
                 "filled_rounds": row.filled_rounds,
+                "filled_buys": row.filled_buys,
                 "missed_total": row.missed_total,
                 "order_unfilled": row.order_unfilled,
                 "latest_ms": row.latest_ms,
@@ -4157,7 +4184,10 @@ pub fn pnl_page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<S
 struct MarketMissSummary {
     market: String,
     window: String,
+    /// Followed accounts with a buy of ours that filled in this market.
     filled_rounds: usize,
+    /// Buy orders of ours that filled in this market, which is what a reader counts.
+    filled_buys: usize,
     missed_total: usize,
     order_unfilled: usize,
     latest_ms: i64,
@@ -4168,9 +4198,10 @@ fn summarize_missed_by_market(
     missed_buys: &[Missed],
     day_rounds: &[&Round],
 ) -> Vec<MarketMissSummary> {
-    let mut filled_by_market: HashMap<&str, usize> = HashMap::new();
+    let mut filled_by_market: HashMap<&str, (usize, usize)> = HashMap::new();
     for r in day_rounds {
-        *filled_by_market.entry(r.market.as_str()).or_default() += 1;
+        let e = filled_by_market.entry(r.market.as_str()).or_default();
+        *e = (e.0 + 1, e.1 + r.buys);
     }
     struct Acc {
         window: String,
@@ -4202,11 +4233,15 @@ fn summarize_missed_by_market(
         .map(|(market, acc)| {
             let mut causes: Vec<(String, usize)> = acc.causes.into_iter().collect();
             causes.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            let filled_rounds = filled_by_market.get(market.as_str()).copied().unwrap_or(0);
+            let (filled_rounds, filled_buys) = filled_by_market
+                .get(market.as_str())
+                .copied()
+                .unwrap_or_default();
             MarketMissSummary {
                 market,
                 window: acc.window,
                 filled_rounds,
+                filled_buys,
                 missed_total: acc.missed_total,
                 order_unfilled: acc.order_unfilled,
                 latest_ms: acc.latest_ms,
@@ -5308,6 +5343,9 @@ pub fn quality_page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Resu
     }
     Ok(out.trim_end().to_owned())
 }
+
+mod shares;
+pub use shares::shares_page;
 
 #[cfg(test)]
 mod tests;

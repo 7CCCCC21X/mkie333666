@@ -900,6 +900,7 @@ fn short_skip_reason(raw: &str, cfg: &Config) -> String {
         "目标双边持仓" => "目标同时持有涨和跌".into(),
         "等待期间目标已减仓" => "等待回落期间目标已卖出".into(),
         "集群去重或反手次数已满" => "本场已有仓或反手已满".into(),
+        "小额暂存待合并" => "小额暂存（不到起订额，等合并）".into(),
         "临近收盘" => format!("离收盘不到 {} 秒", cfg.cutoff / 1000),
         "买入信号过期" => "买入信号过期".into(),
         other => explain(other, cfg).trim_start_matches("没跟：").to_owned(),

@@ -926,27 +926,8 @@ fn eval_market_spec_in(
                 if diag.precision_boundary_hit {
                     precision_boundary_hits += 1;
                 }
-                if diag.cause_code.starts_with("RISK_")
-                    || matches!(
-                        diag.cause_code.as_str(),
-                        "WALLET_COOLDOWN"
-                            | "CASH_INSUFFICIENT"
-                            | "MAX_ORDER_CAP"
-                            | "MAX_MARKET_CAP"
-                            | "MAX_MARKETS_CAP"
-                            | "DAILY_LOSS_CAP"
-                            | "TOTAL_LOSS_CAP"
-                            | "ZERO_BUDGET"
-                            | "WALLET_MARKET_CAP"
-                            | "WALLET_DAILY_CAP"
-                            | "DAILY_LOSS_LIMIT"
-                            | "WALLET_DAILY_LOSS"
-                            | "INSUFFICIENT_CASH"
-                            | "MAX_MARKETS"
-                            | "MARKET_CAP"
-                            | "ORDER_CAP"
-                    )
-                {
+                // What a limit turned away, by the one list the review keeps of it.
+                if crate::review::is_risk_cause(&diag.cause_code, "") {
                     risk_blocks += 1;
                 }
             }

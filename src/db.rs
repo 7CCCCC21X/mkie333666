@@ -781,8 +781,9 @@ pub fn prune(c: &mut Connection, now_ms: i64) -> Result<PruneStats> {
         let market = rest.split(':').next().unwrap_or("");
         Ok(get::<Value>(c, &format!("winner:{market}"))?.is_some())
     })?;
+    // The book a decision saw, by the time `pin_book_evidence` last wrote it.
     let book_evidence = Walk::next(c, "book_ev:", "prune_book_ev_cursor", |_, v| {
-        Ok(before(v, "last_ms"))
+        Ok(before(v, "updated_ms"))
     })?;
     let stats = write(c, |tx| {
         let mut protected = std::collections::BTreeSet::<String>::new();
@@ -806,7 +807,7 @@ pub fn prune(c: &mut Connection, now_ms: i64) -> Result<PruneStats> {
                 }
             }
         }
-        let protected_list: Vec<String> = protected.into_iter().collect();
+        let protected_list: Vec<String> = protected.iter().cloned().collect();
         let not_in = if protected_list.is_empty() {
             String::new()
         } else {
@@ -886,6 +887,11 @@ pub fn prune(c: &mut Connection, now_ms: i64) -> Result<PruneStats> {
         let mut del_kv = tx.prepare_cached("DELETE FROM kv WHERE key=?1")?;
         for walk in [&diags, &closed_tracks, &old_tracks, &book_evidence] {
             for (key, _) in &walk.found {
+                // Kept as long as the snapshots of its market are.
+                let market = key.strip_prefix("book_ev:");
+                if market.is_some_and(|m| protected.contains(m)) {
+                    continue;
+                }
                 del_kv.execute([key])?;
             }
             match &walk.stopped {
@@ -2337,7 +2343,7 @@ mod tests {
         let kinds: [(&str, &str); 4] = [
             ("diag:", "recorded_ms"),
             ("net_track_closed:", "last_updated_ms"),
-            ("book_ev:", "last_ms"),
+            ("book_ev:", "updated_ms"),
             // These go to the closed ones once their market has a winner.
             ("net_track:", "last_updated_ms"),
         ];

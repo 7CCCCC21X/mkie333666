@@ -258,6 +258,17 @@ fn over_limit(
         let detail = format!("买价 {}，最高买价 {}", short(plan.price), short(highest));
         return no("超过最高买价", detail);
     }
+    // The signature lets the venue fill at more than the price planned, up to the limit of
+    // the decision. A highest price that was lowered since has to hold for that as well.
+    if plan.maker > plan.taker.cost(highest)? {
+        // To the thousandth, as prices are quoted, unless that hides the difference.
+        let (mut cap, mut most) = (crate::units::price(i.limit), crate::units::price(highest));
+        if cap == most {
+            (cap, most) = (i.limit.to_string(), highest.to_string());
+        }
+        let detail = format!("本单最高可成交到 {cap}，最高买价 {most}");
+        return no("超过最高买价", detail);
+    }
     let own = Some(i.hash.as_str());
     let portfolio = Portfolio::load_but(c, cfg, t, own)?;
     let place = (i.market.as_str(), i.leader.as_str());
@@ -2336,9 +2347,11 @@ impl Exchange {
         }
         Ok(())
     }
-    pub(super) async fn try_drain_exits(&self, net: &Network, market_id: &str) {
+    /// Has the follow-sells that wait in `market_id` looked at. False if that failed, so
+    /// that a caller on a timer does not come back at once.
+    pub(in crate::net) async fn try_drain_exits(&self, net: &Network, market_id: &str) -> bool {
         if !net.engine.has_pending_exits_for(market_id) {
-            return;
+            return true;
         }
         let (m_live, b_live) = {
             let cache = net.cache.read().await;
@@ -2362,9 +2375,11 @@ impl Exchange {
                     // The engine may have noted a state that was then rolled back.
                     net.engine.mark_exits_dirty();
                     eprintln!("市场 {market_id} 排队的跟卖没能处理，稍后再试：{e:#}");
+                    return false;
                 }
             }
         }
+        true
     }
     pub(super) async fn try_drain_in_flight_buys(&self, net: &Network, market_id: &str) {
         if !net.engine.has_in_flight_gap_for(market_id) {

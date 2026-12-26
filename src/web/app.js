@@ -383,7 +383,8 @@
     return newFrac ? newInt + '.' + newFrac : newInt;
   }
   // A number alone is a percentage as well. Telegram asks for the sign.
-  function parseRatioInput(raw, label = '跟单比例') {
+  // `cap` is a limit a wallet may have of its own: left empty it is the global one.
+  function parseRatioInput(raw, label = '跟单比例', cap = false) {
     let t = String(raw || '').trim();
     if (!t) return { ok: false, error: label + '不能为空' };
     if (t.endsWith('%') || t.endsWith('％')) t = t.slice(0, -1).trim();
@@ -394,7 +395,12 @@
     const bi = parseDecToBigInt(dec);
     if (bi === null) return { ok: false, error: label + '格式不正确' };
     if (bi <= 0n) {
-      return { ok: false, error: label + '不能为 0（不会自动切回固定金额；如需恢复全局请选择继承全局）' };
+      return {
+        ok: false,
+        error: label + (cap
+          ? '不能为 0：不单独限制就留空，沿用全局设置'
+          : '不能为 0（不会自动切回固定金额；如需恢复全局请选择继承全局）'),
+      };
     }
     if (bi > 1000000000000000000n) {
       return { ok: false, error: label + '不能超过 100%' };
@@ -1864,7 +1870,7 @@
       }
     }
     if (bad.length) {
-      limitsError(bad.join('、') + '：请填写有效数字（比例/上限 0–1，同向确认 2–10，缩单最低 0.1–1，短等 0–2000 毫秒，加仓 0–10 次，加仓间隔 0–300000 毫秒，补齐有效期 1–300 秒，偏离 0–100%，窗口 1–299 秒）');
+      limitsError(bad.join('、') + '：请填写有效数字（余额占比、相对追价 0–100%，同向确认 2–10，缩单最低 10–100%，短等 0–2000 毫秒，加仓 0–10 次，加仓间隔 0–300000 毫秒，补齐有效期 1–300 秒，偏离 0–100%，窗口 1–299 秒）');
       return null;
     }
     return out;
@@ -2254,6 +2260,8 @@
         const hit = String(d.wallet || '').toLowerCase().includes(q)
           || String(d.name || '').toLowerCase().includes(q)
           || String(d.market || '').toLowerCase().includes(q)
+          || String(d.reason || '').toLowerCase().includes(q)
+          || String(reasonLabel(d.reason) || '').toLowerCase().includes(q)
           || String(d.detail || '').toLowerCase().includes(q)
           || String(d.cause_cn || '').toLowerCase().includes(q)
           || String(d.cause_code || '').toLowerCase().includes(q)
@@ -2810,12 +2818,14 @@
     自动恢复开仓: 'good',
     数据源状态: 'neutral', 复核队列已满: 'warning', 未买上: 'warning', 未卖出: 'warning', 钱包风控冷却: 'warning',
     反向持仓提醒: 'warning', 链上记录: 'warning',
+    退出队列已满: 'serious', 异常手续费告警: 'warning', 持仓比例偏离提醒: 'warning',
+    监控覆盖异常: 'warning', 持续查询失败: 'warning', 数据恢复: 'good',
   };
   const ALERT_GROUPS = {
-    risk: new Set(['紧急停止', '暂停新开仓', '自动恢复开仓', '开仓仍在暂停', '市场已冻结', '链上记录', '数据源状态', '复核队列已满', '本地恢复', '机器人状态', '机器人启动', '每日巡检', '钱包风控冷却', '反向持仓提醒']),
+    risk: new Set(['紧急停止', '暂停新开仓', '自动恢复开仓', '开仓仍在暂停', '市场已冻结', '链上记录', '数据源状态', '复核队列已满', '本地恢复', '机器人状态', '机器人启动', '每日巡检', '钱包风控冷却', '反向持仓提醒', '退出队列已满', '异常手续费告警', '持仓比例偏离提醒', '监控覆盖异常', '持续查询失败', '数据恢复']),
     missed: new Set(['未买上', '未卖出']),
-    trade: new Set(['实盘意图', '模拟跟单', '本人订单核对', '本期复盘', '首笔观察', '跳过']),
-    follow: new Set(['跟单名单已修改', '观察账号已添加', '屏蔽名单已修改', '自动跟单已开启', '自动跟单已关闭', '新关联账号', '余额超线', '风控已修改', '关联路径待复核', '资金钱包动向', '资金钱包已修改']),
+    trade: new Set(['实盘意图', '模拟跟单', '本人订单核对', '本期复盘', '首笔观察', '跳过', '手动接管已有持仓']),
+    follow: new Set(['跟单名单已修改', '观察账号已添加', '屏蔽名单已修改', '自动跟单已开启', '自动跟单已关闭', '新关联账号', '余额超线', '风控已修改', '关联路径待复核', '资金钱包动向', '资金钱包已修改', '单钱包跟单比例已修改', '观察账号已删除', '观察账号已恢复', '自动唤醒']),
   };
   function renderAlerts(list) {
     alertRows = list || [];
@@ -4035,16 +4045,16 @@
     e.preventDefault();
     const rule = {};
     const bad = [];
-    for (const [id, key, label] of [
-      ['wr-ratio', 'ratio', '跟单比例'],
-      ['wr-max-balance-pct', 'maxBalancePct', '单笔余额占比上限'],
-      ['wr-max-chase-pct', 'maxChasePct', '相对追价上限'],
+    for (const [id, key, label, cap] of [
+      ['wr-ratio', 'ratio', '跟单比例', false],
+      ['wr-max-balance-pct', 'maxBalancePct', '单笔余额占比上限', true],
+      ['wr-max-chase-pct', 'maxChasePct', '相对追价上限', true],
     ]) {
       const el = $(id);
       if (!el) continue;
       const t = el.value.trim();
       if (!t) continue;
-      const p = parseRatioInput(t, label);
+      const p = parseRatioInput(t, label, cap);
       if (!p.ok) return ruleError(p.error);
       rule[key] = p.value;
     }

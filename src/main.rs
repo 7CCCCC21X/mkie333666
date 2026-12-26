@@ -602,7 +602,9 @@ async fn main() -> Result<()> {
                     "执行钱包与现有实盘账本不符"
                 );
                 let next = risk::next_start(&c, &cfg)?;
-                console = next != risk::Risk::of(&cfg);
+                // Only what the file holds. A setting made on the console or in the chat
+                // alone does not make the limits below the console's.
+                console = !next.file_limits_same(&cfg);
                 total_loss = next.total_loss;
                 next.apply(&mut cfg);
                 preflight_ctx.has_open_positions = Portfolio::load(&c, &cfg, now())?

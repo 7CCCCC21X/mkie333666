@@ -328,8 +328,10 @@ impl Exchange {
                     room.free_cash(),
                     rule,
                 )?;
-                if i.is_add && risk.add_max_order > ZERO {
-                    orig_budget = orig_budget.min(risk.add_max_order);
+                // As the decision capped it: the wallet's own limit for an add counts too.
+                let add_cap = risk.effective_add_max_order_for(rule);
+                if i.is_add && add_cap > ZERO {
+                    orig_budget = orig_budget.min(add_cap);
                 }
                 if ob.now < market.start && risk.pre_round_max_order > ZERO {
                     orig_budget = orig_budget.min(risk.pre_round_max_order);

@@ -303,6 +303,17 @@ fn burn_checks(n: usize, turn: usize) -> Vec<usize> {
     let start = (turn % n) * BURN_CHECKS % n;
     (0..BURN_CHECKS).map(|k| (start + k) % n).collect()
 }
+/// The transfers among `logs` that pay USDT into `account` from elsewhere: who paid, and how
+/// much. The time of a log is not needed for that, and not every node sends one.
+fn paid_in(logs: Vec<crate::protocol::Log>, account: &str) -> Vec<(String, Amount)> {
+    logs.into_iter()
+        .filter_map(|mut raw| {
+            raw.block_timestamp.get_or_insert_with(|| "0x0".into());
+            let paid = raw.transfer().ok()?;
+            (paid.to == account && paid.from != account).then_some((paid.from, paid.amount))
+        })
+        .collect()
+}
 /// What a wallet check says of a block made later than this machine's clock shows.
 const AHEAD_OF_CLOCK: &str = "区块时间比服务器时钟还晚，请检查服务器时间";
 
@@ -522,14 +533,10 @@ impl Exchange {
                 )
                 .await
             {
-                for raw in logs {
-                    if let Ok(tr) = raw.transfer()
-                        && tr.to == *account
-                        && tr.from != *account
-                        && matches!(net.http.contract(&tr.from, h).await, Ok(false))
-                    {
+                for (from, amount) in paid_in(logs, account) {
+                    if matches!(net.http.contract(&from, h).await, Ok(false)) {
                         external_inflow_wei = external_inflow_wei
-                            .saturating_add(i128::try_from(tr.amount.0).unwrap_or(i128::MAX));
+                            .saturating_add(i128::try_from(amount.0).unwrap_or(i128::MAX));
                     }
                 }
             }
@@ -731,6 +738,41 @@ mod tests {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use std::sync::{Arc, Mutex};
     use url::Url;
+
+    /// Money a person pays into the wallet is told from a payout by its transfer log. A node
+    /// that sends no time with a log used to have every such log dropped, and the deposit
+    /// taken for a payout.
+    #[test]
+    fn a_deposit_is_seen_in_a_log_that_has_no_time() -> Result<()> {
+        let me = "0x00000000000000000000000000000000000000aa";
+        let other = "0x00000000000000000000000000000000000000bb";
+        let log = |from: &str, to: &str, time: Option<&str>| -> Result<crate::protocol::Log> {
+            let mut log = json!({
+                "blockNumber": "0xb", "logIndex": "0x1", "address": USDT,
+                "blockHash": keccak("11"), "transactionHash": keccak("t"),
+                "topics": [*TRANSFER, topic_address(from), topic_address(to)],
+                "data": format!("0x{:064x}", amount("25").0),
+            });
+            if let Some(time) = time {
+                log["blockTimestamp"] = json!(time);
+            }
+            Ok(serde_json::from_value(log)?)
+        };
+        let paid = vec![(other.to_owned(), amount("25"))];
+        for time in [Some("0x6553f100"), None] {
+            assert_eq!(paid_in(vec![log(other, me, time)?], me), paid, "{time:?}");
+            // What the wallet pays out, or pays itself, is no deposit.
+            assert!(paid_in(vec![log(me, other, time)?], me).is_empty());
+            assert!(paid_in(vec![log(me, me, time)?], me).is_empty());
+        }
+        // Nor is a log of another token, or one that was taken back.
+        let mut wrong = log(other, me, None)?;
+        wrong.address = EXCHANGES[0].into();
+        let mut removed = log(other, me, None)?;
+        removed.removed = true;
+        assert!(paid_in(vec![wrong, removed], me).is_empty());
+        Ok(())
+    }
 
     #[test]
     fn a_wallet_check_looks_at_a_few_pending_lots_and_reaches_every_one() {

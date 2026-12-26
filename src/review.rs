@@ -1624,6 +1624,7 @@ fn now_lines(c: &Connection, cfg: &Config, t: i64) -> Result<Vec<String>> {
         .collect();
     let basis = open.iter().try_fold(ZERO, |n, (_, x)| n.plus(x.basis))?;
     let budget = (cfg.ratio == ZERO).then(|| cfg.fixed.min(cfg.max_order));
+    let (least, one) = crate::check::least_order(cfg);
     if live {
         let funds_set = db::get::<bool>(c, "funds_ready")?;
         let wallet_set = db::get::<bool>(c, "wallet_ready")?;
@@ -1633,29 +1634,18 @@ fn now_lines(c: &Connection, cfg: &Config, t: i64) -> Result<Vec<String>> {
         if wallet_set == Some(false) || (has_daemon && wallet_set != Some(true)) {
             lines.push("执行钱包连接未就绪，期间不会下单".into());
         }
-        if let (Some(cash), Some(b)) = (crate::orders::live_cash(c)?, budget) {
+        if let Some(cash) = crate::orders::live_cash(c)? {
             let avail = if db::flag(c, "cash_dirty")? {
                 pf.cash
             } else {
                 cash
             };
-            if avail < b {
-                lines.push(format!(
-                    "执行钱包只有 {} U，不够一单 {} U",
-                    short(avail),
-                    short(b)
-                ));
+            if avail < least {
+                lines.push(format!("执行钱包只有 {} U，不够{one}", short(avail)));
             }
         }
-    } else if let Some(b) = budget
-        && b > pf.cash
-        && db::get::<Value>(c, "portfolio")?.is_some()
-    {
-        lines.push(format!(
-            "策略现金只有 {} U，不够一单 {} U",
-            short(pf.cash),
-            short(b)
-        ));
+    } else if least > pf.cash && db::get::<Value>(c, "portfolio")?.is_some() {
+        lines.push(format!("策略现金只有 {} U，不够{one}", short(pf.cash)));
     }
     let room = cfg.loss.saturating_sub(pf.loss.plus(basis)?);
     if pf.loss >= cfg.loss {
@@ -1664,28 +1654,19 @@ fn now_lines(c: &Connection, cfg: &Config, t: i64) -> Result<Vec<String>> {
             short(pf.loss),
             short(cfg.loss)
         ));
-    } else if let Some(b) = budget
-        && b > room
-    {
-        lines.push(format!(
-            "今日亏损额度只剩 {} U，不够一单 {} U",
-            short(room),
-            short(b)
-        ));
+    } else if least > room {
+        lines.push(format!("今日亏损额度只剩 {} U，不够{one}", short(room)));
     }
     // Once the total loss limit has paused opening, the pause above names it.
     let risk = crate::risk::Risk::load(c, cfg)?;
     if let Some(t) = crate::risk::TotalLoss::load(c, &risk)?.filter(|t| !t.stopped)
         && let left = t.room(&risk, basis)?
-        && budget.map_or(left == ZERO, |b| b > left)
+        && least > left
     {
-        lines.push(match budget {
-            Some(b) => format!(
-                "累计亏损额度只剩 {} U，不够一单 {} U",
-                short(left),
-                short(b)
-            ),
-            None => "累计亏损额度已用完".to_owned(),
+        lines.push(if budget.is_none() && left == ZERO {
+            "累计亏损额度已用完".to_owned()
+        } else {
+            format!("累计亏损额度只剩 {} U，不够{one}", short(left))
         });
     }
     let open_markets: std::collections::HashSet<&str> = open
@@ -3884,7 +3865,9 @@ fn is_addon_cause(code: &str) -> bool {
     )
 }
 
-fn is_risk_cause(code: &str, raw_reason: &str) -> bool {
+/// Whether a buy went by because a limit turned it away: by the code kept with the decision,
+/// or by its reason where there is no code. The one list of these, also for the study.
+pub(crate) fn is_risk_cause(code: &str, raw_reason: &str) -> bool {
     if !code.is_empty() {
         return code.starts_with("RISK_")
             || matches!(
@@ -3898,6 +3881,7 @@ fn is_risk_cause(code: &str, raw_reason: &str) -> bool {
                     | "TOTAL_LOSS_CAP"
                     | "ZERO_BUDGET"
                     | "WALLET_MARKET_CAP"
+                    | "WALLET_MAX_OPEN_COST"
                     | "WALLET_DAILY_CAP"
                     | "DAILY_LOSS_LIMIT"
                     | "WALLET_DAILY_LOSS"
@@ -3921,7 +3905,8 @@ fn is_risk_cause(code: &str, raw_reason: &str) -> bool {
             | TOTAL_LOSS_SPENT
             | "单钱包日亏损已满"
             | "单钱包单场累计已满"
-            | "跟单金额为 0"
+            | crate::orders::WALLET_OPEN_FULL
+            | "下单金额为 0"
             | "超过余额比例上限"
     )
 }

@@ -1979,7 +1979,7 @@ async fn a_limit_tightened_before_a_buy_is_sent_stops_it() -> Result<()> {
         }
         Ok(())
     }
-    let cases: [(&str, Change, Change, &str); 11] = [
+    let cases: [(&str, Change, Change, &str); 13] = [
         (
             "one order",
             |r, _| r.max_order = amount("6"),
@@ -2045,6 +2045,20 @@ async fn a_limit_tightened_before_a_buy_is_sent_stops_it() -> Result<()> {
             |r, _| r.max_price = Some(amount("0.6")),
             |r, _| r.max_price = Some(amount("0.3")),
             "超过最高买价",
+        ),
+        // The book stands at 0.5 and the order may be filled up to its limit of 0.51. A highest
+        // price between the two is above what was planned and below what was signed.
+        (
+            "the signed price",
+            |r, _| r.max_price = Some(amount("0.51")),
+            |r, _| r.max_price = Some(amount("0.505")),
+            "超过最高买价（本单最高可成交到 0.51，最高买价 0.505）",
+        ),
+        (
+            "the wallet's signed price",
+            |_, w| w.max_price = Some(amount("0.51")),
+            |_, w| w.max_price = Some(amount("0.505")),
+            "超过最高买价（本单最高可成交到 0.51，最高买价 0.505）",
         ),
     ];
     for (one, r) in cases
@@ -2195,8 +2209,14 @@ async fn the_last_check_agrees_with_the_one_that_made_the_buy() -> Result<()> {
             _ => (basis, ZERO),
         };
         let wallet_lost = streaks.wallet_daily_loss[&leader];
+        // The lowest price that both the average planned and the ratio signed stay within.
+        let signed = sub.plan.maker.ceil_ratio(ONE, sub.plan.taker)?;
+        let price = sub.plan.price.max(signed);
+        assert!(price <= i.limit, "{price} {}: {what}", i.limit);
         type Set = fn(&mut Risk, &mut WalletRule, Amount);
-        let limits: [(&str, Set, Amount); 10] = [
+        let limits: [(&str, Set, Amount); 12] = [
+            ("超过最高买价", |r, _, x| r.max_price = Some(x), price),
+            ("超过最高买价", |_, w, x| w.max_price = Some(x), price),
             ("单笔金额超限", |r, _, x| r.max_order = x, order),
             ("单笔金额超限", |_, w, x| w.max_order = Some(x), order),
             ("单场累计已满", |r, _, x| r.max_market = x, here.plus(cost)?),
@@ -4911,6 +4931,79 @@ async fn a_follow_sell_that_never_left_is_made_again_and_sent_once() -> Result<(
     Ok(())
 }
 
+/// A sale that did not leave is made again when its time has come, by the timer. It used to
+/// wait for the book to move or for the next look at the wallet, whichever came first.
+#[tokio::test]
+async fn the_timer_makes_an_unsent_follow_sell_again_without_a_book_tick() -> Result<()> {
+    let mut s = Exit::new().await?;
+    let first = s.sells(1, "1000").await?.intent.expect("order");
+    s.t.calls.refuse.store(400, SeqCst);
+    s.send().await?;
+    s.t.calls.refuse.store(0, SeqCst);
+    let queue = s.queue()?;
+    assert_eq!((queue.len(), queue[0].waiting), (1, ExitWait::Unsent));
+    let from = queue[0].retry_ms;
+    assert!(from > now());
+    // The timer is told that moment, and not only the end of the exit's 20 seconds.
+    let engine = Arc::clone(&s.t.net.engine);
+    assert_eq!(engine.next_wait_deadline(), Some(from));
+    assert_eq!(engine.exit_markets(), ["77"]);
+
+    // Before it nothing is made, however often the timer looks.
+    s.ready("50").await?;
+    s.t.net.retry_exits().await;
+    assert!(s.t.take()?.is_none());
+    assert_eq!(s.queue()?[0].retry_ms, from);
+
+    until(from).await;
+    s.ready("50").await?;
+    s.t.net.retry_exits().await;
+    assert!(s.queue()?.is_empty());
+    s.send().await?;
+    s.check().await?;
+    assert_eq!((s.sent(), s.holds()?), (1, ZERO));
+    let (reason, second) = s.decision(1)?;
+    assert_eq!(reason, "SELL");
+    assert_ne!(second.context("no second order")?, first);
+    // With nothing left in the queue the timer has nothing to look at.
+    assert!(engine.exit_markets().is_empty());
+    s.t.net.retry_exits().await;
+    assert!(s.t.take()?.is_none());
+    s.untroubled()
+}
+
+/// A look at the waiting sales that fails is not repeated at once. Each failure sends the
+/// timer round again, and without a pause it would keep itself and the ledger's fast lane
+/// busy for as long as the fault lasts.
+#[tokio::test]
+async fn the_timer_waits_before_it_looks_again_at_exits_it_could_not_read() -> Result<()> {
+    let mut s = Exit::new().await?;
+    s.sells(1, "1000").await?.intent.expect("order");
+    s.t.calls.refuse.store(400, SeqCst);
+    s.send().await?;
+    s.t.calls.refuse.store(0, SeqCst);
+    let from = s.queue()?[0].retry_ms;
+    // The queue cannot be read for now.
+    let read = "SELECT value FROM kv WHERE key='pending_exits'";
+    let stored: String = s.c.query_row(read, [], |r| r.get(0))?;
+    s.c.execute("UPDATE kv SET value='[' WHERE key='pending_exits'", [])?;
+    let began = std::time::Instant::now();
+    s.t.net.retry_exits().await;
+    let took = began.elapsed();
+    assert!(took >= Duration::from_secs(1), "{took:?}");
+    assert!(s.t.take()?.is_none());
+    // Once it can, the sale is made as it would have been.
+    s.c.execute("UPDATE kv SET value=? WHERE key='pending_exits'", [&stored])?;
+    until(from).await;
+    s.ready("50").await?;
+    s.t.net.retry_exits().await;
+    assert!(s.queue()?.is_empty());
+    s.send().await?;
+    s.check().await?;
+    assert_eq!((s.sent(), s.holds()?), (1, ZERO));
+    s.untroubled()
+}
+
 /// Adding to a position is turned off, or its number is used up, while an add is on its way.
 #[tokio::test]
 async fn an_add_does_not_leave_once_adding_is_over() -> Result<()> {
@@ -4958,6 +5051,48 @@ async fn an_add_does_not_leave_once_adding_is_over() -> Result<()> {
             assert!(text.ends_with(&why), "{n}: {text}");
         }
         s.untroubled()?;
+    }
+    Ok(())
+}
+
+/// A buy that was cut down to what the book has is held against the budget it was cut from.
+/// For an add that budget ends at the wallet's own limit for adds, as it did in the decision,
+/// and not only at the general one.
+#[tokio::test]
+async fn a_shrunk_add_is_held_against_the_wallets_own_add_limit() -> Result<()> {
+    use crate::risk::{Risk, WalletRule};
+    // The book has 2.5 U at the price, and at least 80% of the budget has to be bought.
+    // Of 3 U that is enough, of 3.5 U it is not.
+    for (general, own, goes) in [("0", "3", true), ("4", "3", true), ("0", "3.5", false)] {
+        let what = format!("general {general}, own {own}");
+        let mut s = Exit::with(|r| {
+            (r.instant_follow, r.max_adds) = (true, 2);
+            (r.dynamic_shrink, r.min_fill_ratio) = (true, amount("0.8"));
+        })
+        .await?;
+        s.venue_sizes().await?;
+        db::put(&s.c, "funds_ready", &true)?;
+        let mut risk = Risk::load(&s.c, &s.t.net.cfg)?;
+        risk.add_max_order = amount(general);
+        db::put(&s.c, "risk", &risk)?;
+        let rule = WalletRule {
+            add_max_order: Some(amount(own)),
+            ..Default::default()
+        };
+        crate::risk::set_wallet_rule(&s.c, &s.leader, Some(rule), now())?;
+        let book = Book {
+            time: now(),
+            asks: vec![(amount("0.5"), amount("5"))],
+            bids: vec![(amount("0.48"), amount("50"))],
+        };
+        let d = s.buys("600", Some(&book)).await?;
+        let j = s.t.take()?;
+        assert_eq!(j.is_some(), goes, "{what}: {d:?}");
+        let Some(j) = j else {
+            continue;
+        };
+        assert!(j.intent.is_add && j.intent.shrunk, "{what}");
+        assert_eq!(j.submission.plan.maker, amount("2.5"), "{what}");
     }
     Ok(())
 }

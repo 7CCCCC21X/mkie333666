@@ -43,6 +43,8 @@ const MERGED: &str = "已并入后一笔跟卖";
 const BOUGHT_BACK: &str = "目标已买回";
 /// A gap that remains after a sale sold all it was meant to.
 const OLDER_GAP: &str = "历史漏卖后仍有余仓差额，请人工核对";
+/// What is left of an exit whose trader has gone, when it is less than one sale may be.
+const TOO_SMALL_GAP: &str = "排队退出时剩下的不到最小下单量";
 
 /// What an exit waits for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -642,16 +644,23 @@ pub(crate) fn queue_again(
 
 impl Engine {
     /// Tells the hot path which markets have a waiting exit, and the timer when the next
-    /// one is over.
+    /// one is over or is to be tried again.
     fn sync_exit_hint(&self, list: &[PendingExit], time: i64) {
         let next = list
             .iter()
             .map(|x| {
                 let over = x.deadline(&self.cfg).saturating_add(1);
-                if over > time {
+                let over = if over > time {
                     over
                 } else {
                     time.saturating_add(OVERDUE_RECHECK_MS)
+                };
+                // An order that did not leave is made again at a set time. Its book need
+                // not move at that moment, so the timer has to know of it.
+                if x.retry_ms > time {
+                    over.min(x.retry_ms)
+                } else {
+                    over
                 }
             })
             .min();
@@ -674,6 +683,17 @@ impl Engine {
     /// Whether any follow-sell waits in the exit queue, or the queue has to be read again.
     pub fn has_pending_exits(&self) -> bool {
         self.pending_exits_active.load(Ordering::Acquire)
+    }
+    /// The markets with a follow-sell in the exit queue, as of the last look at it.
+    pub fn exit_markets(&self) -> Vec<String> {
+        if !self.has_pending_exits() {
+            return Vec::new();
+        }
+        let guard = self
+            .exit_hint
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.markets.iter().cloned().collect()
     }
     pub fn has_pending_exits_for(&self, market: &str) -> bool {
         if !self.has_pending_exits() {
@@ -942,18 +962,38 @@ impl Engine {
         if unsold > ZERO && unsold >= limits.least {
             return Ok(Due::Sell(open));
         }
+        // As for a sale that is followed at once: the trader has left the side, and what we
+        // still hold is worth a buy but less than the venue takes in one sale. No order can
+        // end that, so it stays on record and a person has to look.
+        let stuck = unsold > ZERO
+            && holds <= pe.target_after
+            && limits.gone(holds)
+            && !limits.trifle(unsold);
         let over_ideal = open.held.saturating_sub(ideal);
-        let actual = if over_ideal >= limits.least.max(MIN_SHARES) {
+        let actual = if stuck || over_ideal >= limits.least.max(MIN_SHARES) {
             open.held
         } else {
             ideal
         };
-        write_exit_gap(c, &open.pk, pe, (actual, ideal), OLDER_GAP, time)?;
-        Ok(if holds > pe.target_after {
-            Due::Nothing(BOUGHT_BACK, format!("目标又买回到 {} 份", short(holds)))
-        } else {
-            Due::Nothing("深度、限价或起订量", "剩下要卖的不到最小下单量".to_owned())
-        })
+        let gap = if stuck { TOO_SMALL_GAP } else { OLDER_GAP };
+        write_exit_gap(c, &open.pk, pe, (actual, ideal), gap, time)?;
+        if holds > pe.target_after {
+            let note = format!("目标又买回到 {} 份", short(holds));
+            return Ok(Due::Nothing(BOUGHT_BACK, note));
+        }
+        if stuck {
+            let text = format!(
+                "市场 {} · 跟随 {} · 卖{} · 还有 {} 份没卖出，不到最小下单量，下不了单。\
+                 目标已经平仓，已暂停开仓，请核对持仓",
+                pe.market_id,
+                crate::monitor::display_name(c, &f.wallet)?,
+                f.dir.cn(),
+                short(unsold),
+            );
+            db::pause(c, &f.id, &text)?;
+        }
+        let note = "剩下要卖的不到最小下单量".to_owned();
+        Ok(Due::Nothing("深度、限价或起订量", note))
     }
 
     /// Looks once more at the exit `pe`, whose order for `amount` shares is about to leave:

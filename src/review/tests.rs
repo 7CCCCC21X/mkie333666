@@ -2001,6 +2001,38 @@ fn missed_buys_appear_in_review_page_and_console_view() -> Result<()> {
 
 /// 未买上 names the check that held an order back: without the sentence around it, which
 /// the order's state has said already, and without the code kept for the program.
+/// A buy that one of the limits turned away counts as held back by them: by the wallet's
+/// own limit on what its positions cost as well, and when the amount came out as nothing.
+/// It does with the cause the engine keeps beside the decision, and without it.
+#[test]
+fn a_buy_that_a_limit_turned_away_counts_as_held_back_by_the_limits() -> Result<()> {
+    let (c, cfg, w) = ledger()?;
+    market(&c, "5263346", 120_000)?;
+    let reasons = [
+        ("单笔金额超限", "MAX_ORDER_CAP"),
+        (crate::orders::WALLET_OPEN_FULL, "WALLET_MAX_OPEN_COST"),
+        ("下单金额为 0", "ZERO_BUDGET"),
+        ("被动买入", ""),
+    ];
+    for (n, (reason, _)) in reasons.iter().enumerate() {
+        skipped(&c, n as u32, reason, T - 60_000 - n as i64)?;
+    }
+    let held = || -> Result<Value> {
+        let v = view(&c, &cfg, &w, None, T)?;
+        Ok(v["missed_summary_buckets"]["risk_blocked"].clone())
+    };
+    assert_eq!(held()?, 3);
+    for (n, (_, code)) in reasons.iter().enumerate().filter(|x| !x.1.1.is_empty()) {
+        let diag = crate::engine::DecisionDiag {
+            cause_code: (*code).to_owned(),
+            ..Default::default()
+        };
+        db::put(&c, &format!("diag:skip:{n}"), &diag)?;
+    }
+    assert_eq!(held()?, 3);
+    Ok(())
+}
+
 #[test]
 fn a_buy_the_bot_held_back_names_the_check_in_the_review() -> Result<()> {
     let (c, cfg, w) = ledger()?;

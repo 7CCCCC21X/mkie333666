@@ -2214,8 +2214,10 @@ fn preview_add(
                 None,
             ));
         };
+        // "0次" and "00" are no adds, as "0" is. With the switch left on, a count of 0 would
+        // mean no limit at all to a wallet that is followed by net position.
         next.max_adds = n;
-        next.net_continuous_add = true;
+        next.net_continuous_add = n > 0;
     }
     preview_risk_change(c, cfg, "修改同向加仓上限", next, None, code)
 }
@@ -3031,8 +3033,8 @@ impl Bot {
             let mut statement=c.prepare_cached("SELECT d.alert,d.chat,a.kind,a.body,d.attempts FROM delivery d JOIN alerts a ON a.id=d.alert
                 WHERE d.state='queued' AND d.due_ms<=? AND d.lease_until<=?
                 AND d.chat IN (SELECT value FROM json_each(?)) ORDER BY CASE
-                    WHEN a.kind IN ('紧急停止','暂停新开仓','自动恢复开仓','开仓仍在暂停','市场已冻结','链上记录','机器人状态','风控已修改','单钱包跟单比例已修改','跟单名单已修改','资金钱包已修改') THEN 0
-                    WHEN a.kind IN ('余额超线','新关联账号','资金钱包动向','观察账号已添加','数据源状态','反向持仓提醒') THEN 1
+                    WHEN a.kind IN ('紧急停止','暂停新开仓','自动恢复开仓','开仓仍在暂停','市场已冻结','链上记录','机器人状态','风控已修改','单钱包跟单比例已修改','跟单名单已修改','资金钱包已修改','退出队列已满','异常手续费告警','手动接管已有持仓') THEN 0
+                    WHEN a.kind IN ('余额超线','新关联账号','资金钱包动向','观察账号已添加','数据源状态','反向持仓提醒','持仓比例偏离提醒','监控覆盖异常') THEN 1
                     ELSE 2 END,d.rowid LIMIT 1")?;
             let job = statement
                 .query_row(params![time, time, routes], |r| {
@@ -4308,10 +4310,18 @@ mod tests {
             ("2", "余额超线"),
             ("3", "紧急停止"),
             ("4", crate::check::STILL_PAUSED),
+            // Shares that cannot be queued for sale and a fee that is out of line: both
+            // come with a pause and wait for a person.
+            ("5", "退出队列已满"),
+            ("6", "异常手续费告警"),
+            ("7", "持仓比例偏离提醒"),
+            // A position the person took over, and accounts that are no longer watched.
+            ("8", "手动接管已有持仓"),
+            ("9", "监控覆盖异常"),
         ] {
             db::emit(&c, id, kind, 0, kind)?;
         }
-        for id in ["3", "4", "2", "1"] {
+        for id in ["3", "4", "5", "6", "8", "2", "7", "9", "1"] {
             let job = bot.claim(&mut c, 0)?.unwrap();
             assert_eq!(job.id, id);
             bot.finish(&c, &job, SendResult::Sent, 1)?;
@@ -6698,7 +6708,11 @@ mod tests {
                 r.effective_add_limit(net, rule)
             })
         };
-        for mode in [SizingMode::TargetNetPosition, SizingMode::TargetCash] {
+        // However "none" is written. "0次" used to be taken for a count, and a count of 0 is
+        // no limit to a wallet that is followed by net position.
+        let none = ["/add off", "/add 0", "/add 0次", "/add 0 次", "/add 00"];
+        let modes = [SizingMode::TargetNetPosition, SizingMode::TargetCash];
+        for (mode, off) in modes.into_iter().flat_map(|m| none.map(|off| (m, off))) {
             let mut c = db::memory()?;
             let (mut bot, cfg, _) = follow_bot(&c)?;
             risk::adopt(&c, &cfg, now())?;
@@ -6716,12 +6730,12 @@ mod tests {
                 Ok(dm(&bot, c, n, 7, text)?.unwrap().0)
             };
 
-            let p = send(&mut c, "/add off")?;
-            assert!(p.contains("最多加仓 2 次 → 禁止同向加仓"), "{p}");
-            assert!(!p.contains("不限"), "{p}");
+            let p = send(&mut c, off)?;
+            assert!(p.contains("最多加仓 2 次 → 禁止同向加仓"), "{off}：{p}");
+            assert!(!p.contains("不限"), "{off}：{p}");
             send(&mut c, "确认修改风控 #1")?;
             let r = Risk::load(&c, &cfg)?;
-            assert_eq!(limits(&r), [AddLimit::Disabled; 2], "{mode:?}");
+            assert_eq!(limits(&r), [AddLimit::Disabled; 2], "{mode:?} {off}");
             let now = send(&mut c, "/add")?;
             assert!(now.contains("当前：禁止同向加仓"), "{now}");
             let st = send(&mut c, "/settings")?;
@@ -6745,7 +6759,13 @@ mod tests {
         let mut m = crate::config::read_json::<crate::replay::Simulation>("simulation.json")?
             .market(std::path::Path::new("fixtures"))?;
         (m.valid_until, m.fee_rate_bps) = (m.end, 0);
-        for (command, buys, cost) in [("/add 2", 3, "75"), ("/add off", 1, "25")] {
+        let cases = [
+            ("/add 2", 3, "75"),
+            ("/add 2次", 3, "75"),
+            ("/add off", 1, "25"),
+            ("/add 0次", 1, "25"),
+        ];
+        for (command, buys, cost) in cases {
             let mut c = db::memory()?;
             let (bot, cfg, w) = follow_bot(&c)?;
             risk::adopt(&c, &cfg, now())?;

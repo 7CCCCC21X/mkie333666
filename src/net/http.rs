@@ -30,7 +30,7 @@ const RATE_WAIT_MS: i64 = 10_000;
 const NODE_PAUSE_MS: i64 = 3_600_000;
 /// The same for the Predict API. It counts the requests of each minute
 /// (dev.predict.fun/resources/rate-limits), so no limit of its own lasts longer.
-const API_PAUSE_MS: i64 = 60_000;
+pub(crate) const API_PAUSE_MS: i64 = 60_000;
 /// The Predict API takes no request before this time. That says nothing about the market
 /// or the account that was asked for, and must not count as a failure of either.
 #[derive(Debug)]

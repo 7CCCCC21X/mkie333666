@@ -538,6 +538,60 @@ fn a_rest_of_next_to_no_value_does_not_stop_opening() -> Result<()> {
         assert_eq!(s.paused()?, pauses, "{first}");
         assert_eq!(s.gap()?.context("no gap")?.gap_qty, s.held()?);
     }
+
+    // Nor when it has waited: by the time bids are back, or its time is up, the smallest
+    // sale is more than what is left. With the trader gone that needs a person just the same.
+    // The trader sells `first` of 1000 shares and then `second`, which has to wait.
+    for (first, second, how, pauses) in [
+        ("900", "100", "book", false),
+        ("890", "110", "book", true),
+        ("900", "100", "timer", false),
+        ("890", "110", "timer", true),
+        // A trader who keeps 60 shares has not left: what we still hold goes with their
+        // next sale, and that one says so if it cannot.
+        ("890", "50", "book", false),
+        ("890", "50", "timer", false),
+    ] {
+        let case = format!("{first} {second} {how}");
+        let mut s = Sim::new()?;
+        s.m.min_value = a("1");
+        assert_eq!(s.trade(0, U, Sell, first)?.reason, "SELL", "{case}");
+        s.later(1_000);
+        s.quotes(&[("0.40", "1000")]);
+        let id = s.waits(second)?;
+        s.untroubled()?;
+        s.m.min_qty = a("2");
+        db::put(&s.c, &format!("market_meta:{}", s.m.id), &s.m)?;
+        if how == "book" {
+            s.later(1_000);
+            assert!(s.tick(&[("0.49", "1000")])?.is_empty(), "{case}");
+        } else {
+            s.later(LIMIT + 1);
+            assert_eq!(s.expire()?, 1, "{case}");
+        }
+        assert!(s.queue()?.is_empty(), "{case}");
+        let row = s.row(&id)?;
+        assert_eq!(row.reason, "深度、限价或起订量", "{case}");
+        assert!(row.note.contains("不到最小下单量"), "{case}: {}", row.note);
+        assert_eq!(s.paused()?, pauses, "{case}");
+        let loud = s.alerts("暂停新开仓")?;
+        assert_eq!(loud.len(), usize::from(pauses), "{case}: {loud:?}");
+        if let Some(text) = loud.first() {
+            let end = "份没卖出，不到最小下单量，下不了单。目标已经平仓，已暂停开仓，请核对持仓";
+            assert!(text.ends_with(end), "{case}: {text}");
+        }
+        // What a person has to look at is on record. A rest that is left alone is not.
+        let gap = s.gap()?.map(|g| (g.gap_qty, g.reason));
+        let stuck = (s.held()?, "排队退出时剩下的不到最小下单量".to_owned());
+        assert_eq!(gap, pauses.then_some(stuck), "{case}");
+        // Told once: nothing more comes of the same exit.
+        s.later(1_000);
+        assert!(s.tick(&[("0.49", "1000")])?.is_empty(), "{case}");
+        assert_eq!(
+            (s.expire()?, s.alerts("暂停新开仓")?.len()),
+            (0, loud.len())
+        );
+    }
     Ok(())
 }
 

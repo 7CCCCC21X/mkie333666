@@ -189,6 +189,11 @@ impl fmt::Display for Side {
 /// The smallest order the venue and its SDK take, 0.01 share. Fewer shares can never be sold.
 pub const MIN_SHARES: Amount = Amount(SCALE / 100);
 
+/// How the id of every fill read from the chain begins: BNB Chain's number. A decision
+/// with another id follows no fill of a trader, such as an order the bot makes up for
+/// shares it is short of.
+pub const FILL_ID: &str = "56:";
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Market {
@@ -371,7 +376,7 @@ impl Log {
     pub fn id(&self) -> Result<String> {
         ensure!(hex(&self.transaction_hash, 32), "交易哈希错误");
         Ok(format!(
-            "56:{}:{}",
+            "{FILL_ID}{}:{}",
             self.transaction_hash.to_ascii_lowercase(),
             hex_height(&self.log_index)?
         ))

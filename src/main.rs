@@ -79,6 +79,11 @@ enum Command {
     Orders,
     /// 复盘：今天每一期的盈亏、胜率、跟单对象的成绩和没跟的原因，与 Telegram /review 相同
     Review,
+    /// 份额核对：按跟单对象列出对方买入的份额、我们买上的份额和其余份额没跟的原因，与 Telegram /shares 相同
+    Shares {
+        /// 哪一天：昨天、前天或 2026-12-18 这样的日期，省略是今天
+        day: Option<String>,
+    },
     /// 跟单质量与盈亏归因：目标原始 vs 我方跟单表现、滑点、手续费与亏钱原因诊断，与 Telegram /quality 相同
     Quality,
     /// 停机提示：开仓暂停、紧急停止或链重组停机时，说明原因和解除办法；都没有就不输出
@@ -791,6 +796,7 @@ async fn main() -> Result<()> {
         | Command::Decisions
         | Command::Orders
         | Command::Review
+        | Command::Shares { .. }
         | Command::Quality => {
             // One snapshot, while the service keeps writing.
             let tx = c.transaction()?;
@@ -798,6 +804,9 @@ async fn main() -> Result<()> {
                 Command::Decisions => check::decisions(&tx, &cfg, &w, now())?,
                 Command::Orders => check::orders(&tx, &cfg, &w, now())?,
                 Command::Review => review::page(&tx, &cfg, &w, now())?,
+                Command::Shares { day } => {
+                    review::shares_page(&tx, &cfg, &w, day.as_deref().unwrap_or(""), now())?
+                }
                 Command::Quality => review::quality_page(&tx, &cfg, &w, now())?,
                 _ => check::text(&tx, &cfg, &w, now())?,
             };

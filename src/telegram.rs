@@ -228,7 +228,7 @@ const WALLET_RATIO_CONFIRM_TAG: &str = "confirm_wratio";
 /// A confirmation counts only this soon after the tap that asked for it.
 const CONFIRM_MS: i64 = 60_000;
 /// The list behind Telegram's menu button. Picking one sends it at once, like typing it.
-const MENU: [(&str, &str); 44] = [
+const MENU: [(&str, &str); 45] = [
     ("status", "查看数据源、暂停状态和持仓"),
     (
         "check",
@@ -243,6 +243,10 @@ const MENU: [(&str, &str); 44] = [
     (
         "missed",
         "未跟排查：支持日期、用户名、原因筛选与翻页（如 /missed 2、/missed 余额）",
+    ),
+    (
+        "shares",
+        "份额核对：对方买入的份额和我们买上的份额，支持 /shares 昨天 或日期",
     ),
     ("rank", "钱包排行：我跟各地址在 24h、7 天和全部的胜率与盈亏"),
     (
@@ -362,6 +366,7 @@ const MENU_TEXT: &str = "按钮在输入框下方：
 状态：查看数据源、暂停状态和持仓
 全面检查：运行、版本、数据源、市场、资金、持仓、信号、延迟和提醒，有问题的排在最前
 未跟排查：快速看今天谁下单没跟上、未跟上卖出、历史补录原因和 0 跟单钱包（支持 /missed 2 翻页、/missed 昨天、/missed 余额 或 /missed 用户名）
+份额核对（/shares）：按跟单对象看对方买了多少份、我们买上多少份、其余的份额被哪条规则挡下（支持 /shares 昨天 或 /shares 2026-12-18）
 最近决策：目标钱包最近 10 笔实时成交，跟了没有，没跟的原因
 订单持仓：现金、当前持仓和最近 8 笔订单的结果
 复盘（/review、/daily）：顶部问题速览 + 每一期盈亏胜率 + 未跟原因（支持 /review 昨天 或 /review 2026-12-18）
@@ -543,6 +548,8 @@ enum Ask {
     ReviewDay(String),
     /// `/missed <arg>`: diagnose missed copies for a day and/or wallet.
     MissedFor(String),
+    /// `/shares [day]`: the shares the accounts bought against the shares we got.
+    Shares(String),
     /// `/settings` or `/config` or `跟单设置`: show current sizing & trigger settings.
     Settings,
     /// `/ratio <5%> [max_order] [cash|shares|balance]`: configure copy ratio & sizing mode.
@@ -714,6 +721,9 @@ fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
             if !arg.is_empty() {
                 return Some(Ask::MissedFor(arg.to_owned()));
             }
+        }
+        if name == "/shares" {
+            return Some(Ask::Shares(addresses(text).trim().to_owned()));
         }
         if name == "/ratio" {
             return Some(Ask::Ratio(addresses(text).trim().to_owned()));
@@ -3441,6 +3451,7 @@ impl Bot {
             Ask::Wallet(query) => Some(self.wallet_detail(db, query)),
             Ask::ReviewDay(arg) => Some(self.review_day(db, arg)),
             Ask::MissedFor(arg) => Some(self.missed_detail(db, arg)),
+            Ask::Shares(arg) => Some(self.shares_view(db, arg)),
             Ask::Settings => Some(self.settings_view(db)),
             Ask::Switches => Some(self.switches_view(db, private)),
             Ask::WalletRatios => Some(self.wratios_view(db)),
@@ -3494,6 +3505,7 @@ impl Bot {
                 | Ask::Wallet(_)
                 | Ask::ReviewDay(_)
                 | Ask::MissedFor(_)
+                | Ask::Shares(_)
                 | Ask::Settings
                 | Ask::WalletRatios
                 | Ask::Monitor
@@ -3923,6 +3935,15 @@ impl Bot {
         let (cfg, w) = settings.as_ref();
         crate::check::snapshot(db, |c| crate::review::missed_page(c, cfg, w, arg, now()))
             .unwrap_or_else(|e| format!("未跟排查没有完成：{e:#}"))
+    }
+    /// 份额核对 for `/shares [day]`, built on one snapshot.
+    fn shares_view(&self, db: &mut Connection, arg: &str) -> String {
+        let Some(settings) = &self.settings else {
+            return "份额核对只能在常驻进程里使用".to_owned();
+        };
+        let (cfg, w) = settings.as_ref();
+        crate::check::snapshot(db, |c| crate::review::shares_page(c, cfg, w, arg, now()))
+            .unwrap_or_else(|e| format!("份额核对没有完成：{e:#}"))
     }
     /// Current copy-sizing and trigger settings for `/settings`, built on one snapshot.
     fn settings_view(&self, db: &mut Connection) -> String {
@@ -4788,6 +4809,7 @@ mod tests {
                     "orders",
                     "review",
                     "missed",
+                    "shares",
                     "rank",
                     "quality",
                     "wallet",
@@ -5589,6 +5611,17 @@ mod tests {
         assert!(fit(&reply) == reply);
         let (reply, _) = tap(&bot, &mut c, 9, 7, "/missed 昨天")?.unwrap();
         assert!(reply.contains("\n未跟排查 · 20"), "{reply}");
+        let (reply, _) = tap(&bot, &mut c, 12, 7, "/shares")?.unwrap();
+        assert!(reply.contains("\n份额核对 · 今天 "), "{reply}");
+        assert!(
+            reply.contains("\n这一天没有看到名单里的账号买入。\n"),
+            "{reply}"
+        );
+        assert!(fit(&reply) == reply);
+        let (reply, _) = tap(&bot, &mut c, 13, 7, "/shares 昨天")?.unwrap();
+        assert!(reply.contains("\n份额核对 · 20"), "{reply}");
+        let (reply, _) = tap(&bot, &mut c, 14, 7, "/shares x")?.unwrap();
+        assert!(reply.contains("\n用法：/shares"), "{reply}");
         let (reply, _) = tap(&bot, &mut c, 10, 7, "/review 昨天")?.unwrap();
         assert!(reply.contains("\n复盘 · 20"), "{reply}");
         let (reply, _) = tap(&bot, &mut c, 11, 7, "/quality")?.unwrap();

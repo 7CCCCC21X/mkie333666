@@ -655,6 +655,948 @@ fn the_page_says_what_holds_opening_back_and_what_happened_today() -> Result<()>
     Ok(())
 }
 
+/// Sets the price of the buy that an order followed.
+fn followed_at(c: &Connection, market: &str, seq: u32, vwap: &str) -> Result<()> {
+    let hash = format!("hash:{market}:{seq}");
+    let mut i = Intent::by_hash(c, &hash)?.unwrap();
+    i.vwap = a(vwap);
+    c.execute(
+        "UPDATE intents SET data=? WHERE hash=?",
+        params![serde_json::to_string(&i)?, hash],
+    )?;
+    Ok(())
+}
+
+/// A round's price of theirs is an average over the same shares as ours: every order
+/// followed a buy at a price of its own. It was the price of the first buy alone, set
+/// against our average over all of them, which made a round of several orders look
+/// bought far above them or far below.
+#[test]
+fn a_round_of_several_orders_compares_both_prices_over_the_same_shares() -> Result<()> {
+    let (c, _, _) = ledger()?;
+    let buy = (Side::Buy, U);
+    for id in ["7", "8", "9"] {
+        market(&c, id, 60_000)?;
+    }
+    // 10 shares at 0.5 after a buy of theirs at 0.49, 30 at 0.6 after one at 0.59, and an
+    // order after one at 0.9 that got nothing.
+    order(
+        &c,
+        "7",
+        1,
+        LEADER,
+        buy,
+        "FILLED",
+        ("5", "10", "0"),
+        T - 200_000,
+    )?;
+    order(
+        &c,
+        "7",
+        2,
+        LEADER,
+        buy,
+        "FILLED",
+        ("18", "30", "0"),
+        T - 150_000,
+    )?;
+    order(
+        &c,
+        "7",
+        3,
+        LEADER,
+        buy,
+        "CANCELLED",
+        ("0", "0", "0"),
+        T - 140_000,
+    )?;
+    for (seq, at) in [(1, "0.49"), (2, "0.59"), (3, "0.9")] {
+        followed_at(&c, "7", seq, at)?;
+    }
+    // Nothing filled yet: the price of the buy that the waiting order follows.
+    order(
+        &c,
+        "8",
+        1,
+        LEADER,
+        buy,
+        "PENDING",
+        ("0", "0", "0"),
+        T - 130_000,
+    )?;
+    followed_at(&c, "8", 1, "0.44")?;
+    // An order that recorded no price of theirs says nothing about it.
+    order(
+        &c,
+        "9",
+        1,
+        LEADER,
+        buy,
+        "FILLED",
+        ("5", "10", "0"),
+        T - 120_000,
+    )?;
+    order(
+        &c,
+        "9",
+        2,
+        LEADER,
+        buy,
+        "FILLED",
+        ("6", "10", "0"),
+        T - 110_000,
+    )?;
+    followed_at(&c, "9", 2, "0")?;
+    let all = rounds(&c, None)?;
+    let of = |id: &str| all.iter().find(|x| x.market == id).unwrap();
+    // Ours: 23 / 40. Theirs for the same shares: (10 × 0.49 + 30 × 0.59) / 40.
+    let x = of("7");
+    assert_eq!((x.buys, x.price), (2, Some(a("0.575"))));
+    assert_eq!(x.leader_price, a("0.565"));
+    let shown = text(x, "甲");
+    assert!(
+        shown.contains("对方均价 0.565，我们 0.575，贵 0.01，"),
+        "{shown}"
+    );
+    let x = of("8");
+    assert_eq!((x.buys, x.price, x.leader_price), (0, None, a("0.44")));
+    let x = of("9");
+    assert_eq!((x.buys, x.price), (2, Some(a("0.55"))));
+    assert_eq!(x.leader_price, a("0.5"));
+    // One order alone reads as it did.
+    assert_eq!(rounds(&c, Some("9"))?[0].leader_price, a("0.5"));
+    Ok(())
+}
+
+/// A market's line among the missed buys counts the orders that filled there. It counted
+/// the followed accounts, and so read "1 笔" for a market with several orders.
+#[test]
+fn a_market_among_the_missed_buys_counts_its_filled_orders() -> Result<()> {
+    let (c, cfg, w) = ledger()?;
+    db::put(
+        &c,
+        "market_meta:5263346",
+        &json!({"id": "5263346", "start": T - 240_000, "end": T + 60_000}),
+    )?;
+    let buy = (Side::Buy, U);
+    for seq in 1..=3 {
+        let at = T - 200_000 + 1000 * i64::from(seq);
+        order(
+            &c,
+            "5263346",
+            seq,
+            LEADER,
+            buy,
+            "FILLED",
+            ("5", "10", "0"),
+            at,
+        )?;
+    }
+    order(
+        &c,
+        "5263346",
+        4,
+        LEADER,
+        buy,
+        "CANCELLED",
+        ("0", "0", "0"),
+        T - 100_000,
+    )?;
+    for n in 1..=2 {
+        skipped(&c, n, "深度、限价或起订量", T - 10_000 * i64::from(n))?;
+    }
+    let page = missed_page(&c, &cfg, &w, "", T)?;
+    let line = page
+        .lines()
+        .find(|l| l.starts_with("市场 5263346（") && l.contains("未买上"))
+        .unwrap_or_else(|| panic!("{page}"));
+    assert!(line.contains("）：已成交 3 笔，未买上 "), "{line}");
+    // The console counts the accounts as before, and has the orders as well.
+    let v = view(&c, &cfg, &w, None, T)?;
+    let row = &v["missed_by_market"][0];
+    assert_eq!(
+        (&row["filled_rounds"], &row["filled_buys"]),
+        (&json!(1), &json!(3)),
+        "{row}"
+    );
+    Ok(())
+}
+
+/// A market stored the way the feed stores it, so that the fills kept for it can be read.
+fn chain_market(c: &Connection, id: &str, ago: i64) -> Result<crate::protocol::Market> {
+    let mut m = crate::config::read_json::<crate::replay::Simulation>("simulation.json")?
+        .market(std::path::Path::new("fixtures"))?;
+    m.id = id.into();
+    m.end = T - ago;
+    m.start = m.end - m.seconds * 1000;
+    db::put(c, &format!("market_meta:{id}"), &m)?;
+    Ok(m)
+}
+/// A fill of `wallet` as the chain feed keeps it: `qty` shares for `cash` USDT, bought
+/// or sold, taken from the book or resting in it. Gives the fill's id.
+fn chain_fill(
+    c: &Connection,
+    m: &crate::protocol::Market,
+    n: u64,
+    wallet: &str,
+    (side, dir, taker): (Side, Direction, bool),
+    (qty, cash): (&str, &str),
+    at: i64,
+) -> Result<String> {
+    use crate::protocol::{FILLED, Log, keccak, topic_address};
+    let word = |n: u128| format!("{n:064x}");
+    let token = m.tokens.iter().find(|x| *x.1 == dir).unwrap().0;
+    let token = format!("{:064x}", ethnum::U256::from_str_radix(token, 10)?);
+    let (qty, cash) = (a(qty).0, a(cash).0);
+    let words = match side {
+        Side::Buy => [word(0), token, word(cash), word(qty)],
+        Side::Sell => [token, word(0), word(qty), word(cash)],
+    };
+    let other = if taker {
+        m.exchange.as_str()
+    } else {
+        "0x1111111111111111111111111111111111111111"
+    };
+    let log = Log {
+        address: m.exchange.clone(),
+        transaction_hash: keccak(format!("tx:{}:{n}", m.id)),
+        block_number: format!("0x{:x}", 1000 + n),
+        log_index: format!("0x{n:x}"),
+        block_timestamp: Some(format!("0x{:x}", at / 1000)),
+        block_hash: Some(keccak(format!("block:{n}"))),
+        removed: false,
+        topics: vec![
+            FILLED.clone(),
+            keccak(format!("order:{}:{n}", m.id)),
+            topic_address(wallet),
+            topic_address(other),
+        ],
+        data: format!("0x{}{}", words.concat(), word(0)),
+    };
+    let fill = log.decode(m)?;
+    assert_eq!((fill.wallet.as_str(), fill.taker), (wallet, taker));
+    assert!(db::raw(c, "chain", &fill.id, at, &log)?);
+    Ok(fill.id)
+}
+/// A match on the newer exchange as the chain feed keeps it for an account that rested in
+/// the book: someone sells into its bid. One log holds the taker and every maker, and the
+/// maker's fill is named after its place in it. Gives that fill's id.
+fn resting_buy(
+    c: &Connection,
+    m: &crate::protocol::Market,
+    n: u64,
+    maker: &str,
+    (qty, cash, fee): (&str, &str, &str),
+    at: i64,
+) -> Result<String> {
+    use crate::protocol::{Log, ORDERS_MATCHED, keccak};
+    let token = m.tokens.iter().find(|x| *x.1 == U).unwrap().0;
+    let token = format!("{:064x}", ethnum::U256::from_str_radix(token, 10)?);
+    let word = |n: u128| format!("{n:064x}");
+    let (qty, cash, fee) = (a(qty).0, a(cash).0, a(fee).0);
+    // (order, nonce, account, token, side, spent, received, fee) for each of the two.
+    let leg = |i: u64, who: &str, side: u128, spent: u128, got: u128| {
+        [
+            keccak(format!("order:{}:{n}:{i}", m.id))[2..].to_owned(),
+            word(u128::from(i) + 1),
+            format!("{:0>64}", who.trim_start_matches("0x")),
+            token.clone(),
+            word(side),
+            word(spent),
+            word(got),
+            word(fee),
+        ]
+        .concat()
+    };
+    let log = Log {
+        address: m.exchange.clone(),
+        transaction_hash: keccak(format!("tx:{}:{n}", m.id)),
+        block_number: format!("0x{:x}", 1000 + n),
+        log_index: format!("0x{n:x}"),
+        block_timestamp: Some(format!("0x{:x}", at / 1000)),
+        block_hash: Some(keccak(format!("block:{n}"))),
+        removed: false,
+        topics: vec![ORDERS_MATCHED.clone()],
+        data: format!(
+            "0x{}{}{}{}",
+            leg(0, OTHER, 1, qty, cash),
+            word(288),
+            word(1),
+            leg(1, maker, 0, cash, qty)
+        ),
+    };
+    let fills = log.decode_all(m)?;
+    assert_eq!(fills.len(), 2);
+    let f = &fills[1];
+    assert_eq!(
+        (f.wallet.as_str(), f.taker, f.side),
+        (maker, false, Side::Buy)
+    );
+    assert!(f.id.ends_with(":m0") && f.fee_in_cash);
+    assert!(db::raw(c, "chain", &f.id, at, &log)?);
+    Ok(f.id.clone())
+}
+/// The decision about a fill, or about the fills of one order, the last of which names it.
+fn decided(
+    c: &Connection,
+    m: &crate::protocol::Market,
+    ids: &[String],
+    wallet: &str,
+    side: &str,
+    (history, reason): (bool, &str),
+    at: i64,
+) -> Result<String> {
+    let id = ids.last().unwrap().clone();
+    if ids.len() > 1 {
+        db::put(c, &format!("components:{id}"), &ids)?;
+    }
+    c.execute(
+        "INSERT INTO decisions VALUES(?1,?2,?3,?4,'U',?5,?5,?5,?6,?7,40,NULL,NULL,NULL)",
+        params![id, m.id, wallet, side, at, history, reason],
+    )?;
+    Ok(id)
+}
+/// An order of ours that followed the fill `source`.
+fn ours(
+    c: &Connection,
+    m: &crate::protocol::Market,
+    seq: u32,
+    source: &str,
+    status: &str,
+    (cash, qty): (&str, &str),
+) -> Result<()> {
+    let buy = (Side::Buy, U);
+    order(c, &m.id, seq, LEADER, buy, status, (cash, qty, "0"), T)?;
+    // The helper keys the order by a fill of its own making.
+    let made = format!("fill:{}:{seq}", m.id);
+    c.execute("DELETE FROM decisions WHERE id=?", [&made])?;
+    c.execute("UPDATE timings SET id=? WHERE id=?", [source, &made])?;
+    let hash = format!("hash:{}:{seq}", m.id);
+    let mut i = Intent::by_hash(c, &hash)?.unwrap();
+    i.source = source.into();
+    c.execute(
+        "UPDATE intents SET source=?,data=? WHERE hash=?",
+        params![source, serde_json::to_string(&i)?, hash],
+    )?;
+    Ok(())
+}
+
+/// 份额核对 adds up the shares behind the day's decisions: what each account bought, what
+/// we got after it, and what became of the rest. The decisions alone say how many buys
+/// went by, not how large they were.
+#[test]
+fn the_share_check_sets_what_they_bought_against_what_we_got() -> Result<()> {
+    let (c, cfg, w) = ledger()?;
+    let m = chain_market(&c, "9", 60_000)?;
+    let (buy, sell) = ((Side::Buy, U, true), (Side::Sell, U, true));
+    let mut n = 0;
+    let mut fill = |wallet: &str, how: (Side, Direction, bool), size: (&str, &str), at: i64| {
+        n += 1;
+        chain_fill(&c, &m, n, wallet, how, size, at)
+    };
+    let at = T - 200_000;
+    // Followed, and our order got a share.
+    let f = fill(LEADER, buy, ("100", "50"), at)?;
+    let followed = decided(&c, &m, &[f], LEADER, "BUY", (false, "BUY"), at)?;
+    ours(&c, &m, 1, &followed, "FILLED", ("0.5", "1"))?;
+    // Two fills of one order, which went by because the account held both sides.
+    let burst = [
+        fill(LEADER, buy, ("30", "15"), at + 1000)?,
+        fill(LEADER, buy, ("70", "35"), at + 1000)?,
+    ];
+    decided(
+        &c,
+        &m,
+        &burst,
+        LEADER,
+        "BUY",
+        (false, "目标双边持仓"),
+        at + 1000,
+    )?;
+    // A resting order of theirs that others took.
+    let f = fill(LEADER, (Side::Buy, U, false), ("400", "200"), at + 2000)?;
+    decided(&c, &m, &[f], LEADER, "BUY", (false, "被动买入"), at + 2000)?;
+    // Followed, and the order got nothing; followed, and the order still waits.
+    let f = fill(LEADER, buy, ("50", "30"), at + 3000)?;
+    let unfilled = decided(&c, &m, &[f], LEADER, "BUY", (false, "BUY"), at + 3000)?;
+    ours(&c, &m, 2, &unfilled, "CANCELLED", ("0", "0"))?;
+    let f = fill(LEADER, buy, ("20", "10"), at + 4000)?;
+    let waiting = decided(&c, &m, &[f], LEADER, "BUY", (false, "BUY"), at + 4000)?;
+    ours(&c, &m, 3, &waiting, "PENDING", ("0", "0"))?;
+    // A sale, a buy seen only after a reconnect, and one whose fill is not kept.
+    let f = fill(LEADER, sell, ("60", "33"), at + 5000)?;
+    decided(
+        &c,
+        &m,
+        &[f],
+        LEADER,
+        "SELL",
+        (false, "无对应策略仓位"),
+        at + 5000,
+    )?;
+    let f = fill(LEADER, buy, ("500", "250"), at + 6000)?;
+    decided(&c, &m, &[f], LEADER, "BUY", (true, "历史补账"), at + 6000)?;
+    let lost = format!("{}{}:7", crate::protocol::FILL_ID, "0".repeat(64));
+    decided(
+        &c,
+        &m,
+        &[lost],
+        LEADER,
+        "BUY",
+        (false, "未首次跨线"),
+        at + 7000,
+    )?;
+    // An order that the bot made up for shares it was short of follows no buy of theirs.
+    let made_up = "sync:9:wallet:U:1".to_owned();
+    decided(
+        &c,
+        &m,
+        std::slice::from_ref(&made_up),
+        LEADER,
+        "BUY",
+        (false, "BUY"),
+        at + 8000,
+    )?;
+    ours(&c, &m, 4, &made_up, "FILLED", ("1", "2"))?;
+    // The day before is another day.
+    let before = day_start(beijing_day(T)) - 1000;
+    let f = fill(LEADER, buy, ("900", "450"), before)?;
+    decided(&c, &m, &[f], LEADER, "BUY", (false, "被动买入"), before)?;
+    // An account that is only watched.
+    let f = fill(OTHER, buy, ("1000", "500"), at)?;
+    decided(&c, &m, &[f], OTHER, "BUY", (false, "仅观察"), at)?;
+    // A market of the newer exchange, where a fee is paid in USDT on top of the price.
+    let mut newer = chain_market(&c, "10", 30_000)?;
+    newer.protocol = crate::protocol::Protocol::Predict;
+    newer.exchange = crate::config::PREDICT_EXCHANGE.into();
+    db::put(&c, "market_meta:10", &newer)?;
+    let f = resting_buy(&c, &newer, 1, LEADER, ("80", "40", "0.4"), at + 9000)?;
+    decided(
+        &c,
+        &newer,
+        &[f],
+        LEADER,
+        "BUY",
+        (false, "被动买入"),
+        at + 9000,
+    )?;
+
+    let list = crate::follow::list(&c, &cfg, &w)?;
+    assert!(list.contains(LEADER) && !list.contains(OTHER));
+    let rows = shares::shares(&c, &cfg, &list, day_start(beijing_day(T)), T + 1)?;
+    assert_eq!(rows.len(), 2);
+    let went = |list: &[(&str, &str, usize)]| -> Vec<(String, Amount, usize)> {
+        list.iter().map(|x| (x.0.to_owned(), a(x.1), x.2)).collect()
+    };
+    assert_eq!(
+        rows[0],
+        shares::Shares {
+            wallet: LEADER.into(),
+            follow: true,
+            buys: 6,
+            qty: a("750"),
+            cash: a("380.4"),
+            sold: a("60"),
+            orders: 2,
+            our_qty: a("3"),
+            our_cash: a("1.5"),
+            went: went(&[
+                ("挂单被吃（只跟主动买）", "480", 2),
+                ("已跟单成交", "100", 1),
+                ("目标同时持有涨和跌", "100", 1),
+                ("下了单没成交", "50", 1),
+                ("已下单，还没有结果", "20", 1),
+            ]),
+            unread: 1,
+            late: 1,
+        }
+    );
+    assert_eq!(
+        (
+            rows[1].wallet.as_str(),
+            rows[1].follow,
+            rows[1].qty,
+            rows[1].our_qty
+        ),
+        (OTHER, false, a("1000"), ZERO)
+    );
+    let name = Names::new(&Graph::load(&c, &w)?).of(LEADER);
+    let page = shares_page(&c, &cfg, &w, "", T)?;
+    let expected = format!(
+        "份额核对 · 今天 12-16
+对方买入的份额，和我们跟着买上的份额。只算当时实时看到的成交。
+
+【跟单中】
+{name}：对方买 750 份（380.4 U，6 笔），卖 60 份
+→ 我们买上 3 份（1.5 U，2 笔），是对方买入的 0.40%；设置 固定 5 U（全局固定）
+对方的份额去向：挂单被吃（只跟主动买） 480 份、已跟单成交 100 份、目标同时持有涨和跌 100 份、下了单没成交 50 份、其他 20 份
+
+【合计】1 个跟单对象：对方买 750 份（380.4 U，6 笔），卖 60 份
+→ 我们买上 3 份（1.5 U，2 笔），是对方买入的 0.40%
+
+【对方的份额去了哪】
+挂单被吃（只跟主动买） 480 份（64%，2 笔）
+已跟单成交 100 份（13.33%，1 笔）
+目标同时持有涨和跌 100 份（13.33%，1 笔）
+下了单没成交 50 份（6.67%，1 笔）
+已下单，还没有结果 20 份（2.67%，1 笔）
+
+【仅观察】没有加入跟单，所以不买
+0x00000000…：对方买 1000 份（500 U，1 笔）
+
+当前设置：每单固定 5 U，单个市场最多 10 U。
+另有 1 笔买入是断线重连后才补看到的，来不及跟，没有算在上面。
+另有 1 笔买入的成交记录读不出来，没有算在上面。
+发 /missed 看每一笔没跟的原因，/shares 昨天 或 /shares YYYY-MM-DD 看别的日子。"
+    );
+    assert_eq!(page, expected);
+    // The day before has the one buy, and nothing of ours.
+    let page = shares_page(&c, &cfg, &w, "昨天", T)?;
+    assert!(page.starts_with("份额核对 · 2026-12-15\n"), "{page}");
+    assert!(
+        page.contains(&format!(
+            "\n{name}：对方买 900 份（450 U，1 笔）\n→ 我们没有买上；设置 固定 5 U（全局固定）\n"
+        )),
+        "{page}"
+    );
+    assert!(!page.contains("仅观察") && !page.contains("另有"), "{page}");
+    let review = page_for(&c, &cfg, &w, "昨天", T)?;
+    let block = format!(
+        "没有下单的场次\n\n份额核对（对方买入 → 我们买上，发 /shares 看份额去了哪）：\n{name}：对方 900 份 → 我们 0 份\n"
+    );
+    assert!(review.contains(&block), "{review}");
+    // A day without a buy, and a word that names no day.
+    let page = shares_page(&c, &cfg, &w, "2026-12-01", T)?;
+    assert!(page.contains("这一天没有看到名单里的账号买入。"), "{page}");
+    assert!(shares_page(&c, &cfg, &w, "x", T)?.starts_with("用法：/shares"));
+    // The review has the account's line, and says where the rest is.
+    let review = page_for(&c, &cfg, &w, "", T)?;
+    let block = format!(
+        "\n\n份额核对（对方买入 → 我们买上，发 /shares 看份额去了哪）：\n{name}：对方 750 份 → 我们 3 份（0.40%）\n"
+    );
+    assert!(review.contains(&block), "{review}");
+    // The ratio in force is said for each account, its own where it has one.
+    let mut risk = crate::risk::Risk::of(&cfg);
+    risk.ratio = a("0.01");
+    risk.sizing_mode = crate::risk::SizingMode::TargetNetPosition;
+    (risk.max_order, risk.max_market) = (a("100"), a("500"));
+    db::put(&c, "risk", &risk)?;
+    let page = shares_page(&c, &cfg, &w, "", T)?;
+    // With it, what that ratio makes of the shares they bought: 1% of 750.
+    assert!(
+        page.contains("是对方买入的 0.40%；设置 1%（全局），照这个比例约 7.5 份\n"),
+        "{page}"
+    );
+    let all = "\n→ 我们买上 3 份（1.5 U，2 笔），是对方买入的 0.40%";
+    assert!(
+        page.contains(&format!(
+            "{all}；照各自的比例约 7.5 份\n\n【对方的份额去了哪】"
+        )),
+        "{page}"
+    );
+    assert!(
+        page.contains(
+            "\n当前设置：按目标实时净持仓比例 1%，每单最多 100 U，单个市场最多 500 U。\n"
+        ),
+        "{page}"
+    );
+    let own = crate::risk::WalletRule {
+        ratio: Some(a("0.05")),
+        sizing_mode: Some(crate::risk::SizingMode::TargetShares),
+        ..Default::default()
+    };
+    db::put(&c, "wallet_rules", &BTreeMap::from([(LEADER, own)]))?;
+    let page = shares_page(&c, &cfg, &w, "", T)?;
+    assert!(
+        page.contains(
+            "是对方买入的 0.40%；设置 5%（独立），按目标份额比例，照这个比例约 37.5 份\n"
+        ),
+        "{page}"
+    );
+    assert!(
+        page.contains(&format!("{all}；照各自的比例约 37.5 份\n")),
+        "{page}"
+    );
+    // A ratio of our own balance and a fixed amount do not go by what they bought, so
+    // neither the account nor the sum has such a figure.
+    let rule = |own: crate::risk::WalletRule| -> Result<String> {
+        db::put(&c, "wallet_rules", &BTreeMap::from([(LEADER, own)]))?;
+        shares_page(&c, &cfg, &w, "", T)
+    };
+    let page = rule(crate::risk::WalletRule {
+        ratio: Some(a("0.05")),
+        sizing_mode: Some(crate::risk::SizingMode::Balance),
+        ..Default::default()
+    })?;
+    assert!(
+        page.contains("是对方买入的 0.40%；设置 5%（独立），按可用余额比例\n"),
+        "{page}"
+    );
+    assert!(
+        page.contains(&format!("{all}\n\n【对方的份额去了哪】")),
+        "{page}"
+    );
+    let page = rule(crate::risk::WalletRule {
+        fixed: Some(a("3")),
+        ..Default::default()
+    })?;
+    assert!(
+        page.contains("是对方买入的 0.40%；设置 固定 3 U（单钱包固定）\n"),
+        "{page}"
+    );
+    assert!(!page.contains("照"), "{page}");
+    // A ratio so small that it comes to less than is shown.
+    let page = rule(crate::risk::WalletRule {
+        ratio: Some(a("0.00001")),
+        ..Default::default()
+    })?;
+    assert!(
+        page.contains("（独立），照这个比例不到 0.01 份\n"),
+        "{page}"
+    );
+    assert!(
+        page.contains(&format!("{all}；照各自的比例不到 0.01 份\n")),
+        "{page}"
+    );
+    let page = rule(crate::risk::WalletRule::default())?;
+    assert!(
+        page.contains("设置 1%（全局），照这个比例约 7.5 份\n"),
+        "{page}"
+    );
+    // An account that left the list stays with those we bought after.
+    db::put(&c, crate::follow::IN_FORCE, &crate::follow::List::new())?;
+    assert!(crate::follow::list(&c, &cfg, &w)?.is_empty());
+    let page = shares_page(&c, &cfg, &w, "", T)?;
+    assert!(
+        page.contains(&format!("【跟单中】\n{name}：对方买 750 份")),
+        "{page}"
+    );
+    Ok(())
+}
+
+/// The cases at the edges of 份额核对: a buy that the bot meant to follow and has no order
+/// for, a fill that is kept for another account or for a market the ledger does not know,
+/// an order of ours on a day without a buy of theirs, and a fee paid in USDT.
+#[test]
+fn the_share_check_counts_only_what_the_ledger_bears_out() -> Result<()> {
+    let (c, cfg, w) = ledger()?;
+    let m = chain_market(&c, "9", 60_000)?;
+    let list = crate::follow::list(&c, &cfg, &w)?;
+    let day = (day_start(beijing_day(T)), T + 1);
+    let buy = (Side::Buy, U, true);
+    let at = T - 100_000;
+    // Meant to follow, and no order is kept.
+    let f = chain_fill(&c, &m, 1, LEADER, buy, ("10", "5"), at)?;
+    decided(&c, &m, &[f], LEADER, "BUY", (false, "BUY"), at)?;
+    // The fill kept under this id is another account's.
+    let f = chain_fill(&c, &m, 2, OTHER, buy, ("70", "35"), at)?;
+    decided(&c, &m, &[f], LEADER, "BUY", (false, "被动买入"), at)?;
+    // The market of this one is not in the ledger.
+    let gone = chain_market(&c, "11", 60_000)?;
+    let f = chain_fill(&c, &gone, 3, LEADER, buy, ("90", "45"), at)?;
+    decided(&c, &gone, &[f], LEADER, "BUY", (false, "被动买入"), at)?;
+    c.execute("DELETE FROM kv WHERE key='market_meta:11'", [])?;
+    // One fill of a burst is missing: the rest is not counted as if it were all.
+    let f = chain_fill(&c, &m, 4, LEADER, buy, ("30", "15"), at)?;
+    let lost = format!("{}{}:9", crate::protocol::FILL_ID, "1".repeat(64));
+    decided(&c, &m, &[f, lost], LEADER, "BUY", (false, "被动买入"), at)?;
+    let rows = shares::shares(&c, &cfg, &list, day.0, day.1)?;
+    assert_eq!(rows.len(), 1);
+    let x = &rows[0];
+    assert_eq!((x.buys, x.qty, x.cash, x.unread), (1, a("10"), a("5"), 3));
+    assert_eq!(x.went, [("决定跟单但没有订单记录".to_owned(), a("10"), 1)]);
+    // A sale of ours is no buy, and a fee in USDT comes on top of what a buy cost.
+    let f = chain_fill(&c, &m, 5, LEADER, buy, ("40", "20"), at)?;
+    let id = decided(&c, &m, &[f], LEADER, "BUY", (false, "BUY"), at)?;
+    ours(&c, &m, 1, &id, "FILLED", ("2", "4"))?;
+    order(
+        &c,
+        "9",
+        2,
+        LEADER,
+        (Side::Sell, U),
+        "FILLED",
+        ("9", "9", "0"),
+        T,
+    )?;
+    let mut i = Intent::by_hash(&c, "hash:9:1")?.unwrap();
+    (i.fee_in_cash, i.filled.fee_asset) = (true, a("0.25"));
+    c.execute(
+        "UPDATE intents SET data=? WHERE hash='hash:9:1'",
+        [serde_json::to_string(&i)?],
+    )?;
+    // An order of the day before belongs to that day, and one of that day to it alone.
+    let before = day.0 - 1000;
+    let f = chain_fill(&c, &m, 6, LEADER, buy, ("60", "30"), before)?;
+    let id = decided(&c, &m, &[f], LEADER, "BUY", (false, "BUY"), before)?;
+    ours(&c, &m, 3, &id, "FILLED", ("3", "6"))?;
+    let rows = shares::shares(&c, &cfg, &list, day.0, day.1)?;
+    let x = &rows[0];
+    assert_eq!((x.orders, x.our_qty, x.our_cash), (1, a("4"), a("2.25")));
+    assert_eq!((x.buys, x.qty), (2, a("50")));
+    let rows = shares::shares(&c, &cfg, &list, day.0 - 86_400_000, day.0)?;
+    let x = &rows[0];
+    assert_eq!((x.orders, x.our_qty, x.our_cash), (1, a("6"), a("3")));
+    assert_eq!((x.buys, x.qty, x.unread), (1, a("60"), 0));
+    assert_eq!(x.went, [("已跟单成交".to_owned(), a("60"), 1)]);
+    // An order whose result is not known yet still waits, like one that has not left.
+    let f = chain_fill(&c, &m, 7, LEADER, buy, ("8", "4"), at)?;
+    let id = decided(&c, &m, &[f], LEADER, "BUY", (false, "BUY"), at)?;
+    ours(&c, &m, 4, &id, "UNKNOWN", ("0", "0"))?;
+    let rows = shares::shares(&c, &cfg, &list, day.0, day.1)?;
+    let waits = ("已下单，还没有结果".to_owned(), a("8"), 1);
+    assert!(rows[0].went.contains(&waits), "{:?}", rows[0].went);
+    assert_eq!(rows[0].orders, 1);
+    // An account that only sold, and one whose only buy came after a reconnect, are in
+    // no list, followed or not: there is nothing to set against anything.
+    let seller = "0xbb00000000000000000000000000000000000000";
+    let late = "0xcc00000000000000000000000000000000000000";
+    let f = chain_fill(&c, &m, 8, seller, (Side::Sell, U, true), ("5", "2"), at)?;
+    decided(&c, &m, &[f], seller, "SELL", (false, "无对应策略仓位"), at)?;
+    let f = chain_fill(&c, &m, 9, late, buy, ("6", "3"), at)?;
+    decided(&c, &m, &[f], late, "BUY", (true, "历史补账"), at)?;
+    let mut more = list.clone();
+    more.extend([seller.to_owned(), late.to_owned()]);
+    db::put(&c, crate::follow::IN_FORCE, &more)?;
+    let rows = shares::shares(&c, &cfg, &more, day.0, day.1)?;
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|x| x.follow));
+    let names = Names::new(&Graph::load(&c, &w)?);
+    assert_eq!(shares::review_lines(&rows, &names).len(), 1);
+    let page = shares_page(&c, &cfg, &w, "", T)?;
+    assert!(page.contains("\n【合计】1 个跟单对象："), "{page}");
+    assert!(
+        !page.contains("0xbb000000…") && !page.contains("0xcc000000…"),
+        "{page}"
+    );
+    assert!(
+        page.contains("\n另有 1 笔买入是断线重连后才补看到的"),
+        "{page}"
+    );
+    // A fixed size above the most an order may be is cut to that, as when orders are made.
+    assert!(page.contains("\n当前设置：每单固定 5 U，"), "{page}");
+    let mut capped = cfg.clone();
+    capped.max_order = a("3");
+    let page = shares_page(&c, &capped, &w, "", T)?;
+    assert!(page.contains("\n当前设置：每单固定 3 U，"), "{page}");
+
+    // A day on which we bought after an account that was not seen buying: the order
+    // makes up for shares that an earlier day left us short of.
+    let (c, cfg, w) = ledger()?;
+    let m = chain_market(&c, "9", 60_000)?;
+    let made_up = "sync:9:wallet:U:1".to_owned();
+    decided(
+        &c,
+        &m,
+        std::slice::from_ref(&made_up),
+        LEADER,
+        "BUY",
+        (false, "BUY"),
+        at,
+    )?;
+    ours(&c, &m, 1, &made_up, "FILLED", ("1", "2"))?;
+    // A ratio has nothing to be a part of where no buy of theirs was seen.
+    let mut risk = crate::risk::Risk::of(&cfg);
+    risk.ratio = a("0.01");
+    db::put(&c, "risk", &risk)?;
+    let page = shares_page(&c, &cfg, &w, "", T)?;
+    assert!(
+        page.contains("→ 我们买上 2 份（1 U，1 笔）；设置 1%（全局）\n"),
+        "{page}"
+    );
+    assert!(!page.contains("照"), "{page}");
+    c.execute("DELETE FROM kv WHERE key='risk'", [])?;
+    db::put(&c, crate::follow::IN_FORCE, &crate::follow::List::new())?;
+    let name = Names::new(&Graph::load(&c, &w)?).of(LEADER);
+    let page = shares_page(&c, &cfg, &w, "", T)?;
+    let expected = format!(
+        "【跟单中】\n{name}：这一天没有实时看到对方买入\n→ 我们买上 2 份（1 U，1 笔）；设置 固定 5 U（全局固定）\n\n【合计】1 个跟单对象：这一天没有实时看到对方买入\n→ 我们买上 2 份（1 U，1 笔）\n\n当前设置："
+    );
+    assert!(page.contains(&expected), "{page}");
+    assert!(
+        !page.contains("仅观察") && !page.contains("去了哪"),
+        "{page}"
+    );
+    let rows = shares::shares(&c, &cfg, &crate::follow::List::new(), day.0, day.1)?;
+    let lines = shares::review_lines(&rows, &Names::new(&Graph::load(&c, &w)?));
+    assert_eq!(lines, [format!("{name}：对方 0 份 → 我们 2 份")]);
+    Ok(())
+}
+
+/// A day with many accounts stays one message: the largest buyers are named and the rest
+/// are counted, and the sums are over all of them.
+#[test]
+fn the_share_check_names_the_largest_and_counts_the_rest() -> Result<()> {
+    let (c, cfg, w) = ledger()?;
+    let m = chain_market(&c, "9", 60_000)?;
+    let wallet = |n: u64| format!("0x{n:02x}{}", "0".repeat(38));
+    let followed: crate::follow::List = (1..=14).map(wallet).collect();
+    db::put(&c, crate::follow::IN_FORCE, &followed)?;
+    let buy = (Side::Buy, U, true);
+    let at = T - 100_000;
+    // Each buys ten shares more than the one before, at half a USDT a share. The first
+    // seven that are followed were held back for seven reasons, to have more than fit.
+    let reasons = [
+        "被动买入",
+        "目标双边持仓",
+        "仅观察",
+        "未首次跨线",
+        "等待同向确认",
+        "资金或风控限额",
+        "冻结",
+    ];
+    for n in 1..=21u64 {
+        let qty = (n * 10).to_string();
+        let cash = (n * 5).to_string();
+        let f = chain_fill(&c, &m, n, &wallet(n), buy, (&qty, &cash), at)?;
+        let reason = reasons[(n as usize - 1) % reasons.len()];
+        decided(&c, &m, &[f], &wallet(n), "BUY", (false, reason), at)?;
+    }
+    let page = shares_page(&c, &cfg, &w, "", T)?;
+    let part = |from: &str, to: &str| -> String {
+        let start = page.find(from).unwrap();
+        let end = start + page[start..].find(to).unwrap();
+        page[start..end].to_owned()
+    };
+    // The largest of the followed first, twelve of them, and the two smallest counted.
+    let mine = part("【跟单中】", "【合计】");
+    let named: Vec<&str> = mine
+        .lines()
+        .filter_map(|l| l.split_once("：对方买 "))
+        .map(|x| x.0)
+        .collect();
+    let expected: Vec<String> = (3..=14)
+        .rev()
+        .map(|n| format!("0x{n:02x}000000…"))
+        .collect();
+    assert_eq!(named, expected);
+    assert!(mine.ends_with("\n\n… 还有 2 个跟单对象\n\n"), "{mine}");
+    // 10 + 20 + … + 140 shares, at half a USDT each.
+    assert!(
+        page.contains("【合计】14 个跟单对象：对方买 1050 份（525 U，14 笔）\n→ 我们没有买上\n"),
+        "{page}"
+    );
+    // Seven reasons, each on a line of its own: eight fit before the rest is summed.
+    let went = part("【对方的份额去了哪】", "【仅观察】");
+    assert_eq!(went.trim_end().lines().count(), 1 + 7, "{went}");
+    assert!(!went.contains("其他"), "{went}");
+    // Those only watched: five named, the largest first, and two counted.
+    let watched = part("【仅观察】", "当前设置：");
+    let named: Vec<&str> = watched
+        .lines()
+        .filter_map(|l| l.split_once("：对方买 "))
+        .map(|x| x.0)
+        .collect();
+    let expected: Vec<String> = (17..=21)
+        .rev()
+        .map(|n| format!("0x{n:02x}000000…"))
+        .collect();
+    assert_eq!(named, expected);
+    assert!(watched.ends_with("\n… 还有 2 个\n\n"), "{watched}");
+    // The review names six and counts eight, and leaves out those only watched.
+    let rows = shares::shares(&c, &cfg, &followed, day_start(beijing_day(T)), T + 1)?;
+    assert_eq!(rows.len(), 21);
+    let lines = shares::review_lines(&rows, &Names::new(&Graph::load(&c, &w)?));
+    assert_eq!(lines.len(), 7);
+    assert_eq!(lines[0], "0x0e000000…：对方 140 份 → 我们 0 份");
+    assert_eq!(lines[5], "0x09000000…：对方 90 份 → 我们 0 份");
+    assert_eq!(lines[6], "… 还有 8 个跟单对象");
+    // What the ratios come to is summed over all fourteen, each at its own ratio, also
+    // over the two that are not named: 1% of 910 shares and 10% of the 140 of the largest.
+    let mut risk = crate::risk::Risk::of(&cfg);
+    risk.ratio = a("0.01");
+    db::put(&c, "risk", &risk)?;
+    let sum = |rules: &[(u64, crate::risk::WalletRule)]| -> Result<String> {
+        let rules: BTreeMap<String, _> = rules.iter().map(|x| (wallet(x.0), x.1.clone())).collect();
+        db::put(&c, "wallet_rules", &rules)?;
+        let page = shares_page(&c, &cfg, &w, "", T)?;
+        let start = page.find("【合计】").unwrap();
+        Ok(page[start..].lines().nth(1).unwrap().to_owned())
+    };
+    assert_eq!(sum(&[])?, "→ 我们没有买上；照各自的比例约 10.5 份");
+    let tenth = crate::risk::WalletRule {
+        ratio: Some(a("0.1")),
+        ..Default::default()
+    };
+    assert_eq!(
+        sum(&[(14, tenth.clone())])?,
+        "→ 我们没有买上；照各自的比例约 23.1 份"
+    );
+    // One of them with a fixed amount, wherever it stands, and there is no such sum.
+    let fixed = crate::risk::WalletRule {
+        fixed: Some(a("3")),
+        ..Default::default()
+    };
+    for n in [1, 7, 14] {
+        assert_eq!(sum(&[(n, fixed.clone())])?, "→ 我们没有买上", "{n}");
+    }
+    assert_eq!(sum(&[(1, fixed.clone()), (14, tenth)])?, "→ 我们没有买上");
+    // An account that is only watched has no part in it.
+    assert_eq!(
+        sum(&[(21, fixed)])?,
+        "→ 我们没有买上；照各自的比例约 10.5 份"
+    );
+    // One account with more ways than are listed: the rest is one sum, in its own line
+    // and in the list for all accounts.
+    let (c, cfg, w) = ledger()?;
+    let m = chain_market(&c, "9", 60_000)?;
+    let more = ["已暂停开仓", "临近收盘", "买入信号过期"];
+    for (n, reason) in reasons.iter().chain(&more).enumerate() {
+        let qty = ((n + 1) * 10).to_string();
+        let f = chain_fill(&c, &m, n as u64 + 1, LEADER, buy, (&qty, "1"), at)?;
+        decided(&c, &m, &[f], LEADER, "BUY", (false, reason), at)?;
+    }
+    let page = shares_page(&c, &cfg, &w, "", T)?;
+    let line = page
+        .lines()
+        .find(|l| l.starts_with("对方的份额去向："))
+        .unwrap();
+    // 100, 90, 80 and 70 shares are named, and 60 + 50 + 40 + 30 + 20 + 10 are the rest.
+    assert_eq!(line.matches(" 份").count(), 5, "{line}");
+    assert!(line.contains("买入信号过期 100 份、"), "{line}");
+    assert!(line.ends_with("、其他 210 份"), "{line}");
+    // Of all 550 shares, eight ways are named with their part, and 20 + 10 are the rest.
+    let start = page.find("【对方的份额去了哪】").unwrap();
+    let all: Vec<&str> = page[start..].lines().skip(1).take(9).collect();
+    assert_eq!(all[0], "买入信号过期 100 份（18.18%，1 笔）", "{page}");
+    assert!(all[7].ends_with(" 30 份（5.45%，1 笔）"), "{page}");
+    assert_eq!(all[8], "其他 30 份", "{page}");
+    assert_eq!(page[start..].lines().nth(10), Some(""), "{page}");
+    Ok(())
+}
+
+/// Shares of a percentage read the way people say them.
+#[test]
+fn a_share_of_theirs_reads_as_a_percentage() -> Result<()> {
+    let (c, cfg, w) = ledger()?;
+    let m = chain_market(&c, "9", 60_000)?;
+    let list = crate::follow::list(&c, &cfg, &w)?;
+    let buy = (Side::Buy, U, true);
+    let at = T - 100_000;
+    // One share in a hundred thousand, then exactly one in a hundred, then all of them,
+    // and two in three, which is rounded to the nearer hundredth.
+    for (n, theirs, mine, shown) in [
+        (1u64, "100000", "1", "不到 0.01%"),
+        (2, "200", "2", "1%"),
+        (3, "8", "8", "100%"),
+        (4, "3", "2", "66.67%"),
+    ] {
+        c.execute_batch("DELETE FROM decisions; DELETE FROM intents; DELETE FROM timings;")?;
+        let f = chain_fill(&c, &m, n, LEADER, buy, (theirs, "1"), at)?;
+        let id = decided(&c, &m, &[f], LEADER, "BUY", (false, "BUY"), at)?;
+        ours(&c, &m, 1, &id, "FILLED", ("1", mine))?;
+        let rows = shares::shares(&c, &cfg, &list, day_start(beijing_day(T)), T + 1)?;
+        let names = Names::new(&Graph::load(&c, &w)?);
+        let lines = shares::review_lines(&rows, &names);
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].ends_with(&format!("→ 我们 {mine} 份（{shown}）")),
+            "{lines:?}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn missed_buys_appear_in_review_page_and_console_view() -> Result<()> {
     let (c, cfg, w) = ledger()?;
@@ -812,6 +1754,48 @@ fn missed_buys_appear_in_review_page_and_console_view() -> Result<()> {
     assert_eq!(rows[3]["kind"], "order");
     assert_eq!(rows[3]["leader_price"], "0.72");
     assert_eq!(rows[3]["limit"], "0.73");
+    Ok(())
+}
+
+/// 未买上 names the check that held an order back: without the sentence around it, which
+/// the order's state has said already, and without the code kept for the program.
+#[test]
+fn a_buy_the_bot_held_back_names_the_check_in_the_review() -> Result<()> {
+    let (c, cfg, w) = ledger()?;
+    market(&c, "51", 120_000)?;
+    let buy = (Side::Buy, U);
+    let none = ("0", "0", "0");
+    let why = "卖一 0.62 已高于限价 0.58";
+    let (before, after) = crate::orders::UNSIGNED;
+    let held = |n: u32, text: String| -> Result<()> {
+        order(&c, "51", n, LEADER, buy, "CANCELLED", none, T - 60_000)?;
+        let hash = format!("hash:51:{n}");
+        let void = Some("VOID_BEFORE_SEND".to_owned());
+        Intent::update_meta(&c, &hash, void, None, None, None)?;
+        let source = Some("PREFLIGHT".to_owned());
+        Intent::update_lifecycle(&c, &hash, None, None, Some(text), source)
+    };
+    held(1, format!("{before}{why}{after}"))?;
+    let s = page(&c, &cfg, &w, T)?;
+    assert!(s.contains(&format!("没有发出：{why}")), "{s}");
+    assert!(!s.contains("PREFLIGHT") && !s.contains("未提交订单"), "{s}");
+    let v = view(&c, &cfg, &w, None, T)?;
+    assert_eq!(v["missed"][0]["detail"], format!("没有发出：{why}"));
+    // One that was stopped when the order loop took it reads the same way.
+    c.execute_batch("DELETE FROM decisions; DELETE FROM intents; DELETE FROM timings;")?;
+    held(2, format!("已暂停开仓{}", crate::orders::UNTAKEN))?;
+    let s = page(&c, &cfg, &w, T)?;
+    assert!(s.contains("没有发出：已暂停开仓"), "{s}");
+    assert!(!s.contains("提交前已作废"), "{s}");
+    // What the venue answered about an order it cancelled is not a check of the bot's.
+    c.execute_batch("DELETE FROM decisions; DELETE FROM intents; DELETE FROM timings;")?;
+    order(&c, "51", 3, LEADER, buy, "CANCELLED", none, T - 60_000)?;
+    let (code, said) = (Some("E42".to_owned()), Some("平台说不行".to_owned()));
+    let source = Some("EXCHANGE".to_owned());
+    Intent::update_lifecycle(&c, "hash:51:3", None, code, said, source)?;
+    let s = page(&c, &cfg, &w, T)?;
+    assert!(s.contains("来源 EXCHANGE｜错误 E42：平台说不行"), "{s}");
+    assert!(!s.contains("没有发出"), "{s}");
     Ok(())
 }
 

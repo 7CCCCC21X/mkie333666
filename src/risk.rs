@@ -1185,6 +1185,18 @@ impl Risk {
         };
         norm(self) == norm(other)
     }
+    /// Whether the limits the pre-check lists are those of the risk file `cfg` was read
+    /// from. A setting that only the console or the chat has, like the total loss limit or
+    /// following resting-order fills, has no place in the file and is not looked at.
+    pub fn file_limits_same(&self, cfg: &Config) -> bool {
+        self.fixed == cfg.fixed
+            && self.ratio == cfg.ratio
+            && self.max_order == cfg.max_order
+            && self.max_market == cfg.max_market
+            && self.max_markets == cfg.max_markets
+            && self.loss == cfg.loss
+            && self.effective_trigger(cfg) == cfg.trigger
+    }
     /// The limits in force: those in the ledger, else the configured ones.
     pub fn load(c: &Connection, cfg: &Config) -> Result<Self> {
         Ok(db::get(c, IN_FORCE)?.unwrap_or_else(|| Self::of(cfg)))

@@ -128,6 +128,17 @@ fn beijing_minute(t: i64) -> i64 {
 }
 
 /// The command that lifts a pause or an emergency stop, run on the server.
+/// What one order costs at least, and how to name it. A fixed amount is known ahead. By
+/// ratio the cost follows the trader's buy, and is never under the venue's smallest order.
+pub(crate) fn least_order(cfg: &Config) -> (Amount, String) {
+    if cfg.ratio == ZERO {
+        let one = cfg.fixed.min(cfg.max_order);
+        (one, format!("一单 {} U", short(one)))
+    } else {
+        let one = crate::net::predict::MIN_BUY;
+        (one, format!("最小的一单 {} U", short(one)))
+    }
+}
 pub(crate) fn resume_command(live: bool) -> &'static str {
     if live {
         "sudo bash live.sh resume"
@@ -430,6 +441,7 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
     let total = TotalLoss::load(c, &risk)?;
     let basis = open.iter().try_fold(ZERO, |n, (_, x)| n.plus(x.basis))?;
     let budget = (cfg.ratio == ZERO).then(|| cfg.fixed.min(cfg.max_order));
+    let (least, one) = least_order(cfg);
     let mut live_unred = ZERO;
     if live {
         let cash = db::get::<Value>(c, "execution_cash")?
@@ -489,15 +501,9 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
         if let Some(cash) = cash {
             let avail = if cash_dirty { pf.cash } else { cash };
             live_unred = crate::orders::live_unredeemed(c, avail)?;
-            if let Some(b) = budget
-                && avail < b
-            {
+            if avail < least {
                 blocked.push(format!("执行钱包只有 {} U", short(avail)));
-                p.push(format!(
-                    "执行钱包只有 {} U，不够一单 {} U",
-                    short(avail),
-                    short(b)
-                ));
+                p.push(format!("执行钱包只有 {} U，不够{one}", short(avail)));
             } else if avail > ZERO {
                 // Flag live risk limits that no longer protect the real wallet balance.
                 if cfg.loss > avail {
@@ -765,37 +771,26 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
             short(pf.loss),
             short(cfg.loss)
         ));
-    } else if let Some(b) = budget {
-        if !live && b > pf.cash {
+    } else {
+        if !live && least > pf.cash {
             blocked.push(format!("策略现金只有 {} U", short(pf.cash)));
-            p.push(format!(
-                "策略现金 {} U 不够一单 {} U",
-                short(pf.cash),
-                short(b)
-            ));
+            p.push(format!("策略现金 {} U 不够{one}", short(pf.cash)));
         }
-        if b > room {
+        if least > room {
             blocked.push(format!("亏损额度只剩 {} U", short(room)));
-            p.push(format!(
-                "今日亏损额度只剩 {} U，不够一单 {} U",
-                short(room),
-                short(b)
-            ));
+            p.push(format!("今日亏损额度只剩 {} U，不够{one}", short(room)));
         }
     }
     if let Some(t) = &total {
         let left = t.room(&risk, held)?;
-        if budget.map_or(left == ZERO, |b| b > left) {
+        if least > left {
             blocked.push(format!("累计亏损额度只剩 {} U", short(left)));
             // Once it has paused opening, the pause names it.
             if !t.stopped {
-                p.push(match budget {
-                    Some(b) => format!(
-                        "累计亏损额度只剩 {} U，不够一单 {} U",
-                        short(left),
-                        short(b)
-                    ),
-                    None => "累计亏损额度已用完".to_owned(),
+                p.push(if budget.is_none() && left == ZERO {
+                    "累计亏损额度已用完".to_owned()
+                } else {
+                    format!("累计亏损额度只剩 {} U，不够{one}", short(left))
                 });
             }
         }
@@ -1205,6 +1200,7 @@ pub(crate) fn explain(reason: &str, cfg: &Config) -> String {
         "钱包连亏冷却中" => "没跟：该钱包连续亏损，正在冷却期暂停跟单",
         "单钱包日亏损已满" => "没跟：该钱包今日亏损已达单钱包独立上限",
         "单钱包单场累计已满" => "没跟：该钱包在这一场的累计买入已达单钱包独立上限",
+        orders::WALLET_OPEN_FULL => "没跟：该钱包的持仓成本已达单钱包独立上限",
         "该钱包已关闭跟卖" => "没跟卖：单钱包独立风控已关闭跟随卖出，持有至结算",
         "无对应策略仓位" => "没跟：我们没有跟这个钱包这一方向的仓位",
         "卖出信号过期" => {
@@ -2399,7 +2395,7 @@ mod tests {
             ),
             ("funds_ready", json!(true)),
             ("wallet_ready", json!(true)),
-            ("execution_cash", json!("150.06260576170212766")),
+            ("execution_cash", json!("120.34567890123456789")),
             (
                 "funds:5263346",
                 json!({"time": T - 2500, "orders_clear": true}),
@@ -2442,7 +2438,7 @@ mod tests {
 下一期：5263356（22:35–22:40）
 
 【资金与风控】
-执行钱包：150.06 U；资金就绪 是；钱包连接 是
+执行钱包：120.34 U；资金就绪 是；钱包连接 是
 可用余额：执行钱包全部可用（持仓成本 0 U）
 今日已实现亏损 0 / 20 U
 每单固定 5 U；单个市场最多 10 U，同时最多 1 个市场
@@ -2500,7 +2496,7 @@ mod tests {
         }
         assert!(
             orders(&c, &cfg, &w, T)?.starts_with(
-                "订单持仓\n钱包余额 150.06 U，持仓成本 0 U，今日已实现亏损 0 / 30 U\n"
+                "订单持仓\n钱包余额 120.34 U，持仓成本 0 U，今日已实现亏损 0 / 30 U\n"
             )
         );
         Ok(())
@@ -2534,13 +2530,13 @@ mod tests {
             };
             crate::risk::change(c, &cfg, &base, &new, T)
         })?;
-        // The wallet has 150.06 U: it would be empty before 200 U are lost.
+        // The wallet has 120.34 U: it would be empty before 200 U are lost.
         let (check, balance, risks) = pages(&c)?;
         let line = "\n累计亏损 0 / 200 U（12-16 22:32 起算）\n";
         for page in [&check, &balance, &risks] {
             assert!(page.contains(line), "{page}");
         }
-        let above = "累计亏损上限还能再亏 200 U，比全部资金 150.06 U（余额、持仓成本和待兑付）还多，起不到保护作用，建议调低";
+        let above = "累计亏损上限还能再亏 200 U，比全部资金 120.34 U（余额、持仓成本和待兑付）还多，起不到保护作用，建议调低";
         assert!(check.contains(&format!("\n⚠️ {above}\n")), "{check}");
         assert!(balance.contains(above), "{balance}");
         // What is left of it bounds the next order like the daily limit does.
@@ -2603,7 +2599,7 @@ mod tests {
         let (check, ..) = pages(&c)?;
         assert!(
             check.contains("\n累计亏损 0 / 200 U（12-16 22:32 起算，目前净赚 12.5 U）\n")
-                && check.contains("还能再亏 212.5 U，比全部资金 150.06 U"),
+                && check.contains("还能再亏 212.5 U，比全部资金 120.34 U"),
             "{check}"
         );
         Ok(())
@@ -2693,7 +2689,7 @@ mod tests {
             "最新区块 139697000，5 分钟前",
             "冻结：5263346（本人可卖份额低于策略净持仓）",
             "已结束市场的冻结 1 个，不影响新市场",
-            "执行钱包：150.06 U；资金就绪 否；钱包连接 是",
+            "执行钱包：120.34 U；资金就绪 否；钱包连接 是",
             "下一单：暂时开不了（已暂停开仓；链重组冻结中；执行钱包未就绪；今日亏损已达上限）",
             "未完成订单 1 笔",
         ] {
@@ -2715,7 +2711,7 @@ mod tests {
             "结论：有 2 项需要注意",
             "⚠️ 执行钱包资金未就绪，期间不会下单。刚成交后几秒内属正常，一直这样请查看日志",
             "⚠️ 执行钱包连接未就绪，期间不会下单",
-            "执行钱包：150.06 U；资金就绪 否；钱包连接 否",
+            "执行钱包：120.34 U；资金就绪 否；钱包连接 否",
             "下一单：暂时开不了（执行钱包未就绪）",
         ] {
             assert!(report.lines().any(|l| l == line), "{line}\n{report}");
@@ -2733,6 +2729,105 @@ mod tests {
             "下一单：暂时开不了（执行钱包未就绪；执行钱包只有 3.5 U）",
         ] {
             assert!(report.lines().any(|l| l == line), "{line}\n{report}");
+        }
+        Ok(())
+    }
+
+    /// By ratio an order has no set size, and whatever was left used to pass for enough. The
+    /// venue takes no order under 1 U, so less than that is not enough for any.
+    #[test]
+    fn by_ratio_less_than_the_smallest_order_is_not_enough() -> Result<()> {
+        let (mut c, mut cfg, w) = ledger(true)?;
+        cfg.ratio = a("0.05");
+        healthy(&c)?;
+        // What the check says, and the review under "now".
+        let said = |c: &Connection, line: &str, next: &str| -> Result<(bool, bool, bool)> {
+            let check = text(c, &cfg, &w, T)?;
+            let review = crate::review::page(c, &cfg, &w, T)?;
+            let warned = check.lines().any(|l| l == format!("⚠️ {line}"));
+            let blocked = check
+                .lines()
+                .any(|l| l == format!("下一单：暂时开不了（{next}）"));
+            Ok((warned, blocked, review.contains(line)))
+        };
+        let all = |yes: bool| (yes, yes, yes);
+
+        // The wallet.
+        for (cash, enough) in [("80", true), ("1", true), ("0.99", false), ("0", false)] {
+            db::put(&c, "execution_cash", &cash)?;
+            let line = format!("执行钱包只有 {cash} U，不够最小的一单 1 U");
+            let next = format!("执行钱包只有 {cash} U");
+            assert_eq!(said(&c, &line, &next)?, all(!enough), "{cash}");
+        }
+        db::put(&c, "execution_cash", &"80")?;
+
+        // What is left of today's loss limit of 20 U.
+        for (lost, left, enough) in [("19", "1", true), ("19.5", "0.5", false)] {
+            let mut pf = Portfolio::load(&c, &cfg, T)?;
+            pf.loss = a(lost);
+            pf.save(&c)?;
+            let line = format!("今日亏损额度只剩 {left} U，不够最小的一单 1 U");
+            let next = format!("亏损额度只剩 {left} U");
+            assert_eq!(said(&c, &line, &next)?, all(!enough), "{lost}");
+        }
+        let mut pf = Portfolio::load(&c, &cfg, T)?;
+        pf.loss = ZERO;
+        pf.save(&c)?;
+
+        // And of the total loss limit.
+        db::write(&mut c, |c| {
+            crate::risk::adopt(c, &cfg, T)?;
+            let base = Risk::of(&cfg);
+            let new = Risk {
+                total_loss: a("200"),
+                ..base.clone()
+            };
+            crate::risk::change(c, &cfg, &base, &new, T)
+        })?;
+        for (net, left, enough) in [
+            ("-199000000000000000000", "1", true),
+            ("-199600000000000000000", "0.4", false),
+        ] {
+            let net_wei: i128 = net.parse()?;
+            db::put(
+                &c,
+                "total_loss",
+                &json!({"since": T, "net_wei": net_wei, "stopped": false}),
+            )?;
+            let line = format!("累计亏损额度只剩 {left} U，不够最小的一单 1 U");
+            let next = format!("累计亏损额度只剩 {left} U");
+            assert_eq!(said(&c, &line, &next)?, all(!enough), "{net}");
+        }
+        // Nothing left is said as before.
+        db::put(
+            &c,
+            "total_loss",
+            &json!({"since": T, "net_wei": -200_000_000_000_000_000_000i128, "stopped": false}),
+        )?;
+        let used_up = said(&c, "累计亏损额度已用完", "累计亏损额度只剩 0 U")?;
+        assert_eq!(used_up, all(true));
+
+        // A fixed order is named by its size, as it was.
+        let (c, cfg, w) = ledger(true)?;
+        healthy(&c)?;
+        db::put(&c, "execution_cash", &"3.5")?;
+        let check = text(&c, &cfg, &w, T)?;
+        let line = "⚠️ 执行钱包只有 3.5 U，不够一单 5 U";
+        assert!(check.lines().any(|l| l == line), "{check}");
+
+        // Paper money is held to the same.
+        let (c, mut cfg, w) = ledger(false)?;
+        cfg.ratio = a("0.05");
+        for (cash, enough) in [("1", true), ("0.5", false)] {
+            let mut pf = Portfolio::load(&c, &cfg, T)?;
+            pf.cash = a(cash);
+            pf.save(&c)?;
+            let check = text(&c, &cfg, &w, T)?;
+            let line = format!("⚠️ 策略现金 {cash} U 不够最小的一单 1 U");
+            assert_eq!(check.lines().any(|l| l == line), !enough, "{check}");
+            let review = crate::review::page(&c, &cfg, &w, T)?;
+            let line = format!("策略现金只有 {cash} U，不够最小的一单 1 U");
+            assert_eq!(review.contains(&line), !enough, "{review}");
         }
         Ok(())
     }
@@ -3477,7 +3572,7 @@ mod tests {
         assert_eq!(when(T, i64::MAX), "时间未知");
         assert_eq!(clock(i64::MIN), "时间未知");
         for (text, said) in [
-            ("150.06260576170212766", "150.06"),
+            ("120.34567890123456789", "120.34"),
             ("50", "50"),
             ("0.5", "0.5"),
             ("1.10", "1.1"),
@@ -3750,6 +3845,8 @@ mod tests {
             "下单金额为 0",
             "钱包连亏冷却中",
             "单钱包日亏损已满",
+            orders::WALLET_MARKET_FULL,
+            orders::WALLET_OPEN_FULL,
             // Those a follow-sell that waited can end with.
             "等待退出排队",
             "已并入后一笔跟卖",
@@ -3794,7 +3891,7 @@ mod tests {
         let name = Graph::load(&c, &w)?.accounts[LEADER].name.clone();
         assert_eq!(
             orders(&c, &cfg, &w, T)?,
-            "订单持仓\n钱包余额 150.06 U，持仓成本 0 U，今日已实现亏损 0 / 20 U\n\n【持仓】0 个\n\n【最近订单】\n还没有订单"
+            "订单持仓\n钱包余额 120.34 U，持仓成本 0 U，今日已实现亏损 0 / 20 U\n\n【持仓】0 个\n\n【最近订单】\n还没有订单"
         );
         let mut pf = Portfolio::load(&c, &cfg, T)?;
         (pf.cash, pf.loss) = (a("88.5"), a("1.5"));

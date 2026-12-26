@@ -5847,6 +5847,7 @@ fn is_missed_buy_trigger(reason: &str) -> bool {
             | "单笔金额超限"
             | "单场累计已满"
             | "单钱包单场累计已满"
+            | orders::WALLET_OPEN_FULL
             | "同时持仓已满"
             | "当日亏损额度不足"
             | orders::TOTAL_LOSS_SPENT

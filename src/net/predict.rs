@@ -196,7 +196,7 @@ fn symbol_matches(symbol: &str, asset: &str) -> bool {
 /// The API's own minimums, the same in every market: a buy is worth at least 1 USDT
 /// and a market sell is at least 0.01 share (dev.predict.fun/trading/place-orders).
 /// Markets carry no minimum fields. A larger one, if a response ever has it, applies.
-const MIN_BUY: Amount = ONE;
+pub(crate) const MIN_BUY: Amount = ONE;
 /// Rounds asked for per series: the live one, the next, and one spare for a page
 /// that still lists a round that has just ended.
 const ROUNDS: usize = 4;

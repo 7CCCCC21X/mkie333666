@@ -410,8 +410,11 @@ impl Venue {
             .or_else(|| res.headers().get("ratelimit-remaining"))
             .is_some_and(|v| v == "0");
         if code == 429 || exhausted || res.headers().get("retry-after").is_some() {
+            // As for reading: the venue counts by the minute, so no header keeps orders back
+            // longer. A sale that follows the trader out cannot wait an hour for a wrong one.
+            let most = crate::net::http::API_PAUSE_MS / 1000;
             self.wait_until.fetch_max(
-                now() + 1000 * delay.unwrap_or(2).clamp(1, 3600),
+                now() + 1000 * delay.unwrap_or(2).clamp(1, most),
                 Ordering::AcqRel,
             );
         }
@@ -715,6 +718,42 @@ mod tests {
         let mut slot = venue.slot();
         let s = slot.as_mut().unwrap();
         (s.expires, s.obtained) = (now() + left, now() - age);
+    }
+
+    /// The venue says it has had too many requests. Orders stay back for as long as it
+    /// says, and for a minute at the most: it counts by the minute, and an hour without
+    /// orders would be an hour in which nothing could be sold.
+    #[tokio::test]
+    async fn a_rate_limit_keeps_orders_back_for_a_minute_at_most() -> Result<()> {
+        let at = now();
+        let cases = [
+            ("Retry-After: 3600\r\n".to_owned(), 60_000),
+            ("Retry-After: 7\r\n".to_owned(), 7_000),
+            ("Retry-After: 0\r\n".to_owned(), 1_000),
+            (String::new(), 2_000),
+            // The time it ends at, in seconds and in milliseconds.
+            (format!("RateLimit-Reset: {}\r\n", at / 1000 + 3600), 60_000),
+            (format!("X-RateLimit-Reset: {}\r\n", at + 3_600_000), 60_000),
+            (format!("X-RateLimit-Reset: {}\r\n", at / 1000 + 20), 20_000),
+        ];
+        for (header, pause) in cases {
+            let extra: &'static str = Box::leak(header.clone().into_boxed_str());
+            let mock = Mock::start_with_headers(move |_, _| (429, json!({}), extra)).await?;
+            let venue = Venue::local(Signer::ephemeral(false)?, mock.url.join("v1/")?)?;
+            let before = now();
+            let refused = venue.request("orders", Some(json!({})), Some("t")).await;
+            let why = format!("{:#}", refused.unwrap_err());
+            assert!(why.starts_with("交易所触发限频"), "{header:?}: {why}");
+            let (from, to) = (venue.wait_until() - now(), venue.wait_until() - before);
+            // A time to end at is read in whole seconds.
+            assert!(
+                from <= pause && to > pause - 1_500,
+                "{header:?}: {from} to {to}"
+            );
+            let held = venue.request("orders", Some(json!({})), Some("t")).await;
+            assert_eq!(format!("{:#}", held.unwrap_err()), "交易接口退避中");
+        }
+        Ok(())
     }
 
     #[tokio::test]

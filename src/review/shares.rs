@@ -26,6 +26,31 @@ const UNFILLED: &str = "下了单没成交";
 /// A buy that the bot decided to follow and that no order is kept for.
 const NO_ORDER: &str = "决定跟单但没有订单记录";
 
+/// The reason of a buy that went by because of the book: the price, the depth within
+/// the price, or the smallest order.
+const BOOK: &str = "深度、限价或起订量";
+/// What the book was like for such a buy when it was decided, in the order listed: how
+/// far the best ask stood above our limit, or what else was wrong. The limit is their
+/// average price with the chase on top, so the distance says how much more chase it
+/// would have taken to reach the first ask.
+const GAPS: [&str; 8] = [
+    "高 0.01 以内",
+    "高 0.01 到 0.03",
+    "高 0.03 到 0.05",
+    "高 0.05 以上",
+    "高过最高买价",
+    "没超限价，但限价内数量不够或不到起订额",
+    "盘口没有卖单",
+    "没有留下当时的盘口",
+];
+/// The distances that end the first three of `GAPS`, in hundredths, and where the lines
+/// stand that are not a distance.
+const STEPS: [u128; 3] = [1, 3, 5];
+const PAST_MOST: usize = 4;
+const TOO_FEW: usize = 5;
+const NO_ASKS: usize = 6;
+const NOT_KEPT: usize = 7;
+
 /// One account's day.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Shares {
@@ -50,6 +75,8 @@ pub(super) struct Shares {
     pub unread: usize,
     /// Buys first seen after a reconnect, too late to follow. They are in no sum either.
     pub late: usize,
+    /// Its buys that went by because of the book, by `GAPS`: their shares, and how many.
+    pub gaps: [(Amount, usize); GAPS.len()],
 }
 impl Shares {
     /// Whether the account belongs with those we buy after: it is followed now, or an
@@ -98,6 +125,34 @@ fn fills_of(
         }
     }
     Ok(Some(out))
+}
+
+/// Which of `GAPS` the buy behind decision `id` belongs to. The bot keeps what it saw of
+/// the book with such a decision, for a week. A record that reads as something else,
+/// as one of another version may, is as good as none.
+fn gap_of(c: &Connection, id: &str) -> Result<usize> {
+    let kept = db::get::<serde_json::Value>(c, &format!("diag:{id}"))?
+        .and_then(|v| serde_json::from_value::<crate::engine::DecisionDiag>(v).ok());
+    let Some(d) = kept else {
+        return Ok(NOT_KEPT);
+    };
+    Ok(match (d.best_ask, d.strict_limit) {
+        (None, Some(_)) if d.cause_code == "EMPTY_BOOK" => NO_ASKS,
+        (Some(ask), Some(limit)) if ask <= limit => TOO_FEW,
+        // No chase reaches past the highest price a buy may have.
+        (Some(_), Some(_)) if d.cause_code == "BEST_ASK_OVER_MAX_PRICE" => PAST_MOST,
+        (Some(ask), Some(limit)) => {
+            let above = ask.0 - limit.0;
+            STEPS
+                .iter()
+                .position(|step| above <= step * ONE.0 / 100)
+                .unwrap_or(STEPS.len())
+        }
+        // An order of ours that would be too small is turned down with the asks within
+        // the limit, and the prices are not written down for it.
+        _ if matches!(d.cause_code.as_str(), "BELOW_MIN_VALUE" | "BELOW_MIN_QTY") => TOO_FEW,
+        _ => NOT_KEPT,
+    })
 }
 
 /// Every account with a buy or a sale between `from` and `to`: the followed ones first,
@@ -195,7 +250,13 @@ pub(super) fn shares(
             Some(o) if o.open => WAITING.to_owned(),
             Some(_) => UNFILLED.to_owned(),
             None if reason == "BUY" => NO_ORDER.to_owned(),
-            None => short_skip_reason(&reason, cfg),
+            None => {
+                if reason == BOOK {
+                    let gap = &mut x.gaps[gap_of(c, &id)?];
+                    *gap = (gap.0.plus(qty)?, gap.1 + 1);
+                }
+                short_skip_reason(&reason, cfg)
+            }
         };
         let e = went.entry(wallet).or_default().entry(way).or_default();
         *e = (e.0.plus(qty)?, e.1 + 1);
@@ -309,6 +370,47 @@ fn about(qty: Amount) -> String {
     }
 }
 
+/// How far off the book was for the buys that went by because of it: nothing without
+/// such a buy, or when the book of none of them is kept any more.
+fn gaps(all: &Shares, cfg: &Config, risk: &crate::risk::Risk) -> Result<String> {
+    let mut whole = (ZERO, 0);
+    for gap in &all.gaps {
+        whole = (whole.0.plus(gap.0)?, whole.1 + gap.1);
+    }
+    if whole.1 == all.gaps[NOT_KEPT].1 {
+        return Ok(String::new());
+    }
+    let mut s = format!(
+        "\n\n【“{}”差多少】\n{} 笔（{} 份），当时最便宜的卖单（卖一）和我们的限价比：",
+        short_skip_reason(BOOK, cfg),
+        whole.1,
+        short(whole.0)
+    );
+    for (name, (qty, n)) in GAPS.iter().zip(&all.gaps) {
+        if *n > 0 {
+            write!(
+                s,
+                "\n{name}：{} 份（{}，{n} 笔）",
+                short(*qty),
+                pct(*qty, whole.0)
+            )?;
+        }
+    }
+    let mut chase = format!("现在最多加 {}", short(cfg.chase));
+    if risk.max_chase_pct > ZERO {
+        write!(
+            chase,
+            "，且不超过均价的 {}",
+            crate::risk::format_pct(risk.max_chase_pct)
+        )?;
+    }
+    write!(
+        s,
+        "\n限价是对方均价加追价（{chase}）。差得不多的，短等（/wait）有机会等到；差得多的，是价格已经被买上去了。卖一够得着，也不等于整笔都能买到。"
+    )?;
+    Ok(s)
+}
+
 /// The lines of the review page: who bought how much, and how much of it we got.
 pub(super) fn review_lines(rows: &[Shares], names: &Names) -> Vec<String> {
     let mine: Vec<&Shares> = rows
@@ -416,6 +518,9 @@ pub fn shares_page(
                 let e = all_ways.entry(way.clone()).or_default();
                 *e = (e.0.plus(*qty)?, e.1 + n);
             }
+            for (sum, gap) in all.gaps.iter_mut().zip(&x.gaps) {
+                *sum = (sum.0.plus(gap.0)?, sum.1 + gap.1);
+            }
         }
         for x in mine.iter().take(SHOWN_FOLLOWED) {
             // The ratio set for this account, which may be its own.
@@ -458,6 +563,7 @@ pub fn shares_page(
                 ways(&ranked(all_ways), SHOWN_WAYS_ALL, all.qty, true)
             )?;
         }
+        s.push_str(&gaps(&all, cfg, &risk)?);
     }
     if !watched.is_empty() {
         s.push_str("\n\n【仅观察】没有加入跟单，所以不买");
@@ -470,7 +576,19 @@ pub fn shares_page(
     }
     let late: usize = rows.iter().map(|x| x.late).sum();
     let unread: usize = rows.iter().map(|x| x.unread).sum();
-    let mut notes = vec![format!("当前设置：{}。", sizing(cfg, &risk))];
+    let mut set = sizing(cfg, &risk);
+    if risk.follow_maker_buys {
+        set.push_str("；对方的挂单成交也跟");
+        // A buy is only passed over as a resting one while that is off.
+        let resting = short_skip_reason("被动买入", cfg);
+        if rows
+            .iter()
+            .any(|x| x.went.iter().any(|way| way.0 == resting))
+        {
+            write!(set, "（上面“{resting}”的是开启之前的）")?;
+        }
+    }
+    let mut notes = vec![format!("当前设置：{set}。")];
     if late > 0 {
         notes.push(format!(
             "另有 {late} 笔买入是断线重连后才补看到的，来不及跟，没有算在上面。"

@@ -504,6 +504,31 @@ fn round(s: &mut Sim, i: u64, winner: Direction) -> Result<()> {
     assert_eq!(s.apply(s.f(i, 0, U, Buy, "1000"))?, "BUY");
     orders::settle(&s.c, &s.e.cfg, &s.m, winner, s.m.end)
 }
+/// The book a decision saw is kept for a week after it was last written, and for as long
+/// as its market has a position. It used to stay for good: the clean-up looked for a time
+/// under a name it is not stored by.
+#[test]
+fn the_book_a_decision_saw_is_removed_a_week_after_its_market_is_over() -> Result<()> {
+    let mut s = Sim::new()?;
+    s.b.asks = vec![(a("0.5"), a("200"))];
+    assert_eq!(s.apply(s.f(1, 0, U, Buy, "1000"))?, "BUY");
+    let key = format!("book_ev:{}", s.m.id);
+    let kept = |s: &Sim| db::get::<serde_json::Value>(&s.c, &key).map(|v| v.is_some());
+    assert!(kept(&s)?);
+    let week = db::PRUNE_RETENTION_MS;
+    // Not while it is new.
+    db::prune(&mut s.c, s.t + week - 1_000)?;
+    assert!(kept(&s)?);
+    // Nor later, while the position is still there.
+    assert!(s.p()?.positions.values().any(|p| p.qty > ZERO));
+    db::prune(&mut s.c, s.t + week + 1_000)?;
+    assert!(kept(&s)?, "the book of an open position was removed");
+    orders::settle(&s.c, &s.e.cfg, &s.m, D, s.m.end)?;
+    assert!(s.p()?.positions.values().all(|p| p.qty == ZERO));
+    db::prune(&mut s.c, s.t + week + 1_000)?;
+    assert!(!kept(&s)?, "the book of a market that is over was kept");
+    Ok(())
+}
 /// The total loss limit's count, `None` while the limit is off.
 fn counted(s: &Sim) -> Result<Option<risk::TotalLoss>> {
     risk::TotalLoss::load(&s.c, &Risk::load(&s.c, &s.e.cfg)?)
@@ -1196,6 +1221,37 @@ fn a_buy_missed_for_another_reason_is_still_told_for_its_market() -> Result<()> 
     assert_eq!(alerts_of(&s, "未买上")?.len(), 1);
     assert_eq!(alerts_of(&s, "首笔观察")?.len(), 1);
     assert!(alerts_of(&s, check::STILL_PAUSED)?.is_empty());
+    Ok(())
+}
+/// So is one that the wallet's own limit on what its positions cost turns away, in plain
+/// words and with the book that the decision saw.
+#[test]
+fn a_buy_over_the_wallets_own_position_limit_is_told_as_missed() -> Result<()> {
+    let mut s = Sim::new()?;
+    let who = s.w.accounts[0].address.clone();
+    let rule = risk::WalletRule {
+        max_open_cost: Some(a("1")),
+        ..Default::default()
+    };
+    risk::set_wallet_rule(&s.c, &who, Some(rule), s.t)?;
+    assert_eq!(
+        s.apply(s.f(1, 0, U, Buy, "1000"))?,
+        orders::WALLET_OPEN_FULL
+    );
+    // The first fill of a wallet is told as such, in the same words.
+    assert!(alerts_of(&s, "未买上")?.is_empty());
+    next_round(&mut s, 0);
+    assert_eq!(
+        s.apply(s.f(2, 0, U, Buy, "1000"))?,
+        orders::WALLET_OPEN_FULL
+    );
+    let told = alerts_of(&s, "未买上")?;
+    assert_eq!(told.len(), 1, "{told:?}");
+    let words = "\n未买上：该钱包的持仓成本已达单钱包独立上限（";
+    assert!(told[0].contains(words), "{}", told[0]);
+    assert!(alerts_of(&s, "首笔观察")?[0].contains(words));
+    let kept = db::get::<serde_json::Value>(&s.c, &format!("book_ev:{}", s.m.id))?;
+    assert!(kept.is_some());
     Ok(())
 }
 #[test]
@@ -2350,6 +2406,51 @@ fn restart_adopts_file_max_price_and_preserves_console_streak_protection() -> Re
     assert_eq!(after2.max_loss_streak, 2);
     assert_eq!(after2.wallet_loss_streak, 1);
     assert_eq!(after2.wallet_cooldown_mins, 45);
+    Ok(())
+}
+
+/// The pre-check says where the limits it lists come from. A setting that only the console
+/// or the chat has used to make it say "console", with every amount as in the risk file.
+#[test]
+fn only_a_limit_of_the_risk_file_makes_the_limits_the_consoles() -> Result<()> {
+    let s = Sim::new()?;
+    let cfg = s.e.cfg.clone();
+    risk::adopt(&s.c, &cfg, s.t)?;
+    let base = risk::Risk::load(&s.c, &cfg)?;
+    assert!(base.file_limits_same(&cfg));
+
+    // Set in the chat or on the console alone: the file has no place for these.
+    let mut own = base.clone();
+    own.follow_maker_buys = true;
+    own.total_loss = a("200");
+    own.max_loss_streak = 3;
+    own.instant_follow = true;
+    risk::change(&s.c, &cfg, &base, &own, s.t + 1_000)?;
+    let next = risk::next_start(&s.c, &cfg)?;
+    assert_eq!(next, own);
+    assert!(next != risk::Risk::of(&cfg));
+    assert!(next.file_limits_same(&cfg));
+
+    // Each amount the pre-check lists, changed on the console.
+    type Change = fn(&mut risk::Risk);
+    let changes: [(&str, Change); 7] = [
+        ("fixed", |r| r.fixed = a("4")),
+        ("ratio", |r| r.ratio = a("0.05")),
+        ("max_order", |r| r.max_order = a("4")),
+        ("max_market", |r| r.max_market = a("9")),
+        ("max_markets", |r| r.max_markets = 2),
+        ("loss", |r| r.loss = a("15")),
+        ("trigger", |r| r.trigger = Some(a("300"))),
+    ];
+    for (name, change) in changes {
+        let mut r = own.clone();
+        change(&mut r);
+        assert!(!r.file_limits_same(&cfg), "{name}");
+    }
+    // The trigger of the file, set once more on the console, is no change.
+    let mut r = own.clone();
+    r.trigger = Some(cfg.trigger);
+    assert!(r.file_limits_same(&cfg));
     Ok(())
 }
 

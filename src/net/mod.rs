@@ -1049,6 +1049,24 @@ impl Network {
                     sleep(Duration::from_secs(1)).await;
                 }
             }
+            #[cfg(feature = "exchange")]
+            self.retry_exits().await;
+        }
+    }
+    /// Has the follow-sells that wait looked at again, as a move of their book does. A sale
+    /// whose order did not leave is to be made again at a set time, and its book need not
+    /// move at that moment. One that still has to wait stays as it is.
+    #[cfg(feature = "exchange")]
+    pub(crate) async fn retry_exits(&self) {
+        let Some(exchange) = self.engine.exchange.clone() else {
+            return;
+        };
+        for market in self.engine.exit_markets() {
+            if !exchange.try_drain_exits(self, &market).await {
+                // As for the other work of this timer: a fault that stays must not keep it
+                // and the ledger's fast lane busy without a pause.
+                sleep(Duration::from_secs(1)).await;
+            }
         }
     }
     async fn read_loop(&self) -> Result<()> {

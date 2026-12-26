@@ -232,7 +232,7 @@ pub fn format_activity_bjt(now_ms: i64, ms: i64) -> String {
         full
     }
 }
-/// At most two decimals, as people read money and shares: "150.06", "50", "0.5".
+/// At most two decimals, as people read money and shares: "120.34", "50", "0.5".
 pub fn short(a: Amount) -> String {
     let cents = a.0 / (SCALE / 100);
     let (whole, frac) = (cents / 100, cents % 100);

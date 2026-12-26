@@ -1109,6 +1109,7 @@ fn the_share_check_sets_what_they_bought_against_what_we_got() -> Result<()> {
             ]),
             unread: 1,
             late: 1,
+            gaps: Default::default(),
         }
     );
     assert_eq!(
@@ -1597,6 +1598,247 @@ fn a_share_of_theirs_reads_as_a_percentage() -> Result<()> {
     Ok(())
 }
 
+/// What the bot saw of the book when a buy went by because of it, the way the engine
+/// keeps it with the decision.
+fn book_seen(
+    c: &Connection,
+    id: &str,
+    code: &str,
+    (ask, limit): (Option<&str>, Option<&str>),
+) -> Result<()> {
+    let seen = crate::engine::DecisionDiag {
+        cause_code: code.into(),
+        cause_cn: "盘口".into(),
+        best_ask: ask.map(a),
+        strict_limit: limit.map(a),
+        recorded_ms: T,
+        ..Default::default()
+    };
+    db::put(c, &format!("diag:{id}"), &seen)
+}
+
+/// A buy that went by because of the book says little by its reason: an ask a tick above
+/// our limit and an ask forty cents above it are the same line. 份额核对 sorts those buys
+/// by how far the first ask stood above the limit, which is what a wider chase or a short
+/// wait would have had to make up.
+#[test]
+fn the_share_check_says_how_far_the_book_was_from_our_limit() -> Result<()> {
+    let (c, cfg, w) = ledger()?;
+    let m = chain_market(&c, "9", 60_000)?;
+    let at = T - 200_000;
+    let n = std::cell::Cell::new(0u64);
+    // A fill of `qty` shares at half a dollar, and the decision that let it go by.
+    let went_by = |wallet: &str, side: Side, qty: &str, why: (bool, &str), at: i64| {
+        n.set(n.get() + 1);
+        let cash = a(qty).cost(a("0.5"))?.to_string();
+        let f = chain_fill(&c, &m, n.get(), wallet, (side, U, true), (qty, &cash), at)?;
+        let side = if side == Side::Buy { "BUY" } else { "SELL" };
+        decided(&c, &m, &[f], wallet, side, why, at)
+    };
+    const BOOK: &str = "深度、限价或起订量";
+    const OVER: &str = "BEST_ASK_OVER_CHASE_LIMIT";
+    // The shares of a buy, what the bot noted of the book, and which line it belongs to.
+    // The limit is 0.51 but for the one that the highest price stopped.
+    let cases: [(&str, &str, Option<&str>, &str, usize); 14] = [
+        ("100", OVER, Some("0.515"), "0.51", 0),
+        // A cent above, to the last digit, is still within a cent.
+        ("10", OVER, Some("0.52"), "0.51", 0),
+        ("20", OVER, Some("0.520000000000000001"), "0.51", 1),
+        ("30", OVER, Some("0.54"), "0.51", 1),
+        ("40", OVER, Some("0.540000000000000001"), "0.51", 2),
+        ("5", OVER, Some("0.56"), "0.51", 2),
+        ("7", OVER, Some("0.560000000000000001"), "0.51", 3),
+        ("1000", OVER, Some("0.91"), "0.51", 3),
+        // The price they paid was cut by a digit: an ask a hair above the limit.
+        (
+            "3",
+            "PRICE_PRECISION_BOUNDARY",
+            Some("0.510000000000000001"),
+            "0.51",
+            0,
+        ),
+        // No chase reaches past the highest price a buy may have.
+        ("60", "BEST_ASK_OVER_MAX_PRICE", Some("0.97"), "0.95", 4),
+        // Asks within the limit that were too few, and an ask right at the limit.
+        ("70", "INSUFFICIENT_DEPTH", Some("0.5"), "0.51", 5),
+        ("8", "BELOW_MIN_VALUE", Some("0.51"), "0.51", 5),
+        ("80", "EMPTY_BOOK", None, "0.51", 6),
+        // No ask is noted, and the book was not empty: nothing can be said.
+        ("2", "ZERO_FILLABLE_QTY", None, "0.51", 7),
+    ];
+    for (i, (qty, code, ask, limit, _)) in cases.iter().enumerate() {
+        let id = went_by(LEADER, Side::Buy, qty, (false, BOOK), at + i as i64)?;
+        book_seen(&c, &id, code, (*ask, Some(limit)))?;
+    }
+    // Nothing is kept of the book, what is kept cannot be read, or it names no limit.
+    went_by(LEADER, Side::Buy, "90", (false, BOOK), at + 100)?;
+    let id = went_by(LEADER, Side::Buy, "9", (false, BOOK), at + 101)?;
+    db::put(&c, &format!("diag:{id}"), &json!({"best_ask": "0.9"}))?;
+    let id = went_by(LEADER, Side::Buy, "4", (false, BOOK), at + 102)?;
+    book_seen(&c, &id, OVER, (Some("0.9"), None))?;
+    // An order of ours that would be too small is turned down with the asks within the
+    // limit, and the engine writes no price down for it.
+    for (i, (qty, code)) in [("6", "BELOW_MIN_VALUE"), ("11", "BELOW_MIN_QTY")]
+        .iter()
+        .enumerate()
+    {
+        let id = went_by(LEADER, Side::Buy, qty, (false, BOOK), at + 110 + i as i64)?;
+        book_seen(&c, &id, code, (None, None))?;
+    }
+    // None of these is such a buy. The price came back while the bot waited and an order
+    // followed, which got shares or got none;
+    let id = went_by(LEADER, Side::Buy, "500", (false, BOOK), at + 200)?;
+    book_seen(&c, &id, OVER, (Some("0.9"), Some("0.51")))?;
+    ours(&c, &m, 1, &id, "FILLED", ("1", "2"))?;
+    let id = went_by(LEADER, Side::Buy, "50", (false, BOOK), at + 201)?;
+    book_seen(&c, &id, OVER, (Some("0.9"), Some("0.51")))?;
+    ours(&c, &m, 2, &id, "CANCELLED", ("0", "0"))?;
+    // a buy that went by for another reason, a sale, and a buy seen after a reconnect.
+    let id = went_by(LEADER, Side::Buy, "600", (false, "被动买入"), at + 300)?;
+    book_seen(&c, &id, OVER, (Some("0.9"), Some("0.51")))?;
+    let id = went_by(LEADER, Side::Sell, "33", (false, BOOK), at + 301)?;
+    book_seen(&c, &id, OVER, (Some("0.9"), Some("0.51")))?;
+    let id = went_by(LEADER, Side::Buy, "44", (true, BOOK), at + 302)?;
+    book_seen(&c, &id, OVER, (Some("0.9"), Some("0.51")))?;
+    // A small buy that is kept to be put together with later ones has a short name.
+    went_by(LEADER, Side::Buy, "12", (false, "小额暂存待合并"), at + 303)?;
+    // An account that is only watched, and the day before.
+    let id = went_by(OTHER, Side::Buy, "700", (false, BOOK), at + 400)?;
+    book_seen(&c, &id, OVER, (Some("0.515"), Some("0.51")))?;
+    let before = day_start(beijing_day(T)) - 1000;
+    let id = went_by(LEADER, Side::Buy, "900", (false, BOOK), before)?;
+    book_seen(&c, &id, OVER, (Some("0.53"), Some("0.51")))?;
+
+    let list = crate::follow::list(&c, &cfg, &w)?;
+    let rows = shares::shares(&c, &cfg, &list, day_start(beijing_day(T)), T + 1)?;
+    assert_eq!(rows.len(), 2);
+    let gaps = |list: [(&str, usize); 8]| list.map(|(qty, n)| (a(qty), n));
+    assert_eq!((rows[0].wallet.as_str(), rows[0].follow), (LEADER, true));
+    assert_eq!(
+        rows[0].gaps,
+        gaps([
+            ("113", 3),
+            ("50", 2),
+            ("45", 2),
+            ("1007", 2),
+            ("60", 1),
+            ("95", 4),
+            ("80", 1),
+            ("105", 4),
+        ])
+    );
+    // They add up to the line of the reason itself.
+    let book = rows[0].went.iter().find(|x| x.0 == "盘口深度不够或超限价");
+    assert_eq!(book.map(|x| (x.1, x.2)), Some((a("1555"), 19)));
+    assert!(
+        rows[0]
+            .went
+            .contains(&("小额暂存（不到起订额，等合并）".to_owned(), a("12"), 1)),
+        "{:?}",
+        rows[0].went
+    );
+    assert_eq!((rows[1].wallet.as_str(), rows[1].follow), (OTHER, false));
+    assert_eq!(rows[1].gaps[0], (a("700"), 1));
+    assert_eq!(rows[1].gaps[1..], gaps([("0", 0); 8])[1..]);
+
+    let page = shares_page(&c, &cfg, &w, "", T)?;
+    let said = "限价是对方均价加追价（现在最多加 0.01）。差得不多的，短等（/wait）有机会等到；差得多的，是价格已经被买上去了。卖一够得着，也不等于整笔都能买到。";
+    let block = format!(
+        "
+小额暂存（不到起订额，等合并） 12 份（0.44%，1 笔）
+
+【“盘口深度不够或超限价”差多少】
+19 笔（1555 份），当时最便宜的卖单（卖一）和我们的限价比：
+高 0.01 以内：113 份（7.27%，3 笔）
+高 0.01 到 0.03：50 份（3.22%，2 笔）
+高 0.03 到 0.05：45 份（2.89%，2 笔）
+高 0.05 以上：1007 份（64.76%，2 笔）
+高过最高买价：60 份（3.86%，1 笔）
+没超限价，但限价内数量不够或不到起订额：95 份（6.11%，4 笔）
+盘口没有卖单：80 份（5.14%，1 笔）
+没有留下当时的盘口：105 份（6.75%，4 笔）
+{said}
+
+【仅观察】没有加入跟单，所以不买
+"
+    );
+    assert!(page.contains(&block), "{page}");
+    assert!(
+        page.contains("\n盘口深度不够或超限价 1555 份（57.23%，19 笔）\n"),
+        "{page}"
+    );
+    // A chase that is also held to a part of their price says so.
+    let mut risk = crate::risk::Risk::of(&cfg);
+    risk.max_chase_pct = a("0.05");
+    db::put(&c, "risk", &risk)?;
+    let page = shares_page(&c, &cfg, &w, "", T)?;
+    assert!(
+        page.contains("\n限价是对方均价加追价（现在最多加 0.01，且不超过均价的 5%）。差得不多的，"),
+        "{page}"
+    );
+    // Their resting buys are not followed, and the line of the settings leaves it at
+    // the name of the reason. Once they are, it says so, and that the shares under that
+    // reason are from before: the page would read as if the setting had not taken.
+    let set = "\n当前设置：每单固定 5 U，单个市场最多 10 U";
+    assert!(page.contains(&format!("{set}。\n")), "{page}");
+    risk.follow_maker_buys = true;
+    db::put(&c, "risk", &risk)?;
+    let page = shares_page(&c, &cfg, &w, "", T)?;
+    assert!(
+        page.contains(&format!(
+            "{set}；对方的挂单成交也跟（上面“挂单被吃（只跟主动买）”的是开启之前的）。\n"
+        )),
+        "{page}"
+    );
+    // The day before has no such buy, so there is nothing to put right.
+    let page = shares_page(&c, &cfg, &w, "昨天", T)?;
+    assert!(
+        page.contains(&format!("{set}；对方的挂单成交也跟。\n")),
+        "{page}"
+    );
+    c.execute("DELETE FROM kv WHERE key='risk'", [])?;
+    // The day before has its one buy, two cents off.
+    let page = shares_page(&c, &cfg, &w, "昨天", T)?;
+    assert!(
+        page.contains(&format!(
+            "\n\n【“盘口深度不够或超限价”差多少】\n1 笔（900 份），当时最便宜的卖单（卖一）和我们的限价比：\n高 0.01 到 0.03：900 份（100%，1 笔）\n{said}\n\n当前设置："
+        )),
+        "{page}"
+    );
+    // A buy the book is kept for is enough for the lines to be there; with none kept, as
+    // after a week, there is nothing to tell them apart by and nothing is said.
+    c.execute(
+        "DELETE FROM kv WHERE key>'diag:' AND key<'diag;' AND value NOT LIKE '%EMPTY_BOOK%'",
+        [],
+    )?;
+    let page = shares_page(&c, &cfg, &w, "", T)?;
+    assert!(
+        page.contains(
+            "\n19 笔（1555 份），当时最便宜的卖单（卖一）和我们的限价比：\n盘口没有卖单：80 份（5.14%，1 笔）\n没有留下当时的盘口：1475 份（94.86%，18 笔）\n限价是"
+        ),
+        "{page}"
+    );
+    c.execute("DELETE FROM kv WHERE key>'diag:' AND key<'diag;'", [])?;
+    let page = shares_page(&c, &cfg, &w, "", T)?;
+    assert!(
+        !page.contains("差多少") && !page.contains("限价是"),
+        "{page}"
+    );
+    assert!(
+        page.contains("\n盘口深度不够或超限价 1555 份（57.23%，19 笔）\n"),
+        "{page}"
+    );
+    // The page of missed buys names the small buy the same way.
+    c.execute_batch("DELETE FROM decisions; DELETE FROM intents; DELETE FROM timings;")?;
+    went_by(LEADER, Side::Buy, "12", (false, "小额暂存待合并"), at)?;
+    let missed = missed_page(&c, &cfg, &w, "", T)?;
+    assert!(
+        missed.contains("1 笔买入 0 跟单（小额暂存（不到起订额，等合并） 1 笔）"),
+        "{missed}"
+    );
+    Ok(())
+}
+
 #[test]
 fn missed_buys_appear_in_review_page_and_console_view() -> Result<()> {
     let (c, cfg, w) = ledger()?;
@@ -1759,6 +2001,38 @@ fn missed_buys_appear_in_review_page_and_console_view() -> Result<()> {
 
 /// 未买上 names the check that held an order back: without the sentence around it, which
 /// the order's state has said already, and without the code kept for the program.
+/// A buy that one of the limits turned away counts as held back by them: by the wallet's
+/// own limit on what its positions cost as well, and when the amount came out as nothing.
+/// It does with the cause the engine keeps beside the decision, and without it.
+#[test]
+fn a_buy_that_a_limit_turned_away_counts_as_held_back_by_the_limits() -> Result<()> {
+    let (c, cfg, w) = ledger()?;
+    market(&c, "5263346", 120_000)?;
+    let reasons = [
+        ("单笔金额超限", "MAX_ORDER_CAP"),
+        (crate::orders::WALLET_OPEN_FULL, "WALLET_MAX_OPEN_COST"),
+        ("下单金额为 0", "ZERO_BUDGET"),
+        ("被动买入", ""),
+    ];
+    for (n, (reason, _)) in reasons.iter().enumerate() {
+        skipped(&c, n as u32, reason, T - 60_000 - n as i64)?;
+    }
+    let held = || -> Result<Value> {
+        let v = view(&c, &cfg, &w, None, T)?;
+        Ok(v["missed_summary_buckets"]["risk_blocked"].clone())
+    };
+    assert_eq!(held()?, 3);
+    for (n, (_, code)) in reasons.iter().enumerate().filter(|x| !x.1.1.is_empty()) {
+        let diag = crate::engine::DecisionDiag {
+            cause_code: (*code).to_owned(),
+            ..Default::default()
+        };
+        db::put(&c, &format!("diag:skip:{n}"), &diag)?;
+    }
+    assert_eq!(held()?, 3);
+    Ok(())
+}
+
 #[test]
 fn a_buy_the_bot_held_back_names_the_check_in_the_review() -> Result<()> {
     let (c, cfg, w) = ledger()?;

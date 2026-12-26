@@ -4025,3 +4025,180 @@ async fn a_console_of_another_build_than_the_bot_changes_no_settings() -> Result
     assert!(!refused(&a), "{} {}", a.status, a.body);
     Ok(())
 }
+
+/// Every kind of alert the program stores has its place in the filter of the alerts page:
+/// one without a group shows under 全部 alone. The kinds are read from the calls that store
+/// an alert. Where a call takes the kind from a variable, the place and what it can be are
+/// named here.
+#[test]
+fn every_alert_kind_has_a_group_on_the_alerts_page() -> Result<()> {
+    let stops = [Control::Pause, Control::Emergency, Control::Resume].map(Control::title);
+    let trades = ["首笔观察", "实盘意图", "模拟跟单", "未买上", "跳过"];
+    let lists = [follow::CHANGED, follow::ADDED];
+    let picked: [(&str, &str, &[&str]); 6] = [
+        ("src/main.rs", "title", &stops),
+        ("src/main.rs", "action.title()", &stops),
+        ("src/db.rs", "stop.title()", &stops),
+        ("src/web/mod.rs", "kind", &stops),
+        ("src/engine.rs", "kind", &trades),
+        ("src/follow.rs", "kind", &lists),
+    ];
+    // Stored in a ledger in memory to try the delivery, and listed nowhere.
+    let unlisted = ["提醒测试"];
+
+    fn sources(dir: &Path, out: &mut Vec<(String, String)>) -> Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            let name = path.to_string_lossy().replace('\\', "/");
+            if path.is_dir() {
+                sources(&path, out)?;
+            } else if name.ends_with(".rs")
+                && !name.ends_with("tests.rs")
+                && !name.contains("/tests/")
+            {
+                let text = fs::read_to_string(&path)?;
+                // Without the tests at the end of the file.
+                let tests = text
+                    .match_indices("#[cfg(test)]\nmod ")
+                    .find(|(at, _)| text[*at..].lines().nth(1).is_some_and(|l| l.ends_with('{')));
+                let own = tests.map_or(text.len(), |(at, _)| at);
+                out.push((name, text[..own].to_owned()));
+            }
+        }
+        Ok(())
+    }
+    /// What the call that opens just before `from` is given, as it is written.
+    fn arguments(text: &str, from: usize) -> Vec<String> {
+        let (mut depth, mut quoted, mut escaped) = (1, false, false);
+        let (mut all, mut one) = (vec![], String::new());
+        for ch in text[from..].chars() {
+            if quoted {
+                one.push(ch);
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    quoted = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => quoted = true,
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                break;
+            }
+            if ch == ',' && depth == 1 {
+                all.push(std::mem::take(&mut one).trim().to_owned());
+            } else {
+                one.push(ch);
+            }
+        }
+        all.push(one.trim().to_owned());
+        all
+    }
+    let mut files = vec![];
+    sources(Path::new("src"), &mut files)?;
+    // The text constants of each file: where, the name and what it says.
+    let mut named = vec![];
+    for (file, text) in &files {
+        for line in text.lines() {
+            let line = line.trim_start();
+            let line = ["pub(crate) ", "pub(super) ", "pub "]
+                .iter()
+                .find_map(|p| line.strip_prefix(p))
+                .unwrap_or(line);
+            if let Some(rest) = line.strip_prefix("const ")
+                && let Some((name, says)) = rest.split_once(": &str = \"")
+                && let Some(says) = says.strip_suffix("\";")
+            {
+                named.push((file.as_str(), name, says));
+            }
+        }
+    }
+    let mut kinds = std::collections::BTreeSet::new();
+    for (file, text) in &files {
+        for (at, _) in text.match_indices("emit(") {
+            let before = text[..at].chars().next_back().unwrap_or(' ');
+            if before.is_alphanumeric() || before == '_' || text[..at].ends_with("fn ") {
+                continue;
+            }
+            let given = arguments(text, at + "emit(".len());
+            let kind = given.get(2).with_context(|| format!("{file}: {given:?}"))?;
+            if let Some(said) = kind.strip_prefix('"').and_then(|k| k.strip_suffix('"')) {
+                kinds.insert(said.to_owned());
+                continue;
+            }
+            let (module, name) = match kind.rsplit_once("::") {
+                Some((path, name)) => (path.rsplit("::").next(), name),
+                None => (None, kind.as_str()),
+            };
+            let constant = !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+            if constant {
+                let of = |stem: &str| {
+                    let ends = [format!("/{stem}.rs"), format!("/{stem}/mod.rs")];
+                    named
+                        .iter()
+                        .find(|(f, n, _)| *n == name && ends.iter().any(|e| f.ends_with(e)))
+                };
+                let here = named.iter().find(|(f, n, _)| *n == name && f == file);
+                let found = module.and_then(of).or(here);
+                let (.., says) = found.with_context(|| format!("{file}: {kind}"))?;
+                kinds.insert((*says).to_owned());
+                continue;
+            }
+            let known = picked.iter().find(|(f, k, _)| f == file && k == kind);
+            let (.., can_be) = known.with_context(|| {
+                format!("{file} stores an alert of the kind `{kind}`: name here what it can be")
+            })?;
+            kinds.extend(can_be.iter().map(|k| (*k).to_owned()));
+        }
+    }
+    // The calls were found: a ledger tells of far more than thirty things.
+    assert!(kinds.len() > 30, "{kinds:?}");
+    let from = SCRIPT.find("const ALERT_GROUPS = {").context("groups")?;
+    let groups = &SCRIPT[from..];
+    let groups = &groups[..groups.find("\n  };").context("end of the groups")?];
+    for kind in kinds.iter().filter(|k| !unlisted.contains(&k.as_str())) {
+        let places = groups.matches(&format!("'{kind}'")).count();
+        assert_eq!(places, 1, "{kind} is in {places} groups of the alerts page");
+    }
+    Ok(())
+}
+
+/// A colour that the stylesheet names and never defines is no colour: the browser falls back
+/// to the one inherited, without a word. The labels of the narrow account table were
+/// written with such a name.
+#[test]
+fn every_colour_the_page_names_is_one_it_defines() {
+    use std::collections::BTreeSet;
+    // A name ends at the first sign that is not part of one. What follows it tells a
+    // definition, `--name: …`, from a use.
+    let cut = |rest: &'static str| {
+        let end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        rest.split_at(end.unwrap_or(rest.len()))
+    };
+    let used: BTreeSet<&str> = STYLE.split("var(--").skip(1).map(|x| cut(x).0).collect();
+    let defined: BTreeSet<&str> = STYLE
+        .split("--")
+        .skip(1)
+        .map(cut)
+        .filter(|(_, after)| after.trim_start().starts_with(':'))
+        .map(|(name, _)| name)
+        .collect();
+    assert!(used.len() > 10 && used.contains("ink-2"), "{used:?}");
+    let unknown: Vec<_> = used.difference(&defined).collect();
+    assert!(
+        unknown.is_empty(),
+        "the stylesheet never defines {unknown:?}"
+    );
+    // Neither the page nor the script sets a colour of its own.
+    assert!(!INDEX.contains("var(--") && !SCRIPT.contains("var(--"));
+}

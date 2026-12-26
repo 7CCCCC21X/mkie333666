@@ -2395,7 +2395,7 @@ mod tests {
             ),
             ("funds_ready", json!(true)),
             ("wallet_ready", json!(true)),
-            ("execution_cash", json!("150.06260576170212766")),
+            ("execution_cash", json!("120.34567890123456789")),
             (
                 "funds:5263346",
                 json!({"time": T - 2500, "orders_clear": true}),
@@ -2438,7 +2438,7 @@ mod tests {
 下一期：5263356（22:35–22:40）
 
 【资金与风控】
-执行钱包：150.06 U；资金就绪 是；钱包连接 是
+执行钱包：120.34 U；资金就绪 是；钱包连接 是
 可用余额：执行钱包全部可用（持仓成本 0 U）
 今日已实现亏损 0 / 20 U
 每单固定 5 U；单个市场最多 10 U，同时最多 1 个市场
@@ -2496,7 +2496,7 @@ mod tests {
         }
         assert!(
             orders(&c, &cfg, &w, T)?.starts_with(
-                "订单持仓\n钱包余额 150.06 U，持仓成本 0 U，今日已实现亏损 0 / 30 U\n"
+                "订单持仓\n钱包余额 120.34 U，持仓成本 0 U，今日已实现亏损 0 / 30 U\n"
             )
         );
         Ok(())
@@ -2530,13 +2530,13 @@ mod tests {
             };
             crate::risk::change(c, &cfg, &base, &new, T)
         })?;
-        // The wallet has 150.06 U: it would be empty before 200 U are lost.
+        // The wallet has 120.34 U: it would be empty before 200 U are lost.
         let (check, balance, risks) = pages(&c)?;
         let line = "\n累计亏损 0 / 200 U（12-16 22:32 起算）\n";
         for page in [&check, &balance, &risks] {
             assert!(page.contains(line), "{page}");
         }
-        let above = "累计亏损上限还能再亏 200 U，比全部资金 150.06 U（余额、持仓成本和待兑付）还多，起不到保护作用，建议调低";
+        let above = "累计亏损上限还能再亏 200 U，比全部资金 120.34 U（余额、持仓成本和待兑付）还多，起不到保护作用，建议调低";
         assert!(check.contains(&format!("\n⚠️ {above}\n")), "{check}");
         assert!(balance.contains(above), "{balance}");
         // What is left of it bounds the next order like the daily limit does.
@@ -2599,7 +2599,7 @@ mod tests {
         let (check, ..) = pages(&c)?;
         assert!(
             check.contains("\n累计亏损 0 / 200 U（12-16 22:32 起算，目前净赚 12.5 U）\n")
-                && check.contains("还能再亏 212.5 U，比全部资金 150.06 U"),
+                && check.contains("还能再亏 212.5 U，比全部资金 120.34 U"),
             "{check}"
         );
         Ok(())
@@ -2689,7 +2689,7 @@ mod tests {
             "最新区块 139697000，5 分钟前",
             "冻结：5263346（本人可卖份额低于策略净持仓）",
             "已结束市场的冻结 1 个，不影响新市场",
-            "执行钱包：150.06 U；资金就绪 否；钱包连接 是",
+            "执行钱包：120.34 U；资金就绪 否；钱包连接 是",
             "下一单：暂时开不了（已暂停开仓；链重组冻结中；执行钱包未就绪；今日亏损已达上限）",
             "未完成订单 1 笔",
         ] {
@@ -2711,7 +2711,7 @@ mod tests {
             "结论：有 2 项需要注意",
             "⚠️ 执行钱包资金未就绪，期间不会下单。刚成交后几秒内属正常，一直这样请查看日志",
             "⚠️ 执行钱包连接未就绪，期间不会下单",
-            "执行钱包：150.06 U；资金就绪 否；钱包连接 否",
+            "执行钱包：120.34 U；资金就绪 否；钱包连接 否",
             "下一单：暂时开不了（执行钱包未就绪）",
         ] {
             assert!(report.lines().any(|l| l == line), "{line}\n{report}");
@@ -3572,7 +3572,7 @@ mod tests {
         assert_eq!(when(T, i64::MAX), "时间未知");
         assert_eq!(clock(i64::MIN), "时间未知");
         for (text, said) in [
-            ("150.06260576170212766", "150.06"),
+            ("120.34567890123456789", "120.34"),
             ("50", "50"),
             ("0.5", "0.5"),
             ("1.10", "1.1"),
@@ -3891,7 +3891,7 @@ mod tests {
         let name = Graph::load(&c, &w)?.accounts[LEADER].name.clone();
         assert_eq!(
             orders(&c, &cfg, &w, T)?,
-            "订单持仓\n钱包余额 150.06 U，持仓成本 0 U，今日已实现亏损 0 / 20 U\n\n【持仓】0 个\n\n【最近订单】\n还没有订单"
+            "订单持仓\n钱包余额 120.34 U，持仓成本 0 U，今日已实现亏损 0 / 20 U\n\n【持仓】0 个\n\n【最近订单】\n还没有订单"
         );
         let mut pf = Portfolio::load(&c, &cfg, T)?;
         (pf.cash, pf.loss) = (a("88.5"), a("1.5"));

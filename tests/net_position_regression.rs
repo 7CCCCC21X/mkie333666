@@ -1413,6 +1413,7 @@ fn group_b_zero_partial_reconcile_cleanup_and_kill_switches() -> Result<()> {
             reason: "prior".into(),
             target_qty_at_miss: a("400"),
             signal: None,
+            orders: Vec::new(),
         });
         st.save(&c)?;
 
@@ -1504,6 +1505,7 @@ fn group_b_zero_partial_reconcile_cleanup_and_kill_switches() -> Result<()> {
                 reason: "miss".into(),
                 target_qty_at_miss: a("200"),
                 signal: None,
+                orders: Vec::new(),
             });
         }
         assert_eq!(st.pending_gaps.len(), MAX_GAP_LOTS);
@@ -1556,6 +1558,7 @@ fn group_b_zero_partial_reconcile_cleanup_and_kill_switches() -> Result<()> {
             reason: "miss".into(),
             target_qty_at_miss: a("200"),
             signal: None,
+            orders: Vec::new(),
         });
         st_m.save(&c)?;
         let rev1 = follow::revision(&c, &cfg, &w)?;
@@ -1586,6 +1589,7 @@ fn group_b_zero_partial_reconcile_cleanup_and_kill_switches() -> Result<()> {
             reason: "miss".into(),
             target_qty_at_miss: a("200"),
             signal: None,
+            orders: Vec::new(),
         });
         st_s.save(&c)?;
         db::write(&mut c, |tx| {
@@ -3306,6 +3310,7 @@ fn second_pass_audit_security_and_edge_case_regressions() -> Result<()> {
             reason: "test".into(),
             target_qty_at_miss: a("1000"),
             signal: None,
+            orders: Vec::new(),
         });
         st.save(&c)?;
         // No `target:` row in DB (missing ledger): a SELL fill must NOT wipe pending_gaps or bump round_id!

@@ -1742,9 +1742,12 @@ impl App {
             let mut c = self.lock_reader();
             let tx = c.transaction()?;
             let p = funders_preview(&tx, &self.cfg, &self.w, items, change.remove)?;
+            // The switch as the check saw it: the page says what follows from it, and the
+            // revision holds the save to it.
             return Ok(json!({
                 "lines": p.lines, "save": p.save.len(), "count": p.count,
                 "problems": p.problems, "revision": p.revision,
+                "follow_auto": follow::auto(&tx)?,
             }));
         }
         let told = {

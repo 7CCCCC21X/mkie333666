@@ -11,7 +11,9 @@ use crate::{
     follow,
     net::{Network, chain::Head},
     orders::{self, Intent, NOT_SENT, Portfolio, Receipt, Room, Status, VOID_BEFORE_SEND},
-    protocol::{FILLED, Log, Market, ORDERS_MATCHED, Protocol, Side, scalar, topic_address},
+    protocol::{
+        FILLED, Log, MIN_SHARES, Market, ORDERS_MATCHED, Protocol, Side, scalar, topic_address,
+    },
     risk::Risk,
     units::*,
 };
@@ -268,6 +270,22 @@ fn over_limit(
         }
         let detail = format!("本单最高可成交到 {cap}，最高买价 {most}");
         return no("超过最高买价", detail);
+    }
+    // The limit is the trader's price and the chase. A chase made smaller since the decision
+    // holds as well. With the chase as it was, the limit is within each of these by how it
+    // was made, so this turns nothing away.
+    for &seen in &i.chase_refs {
+        let chase = risk.effective_chase_for_rule(cfg, seen, rule)?;
+        let most = highest.min(seen.plus(chase)?);
+        if plan.maker > plan.taker.cost(most)? {
+            let (mut cap, mut now) = (crate::units::price(i.limit), crate::units::price(most));
+            if cap == now {
+                (cap, now) = (i.limit.to_string(), most.to_string());
+            }
+            let seen = crate::units::price(seen);
+            let detail = format!("本单最高可成交到 {cap}，对方均价 {seen}，按现在的追价最高 {now}");
+            return no("超过追价上限", detail);
+        }
     }
     let own = Some(i.hash.as_str());
     let portfolio = Portfolio::load_but(c, cfg, t, own)?;
@@ -1027,6 +1045,25 @@ fn fold(log: &Log, job: &Job, r: &mut Receipt) -> Result<()> {
         );
     }
     Ok(())
+}
+/// A line for the result of a buy that got more shares than it was planned for, or nothing.
+/// The venue's interface description sizes a market buy by its cost over the price sent with
+/// it, which is the number planned: a book that got cheaper then costs less. Should it fill
+/// the whole cost at the better price instead, the shares are more than the share of the
+/// trader's that was meant, and the person is told with the result. The cost stays within
+/// what was signed either way. Rounding is not told: half a percent, and 0.01 share.
+fn more_than_planned(plan: &Plan, got: Amount) -> String {
+    let planned = plan.most();
+    let more = got.saturating_sub(planned);
+    if !plan.buy || more < MIN_SHARES || more.0 <= planned.0 / 200 {
+        return String::new();
+    }
+    format!(
+        "\n⚠️ 成交 {} 份，比下单时计划的 {} 份多 {} 份：成交价比下单时的盘口低。花的钱没有超过本单金额",
+        short(got),
+        short(planned),
+        short(more)
+    )
 }
 /// A finished sell that left shares the strategy meant to sell. Rounding the size to five
 /// significant digits does not count: that rest stays in the position, or is written off
@@ -2264,8 +2301,9 @@ impl Exchange {
                 if let Some(ms) = current.waited_ms {
                     flags.push_str(&format!(" · 等回落 {ms}ms"));
                 }
+                let more = more_than_planned(&expected, r.qty);
                 format!(
-                    "\n{mode_tag}预算 {} U{flags} · 目标均价 {}，我方均价 {}{gap} · {holding_part}{timing_line}",
+                    "\n{mode_tag}预算 {} U{flags} · 目标均价 {}，我方均价 {}{gap} · {holding_part}{more}{timing_line}",
                     short(current.requested),
                     format_milli(tm),
                     format_milli(om),

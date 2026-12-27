@@ -115,8 +115,40 @@ struct WsHub {
     turn: tokio::sync::Mutex<()>,
     /// Changes whenever the confirmed scan has moved on.
     scanned: tokio::sync::watch::Sender<()>,
-    /// Blocks that a connection waits for the confirmed scan to reach. See `scan_to`.
-    awaited: Mutex<BTreeSet<u64>>,
+    /// Blocks that the confirmed scan does not go past for now. See `scan_to`.
+    awaited: Mutex<Awaited>,
+}
+/// How long the confirmed scan stays at a block for a connection that has yet to decide
+/// what it held. Deciding takes milliseconds. A connection that is stuck for this long does
+/// not hold up the record, which everything else is checked against.
+const SCAN_KEPT: Duration = Duration::from_secs(5);
+struct Awaited {
+    /// The blocks, each with a number of its own: two connections can wait at one block.
+    floors: BTreeSet<(u64, u64)>,
+    next: u64,
+    /// The block that the scan is kept at, and since when.
+    kept: Option<(u64, tokio::time::Instant)>,
+    /// `SCAN_KEPT`, shorter in tests.
+    limit: Duration,
+}
+/// A block that the confirmed scan does not go past for as long as a connection keeps this.
+pub(super) struct Floor<'a> {
+    hub: &'a WsHub,
+    floor: (u64, u64),
+    wake: &'a Notify,
+}
+impl Drop for Floor<'_> {
+    fn drop(&mut self) {
+        let mut awaited = self
+            .hub
+            .awaited
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        awaited.floors.remove(&self.floor);
+        drop(awaited);
+        // The scan goes on at once, not at its next poll.
+        self.wake.notify_one();
+    }
 }
 impl WsHub {
     fn new(count: usize) -> Self {
@@ -131,21 +163,55 @@ impl WsHub {
             inflight_heads: Mutex::new(std::collections::HashMap::new()),
             turn: tokio::sync::Mutex::new(()),
             scanned: tokio::sync::watch::Sender::new(()),
-            awaited: Mutex::new(BTreeSet::new()),
+            awaited: Mutex::new(Awaited {
+                floors: BTreeSet::new(),
+                next: 0,
+                kept: None,
+                limit: SCAN_KEPT,
+            }),
         }
     }
-    /// A connection hands on what it holds once the confirmed scan has reached `block`.
-    fn await_scan(&self, block: u64) {
+    /// A connection hands on what it holds once the confirmed scan has reached `block`. The
+    /// scan goes no further until the connection lets go of what this returns: it has
+    /// decided what it held by then, or it has ended. `wake` tells the scan so.
+    fn await_scan<'a>(&'a self, block: u64, wake: &'a Notify) -> Floor<'a> {
         let mut awaited = self.awaited.lock().unwrap_or_else(PoisonError::into_inner);
-        awaited.insert(block);
+        let floor = (block, awaited.next);
+        awaited.next += 1;
+        awaited.floors.insert(floor);
+        Floor {
+            hub: self,
+            floor,
+            wake,
+        }
     }
     /// Where a scan round from `from` towards `to` ends: at a block that a connection waits
-    /// for, if there is one on the way. The fills it holds are of later blocks. They would
-    /// come as history, and not be followed, if the same round took those blocks in as well.
+    /// for, if there is one on the way, and at `from` if the scan is there already. The fills
+    /// that the connection holds are of later blocks. They would come as history, and not be
+    /// followed, if the scan took those blocks in before the connection has decided them.
+    /// The scan stays for `SCAN_KEPT` at most. After that it goes on as if the connection
+    /// had let go.
     fn scan_to(&self, from: u64, to: u64) -> u64 {
         let mut awaited = self.awaited.lock().unwrap_or_else(PoisonError::into_inner);
-        awaited.retain(|block| *block > from);
-        awaited.first().map_or(to, |block| to.min(*block))
+        if awaited
+            .floors
+            .first()
+            .is_some_and(|(block, _)| *block <= from)
+        {
+            let now = tokio::time::Instant::now();
+            let since = match awaited.kept {
+                Some((at, since)) if at == from => since,
+                _ => now,
+            };
+            if now.duration_since(since) < awaited.limit {
+                awaited.kept = Some((from, since));
+                return from;
+            }
+            awaited.floors.retain(|(block, _)| *block > from);
+        }
+        awaited.kept = None;
+        let next = awaited.floors.first();
+        next.map_or(to, |(block, _)| to.min(*block))
     }
     /// Coalesces concurrent HTTPS `announced(n)` header fetches across racing BSC WS nodes
     /// into a single in-flight RPC call per block height (R17/NET-05), and cancels the shared

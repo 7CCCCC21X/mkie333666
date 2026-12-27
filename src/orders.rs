@@ -1905,6 +1905,9 @@ pub struct Intent {
     /// Portion of `net_planned_delta` sourced from `pending_gaps` (consumed ONLY on confirmed fill).
     #[serde(default, skip_serializing_if = "is_zero_amount")]
     pub net_catchup_shares: Amount,
+    /// The missed buys those shares are for. Empty in orders of older versions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub net_catchup_lots: Vec<crate::net_pos::Refill>,
     /// True when this BUY intent includes buffered `small_accum` shares (cleared ONLY on confirmed fill).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub net_clears_small_accum: bool,
@@ -1945,6 +1948,11 @@ pub struct Intent {
     /// mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal: Option<crate::net_pos::BuySignal>,
+    /// The trader's prices that the chase was added to for `limit`: this buy's own and those
+    /// of the missed buys it makes up for. A chase made smaller before the order leaves holds
+    /// for each. Empty in orders of older versions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chase_refs: Vec<Amount>,
 }
 impl Intent {
     pub fn plan(
@@ -1996,6 +2004,7 @@ impl Intent {
             net_desired_qty: None,
             net_planned_delta: None,
             net_catchup_shares: ZERO,
+            net_catchup_lots: Vec::new(),
             net_clears_small_accum: false,
             global_ratio: None,
             wallet_ratio: None,
@@ -2009,6 +2018,7 @@ impl Intent {
             net_round_id: None,
             signal_time_ms: f.time,
             signal: None,
+            chase_refs: Vec::new(),
         }
     }
     /// Atomically updates non-accounting telemetry/terminal metadata on an existing intent row.
@@ -2753,7 +2763,14 @@ pub fn reconcile(
                     let catchup_filled = net_got
                         .saturating_sub(normal_planned)
                         .min(intent.net_catchup_shares);
-                    if catchup_filled > ZERO {
+                    if catchup_filled > ZERO && !intent.net_catchup_lots.is_empty() {
+                        // Against the buys this order was made for. Taking the oldest on
+                        // record instead left the one bought on record, to be bought again
+                        // with the next buy, whenever an older one was too old to be made
+                        // up for and still within `catchup_max_age_ms`.
+                        st.consume_refills(&intent.net_catchup_lots, catchup_filled)?;
+                    } else if catchup_filled > ZERO {
+                        // An order of an older version, which did not say which.
                         let rules_now = crate::risk::wallet_rules(c)?;
                         let in_flight_only = !crate::net_pos::effective_catchup(
                             &risk_now,
@@ -2788,6 +2805,7 @@ pub fn reconcile(
                         },
                         target_qty_at_miss: st.last_target_qty,
                         signal: intent.signal.clone(),
+                        orders: Vec::new(),
                     });
                 }
                 st.last_action = if st.price_improved_overbuy {
@@ -2819,6 +2837,7 @@ pub fn reconcile(
                         reason: "下单后零成交作废".to_owned(),
                         target_qty_at_miss: st.last_target_qty,
                         signal: intent.signal.clone(),
+                        orders: Vec::new(),
                     });
                 }
                 st.last_action = "下单后零成交作废（已记入待补齐）".to_owned();

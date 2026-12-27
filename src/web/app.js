@@ -61,7 +61,20 @@
     // A real minus sign keeps negative values aligned with the digits in tables.
     return Number.isFinite(n) ? nf(max).format(n).replace(/^-/, '\u2212') : String(v);
   }
-  const usd = (v) => (v === null || v === undefined ? '—' : num(v, 2) + ' U');
+  // An amount of money, cut off after the cent as the server cuts the amounts in its own
+  // texts (units::short). The page rounded to the nearest cent instead, so one loss could
+  // read 0.14 U in a review line and 0.15 U in a tile beside it.
+  function cents(v) {
+    if (typeof v === 'string') {
+      const m = /^\s*([+-]?)(\d+)(?:\.(\d*))?\s*$/.exec(v);
+      if (m) return Number(m[1] + m[2] + '.' + (m[3] || '0').slice(0, 2)) + 0;
+    }
+    const n = Number(v);
+    if (!Number.isFinite(n)) return v;
+    // A sum made here can stand a hair below the cent it means, as 0.1 + 0.7 does.
+    return Math.sign(n) * Math.floor(Math.abs(n) * 100 + 1e-6) / 100 + 0;
+  }
+  const usd = (v) => (v === null || v === undefined ? '—' : num(v === '' ? v : cents(v), 2) + ' U');
   const timeFmt = new Intl.DateTimeFormat('zh-CN', {
     timeZone: 'Asia/Shanghai', hour12: false, month: '2-digit', day: '2-digit',
     hour: '2-digit', minute: '2-digit', second: '2-digit',
@@ -761,7 +774,7 @@
       if (i % dotStep !== 0 && i !== points.length - 1) return;
       const [cx, cy] = coords[i];
       const dot = el('circle', { cx: cx.toFixed(1), cy: cy.toFixed(1), r: i === points.length - 1 ? 4 : 3, class: 'equity-dot' + tone, tabindex: '0' });
-      tip(dot, '累计 ' + signed(p.cum_text), '市场 ' + p.market + '（' + p.window + '）· 本期 ' + signed(p.pnl_text) + (p.drawdown > 0 ? ' · 回撤 ' + num(p.drawdown, 2) + ' U' : ''));
+      tip(dot, '累计 ' + signed(p.cum_text), '市场 ' + p.market + '（' + p.window + '）· 本期 ' + signed(p.pnl_text) + (p.drawdown > 0 ? ' · 回撤 ' + usd(p.drawdown) : ''));
       svg.append(dot);
     });
     const firstLbl = el('text', { x: pad.l, y: H - 4, class: 'equity-label' });
@@ -846,7 +859,8 @@
     const availCash = o.available_cash !== null && o.available_cash !== undefined
       ? o.available_cash
       : (o.live && o.execution_cash !== null && o.execution_cash !== undefined ? o.execution_cash : p.cash);
-    value('k-cash', num(availCash), 'U');
+    cashNow = availCash;
+    value('k-cash', num(cents(availCash)), 'U');
     if (o.live) {
       const cashParts = [];
       if (o.cash_dirty) {
@@ -871,7 +885,7 @@
     $('k-dd-sub').textContent = all.settled
       ? '最大连胜 ' + num(st.max_win_streak, 0) + ' · 最大连亏 ' + num(st.max_loss_streak, 0) + payoffText
       : '';
-    value('k-loss', num(p.loss), 'U');
+    value('k-loss', num(cents(p.loss)), 'U');
     $('k-loss-sub').textContent = '北京时间当日，已实现部分';
     const openMarkets = p.open_markets !== undefined ? p.open_markets : p.open;
     value('k-open', openMarkets + ' / ' + L.max_markets, '个');
@@ -1213,6 +1227,8 @@
   // The money limits in force. The console can change them: limits.risk holds them as the
   // server takes them back, limits.configured as the config or risk file sets them.
   let limitsView = null;
+  // The cash the bot can spend, as the overview last showed it.
+  let cashNow = null;
   // A decimal as the server prints it: "007.50" is "7.5".
   function norm(v) {
     const [whole, frac = ''] = String(v).trim().split('.');
@@ -1220,6 +1236,12 @@
     const f = frac.replace(/0+$/, '');
     return f ? w + '.' + f : w;
   }
+  const SIZING_MODE_CN = {
+    target_cash: '按目标买入金额比例',
+    target_shares: '按目标成交份额比例',
+    balance: '按自身可用余额比例',
+    target_net_position: '按目标实时净持仓比例',
+  };
   const COPY_MODE_TEXT = {
     single_leader: '单地址先到先跟',
     independent: '多地址独立跟单',
@@ -2131,17 +2153,44 @@
   }
 
   // ---------- decisions ----------
+  // Rows beyond the first page that a tab keeps. What is cut off can be loaded again.
+  const DECISIONS_KEPT = 5000;
   function mergeDecisions(fresh) {
     if (!decisionsLoadedExtra.length) return fresh;
     const seen = new Set(fresh.map((d) => d.id));
-    const merged = [...fresh];
-    for (const old of decisionsLoadedExtra) {
+    // A refresh brings the newest page only. When none of its rows was shown before, more
+    // decisions than a page holds have come since (a tab that was in the background), and
+    // the rows in between were never loaded. A list with a hole in it reads as complete,
+    // so the older pages go and "load more" goes on below the new first page.
+    if (!decisionRows.some((d) => seen.has(d.id))) {
+      const lowest = Math.min(...fresh.map((d) => d.rowid).filter(Number.isFinite));
+      decisionsLoadedExtra = [];
+      decisionsMeta.hasMore = Number.isFinite(lowest);
+      decisionsMeta.nextBefore = Number.isFinite(lowest) ? lowest : null;
+      if (fresh.length) flash('这段时间的新决策超过一页，已回到最新一页；更早的记录请再点“加载更多历史决策”');
+      return fresh;
+    }
+    // Newer decisions push the oldest rows out of the first page. Those rows belong between
+    // it and the older pages that were loaded: without them the list had a hole there, and
+    // "load more" went on below it.
+    const older = [];
+    for (const old of decisionRows.concat(decisionsLoadedExtra)) {
       if (!seen.has(old.id)) {
         seen.add(old.id);
-        merged.push(old);
+        older.push(old);
       }
     }
-    return merged;
+    if (older.every((d) => Number.isFinite(d.rowid))) older.sort((a, b) => b.rowid - a.rowid);
+    if (older.length > DECISIONS_KEPT) {
+      older.length = DECISIONS_KEPT;
+      const last = older[older.length - 1];
+      if (Number.isFinite(last.rowid)) {
+        decisionsMeta.hasMore = true;
+        decisionsMeta.nextBefore = last.rowid;
+      }
+    }
+    decisionsLoadedExtra = older;
+    return fresh.concat(older);
   }
   function updateDecisionsMoreBar() {
     const bar = $('d-more-bar');
@@ -3659,6 +3708,10 @@
     if (!acc) return;
     const gr = watchView.global_risk || {};
     const er = acc.effective_rule || {};
+    const own = acc.rule || {};
+    const set = (v) => v !== undefined && v !== null && Number(v) > 0;
+    // A fixed amount of the wallet's own goes before the global ratio.
+    const ownFixed = set(own.fixed) && !set(own.ratio);
     const useIndep = $('rm-independent') && $('rm-independent').checked;
     if ($('ratio-input-wrap')) $('ratio-input-wrap').hidden = !useIndep;
     const curRaw = $('ratio-pct-input') ? $('ratio-pct-input').value.trim().replace(/[%％]+$/, '') : '';
@@ -3675,6 +3728,9 @@
       }
       effRatioDec = p.value;
       sourceLabel = formatRatioPct(effRatioDec) + '（独立比例 · 内部值 ' + effRatioDec + '）';
+    } else if (ownFixed) {
+      box.replaceChildren(h('p', { class: 'small', text: '这个钱包现在每单固定 ' + usd(own.fixed) + '（在「风控」里单独设的），不按比例跟单。选这一项保存不会改变它：要按比例跟，请选「使用独立比例」；要回到全局设置，请到「风控」里清掉固定金额。' }));
+      return;
     } else if (gr.ratio && Number(gr.ratio) > 0) {
       effRatioDec = String(gr.ratio);
       sourceLabel = formatRatioPct(effRatioDec) + '（继承全局默认比例）';
@@ -3687,27 +3743,57 @@
     const maxOrderStr = er.max_order ?? gr.max_order ?? '0';
     const maxOrderBi = parseDecToBigInt(maxOrderStr);
     const scale = 1000000000000000000n;
-    const samples = [100n, 1000n, 10000n].map((shares) => {
-      const idealBi = (shares * scale * ratioBi) / scale;
-      // Reference 0.50 U/share estimate for cap illustration only (exact BigInt).
-      const estCostBi = idealBi / 2n;
-      const capped = maxOrderBi !== null && maxOrderBi > 0n && estCostBi > maxOrderBi;
-      const execBi = capped ? (maxOrderBi * 2n) : idealBi;
+    const mode = own.sizingMode || gr.sizing_mode || 'target_cash';
+    const by = SIZING_MODE_CN[mode] || '按比例';
+    const grouped = (n) => n.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+    const over = (cashBi) => maxOrderBi !== null && maxOrderBi > 0n && cashBi > maxOrderBi;
+    const head = [
+      '实时测算：', h('strong', { text: sourceLabel }), ' · ', h('strong', { text: by }),
+      ' · 单笔上限 ', h('strong', { text: usd(maxOrderStr) }),
+    ];
+    const note = ownFixed ? h('p', { class: 'small', text: '保存后去掉这个钱包每单固定 ' + usd(own.fixed) + ' 的设置，改为按比例。' }) : null;
+    if (mode === 'balance') {
+      // The amount follows our own cash and not what the trader buys.
+      const cash = parseDecToBigInt(cashNow);
+      let line = '每单用我们可用余额的 ' + formatRatioPct(effRatioDec) + '，和对方买多少无关。';
+      if (cash !== null) {
+        const raw = (cash * ratioBi) / scale;
+        line += '现在可用 ' + usd(cashNow) + '，每单约 ' + bigIntToTrimmed(over(raw) ? maxOrderBi : raw, 2) + ' U' + (over(raw) ? '（已到单笔上限）' : '') + '。';
+      }
+      box.replaceChildren(
+        h('div', { class: 'small' }, ...head, '（实盘仍严格受余额、最高买价与盘口深度限制）'),
+        h('p', { class: 'small', text: line }),
+        ...(note ? [note] : []),
+      );
+      return;
+    }
+    const byCash = mode === 'target_cash';
+    const samples = [100n, 1000n, 10000n].map((size) => {
+      const idealBi = (size * scale * ratioBi) / scale;
+      // By shares, at 0.50 a share for the example. By cash, the amount itself.
+      const costBi = byCash ? idealBi : idealBi / 2n;
+      const capped = over(costBi);
+      const execBi = !capped ? idealBi : (byCash ? maxOrderBi : maxOrderBi * 2n);
+      const unit = byCash ? ' U' : ' 份';
       return {
-        target: shares.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',') + ' 份',
-        ideal: bigIntToTrimmed(idealBi, 2) + ' 份',
+        target: grouped(size) + unit,
+        ideal: bigIntToTrimmed(idealBi, 2) + unit,
         cap: usd(maxOrderStr),
-        exec: bigIntToTrimmed(execBi, 2) + ' 份' + (capped ? '（受单笔上限约束）' : ''),
+        exec: bigIntToTrimmed(execBi, 2) + unit + (capped ? '（受单笔上限约束）' : ''),
       };
     });
+    const first = { target_cash: '对方买入金额', target_shares: '对方成交份额' }[mode] || '目标净仓';
     box.replaceChildren(
-      h('div', { class: 'small' }, '实时测算：', h('strong', { text: sourceLabel }), ' · 全局单笔硬上限 ', h('strong', { text: usd(maxOrderStr) }), '（下表按 0.50 U 均价示意，实盘仍严格受余额、最高买价与盘口深度限制）'),
+      h('div', { class: 'small' }, ...head, byCash
+        ? '（实盘仍严格受余额、最高买价与盘口深度限制）'
+        : '（下表按 0.50 U 均价示意，实盘仍严格受余额、最高买价与盘口深度限制）'),
       h('div', { class: 'ratio-preview-table' }, table([
-        { label: '目标净仓', num: true, cell: (r) => r.target },
-        { label: '我方理想', num: true, cell: (r) => r.ideal },
+        { label: first, num: true, cell: (r) => r.target },
+        { label: byCash ? '我方预算' : '我方理想', num: true, cell: (r) => r.ideal },
         { label: '单笔上限', num: true, cell: (r) => r.cap },
         { label: '预计可买', num: true, cell: (r) => r.exec },
       ], samples)),
+      ...(note ? [note] : []),
     );
   }
   function openRatioDialog(addr) {
@@ -3964,6 +4050,78 @@
     $('rule-dialog').showModal();
     $('wr-ratio').focus();
   }
+  // How the amount of an order is worked out for a wallet with `rule`, in the server's order:
+  // the wallet's own ratio, else its own fixed amount, else the global setting.
+  function walletSizing(rule, gr) {
+    const r = rule || {};
+    const set = (v) => v !== undefined && v !== null && Number(v) > 0;
+    const mode = r.sizingMode || gr.sizing_mode || 'target_cash';
+    const by = SIZING_MODE_CN[mode] || '按比例';
+    if (set(r.ratio)) return { ratio: String(r.ratio), mode, text: formatRatioPct(r.ratio) + '（' + by + '）' };
+    if (set(r.fixed)) return { fixed: String(r.fixed), text: '每单固定 ' + usd(r.fixed) };
+    if (set(gr.ratio)) return { ratio: String(gr.ratio), mode, text: formatRatioPct(gr.ratio) + '（' + by + '，比例沿用全局）' };
+    return { fixed: String(gr.fixed || 0), text: '每单固定 ' + usd(gr.fixed || 0) + '（沿用全局）' };
+  }
+  function orderCap(rule, gr) {
+    const own = parseDecToBigInt(rule && rule.maxOrder);
+    const all = parseDecToBigInt(gr.max_order);
+    if (own === null || own <= 0n) return all;
+    return all === null || own < all ? own : all;
+  }
+  // What one order comes to when the trader buys 100 shares at 0.50, with `cash` to spend and
+  // no more than `cap` an order. Null where it cannot be told.
+  function sizingSample(sizing, cap, cash) {
+    const scale = 1000000000000000000n;
+    let raw;
+    if (sizing.fixed !== undefined) {
+      raw = parseDecToBigInt(sizing.fixed);
+    } else {
+      const ratio = parseDecToBigInt(sizing.ratio);
+      if (ratio === null) return null;
+      if (sizing.mode === 'balance') {
+        if (cash === null) return null;
+        raw = (cash * ratio) / scale;
+      } else {
+        // 100 shares at 0.50 are 50 U. That share of the shares costs that share of the cash.
+        raw = 50n * ratio;
+      }
+    }
+    if (raw === null) return null;
+    const capped = cap !== null && cap > 0n && raw > cap;
+    return { cash: capped ? cap : raw, capped };
+  }
+  function sampleText(sample) {
+    return '约 ' + bigIntToTrimmed(sample.cash, 2) + ' U' + (sample.capped ? '（已到单笔上限）' : '');
+  }
+  // The lines to confirm when a wallet's order amount is worked out differently from now on.
+  // None for a ratio or a fixed amount of its own that only becomes smaller.
+  function sizingChange(prev, rule, gr) {
+    const before = walletSizing(prev, gr);
+    const after = walletSizing(rule, gr);
+    if (before.text === after.text) return [];
+    const less = (a, b) => {
+      const x = parseDecToBigInt(a);
+      const y = parseDecToBigInt(b);
+      return x !== null && y !== null && x <= y;
+    };
+    const own = (r, k) => r && r[k] !== undefined && r[k] !== null;
+    const dropped = (own(prev, 'ratio') && !own(rule, 'ratio')) || (own(prev, 'fixed') && !own(rule, 'fixed'));
+    const smaller = (before.fixed !== undefined && after.fixed !== undefined && less(after.fixed, before.fixed))
+      || (before.ratio !== undefined && after.ratio !== undefined && before.mode === after.mode && less(after.ratio, before.ratio));
+    if (smaller && !dropped) return [];
+    const lines = ['下单金额的算法：' + before.text + ' → ' + after.text];
+    const cash = parseDecToBigInt(cashNow);
+    const was = sizingSample(before, orderCap(prev, gr), cash);
+    const now = sizingSample(after, orderCap(rule, gr), cash);
+    if (was && now) {
+      const usesCash = before.mode === 'balance' || after.mode === 'balance';
+      lines.push('试算（对方买入 100 份、均价 0.50，共 50 U' + (usesCash ? '；我们可用余额 ' + usd(cashNow) : '') + '）：每单' + sampleText(was) + ' → ' + sampleText(now));
+    }
+    if (after.mode === 'balance' && before.mode !== 'balance') {
+      lines.push('按自身可用余额比例：每单用我们可用余额的 ' + formatRatioPct(after.ratio) + '，和对方买多少无关');
+    }
+    return lines;
+  }
   function globalSizeText(gr) {
     const size = Number(gr.ratio || 0) > 0 ? '跟单比例 ' + formatRatioPct(gr.ratio) : '每单固定 ' + usd(gr.fixed || 0);
     return size + '，单笔上限 ' + usd(gr.max_order || 0);
@@ -4145,24 +4303,7 @@
     if (rule.allowReversal === true && prev.allowReversal !== true) {
       risks.push('允许同场平仓后反手 / 重开');
     }
-    const globalRatioNum = Number(gr.ratio || 0);
-    if (rule.ratio !== undefined) {
-      if (prev.ratio === undefined) {
-        if (globalRatioNum <= 0) {
-          risks.push('首次启用独立按比例跟单：' + formatRatioPct(rule.ratio) + '（全局当前为固定金额模式）');
-        } else if (Number(rule.ratio) > globalRatioNum) {
-          risks.push('首次设定高于全局默认的独立跟单比例：' + formatRatioPct(gr.ratio) + ' → ' + formatRatioPct(rule.ratio));
-        }
-      } else if (Number(rule.ratio) > Number(prev.ratio)) {
-        risks.push('调高跟单比例：' + formatRatioPct(prev.ratio) + ' → ' + formatRatioPct(rule.ratio));
-      }
-    } else if (prev.ratio !== undefined) {
-      if (globalRatioNum > Number(prev.ratio)) {
-        risks.push('移除独立跟单比例（原 ' + formatRatioPct(prev.ratio) + '），恢复全局更高比例 ' + formatRatioPct(gr.ratio));
-      } else {
-        risks.push('移除独立跟单比例（原 ' + formatRatioPct(prev.ratio) + '），恢复沿用全局：' + globalSizeText(gr));
-      }
-    }
+    risks.push(...sizingChange(prev, rule, gr));
     const raisedNum = (k, label, unit = '', isPct = false) => {
       const fmtVal = (v) => (isPct ? formatRatioPct(v) : (String(v) + unit));
       if (rule[k] !== undefined && prev[k] !== undefined && Number(rule[k]) > Number(prev[k])) {
@@ -4171,7 +4312,6 @@
         risks.push('移除独立' + label + '限制（原 ' + fmtVal(prev[k]) + '），恢复沿用全局');
       }
     };
-    raisedNum('fixed', '每单固定金额', ' U');
     raisedNum('maxOrder', '单笔上限', ' U');
     raisedNum('maxBalancePct', '单笔余额占比上限', '', true);
     raisedNum('maxMarket', '单场累计上限', ' U');
@@ -4572,6 +4712,12 @@
         return;
       }
       if (b.dataset.jumpDecisions) {
+        // The filters left from the last look would hide rows of this wallet, all of them
+        // if it has none with that reason.
+        $('d-reason').value = '';
+        if ($('d-cause')) $('d-cause').value = '';
+        $('d-missed').checked = false;
+        $('d-history').checked = false;
         if ($('d-search')) $('d-search').value = b.dataset.jumpDecisions;
         select('decisions', false);
         drawDecisions();
@@ -4764,7 +4910,8 @@
         text.push('移除后不再盯它转出的 Gas 和 USDT，因它而在复核的地址会一并移除。已经确认的关联账号不变。');
       } else {
         text.push('保存后盯 ' + plan.count + ' 个你添加的资金钱包。从保存起，它转 Gas 或 USDT 给谁都会跟进，之前的转账不补查。');
-        text.push('资金往来不能证明是同一个人。发现的新号只提醒' + (watchView && watchView.follow_auto ? '；自动跟单开着，核实后会自动加入跟单，因 Gas 关联的先按单笔 5 U' : '，自动跟单关着，不会自己跟单') + '。');
+        // The switch as the check saw it. The save is refused when it has changed since.
+        text.push('资金往来不能证明是同一个人。' + (plan.follow_auto ? '自动跟单开着：这样发现的新号核实后会自动加入跟单，因 Gas 关联的先按单笔 5 U' : '自动跟单关着：这样发现的新号只提醒，不会自己跟单') + '。');
       }
       const ok = await confirmed({
         title: remove ? '移除资金钱包？' : '添加资金钱包？',
@@ -4787,7 +4934,11 @@
         logout('令牌已失效，请重新输入');
         return false;
       }
-      if (valid()) report(err.message);
+      if (valid()) {
+        report(err.message);
+        // The list or the switch was changed elsewhere: show them as they are now.
+        if (err.message && err.message.includes('刚被改过')) refresh();
+      }
       return false;
     }
   }
@@ -5154,7 +5305,10 @@
     if (s.avg_delay_ms !== null && s.avg_delay_ms !== undefined) {
       parts.push('平均延迟 ' + num(s.avg_delay_ms, 0) + ' ms');
     }
-    $('v-quality-sub').textContent = parts.length ? parts.join(' · ') : '金额单位 U，价格与滑点单位美分（¢），延迟单位 ms';
+    // The server keeps this report for up to five minutes while no order, decision or
+    // settlement is added: a later fill of an order that is still open shows that late.
+    parts.push('统计最多晚 5 分钟');
+    $('v-quality-sub').textContent = parts.join(' · ');
     const wallets = q.by_wallet || [];
     put('v-quality-wallets', table([
       { label: '钱包', cell: (r) => who(r.wallet, r.name) },

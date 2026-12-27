@@ -479,8 +479,7 @@ impl ReadClients {
             why,
         );
     }
-    /// The node asked first, for the tests.
-    #[cfg(test)]
+    /// The node asked first.
     pub(crate) fn leader(&self) -> usize {
         self.rpc_in_use.load(Ordering::Relaxed) % self.rpc.len()
     }

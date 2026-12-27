@@ -66,10 +66,15 @@ pub(super) struct Patience {
     /// None of them has the checkpoint's block any more. The chain was reorganised below
     /// it, so everything stops. Until then the scan only fails, and nothing is opened.
     pub replaced: Duration,
+    /// The rounds go through and the record stays at one block. A node can go on answering
+    /// while it takes in no more blocks. The scan then looks for a node that is further.
+    /// A block comes twice a second.
+    pub stalled: Duration,
 }
 const PATIENCE: Patience = Patience {
     refused: Duration::from_secs(300),
     replaced: Duration::from_secs(60),
+    stalled: Duration::from_secs(15),
 };
 /// How often a stopped scan looks whether the operator has asked to `recover`.
 const STOPPED_POLL: Duration = Duration::from_secs(2);
@@ -352,6 +357,12 @@ struct Inbox {
     /// fills read before it have been handled.
     lost: Option<anyhow::Error>,
 }
+/// The node that is furthest, and its newest block. The node that is asked first stays the
+/// one if no other is further: it is not left for a node that is only as far.
+pub(super) fn furthest(tips: &[(usize, u64)], leader: usize) -> Option<(usize, u64)> {
+    let rank = |(node, tip): &(usize, u64)| (*tip, *node == leader);
+    tips.iter().copied().max_by_key(rank)
+}
 /// When a waiting burst is handed on, in wall-clock milliseconds. A sale waits out the
 /// window that opened with its first fragment. A buy sweep is over once no further fill
 /// of it has arrived for the quiet gap, and at the latest when that window ends: one
@@ -440,6 +451,12 @@ impl ReadClients {
     }
     pub(super) async fn tip(&self) -> Result<u64> {
         hex_height(&scalar(&self.rpc("eth_blockNumber", json!([])).await?)?)
+    }
+    /// The newest block of every node that answers, each with the number of its node.
+    async fn tips(&self) -> Result<Vec<(usize, u64)>> {
+        let answers = self.every("eth_blockNumber", json!([])).await?;
+        let read = |(i, v): (usize, Value)| Some((i, hex_height(&scalar(&v).ok()?).ok()?));
+        Ok(answers.into_iter().filter_map(read).collect())
     }
     pub(super) async fn header(&self, n: u64) -> Result<Head> {
         self.header_opt(n)
@@ -822,6 +839,17 @@ impl Network {
             let to = (p.height + range).min(confirmed);
             self.ws_hub.scan_to(p.height, to)
         });
+        if after.is_some_and(|p| p.height == n) {
+            // A connection has yet to decide fills of the blocks after this one. It wakes
+            // the scan when it has, and has to know that the record is here.
+            let mut cache = self.cache.write().await;
+            if cache.checkpoint != n {
+                cache.checkpoint = n;
+                drop(cache);
+                self.ws_hub.scanned.send_replace(());
+            }
+            return Ok(false);
+        }
         let end = self.http.header(n).await?;
         let has_predict = self.cache.read().await.has_predict() || has_provisional;
         let rows = if let Some(p) = after {
@@ -1252,6 +1280,24 @@ impl Network {
     pub async fn sync_loop(&self) -> Result<()> {
         self.scan_loop(PATIENCE).await
     }
+    /// Called when the record has stood at block `at` for `since` although its rounds went
+    /// through. If a node is further than the one that is asked first, it is asked first
+    /// from now on. It is an error if no node has a confirmed block after `at`: the chain
+    /// stands still, or every node does, and the record is not going on.
+    async fn stalled(&self, at: u64, since: Duration) -> Result<()> {
+        let leader = self.http.leader();
+        let tips = self.http.tips().await?;
+        let (node, tip) = furthest(&tips, leader).context("没有节点回答区块高度")?;
+        ensure!(
+            tip.saturating_sub(self.cfg.blocks) > at,
+            "BSC 节点的区块高度已 {} 秒没有增长（区块 {tip}）",
+            since.as_secs()
+        );
+        if node != leader {
+            self.http.prefer(node, "原节点的区块高度不再增长");
+        }
+        Ok(())
+    }
     /// `patience` is [`PATIENCE`], shorter in tests.
     pub(super) async fn scan_loop(&self, patience: Patience) -> Result<()> {
         let mut size = self.cfg.max_block_range;
@@ -1264,11 +1310,24 @@ impl Network {
         // starts the first one over, even if it fails after that.
         let (mut replaced, mut refused) = (None, None);
         let now = tokio::time::Instant::now;
+        // The block that the record is at, and since when.
+        let mut still: Option<(u64, tokio::time::Instant)> = None;
         loop {
             let mut stood = false;
             match self.round(size, false, &mut stood).await {
                 Ok(behind) => {
-                    self.health("BSC RPC", true).await?;
+                    let at = self.cache.read().await.checkpoint;
+                    let since = match still {
+                        Some((block, since)) if block == at => since,
+                        _ => now(),
+                    };
+                    still = Some((at, since));
+                    let moving = match since.elapsed() {
+                        waited if waited >= patience.stalled => self.stalled(at, waited).await,
+                        _ => Ok(()),
+                    };
+                    self.health_of("BSC RPC", moving.map_err(|e| format!("{e:#}")))
+                        .await?;
                     (failures, replaced, refused) = (0, None, None);
                     size = (size + 1).min(self.cfg.max_block_range);
                     if behind {
@@ -1867,7 +1926,8 @@ impl Network {
         .flatten()
         .map_err(ws_fault)?;
         floor = floor.max(self.http.tip().await?);
-        self.ws_hub.await_scan(floor);
+        // Kept until nothing of the blocks after the floor waits here any more.
+        let mut waits = Some(self.ws_hub.await_scan(floor, &self.wake));
         // `from` is a block whose fills have all been pushed: only later ones are noted.
         let sit = |from: u64| Seat {
             hub: &self.ws_hub,
@@ -1900,26 +1960,35 @@ impl Network {
         let silent = tokio::time::Instant::now() + answer;
         // What waits until the scan has reached the floor, and when that was.
         let mut held: VecDeque<(Value, i64)> = VecDeque::new();
+        // How many of the messages that were held are still to be read again.
+        let mut handing = 0usize;
         let (mut open, mut released) = (false, 0);
         let mut scanned = self.ws_hub.scanned.subscribe();
         'session: loop {
+            let reached = open || self.cache.read().await.checkpoint >= floor;
             // The first connection works. Another one relieves it only if it pushes too.
-            if !open
-                && (relieves.is_none() || newest > 0)
-                && self.cache.read().await.checkpoint >= floor
-            {
+            if !open && reached && (relieves.is_none() || newest > 0) {
                 (open, released) = (true, now());
                 if let Some(first) = relieves.take() {
                     seat = Some(sit(floor.max(newest)));
                     first.give();
                 }
                 // Ahead of anything that was read later.
+                handing = held.len();
                 for fill in held.drain(..).rev() {
                     inbox.backlog.push_front(fill);
                 }
             }
+            // The scan goes on once it is at the floor and nothing of the later blocks waits
+            // here: nothing is held, and what was held has been decided.
+            if waits.is_some() && reached && held.is_empty() && handing == 0 && burst.is_empty() {
+                waits = None;
+            }
             let (message, seen) = match inbox.backlog.pop_front() {
-                Some(read) => read,
+                Some(read) => {
+                    handing = handing.saturating_sub(1);
+                    read
+                }
                 None if inbox.lost.is_some() => {
                     let e = inbox
                         .lost
@@ -1927,27 +1996,28 @@ impl Network {
                         .unwrap_or_else(|| anyhow::anyhow!("WebSocket 连接断开"));
                     return Err(self.leave(&mut burst, ws_fault(e)).await);
                 }
-                None => loop {
-                    tokio::select! {
-                        _=relief.ready.notified()=>{
-                            self.flush_burst(&mut burst).await?;
-                            return Ok(());
-                        },
-                        _=Seat::deaf(&seat)=>{
-                            let e = ws_fault(anyhow::anyhow!("WS 订阅静默漏推成交，已强制重连"));
-                            return Err(self.leave(&mut burst, e).await);
-                        },
-                        _=sleep_until(deadline),if !burst.is_empty()=>{
-                            self.flush_burst(&mut burst).await?;
-                        },
-                        _=scanned.changed(),if !open=>continue 'session,
-                        _=sleep_until(silent),if relieves.is_some()&&newest==0=>{
-                            return Err(ws_fault(anyhow::anyhow!("新连接没有推送任何区块")));
-                        },
-                        next=inbox.messages.next()=>match read(next) {
-                            Ok(message)=>break (message, now()),
-                            Err(e)=>return Err(self.leave(&mut burst,ws_fault(e)).await),
-                        }
+                // Every branch but the last starts the session's loop over, or ends it.
+                None => tokio::select! {
+                    _=relief.ready.notified()=>{
+                        self.flush_burst(&mut burst).await?;
+                        return Ok(());
+                    },
+                    _=Seat::deaf(&seat)=>{
+                        let e = ws_fault(anyhow::anyhow!("WS 订阅静默漏推成交，已强制重连"));
+                        return Err(self.leave(&mut burst, e).await);
+                    },
+                    _=sleep_until(deadline),if !burst.is_empty()=>{
+                        self.flush_burst(&mut burst).await?;
+                        // It may have been the last of what was held.
+                        continue 'session;
+                    },
+                    _=scanned.changed(),if !open=>continue 'session,
+                    _=sleep_until(silent),if relieves.is_some()&&newest==0=>{
+                        return Err(ws_fault(anyhow::anyhow!("新连接没有推送任何区块")));
+                    },
+                    next=inbox.messages.next()=>match read(next) {
+                        Ok(message)=>(message, now()),
+                        Err(e)=>return Err(self.leave(&mut burst,ws_fault(e)).await),
                     }
                 },
             };
@@ -1963,7 +2033,7 @@ impl Network {
                 // node that gave the height can be some blocks behind.
                 if newest == 0 && block > floor + 1 {
                     (floor, open) = (block - 1, false);
-                    self.ws_hub.await_scan(floor);
+                    waits = Some(self.ws_hub.await_scan(floor, &self.wake));
                 }
                 newest = newest.max(block);
             }
@@ -2079,6 +2149,9 @@ impl Network {
             if !open {
                 if held.len() >= MAX_INBOX_BACKLOG {
                     return Err(ws_fault(anyhow::anyhow!("WS 积压消息过多，主动重连")));
+                }
+                if waits.is_none() {
+                    waits = Some(self.ws_hub.await_scan(floor, &self.wake));
                 }
                 held.push_back((message, seen));
                 continue;

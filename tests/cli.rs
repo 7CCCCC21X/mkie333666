@@ -548,6 +548,10 @@ impl Compaction {
     }
     fn done(self) -> Result<(tempfile::TempDir, PathBuf)> {
         std::fs::rename(&self.made, &self.path)?;
+        // Let go of outright. Only closing the file leaves the lock held for as long as a
+        // child process that another test is just starting still has its copy of the file,
+        // and whoever asks for the lock in that moment is turned away.
+        self._lock.unlock()?;
         Ok((self.dir, self.path))
     }
 }

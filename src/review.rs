@@ -4687,21 +4687,14 @@ pub fn quality_report_cached(
     let mut baseline_map: BTreeMap<String, BaselineAcc> = BTreeMap::new();
     let from_7d = t.saturating_sub(7 * 86_400_000);
     let from_30d = t.saturating_sub(30 * 86_400_000);
+    // What 未跟排查 does not list as missed is no miss here either. This list was a shorter
+    // one of its own: a sale that went with the next one, a small one kept until it is worth
+    // an order, and one that the trader bought back all counted as sales we had missed.
+    // A sale in the exit queue has no result yet.
     let is_benign_skip = |r: &str| {
-        matches!(
-            r,
-            "未首次跨线"
-                | "本波已触发过"
-                | "被动买入"
-                | "仅观察"
-                | "等待同向确认"
-                | "历史补账"
-                | "重复"
-                | "空批次"
-                | "无对应持仓"
-                | "无对应策略仓位"
-                | "该钱包已关闭跟卖"
-        )
+        is_routine_buy_skip(r)
+            || is_routine_sell_skip(r)
+            || matches!(r, "无对应持仓" | "等待退出排队")
     };
     {
         let mut q = c.prepare_cached(

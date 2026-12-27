@@ -2166,6 +2166,7 @@ impl Engine {
                 reason: why.to_owned(),
                 target_qty_at_miss: t_now,
                 signal: Some(w.signal.clone()),
+                orders: crate::net_pos::noted_order(&w.fill.hash),
             });
             st.last_action = format!("{why}，已记入漏单待补齐");
             st.last_updated_ms = time;
@@ -2433,10 +2434,10 @@ impl Engine {
                 && Portfolio::load(c, &self.cfg, time)?
                     .find_open_for(&market.id, &st.wallet)
                     .is_some_and(|(_, p)| p.dir == st.dir && p.qty >= MIN_SHARES);
-            // The entry rules may have changed since the buy.
+            // The entry rules may have changed since the buy, and a wallet that agreed with it
+            // may have left the side.
             let noted = st.pending_gaps.len();
-            st.pending_gaps
-                .retain(|lot| lot.allowed(&risk, &self.cfg, leads));
+            self.keep_allowed(c, market, &mut st, &risk, leads, time)?;
             if st.pending_gaps.len() < noted {
                 st.save(c)?;
             }
@@ -2462,6 +2463,32 @@ impl Engine {
             if self.has_recent_target_sell(&market.id, &st.wallet, st.dir, since, time) {
                 continue;
             }
+            // Parts of one order of the trader's are one buy, however they came in. The buys
+            // to make up for are parts of orders that were bought with, and of at most one
+            // that was not: then this goes by the name of that order, or of one bought with,
+            // as the parts that were followed did, and is an add only where that order is
+            // new. Parts of unknown orders, or of several new ones, go by a name of their
+            // own as before, which is an add.
+            let held = Portfolio::load(c, &self.cfg, time)?;
+            let bought_with = held
+                .find_open_for(&market.id, &st.wallet)
+                .filter(|(_, p)| p.dir == st.dir)
+                .map_or(&[][..], |(_, p)| &p.buy_order_hashes[..]);
+            let known = fresh_lots.iter().all(|lot| !lot.orders.is_empty());
+            let mut new_orders: Vec<&String> = Vec::new();
+            for order in fresh_lots.iter().flat_map(|lot| &lot.orders) {
+                if !bought_with.iter().any(|h| h.eq_ignore_ascii_case(order))
+                    && !new_orders.iter().any(|o| o.eq_ignore_ascii_case(order))
+                {
+                    new_orders.push(order);
+                }
+            }
+            let one_order = match new_orders[..] {
+                _ if !known => None,
+                [] => fresh_lots[0].orders.first(),
+                [order] => Some(order),
+                _ => None,
+            };
             let target = db::get::<Target>(c, &format!("target:{}:{}", market.id, st.wallet))?
                 .unwrap_or_default();
             let target_qty_now = target.get(st.dir);
@@ -2489,7 +2516,10 @@ impl Engine {
                 time,
                 market: market.id.clone(),
                 wallet: st.wallet.clone(),
-                hash: format!("sync:{}", latest_gap.source_fill_id),
+                hash: match one_order {
+                    Some(order) => order.clone(),
+                    None => format!("sync:{}", latest_gap.source_fill_id),
+                },
                 dir: st.dir,
                 side: Side::Buy,
                 taker: true,
@@ -3407,6 +3437,13 @@ impl Engine {
         } else {
             wallet_max_price.min(chase_limit)
         };
+        // Every price of the trader that the chase is added to for this order's limit. The
+        // check before the order leaves asks each again with the chase in force then.
+        let mut chase_refs: Vec<Amount> = if in_flight_sync {
+            Vec::new()
+        } else {
+            vec![vwap]
+        };
         // BUG 19 P0 guard: when `add_no_raise_avg_cost` is enabled, clamp `limit` BEFORE quoting
         // and FOK signing so even worst-case live slippage up to signed `limit` cannot raise
         // fee-inclusive average cost above the open position's current average cost.
@@ -3456,6 +3493,7 @@ impl Engine {
             limit_reason: Option<String>,
             synced_in_flight_ids: Vec<String>,
             sync_signal_ms: Option<i64>,
+            refills: Vec<crate::net_pos::Refill>,
         }
         let mut net_ctx: Option<NetPlanCtx> = None;
         let mut non_net_limit_reason: Option<String> = None;
@@ -3578,8 +3616,7 @@ impl Engine {
             st.prune_gaps(time, catchup_age_ms);
             // A missed buy that the entry rules in force would turn away is struck off, so that
             // what is bought is never booked against it either.
-            st.pending_gaps
-                .retain(|lot| lot.allowed(&risk, cfg, is_add));
+            self.keep_allowed(c, m, &mut st, &risk, is_add, time)?;
             let is_full_sync_takeover =
                 st.taken_over && st.takeover_mode.as_deref() == Some("full_sync");
             let normal_inc = if in_flight_sync {
@@ -3700,6 +3737,7 @@ impl Engine {
             let mut catchup_limit_cap: Option<Amount> = None;
             let mut synced_in_flight_ids: Vec<String> = Vec::new();
             let mut sync_signal_ms: Option<i64> = None;
+            let mut refills: Vec<crate::net_pos::Refill> = Vec::new();
             if (catchup_on || allow_in_flight_catchup)
                 && !st.pending_gaps.is_empty()
                 && !base_plan.hit_cash_cap
@@ -3783,6 +3821,25 @@ impl Engine {
                         continue;
                     }
                     catchup_shares = catchup_shares.plus(added_net)?;
+                    // What `lot_cap` above added the chase to.
+                    let seen = if !risk.catchup_use_current_limit {
+                        lot.signal.as_ref().map(|s| s.vwap)
+                    } else if in_flight_sync && st.last_in_flight_vwap > ZERO {
+                        Some(st.last_in_flight_vwap)
+                    } else {
+                        None
+                    };
+                    if let Some(seen) = seen
+                        && !chase_refs.contains(&seen)
+                    {
+                        chase_refs.push(seen);
+                    }
+                    refills.push(crate::net_pos::Refill {
+                        id: lot.source_fill_id.clone(),
+                        created_ms: lot.created_ms,
+                        max_price: lot.max_price,
+                        shares: added_net,
+                    });
                     catchup_limit_cap = Some(next_cap);
                     prev_est_net = trial_plan.est_net;
                     headroom = headroom.saturating_sub(added_net);
@@ -3886,6 +3943,7 @@ impl Engine {
                             reason: "低于起订额（不强行凑单）".to_owned(),
                             target_qty_at_miss: target_qty_now,
                             signal: Some(signal.clone()),
+                            orders: crate::net_pos::noted_order(&f.hash),
                         });
                     }
                     st.last_action = "低于起订额跳过（不强行凑单）".to_owned();
@@ -3959,6 +4017,7 @@ impl Engine {
                 limit_reason: net_limit_reason,
                 synced_in_flight_ids,
                 sync_signal_ms,
+                refills,
             });
             (eff_net_cash_cap, eff_share_cap, label)
         } else {
@@ -3998,6 +4057,7 @@ impl Engine {
                             reason: why.to_owned(),
                             target_qty_at_miss: target_qty_now,
                             signal: Some(signal.clone()),
+                            orders: crate::net_pos::noted_order(&f.hash),
                         });
                     }
                     nc.state.last_action = format!("未买上：{why}（已记入待补齐）");
@@ -4394,10 +4454,12 @@ impl Engine {
             intent.net_desired_qty = Some(nc.desired);
             intent.net_planned_delta = Some(nc.planned_net_delta);
             intent.net_catchup_shares = nc.catchup_shares;
+            intent.net_catchup_lots = nc.refills.clone();
             intent.net_clears_small_accum = nc.clears_small_accum;
             intent.net_round_id = Some(nc.state.round_id);
             intent.signal = Some(signal.clone());
         }
+        intent.chase_refs = chase_refs;
 
         #[cfg(feature = "exchange")]
         if let Some(exchange) = &self.exchange {
@@ -4471,6 +4533,72 @@ impl Engine {
         }))
     }
 
+    /// Whether the vote of another wallet for `dir` counts: it is followed, it holds that
+    /// side and no other, and it is not cooling down.
+    fn vote_counts(
+        &self,
+        c: &Connection,
+        m: &Market,
+        voter: &str,
+        dir: Direction,
+        streaks: &crate::risk::StreakState,
+        time: i64,
+    ) -> Result<bool> {
+        let listed = match follow::has(c, voter)? {
+            Some(listed) => listed,
+            None => self.configured.contains(voter),
+        };
+        let named = |list: &[String]| list.iter().any(|a| a == voter);
+        if !listed || named(&self.cfg.own) || named(&self.cfg.blocked) {
+            return Ok(false);
+        }
+        let holds = db::get::<Target>(c, &format!("target:{}:{voter}", m.id))?
+            .is_some_and(|t| t.get(dir) >= m.leftover() && t.get(dir.opposite()) < m.leftover());
+        let cooling = streaks
+            .wallet_cooldown
+            .get(voter)
+            .is_some_and(|&u| u > time);
+        Ok(holds && !cooling)
+    }
+    /// Drops the missed buys of `st` that the entry rules in force would not let through any
+    /// more. Where several wallets had to agree, each of them is asked again as a vote is
+    /// when a buy comes in: a buy coming now would wait for a wallet that has left the side,
+    /// and so the one that was held up is not made up for either.
+    fn keep_allowed(
+        &self,
+        c: &Connection,
+        m: &Market,
+        st: &mut crate::net_pos::NetTrackState,
+        risk: &Risk,
+        leads: bool,
+        time: i64,
+    ) -> Result<()> {
+        let mut streaks = None;
+        let mut keep = Vec::with_capacity(st.pending_gaps.len());
+        for lot in &st.pending_gaps {
+            let voters = lot.signal.as_ref().map_or(&[][..], |s| &s.voters[..]);
+            let mut agree = None;
+            if !voters.is_empty() {
+                if streaks.is_none() {
+                    streaks = Some(crate::risk::StreakState::load(c, time)?);
+                }
+                let streaks = streaks.as_ref().expect("loaded above");
+                let mut still = 0;
+                for voter in voters {
+                    if *voter == st.wallet
+                        || self.vote_counts(c, m, voter, st.dir, streaks, time)?
+                    {
+                        still += 1;
+                    }
+                }
+                agree = Some(still);
+            }
+            keep.push(lot.allowed(risk, &self.cfg, leads, agree));
+        }
+        let mut keep = keep.into_iter();
+        st.pending_gaps.retain(|_| keep.next().unwrap_or(false));
+        Ok(())
+    }
     /// What an order of ours that is still open leaves of a buy. None: nothing. Only the net
     /// position mode makes up for missed shares, for wallets tracked from the start of a round.
     fn held_up(
@@ -5113,28 +5241,14 @@ impl Engine {
                 let old_votes = db::get::<BTreeMap<String, i64>>(c, &vote_key)?.unwrap_or_default();
                 let mut votes = BTreeMap::new();
                 for (voter, ts) in old_votes {
-                    if ts <= f.time && f.time - ts <= cfg.confirm_ms {
-                        // Re-verify follow-list eligibility, single-sided holding, and cooldown
-                        // for every prior voter so unfollowed or dual-side wallets cannot vote (Q05).
-                        let voter_listed = voter == f.wallet
-                            || (match follow::has(c, &voter)? {
-                                Some(v) => v,
-                                None => self.configured.contains(&voter),
-                            } && !cfg.own.contains(&voter)
-                                && !cfg.blocked.contains(&voter));
-                        let still_valid_pos = voter == f.wallet
-                            || db::get::<Target>(c, &format!("target:{}:{voter}", f.market))?
-                                .is_some_and(|t| {
-                                    t.get(f.dir) >= m.leftover()
-                                        && t.get(f.dir.opposite()) < m.leftover()
-                                });
-                        let cooling = streaks
-                            .wallet_cooldown
-                            .get(&voter)
-                            .is_some_and(|&u| u > time);
-                        if voter_listed && still_valid_pos && !cooling {
-                            votes.insert(voter, ts);
-                        }
+                    // Re-verify follow-list eligibility, single-sided holding, and cooldown
+                    // for every prior voter so unfollowed or dual-side wallets cannot vote (Q05).
+                    if ts <= f.time
+                        && f.time - ts <= cfg.confirm_ms
+                        && (voter == f.wallet
+                            || self.vote_counts(c, m, &voter, f.dir, &streaks, time)?)
+                    {
+                        votes.insert(voter, ts);
                     }
                 }
                 votes.insert(f.wallet.clone(), f.time);
@@ -5155,6 +5269,7 @@ impl Engine {
                 }
                 confirmers = votes.keys().cloned().collect();
                 signal.votes = confirmers.len();
+                signal.voters = confirmers.clone();
             }
             let note_missed = |signal: &BuySignal, why: &str| -> Result<bool> {
                 let rules = crate::risk::wallet_rules(c)?;
@@ -5186,6 +5301,7 @@ impl Engine {
                     reason: why.to_owned(),
                     target_qty_at_miss: has,
                     signal: Some(signal.clone()),
+                    orders: crate::net_pos::noted_order(&f.hash),
                 });
                 if crate::net_pos::is_in_flight_gap_reason(why) {
                     st.last_in_flight_vwap = vwap;

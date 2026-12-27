@@ -40,6 +40,8 @@ struct Calls {
     clock: std::sync::atomic::AtomicI64,
     /// The book moved within the slippage: a buy gets 9.9 shares for its cost, not 10.
     fewer: AtomicBool,
+    /// The book got cheaper and the venue filled the whole cost: a buy gets 12.5 shares.
+    more: AtomicBool,
     slippage: Mutex<Value>,
     /// The market's speed bump in milliseconds: the venue answers a new order with the
     /// time before which it cannot be removed, as it does on up/down markets.
@@ -122,6 +124,7 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
                         .unwrap_or("10000000000000000000")
                         .to_owned(),
                     "FILLED" if calls.fewer.load(SeqCst) => "9900000000000000000".to_owned(),
+                    "FILLED" if calls.more.load(SeqCst) => "12500000000000000000".to_owned(),
                     "FILLED" => "10000000000000000000".to_owned(),
                     "OPEN" if calls.partial_open.load(SeqCst) => "5000000000000000000".to_owned(),
                     "CANCELLED" => calls.cut.lock().unwrap().map_or(0, |qty| qty.0).to_string(),
@@ -228,7 +231,8 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
                     let (cost, shares, fee) = if partial {
                         (amount("2.5").0, amount("5").0, amount("0.015").0)
                     } else {
-                        (amount("5").0, amount(if calls.fewer.load(SeqCst){"9.9"}else{"10"}).0, amount("0.03").0)
+                        let shares=if calls.fewer.load(SeqCst){"9.9"}else if calls.more.load(SeqCst){"12.5"}else{"10"};
+                        (amount("5").0, amount(shares).0, amount("0.03").0)
                     };
                     let fee = calls.fee.lock().unwrap().map_or(fee, |fee| fee.0);
                     format!("0x{:064x}{token:064x}{cost:064x}{shares:064x}{fee:064x}", 0u8)
@@ -548,6 +552,75 @@ async fn a_buy_that_got_fewer_shares_within_its_slippage_is_filled() -> Result<(
         amount("9.87")
     );
     assert!(!db::pending(&c, None)? && !db::flag(&c, "pause")?);
+    Ok(())
+}
+/// The interface description has the venue buy the number of shares planned, for less when
+/// the book got cheaper. Should it spend the whole cost at the better price instead, the
+/// order is a fill all the same, booked as the chain has it, and its result says how many
+/// shares more than planned it brought. A fill as planned, or one of fewer shares, does not.
+#[tokio::test]
+async fn a_buy_that_got_more_shares_than_planned_says_so_with_its_result() -> Result<()> {
+    for (more, fewer) in [(true, false), (false, false), (false, true)] {
+        let t = TestRun::init(false).await?;
+        t.calls.more.store(more, SeqCst);
+        t.calls.fewer.store(fewer, SeqCst);
+        let hash = t.plan(amount("50"))?.unwrap();
+        t.x.dispatch(&t.net, &t.take()?.unwrap()).await?;
+        t.x.poll(&t.net, &t.take()?.unwrap()).await?;
+        let c = db::open(&t.path)?;
+        let i = Intent::by_hash(&c, &hash)?.unwrap();
+        assert_eq!(i.status, Status::Filled);
+        // The cost is the 5 USDT that were signed, whatever number of shares it bought.
+        assert_eq!(i.filled.cash, amount("5"));
+        let text = told(&c, RESULT)?;
+        assert_eq!(text.len(), 1, "{text:?}");
+        let line = "\n⚠️ 成交 12.5 份，比下单时计划的 10 份多 2.5 份：\
+                    成交价比下单时的盘口低。花的钱没有超过本单金额";
+        assert_eq!(text[0].contains(line), more, "{more} {fewer}: {text:?}");
+        assert_eq!(text[0].contains("比下单时计划的"), more, "{text:?}");
+        if more {
+            let held = Portfolio::load(&c, &t.net.cfg, now())?.positions["77"].qty;
+            assert_eq!(held, amount("12.47"));
+            assert!(!db::pending(&c, None)? && !db::flag(&c, "pause")?);
+        }
+    }
+    Ok(())
+}
+/// What is no more than rounding is not told, nor is anything about a sale.
+#[test]
+fn shares_within_rounding_of_the_plan_are_not_told_as_more() -> Result<()> {
+    let buy: Plan = serde_json::from_value(json!({
+        "wallet": "", "token": "1", "exchange": "", "salt": 1, "maker": "5", "taker": "9.8",
+        "amount": "10", "price": "0.5", "expiration": 0, "nonce": "0", "fee_rate_bps": 0,
+        "buy": true,
+    }))?;
+    assert_eq!(buy.most(), amount("10"));
+    for (got, told) in [
+        ("9.9", false),
+        ("10", false),
+        ("10.000000000000000003", false),
+        // Half a percent of the 10 planned is not told. A hair above it is.
+        ("10.05", false),
+        ("10.050000000000000001", true),
+        ("12.5", true),
+    ] {
+        assert_eq!(
+            !more_than_planned(&buy, amount(got)).is_empty(),
+            told,
+            "{got}"
+        );
+    }
+    // A small order: 0.01 share is not told even where it is more than half a percent.
+    let small = Plan {
+        maker: amount("0.5"),
+        amount: ONE,
+        ..buy.clone()
+    };
+    assert_eq!(small.most(), ONE);
+    assert_eq!(more_than_planned(&small, amount("1.009")), "");
+    assert_ne!(more_than_planned(&small, amount("1.01")), "");
+    let sale = Plan { buy: false, ..buy };
+    assert_eq!(more_than_planned(&sale, amount("12.5")), "");
     Ok(())
 }
 #[tokio::test]
@@ -1979,7 +2052,7 @@ async fn a_limit_tightened_before_a_buy_is_sent_stops_it() -> Result<()> {
         }
         Ok(())
     }
-    let cases: [(&str, Change, Change, &str); 13] = [
+    let cases: [(&str, Change, Change, &str); 17] = [
         (
             "one order",
             |r, _| r.max_order = amount("6"),
@@ -2060,11 +2133,37 @@ async fn a_limit_tightened_before_a_buy_is_sent_stops_it() -> Result<()> {
             |_, w| w.max_price = Some(amount("0.505")),
             "超过最高买价（本单最高可成交到 0.51，最高买价 0.505）",
         ),
+        // The trader paid 0.5 and the order may be filled up to 0.51, which is 0.5 and the
+        // chase of 0.01. A chase made smaller leaves the highest price alone and has to hold
+        // for what was signed all the same.
+        (
+            "the chase in percent",
+            |r, _| r.max_chase_pct = amount("0.02"),
+            |r, _| r.max_chase_pct = amount("0.01"),
+            "超过追价上限（本单最高可成交到 0.51，对方均价 0.5，按现在的追价最高 0.505）",
+        ),
+        (
+            "the wallet's chase",
+            |_, w| w.chase = Some(amount("0.01")),
+            |_, w| w.chase = Some(ZERO),
+            "超过追价上限（本单最高可成交到 0.51，对方均价 0.5，按现在的追价最高 0.5）",
+        ),
+        (
+            "the wallet's chase by a hair",
+            |_, w| w.chase = Some(amount("0.02")),
+            |_, w| w.chase = Some(amount("0.0099")),
+            "超过追价上限（本单最高可成交到 0.51，对方均价 0.5，按现在的追价最高 0.5099）",
+        ),
+        (
+            "the wallet's chase in percent",
+            |_, w| w.max_chase_pct = Some(amount("0.02")),
+            |_, w| w.max_chase_pct = Some(amount("0.01")),
+            "超过追价上限（本单最高可成交到 0.51，对方均价 0.5，按现在的追价最高 0.505）",
+        ),
     ];
-    for (one, r) in cases
-        .iter()
-        .zip(futures_util::future::join_all(cases.map(case)).await)
-    {
+    // Each on the heap: side by side they do not fit the stack of a test.
+    let all = futures_util::future::join_all(cases.map(|one| Box::pin(case(one))));
+    for (one, r) in cases.iter().zip(all.await) {
         r.with_context(|| one.0.to_owned())?;
     }
     Ok(())
@@ -2094,6 +2193,7 @@ async fn the_last_check_agrees_with_the_one_that_made_the_buy() -> Result<()> {
         }
     }
     let (mut made, mut adds, mut fees, mut rules, mut parts, mut early) = (0, 0, 0, 0, 0, 0);
+    let mut chased = 0;
     for seed in 0..240_u64 {
         let mut d = Dice(seed);
         let t = TestRun::init(false).await?;
@@ -2133,6 +2233,9 @@ async fn the_last_check_agrees_with_the_one_that_made_the_buy() -> Result<()> {
         r.add_max_order = d.u(&["0", "0", "3.3"]);
         r.pre_round_max_order = d.u(&["0", "0", "3.6"]);
         r.pre_round_allow_add = d.of(&[true, true, false]);
+        // Dice of their own, which leaves all the other settings of a seed as they were.
+        let mut chase = Dice(seed ^ 0x9e37_79b9_7f4a_7c15);
+        r.max_chase_pct = chase.u(&["0", "0", "0.012", "0.03"]);
         db::put(&c, "risk", &r)?;
         let rule = WalletRule {
             max_order: d.maybe(&["3.9", "6"]),
@@ -2141,6 +2244,8 @@ async fn the_last_check_agrees_with_the_one_that_made_the_buy() -> Result<()> {
             daily_loss: d.maybe(&["9.9", "30"]),
             max_balance_pct: d.maybe(&["0.08", "0.3"]),
             add_max_order: d.maybe(&["3.1", "7"]),
+            chase: chase.maybe(&["0.004", "0.03"]),
+            max_chase_pct: chase.maybe(&["0.009", "0.05"]),
             ..Default::default()
         };
         // Directly: what a person may enter does not matter here.
@@ -2213,10 +2318,15 @@ async fn the_last_check_agrees_with_the_one_that_made_the_buy() -> Result<()> {
         let signed = sub.plan.maker.ceil_ratio(ONE, sub.plan.taker)?;
         let price = sub.plan.price.max(signed);
         assert!(price <= i.limit, "{price} {}: {what}", i.limit);
+        // And the chase that leaves the ratio signed within the trader's price and it.
+        assert_eq!(i.chase_refs, [i.vwap], "{what}");
+        let above = signed.saturating_sub(i.vwap);
+        chased += usize::from(above > ZERO);
         type Set = fn(&mut Risk, &mut WalletRule, Amount);
-        let limits: [(&str, Set, Amount); 12] = [
+        let limits: [(&str, Set, Amount); 13] = [
             ("超过最高买价", |r, _, x| r.max_price = Some(x), price),
             ("超过最高买价", |_, w, x| w.max_price = Some(x), price),
+            ("超过追价上限", |_, w, x| w.chase = Some(x), above),
             ("单笔金额超限", |r, _, x| r.max_order = x, order),
             ("单笔金额超限", |_, w, x| w.max_order = Some(x), order),
             ("单场累计已满", |r, _, x| r.max_market = x, here.plus(cost)?),
@@ -2257,7 +2367,9 @@ async fn the_last_check_agrees_with_the_one_that_made_the_buy() -> Result<()> {
             ),
         ];
         for (reason, set, needs) in limits {
-            if reason == "单次加仓金额超限" && !i.is_add || reason == "盘前单笔金额超限" && !before
+            if reason == "单次加仓金额超限" && !i.is_add
+                || reason == "盘前单笔金额超限" && !before
+                || reason == "超过追价上限" && above == ZERO
             {
                 continue;
             }
@@ -2281,12 +2393,14 @@ async fn the_last_check_agrees_with_the_one_that_made_the_buy() -> Result<()> {
     }
     eprintln!(
         "{made} buys, {adds} add to a position, {fees} hold a fee, {rules} with own rules, \
-         {parts} belong to an order that was followed already, {early} come before the start"
+         {parts} belong to an order that was followed already, {early} come before the start, \
+         {chased} signed above the trader's price"
     );
     assert!(
         made >= 80 && adds >= 40 && fees >= 40 && rules >= 70 && parts >= 5 && early >= 15,
         "{made} {adds} {fees} {rules} {parts} {early}"
     );
+    assert!(chased >= 60, "{chased}");
     Ok(())
 }
 
@@ -2355,6 +2469,7 @@ async fn what_a_buy_did_not_get_keeps_its_signal() -> Result<()> {
             cash: amount("500"),
             window_ms: cfg.window_ms,
             votes: 1,
+            voters: Vec::new(),
             passive: false,
         };
         assert_eq!(i.signal.as_ref(), Some(&came));
@@ -3395,6 +3510,8 @@ async fn claim_all_prioritizes_unsent_protective_sell_ahead_of_stale_unknown_ord
         net_desired_qty: None,
         net_planned_delta: None,
         net_catchup_shares: ZERO,
+        net_catchup_lots: Vec::new(),
+        chase_refs: Vec::new(),
         net_clears_small_accum: false,
         global_ratio: None,
         wallet_ratio: None,
@@ -3654,6 +3771,8 @@ async fn predict_v2_malformed_evidence_log_errors_without_advancing_checkpoint()
             net_desired_qty: None,
             net_planned_delta: None,
             net_catchup_shares: ZERO,
+            net_catchup_lots: Vec::new(),
+            chase_refs: Vec::new(),
             net_clears_small_accum: false,
             global_ratio: None,
             wallet_ratio: None,
@@ -4883,9 +5002,13 @@ async fn a_follow_sell_that_never_left_is_made_again_and_sent_once() -> Result<(
             "terms" => ExitWait::Terms,
             _ => ExitWait::Unsent,
         };
-        assert_eq!(queue[0].waiting, waiting);
         let from = queue[0].retry_ms;
         assert!(from >= at + 250 && from >= s.t.x.api.wait_until());
+        // The queue is read again as soon as that order is closed. On a machine that is
+        // busy the pause can be over by then, and the exit waits for a newer book.
+        let waits = &queue[0].waiting;
+        let late = now() >= from && *waits == ExitWait::Book;
+        assert!(*waits == waiting || late, "{fault}: {waits:?}");
         // The decision waits as if that order had never been made.
         assert_eq!(s.decision(1)?, ("等待退出排队".to_owned(), None));
 

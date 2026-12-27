@@ -68,6 +68,8 @@ pub(super) struct Shares {
     pub orders: usize,
     pub our_qty: Amount,
     pub our_cash: Amount,
+    /// Our buy orders after its buys that have no result yet. They may still buy.
+    pub waiting: usize,
     /// Where its shares went, the most first: what the bot did about a buy, how many of
     /// the account's shares that was, and in how many buys.
     pub went: Vec<(String, Amount, usize)>,
@@ -82,7 +84,7 @@ impl Shares {
     /// Whether the account belongs with those we buy after: it is followed now, or an
     /// order of ours followed it that day.
     fn ours(&self) -> bool {
-        self.follow || self.orders > 0
+        self.follow || self.orders + self.waiting > 0
     }
 }
 
@@ -182,7 +184,11 @@ pub(super) fn shares(
             }
             let status = r.get_ref(1)?.as_str()?;
             let o = ours.entry(r.get(0)?).or_default();
-            o.open |= matches!(status, "PENDING" | "UNKNOWN");
+            let open = matches!(status, "PENDING" | "UNKNOWN");
+            o.open |= open;
+            if open {
+                by_wallet.entry(i.leader.clone()).or_default().waiting += 1;
+            }
             let f = &i.filled;
             if f.qty == ZERO {
                 continue;
@@ -317,10 +323,15 @@ fn ways(list: &[(String, Amount, usize)], most: usize, whole: Amount, share: boo
     parts.join(if share { "\n" } else { "、" })
 }
 
-/// Our side of one account's line.
+/// Our side of one account's line. An order without a result may still have bought, so
+/// the line does not say that nothing was bought while one is open.
 fn ours_line(x: &Shares) -> String {
+    let waits = format!("{} 笔订单已发出、还没有结果", x.waiting);
     if x.our_qty == ZERO {
-        return "我们没有买上".into();
+        return match x.waiting {
+            0 => "我们没有买上".into(),
+            _ => format!("我们还没有买上：{waits}"),
+        };
     }
     let mut line = format!(
         "我们买上 {} 份（{} U，{} 笔）",
@@ -330,6 +341,9 @@ fn ours_line(x: &Shares) -> String {
     );
     if x.qty > ZERO {
         write!(line, "，是对方买入的 {}", pct(x.our_qty, x.qty)).ok();
+    }
+    if x.waiting > 0 {
+        write!(line, "，另有 {waits}").ok();
     }
     line
 }
@@ -421,7 +435,9 @@ pub(super) fn review_lines(rows: &[Shares], names: &Names) -> Vec<String> {
         .iter()
         .take(SHOWN_IN_REVIEW)
         .map(|x| {
-            let ours = if x.our_qty == ZERO {
+            let ours = if x.our_qty == ZERO && x.waiting > 0 {
+                format!("我们 0 份（{} 笔订单还没有结果）", x.waiting)
+            } else if x.our_qty == ZERO {
                 "我们 0 份".to_owned()
             } else if x.qty == ZERO {
                 format!("我们 {} 份", short(x.our_qty))
@@ -512,6 +528,7 @@ pub fn shares_page(
             all.cash = all.cash.plus(x.cash)?;
             all.sold = all.sold.plus(x.sold)?;
             all.orders += x.orders;
+            all.waiting += x.waiting;
             all.our_qty = all.our_qty.plus(x.our_qty)?;
             all.our_cash = all.our_cash.plus(x.our_cash)?;
             for (way, qty, n) in &x.went {

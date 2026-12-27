@@ -122,6 +122,20 @@ impl Bot {
     fn height(&self) -> Result<u64> {
         Ok(db::get::<Head>(&self.c, "head")?.context("head")?.height)
     }
+    /// Rounds of the scan until the record is at `block`. A connection lets the scan go a
+    /// moment after its last decision is in the ledger. The time is well below the one after
+    /// which the scan goes on without the connection.
+    async fn scans_to(&self, block: u64) -> Result<()> {
+        let rounds = async {
+            while self.height()? < block {
+                self.net.sync_once(5).await?;
+                sleep(Duration::from_millis(5)).await;
+            }
+            anyhow::Ok(())
+        };
+        let done = timeout(Duration::from_secs(2), rounds).await;
+        done.context("the scan was not let go")?
+    }
 }
 
 /// A connection that the bot has opened to a node.
@@ -214,6 +228,229 @@ async fn fills_ahead_of_the_scan_are_held_and_then_followed_in_their_order() -> 
     bot.net.sync_once(5).await?;
     assert_eq!(bot.height()?, 14);
     assert_eq!(bot.decided()?, [(1, "node"), (2, "node")]);
+    assert!(!bot.frozen()?);
+    assert!(!session.is_finished());
+    session.abort();
+    Ok(())
+}
+
+/// The scan goes on at once while more blocks are confirmed. The round after the one that
+/// reached a connection's floor used to take in the blocks of the fills that the connection
+/// still held, whenever it came first: they were history then, and not followed.
+#[tokio::test]
+async fn the_scan_goes_on_once_what_was_held_is_handed_on() -> Result<()> {
+    let bot = Bot::new(1).await?;
+    let hub = &bot.net.ws_hub;
+    bot.tip.store(12, SeqCst);
+    let session = bot.session(0);
+    let mut line = Line::open(&bot, 0, None).await?;
+    let (first, second) = (bot.buys(0, 1, 13)?, bot.buys(0, 2, 14)?);
+    line.head(13).await?;
+    line.fill(&first).await?;
+    sleep(SOON).await;
+    line.head(14).await?;
+    line.fill(&second).await?;
+    sleep(SOON).await;
+    bot.tip.store(14, SeqCst);
+    // Something keeps the connection from deciding for a moment: here another one has its
+    // turn, in the field a fill that came last still waits for the rest of its order.
+    let turn = hub.turn.lock().await;
+    assert!(bot.net.sync_once(5).await?, "there is more to scan");
+    assert_eq!(bot.height()?, 12);
+    // The rounds that follow, as the scan makes them: at once, and at every poll.
+    for _ in 0..3 {
+        assert!(!bot.net.sync_once(5).await?, "nothing to do for now");
+        assert_eq!(bot.height()?, 12, "what is held comes first");
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(bot.decided()?, []);
+    // The scan is told when the connection has handed on what it held.
+    let woken = async |within| timeout(within, bot.net.wake.notified()).await.is_ok();
+    while woken(Duration::ZERO).await {}
+    drop(turn);
+    assert!(woken(Duration::from_secs(5)).await);
+    assert_eq!(bot.decided()?, [(1, "node"), (2, "node")]);
+    assert_eq!(decided_with(&bot.c, 1)?.0, "BUY");
+    bot.net.sync_once(5).await?;
+    assert_eq!(bot.height()?, 14);
+    assert_eq!(bot.decided()?, [(1, "node"), (2, "node")]);
+    assert!(!bot.frozen()?);
+    assert!(!session.is_finished());
+    session.abort();
+    Ok(())
+}
+
+/// A fill that was held may wait for the rest of its order once it is handed on. It is as
+/// little decided as one that is still held, and the scan stays until it is.
+#[tokio::test]
+async fn the_scan_stays_while_a_fill_waits_for_the_rest_of_its_order() -> Result<()> {
+    let (mut cfg, w) = patient()?;
+    // How long a buy waits for more of its order. Long, so that scan rounds fall into it.
+    (cfg.buy_batch_ms, cfg.buy_quiet_ms) = (3_000, 3_000);
+    let bot = Bot::with(1, cfg, w).await?;
+    bot.tip.store(12, SeqCst);
+    let session = bot.session(0);
+    let mut line = Line::open(&bot, 0, None).await?;
+    let first = bot.buys(0, 1, 13)?;
+    line.head(13).await?;
+    line.fill(&first).await?;
+    sleep(SOON).await;
+    bot.tip.store(13, SeqCst);
+    assert!(bot.net.sync_once(5).await?, "there is more to scan");
+    assert_eq!(bot.height()?, 12);
+    // The connection has its fill back and keeps it for the rest of the order. The rounds
+    // that the scan makes meanwhile take in nothing.
+    let mut stayed = 0;
+    while bot.decided()?.is_empty() {
+        sleep(Duration::from_millis(50)).await;
+        bot.net.sync_once(5).await?;
+        if bot.decided()?.is_empty() {
+            assert_eq!(bot.height()?, 12, "what is still merged comes first");
+            stayed += 1;
+        }
+    }
+    assert!(stayed > 0, "no round fell into the wait");
+    assert_eq!(bot.decided()?, [(1, "node")]);
+    assert_eq!(decided_with(&bot.c, 1)?.0, "BUY");
+    bot.scans_to(13).await?;
+    assert_eq!(bot.decided()?, [(1, "node")]);
+    assert!(!bot.frozen()?);
+    assert!(!session.is_finished());
+    session.abort();
+    Ok(())
+}
+
+/// A bot that has just started knows where its record is from the ledger only. A connection
+/// whose node is no further than that block waits to hear where the scan is, and the scan
+/// waits for the connection. The round that stays where it is says where that is.
+#[tokio::test]
+async fn a_scan_that_stays_tells_a_connection_where_the_record_is() -> Result<()> {
+    let bot = Bot::new(1).await?;
+    // As after a start: no round has gone through yet.
+    bot.net.cache.write().await.checkpoint = 0;
+    let session = bot.session(0);
+    let mut line = Line::open(&bot, 0, None).await?;
+    let first = bot.buys(0, 1, 11)?;
+    line.head(11).await?;
+    line.fill(&first).await?;
+    sleep(SOON).await;
+    assert_eq!(bot.decided()?, [], "it does not know where the scan is");
+    bot.tip.store(11, SeqCst);
+    assert!(
+        !bot.net.sync_once(5).await?,
+        "the scan stays for the connection"
+    );
+    assert_eq!(bot.height()?, 10);
+    // Well within the time that the scan stays for a connection.
+    let told = timeout(
+        Duration::from_secs(2),
+        becomes(|| Ok(bot.decided()?.len() == 1)),
+    );
+    told.await.context("the connection was not told")??;
+    assert_eq!(bot.decided()?, [(1, "node")]);
+    assert_eq!(decided_with(&bot.c, 1)?.0, "BUY");
+    bot.scans_to(11).await?;
+    assert_eq!(bot.decided()?, [(1, "node")]);
+    assert!(!bot.frozen()?);
+    assert!(!session.is_finished());
+    session.abort();
+    Ok(())
+}
+
+/// A second connection has nothing to hold at first, so the scan does not wait for it. The
+/// first thing it gets can be a fill, before any block: that one is held, and the scan waits
+/// again until it is decided.
+#[tokio::test]
+async fn a_fill_held_after_the_scan_was_let_go_holds_it_again() -> Result<()> {
+    let bot = Bot::new(1).await?;
+    let hub = &bot.net.ws_hub;
+    let session = bot.session(0);
+    let mut old = Line::open(&bot, 0, None).await?;
+    becomes(|| bot.connected()).await?;
+    let candidate = format!("0x{:040x}", 0xabc);
+    bot.net.cache.write().await.addresses.insert(candidate);
+    let mut new = Line::open(&bot, 0, None).await?;
+    let waiting = || hub.awaited.lock().unwrap().floors.len();
+    becomes(|| Ok(waiting() == 0)).await?;
+    // Something keeps the connection from deciding for a moment, as in the test above.
+    let turn = hub.turn.lock().await;
+    new.fill(&bot.buys(0, 1, 11)?).await?;
+    becomes(|| Ok(waiting() == 1)).await?;
+    sleep(SOON).await;
+    bot.tip.store(11, SeqCst);
+    assert!(!bot.net.sync_once(5).await?, "the fill is not decided yet");
+    assert_eq!(bot.height()?, 10, "what is held comes first");
+    assert_eq!(bot.decided()?, []);
+    drop(turn);
+    becomes(|| Ok(bot.decided()?.len() == 1)).await?;
+    assert_eq!(bot.decided()?, [(1, "node")]);
+    bot.scans_to(11).await?;
+    assert_eq!(bot.decided()?, [(1, "node")]);
+    assert!(!bot.frozen()?);
+    assert!(
+        old.ends(Duration::from_secs(5)).await,
+        "the new one took over"
+    );
+    assert!(!session.is_finished());
+    session.abort();
+    Ok(())
+}
+
+/// A connection that ends while the scan waits for it holds the scan up no longer.
+#[tokio::test]
+async fn a_connection_that_ends_lets_the_scan_go_on() -> Result<()> {
+    let bot = Bot::new(1).await?;
+    let hub = &bot.net.ws_hub;
+    bot.tip.store(12, SeqCst);
+    let session = bot.session(0);
+    let mut line = Line::open(&bot, 0, None).await?;
+    let first = bot.buys(0, 1, 13)?;
+    line.head(13).await?;
+    line.fill(&first).await?;
+    sleep(SOON).await;
+    bot.tip.store(14, SeqCst);
+    let turn = hub.turn.lock().await;
+    assert!(bot.net.sync_once(5).await?);
+    assert!(!bot.net.sync_once(5).await?);
+    assert_eq!(bot.height()?, 12);
+    let woken = async |within| timeout(within, bot.net.wake.notified()).await.is_ok();
+    while woken(Duration::ZERO).await {}
+    session.abort();
+    assert!(session.await.is_err());
+    assert!(woken(Duration::from_secs(5)).await);
+    drop(turn);
+    // The fill comes from the scan now, as one that was not seen in time.
+    bot.net.sync_once(5).await?;
+    assert_eq!(bot.height()?, 14);
+    assert_eq!(bot.decided()?, [(1, "scan")]);
+    Ok(())
+}
+
+/// A connection that cannot decide for long does not hold up the record, which everything
+/// else is checked against. What it held comes from the scan then.
+#[tokio::test]
+async fn a_connection_that_is_stuck_keeps_the_scan_only_for_a_while() -> Result<()> {
+    let bot = Bot::new(1).await?;
+    let hub = &bot.net.ws_hub;
+    hub.awaited.lock().unwrap().limit = Duration::from_millis(200);
+    bot.tip.store(12, SeqCst);
+    let session = bot.session(0);
+    let mut line = Line::open(&bot, 0, None).await?;
+    let first = bot.buys(0, 1, 13)?;
+    line.head(13).await?;
+    line.fill(&first).await?;
+    sleep(SOON).await;
+    bot.tip.store(14, SeqCst);
+    let turn = hub.turn.lock().await;
+    assert!(bot.net.sync_once(5).await?);
+    assert!(!bot.net.sync_once(5).await?);
+    assert_eq!(bot.height()?, 12);
+    sleep(Duration::from_millis(250)).await;
+    bot.net.sync_once(5).await?;
+    assert_eq!(bot.height()?, 14);
+    drop(turn);
+    sleep(SOON).await;
+    assert_eq!(bot.decided()?, [(1, "scan")]);
     assert!(!bot.frozen()?);
     assert!(!session.is_finished());
     session.abort();
@@ -395,19 +632,40 @@ async fn one_connection_at_a_time_decides() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn a_scan_round_ends_where_a_connection_waits() {
-    let hub = WsHub::new(1);
+#[tokio::test]
+async fn a_scan_round_ends_where_a_connection_waits() {
+    let (hub, wake) = (WsHub::new(1), Notify::new());
+    let woken = async || timeout(Duration::ZERO, wake.notified()).await.is_ok();
     assert_eq!(hub.scan_to(10, 20), 20);
-    for block in [14, 10, 12] {
-        hub.await_scan(block);
-    }
+    let mut waits = [14, 12, 12].map(|block| Some(hub.await_scan(block, &wake)));
     assert_eq!(hub.scan_to(10, 11), 11);
     assert_eq!(hub.scan_to(10, 20), 12);
+    // At the block, the scan stays until every connection that waits there has let go.
+    assert_eq!(hub.scan_to(12, 20), 12);
+    assert!(!woken().await);
+    waits[1] = None;
+    assert!(woken().await, "the scan is told at once");
+    assert_eq!(hub.scan_to(12, 20), 12);
+    waits[2] = None;
     assert_eq!(hub.scan_to(12, 20), 14);
-    assert_eq!(hub.scan_to(14, 20), 20);
-    // What the scan has passed is forgotten, even if it goes back.
+    // A scan that is past the block already stays where it is.
+    assert_eq!(hub.scan_to(16, 20), 16);
+    waits[0] = None;
+    assert_eq!(hub.scan_to(16, 20), 20);
     assert_eq!(hub.scan_to(10, 20), 20);
+    // A connection that does not let go keeps the scan for a time, not for good.
+    hub.awaited.lock().unwrap().limit = Duration::from_millis(100);
+    let _stuck = [hub.await_scan(12, &wake), hub.await_scan(18, &wake)];
+    assert_eq!(hub.scan_to(12, 20), 12);
+    sleep(Duration::from_millis(60)).await;
+    // Kept at another block, the time starts over.
+    assert_eq!(hub.scan_to(13, 20), 13);
+    sleep(Duration::from_millis(60)).await;
+    assert_eq!(hub.scan_to(13, 20), 13);
+    sleep(Duration::from_millis(60)).await;
+    assert_eq!(hub.scan_to(13, 20), 18, "as far as the next one that waits");
+    assert_eq!(hub.scan_to(14, 20), 18, "and not kept again by the first");
+    assert_eq!(hub.scan_to(18, 20), 18);
 }
 
 /// The wallets to watch change every now and then, for one when a candidate turns up. Every

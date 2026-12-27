@@ -535,6 +535,17 @@ pub fn funders(c: &Connection) -> Result<BTreeMap<String, Funder>> {
 pub fn funders_revision(list: &BTreeMap<String, Funder>) -> Result<String> {
     Ok(crate::protocol::keccak(serde_json::to_string(list)?))
 }
+/// What a change of the funding wallets is checked and saved against. For a wallet that is
+/// added, that is the list and whether the accounts found through it are followed without
+/// being asked: the check tells both, and neither may have changed when it is saved.
+fn funders_basis(c: &Connection, list: &BTreeMap<String, Funder>, remove: bool) -> Result<String> {
+    let list = funders_revision(list)?;
+    Ok(match remove {
+        true => list,
+        false if follow::auto(c)? => format!("{list}:auto"),
+        false => format!("{list}:asks"),
+    })
+}
 /// Why `a` cannot be a funding wallet.
 fn no_funder(
     c: &Connection,
@@ -634,7 +645,7 @@ fn funder_plan(
     Ok(FunderPlan {
         lines,
         save,
-        revision: funders_revision(&graph.funders)?,
+        revision: funders_basis(c, &graph.funders, remove)?,
         next,
         problems,
         graph,
@@ -675,7 +686,19 @@ pub fn funders_change(
     use crate::risk::Refused;
     let p = funder_plan(c, cfg, w, items, remove, time)?;
     if p.revision != revision {
-        anyhow::bail!(Refused("资金钱包名单刚被改过，请重新发送".into()));
+        // With the list as it was checked, the switch is what changed.
+        let list = funders_revision(&p.graph.funders)?;
+        let same_list = revision
+            .split_once(':')
+            .is_some_and(|(seen, _)| seen == list);
+        anyhow::bail!(Refused(
+            if same_list {
+                "自动跟单的开关刚被改过，核对时说的已经不对，请重新发送"
+            } else {
+                "资金钱包名单刚被改过，请重新发送"
+            }
+            .into()
+        ));
     }
     if let Some(why) = p.problems.first() {
         anyhow::bail!(Refused(why.clone()));

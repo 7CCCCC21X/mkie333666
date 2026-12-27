@@ -79,6 +79,8 @@ fn order(
         net_desired_qty: None,
         net_planned_delta: None,
         net_catchup_shares: ZERO,
+        net_catchup_lots: Vec::new(),
+        chase_refs: Vec::new(),
         net_clears_small_accum: false,
         global_ratio: None,
         wallet_ratio: None,
@@ -547,6 +549,92 @@ fn the_settlement_review_names_the_account_from_its_context() -> Result<()> {
         "{body}"
     );
     assert_eq!(settled(&c, &cfg, "32")?, None);
+    Ok(())
+}
+
+/// The quality figures had a shorter list of their own of what is no miss. Three sales of
+/// the trader that one order of ours followed read as two sales missed of three.
+#[test]
+fn a_sale_that_went_with_the_next_one_is_no_missed_sale() -> Result<()> {
+    let (c, cfg, w) = ledger()?;
+    market(&c, "41", 60_000)?;
+    let at = T - 100_000;
+    sold(&c, "41", 1, "已并入后一笔跟卖", at)?;
+    sold(&c, "41", 2, "已并入后一笔跟卖", at + 10)?;
+    c.execute(
+        "INSERT INTO decisions VALUES('sold:41:3','41',?,'SELL','U',?,?,?,0,'SELL',40,100000,NULL,'hash:41:3')",
+        params![LEADER, at, at + 20, at + 20],
+    )?;
+    // A small sale kept until it is worth an order and one that the trader bought back are
+    // no miss either.
+    let kept = ["微额卖出累计", "等待合并", "目标已买回"];
+    for (n, reason) in (4..).zip(kept) {
+        sold(&c, "41", n, reason, at + 30)?;
+    }
+    let rates = |c: &Connection| -> Result<(Value, Value)> {
+        let q = quality_report(c, &cfg, &w, T)?;
+        let wallets = q["by_wallet"].as_array().unwrap();
+        let of = wallets.iter().find(|x| x["wallet"] == LEADER).unwrap();
+        Ok((
+            q["summary"]["sell_miss_rate_pct"].clone(),
+            of["sell_miss_rate_pct"].clone(),
+        ))
+    };
+    assert_eq!(rates(&c)?, (json!(0.0), json!(0.0)));
+    // 未跟排查 lists none of them, so the two say the same.
+    let missed = |c: &Connection| missed_page(c, &cfg, &w, "卖", T);
+    assert!(!missed(&c)?.contains("市场 41"), "{}", missed(&c)?);
+    // A sale in the queue has no result yet. 未跟排查 shows that it waits; it is no miss
+    // before it is given up.
+    sold(&c, "41", 7, "等待退出排队", at + 35)?;
+    assert_eq!(rates(&c)?, (json!(0.0), json!(0.0)));
+    assert!(missed(&c)?.contains("已排队跟卖"), "{}", missed(&c)?);
+    // One that could not be sold is a miss in both.
+    sold(&c, "41", 8, "盘口不满足", at + 40)?;
+    assert_eq!(rates(&c)?, (json!(50.0), json!(50.0)));
+    assert!(missed(&c)?.contains("共 2 处"), "{}", missed(&c)?);
+    Ok(())
+}
+
+/// The same for buys. One below the trigger, one kept until it is worth an order and one that
+/// the position has no room for are no buys we missed, here as in 未跟排查.
+#[test]
+fn a_buy_that_the_rules_leave_out_is_no_missed_buy() -> Result<()> {
+    let (c, cfg, w) = ledger()?;
+    market(&c, "5263346", 60_000)?;
+    let at = T - 100_000;
+    c.execute(
+        "INSERT INTO decisions VALUES('bought:1','5263346',?,'BUY','U',?,?,?,0,'BUY',40,100000,NULL,'hash:5263346:1')",
+        params![LEADER, at, at, at],
+    )?;
+    let left_out = [
+        "未首次跨线",
+        "本波已触发过",
+        "被动买入",
+        "等待同向确认",
+        "小额暂存待合并",
+        "已达目标净持仓比例",
+        "仅观察",
+    ];
+    for (n, reason) in (1..).zip(left_out) {
+        skipped(&c, n, reason, at + 10 * i64::from(n))?;
+    }
+    let rates = |c: &Connection| -> Result<(Value, Value)> {
+        let q = quality_report(c, &cfg, &w, T)?;
+        let wallets = q["by_wallet"].as_array().unwrap();
+        let of = wallets.iter().find(|x| x["wallet"] == LEADER).unwrap();
+        Ok((
+            q["summary"]["miss_rate_pct"].clone(),
+            of["miss_rate_pct"].clone(),
+        ))
+    };
+    assert_eq!(rates(&c)?, (json!(0.0), json!(0.0)));
+    let missed = |c: &Connection| missed_page(c, &cfg, &w, "", T);
+    assert!(!missed(&c)?.contains("市场 5263346"), "{}", missed(&c)?);
+    // One that the book had no room for is a miss in both.
+    skipped(&c, 9, "盘口不满足", at + 200)?;
+    assert_eq!(rates(&c)?, (json!(50.0), json!(50.0)));
+    assert!(missed(&c)?.contains("市场 5263346"), "{}", missed(&c)?);
     Ok(())
 }
 
@@ -1100,6 +1188,7 @@ fn the_share_check_sets_what_they_bought_against_what_we_got() -> Result<()> {
             orders: 2,
             our_qty: a("3"),
             our_cash: a("1.5"),
+            waiting: 1,
             went: went(&[
                 ("挂单被吃（只跟主动买）", "480", 2),
                 ("已跟单成交", "100", 1),
@@ -1129,11 +1218,11 @@ fn the_share_check_sets_what_they_bought_against_what_we_got() -> Result<()> {
 
 【跟单中】
 {name}：对方买 750 份（380.4 U，6 笔），卖 60 份
-→ 我们买上 3 份（1.5 U，2 笔），是对方买入的 0.40%；设置 固定 5 U（全局固定）
+→ 我们买上 3 份（1.5 U，2 笔），是对方买入的 0.40%，另有 1 笔订单已发出、还没有结果；设置 固定 5 U（全局固定）
 对方的份额去向：挂单被吃（只跟主动买） 480 份、已跟单成交 100 份、目标同时持有涨和跌 100 份、下了单没成交 50 份、其他 20 份
 
 【合计】1 个跟单对象：对方买 750 份（380.4 U，6 笔），卖 60 份
-→ 我们买上 3 份（1.5 U，2 笔），是对方买入的 0.40%
+→ 我们买上 3 份（1.5 U，2 笔），是对方买入的 0.40%，另有 1 笔订单已发出、还没有结果
 
 【对方的份额去了哪】
 挂单被吃（只跟主动买） 480 份（64%，2 笔）
@@ -1185,10 +1274,11 @@ fn the_share_check_sets_what_they_bought_against_what_we_got() -> Result<()> {
     let page = shares_page(&c, &cfg, &w, "", T)?;
     // With it, what that ratio makes of the shares they bought: 1% of 750.
     assert!(
-        page.contains("是对方买入的 0.40%；设置 1%（全局），照这个比例约 7.5 份\n"),
+        page.contains("是对方买入的 0.40%，另有 1 笔订单已发出、还没有结果；设置 1%（全局），照这个比例约 7.5 份\n"),
         "{page}"
     );
-    let all = "\n→ 我们买上 3 份（1.5 U，2 笔），是对方买入的 0.40%";
+    let all =
+        "\n→ 我们买上 3 份（1.5 U，2 笔），是对方买入的 0.40%，另有 1 笔订单已发出、还没有结果";
     assert!(
         page.contains(&format!(
             "{all}；照各自的比例约 7.5 份\n\n【对方的份额去了哪】"
@@ -1210,7 +1300,7 @@ fn the_share_check_sets_what_they_bought_against_what_we_got() -> Result<()> {
     let page = shares_page(&c, &cfg, &w, "", T)?;
     assert!(
         page.contains(
-            "是对方买入的 0.40%；设置 5%（独立），按目标份额比例，照这个比例约 37.5 份\n"
+            "是对方买入的 0.40%，另有 1 笔订单已发出、还没有结果；设置 5%（独立），按目标份额比例，照这个比例约 37.5 份\n"
         ),
         "{page}"
     );
@@ -1230,7 +1320,9 @@ fn the_share_check_sets_what_they_bought_against_what_we_got() -> Result<()> {
         ..Default::default()
     })?;
     assert!(
-        page.contains("是对方买入的 0.40%；设置 5%（独立），按可用余额比例\n"),
+        page.contains(
+            "是对方买入的 0.40%，另有 1 笔订单已发出、还没有结果；设置 5%（独立），按可用余额比例\n"
+        ),
         "{page}"
     );
     assert!(
@@ -1242,7 +1334,9 @@ fn the_share_check_sets_what_they_bought_against_what_we_got() -> Result<()> {
         ..Default::default()
     })?;
     assert!(
-        page.contains("是对方买入的 0.40%；设置 固定 3 U（单钱包固定）\n"),
+        page.contains(
+            "是对方买入的 0.40%，另有 1 笔订单已发出、还没有结果；设置 固定 3 U（单钱包固定）\n"
+        ),
         "{page}"
     );
     assert!(!page.contains("照"), "{page}");
@@ -1271,6 +1365,51 @@ fn the_share_check_sets_what_they_bought_against_what_we_got() -> Result<()> {
     assert!(
         page.contains(&format!("【跟单中】\n{name}：对方买 750 份")),
         "{page}"
+    );
+    Ok(())
+}
+
+/// An order without a result may still have bought. While it is open the line does not
+/// say that nothing was bought, which read as the result.
+#[test]
+fn the_share_check_does_not_call_an_open_order_a_miss() -> Result<()> {
+    let (c, cfg, w) = ledger()?;
+    let m = chain_market(&c, "9", 60_000)?;
+    let names = Names::new(&Graph::load(&c, &w)?);
+    let at = T - 100_000;
+    let f = chain_fill(&c, &m, 1, LEADER, (Side::Buy, U, true), ("40", "20"), at)?;
+    let id = decided(&c, &m, &[f], LEADER, "BUY", (false, "BUY"), at)?;
+    ours(&c, &m, 1, &id, "PENDING", ("0", "0"))?;
+    let page = shares_page(&c, &cfg, &w, "", T)?;
+    let open = "\n→ 我们还没有买上：1 笔订单已发出、还没有结果；设置 ";
+    assert!(page.contains(open), "{page}");
+    assert!(
+        page.contains("\n【合计】1 个跟单对象：对方买 40 份（20 U，1 笔）\n→ 我们还没有买上：1 笔订单已发出、还没有结果"),
+        "{page}"
+    );
+    assert!(!page.contains("我们没有买上"), "{page}");
+    let list = crate::follow::list(&c, &cfg, &w)?;
+    let day = (day_start(beijing_day(T)), T + 1);
+    let rows = shares::shares(&c, &cfg, &list, day.0, day.1)?;
+    assert_eq!(
+        shares::review_lines(&rows, &names),
+        [format!(
+            "{}：对方 40 份 → 我们 0 份（1 笔订单还没有结果）",
+            names.of(LEADER)
+        )]
+    );
+    // With its result the line says what became of it.
+    c.execute(
+        "UPDATE intents SET status='CANCELLED' WHERE hash='hash:9:1'",
+        [],
+    )?;
+    let page = shares_page(&c, &cfg, &w, "", T)?;
+    assert!(page.contains("\n→ 我们没有买上；设置 "), "{page}");
+    assert!(!page.contains("还没有结果"), "{page}");
+    let rows = shares::shares(&c, &cfg, &list, day.0, day.1)?;
+    assert_eq!(
+        shares::review_lines(&rows, &names),
+        [format!("{}：对方 40 份 → 我们 0 份", names.of(LEADER))]
     );
     Ok(())
 }
@@ -1347,7 +1486,7 @@ fn the_share_check_counts_only_what_the_ledger_bears_out() -> Result<()> {
     let rows = shares::shares(&c, &cfg, &list, day.0, day.1)?;
     let waits = ("已下单，还没有结果".to_owned(), a("8"), 1);
     assert!(rows[0].went.contains(&waits), "{:?}", rows[0].went);
-    assert_eq!(rows[0].orders, 1);
+    assert_eq!((rows[0].orders, rows[0].waiting), (1, 1));
     // An account that only sold, and one whose only buy came after a reconnect, are in
     // no list, followed or not: there is nothing to set against anything.
     let seller = "0xbb00000000000000000000000000000000000000";
@@ -1883,6 +2022,8 @@ fn missed_buys_appear_in_review_page_and_console_view() -> Result<()> {
         net_desired_qty: None,
         net_planned_delta: None,
         net_catchup_shares: ZERO,
+        net_catchup_lots: Vec::new(),
+        chase_refs: Vec::new(),
         net_clears_small_accum: false,
         global_ratio: None,
         wallet_ratio: None,

@@ -64,23 +64,28 @@ pub struct BuySignal {
     pub window_ms: i64,
     /// Wallets that agreed on the side, this one included.
     pub votes: usize,
+    /// Which those were, where more than one had to agree. Empty in notes of older versions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub voters: Vec<String>,
     /// Some of it was bought with resting orders.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub passive: bool,
 }
 impl BuySignal {
     /// Whether the entry rules in force would let this buy through. `leads`: we hold this side
-    /// with the wallet, so that nobody else has to agree.
-    fn passes(&self, risk: &Risk, cfg: &Config, leads: bool) -> bool {
+    /// with the wallet, so that nobody else has to agree. `agree`: how many of `voters` still
+    /// do, where they are known. A wallet that has left the side since counts no longer.
+    fn passes(&self, risk: &Risk, cfg: &Config, leads: bool, agree: Option<usize>) -> bool {
+        let votes = agree.map_or(self.votes, |still| still.min(self.votes));
         (!self.passive || risk.follow_maker_buys)
             && (risk.instant_follow
                 || (self.cash >= risk.effective_trigger(cfg)
                     && self.window_ms <= risk.effective_window_ms(cfg)))
-            && (leads || self.votes >= risk.effective_confirmations(cfg))
+            && (leads || votes >= risk.effective_confirmations(cfg))
     }
     /// Whether one note can stand for both buys.
     fn like(&self, other: &Self) -> bool {
-        self.votes == other.votes && self.passive == other.passive
+        self.votes == other.votes && self.passive == other.passive && self.voters == other.voters
     }
     /// Makes this the note for both buys. It says what holds for each of them.
     fn merge(&mut self, other: &Self) {
@@ -110,13 +115,28 @@ pub struct GapLot {
     /// None in lots of older versions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal: Option<BuySignal>,
+    /// The trader's orders whose parts this lot holds, see `noted_order`. Empty where they
+    /// are not all known: in lots of older versions, and once a buy of an unknown order has
+    /// been added to the lot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub orders: Vec<String>,
+}
+/// How many orders of the trader's a lot names. One with parts of more names none.
+const MOST_LOT_ORDERS: usize = 8;
+/// The trader's order a fill is a part of, as a missed buy notes it: none for a fill that
+/// stands for several orders or was made up by the engine.
+pub fn noted_order(hash: &str) -> Vec<String> {
+    match hash.is_empty() || hash.starts_with("burst:") || hash.starts_with("sync:") {
+        true => Vec::new(),
+        false => vec![hash.to_owned()],
+    }
 }
 impl GapLot {
     /// Whether this buy may still be made up for under the rules in force. Older versions noted
     /// a buy that an open order held up before they had asked the entry rules at all.
-    pub fn allowed(&self, risk: &Risk, cfg: &Config, leads: bool) -> bool {
+    pub fn allowed(&self, risk: &Risk, cfg: &Config, leads: bool, agree: Option<usize>) -> bool {
         match &self.signal {
-            Some(signal) => signal.passes(risk, cfg, leads),
+            Some(signal) => signal.passes(risk, cfg, leads, agree),
             None => !is_in_flight_gap_reason(&self.reason),
         }
     }
@@ -134,6 +154,19 @@ impl GapLot {
         let chase = risk.effective_chase_for_rule(cfg, signal.vwap, rule)?;
         Ok(self.max_price.min(signal.vwap.plus(chase)?))
     }
+}
+
+/// What an order takes of one missed buy. Kept with the order, so that its fill is booked
+/// against the buys it was made for and no others.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Refill {
+    /// `GapLot::source_fill_id` when the order was made.
+    pub id: String,
+    /// The lot's `created_ms` and `max_price`. Both stay as they are when a later buy is added
+    /// to the lot, which gives it the id of that buy.
+    pub created_ms: i64,
+    pub max_price: Amount,
+    pub shares: Amount,
 }
 
 /// Opt-in small-fill accumulator (`small_fill_accumulate`, default OFF) that collects consecutive
@@ -355,6 +388,23 @@ impl NetTrackState {
                 if let (Some(a), Some(b)) = (&mut existing.signal, &lot.signal) {
                     a.merge(b);
                 }
+                // Whose parts the lot holds is known while it is known of every buy in it.
+                if existing.orders.is_empty() || lot.orders.is_empty() {
+                    existing.orders.clear();
+                } else {
+                    for order in &lot.orders {
+                        if !existing
+                            .orders
+                            .iter()
+                            .any(|o| o.eq_ignore_ascii_case(order))
+                        {
+                            existing.orders.push(order.clone());
+                        }
+                    }
+                    if existing.orders.len() > MOST_LOT_ORDERS {
+                        existing.orders.clear();
+                    }
+                }
                 existing.remaining_shares = sum;
                 existing.source_fill_id = lot.source_fill_id;
                 existing.target_qty_at_miss =
@@ -410,6 +460,40 @@ impl NetTrackState {
             let take = lot.remaining_shares.min(used_shares);
             lot.remaining_shares = lot.remaining_shares.saturating_sub(take);
             used_shares = used_shares.saturating_sub(take);
+            consumed = consumed.plus(take)?;
+        }
+        self.pending_gaps
+            .retain(|lot| lot.round_id == round && lot.remaining_shares >= MIN_SHARES);
+        Ok(consumed)
+    }
+    /// Books `filled` shares against the missed buys an order was made for, in their order.
+    /// A lot that is gone by now, or smaller, takes what it still has: the rest is not moved
+    /// to another one, which the order was not for.
+    pub fn consume_refills(&mut self, taken: &[Refill], mut filled: Amount) -> Result<Amount> {
+        let round = self.round_id;
+        let mut consumed = ZERO;
+        for part in taken {
+            if filled == ZERO {
+                break;
+            }
+            let by_id = |g: &GapLot| g.round_id == round && g.source_fill_id == part.id;
+            // Buys held up within 5 seconds of each other share a lot under the id of the last.
+            let renamed = |g: &GapLot| {
+                g.round_id == round
+                    && is_in_flight_gap_reason(&g.reason)
+                    && g.created_ms == part.created_ms
+                    && g.max_price == part.max_price
+            };
+            let at = match self.pending_gaps.iter().position(by_id) {
+                Some(at) => Some(at),
+                None => self.pending_gaps.iter().position(renamed),
+            };
+            let Some(lot) = at.map(|at| &mut self.pending_gaps[at]) else {
+                continue;
+            };
+            let take = lot.remaining_shares.min(part.shares).min(filled);
+            lot.remaining_shares = lot.remaining_shares.saturating_sub(take);
+            filled = filled.saturating_sub(take);
             consumed = consumed.plus(take)?;
         }
         self.pending_gaps

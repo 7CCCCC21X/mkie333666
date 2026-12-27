@@ -665,6 +665,21 @@ impl EffectiveRatioInfo {
             "未设置".into()
         }
     }
+    /// What the ratio is a ratio of. A fixed amount follows none.
+    pub fn basis_cn(&self) -> &'static str {
+        match self.effective_ratio {
+            Some(_) => self.sizing_mode.cn(),
+            None => "固定金额，不按比例",
+        }
+    }
+    /// `display_cn` with what the ratio is a ratio of, where there is one. A sizing mode can
+    /// be set while a fixed amount is in force: it says nothing about that amount.
+    pub fn with_basis_cn(&self) -> String {
+        match self.effective_ratio {
+            Some(_) => format!("{}（{}）", self.display_cn(), self.sizing_mode.cn()),
+            None => self.display_cn(),
+        }
+    }
     pub fn json(&self) -> serde_json::Value {
         json!({
             "global_ratio": self.global_ratio,
@@ -3126,7 +3141,7 @@ pub fn preview_wallet_ratio_change(
         "old_ratio_cn": old_info.display_cn(),
         "new_ratio_cn": new_info.display_cn(),
         "sizing_mode": new_info.sizing_mode.as_str(),
-        "sizing_mode_cn": new_info.sizing_mode.cn(),
+        "sizing_mode_cn": new_info.basis_cn(),
         "global_ratio": risk.ratio,
         "max_order": eff_max_order,
         "max_market": eff_max_market,

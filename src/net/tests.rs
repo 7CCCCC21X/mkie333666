@@ -375,7 +375,11 @@ async fn a_balance_too_low_for_a_transfer_never_holds_the_confirmed_scan() -> Re
 }
 fn patience(refused: u64, replaced: u64) -> Patience {
     let [refused, replaced] = [refused, replaced].map(Duration::from_secs);
-    Patience { refused, replaced }
+    Patience {
+        refused,
+        replaced,
+        stalled: Duration::from_secs(60),
+    }
 }
 /// A node at block `tip` that serves headers of any age, state of the newest 128 blocks and
 /// logs of the newest `logs_kept`, as the public nodes do.
@@ -769,6 +773,7 @@ async fn left_out_the_second_time(between: Meanwhile) -> Result<bool> {
     let patience = Patience {
         refused: Duration::from_millis(300),
         replaced: Duration::from_secs(60),
+        stalled: Duration::from_secs(60),
     };
     // The round that goes through reads half the usual range, after one failure: to 1006.
     let (stopped, height) = settled(&net, &c, patience, 1_006).await?;
@@ -835,13 +840,18 @@ struct Forked {
 }
 impl Forked {
     async fn new() -> Result<Self> {
-        let (cfg, w) = settings()?;
         let tip = Arc::new(AtomicU64::new(1_003));
+        Self::with([tip.clone(), tip], settings()?.0).await
+    }
+    /// With a newest block for each node. `tip` is that of the first.
+    async fn with(tips: [Arc<AtomicU64>; 2], cfg: Config) -> Result<Self> {
+        let w = settings()?.1;
+        let tip = tips[0].clone();
         let forks = [Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0))];
         let base = now() - 1_003 * 450;
         let nodes = [
-            forked_node(tip.clone(), forks[0].clone(), base).await?,
-            forked_node(tip.clone(), forks[1].clone(), base).await?,
+            forked_node(tips[0].clone(), forks[0].clone(), base).await?,
+            forked_node(tips[1].clone(), forks[1].clone(), base).await?,
         ];
         let clients = ReadClients::local_nodes(
             nodes.iter().map(|n| n.url.clone()).collect(),
@@ -908,6 +918,94 @@ async fn a_node_on_other_blocks_neither_stops_the_bot_nor_holds_the_scan() -> Re
     assert_eq!((f.height()?, f.net.http.leader()), (1_017, 0));
     assert_eq!(f.flags()?, [false; 3]);
     Ok(())
+}
+
+/// Goes on with a scan until `seen` has something to tell, and tells it. It is asked every
+/// few milliseconds, so what it tells is of the moment the scan got there. No time is set
+/// for the scan to keep: a busy machine only makes this take longer.
+async fn until<T>(
+    scan: &mut (impl Future<Output = Result<()>> + Unpin),
+    mut seen: impl FnMut() -> Result<Option<T>>,
+) -> Result<T> {
+    let waits = async {
+        loop {
+            if let Some(told) = seen()? {
+                return anyhow::Ok(told);
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let waits = timeout(Duration::from_secs(20), waits);
+    tokio::select! {
+        over = scan => anyhow::bail!("the scan is over: {over:?}"),
+        told = waits => told.context("the scan did not get there")?,
+    }
+}
+
+/// A node can go on answering while it takes in no more blocks. The record used to stand
+/// still with it for as long as it was the node asked first, and nothing said so.
+#[tokio::test]
+async fn a_node_that_stands_still_is_left_for_one_that_goes_on() -> Result<()> {
+    let tips = [1_003, 1_003].map(|n| Arc::new(AtomicU64::new(n)));
+    let mut cfg = settings()?.0;
+    cfg.poll_ms = 40;
+    let f = Forked::with(tips.clone(), cfg).await?;
+    let stalled = |ms| Patience {
+        stalled: Duration::from_millis(ms),
+        ..patience(60, 60)
+    };
+    let health = || db::get::<bool>(&f.c, "health:BSC RPC");
+    let at = || anyhow::Ok((f.height()?, f.net.http.leader()));
+    // Whether the feed is healthy at the moment the record is at a block with a node.
+    let healthy_at = |block, node| {
+        move || {
+            anyhow::Ok(if at()? == (block, node) {
+                Some(health()?)
+            } else {
+                None
+            })
+        }
+    };
+    tips[1].store(1_020, SeqCst);
+    f.scan(stalled(60_000)).await;
+    assert_eq!(at()?, (1_000, 0), "not at once");
+    assert_eq!(health()?, Some(true));
+    // One scan from here on, as the program has one: it knows since when the record has
+    // stood. The other node is found, and that alone is nothing to tell of.
+    let scan = f.net.scan_loop(stalled(300));
+    tokio::pin!(scan);
+    assert_eq!(until(&mut scan, healthy_at(1_017, 1)).await?, Some(true));
+    // Now every node stands still. The record is not going on, and the feed says so.
+    until(&mut scan, || Ok((health()? == Some(false)).then_some(()))).await?;
+    assert_eq!(at()?, (1_017, 1));
+    let why = db::get::<String>(&f.c, "why:BSC RPC")?.unwrap();
+    assert!(why.contains("没有增长（区块 1020）"), "{why}");
+    // It goes on by itself once a node does, whichever it is.
+    tips[0].store(1_030, SeqCst);
+    assert_eq!(until(&mut scan, healthy_at(1_027, 0)).await?, Some(true));
+    assert_eq!(f.flags()?, [false; 3]);
+    Ok(())
+}
+
+/// The node asked first is left for one that is further, not for one that is as far. Its
+/// record may have stood still for another reason, and the nodes' answers come a block apart.
+#[test]
+fn a_node_is_not_left_for_one_that_is_only_as_far() {
+    use chain::furthest;
+    assert_eq!(furthest(&[(0, 1_020), (1, 1_020)], 0), Some((0, 1_020)));
+    assert_eq!(furthest(&[(0, 1_020), (1, 1_020)], 1), Some((1, 1_020)));
+    assert_eq!(
+        furthest(&[(0, 1_020), (1, 1_020), (2, 1_020)], 1),
+        Some((1, 1_020))
+    );
+    assert_eq!(furthest(&[(0, 1_003), (1, 1_020)], 0), Some((1, 1_020)));
+    assert_eq!(furthest(&[(0, 1_021), (1, 1_020)], 1), Some((0, 1_021)));
+    // The node asked first did not answer.
+    assert_eq!(
+        furthest(&[(1, 1_020), (2, 1_020)], 0).map(|x| x.1),
+        Some(1_020)
+    );
+    assert_eq!(furthest(&[], 0), None);
 }
 
 /// Only when no node has the last confirmed block, and that for a while, everything stops.

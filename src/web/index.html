@@ -253,7 +253,7 @@
             <div class="field-row">
               <label for="f-max-order">单笔上限</label>
               <span class="field"><input id="f-max-order" inputmode="decimal" spellcheck="false" aria-describedby="h-max-order"><span class="unit">U</span></span>
-              <span class="hint" id="h-max-order">单笔实盘下单金额硬上限（目标同一订单拆成多笔成交时，按来源订单哈希自动合并去重并受单笔/单场上限约束）</span>
+              <span class="hint" id="h-max-order">我们每一笔订单的下单本金硬上限，用 USDT 付的手续费在这之外另付。目标同一笔订单拆成多笔成交时：按目标实时净持仓比例跟单，对方每成交一段就跟一单，每单各自不超过这个数，合计受「单场累计上限」约束；其他跟单方式按来源订单去重，只跟一次</span>
             </div>
             <div class="field-row">
               <label for="f-max-balance-pct">单笔余额占比上限</label>
@@ -493,7 +493,7 @@
         <div id="v-bands" class="scroll"></div>
       </div>
       <div class="card flush">
-        <div class="card-head pad"><h2>跟单质量与盈亏归因（目标原始 vs 我方跟单）</h2><span id="v-quality-sub" class="muted small">金额单位 U，价格与滑点单位美分（¢），延迟单位 ms</span></div>
+        <div class="card-head pad"><h2>跟单质量与盈亏归因（目标原始 vs 我方跟单）</h2><span id="v-quality-sub" class="muted small">金额单位 U，价格与滑点单位美分（¢），延迟单位 ms · 统计最多晚 5 分钟</span></div>
         <div id="v-quality-wallets" class="scroll"></div>
         <div class="card-head pad"><h3>目标盈利但我方亏损诊断</h3><span id="v-div-sub" class="muted small"></span></div>
         <div id="v-quality-divs" class="scroll"></div>

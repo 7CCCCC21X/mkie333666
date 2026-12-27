@@ -3663,6 +3663,8 @@ mod tests {
             net_desired_qty: None,
             net_planned_delta: None,
             net_catchup_shares: ZERO,
+            net_catchup_lots: Vec::new(),
+            chase_refs: Vec::new(),
             net_clears_small_accum: false,
             global_ratio: None,
             wallet_ratio: None,

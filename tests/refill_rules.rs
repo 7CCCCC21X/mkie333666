@@ -8,7 +8,7 @@ use predict_cluster::{
     db,
     engine::{self, Decision, Engine, Observation},
     follow,
-    net_pos::{BuySignal, GapLot, NetTrackState},
+    net_pos::{BuySignal, GapLot, NetTrackState, Refill},
     orders::{self, Intent, Portfolio, Receipt, Status},
     protocol::{
         Book,
@@ -189,6 +189,30 @@ impl Room {
         };
         self.play(&f)
     }
+    /// The trader buys for `cash` U at 0.50, as one more part of their order `order`.
+    fn part(&mut self, who: usize, order: &str, cash: &str) -> Result<&'static str> {
+        self.n += 1;
+        let cash = a(cash);
+        let tx = keccak(format!("refill:{}", self.n));
+        let f = Fill {
+            id: format!("56:{tx}:{}", self.n),
+            hash: keccak(format!("their order {order}")),
+            tx,
+            block: 1000 + self.n,
+            index: self.n,
+            time: self.t,
+            market: self.m.id.clone(),
+            wallet: self.who[who].clone(),
+            taker: true,
+            side: Buy,
+            dir: U,
+            cash,
+            qty: cash.plus(cash)?,
+            fee: ZERO,
+            fee_in_cash: false,
+        };
+        self.play(&f)
+    }
     /// An order of ours goes out in this market and its result is not known yet.
     fn order_open(&mut self) -> Result<()> {
         self.order_open_in(None, None)
@@ -269,6 +293,29 @@ impl Room {
         let mut r = Risk::load(&self.c, &self.cfg)?;
         set(&mut r);
         db::write(&mut self.c, |c| db::put(c, "risk", &r))
+    }
+    /// The trader is only watched from now on.
+    fn unfollow(&mut self, who: usize) -> Result<()> {
+        let w = Watchlist::load("watchlist.json")?;
+        let item = follow::Item {
+            address: self.who[who].clone(),
+            follow: false,
+            name: String::new(),
+        };
+        let (cfg, t) = (&self.cfg, self.t);
+        db::write(&mut self.c, |c| {
+            follow::change(c, cfg, &w, &[item], follow::By::Web, t)
+        })?;
+        Ok(())
+    }
+    /// The trader has lost too often in a row and is not followed for a minute.
+    fn cools(&mut self, who: usize) -> Result<()> {
+        let (wallet, t) = (self.who[who].clone(), self.t);
+        db::write(&mut self.c, |c| {
+            let mut streaks = risk::StreakState::load(c, t)?;
+            streaks.wallet_cooldown.insert(wallet, t + 60_000);
+            streaks.save(c)
+        })
     }
     fn held(&self, who: usize) -> Result<Amount> {
         Ok(Portfolio::load(&self.c, &self.cfg, self.t)?
@@ -407,6 +454,69 @@ fn two_wallets_that_agree_during_the_order_are_enough() -> Result<()> {
         Ok(())
     })?;
     assert_eq!(bought, a("60"));
+    Ok(())
+}
+
+/// Two wallets have to agree, and they did when the buy came that an order of ours held up.
+/// A buy that comes in asks each wallet that agreed before whether it still does: followed,
+/// not cooling down, on this side and on no other. The refill asks the same, so that it buys
+/// nothing that a buy coming now would have to wait for.
+#[test]
+fn the_wallets_that_agreed_have_to_agree_still_for_the_refill() -> Result<()> {
+    type Then = fn(&mut Room) -> Result<()>;
+    let cases: [(&str, Then, &str); 6] = [
+        ("stays", |_| Ok(()), "60"),
+        (
+            "sells all",
+            |r| {
+                let all = Engine::target_qty(&r.c, &r.m.id, &r.who[1], U)?.unwrap();
+                r.fill(1, U, Sell, all.cost(a("0.5"))?, all)?;
+                Ok(())
+            },
+            "0",
+        ),
+        (
+            "sells a part",
+            |r| {
+                r.fill(1, U, Sell, a("100"), a("200"))?;
+                Ok(())
+            },
+            "60",
+        ),
+        (
+            "buys the other side as well",
+            |r| {
+                r.fill(1, D, Buy, a("300"), a("600"))?;
+                Ok(())
+            },
+            "0",
+        ),
+        ("is only watched", |r| r.unfollow(1), "0"),
+        ("cools down", |r| r.cools(1), "0"),
+    ];
+    for (name, then, bought) in cases {
+        let mut r = Room::known(|r| {
+            r.copy_mode = CopyMode::Quorum;
+            r.confirmations = Some(2);
+        })?;
+        let got = r.while_open(|r| {
+            assert_eq!(r.buys(1, "600")?, "等待同向确认");
+            assert_eq!(r.buys(0, "600")?, "冻结");
+            then(r)
+        })?;
+        assert_eq!(got, a(bought), "the other wallet {name}");
+        // A buy that comes in now is treated no differently.
+        let mut r = Room::known(|r| {
+            r.copy_mode = CopyMode::Quorum;
+            r.confirmations = Some(2);
+        })?;
+        assert_eq!(r.buys(1, "600")?, "等待同向确认");
+        r.later(500);
+        then(&mut r)?;
+        r.later(500);
+        let direct = r.buys(0, "600")?;
+        assert_eq!(direct == "BUY", bought != "0", "{name}: {direct}");
+    }
     Ok(())
 }
 
@@ -621,6 +731,7 @@ fn a_note_for_several_buys_lets_through_what_holds_for_each() -> Result<()> {
         cash: a("900"),
         window_ms: 3000,
         votes: 1,
+        voters: Vec::new(),
         passive: false,
     };
     let second = BuySignal {
@@ -642,11 +753,25 @@ fn a_note_for_several_buys_lets_through_what_holds_for_each() -> Result<()> {
         passive: true,
         ..first.clone()
     };
+    // As many wallets agreed with each, and not the same ones.
+    let two = agreed.clone();
+    let with = move |other: &str| BuySignal {
+        voters: vec!["0x1".into(), other.into()],
+        ..two.clone()
+    };
     let (first, second) = (Some(first), Some(second));
     for (one, other, notes) in [
         (&first, &second, vec![Some(both)]),
-        (&first, &Some(agreed), vec![]),
+        (&first, &Some(agreed.clone()), vec![]),
         (&first, &Some(passive), vec![]),
+        (&Some(with("0x2")), &Some(with("0x3")), vec![]),
+        (
+            &Some(with("0x2")),
+            &Some(with("0x2")),
+            vec![Some(with("0x2"))],
+        ),
+        // Of a version that did not note which wallets agreed.
+        (&Some(agreed), &Some(with("0x2")), vec![]),
         // Of an older version.
         (&first, &None, vec![]),
         (&None, &None, vec![None]),
@@ -663,6 +788,7 @@ fn a_note_for_several_buys_lets_through_what_holds_for_each() -> Result<()> {
                     reason: "同市场有在途订单".into(),
                     target_qty_at_miss: a("100"),
                     signal: signal.clone(),
+                    orders: Vec::new(),
                 });
             }
             assert_eq!(st.total_gap_shares()?, a("20"));
@@ -676,6 +802,57 @@ fn a_note_for_several_buys_lets_through_what_holds_for_each() -> Result<()> {
             assert_eq!(got, want);
         }
     }
+    Ok(())
+}
+
+/// The wallets that agreed with a buy are counted again before it is made up for. As many as
+/// still do count, and never more than did. A note of an older version does not say which
+/// they were: it counts as it always has.
+#[test]
+fn a_missed_buy_counts_the_wallets_that_still_agree() -> Result<()> {
+    let cfg = Config::load("config.json")?;
+    let mut risk = Risk::of(&cfg);
+    risk.copy_mode = CopyMode::Quorum;
+    risk.confirmations = Some(2);
+    risk.instant_follow = true;
+    assert_eq!(risk.effective_confirmations(&cfg), 2);
+    let lot = |votes: usize, voters: &[&str]| GapLot {
+        source_fill_id: "a".into(),
+        created_ms: 1_000,
+        max_price: a("0.51"),
+        remaining_shares: a("10"),
+        round_id: 1,
+        reason: "同市场有在途订单".into(),
+        target_qty_at_miss: a("100"),
+        signal: Some(BuySignal {
+            vwap: a("0.5"),
+            cash: a("600"),
+            votes,
+            voters: voters.iter().map(|v| v.to_string()).collect(),
+            ..Default::default()
+        }),
+        orders: Vec::new(),
+    };
+    let two = lot(2, &["0x1", "0x2"]);
+    for (still, allowed) in [(Some(2), true), (Some(1), false), (Some(0), false)] {
+        assert_eq!(two.allowed(&risk, &cfg, false, still), allowed, "{still:?}");
+        // We hold the side with the wallet: nobody else has to agree.
+        assert!(two.allowed(&risk, &cfg, true, still));
+    }
+    // Three are needed now. Two agreed then, however many would be counted today.
+    risk.confirmations = Some(3);
+    assert!(!two.allowed(&risk, &cfg, false, Some(3)));
+    risk.confirmations = Some(2);
+    // Not known which: the number noted is all there is.
+    assert!(lot(2, &[]).allowed(&risk, &cfg, false, None));
+    assert!(!lot(1, &[]).allowed(&risk, &cfg, false, None));
+    // And it is read as it was written, with or without the names.
+    let old = r#"{"vwap":"0.5","cash":"600","window_ms":0,"votes":2}"#;
+    let read: BuySignal = serde_json::from_str(old)?;
+    assert!(read.voters.is_empty() && read.votes == 2);
+    assert_eq!(serde_json::to_string(&read)?, old);
+    let named = serde_json::to_value(two.signal.as_ref().unwrap())?;
+    assert_eq!(named["voters"], serde_json::json!(["0x1", "0x2"]));
     Ok(())
 }
 
@@ -706,6 +883,7 @@ fn a_buy_that_waits_for_its_price_keeps_its_signal() -> Result<()> {
         cash: a("600"),
         window_ms: 3000,
         votes: 1,
+        voters: Vec::new(),
         passive: false,
     };
     for waits in [false, true] {
@@ -773,6 +951,7 @@ fn an_order_that_is_made_once_more_keeps_its_signal() -> Result<()> {
         cash: a("600"),
         window_ms: 3000,
         votes: 1,
+        voters: Vec::new(),
         passive: false,
     };
     let q = orders::quote(&r.m, &r.book(), U, Buy, a("30"), a("0.51"))?;
@@ -992,6 +1171,50 @@ fn a_missed_buy_is_not_taken_along_above_the_smaller_chase() -> Result<()> {
     Ok(())
 }
 
+/// A buy that is made up for may cost what it was seen at plus the chase, so the order notes
+/// that price next to its own: the check before an order is sent asks every price it notes
+/// again, with the chase in force then.
+#[test]
+fn an_order_notes_the_price_of_each_buy_it_makes_up_for() -> Result<()> {
+    // Made up for on its own, once the order that held it up is over.
+    let mut r = Room::known(|_| {})?;
+    r.order_open()?;
+    assert_eq!(r.buys(0, "600")?, "冻结");
+    r.later(1_000);
+    r.order_over()?;
+    r.refill()?;
+    assert_eq!(r.held(0)?, a("60"));
+    assert_eq!(r.last_order()?.chase_refs, [a("0.5")]);
+    // Taken along by the next buy, which is at 0.51 itself.
+    let mut r = Room::known(|r| {
+        r.catchup_enabled = true;
+        r.instant_follow = true;
+    })?;
+    r.order_open()?;
+    assert_eq!(r.buys(0, "600")?, "冻结");
+    r.order_over()?;
+    r.later(500);
+    r.ask = "0.51";
+    assert_eq!(r.fill(0, U, Buy, a("204"), a("400"))?, "BUY");
+    assert_eq!(r.held(0)?, a("80"));
+    let order = r.last_order()?;
+    assert_eq!(order.chase_refs, [a("0.51"), a("0.5")]);
+    assert_eq!(order.limit, a("0.51"), "0.50 + 0.01, not 0.51 + 0.01");
+    // Two buys at one price are one price to ask.
+    let mut r = Room::known(|r| r.instant_follow = true)?;
+    r.order_open()?;
+    assert_eq!(r.buys(0, "600")?, "冻结");
+    r.later(8_000);
+    assert_eq!(r.buys(0, "200")?, "冻结");
+    assert_eq!(r.missed(0)?.len(), 2);
+    r.later(1_000);
+    r.order_over()?;
+    r.refill()?;
+    assert_eq!(r.held(0)?, a("80"));
+    assert_eq!(r.last_order()?.chase_refs, [a("0.5")]);
+    Ok(())
+}
+
 #[test]
 fn passive_and_active_buys_are_noted_apart() -> Result<()> {
     for (change, held) in [(false, "90"), (true, "60")] {
@@ -1013,6 +1236,331 @@ fn passive_and_active_buys_are_noted_apart() -> Result<()> {
         r.order_over()?;
         r.refill()?;
         assert_eq!(r.held(0)?, a(held));
+    }
+    Ok(())
+}
+
+/// A buy held up for longer than 15 seconds is not made up for, and what is made up for is
+/// booked against the buy it was for. Before, it was booked against the oldest one still on
+/// record, the one too old, and the next buy then took the other along a second time.
+#[test]
+fn a_buy_made_up_for_is_struck_off_and_not_the_one_too_old() -> Result<()> {
+    let mut r = Room::known(|_| {})?;
+    r.order_open()?;
+    assert_eq!(r.buys(0, "600")?, "冻结");
+    r.later(6_000);
+    assert_eq!(r.buys(0, "600")?, "冻结");
+    r.later(10_000);
+    // 16 seconds after the first and 10 after the second.
+    r.order_over()?;
+    r.refill()?;
+    assert_eq!(r.held(0)?, a("60"));
+    r.later(1_000);
+    assert_eq!(r.buys(0, "600")?, "BUY");
+    // Its own 60 shares and no more: the first buy is 17 seconds old.
+    assert_eq!(r.held(0)?, a("120"), "{:?}", r.missed(0)?);
+    Ok(())
+}
+
+/// A fill is booked against the missed buys the order names, each for no more than the order
+/// took of it. What is left over is not moved to a buy the order was not for.
+#[test]
+fn a_fill_is_booked_against_the_buys_the_order_names() -> Result<()> {
+    const HELD_UP: &str = "同市场有在途订单";
+    let lot = |id: &str, at: i64, shares: &str, reason: &str| GapLot {
+        source_fill_id: id.into(),
+        created_ms: at,
+        max_price: a("0.51"),
+        remaining_shares: a(shares),
+        round_id: 1,
+        reason: reason.into(),
+        target_qty_at_miss: ZERO,
+        signal: None,
+        orders: Vec::new(),
+    };
+    let part = |id: &str, at: i64, shares: &str| Refill {
+        id: id.into(),
+        created_ms: at,
+        max_price: a("0.51"),
+        shares: a(shares),
+    };
+    let state = |lots: Vec<GapLot>| {
+        let mut st = NetTrackState::new("1", "0xw", U, 0);
+        st.pending_gaps = lots;
+        st
+    };
+    let left = |st: &NetTrackState| -> Vec<(String, Amount)> {
+        let each = |g: &GapLot| (g.source_fill_id.clone(), g.remaining_shares);
+        st.pending_gaps.iter().map(each).collect()
+    };
+    let lots = || {
+        vec![
+            lot("old", 1_000, "60", HELD_UP),
+            lot("new", 7_000, "60", HELD_UP),
+            lot("book", 8_000, "40", "盘口深度不足"),
+        ]
+    };
+    let all = |old: &str, new: &str, book: &str| -> Vec<(String, Amount)> {
+        [("old", old), ("new", new), ("book", book)]
+            .into_iter()
+            .filter(|x| x.1 != "0")
+            .map(|(id, shares)| (id.to_owned(), a(shares)))
+            .collect()
+    };
+    // The newer one, although an older one is on record.
+    let mut st = state(lots());
+    assert_eq!(
+        st.consume_refills(&[part("new", 7_000, "60")], a("60"))?,
+        a("60")
+    );
+    assert_eq!(left(&st), all("60", "0", "40"));
+    // In the order's own sequence: a fill that is short leaves the rest of the last on record.
+    let mut st = state(lots());
+    let both = [part("new", 7_000, "60"), part("book", 8_000, "40")];
+    assert_eq!(st.consume_refills(&both, a("70"))?, a("70"));
+    assert_eq!(left(&st), all("60", "0", "30"));
+    // No more of a buy than the order took of it, however much was filled.
+    let mut st = state(lots());
+    assert_eq!(
+        st.consume_refills(&[part("new", 7_000, "25")], a("90"))?,
+        a("25")
+    );
+    assert_eq!(left(&st), all("60", "35", "40"));
+    // A buy that is no longer on record: nothing is taken from the others instead.
+    let mut st = state(lots());
+    assert_eq!(
+        st.consume_refills(&[part("gone", 3_000, "50")], a("50"))?,
+        ZERO
+    );
+    assert_eq!(left(&st), all("60", "60", "40"));
+    // Nor from one of another round.
+    let mut st = state(lots());
+    st.round_id = 2;
+    assert_eq!(
+        st.consume_refills(&[part("new", 7_000, "60")], a("60"))?,
+        ZERO
+    );
+    assert!(st.pending_gaps.is_empty());
+    // A later buy held up within 5 seconds joins the lot and gives it its own id. The lot is
+    // still known by when it began and by its price.
+    let mut st = state(lots());
+    st.push_gap(lot("later", 9_000, "30", HELD_UP));
+    assert_eq!(left(&st)[1], ("later".to_owned(), a("90")));
+    assert_eq!(
+        st.consume_refills(&[part("new", 7_000, "60")], a("60"))?,
+        a("60")
+    );
+    assert_eq!(left(&st)[1], ("later".to_owned(), a("30")));
+    assert_eq!(left(&st)[0], ("old".to_owned(), a("60")));
+    // Only lots of held-up buys are ever joined, so no other is taken for a renamed one.
+    let mut st = state(vec![lot("book", 7_000, "40", "盘口深度不足")]);
+    assert_eq!(
+        st.consume_refills(&[part("new", 7_000, "60")], a("60"))?,
+        ZERO
+    );
+    assert_eq!(left(&st), vec![("book".to_owned(), a("40"))]);
+    // Another price or another time is another lot.
+    let mut st = state(vec![lot("other", 7_001, "40", HELD_UP)]);
+    assert_eq!(
+        st.consume_refills(&[part("new", 7_000, "60")], a("60"))?,
+        ZERO
+    );
+    let mut cheaper = lot("other", 7_000, "40", HELD_UP);
+    cheaper.max_price = a("0.5");
+    let mut st = state(vec![cheaper]);
+    assert_eq!(
+        st.consume_refills(&[part("new", 7_000, "60")], a("60"))?,
+        ZERO
+    );
+    assert_eq!(left(&st), vec![("other".to_owned(), a("40"))]);
+    Ok(())
+}
+
+/// Every buy of the trader is followed, and one add is allowed on top of the first.
+fn one_add(r: &mut Risk) {
+    r.instant_follow = true;
+    r.max_adds = 1;
+}
+
+/// Parts of one order of the trader are one buy to follow, however they come in. A part that
+/// came while an order of ours was open is made up for without taking one of the adds allowed.
+#[test]
+fn a_part_made_up_for_takes_no_add_of_its_own() -> Result<()> {
+    // Nothing open in between: the second part belongs to the first buy, the next order adds.
+    let mut r = Room::new(one_add)?;
+    assert_eq!(r.part(0, "one", "600")?, "BUY");
+    r.later(1000);
+    assert_eq!(r.part(0, "one", "600")?, "BUY");
+    r.later(1000);
+    assert_eq!(r.part(0, "two", "600")?, "BUY");
+    assert_eq!(r.held(0)?, a("180"));
+    r.later(1000);
+    assert_ne!(r.part(0, "three", "600")?, "BUY");
+    assert_eq!(r.held(0)?, a("180"));
+
+    // An order of ours is open when the second part comes.
+    let mut r = Room::new(one_add)?;
+    assert_eq!(r.part(0, "one", "600")?, "BUY");
+    r.later(1000);
+    let made_up = r.while_open(|r| {
+        assert_ne!(r.part(0, "one", "600")?, "BUY");
+        Ok(())
+    })?;
+    assert_eq!(made_up, a("60"));
+    assert!(r.last_order()?.same_order_partial);
+    r.later(1000);
+    assert_eq!(r.part(0, "two", "600")?, "BUY", "the add that is allowed");
+    assert_eq!(r.held(0)?, a("180"));
+    r.later(1000);
+    assert_ne!(r.part(0, "three", "600")?, "BUY");
+    assert_eq!(r.held(0)?, a("180"));
+    Ok(())
+}
+
+/// The order that adds comes in parts as well. Making up for its parts is the one add, and
+/// what comes of that order afterwards belongs to it.
+#[test]
+fn making_up_for_a_new_order_is_its_add() -> Result<()> {
+    // Alone, and along with a part of the order that was bought with.
+    for with_old in [false, true] {
+        let mut r = Room::new(one_add)?;
+        assert_eq!(r.part(0, "one", "600")?, "BUY");
+        r.later(1000);
+        let made_up = r.while_open(|r| {
+            let first = if with_old { "one" } else { "two" };
+            assert_ne!(r.part(0, first, "600")?, "BUY");
+            r.later(100);
+            assert_ne!(r.part(0, "two", "600")?, "BUY");
+            Ok(())
+        })?;
+        assert_eq!(made_up, a("120"), "{with_old}");
+        assert!(!r.last_order()?.same_order_partial);
+        r.later(1000);
+        assert_eq!(r.part(0, "two", "600")?, "BUY", "a part of the add");
+        assert_eq!(r.held(0)?, a("240"));
+        r.later(1000);
+        assert_ne!(r.part(0, "three", "600")?, "BUY");
+        assert_eq!(r.held(0)?, a("240"));
+    }
+    Ok(())
+}
+
+/// The number of adds holds for what is made up for. With the add used up, a part of a new
+/// order is not made up for, and no part of two new orders counts as bought with afterwards.
+#[test]
+fn an_add_that_is_used_up_is_not_made_up_for() -> Result<()> {
+    let mut r = Room::new(one_add)?;
+    assert_eq!(r.part(0, "one", "600")?, "BUY");
+    r.later(1000);
+    assert_eq!(r.part(0, "two", "600")?, "BUY");
+    r.later(1000);
+    let made_up = r.while_open(|r| {
+        assert_ne!(r.part(0, "three", "600")?, "BUY");
+        Ok(())
+    })?;
+    assert_eq!(made_up, ZERO);
+    assert_eq!(r.held(0)?, a("120"));
+
+    // Two new orders at once take the one add together, as before. Neither is an order that
+    // was bought with: their later parts would each be an add again.
+    let mut r = Room::new(one_add)?;
+    assert_eq!(r.part(0, "one", "600")?, "BUY");
+    r.later(1000);
+    let made_up = r.while_open(|r| {
+        assert_ne!(r.part(0, "two", "600")?, "BUY");
+        r.later(100);
+        assert_ne!(r.part(0, "three", "600")?, "BUY");
+        Ok(())
+    })?;
+    assert_eq!(made_up, a("120"));
+    for order in ["two", "three", "four"] {
+        r.later(1000);
+        assert_ne!(r.part(0, order, "600")?, "BUY", "{order}");
+    }
+    assert_eq!(r.held(0)?, a("180"));
+
+    // A buy of which the order is not known is an add of its own, as before: noted alone, or
+    // next to a part of the order that was bought with.
+    for alone in [true, false] {
+        let mut r = Room::new(one_add)?;
+        assert_eq!(r.part(0, "one", "600")?, "BUY");
+        r.later(1000);
+        r.order_open()?;
+        r.later(500);
+        assert_ne!(r.part(0, "one", "600")?, "BUY");
+        let (id, who) = (r.m.id.clone(), r.who[0].clone());
+        db::write(&mut r.c, |c| {
+            let mut st = NetTrackState::load(c, &id, &who, U)?.expect("a note");
+            assert_eq!(st.pending_gaps.len(), 1);
+            assert_eq!(st.pending_gaps[0].orders.len(), 1);
+            if alone {
+                st.pending_gaps[0].orders.clear();
+            } else {
+                // At another price, so that it stays a note of its own.
+                let mut other = st.pending_gaps[0].clone();
+                other.source_fill_id = "56:another:1".into();
+                other.max_price = other.max_price.minus(a("0.001"))?;
+                other.orders.clear();
+                st.pending_gaps.push(other);
+            }
+            st.save(c)
+        })?;
+        r.later(500);
+        r.order_over()?;
+        assert!(r.refill()?.is_some(), "{alone}");
+        assert!(!r.last_order()?.same_order_partial, "{alone}");
+        r.later(1000);
+        assert_ne!(r.part(0, "two", "600")?, "BUY", "the add is used up");
+    }
+    Ok(())
+}
+
+/// Buys held up within 5 seconds share a note. It names the orders of all of them, or none
+/// once one of them is not known.
+#[test]
+fn a_shared_note_names_the_orders_of_all_its_buys() -> Result<()> {
+    let lot = |id: &str, at: i64, orders: &[&str]| GapLot {
+        source_fill_id: id.into(),
+        created_ms: at,
+        max_price: a("0.51"),
+        remaining_shares: a("10"),
+        round_id: 0,
+        reason: "有未完成订单".into(),
+        target_qty_at_miss: a("100"),
+        signal: None,
+        orders: orders.iter().map(|o| (*o).to_owned()).collect(),
+    };
+    let mut st = NetTrackState::new("1", "0xabc", U, 0);
+    st.push_gap(lot("a", 1000, &["0xA1"]));
+    st.push_gap(lot("b", 2000, &["0xa1"]));
+    st.push_gap(lot("c", 3000, &["0xB2"]));
+    assert_eq!(st.pending_gaps.len(), 1);
+    assert_eq!(st.pending_gaps[0].orders, ["0xA1", "0xB2"]);
+    assert_eq!(st.pending_gaps[0].remaining_shares, a("30"));
+    // One of an unknown order: nothing is known of the note any more, whatever comes after.
+    st.push_gap(lot("d", 4000, &[]));
+    st.push_gap(lot("e", 5000, &["0xC3"]));
+    assert_eq!(st.pending_gaps.len(), 1);
+    assert!(st.pending_gaps[0].orders.is_empty());
+    // More than a note names: none.
+    let mut st = NetTrackState::new("1", "0xabc", U, 0);
+    for n in 0..9 {
+        st.push_gap(lot(&format!("f{n}"), 1000 + n, &[&format!("0x{n}")]));
+        assert_eq!(
+            st.pending_gaps[0].orders.len(),
+            if n < 8 { n as usize + 1 } else { 0 }
+        );
+    }
+    // A note of an older version reads as one of unknown orders, and is written back as it was.
+    let old = r#"{"source_fill_id":"x","created_ms":1,"max_price":"0.51","remaining_shares":"10","round_id":0,"reason":"有未完成订单","target_qty_at_miss":"100"}"#;
+    let read: GapLot = serde_json::from_str(old)?;
+    assert!(read.orders.is_empty());
+    assert_eq!(serde_json::to_string(&read)?, old);
+    // A fill that stands for several orders, or that the engine made up, names none.
+    use predict_cluster::net_pos::noted_order;
+    assert_eq!(noted_order("0xA1"), ["0xA1"]);
+    for none in ["", "burst:56:0x1:2", "sync:56:0x1:2"] {
+        assert!(noted_order(none).is_empty(), "{none}");
     }
     Ok(())
 }

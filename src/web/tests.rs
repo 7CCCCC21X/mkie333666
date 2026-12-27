@@ -1608,6 +1608,38 @@ async fn the_cluster_page_adds_and_removes_funding_wallets() -> Result<()> {
     assert_eq!(a.status, 409, "{}", a.body);
     assert_eq!(funders()?.len(), 1);
 
+    // A check says whether what the wallet leads to is followed without asking. Once that
+    // has been switched elsewhere, what the check said is wrong and it is not saved.
+    assert_eq!(plan.body["follow_auto"], json!(false));
+    {
+        // The switch can be set once the bot has stored whom it follows.
+        let cfg = Config::load("config.json")?;
+        let mut c = db::open(&s.path)?;
+        db::write(&mut c, |c| {
+            follow::adopt(c, &cfg, &w, &follow::configured(&cfg, &w, false), now())?;
+            Ok(())
+        })?;
+    }
+    let ask = json!({"items": [{"address": other}], "check": true});
+    for (seen, now_on) in [(false, true), (true, false)] {
+        let plan = s.post_json("/api/funders", &ask).await?;
+        assert_eq!(plan.body["follow_auto"], json!(seen), "{}", plan.body);
+        let a = s
+            .post_json("/api/follow-auto", &json!({"on": now_on}))
+            .await?;
+        assert_eq!(a.status, 200, "{}", a.body);
+        let stale = json!({"items": [{"address": other}], "revision": plan.body["revision"]});
+        let a = s.post_json("/api/funders", &stale).await?;
+        assert_eq!(
+            (a.status, a.body["error"].as_str()),
+            (
+                409,
+                Some("自动跟单的开关刚被改过，核对时说的已经不对，请重新发送")
+            )
+        );
+        assert_eq!(funders()?.len(), 1);
+    }
+
     // Gas it hands out shows among the addresses under review as an amount of BNB. A
     // wallet that links nothing any more shows as such.
     let cfg = Config::load("config.json")?;
@@ -1650,6 +1682,11 @@ async fn the_cluster_page_adds_and_removes_funding_wallets() -> Result<()> {
     assert_eq!(plan.body["lines"], json!(["移除：金主（0x00000000…）"]));
     assert_eq!(plan.body["count"], json!(0));
     assert_eq!(funders()?.len(), 1);
+    // Taking one off the list says nothing of the switch, and is saved whatever that is.
+    let a = s
+        .post_json("/api/follow-auto", &json!({"on": true}))
+        .await?;
+    assert_eq!(a.status, 200, "{}", a.body);
     let a = s
         .post_json(
             "/api/funders",
@@ -2766,6 +2803,8 @@ async fn web_api_roundtrips_addons_requote_shrink_40pct_and_missed_by_market() -
         net_desired_qty: None,
         net_planned_delta: None,
         net_catchup_shares: crate::units::ZERO,
+        net_catchup_lots: Vec::new(),
+        chase_refs: Vec::new(),
         net_clears_small_accum: false,
         global_ratio: None,
         wallet_ratio: None,

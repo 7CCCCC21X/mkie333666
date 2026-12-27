@@ -855,6 +855,7 @@ fn a07_b08_takeover_snapshot_binding_revocation_and_delete_rules_revision() -> R
             reason: "miss".into(),
             target_qty_at_miss: a("1000"),
             signal: None,
+            orders: Vec::new(),
         });
         st.save(tx)?;
         Ok(())
@@ -1173,6 +1174,7 @@ fn a08_a09_a10_b02_b03_b04_b10_b13_engine_and_orders_safety() -> Result<()> {
                 reason: "miss".into(),
                 target_qty_at_miss: a("200"),
                 signal: None,
+                orders: Vec::new(),
             });
             st.save(tx)?;
             db::control(tx, Control::Pause)?;
@@ -1556,6 +1558,7 @@ fn b05_b11_b12_c02_c04_unified_tracking_study_unredeemed_and_pagination() -> Res
                         reason: "old miss".into(),
                         target_qty_at_miss: a("1000"),
                         signal: None,
+                        orders: Vec::new(),
                     });
                 } else {
                     st.push_gap(GapLot {
@@ -1567,6 +1570,7 @@ fn b05_b11_b12_c02_c04_unified_tracking_study_unredeemed_and_pagination() -> Res
                         reason: "recent miss".into(),
                         target_qty_at_miss: a("1000"),
                         signal: None,
+                        orders: Vec::new(),
                     });
                 }
                 st.save(tx)?;
@@ -2547,6 +2551,7 @@ fn in_flight_gap_coalescing_and_post_confirm_auto_sync_reproducing_5448742() -> 
         reason: "同市场有在途订单".into(),
         target_qty_at_miss: a("4200"),
         signal: None,
+        orders: Vec::new(),
     });
     db::write(&mut c, |tx| {
         st_sell.save(tx)?;

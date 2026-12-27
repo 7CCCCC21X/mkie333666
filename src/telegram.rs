@@ -797,7 +797,7 @@ fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
         Some("/pnl") => Ask::Pnl,
         Some("/risk") => Ask::RiskView,
         Some("/latency") => Ask::Latency,
-        Some("/start" | "/menu") => Ask::Menu,
+        Some("/start" | "/menu" | "/help") => Ask::Menu,
         Some("/pause" | "/stop_open") => Ask::Now(Act::Pause),
         Some("/emergency") => Ask::Now(Act::Emergency),
         Some(name) => Ask::Page(Page::ALL.into_iter().find(|p| p.command() == name)?),
@@ -1463,11 +1463,10 @@ fn wallet_ratios_page(c: &Connection, cfg: &Config, w: &Watchlist, time: i64) ->
     let indep_cnt = rows.iter().filter(|r| r.0).count();
     let mut out = format!(
         "【单钱包跟单比例列表】\n\
-         全局默认：{}（{}）\n\
+         全局默认：{}\n\
          全局硬上限：单笔 {} U · 单场 {} U · 日风险 {} U\n\
          展示 {} 个钱包（其中独立比例 {} 个，跟单中 {} 个）\n",
-        global_info.display_cn(),
-        global_info.sizing_mode.cn(),
+        global_info.with_basis_cn(),
         short(risk.max_order),
         short(risk.max_market),
         short(risk.loss),
@@ -1514,9 +1513,8 @@ fn wallet_ratios_page(c: &Connection, cfg: &Config, w: &Watchlist, time: i64) ->
                 .map(|s| format!(" · 其余独立规则：{s}"))
                 .unwrap_or_default();
             out.push_str(&format!(
-                "• {who}\n  └ {role} · 生效：{}（{}）{cost_part}{extra_rule}\n",
-                info.display_cn(),
-                info.sizing_mode.cn(),
+                "• {who}\n  └ {role} · 生效：{}{cost_part}{extra_rule}\n",
+                info.with_basis_cn(),
             ));
         }
     }
@@ -1573,12 +1571,11 @@ fn wallet_ratio_detail_page(
         "【单钱包跟单比例详情】\n\
          钱包：{who}\n\
          状态：{}\n\
-         当前生效：{}（{}）\n\
+         当前生效：{}\n\
          全局默认：{}\n\
          生效上限：单笔 {} U · 单场 {} U · 最高买价 {}",
         if followed { "跟单中" } else { "仅观察" },
-        info.display_cn(),
-        info.sizing_mode.cn(),
+        info.with_basis_cn(),
         global_info.display_cn(),
         short(eff_max_order),
         short(eff_max_market),
@@ -2616,6 +2613,15 @@ fn checked(
         }
         Mode::Unfund => "。因它而在复核的地址会一并移除。",
     });
+    if mode == Mode::Fund {
+        // What is found through the wallet is followed without asking where that is switched
+        // on. The save is held to the switch as it is told here.
+        reply.push_str(if follow::auto(c)? {
+            "\n自动跟单开着：这样发现的新号核实后会自动加入跟单，因 Gas 关联的先按单笔 5 U。"
+        } else {
+            "\n自动跟单关着：这样发现的新号只提醒，不会自己跟单。"
+        });
+    }
     reply.push_str(&format!(
         "\n60 秒内点“{} #{code}”保存，点“取消”放弃。",
         mode.confirm_button()
@@ -4652,6 +4658,10 @@ mod tests {
         // A repeat delivery runs nothing twice, and nothing is left waiting.
         assert!(tap(&bot, &mut c, 18, 7, "确认紧急停止")?.is_none());
         assert!(db::get::<(String, i64)>(&c, waiting)?.is_none());
+        // `/help` used to get no answer at all.
+        let (reply, keys) = tap(&bot, &mut c, 19, 7, "/help")?.unwrap();
+        assert!(reply.contains("按钮在输入框下方"), "{reply}");
+        assert_eq!(keys, main);
         assert_eq!(
             c.query_row("SELECT count(*) FROM delivery WHERE chat!=42", [], |r| r
                 .get::<_, i64>(0))?,
@@ -5324,6 +5334,41 @@ mod tests {
             told.ends_with("资金钱包只能在和机器人的私信里修改，请私信机器人。"),
             "{told}"
         );
+        assert!(crate::monitor::funders(&c)?.is_empty());
+        Ok(())
+    }
+
+    /// The check of a funding wallet says whether what it leads to is followed without
+    /// asking. A button of a check made before that was switched saves nothing.
+    #[test]
+    fn a_funding_wallet_checked_before_automatic_following_changed_is_not_saved() -> Result<()> {
+        let mut c = db::memory()?;
+        let (bot, _, _) = follow_bot(&c)?;
+        let new = "0x00000000000000000000000000000000000000Fd";
+        let lower = new.to_ascii_lowercase();
+        let asks = "\n自动跟单关着：这样发现的新号只提醒，不会自己跟单。\n60 秒内点";
+        let follows = "\n自动跟单开着：这样发现的新号核实后会自动加入跟单，因 Gas 关联的先按单笔 5 U。\n60 秒内点";
+        let stale = "没有保存：自动跟单的开关刚被改过，核对时说的已经不对，请重新发送";
+        for (id, on, told) in [(1, true, asks), (3, false, follows)] {
+            let (reply, keys) = dm(&bot, &mut c, id, 7, &format!("/fund {new} 金主"))?.unwrap();
+            assert!(reply.contains(told), "{reply}");
+            follow::set_auto(&c, on, now())?;
+            let (reply, _) = dm(&bot, &mut c, id + 1, 7, &keys[0])?.unwrap();
+            assert!(reply.ends_with(stale), "{reply}");
+            assert!(crate::monitor::funders(&c)?.is_empty());
+        }
+        // Checked with the switch as it is, it is saved.
+        let (reply, keys) = dm(&bot, &mut c, 5, 7, &format!("/fund {new} 金主"))?.unwrap();
+        assert!(reply.contains(asks), "{reply}");
+        let (reply, _) = dm(&bot, &mut c, 6, 7, &keys[0])?.unwrap();
+        assert!(reply.contains("已保存。现在盯 1 个"), "{reply}");
+        assert!(crate::monitor::funders(&c)?.contains_key(&lower));
+        // Taking one off the list says nothing of the switch, and is saved whatever that is.
+        let (reply, keys) = dm(&bot, &mut c, 7, 7, &format!("/unfund {new}"))?.unwrap();
+        assert!(!reply.contains("自动跟单"), "{reply}");
+        follow::set_auto(&c, true, now())?;
+        let (reply, _) = dm(&bot, &mut c, 8, 7, &keys[0])?.unwrap();
+        assert!(reply.contains("已保存。现在盯 0 个"), "{reply}");
         assert!(crate::monitor::funders(&c)?.is_empty());
         Ok(())
     }
@@ -6993,6 +7038,7 @@ mod tests {
             reason: "盘口高于限价".into(),
             target_qty_at_miss: "1000".parse()?,
             signal: None,
+            orders: Vec::new(),
         });
         st_gap.save(&c)?;
         let (gp_txt, _) = dm(&bot, &mut c, 9, 7, "/gaps")?.unwrap();
@@ -7268,6 +7314,88 @@ mod tests {
             "{detail_txt}"
         );
 
+        Ok(())
+    }
+
+    /// A fixed amount follows no ratio. What a ratio would be a ratio of is not named with it,
+    /// in the list, for the wallet alone, or where a change of it is asked to be confirmed.
+    #[test]
+    fn a_fixed_amount_is_shown_without_what_a_ratio_is_of() -> Result<()> {
+        let mut c = db::memory()?;
+        let cfg = Config::load("config.json")?;
+        let fixed = "0x1111111111111111111111111111111111111111".to_owned();
+        let follows = "0x2222222222222222222222222222222222222222".to_owned();
+        let mut w = Watchlist::load("watchlist.json")?;
+        w.accounts = [(&fixed, "FixedOne"), (&follows, "RatioOne")]
+            .map(|(address, name)| crate::config::Account {
+                address: address.clone(),
+                name: name.into(),
+                group: "original9".into(),
+                paper_signal: true,
+            })
+            .to_vec();
+        let mut r = Risk::of(&cfg);
+        r.ratio = "0.05".parse()?;
+        r.sizing_mode = risk::SizingMode::TargetNetPosition;
+        db::put(&c, "risk", &r)?;
+        crate::monitor::Graph::new(&w.accounts).save(&c)?;
+        let own = risk::WalletRule {
+            fixed: Some("40".parse()?),
+            ..Default::default()
+        };
+        risk::set_wallet_rule(&c, &fixed, Some(own), now())?;
+        let by = "（按目标实时净持仓比例）";
+
+        let list = wallet_ratios_page(&c, &cfg, &w, now())?;
+        assert!(
+            list.contains(&format!("全局默认：5%（全局）{by}\n")),
+            "{list}"
+        );
+        assert!(list.contains("生效：固定 40 U（单钱包固定） · "), "{list}");
+        assert!(list.contains(&format!("生效：5%（全局）{by}\n")), "{list}");
+        let alone = wallet_ratio_detail_page(&c, &cfg, &w, "FixedOne", now())?;
+        assert!(
+            alone.contains("当前生效：固定 40 U（单钱包固定）\n全局默认：5%（全局）\n"),
+            "{alone}"
+        );
+        let other = wallet_ratio_detail_page(&c, &cfg, &w, "RatioOne", now())?;
+        assert!(
+            other.contains(&format!("当前生效：5%（全局）{by}\n")),
+            "{other}"
+        );
+
+        // With the global amount fixed as well, nothing follows a ratio.
+        r.ratio = ZERO;
+        r.sizing_mode = risk::SizingMode::TargetCash;
+        db::put(&c, "risk", &r)?;
+        let list = wallet_ratios_page(&c, &cfg, &w, now())?;
+        assert!(list.contains("全局默认：固定 5 U（全局固定）\n"), "{list}");
+        assert!(!list.contains("比例）"), "{list}");
+
+        // A ratio in place of the fixed amount: the change names what the ratio is of. Back
+        // to the global fixed amount it names none.
+        let mut bot = test_bot()?;
+        bot.chats = vec![7];
+        bot.users = vec![7];
+        bot.poll = true;
+        bot.settings = Some(Arc::new((cfg.clone(), w.clone())));
+        bot.install(&c)?;
+        let (asked, _) = dm(&bot, &mut c, 1, 7, "/wratio FixedOne 5%")?.unwrap();
+        assert!(
+            asked.contains(
+                "跟单比例：固定 40 U（单钱包固定） → 5%（独立）\n计算口径：按目标金额比例\n"
+            ),
+            "{asked}"
+        );
+        let (saved, _) = dm(&bot, &mut c, 2, 7, "确认修改单钱包比例 #1")?.unwrap();
+        assert!(saved.contains("已保存"), "{saved}");
+        let (back, _) = dm(&bot, &mut c, 3, 7, "/wratio FixedOne default")?.unwrap();
+        assert!(
+            back.contains(
+                "跟单比例：5%（独立） → 固定 5 U（全局固定）\n计算口径：固定金额，不按比例\n"
+            ),
+            "{back}"
+        );
         Ok(())
     }
 

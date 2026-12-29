@@ -1805,6 +1805,11 @@ impl Status {
 pub(crate) fn unsettled_key(hash: &str) -> String {
     format!("unsettled:{hash}")
 }
+/// What the pause goes by for a sent market order that the venue still shows as open when
+/// it should have matched or ended. What was sent for the order is kept under the same key.
+pub(crate) fn shown_open_key(hash: &str) -> String {
+    format!("job:{hash}")
+}
 /// Why a sent order still has no result. Nothing for one that has.
 pub(crate) fn unsettled(c: &Connection, i: &Intent) -> Result<Option<String>> {
     if !i.status.open() {

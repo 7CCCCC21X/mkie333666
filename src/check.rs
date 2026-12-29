@@ -2221,11 +2221,19 @@ impl Paused {
 /// How the pause in force ends, if it can end without a person: it is for orders that
 /// still have no result. None for a pause that waits for a person.
 pub(crate) fn ends_by_itself(c: &Connection, resume: &str) -> Result<Option<String>> {
-    Ok(db::may_end_by_itself(c)?.then(|| {
-        format!(
-            "订单结果确认后，如果是全部成交或没有成交，会自动恢复开仓。超过 10 分钟还没有结果，在服务器上执行 {SETTLE} 查看，再执行 {resume}"
-        )
-    }))
+    if !db::may_end_by_itself(c)? {
+        return Ok(None);
+    }
+    // An order that still showed as open when it should have matched: without a fill it
+    // ends the pause only if the venue cancelled it, not if it rested and was removed.
+    let well = if db::paused_for_shown_open(c)? {
+        "全部成交，或者平台自己取消、没有成交"
+    } else {
+        "全部成交或没有成交"
+    };
+    Ok(Some(format!(
+        "订单结果确认后，如果是{well}，会自动恢复开仓。超过 10 分钟还没有结果，在服务器上执行 {SETTLE} 查看，再执行 {resume}"
+    )))
 }
 /// Why opening is paused: a person, or the newest automatic pause, whichever came last.
 pub(crate) fn pause_reason(c: &Connection, t: i64) -> Result<String> {

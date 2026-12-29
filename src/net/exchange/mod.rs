@@ -210,6 +210,11 @@ struct Submission {
     /// order waits until then before it can match, and shows as open meanwhile.
     #[serde(default)]
     locked_until: Option<i64>,
+    /// Asked to take the order out of its book, the venue answered that the book was not
+    /// holding it: it had matched, or had ended. False where the venue removed it, which
+    /// says that it rested there, and for a record of a version that did not keep the answer.
+    #[serde(default)]
+    not_held: bool,
     /// Original signal context for bounded safe re-quote when a primary BUY ends strictly zero-fill EXPIRED/CANCELLED.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     requote: Option<RequoteContext>,
@@ -453,6 +458,7 @@ impl Exchange {
             attempted: None,
             cancel_requested: false,
             locked_until: None,
+            not_held: false,
             requote,
             lease_id: self.lease_id.clone(),
             target_qty_at_reserve,

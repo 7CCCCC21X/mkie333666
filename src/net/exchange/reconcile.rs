@@ -523,15 +523,64 @@ fn check_unsent(
 /// in a way that pauses nothing: a whole fill, or nothing bought or sold at all. If it
 /// alone kept opening paused, opening goes on. Returns whether it does.
 fn settled_well(c: &Connection, i: &Intent, how: &str) -> Result<bool> {
-    let note = format!(
-        "市场 {} · 跟随 {} · {}{}\n这笔订单之前结果不明，现在已确认：{how}\n订单 {}",
+    let note = turned_out(c, i, "结果不明", how)?;
+    db::unpause(c, &orders::unsettled_key(&i.hash), &note)
+}
+/// The order `i` still showed as open when it should have matched or ended, and opening
+/// paused for that. Now it has ended as `how` says, and the venue's book never held it: it
+/// had matched and waited for its settlement on chain, or the book itself ended it. If that
+/// alone kept opening paused, opening goes on. Returns whether it does.
+fn never_rested(c: &Connection, i: &Intent, how: &str) -> Result<bool> {
+    let note = turned_out(c, i, "显示未完成", how)?;
+    db::unpause(c, &orders::shown_open_key(&i.hash), &note)
+}
+/// What became of the order `i`, which paused opening while it `was` as said: for the
+/// message that opening goes on, or that it does not.
+fn turned_out(c: &Connection, i: &Intent, was: &str, how: &str) -> Result<String> {
+    Ok(format!(
+        "市场 {} · 跟随 {} · {}{}\n这笔订单之前{was}，现在已确认：{how}\n订单 {}",
         i.market,
         crate::monitor::display_name(c, &i.leader)?,
         i.side.cn(),
         i.dir.cn(),
         i.hash
-    );
-    db::unpause(c, &orders::unsettled_key(&i.hash), &note)
+    ))
+}
+/// What the pause says for the order `hash`, which the venue still shows as open `waited`
+/// milliseconds after it was sent: longer than it takes to reach the book and to match or
+/// end there. By the venue's interface description a fill-or-kill order fills completely
+/// or is cancelled, and a fill counts once it is settled on chain. An order that matched
+/// and waits for that is no reason to keep opening paused once it has its result.
+fn shown_open(c: &Connection, hash: &str, waited: i64) -> Result<String> {
+    // The pause does not wait for the words about it.
+    let of = match Intent::by_hash(c, hash)? {
+        Some(i) => format!(
+            "市场 {} · 跟随 {} · {}{}，",
+            i.market,
+            crate::monitor::display_name(c, &i.leader)?,
+            i.side.cn(),
+            i.dir.cn()
+        ),
+        None => String::new(),
+    };
+    let next = if db::lifts_left(c)? {
+        "结果确认后，如果是全部成交，或者平台自己取消、没有成交，又没有别的暂停原因，会自动恢复开仓。否则（比如平台确认它挂在盘口并已移除）核对持仓后人工解除"
+    } else {
+        "之前几笔订单的结果也确认得太慢，这次不会自动恢复。请检查网络、节点和 Predict 接口，核对持仓后人工解除"
+    };
+    let waited = waited.max(0);
+    Ok(format!(
+        "市价单发出 {}.{} 秒后平台仍显示未完成，已请求移除并继续核对\n{of}策略订单 {hash}，禁止重复提交\n{next}",
+        waited / 1000,
+        waited % 1000 / 100
+    ))
+}
+/// Who the venue says ended a cancelled order, where it says: true for its owner, through
+/// the API as this bot asks for an order that rests, or on chain. False for the book itself.
+/// The newer protocol gives the reason. The older one gives none.
+fn ended_by_owner(status: &Value) -> Option<bool> {
+    let why = status["statusReason"].as_str()?;
+    Some(matches!(why, "USER" | "ONCHAIN"))
 }
 /// Voids an order that has not left. A buy is over with that. The exit a sale was for goes
 /// back into the queue if anything of it is still due; the venue takes requests at `from`.
@@ -1923,10 +1972,12 @@ impl Exchange {
             .await
         {
             Ok(v) if v.is_null() => Err((UNANSWERED, anyhow!("交易所查不到这笔订单"))),
-            Ok(v) => verify_lookup(&v, job).map_err(|e| (UNUSABLE, e)),
+            Ok(v) => verify_lookup(&v, job)
+                .map(|(state, qty)| (state, qty, ended_by_owner(&v)))
+                .map_err(|e| (UNUSABLE, e)),
             Err(e) => Err((UNANSWERED, e)),
         };
-        let (state, remote) = match answer {
+        let (state, remote, by_owner) = match answer {
             Ok(v) => v,
             Err((code, why)) => {
                 let proof = self.evidence(net, job).await;
@@ -1939,6 +1990,7 @@ impl Exchange {
         let attempted = job.submission.attempted.context("未调度订单")?;
         let mut cancel_err = None;
         let mut cancel_requested_now = job.submission.cancel_requested;
+        let mut book_empty = job.submission.not_held;
         if !self.reconcile_only
             && state == "OPEN"
             && !cancel_requested_now
@@ -1950,6 +2002,7 @@ impl Exchange {
             // Never mutate/cancel in `--reconcile-only` mode or after losing `exec_lease` (C03).
             let key = format!("job:{hash}");
             let lease_id = self.lease_id.clone();
+            let (shown, waited) = (hash.clone(), now() - attempted);
             let need_cancel = net
                 .db
                 .atomic(move |c| {
@@ -1967,14 +2020,18 @@ impl Exchange {
                     if sub.cancel_requested {
                         return Ok(false);
                     }
-                    db::pause(c, &key, "保护性市价单仍在挂单，已请求移除并继续核对")?;
+                    let why = shown_open(c, &shown, waited)?;
+                    db::pause(c, &orders::shown_open_key(&shown), &why)?;
                     Ok(true)
                 })
                 .await?;
             if need_cancel {
                 match self.api.cancel_owned(&job.submission.plan).await {
-                    Ok(CancelOutcome::Removed | CancelOutcome::Noop) => {
+                    Ok(answer @ (CancelOutcome::Removed | CancelOutcome::Noop)) => {
                         cancel_requested_now = true;
+                        // Removed, the order had rested in the book. A no-op says the
+                        // book was not holding it: it had matched, or had ended already.
+                        book_empty = answer == CancelOutcome::Noop;
                         let key = format!("job:{hash}");
                         net.db
                             .atomic(move |c| {
@@ -1982,6 +2039,7 @@ impl Exchange {
                                     db::get::<Submission>(c, &key)?.context("无原始意图")?;
                                 if !sub.cancel_requested {
                                     sub.cancel_requested = true;
+                                    sub.not_held = book_empty;
                                     db::put(c, &key, &sub)?;
                                 }
                                 Ok(())
@@ -2065,11 +2123,28 @@ impl Exchange {
             };
             self.unknown(net, &hash, why).await?;
         }
+        // The venue took the order out of its book for the bot, as far as the bot can tell:
+        // its removal was answered, and not with a book that was not holding the order.
+        let taken_out = cancel_requested_now && !book_empty;
+        // The bot's removal ended the order only then, unless the venue itself says who
+        // did. Asked for an order its book was not holding, the venue changes nothing,
+        // and what ends the order is the venue's own doing.
+        let ours = state == "CANCELLED" && cancel_requested_now && by_owner.unwrap_or(taken_out);
+        // Whether the order ended without having rested in the book: it filled, or the
+        // book itself cancelled it. For the latter a removal has to have found nothing to
+        // remove, or the venue has to give a reason of its own.
+        let unrested = !taken_out
+            && by_owner != Some(true)
+            && match state.as_str() {
+                "FILLED" => true,
+                "CANCELLED" => book_empty || by_owner == Some(false),
+                _ => false,
+            };
         let terminal_code: Option<String> = if matches!(
             result,
             Status::Cancelled | Status::Failed | Status::PartialCancelled
         ) {
-            Some(if cancel_requested_now && state == "CANCELLED" {
+            Some(if ours {
                 "BOT_CANCELLED".to_owned()
             } else {
                 state.clone()
@@ -2082,7 +2157,7 @@ impl Exchange {
             result,
             Status::Cancelled | Status::Failed | Status::PartialCancelled
         ) {
-            Some(if cancel_requested_now && state == "CANCELLED" {
+            Some(if ours {
                 "BOT".to_owned()
             } else {
                 "EXCHANGE".to_owned()
@@ -2357,15 +2432,26 @@ impl Exchange {
                 &format!("市场 {} · 跟随 {leader} · {}{} · {label}\n订单 {hash}\n本次 {delta} 份，累计 {} 份，{} U，费用 {} {fee_unit}{detail_line}\n{}",
                     current.market,current.side.cn(),current.dir.cn(),r.qty,r.cash,r.fee_asset,portfolio.summary()))?;
             // Last, after all that this result itself can pause for.
-            match (current.status, status) {
-                (Status::Unknown, Status::Filled) => {
-                    settled_well(c, &current, "全部成交")?;
+            let well = match status {
+                Status::Filled => Some(("全部成交", "全部成交")),
+                Status::Cancelled => Some(("没有成交", "没有成交，是平台自己取消的")),
+                _ => None,
+            };
+            if let Some((how, how_shown)) = well {
+                // Opening paused because the order still showed as open when it should
+                // have matched or ended.
+                let shown = db::paused_for(c, &orders::shown_open_key(&hash))?;
+                if current.status == Status::Unknown {
+                    settled_well(c, &current, how)?;
                 }
-                (Status::Unknown, Status::Cancelled) => {
-                    settled_well(c, &current, "没有成交")?;
+                if shown {
+                    // One that rested in the book stays for a person to look at.
+                    if unrested {
+                        never_rested(c, &current, how_shown)?;
+                    }
+                } else if current.status == Status::Pending {
+                    db::settled_in_time(c)?;
                 }
-                (Status::Pending, Status::Filled | Status::Cancelled) => db::settled_in_time(c)?,
-                _ => {}
             }
             Ok((!matches!(status,Status::Pending|Status::Unknown), shadow_rq))
         }).await?;

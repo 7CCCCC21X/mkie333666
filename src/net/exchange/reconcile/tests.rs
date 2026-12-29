@@ -50,6 +50,9 @@ struct Calls {
     fill_block: std::sync::atomic::AtomicU64,
     /// When true, `/v1/orders/remove-by-hash` fails with HTTP 503 to test cancel retry.
     fail_cancel: AtomicBool,
+    /// The list of the venue's answer that names the order it was asked to remove:
+    /// `removed` unless set to `noop`, `pending` or `rejected`.
+    removal: Mutex<String>,
     /// When true, an `OPEN` order already has 5 partially filled shares on-chain and at the venue.
     partial_open: AtomicBool,
     /// Winning shares the wallet holds, by token id. A token set to `None` cannot be read,
@@ -111,7 +114,10 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
                 if calls.fail_cancel.load(SeqCst) {
                     (503, json!({"success": false}))
                 } else {
-                    (200, json!({"success": true, "removed": [hash], "noop": []}))
+                    let mut answer = json!({"success": true, "removed": [], "noop": []});
+                    let list = calls.removal.lock().unwrap().clone();
+                    answer[if list.is_empty() { "removed" } else { list.as_str() }] = json!([hash]);
+                    (200, answer)
                 }
             },
             s if s.starts_with("/v1/orders/0x") && calls.missing.load(SeqCst)=>(404,json!({})),
@@ -2834,7 +2840,7 @@ async fn an_order_that_turns_out_well_ends_no_pause_but_its_own() -> Result<()> 
         match other {
             "exit" | "before" => assert!(why.starts_with("退出订单未全部成交"), "{why}"),
             "pause" | "emergency" => assert!(why.starts_with(crate::check::BY_HAND), "{why}"),
-            "resting" => assert!(why.starts_with("保护性市价单仍在挂单"), "{why}"),
+            "resting" => assert!(why.starts_with("市价单发出 "), "{why}"),
             _ => assert!(why.starts_with("订单结果不明："), "{why}"),
         }
         // A person ends it as before.
@@ -2845,6 +2851,399 @@ async fn an_order_that_turns_out_well_ends_no_pause_but_its_own() -> Result<()> 
         db::control(&c, db::Control::Resume)?;
         assert!(!db::flag(&c, "pause")? && !db::flag(&c, "emergency")?);
     }
+    Ok(())
+}
+
+impl TestRun {
+    /// A sent market order that the venue still shows as open when it should have matched
+    /// or ended. Opening has paused for it, and the venue has answered the request to
+    /// remove it in the list `removal` of its answer.
+    async fn shown_open(&self, removal: &str) -> Result<(Connection, String)> {
+        *self.calls.removal.lock().unwrap() = removal.to_owned();
+        *self.calls.status.lock().unwrap() = "OPEN".to_owned();
+        let h = self.plan(amount("10"))?.unwrap();
+        self.x.dispatch(&self.net, &self.take()?.unwrap()).await?;
+        let c = db::open(&self.path)?;
+        age(&c, &h, OPEN_GRACE_MS + 400)?;
+        self.check_once(&h).await?;
+        assert_eq!(Intent::by_hash(&c, &h)?.unwrap().status, Status::Pending);
+        assert_eq!(self.calls.cancels.load(SeqCst), 1);
+        assert!(db::flag(&c, "pause")? && told(&c, LIFTED)?.is_empty());
+        assert_eq!(told(&c, PAUSED)?.len(), 1);
+        Ok((c, h))
+    }
+    /// The venue comes to give `answer` about the order `h`, which is not a whole fill.
+    /// Such an end counts once it is seen twice, with the chain further on.
+    async fn ends(&self, c: &Connection, h: &str, answer: Value) -> Result<Status> {
+        if answer["amountFilled"] == "0" {
+            *self.calls.status.lock().unwrap() = "NONE".to_owned();
+        }
+        *self.calls.answer.lock().unwrap() = Some(answer);
+        self.check_once(h).await?;
+        let key = format!("terminal:{h}");
+        let (state, qty, _) = db::get::<(String, Amount, i64)>(c, &key)?.context("seen")?;
+        db::put(c, &key, &(state, qty, now() - 10_000))?;
+        self.check_once(h).await?;
+        Ok(Intent::by_hash(c, h)?.unwrap().status)
+    }
+}
+/// A cancelled order without a fill, as the venue tells of it, with its reason if any.
+fn cancelled(why: Option<&str>) -> Value {
+    let mut answer = json!({"status": "CANCELLED", "amountFilled": "0"});
+    if let Some(why) = why {
+        answer["statusReason"] = json!(why);
+    }
+    answer
+}
+
+/// A market order fills completely or is cancelled. It does not rest in the book. The
+/// venue still shows one as open while its match waits to be settled on chain, and then
+/// the bot pauses opening and asks for the order to be removed. Once the order has its
+/// result and nothing says that it rested, nothing is left for a person to look at:
+/// opening goes on, and a message says so. It used to stay paused whatever became of the
+/// order: once for most of a day, after a single order.
+#[tokio::test]
+async fn opening_goes_on_once_an_order_shown_as_open_ends_without_having_rested() -> Result<()> {
+    let own = "没有成交，是平台自己取消的";
+    for (removal, end, how) in [
+        // The book was not holding it, or the removal was never confirmed: it filled.
+        ("noop", None, "全部成交"),
+        ("pending", None, "全部成交"),
+        ("rejected", None, "全部成交"),
+        // The book was not holding it, and the venue cancelled it.
+        ("noop", Some(cancelled(None)), own),
+        // The venue gives a reason of its own.
+        ("pending", Some(cancelled(Some("NO_MARKET_MATCH"))), own),
+        ("rejected", Some(cancelled(Some("SETTLEMENT_FAILED"))), own),
+        ("noop", Some(cancelled(Some("SYSTEM"))), own),
+    ] {
+        let name = format!("{removal} {end:?}");
+        let t = TestRun::init(false).await?;
+        let (c, h) = t.shown_open(removal).await?;
+        let who = crate::monitor::display_name(&c, &t.net.watch.accounts[0].address)?;
+        let paused = told(&c, PAUSED)?;
+        let text = format!(
+            " 秒后平台仍显示未完成，已请求移除并继续核对\n市场 77 · 跟随 {who} · 买涨，策略订单 {h}，禁止重复提交\n结果确认后，如果是全部成交，或者平台自己取消、没有成交，又没有别的暂停原因，会自动恢复开仓。否则（比如平台确认它挂在盘口并已移除）核对持仓后人工解除"
+        );
+        assert!(
+            paused[0].contains("\n市价单发出 3.") && paused[0].ends_with(&text),
+            "{paused:?}"
+        );
+        // The status names the order and tells on which results opening goes on.
+        assert!(crate::check::pause_reason(&c, now())?.starts_with("市价单发出 3."));
+        assert!(db::may_end_by_itself(&c)?, "{name}");
+        let way = crate::check::ends_by_itself(&c, "RESUME")?.unwrap();
+        assert!(
+            way.starts_with(
+                "订单结果确认后，如果是全部成交，或者平台自己取消、没有成交，会自动恢复开仓。"
+            ),
+            "{way}"
+        );
+        let (epoch, resumed) = (db::control_epoch(&c)?, db::resumed(&c)?);
+        let filled = end.is_none();
+        let ended = match end {
+            None => t.comes(&c, &h, Late::Filled).await?,
+            Some(answer) => t.ends(&c, &h, answer).await?,
+        };
+        let status = if filled {
+            Status::Filled
+        } else {
+            Status::Cancelled
+        };
+        assert_eq!(ended, status, "{name}");
+        assert!(!db::flag(&c, "pause")? && !db::pending(&c, None)?, "{name}");
+        let lifted = told(&c, LIFTED)?;
+        assert_eq!((lifted.len(), lifts(&c)?), (1, 1), "{name}");
+        let body = format!(
+            "市场 77 · 跟随 {who} · 买涨\n这笔订单之前显示未完成，现在已确认：{how}\n订单 {h}\n没有别的暂停原因，已自动恢复开仓"
+        );
+        assert!(lifted[0].ends_with(&body), "{lifted:?}");
+        // What waited through the pause starts over, and nobody is taken to have looked.
+        assert!(db::control_epoch(&c)? > epoch && db::resumed(&c)? == resumed);
+        // Its result came too late: it counts as one of the pauses in a row.
+        assert_eq!(db::get::<u32>(&c, "pause_lifts")?, Some(1), "{name}");
+        // The order is sent once, and its result is told as for any other.
+        assert_eq!(t.calls.submits.load(SeqCst), 1);
+        let i = Intent::by_hash(&c, &h)?.unwrap();
+        assert_eq!(i.filled.qty, amount(if filled { "10" } else { "0" }));
+        if !filled {
+            // The venue ended it. The bot's removal found nothing to remove.
+            assert_eq!(i.terminal_reason.as_deref(), Some("CANCELLED"), "{name}");
+            assert_eq!(i.cancel_source.as_deref(), Some("EXCHANGE"), "{name}");
+            let result = told(&c, RESULT)?;
+            assert!(
+                result
+                    .last()
+                    .unwrap()
+                    .contains("未买上（交易所取消 CANCELLED）"),
+                "{result:?}"
+            );
+        }
+        // A later check of the same order changes nothing.
+        t.check_once(&h).await?;
+        assert_eq!((told(&c, LIFTED)?.len(), lifts(&c)?), (1, 1));
+    }
+    Ok(())
+}
+
+/// Where the venue says that the order did rest in its book, where nothing says how it
+/// ended, and where it ends in a way that leaves something to look at, opening stays
+/// paused for a person, as it did before.
+#[tokio::test]
+async fn opening_stays_paused_when_an_order_shown_as_open_rested_or_left_something() -> Result<()> {
+    let half = json!({"status": "CANCELLED", "amountFilled": "5000000000000000000"});
+    for (name, removal, end, status, by) in [
+        // The venue took it out of its book: it rested there, even if it then filled.
+        ("removed and filled", "removed", None, Status::Filled, None),
+        (
+            "removed",
+            "removed",
+            Some(cancelled(None)),
+            Status::Cancelled,
+            Some(("BOT_CANCELLED", "BOT")),
+        ),
+        // Nothing says who ended it.
+        (
+            "no answer and no reason",
+            "pending",
+            Some(cancelled(None)),
+            Status::Cancelled,
+            Some(("CANCELLED", "EXCHANGE")),
+        ),
+        (
+            "locked and no reason",
+            "rejected",
+            Some(cancelled(None)),
+            Status::Cancelled,
+            Some(("CANCELLED", "EXCHANGE")),
+        ),
+        // The venue names the owner's removal, through the API or on chain.
+        (
+            "by the owner",
+            "pending",
+            Some(cancelled(Some("USER"))),
+            Status::Cancelled,
+            Some(("CANCELLED", "EXCHANGE")),
+        ),
+        (
+            "on chain",
+            "rejected",
+            Some(cancelled(Some("ONCHAIN"))),
+            Status::Cancelled,
+            Some(("CANCELLED", "EXCHANGE")),
+        ),
+        (
+            "by the owner although the book was empty",
+            "noop",
+            Some(cancelled(Some("USER"))),
+            Status::Cancelled,
+            Some(("BOT_CANCELLED", "BOT")),
+        ),
+        // The venue removed it and gives a reason of its own: it rested all the same.
+        (
+            "removed for a reason of the venue",
+            "removed",
+            Some(cancelled(Some("NO_MARKET_MATCH"))),
+            Status::Cancelled,
+            Some(("CANCELLED", "EXCHANGE")),
+        ),
+        // It lasted until its signature expired.
+        (
+            "expired",
+            "noop",
+            Some(json!({"status": "EXPIRED", "amountFilled": "0"})),
+            Status::Cancelled,
+            Some(("EXPIRED", "EXCHANGE")),
+        ),
+        // Part of it filled, or the venue refused it.
+        (
+            "half",
+            "noop",
+            Some(half.clone()),
+            Status::PartialCancelled,
+            None,
+        ),
+        (
+            "invalid",
+            "noop",
+            Some(json!({"status": "INVALIDATED", "amountFilled": "0"})),
+            Status::Failed,
+            None,
+        ),
+    ] {
+        let t = TestRun::init(false).await?;
+        t.calls.partial_open.store(name == "half", SeqCst);
+        let c = db::open(&t.path)?;
+        db::put(&c, "pause_lifts", &(db::LIFTS_IN_A_ROW - 1))?;
+        let (c, h) = t.shown_open(removal).await?;
+        // Taken out of the book, it waits for a person from then on.
+        assert_eq!(db::may_end_by_itself(&c)?, removal != "removed", "{name}");
+        let ended = match end {
+            None => t.comes(&c, &h, Late::Filled).await?,
+            Some(answer) => t.ends(&c, &h, answer).await?,
+        };
+        assert_eq!(ended, status, "{name}");
+        assert!(db::flag(&c, "pause")?, "{name}");
+        assert!(told(&c, LIFTED)?.is_empty() && lifts(&c)? == 0, "{name}");
+        assert!(!db::may_end_by_itself(&c)?, "{name}");
+        // An order that keeps opening paused neither adds to the pauses in a row that
+        // ended by themselves nor starts their count again.
+        assert_eq!(
+            db::get::<u32>(&c, "pause_lifts")?,
+            Some(db::LIFTS_IN_A_ROW - 1),
+            "{name}"
+        );
+        let i = Intent::by_hash(&c, &h)?.unwrap();
+        if let Some((code, source)) = by {
+            assert_eq!(i.terminal_reason.as_deref(), Some(code), "{name}");
+            assert_eq!(i.cancel_source.as_deref(), Some(source), "{name}");
+        }
+        // The cause that is left is the one a person reads, unless the end itself paused.
+        if !matches!(status, Status::PartialCancelled | Status::Failed) {
+            let why = crate::check::pause_reason(&c, now())?;
+            assert!(why.starts_with("市价单发出 3."), "{name}: {why}");
+            assert_eq!(told(&c, PAUSED)?.len(), 1, "{name}");
+        }
+        assert!(crate::check::ends_by_itself(&c, "RESUME")?.is_none());
+        // A person ends it as before.
+        db::control(&c, db::Control::Resume)?;
+        assert!(!db::flag(&c, "pause")? && db::lifts_left(&c)?);
+    }
+    Ok(())
+}
+
+/// A version that did not keep the venue's answer to the removal wrote only that it was
+/// answered. Its order may have rested: opening stays paused for a person.
+#[tokio::test]
+async fn an_order_whose_removal_an_older_version_asked_for_keeps_opening_paused() -> Result<()> {
+    for end in [None, Some(cancelled(None))] {
+        let t = TestRun::init(false).await?;
+        let (c, h) = t.shown_open("noop").await?;
+        let key = format!("job:{h}");
+        let mut sent = db::get::<Value>(&c, &key)?.unwrap();
+        assert!(sent["cancel_requested"] == true && sent["not_held"] == true);
+        sent.as_object_mut().unwrap().remove("not_held");
+        db::put(&c, &key, &sent)?;
+        assert!(!db::may_end_by_itself(&c)?);
+        let ended = match end {
+            None => t.comes(&c, &h, Late::Filled).await?,
+            Some(answer) => t.ends(&c, &h, answer).await?,
+        };
+        assert!(matches!(ended, Status::Filled | Status::Cancelled));
+        assert!(db::flag(&c, "pause")? && told(&c, LIFTED)?.is_empty() && lifts(&c)? == 0);
+        // The removal is not asked for again.
+        assert_eq!(t.calls.cancels.load(SeqCst), 1);
+    }
+    Ok(())
+}
+
+/// Shown as open for longer than a result may take, the order is one without a result
+/// as well. When it turns out well, both pauses end, with one message.
+#[tokio::test]
+async fn an_order_shown_as_open_and_then_without_a_result_ends_both_pauses_at_once() -> Result<()> {
+    for (removal, end) in [
+        ("noop", None),
+        ("pending", None),
+        ("noop", Some(cancelled(None))),
+    ] {
+        let t = TestRun::init(false).await?;
+        let (c, h) = t.shown_open(removal).await?;
+        age(&c, &h, t.net.cfg.reconcile_ms)?;
+        t.check_once(&h).await?;
+        assert_eq!(Intent::by_hash(&c, &h)?.unwrap().status, Status::Unknown);
+        assert_eq!(told(&c, PAUSED)?.len(), 2);
+        // The removal is asked for again until the venue has answered it.
+        let asked = if removal == "noop" { 1 } else { 2 };
+        assert_eq!(t.calls.cancels.load(SeqCst), asked, "{removal}");
+        assert!(db::may_end_by_itself(&c)?);
+        let how = if end.is_none() {
+            assert_eq!(t.comes(&c, &h, Late::Filled).await?, Status::Filled);
+            "全部成交"
+        } else {
+            assert_eq!(t.comes(&c, &h, Late::Unfilled).await?, Status::Cancelled);
+            "没有成交，是平台自己取消的"
+        };
+        assert!(!db::flag(&c, "pause")? && !db::pending(&c, None)?);
+        let lifted = told(&c, LIFTED)?;
+        assert_eq!((lifted.len(), lifts(&c)?), (1, 1), "{lifted:?}");
+        let note = format!("\n这笔订单之前显示未完成，现在已确认：{how}\n");
+        assert!(lifted[0].contains(&note), "{lifted:?}");
+        assert_eq!(db::get::<u32>(&c, "pause_lifts")?, Some(1));
+    }
+    Ok(())
+}
+
+/// Whatever else paused opening keeps it paused when an order that was shown as open turns
+/// out never to have rested.
+#[tokio::test]
+async fn an_order_shown_as_open_ends_no_pause_but_its_own() -> Result<()> {
+    for other in ["exit", "pause", "emergency", "reorg", "before"] {
+        let t = TestRun::init(false).await?;
+        let (c, h) = t.shown_open("noop").await?;
+        match other {
+            "exit" => db::pause(&c, "dust:0xother", "退出订单未全部成交，已暂停开仓")?,
+            "pause" => db::control(&c, db::Control::Pause)?,
+            "emergency" => db::control(&c, db::Control::Emergency)?,
+            "reorg" => db::put(&c, "reorg", &true)?,
+            // As a version without the list of causes left it.
+            _ => {
+                c.execute("DELETE FROM kv WHERE key='pause_causes'", [])?;
+                db::pause(&c, "later", "退出订单未全部成交，已暂停开仓")?;
+            }
+        }
+        assert!(!db::may_end_by_itself(&c)?, "{other}");
+        assert_eq!(t.comes(&c, &h, Late::Filled).await?, Status::Filled);
+        assert!(db::flag(&c, "pause")?, "{other}");
+        assert!(told(&c, LIFTED)?.is_empty() && lifts(&c)? == 0, "{other}");
+        let why = crate::check::pause_reason(&c, now())?;
+        match other {
+            "exit" | "before" => assert!(why.starts_with("退出订单未全部成交"), "{why}"),
+            "pause" | "emergency" => assert!(why.starts_with(crate::check::BY_HAND), "{why}"),
+            // Under a stop for a chain reorganisation nothing is taken back.
+            _ => assert!(why.starts_with("市价单发出 3."), "{why}"),
+        }
+    }
+    Ok(())
+}
+
+/// An order that was shown as open got its result too late, like one without a result.
+/// After three pauses in a row that ended by themselves the next one stays, and says so
+/// from the start.
+#[tokio::test]
+async fn orders_shown_as_open_count_among_the_pauses_in_a_row_that_end_by_themselves() -> Result<()>
+{
+    let t = TestRun::init(false).await?;
+    db::put(&db::open(&t.path)?, "pause_lifts", &db::LIFTS_IN_A_ROW)?;
+    let (c, h) = t.shown_open("noop").await?;
+    let paused = told(&c, PAUSED)?;
+    let stays = "，禁止重复提交\n之前几笔订单的结果也确认得太慢，这次不会自动恢复。请检查网络、节点和 Predict 接口，核对持仓后人工解除";
+    assert!(paused[0].ends_with(stays), "{paused:?}");
+    assert!(!db::may_end_by_itself(&c)?);
+    assert!(crate::check::ends_by_itself(&c, "RESUME")?.is_none());
+    assert_eq!(t.comes(&c, &h, Late::Filled).await?, Status::Filled);
+    assert!(db::flag(&c, "pause")? && told(&c, LIFTED)?.is_empty() && lifts(&c)? == 0);
+    let paused = told(&c, PAUSED)?;
+    assert_eq!(paused.len(), 2, "{paused:?}");
+    assert!(
+        paused[1].contains("\n连续 4 笔订单的结果确认得太慢，已自动恢复 3 次，这次保持暂停\n")
+            && paused[1].contains("\n这笔订单之前显示未完成，现在已确认：全部成交\n"),
+        "{paused:?}"
+    );
+    db::control(&c, db::Control::Resume)?;
+    assert!(!db::flag(&c, "pause")? && db::lifts_left(&c)?);
+
+    // The third in a row still ends by itself, and is the last that does.
+    let t = TestRun::init(false).await?;
+    db::put(
+        &db::open(&t.path)?,
+        "pause_lifts",
+        &(db::LIFTS_IN_A_ROW - 1),
+    )?;
+    let (c, h) = t.shown_open("noop").await?;
+    assert!(db::may_end_by_itself(&c)?);
+    assert_eq!(t.comes(&c, &h, Late::Filled).await?, Status::Filled);
+    assert!(!db::flag(&c, "pause")? && !db::lifts_left(&c)?);
+    assert_eq!(db::get::<u32>(&c, "pause_lifts")?, Some(db::LIFTS_IN_A_ROW));
     Ok(())
 }
 
@@ -3535,6 +3934,7 @@ async fn claim_all_prioritizes_unsent_protective_sell_ahead_of_stale_unknown_ord
         attempted: None,
         cancel_requested: false,
         locked_until: None,
+        not_held: false,
         requote: None,
         lease_id: None,
         target_qty_at_reserve: None,
@@ -3796,6 +4196,7 @@ async fn predict_v2_malformed_evidence_log_errors_without_advancing_checkpoint()
             attempted: Some(now() - 500),
             cancel_requested: false,
             locked_until: None,
+            not_held: false,
             requote: None,
             lease_id: None,
             target_qty_at_reserve: None,
@@ -4085,6 +4486,7 @@ async fn bug10_independent_sell_funds_check_requires_combined_subposition_balanc
         attempted: None,
         cancel_requested: false,
         locked_until: None,
+        not_held: false,
         requote: None,
         lease_id: None,
         target_qty_at_reserve: None,

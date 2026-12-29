@@ -389,8 +389,26 @@ pub fn pause(db: &Connection, id: &str, message: &str) -> Result<()> {
 pub fn lifts_left(db: &Connection) -> Result<bool> {
     Ok(get::<u32>(db, LIFTS_KEY)?.unwrap_or(0) < LIFTS_IN_A_ROW)
 }
+/// Whether the pause `id` is one of those in force.
+pub fn paused_for(db: &Connection, id: &str) -> Result<bool> {
+    if !flag(db, "pause")? {
+        return Ok(false);
+    }
+    let cause = pause_alert(db, id)?;
+    Ok(get::<Vec<String>>(db, CAUSES_KEY)?.is_some_and(|all| all.contains(&cause)))
+}
+/// Whether one of the pauses in force is for an order that still showed as open when it
+/// should have matched or ended. Such a pause ends by itself on fewer results than one for
+/// an order without a result: see `ends_by_itself` in `check`.
+pub fn paused_for_shown_open(db: &Connection) -> Result<bool> {
+    let shown = format!("risk:{}", crate::orders::shown_open_key(""));
+    Ok(flag(db, "pause")?
+        && get::<Vec<String>>(db, CAUSES_KEY)?
+            .is_some_and(|all| all.iter().any(|cause| cause.starts_with(&shown))))
+}
 /// Whether the pause in force can end without a person: each of its causes is an order
-/// that still has no result, and nothing else stops trading.
+/// that still has no result, or one that still shows as open when it should have matched
+/// and that the venue has not taken out of its book, and nothing else stops trading.
 pub fn may_end_by_itself(db: &Connection) -> Result<bool> {
     if !flag(db, "pause")? || flag(db, "emergency")? || flag(db, "reorg")? || !lifts_left(db)? {
         return Ok(false);
@@ -399,14 +417,26 @@ pub fn may_end_by_itself(db: &Connection) -> Result<bool> {
         return Ok(false);
     };
     // Spelled like the partial index `unresolved`: see `pending`.
-    let mut q = db.prepare_cached(
-        "SELECT hash FROM intents WHERE status IN ('UNKNOWN','PENDING') AND status='UNKNOWN'",
-    )?;
-    let mut unknown = vec![];
-    for hash in q.query_map([], |r| r.get::<_, String>(0))? {
-        unknown.push(pause_alert(db, &crate::orders::unsettled_key(&hash?))?);
+    let mut q =
+        db.prepare_cached("SELECT hash,status FROM intents WHERE status IN ('UNKNOWN','PENDING')")?;
+    let open = q
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut ending = vec![];
+    for (hash, status) in open {
+        if status == "UNKNOWN" {
+            ending.push(pause_alert(db, &crate::orders::unsettled_key(&hash))?);
+        }
+        // An order the venue took out of its book had rested there. That waits for a
+        // person, and so does one whose removal a version answered that did not keep how.
+        let shown = crate::orders::shown_open_key(&hash);
+        if get::<Value>(db, &shown)?
+            .is_some_and(|sent| sent["cancel_requested"] != true || sent["not_held"] == true)
+        {
+            ending.push(pause_alert(db, &shown)?);
+        }
     }
-    Ok(all.iter().all(|cause| unknown.contains(cause)))
+    Ok(all.iter().all(|cause| ending.contains(cause)))
 }
 /// Takes back the pause `id`: what it stood for has turned out well, as `note` tells. If
 /// nothing else keeps opening paused, opening goes on, and what the pause left over is
@@ -1951,6 +1981,70 @@ mod tests {
         let c = memory()?;
         put(&c, "pause", &true)?;
         assert!(!may_end_by_itself(&c)?);
+        Ok(())
+    }
+
+    /// A pause for an order that still showed as open when it should have matched can end
+    /// by itself while the order is open, unless the venue took the order out of its book.
+    #[test]
+    fn a_pause_for_an_order_shown_as_open_may_end_by_itself_unless_it_rested() -> Result<()> {
+        let c = memory()?;
+        let order = |hash: &str, status: &str| {
+            c.execute(
+                "INSERT INTO intents VALUES(?1,?1,?1,?2,'s','{}')",
+                params![hash, status],
+            )
+        };
+        let shown = crate::orders::shown_open_key("0xa");
+        assert_eq!(shown, "job:0xa");
+        assert!(!paused_for(&c, &shown)? && !paused_for_shown_open(&c)?);
+        order("0xa", "PENDING")?;
+        // What was sent for the order is kept under the name of its pause.
+        put(&c, &shown, &json!({"cancel_requested": false}))?;
+        pause(&c, &shown, "市价单发出 3.4 秒后平台仍显示未完成")?;
+        assert!(paused_for(&c, &shown)? && paused_for_shown_open(&c)?);
+        assert!(!paused_for(&c, "job:0xb")? && !paused_for(&c, "unsettled:0xa")?);
+        assert!(may_end_by_itself(&c)?);
+        // The venue answered the removal. It ends by itself only where the venue said
+        // that its book was not holding the order.
+        put(&c, &shown, &json!({"cancel_requested": true}))?;
+        assert!(!may_end_by_itself(&c)?);
+        let empty = json!({"cancel_requested": true, "not_held": false});
+        put(&c, &shown, &empty)?;
+        assert!(!may_end_by_itself(&c)?);
+        put(
+            &c,
+            &shown,
+            &json!({"cancel_requested": true, "not_held": true}),
+        )?;
+        assert!(may_end_by_itself(&c)?);
+        // Without a result as well, it has two pauses, and both can end by themselves.
+        c.execute("UPDATE intents SET status='UNKNOWN' WHERE hash='0xa'", [])?;
+        pause(&c, "unsettled:0xa", "订单结果不明")?;
+        assert!(may_end_by_itself(&c)?);
+        // Taking back one leaves the other, in either order.
+        assert!(!unpause(&c, "unsettled:0xa", "全部成交")?);
+        assert!(paused_for(&c, &shown)? && !paused_for(&c, "unsettled:0xa")?);
+        // Once the order has ended, what is left of the pause waits for a person.
+        c.execute("UPDATE intents SET status='FILLED' WHERE hash='0xa'", [])?;
+        assert!(!may_end_by_itself(&c)? && paused_for_shown_open(&c)?);
+        assert!(unpause(&c, &shown, "全部成交")?);
+        assert!(!flag(&c, "pause")? && !paused_for(&c, &shown)?);
+        assert!(!paused_for_shown_open(&c)?);
+        // A person's resume ends it too, and a pause after that is another.
+        order("0xb", "PENDING")?;
+        let other = crate::orders::shown_open_key("0xb");
+        put(&c, &other, &json!({"cancel_requested": false}))?;
+        pause(&c, &other, "市价单发出 3.4 秒后平台仍显示未完成")?;
+        c.execute("UPDATE intents SET status='FILLED' WHERE hash='0xb'", [])?;
+        control(&c, Control::Resume)?;
+        assert!(!paused_for(&c, &other)? && !paused_for_shown_open(&c)?);
+        control(&c, Control::Pause)?;
+        assert!(!paused_for(&c, &other)? && !paused_for_shown_open(&c)?);
+        // Causes that were left behind say nothing once opening is no longer paused.
+        control(&c, Control::Resume)?;
+        put(&c, CAUSES_KEY, &[pause_alert(&c, &other)?])?;
+        assert!(!paused_for(&c, &other)? && !paused_for_shown_open(&c)?);
         Ok(())
     }
 

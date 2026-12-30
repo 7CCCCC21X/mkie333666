@@ -1548,7 +1548,7 @@ pub fn manual_takeover_checked(
             "不支持的接管模式：{other}（仅支持 future_only 或 full_sync）"
         ))),
     };
-    let wallet_norm = crate::units::address(wallet)
+    let wallet_norm = crate::poly::wallet(wallet)
         .map_err(|_| anyhow::Error::new(crate::risk::Refused("钱包地址格式不正确".into())))?;
     let risk = Risk::load(c, cfg)?;
     let rules = crate::risk::wallet_rules(c)?;

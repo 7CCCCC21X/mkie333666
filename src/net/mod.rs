@@ -1049,6 +1049,7 @@ async fn backoff(failures: &mut u32) {
     sleep(Duration::from_millis(delay.max(100))).await;
 }
 pub mod chain;
+pub mod poly;
 mod positions;
 pub mod predict;
 impl Network {
@@ -1215,6 +1216,7 @@ impl Network {
             self.mark_loop(),
             self.positions_loop(),
             self.predict_loop(),
+            self.poly_loop(),
             self.wait_expiry_loop()
         )?;
         Ok(())

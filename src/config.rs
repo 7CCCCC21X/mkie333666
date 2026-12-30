@@ -222,6 +222,13 @@ pub struct Config {
     pub max_price: Amount,
     pub sell_slip: Amount,
     pub expiry: i64,
+    /// `expiry` for the bets of accounts on Polymarket. They are read from its data service,
+    /// seconds after the fact, where a fill on Predict comes from the chain itself.
+    #[serde(default = "default_poly_buy_ms")]
+    pub poly_buy_ms: i64,
+    /// The same for their sales. A late exit is better than none.
+    #[serde(default = "default_poly_sell_ms")]
+    pub poly_sell_ms: i64,
     pub book_age: i64,
     pub cutoff: i64,
     pub reversals: u32,
@@ -323,6 +330,8 @@ impl Config {
                 && c.buy_batch_ms <= 250
                 && (c.buy_batch_ms as i64) < c.expiry
                 && c.buy_quiet_ms <= 250
+                && (1..=60_000).contains(&c.poly_buy_ms)
+                && (1..=120_000).contains(&c.poly_sell_ms)
                 && c.cutoff >= 0
                 && c.cutoff < c.seconds * 1000
                 && (0..=600_000).contains(&c.health_alert_ms),
@@ -370,7 +379,21 @@ fn default_buy_batch_ms() -> u64 {
 fn default_buy_quiet_ms() -> u64 {
     30
 }
+fn default_poly_buy_ms() -> i64 {
+    10_000
+}
+fn default_poly_sell_ms() -> i64 {
+    60_000
+}
 impl Config {
+    /// How old a trader's fill may be when it is copied.
+    pub fn expiry_for(&self, wallet: &str, side: crate::protocol::Side) -> i64 {
+        match (crate::poly::is(wallet), side) {
+            (false, _) => self.expiry,
+            (true, crate::protocol::Side::Buy) => self.poly_buy_ms,
+            (true, crate::protocol::Side::Sell) => self.poly_sell_ms,
+        }
+    }
     /// How long a buy sweep may stay silent before it is decided. Never beyond the window.
     pub fn buy_quiet(&self) -> u64 {
         match self.buy_quiet_ms {

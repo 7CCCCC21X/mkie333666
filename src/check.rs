@@ -172,14 +172,19 @@ impl Names {
                 map.insert(a.clone(), clip(&x.name, 20));
             }
         }
+        map.extend(g.poly_labels.clone());
         Self(map)
     }
     /// The name, or the start of the address for an account the graph does not know.
     pub(crate) fn of(&self, a: &str) -> String {
-        self.0.get(a).cloned().unwrap_or_else(|| {
-            a.get(..10)
-                .map_or_else(|| a.to_owned(), |s| format!("{s}…"))
-        })
+        if let Some(name) = self.0.get(a) {
+            return name.clone();
+        }
+        if let Some(address) = crate::poly::address_of(a) {
+            return crate::poly::label(address, "");
+        }
+        a.get(..10)
+            .map_or_else(|| a.to_owned(), |s| format!("{s}…"))
     }
 }
 
@@ -907,6 +912,9 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
         g.accounts.len(),
         g.candidates.len()
     )?;
+    if let Some(line) = crate::poly::check_line(c)? {
+        writeln!(s, "{line}")?;
+    }
     if follow::auto(c)? {
         s.push_str("新关联账号自动跟单：已打开，可在网页控制台“集群”页关闭\n");
     }
@@ -1166,6 +1174,16 @@ pub(crate) fn explain(reason: &str, cfg: &Config) -> String {
                 (cfg.expiry / 1000).max(1)
             );
         }
+        crate::engine::POLY_LATE => {
+            return format!(
+                "没跟：在 Polymarket 下注后超过 {} 秒才收到，信号太旧",
+                (cfg.poly_buy_ms / 1000).max(1)
+            );
+        }
+        crate::engine::POLY_EARLY => {
+            "没跟：对方在 Polymarket 提前下注，那时 Predict 的这一场还没开放交易"
+        }
+        crate::engine::POLY_AFTER => "没跟卖：场次结束后才看到对方在 Polymarket 卖出，持有到结算",
         "临近收盘" => return format!("没跟：{}", near_close(cfg)),
         "被动买入" => "没跟：目标的挂单被别人吃掉，只跟目标主动买入",
         "仅观察" => "没跟：这个钱包只观察，不在跟随名单",

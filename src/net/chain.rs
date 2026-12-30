@@ -598,12 +598,12 @@ pub(super) struct Seen {
     pub header_ms: i64,
 }
 /// What is behind when a real-time fill of a tracked wallet is decided on.
-struct Behind {
+pub(super) struct Behind {
     why: Option<String>,
     brief: bool,
 }
 impl Behind {
-    fn now(
+    pub(super) fn now(
         c: &Connection,
         cfg: &Config,
         market: &str,
@@ -620,23 +620,23 @@ impl Behind {
             why: (!faults.is_empty()).then(|| faults.join("、")),
         })
     }
-    fn any(&self) -> bool {
+    pub(super) fn any(&self) -> bool {
         self.why.is_some()
     }
-    fn hold(&self) -> Hold<'_> {
+    pub(super) fn hold(&self) -> Hold<'_> {
         Hold {
             why: self.why.as_deref(),
             brief: self.brief,
         }
     }
 }
-/// The call of [`MULTICALL`] that reads the USDT balance of each of `wallets`: a list of
+/// The call of [`MULTICALL`] that reads how much of `token` each of `wallets` has: a list of
 /// contracts with what each is asked. Offsets count bytes from the first one of the list.
-fn balance_calls(wallets: &[String]) -> Result<String> {
+pub(super) fn balance_calls(token: &str, wallets: &[String]) -> Result<String> {
     // The contract, where its question begins, how long that is, and the question itself,
     // a selector and an address, filled up to whole words.
     const ENTRY: usize = 5 * 32;
-    let (count, usdt) = (wallets.len(), topic_address(USDT));
+    let (count, token) = (wallets.len(), topic_address(token));
     let selector = keccak("aggregate((address,bytes)[])");
     let mut data = format!("{}{:064x}{count:064x}", &selector[..10], 32);
     for i in 0..count {
@@ -644,18 +644,21 @@ fn balance_calls(wallets: &[String]) -> Result<String> {
     }
     for wallet in wallets {
         let (wallet, fill) = (topic_address(&address(wallet)?), "0".repeat(56));
-        data.push_str(&format!("{}{:064x}{:064x}", &usdt[2..], 64, 36));
+        data.push_str(&format!("{}{:064x}{:064x}", &token[2..], 64, 36));
         data.push_str(&format!("70a08231{}{fill}", &wallet[2..]));
     }
     Ok(data)
 }
 /// What that call returned: the block it ran at, and the balances in the order asked for.
-fn balance_answers(data: &str, wallets: &[String], n: u64) -> Result<Balances> {
+/// With `n`, that has to be the block.
+pub(super) fn balance_answers(data: &str, wallets: &[String], n: Option<u64>) -> Result<Balances> {
     let count = wallets.len();
     ensure!(hex(data, 32 * (3 + 3 * count)), "批量余额返回数量异常");
     let word = |i: usize| Amount::from_hex(&data[2 + 64 * i..2 + 64 * (i + 1)]);
     let is = |i: usize, v: usize| Ok::<_, anyhow::Error>(word(i)?.0 == v as u128);
-    ensure!(word(0)?.0 == u128::from(n), "批量余额来自另一个区块");
+    if let Some(n) = n {
+        ensure!(word(0)?.0 == u128::from(n), "批量余额来自另一个区块");
+    }
     ensure!(is(1, 64)? && is(2, count)?, "批量余额返回格式异常");
     let mut found = Balances::new();
     for (i, wallet) in wallets.iter().enumerate() {
@@ -811,8 +814,12 @@ impl ReadClients {
     }
     /// The balances of all `wallets` at block `n`, with one request.
     async fn balances(&self, wallets: &[String], n: u64) -> Result<Balances> {
-        let call = json!([{"to":MULTICALL,"data":balance_calls(wallets)?},height(n)]);
-        balance_answers(&scalar(&self.rpc("eth_call", call).await?)?, wallets, n)
+        let call = json!([{"to":MULTICALL,"data":balance_calls(USDT, wallets)?},height(n)]);
+        balance_answers(
+            &scalar(&self.rpc("eth_call", call).await?)?,
+            wallets,
+            Some(n),
+        )
     }
     async fn code(&self, a: &str, n: u64) -> Result<Code> {
         let s = scalar(

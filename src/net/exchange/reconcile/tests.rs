@@ -6388,3 +6388,143 @@ async fn a_short_outage_only_delays_a_follow_sell() -> Result<()> {
     assert!(s.queue()?.is_empty());
     s.untroubled()
 }
+
+/// A bet that an account makes on Polymarket is bought here, and its sale sold, by orders
+/// that pass every check of the others. The time they have is counted from the bet there,
+/// by the limits for such bets.
+#[tokio::test]
+async fn a_bet_on_polymarket_is_copied_with_real_orders_within_their_own_time() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    let mut c = db::open(&t.path)?;
+    let account = "0x00000000000000000000000000000000000b0b01";
+    let leader = crate::poly::id(account);
+    let cfg = t.net.cfg.clone();
+    let limits = (cfg.expiry, cfg.poly_buy_ms, cfg.poly_sell_ms);
+    assert_eq!(limits, (15_000, 10_000, 60_000));
+    db::put(&c, "execution_cash", &amount("50"))?;
+    let list = |c: &mut Connection, follow: bool| -> Result<()> {
+        let items = crate::poly::parse(&format!("{account} 甲"), follow).0;
+        db::write(c, |c| {
+            let seen = crate::poly::preview(c, &cfg, &items, false, now())?.revision;
+            crate::poly::change(c, &cfg, &items, false, follow::By::Web, now(), &seen).map(|_| ())
+        })
+    };
+    list(&mut c, true)?;
+    let m = market()?;
+    // What the account did in a transaction of its own, `ago` milliseconds before now.
+    let bet = |side: &str, qty: u32, ago: i64| {
+        crate::poly::trade(&json!({
+            "proxy_wallet": account, "transaction_hash": keccak(format!("{side} {qty} {ago}")),
+            "slug": format!("btc-updown-5m-{}", m.start / 1000), "side": side, "outcome": "Up",
+            "size": qty, "price": 0.5, "timestamp": (now() - ago) / 1000,
+        }))
+    };
+    // The wallet as it is now, a book of now, and what the engine makes of the bet.
+    let comes = |c: &mut Connection, bet: &crate::poly::Trade, held: Amount| {
+        let mut m = m.clone();
+        m.valid_until = m.end;
+        let b = Book {
+            time: now(),
+            asks: vec![(amount("0.5"), amount("50"))],
+            bids: vec![(amount("0.48"), amount("50"))],
+        };
+        let mut cache = t.net.cache.try_write()?;
+        cache.install(m.clone())?;
+        cache.book(&m.id, b.clone());
+        db::put(c, "wallet_ready", &true)?;
+        wallet_check(c, held, now())?;
+        let mut total = crate::poly::Total::default();
+        total.add(bet)?;
+        db::write(c, |c| {
+            let fill = crate::poly::fresh(c, bet, total, &m)?.context("nothing new")?;
+            let ob = Observation {
+                fill: &fill,
+                market: &m,
+                book: Some(&b),
+                observed: now(),
+                now: now(),
+                history: false,
+            };
+            t.net.engine.ingest_poly(c, ob, None)
+        })
+    };
+    let holds = |c: &Connection| -> Result<Amount> {
+        let p = Portfolio::load(c, &cfg, now())?;
+        Ok(p.find_open_for("77", &leader).map_or(ZERO, |(_, p)| p.qty))
+    };
+
+    // Older than such a bet may be, though a trader here would still be followed.
+    let d = comes(&mut c, &bet("BUY", 1000, 12_000)?, ZERO)?;
+    assert_eq!((d.reason, d.intent), ("Poly 信号过期", None));
+    let buy = bet("BUY", 1000, 5_000)?;
+    let d = comes(&mut c, &buy, ZERO)?;
+    let hash = d.intent.context(d.reason)?;
+    let sub = db::get::<Submission>(&c, &format!("job:{hash}"))?.context("no order")?;
+    assert_eq!(sub.expires, buy.time + 10_000);
+    t.x.dispatch(&t.net, &t.take()?.unwrap()).await?;
+    t.x.poll(&t.net, &t.take()?.unwrap()).await?;
+    assert_eq!(t.calls.submits.load(SeqCst), 1);
+    let held = holds(&c)?;
+    assert!(held > amount("9"), "{held}");
+
+    // A sale there half a minute ago is still followed, all of it.
+    let sale = bet("SELL", 2000, 30_000)?;
+    let d = comes(&mut c, &sale, held)?;
+    let hash = d.intent.context(d.reason)?;
+    let sub = db::get::<Submission>(&c, &format!("job:{hash}"))?.context("no order")?;
+    assert!((now()..=sale.time + 60_000).contains(&sub.expires));
+    t.x.dispatch(&t.net, &t.take()?.unwrap()).await?;
+    let head = Head {
+        height: 53,
+        hash: keccak("53"),
+        time: now(),
+    };
+    db::put(&c, "head", &head)?;
+    t.x.poll(&t.net, &t.take()?.unwrap()).await?;
+    assert_eq!((t.calls.submits.load(SeqCst), holds(&c)?), (2, ZERO));
+    assert!(!db::flag(&c, "pause")? && !db::flag(&c, "lock:77")?);
+    let results = told(&c, "本人订单核对")?;
+    assert_eq!(results.len(), 2, "{results:?}");
+    for text in &results {
+        let named = text.contains("跟随 甲（Poly）") && !text.contains("poly-");
+        assert!(named, "{text}");
+    }
+
+    // An order that has not left yet does not, once the account is only watched.
+    let t = TestRun::init(false).await?;
+    let mut c = db::open(&t.path)?;
+    list(&mut c, true)?;
+    let mut total = crate::poly::Total::default();
+    let buy = bet("BUY", 1000, 1_000)?;
+    total.add(&buy)?;
+    // Everything else an order needs, from a buy that is not made.
+    assert!(t.plan(ZERO)?.is_none());
+    let (m, b) = {
+        let cache = t.net.cache.try_read()?;
+        (cache.markets["77"].clone(), cache.books["77"].clone())
+    };
+    wallet_check(&c, ZERO, now())?;
+    let d = db::write(&mut c, |c| {
+        let fill = crate::poly::fresh(c, &buy, total, &m)?.context("nothing new")?;
+        let ob = Observation {
+            fill: &fill,
+            market: &m,
+            book: Some(&b),
+            observed: now(),
+            now: now(),
+            history: false,
+        };
+        t.net.engine.ingest_poly(c, ob, None)
+    })?;
+    let hash = d.intent.context(d.reason)?;
+    list(&mut c, false)?;
+    assert!(t.take()?.is_none());
+    let i = Intent::by_hash(&c, &hash)?.unwrap();
+    assert_eq!(i.status, Status::Cancelled);
+    let why = told(&c, RESULT)?;
+    assert!(
+        why.len() == 1 && why[0].contains("甲（Poly）") && why[0].contains("不在跟单名单里"),
+        "{why:?}"
+    );
+    Ok(())
+}

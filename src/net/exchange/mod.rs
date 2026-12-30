@@ -413,7 +413,10 @@ impl Exchange {
             Some((_, Some(deadline))) if !plan.buy => {
                 ob.now.saturating_add(cfg.expiry).min(deadline)
             }
-            _ => ob.fill.time.saturating_add(cfg.expiry),
+            _ => {
+                let limit = cfg.expiry_for(&ob.fill.wallet, ob.fill.side);
+                ob.fill.time.saturating_add(limit)
+            }
         };
         let expiry = signal_expiry
             .min(market.valid_until)

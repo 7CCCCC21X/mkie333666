@@ -1701,6 +1701,236 @@ async fn the_cluster_page_adds_and_removes_funding_wallets() -> Result<()> {
 }
 
 #[tokio::test]
+async fn the_cluster_page_adds_and_removes_accounts_on_polymarket() -> Result<()> {
+    let s = Console::start(false).await?;
+    let mut c = db::open(&s.path)?;
+    let cfg = Config::load("config.json")?;
+    let first = "0x00000000000000000000000000000000000b0b01";
+    let second = "0x00000000000000000000000000000000000b0b02";
+    let accounts = || crate::poly::accounts(&c);
+    let a = s.get("/api/watch", Some(TOKEN)).await?;
+    let list = (&a.body["poly"], &a.body["poly_limit"]);
+    assert_eq!(list, (&json!([]), &json!(20)));
+
+    // Requests another site could make the browser send, and bodies the page never sends.
+    let text = format!("{first} 甲\nhttps://polymarket.com/profile/{second}");
+    let add = json!({"text": text, "follow": true});
+    let body = add.to_string();
+    let host = s.host();
+    for (extra, status) in [
+        (
+            "Sec-Fetch-Site: cross-site\r\nContent-Type: application/json\r\n",
+            403,
+        ),
+        (
+            "Origin: http://attacker.example\r\nContent-Type: application/json\r\n",
+            403,
+        ),
+        ("Content-Type: text/plain\r\n", 415),
+    ] {
+        let head = format!(
+            "POST /api/poly HTTP/1.1\r\nHost: {host}\r\n{extra}X-Console-Token: {TOKEN}\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        assert_eq!(s.send(&head, &body).await?.status, status, "{extra:?}");
+    }
+    let head = format!(
+        "POST /api/poly HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    assert_eq!(s.send(&head, &body).await?.status, 401);
+    let a = s.get("/api/poly", Some(TOKEN)).await?;
+    assert_eq!((a.status, a.header("allow")), (405, Some("POST")));
+    let many = (0..21)
+        .map(|i| format!("0x{:040x}", 0x1000 + i))
+        .collect::<Vec<_>>();
+    for (bad, why) in [
+        (json!({}), "格式不对"),
+        (json!({"text": [first]}), "格式不对"),
+        (json!({"text": first, "remark": "甲"}), "格式不对"),
+        (json!({"text": ""}), "一次填 1 到 20 个地址"),
+        (json!({"text": many.join("\n")}), "一次填 1 到 20 个地址"),
+        (json!({"text": "0x12 甲"}), "不是有效的账号地址：0x12"),
+        (
+            json!({"text": format!("https://bscscan.com/address/{first}")}),
+            "不是有效的账号地址",
+        ),
+        (json!({"text": "a.com/1 b.com/2 c.com/3 d.com/4"}), "4 处"),
+    ] {
+        let a = s.post_json("/api/poly", &bad).await?;
+        let said = a.body["error"].as_str().unwrap_or_default();
+        assert!(a.status == 400 && said.contains(why), "{bad}: {said}");
+    }
+    // Saving without the list the check saw is refused.
+    let a = s.post_json("/api/poly", &add).await?;
+    assert_eq!(
+        (a.status, a.body["error"].as_str()),
+        (409, Some("Poly 名单刚被改过，请重新发送"))
+    );
+    assert!(accounts()?.is_empty());
+
+    // A check says what saving would do and saves nothing.
+    let mut check = add.clone();
+    check["check"] = json!(true);
+    let plan = s.post_json("/api/poly", &check).await?;
+    assert_eq!(plan.status, 200, "{}", plan.body);
+    let lines = json!([
+        format!("添加，跟单：甲 {first}"),
+        format!("添加，跟单：{second}")
+    ]);
+    assert_eq!(plan.body["lines"], lines);
+    assert_eq!(
+        (
+            &plan.body["save"],
+            &plan.body["count"],
+            &plan.body["problems"]
+        ),
+        (&json!(2), &json!(2), &json!([]))
+    );
+    let terms = plan.body["terms"].as_str().unwrap();
+    assert!(
+        terms.contains("在 Predict 同一场买同方向") && !terms.contains("真钱"),
+        "{terms}"
+    );
+    assert!(accounts()?.is_empty() && s.alerts("Poly 名单已修改")?.is_empty());
+
+    // Saved against that list: the page shows it, Telegram is told, the audit says who.
+    let mut save = add.clone();
+    save["revision"] = plan.body["revision"].clone();
+    let a = s.post_json("/api/poly", &save).await?;
+    assert_eq!(a.status, 200, "{}", a.body);
+    let changes = a.body["changes"].as_array().unwrap();
+    assert_eq!(changes[..2], *lines.as_array().unwrap(), "{changes:?}");
+    let rows = a.body["poly"].as_array().unwrap();
+    let of = |rows: &[Value], address: &str| {
+        let id = json!(crate::poly::id(address));
+        rows.iter().find(|r| r["address"] == id).unwrap().clone()
+    };
+    assert_eq!(rows.len(), 2);
+    let (one, two) = (of(rows, first), of(rows, second));
+    assert_eq!(
+        (&one["name"], &one["follow"], &one["cash"]),
+        (&json!("甲（Poly）"), &json!(true), &Value::Null)
+    );
+    assert_eq!(two["name"], json!("Poly 0x000000…"));
+    assert_eq!(accounts()?[first].name, "甲");
+    // They are no accounts on Predict: the other table does not have them.
+    let others = a.body["accounts"].as_array().unwrap();
+    let theirs = |r: &&Value| r["address"].as_str().is_some_and(crate::poly::is);
+    assert_eq!(others.iter().filter(theirs).count(), 0);
+    let sent = s.alerts("Poly 名单已修改")?;
+    assert_eq!(sent.len(), 1);
+    assert!(
+        sent[0].contains("来自网页控制台：Poly 名单已修改") && !sent[0].contains("poly-"),
+        "{}",
+        sent[0]
+    );
+    let audit: String = c.query_row(
+        "SELECT data FROM audit WHERE kind='poly_accounts' ORDER BY id DESC LIMIT 1",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&audit)?["by"],
+        json!("web"),
+        "{audit}"
+    );
+    // The same check again is stale: the list has changed since.
+    let a = s.post_json("/api/poly", &save).await?;
+    assert_eq!(a.status, 409, "{}", a.body);
+
+    // One of them by itself: watched only, and with a share and limits of its own.
+    let ask = json!({"text": crate::poly::id(second), "check": true});
+    let plan = s.post_json("/api/poly", &ask).await?;
+    assert_eq!(plan.body["lines"], json!([format!("改为只观察：{second}")]));
+    let save = json!({"text": second, "revision": plan.body["revision"]});
+    let a = s.post_json("/api/poly", &save).await?;
+    let two = of(a.body["poly"].as_array().unwrap(), second);
+    assert_eq!((a.status, &two["follow"]), (200, &json!(false)));
+    let ratio = json!({"wallet": crate::poly::id(first), "ratio": "0.03", "check": true});
+    let plan = s.post_json("/api/wallet-ratio", &ratio).await?;
+    assert_eq!(plan.status, 200, "{}", plan.body);
+    // What is shown of it is the address, not the id that names the account in the ledger.
+    let mut shown = plan.body.clone();
+    assert_eq!(shown["wallet"].take(), json!(crate::poly::id(first)));
+    assert!(!shown.to_string().contains("poly-"), "{shown}");
+    let ratio = json!({
+        "wallet": crate::poly::id(first),
+        "ratio": "0.03",
+        "revision": plan.body["revision"],
+        "global_risk_revision": plan.body["global_risk_revision"],
+    });
+    let a = s.post_json("/api/wallet-ratio", &ratio).await?;
+    assert_eq!(a.status, 200, "{}", a.body);
+    let a = s.get("/api/watch", Some(TOKEN)).await?;
+    let one = of(a.body["poly"].as_array().unwrap(), first);
+    assert_eq!(one["rule"]["ratio"], json!("0.03"), "{one}");
+    let set = s.alerts("单钱包跟单比例已修改")?;
+    assert!(
+        set.len() == 1 && !set[0].contains("poly-") && set[0].contains("甲"),
+        "{set:?}"
+    );
+
+    // Its bets stand among the decisions and in the review under its name.
+    let m = {
+        let set = crate::config::read_json::<crate::replay::Simulation>("simulation.json")?;
+        set.market(Path::new("fixtures"))?
+    };
+    let row = json!({
+        "proxy_wallet": first,
+        "transaction_hash": crate::protocol::keccak("bet"),
+        "slug": format!("btc-updown-5m-{}", m.start / 1000),
+        "side": "BUY", "outcome": "Up", "size": 1000, "price": 0.5,
+        "timestamp": m.start / 1000 + 30,
+    });
+    let bet = crate::poly::trade(&row)?;
+    let mut total = crate::poly::Total::default();
+    total.add(&bet)?;
+    let e = crate::engine::Engine::new(&cfg, &Watchlist::load("watchlist.json")?);
+    let seen = m.start + 32_000;
+    db::write(&mut c, |c| {
+        let fill = crate::poly::fresh(c, &bet, total, &m)?.context("nothing new")?;
+        let o = crate::engine::Observation {
+            fill: &fill,
+            market: &m,
+            book: None,
+            observed: seen,
+            now: seen,
+            history: false,
+        };
+        e.ingest_poly(c, o, None).map(|_| ())
+    })?;
+    let a = s.get("/api/decisions", Some(TOKEN)).await?;
+    let row = &a.body[0];
+    assert_eq!(
+        (&row["wallet"], &row["name"]),
+        (&json!(crate::poly::id(first)), &json!("甲（Poly）")),
+        "{}",
+        a.body
+    );
+
+    // Removing is checked and saved the same way, and takes its own share with it.
+    let gone = json!({"text": first, "remove": true, "check": true});
+    let plan = s.post_json("/api/poly", &gone).await?;
+    assert_eq!(
+        plan.body["lines"],
+        json!([format!("移除：甲 {first}")]),
+        "{}",
+        plan.body
+    );
+    assert!(plan.body["terms"].as_str().unwrap().contains("移除后"));
+    let gone = json!({"text": first, "remove": true, "revision": plan.body["revision"]});
+    let a = s.post_json("/api/poly", &gone).await?;
+    assert_eq!(a.status, 200, "{}", a.body);
+    assert_eq!(a.body["poly"].as_array().unwrap().len(), 1);
+    let left = db::open(&s.path)?;
+    assert!(!crate::poly::accounts(&left)?.contains_key(first));
+    assert!(!crate::risk::wallet_rules(&left)?.contains_key(&crate::poly::id(first)));
+    assert_eq!(s.alerts("Poly 名单已修改")?.len(), 3);
+    Ok(())
+}
+
+#[tokio::test]
 async fn concurrent_follow_revision_conflict_and_review_cache_invalidation() -> Result<()> {
     let s = Console::start(false).await?;
     let cfg = Config::load("config.json")?;
@@ -4007,11 +4237,12 @@ async fn a_wallet_change_decided_on_other_global_limits_is_refused() -> Result<(
 /// until both are the same build the console only stops trading.
 #[tokio::test]
 async fn a_console_of_another_build_than_the_bot_changes_no_settings() -> Result<()> {
-    const WRITES: [&str; 13] = [
+    const WRITES: [&str; 14] = [
         "/api/limits",
         "/api/follow",
         "/api/follow-auto",
         "/api/funders",
+        "/api/poly",
         "/api/wallet-rule",
         "/api/wallet-ratio",
         "/api/mute",

@@ -102,9 +102,20 @@ pub fn list(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<List> {
         None => Ok(configured(cfg, w, db::flag(c, "live")?)),
     }
 }
+/// Everybody the bot copies: the list in force, and the accounts on Polymarket by the ids
+/// they have as traders.
+pub fn copied(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<List> {
+    let mut all = list(c, cfg, w)?;
+    all.extend(crate::poly::followed(c)?);
+    Ok(all)
+}
 /// Whether the list in force has `a`. Read for every decision, so SQLite looks it up in
-/// place. None before the first start of this version.
+/// place. None before the first start of this version. An account on Polymarket stands in
+/// the list of its own.
 pub fn has(c: &Connection, a: &str) -> Result<Option<bool>> {
+    if crate::poly::is(a) {
+        return Ok(Some(crate::poly::follows(c, a)?));
+    }
     Ok(c.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM json_each(kv.value) AS j WHERE j.value=?1)
              FROM kv WHERE kv.key='follow'",
@@ -1804,6 +1815,10 @@ fn text_at(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<String
         s.push_str(&format!(
             "已屏蔽：{muted_in_graph} 个地址（不影响自动关联查询，可在控制台“集群”页取消屏蔽）\n"
         ));
+    }
+    if !g.poly.is_empty() {
+        s.push_str(&crate::poly::text(c, t)?);
+        s.push('\n');
     }
     let auto = if auto(c)? { "已打开" } else { "已关闭" };
     s.push_str(&format!(

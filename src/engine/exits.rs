@@ -1133,7 +1133,8 @@ impl Engine {
             let end = if closed {
                 Some(End::Closed)
             } else if pe.fill.time > time + CLOCK_SKEW_MS
-                || pe.observed_ms.saturating_sub(pe.fill.time) > cfg.expiry
+                || pe.observed_ms.saturating_sub(pe.fill.time)
+                    > cfg.expiry_for(&pe.fill.wallet, pe.fill.side)
             {
                 Some(End::Late)
             } else if time > pe.deadline(cfg) {

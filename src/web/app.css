@@ -268,6 +268,10 @@ td.wrap { white-space: normal; min-width: 200px; }
 tbody tr:hover { background: var(--wash); }
 tr.dim td { color: var(--ink-2); }
 .card:not(.flush) table th, .card:not(.flush) table td { padding-left: 0; }
+/* The buttons of a wide table stay in view while its other columns scroll under them. */
+@media (min-width: 1000px) {
+  .card:not(.flush) table .stay { position: sticky; right: 0; padding-left: 12px; background: linear-gradient(90deg, var(--grid) 1px, var(--surface) 1px); }
+}
 
 .filters { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; }
 .filters label { display: inline-flex; align-items: center; gap: 8px; color: var(--ink-2); }
@@ -301,7 +305,7 @@ dialog {
   color: var(--ink);
 }
 dialog::backdrop { background: rgba(0, 0, 0, 0.45); }
-dialog p { color: var(--ink-2); margin: 10px 0 18px; }
+dialog p { color: var(--ink-2); margin: 10px 0 18px; overflow-wrap: anywhere; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .seg { display: inline-flex; gap: 4px; flex-wrap: wrap; }
 .filters.compact { gap: 8px; }

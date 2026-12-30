@@ -197,7 +197,7 @@ pub fn record_shadow_zero_fill_requote(
         || time >= market.end
         || market.end - time < cfg.cutoff
         || orig_fill.time > time + CLOCK_SKEW_MS
-        || time - orig_fill.time > cfg.expiry
+        || time - orig_fill.time > cfg.expiry_for(&orig_fill.wallet, orig_fill.side)
         || db::get::<Direction>(c, &format!("winner:{}", market.id))?.is_some()
     {
         return Ok(false);
@@ -226,7 +226,7 @@ pub fn record_shadow_zero_fill_requote(
     {
         return Ok(false);
     }
-    let max_valid = (orig_fill.time + cfg.expiry)
+    let max_valid = (orig_fill.time + cfg.expiry_for(&orig_fill.wallet, orig_fill.side))
         .min(market.end - cfg.cutoff)
         .min(market.valid_until);
     let deadline = time
@@ -674,7 +674,7 @@ pub fn enqueue_zero_fill_requote(
         || time >= market.end
         || market.end - time < cfg.cutoff
         || orig_fill.time > time + CLOCK_SKEW_MS
-        || time - orig_fill.time > cfg.expiry
+        || time - orig_fill.time > cfg.expiry_for(&orig_fill.wallet, orig_fill.side)
         || db::get::<Direction>(c, &format!("winner:{}", market.id))?.is_some()
     {
         return Ok(false);
@@ -727,7 +727,7 @@ pub fn enqueue_zero_fill_requote(
     {
         return Ok(false);
     }
-    let max_valid = (orig_fill.time + cfg.expiry)
+    let max_valid = (orig_fill.time + cfg.expiry_for(&orig_fill.wallet, orig_fill.side))
         .min(market.end - cfg.cutoff)
         .min(market.valid_until);
     let deadline = time
@@ -960,10 +960,26 @@ impl<'a> From<Option<&'a str>> for Hold<'a> {
         Self { why, brief: false }
     }
 }
+/// A bet on Polymarket that was seen too late to be copied, by a limit of its own.
+pub(crate) const POLY_LATE: &str = "Poly 信号过期";
+/// One made while the round could not be traded on Predict yet. It can be there for a day
+/// before its start.
+pub(crate) const POLY_EARLY: &str = "Predict 还没开放这一场";
+/// A sale there that was seen when the round was over.
+pub(crate) const POLY_AFTER: &str = "场次结束后才看到卖出";
+/// The reason for not copying the buy `f` when it is too old.
+fn late_buy(f: &Fill) -> &'static str {
+    if crate::poly::is(&f.wallet) {
+        POLY_LATE
+    } else {
+        "买入信号过期"
+    }
+}
 const REST_BEHIND: &str = "REST对账过期";
 const RPC_FAILED: &str = "RPC节点异常";
 /// What is wrong with the sources that a real-time fill of `wallet` is checked against.
-/// Empty when it can be traded on.
+/// Empty when it can be traded on. A bet on Polymarket stands in no block of ours, and the
+/// second record is of trades on Predict: neither says anything about it.
 pub(crate) fn source_faults(
     c: &Connection,
     cfg: &Config,
@@ -976,10 +992,11 @@ pub(crate) fn source_faults(
             .is_some_and(|at| (-CLOCK_SKEW_MS..=cfg.reconcile_ms).contains(&(time - at))))
     };
     let mut faults = Vec::new();
-    if !current(format!("verified:{market}:{wallet}"))? {
+    let elsewhere = crate::poly::is(wallet);
+    if !elsewhere && !current(format!("verified:{market}:{wallet}"))? {
         faults.push("目标持仓待核验");
     }
-    if !current(format!("cursor:marketId:{market}"))? {
+    if !elsewhere && !current(format!("cursor:marketId:{market}"))? {
         faults.push(REST_BEHIND);
     }
     if db::get::<bool>(c, "health:BSC RPC")? != Some(true) {
@@ -1775,6 +1792,44 @@ impl Engine {
         self.evaluate(c, o, start, hold.into())
     }
 
+    /// Takes in a bet that an account made on Polymarket as its bet in the round `o.market`
+    /// here. [`crate::poly::fresh`] has worked out what is new of it. Its place among the
+    /// account's fills is the one it was taken in at: the data service has no better.
+    pub fn ingest_poly<'a>(
+        &self,
+        c: &Connection,
+        o: Observation<'_>,
+        hold: impl Into<Hold<'a>>,
+    ) -> Result<Decision> {
+        let start = Instant::now();
+        let mut f = o.fill.clone();
+        ensure!(crate::poly::is(&f.wallet), "不是 Poly 账号的成交");
+        let known =
+            db::get::<Target>(c, &format!("target:{}:{}", f.market, f.wallet))?.unwrap_or_default();
+        let last = known.last.map_or(0, |(block, _)| block);
+        (f.block, f.index) = ((o.observed.max(0) as u64).max(last.saturating_add(1)), 0);
+        if !db::raw(c, crate::poly::SOURCE, &f.id, o.observed, &f)? {
+            return Ok(Decision::skip("重复"));
+        }
+        let before = known.get(f.dir);
+        let late = crate::poly::settle_order(c, &mut f, before)?;
+        if f.qty == ZERO {
+            return Ok(Decision::skip("重复"));
+        }
+        let hold = if late {
+            Hold::from(Some("晚到的买入，它后面的卖出已经先看到"))
+        } else {
+            hold.into()
+        };
+        let history = o.history || late;
+        let o = Observation {
+            fill: &f,
+            history,
+            ..o
+        };
+        self.evaluate(c, o, start, hold)
+    }
+
     /// Consume one contiguous burst of a sell order, or a single immediate buy.
     /// Each tx/log still has its own durable raw record and REST reconciliation key.
     /// The strategy sees only price and volume of previously unconsumed increments.
@@ -2052,9 +2107,11 @@ impl Engine {
             return Ok(());
         }
         let context = db::get::<String>(c, &format!("context:{}", f.wallet))?.unwrap_or_default();
+        let poly = crate::poly::address_of(&f.wallet);
+        let address = poly.unwrap_or(&f.wallet);
         let who = match crate::monitor::context_name(c, &f.wallet)? {
-            Some(name) => format!("{name} {}", f.wallet),
-            None => f.wallet.clone(),
+            Some(name) => format!("{name} {address}"),
+            None => address.to_owned(),
         };
         let detail = context.trim_start_matches('·').trim_start();
         let extra = if let Some(ref hash) = decision.intent {
@@ -2109,9 +2166,14 @@ impl Engine {
         } else {
             format!("{} {extra}", decision.reason)
         };
-        let portfolio = predict_portfolio_url(&f.wallet)?;
+        let portfolio = match poly {
+            Some(_) => crate::poly::profile_url(&f.wallet)?,
+            None => predict_portfolio_url(&f.wallet)?,
+        };
         let tx_tail = if f.tx.is_empty() {
             String::new()
+        } else if poly.is_some() {
+            crate::poly::transaction_url(&f.tx).map_or_else(|_| String::new(), |u| format!("\n{u}"))
         } else {
             let tx_url = bscscan_transaction_url(&f.tx)
                 .unwrap_or_else(|_| format!("https://bscscan.com/tx/{}", f.tx));
@@ -2776,8 +2838,10 @@ impl Engine {
                 || db::get::<Direction>(c, &format!("winner:{}", market.id))?.is_some()
             {
                 Some(("市场不符或不可交易", "等待回落期间市场已关闭或结算"))
-            } else if w.fill.time > time + CLOCK_SKEW_MS || time - w.fill.time > self.cfg.expiry {
-                Some(("买入信号过期", "等待回落期间买入信号已过期"))
+            } else if w.fill.time > time + CLOCK_SKEW_MS
+                || time - w.fill.time > self.cfg.expiry_for(&w.fill.wallet, w.fill.side)
+            {
+                Some((late_buy(&w.fill), "等待回落期间买入信号已过期"))
             } else if market.end - time < self.cfg.cutoff {
                 Some(("临近收盘", "等待回落期间进入收盘禁开期"))
             } else if self.has_recent_target_sell(
@@ -4243,7 +4307,7 @@ impl Engine {
             miss.diag.catchup_shares = diag_catchup;
             miss.diag.limit_reason = diag_limit_reason.clone();
             if allow_register_wait && miss.can_wait && risk.limit_wait_ms > 0 {
-                let max_valid = (f.time + cfg.expiry)
+                let max_valid = (f.time + cfg.expiry_for(&f.wallet, f.side))
                     .min(m.end - cfg.cutoff)
                     .min(m.valid_until);
                 let deadline = time
@@ -4901,6 +4965,13 @@ impl Engine {
             }
             Ok(())
         };
+        // A sale on Predict is seen at once, one on Polymarket after some seconds. Those of a
+        // round's last moments come when it is over: nothing of it can be sold any more, what
+        // is held is settled as it is, and there is nothing in it for a person to check.
+        if follow_sell && crate::poly::is(&f.wallet) && time >= m.end {
+            save_exit_gap(c, held_qty, POLY_AFTER)?;
+            return Ok(Decision::skip(POLY_AFTER));
+        }
         if history {
             let cause = hold.why.unwrap_or("历史补账");
             let role = if listed { "跟单中" } else { "仅观察" };
@@ -4980,6 +5051,9 @@ impl Engine {
             ));
         }
         let open_from = m.trade_open();
+        if buy && crate::poly::is(&f.wallet) && f.time < open_from {
+            return Ok(Decision::skip(POLY_EARLY));
+        }
         if m.asset != cfg.asset
             || m.seconds != cfg.seconds
             || m.end.checked_sub(m.start) != Some(cfg.seconds * 1000)
@@ -5205,8 +5279,8 @@ impl Engine {
                     return Ok(Decision::skip("有未完成订单"));
                 }
             }
-            if f.time > time + CLOCK_SKEW_MS || time - f.time > cfg.expiry {
-                return Ok(Decision::skip("买入信号过期"));
+            if f.time > time + CLOCK_SKEW_MS || time - f.time > cfg.expiry_for(&f.wallet, f.side) {
+                return Ok(Decision::skip(late_buy(f)));
             }
             if m.end - time < cfg.cutoff {
                 return Ok(Decision::skip("临近收盘"));
@@ -5423,7 +5497,7 @@ impl Engine {
             )?;
             return Ok(Decision::skip("仓位未知"));
         };
-        if f.time > time + CLOCK_SKEW_MS || time - f.time > cfg.expiry {
+        if f.time > time + CLOCK_SKEW_MS || time - f.time > cfg.expiry_for(&f.wallet, f.side) {
             save_exit_gap(c, held_qty, "卖出信号过期")?;
             db::pause(c, &f.id, "卖出信号过期，先核对实际仓位")?;
             return Ok(Decision::skip("卖出信号过期"));
@@ -5975,6 +6049,8 @@ fn is_missed_buy_trigger(reason: &str) -> bool {
             | "已暂停开仓"
             | "有未完成订单"
             | "买入信号过期"
+            | POLY_LATE
+            | POLY_EARLY
             | "临近收盘"
             | "目标双边持仓"
             | "等待期间目标已减仓"

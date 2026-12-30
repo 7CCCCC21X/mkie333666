@@ -228,7 +228,7 @@ const WALLET_RATIO_CONFIRM_TAG: &str = "confirm_wratio";
 /// A confirmation counts only this soon after the tap that asked for it.
 const CONFIRM_MS: i64 = 60_000;
 /// The list behind Telegram's menu button. Picking one sends it at once, like typing it.
-const MENU: [(&str, &str); 45] = [
+const MENU: [(&str, &str); 48] = [
     ("status", "查看数据源、暂停状态和持仓"),
     (
         "check",
@@ -358,6 +358,9 @@ const MENU: [(&str, &str); 45] = [
         "unfund",
         "移除资金钱包：发送后直接回复地址，核对后确认才保存",
     ),
+    ("poly", "跟单 Poly 账号，单发看名单"),
+    ("polywatch", "只观察 Poly 账号"),
+    ("unpoly", "移除 Poly 账号"),
     ("pause", "暂停开仓，仍会跟随减仓（立即执行）"),
     ("emergency", "紧急停止全部自动交易，包括减仓（立即执行）"),
     ("menu", "显示按钮"),
@@ -386,6 +389,7 @@ const MENU_TEXT: &str = "按钮在输入框下方：
 私信机器人：
 • 改跟单名单：点“添加跟单”或发 /follow、/watch、/unfollow，核对后 60 秒内点确认保存。
 • 盯资金钱包：发 /fund 地址 备注 添加，/unfund 地址 移除，单发 /fund 看现在盯的。它给新地址转 Gas 或 USDT 会提醒，并继续盯收款地址转出的 USDT。
+• Poly 账号：发 /poly 地址 备注 跟单，/polywatch 只观察，/unpoly 移除，单发 /poly 看名单。它们在 Polymarket 的 BTC 5 分钟场下注后，满足跟单条件就在 Predict 同一场买同方向。
 • 唤醒与刷新：发 /wake 地址或名称 手动唤醒，/refresh 地址或名称 立即核验（不改跟单授权）。
 • 切跟单模式：发 /mode independent（多地址独立跟单）、/mode single（单地址先到先跟）或 /mode quorum 2（多钱包同向确认）。
 • 设全局跟单比例/固定金额：发 /ratio 5% 50 net（按目标实时净持仓 5%，上限 50 U）、/ratio 10% 50 或 /fixed 20。
@@ -442,8 +446,8 @@ impl Act {
         }
     }
 }
-/// A change of the follow list or of the funding wallets, asked for with addresses in a
-/// private chat.
+/// A change of the follow list, of the funding wallets or of the accounts on Polymarket,
+/// asked for with addresses in a private chat.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Follow,
@@ -452,14 +456,21 @@ enum Mode {
     /// A wallet whose gas and USDT going out are watched, see `monitor::funders_change`.
     Fund,
     Unfund,
+    /// An account on Polymarket, see `poly::change`.
+    Poly,
+    PolyWatch,
+    Unpoly,
 }
 impl Mode {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 8] = [
         Self::Follow,
         Self::Watch,
         Self::Unfollow,
         Self::Fund,
         Self::Unfund,
+        Self::Poly,
+        Self::PolyWatch,
+        Self::Unpoly,
     ];
     fn command(self) -> &'static str {
         match self {
@@ -468,6 +479,9 @@ impl Mode {
             Self::Unfollow => "/unfollow",
             Self::Fund => "/fund",
             Self::Unfund => "/unfund",
+            Self::Poly => "/poly",
+            Self::PolyWatch => "/polywatch",
+            Self::Unpoly => "/unpoly",
         }
     }
     fn title(self) -> &'static str {
@@ -477,6 +491,9 @@ impl Mode {
             Self::Unfollow => "取消跟单",
             Self::Fund => "添加资金钱包",
             Self::Unfund => "移除资金钱包",
+            Self::Poly => "跟单 Poly 账号",
+            Self::PolyWatch => "只观察 Poly 账号",
+            Self::Unpoly => "移除 Poly 账号",
         }
     }
     fn confirm_button(self) -> &'static str {
@@ -486,6 +503,9 @@ impl Mode {
             Self::Unfollow => "确认取消跟单",
             Self::Fund => "确认添加资金钱包",
             Self::Unfund => "确认移除资金钱包",
+            Self::Poly => "确认跟单 Poly",
+            Self::PolyWatch => "确认只观察 Poly",
+            Self::Unpoly => "确认移除 Poly",
         }
     }
     /// Ends the id of the reply that asks for a confirmation, and names the request.
@@ -496,6 +516,9 @@ impl Mode {
             Self::Unfollow => "confirm_unfollow",
             Self::Fund => "confirm_fund",
             Self::Unfund => "confirm_unfund",
+            Self::Poly => "confirm_poly",
+            Self::PolyWatch => "confirm_polywatch",
+            Self::Unpoly => "confirm_unpoly",
         }
     }
     /// Ends the id of the prompt that asks for addresses, whose reply box opens by itself.
@@ -506,6 +529,9 @@ impl Mode {
             Self::Unfollow => "ask_unfollow",
             Self::Fund => "ask_fund",
             Self::Unfund => "ask_unfund",
+            Self::Poly => "ask_poly",
+            Self::PolyWatch => "ask_polywatch",
+            Self::Unpoly => "ask_unpoly",
         }
     }
     /// Opens that prompt. A reply to a message of this bot holding it is this change.
@@ -516,23 +542,37 @@ impl Mode {
             Self::Unfollow => "回复这条消息，发送要取消跟单的钱包地址",
             Self::Fund => "回复这条消息，发送要盯的资金钱包地址",
             Self::Unfund => "回复这条消息，发送要移除的资金钱包地址",
+            Self::Poly => "回复这条消息，发送要跟单的 Poly 账号地址",
+            Self::PolyWatch => "回复这条消息，发送只观察的 Poly 账号地址",
+            Self::Unpoly => "回复这条消息，发送要移除的 Poly 账号地址",
         }
     }
     /// Shown in the empty reply box. Telegram allows 64 characters.
     fn placeholder(self) -> &'static str {
-        match self {
-            Self::Unfollow | Self::Unfund => "0x 地址，一行一个",
-            Self::Follow | Self::Watch | Self::Fund => "0x 地址 备注，一行一个",
+        if self.removes() {
+            "0x 地址，一行一个"
+        } else {
+            "0x 地址 备注，一行一个"
         }
     }
-    /// Whether the change is one of the funding wallets, and not of the follow list.
+    /// Whether the change is one of the funding wallets.
     fn funding(self) -> bool {
         matches!(self, Self::Fund | Self::Unfund)
+    }
+    /// Whether the change is one of the accounts on Polymarket.
+    fn polymarket(self) -> bool {
+        matches!(self, Self::Poly | Self::PolyWatch | Self::Unpoly)
+    }
+    /// Whether it takes addresses off its list.
+    fn removes(self) -> bool {
+        matches!(self, Self::Unfollow | Self::Unfund | Self::Unpoly)
     }
     /// What the change is made to, as a chat names it.
     fn list(self) -> &'static str {
         if self.funding() {
             "资金钱包"
+        } else if self.polymarket() {
+            "Poly 名单"
         } else {
             "跟单名单"
         }
@@ -603,8 +643,9 @@ enum Ask {
     Cancel,
     /// Addresses after /follow, /watch or /unfollow: checked, then saved by its button.
     Change(Mode),
-    /// Addresses pasted without a command, which ask to follow them.
-    Paste,
+    /// Addresses pasted without a command, which ask to follow them. Links to polymarket.com
+    /// ask for that list.
+    Paste(Mode),
     /// One of those commands without an address, or the 添加跟单 button: a prompt whose
     /// reply box opens by itself.
     Prompt(Mode),
@@ -841,8 +882,14 @@ fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
                     if text.trim_start().starts_with('/') {
                         return None;
                     }
-                    let (items, bad) = follow::parse(text, true);
-                    (!items.is_empty() && bad.is_empty()).then_some(Ask::Paste)
+                    let whole = |(items, bad): (Vec<Item>, Vec<String>)| {
+                        !items.is_empty() && bad.is_empty()
+                    };
+                    if crate::poly::has_link(text) {
+                        return whole(crate::poly::parse(text, true))
+                            .then_some(Ask::Paste(Mode::Poly));
+                    }
+                    whole(follow::parse(text, true)).then_some(Ask::Paste(Mode::Follow))
                 })?,
         },
     })
@@ -1372,6 +1419,18 @@ fn resolve_wallet_for_ratio(
     }
     let g = crate::monitor::Graph::load(c, w)?;
     let rules = risk::wallet_rules(c)?;
+    // An account on Polymarket goes by its own id. Its plain address finds it as well,
+    // unless a wallet here has the same one.
+    let poly = |a: &str| {
+        g.poly
+            .contains_key(a)
+            .then(|| (crate::poly::id(a), crate::poly::label(a, &g.poly[a].name)))
+    };
+    if let Some(a) = crate::poly::linked(q) {
+        return Ok(poly(&a).ok_or_else(|| {
+            format!("未在 Poly 名单中找到 {a}。\n请先使用 /poly 或 /polywatch 添加后再设置比例。")
+        }));
+    }
     if let Some(addr) = crate::units::extract_wallet_address(q) {
         if let Some(acc) = g.accounts.get(&addr) {
             return Ok(Ok((addr, acc.name.clone())));
@@ -1379,17 +1438,29 @@ fn resolve_wallet_for_ratio(
         if rules.contains_key(&addr) {
             return Ok(Ok((addr, String::new())));
         }
+        if let Some(found) = poly(&addr) {
+            return Ok(Ok(found));
+        }
         let cs = crate::units::checksum_address(&addr).unwrap_or_else(|_| addr.clone());
         return Ok(Err(format!(
             "未在观察名单中找到地址 {cs}。\n请先使用 /follow 或 /watch 添加该地址后再设置比例。"
         )));
     }
     let q_low = q.to_ascii_lowercase();
-    let mut exact: Vec<(String, String)> = g
+    let all: Vec<(String, String)> = g
         .accounts
         .iter()
-        .filter(|(_, acc)| !acc.name.is_empty() && acc.name.eq_ignore_ascii_case(q))
         .map(|(a, acc)| (a.clone(), acc.name.clone()))
+        .chain(
+            g.poly
+                .iter()
+                .map(|(a, x)| (crate::poly::id(a), x.name.clone())),
+        )
+        .collect();
+    let mut exact: Vec<(String, String)> = all
+        .iter()
+        .filter(|(_, name)| !name.is_empty() && name.eq_ignore_ascii_case(q))
+        .cloned()
         .collect();
     exact.sort_by(|x, y| x.0.cmp(&y.0));
     if exact.len() == 1 {
@@ -1401,19 +1472,18 @@ fn resolve_wallet_for_ratio(
             exact.len()
         );
         for (a, name) in exact.iter().take(10) {
-            let cs = crate::units::checksum_address(a).unwrap_or_else(|_| a.clone());
+            let cs = crate::poly::shown(a);
             msg.push_str(&format!("• {name}：{cs}\n"));
         }
         return Ok(Err(msg.trim_end().to_owned()));
     }
-    let mut partial: Vec<(String, String)> = g
-        .accounts
-        .iter()
-        .filter(|(a, acc)| {
+    let mut partial: Vec<(String, String)> = all
+        .into_iter()
+        .filter(|(a, name)| {
+            let a = crate::poly::address_of(a).unwrap_or(a);
             (q_low.starts_with("0x") && q_low.len() >= 6 && a.starts_with(&q_low))
-                || (!acc.name.is_empty() && acc.name.to_ascii_lowercase().contains(&q_low))
+                || (!name.is_empty() && name.to_ascii_lowercase().contains(&q_low))
         })
-        .map(|(a, acc)| (a.clone(), acc.name.clone()))
         .collect();
     partial.sort_by(|x, y| x.0.cmp(&y.0));
     match partial.len() {
@@ -1425,7 +1495,7 @@ fn resolve_wallet_for_ratio(
             let mut msg =
                 format!("「{q}」匹配到 {n} 个钱包，为防改错对象已拒绝操作，请改用完整 0x 地址：\n");
             for (a, name) in partial.iter().take(10) {
-                let cs = crate::units::checksum_address(a).unwrap_or_else(|_| a.clone());
+                let cs = crate::poly::shown(a);
                 let label = if name.is_empty() {
                     cs.clone()
                 } else {
@@ -1443,7 +1513,7 @@ fn wallet_ratios_page(c: &Connection, cfg: &Config, w: &Watchlist, time: i64) ->
     let risk = Risk::load(c, cfg)?;
     let rules = risk::wallet_rules(c)?;
     let g = crate::monitor::Graph::load(c, w)?;
-    let followed = follow::list(c, cfg, w)?;
+    let followed = follow::copied(c, cfg, w)?;
     let muted = follow::muted(c)?;
     let global_info = risk.effective_ratio_info(None);
     let mut addrs: BTreeSet<String> = followed.iter().cloned().collect();
@@ -1486,8 +1556,9 @@ fn wallet_ratios_page(c: &Connection, cfg: &Config, w: &Watchlist, time: i64) ->
                 .accounts
                 .get(a)
                 .map(|x| x.name.as_str())
+                .or_else(|| g.poly_labels.get(a).map(String::as_str))
                 .filter(|s| !s.is_empty());
-            let cs = crate::units::checksum_address(a).unwrap_or_else(|_| a.clone());
+            let cs = crate::poly::shown(a);
             let who = match name {
                 Some(n) => format!("{n} ({cs})"),
                 None => cs,
@@ -1544,8 +1615,8 @@ fn wallet_ratio_detail_page(
     let rule = rules.get(&addr);
     let info = risk.effective_ratio_info(rule);
     let global_info = risk.effective_ratio_info(None);
-    let followed = follow::list(c, cfg, w)?.contains(&addr);
-    let cs = crate::units::checksum_address(&addr).unwrap_or_else(|_| addr.clone());
+    let followed = follow::copied(c, cfg, w)?.contains(&addr);
+    let cs = crate::poly::shown(&addr);
     let who = if name.is_empty() {
         cs.clone()
     } else {
@@ -1670,7 +1741,7 @@ fn preview_wallet_ratio(
             }
             Ok(r) => Some(r),
             Err(msg) => {
-                let cs = crate::units::checksum_address(&addr).unwrap_or_else(|_| addr.clone());
+                let cs = crate::poly::shown(&addr);
                 return Ok((
                     format!("{msg}\n示例：/wratio {cs} 10% 或 /wratio {cs} default"),
                     None,
@@ -2557,15 +2628,20 @@ fn preview_maker(
 }
 /// The reply to addresses sent after /follow, /watch or /unfollow, and what its button saves:
 /// nothing when there is nothing to save or when the confirmation text would be truncated.
+/// The message has the number `code` and came at `time`.
 fn checked(
     c: &Connection,
     cfg: &Config,
     w: &Watchlist,
     mode: Mode,
     text: &str,
-    code: i64,
+    (code, time): (i64, i64),
 ) -> Result<(String, Vec<Item>, String)> {
-    let (items, bad) = follow::parse(addresses(text), mode == Mode::Follow);
+    let (items, bad) = if mode.polymarket() {
+        crate::poly::parse(addresses(text), mode == Mode::Poly)
+    } else {
+        follow::parse(addresses(text), mode == Mode::Follow)
+    };
     if items.len() > follow::MOST_ITEMS {
         return Ok((
             format!(
@@ -2578,9 +2654,11 @@ fn checked(
         ));
     }
     let p = if mode.funding() {
-        crate::monitor::funders_preview(c, cfg, w, &items, mode == Mode::Unfund)?
+        crate::monitor::funders_preview(c, cfg, w, &items, mode.removes())?
+    } else if mode.polymarket() {
+        crate::poly::preview(c, cfg, &items, mode.removes(), time)?
     } else {
-        follow::preview(c, cfg, w, &items, mode == Mode::Unfollow)?
+        follow::preview(c, cfg, w, &items, mode.removes())?
     };
     let mut reply = format!("{}前的核对：", mode.title());
     for line in &p.lines {
@@ -2589,6 +2667,9 @@ fn checked(
     }
     if !bad.is_empty() {
         reply.push_str(&format!("\n不是完整的地址，已跳过：{}", bad.join("、")));
+    }
+    if !mode.polymarket() && crate::poly::has_link(text) {
+        reply.push_str("\nPolymarket 的账号用 /poly 跟单，用 /polywatch 只观察。");
     }
     if !p.problems.is_empty() {
         reply.push_str(&format!("\n不能保存：{}", p.problems.join("；")));
@@ -2600,10 +2681,17 @@ fn checked(
     }
     if mode.funding() {
         reply.push_str(&format!("\n保存后盯 {} 个你添加的资金钱包", p.count));
+    } else if mode.polymarket() {
+        reply.push_str(&format!(
+            "\n保存后跟单 {} 个 Poly 账号。{}",
+            p.count,
+            crate::poly::terms(db::flag(c, "live")?, mode == Mode::Poly, mode.removes())
+        ));
     } else {
         reply.push_str(&format!("\n保存后跟单 {} 个账号", p.count));
     }
     reply.push_str(match mode {
+        Mode::Poly | Mode::PolyWatch | Mode::Unpoly => "",
         Mode::Follow if db::flag(c, "live")? => "，满足跟单条件时用执行钱包的真钱下单。",
         Mode::Follow => "。",
         Mode::Watch => "。只观察的账号不跟单，只提醒资金往来和余额。",
@@ -2641,9 +2729,9 @@ fn checked(
 }
 /// The prompt for addresses. Telegram opens its reply box on it, so the addresses can
 /// simply be sent. Leaving the list asks which accounts, so it shows them.
-fn prompt(c: &Connection, cfg: &Config, w: &Watchlist, mode: Mode) -> Result<String> {
+fn prompt(c: &Connection, cfg: &Config, w: &Watchlist, mode: Mode, time: i64) -> Result<String> {
     let mut s = format!("{}。\n一行一个 0x 地址", mode.prompt());
-    if !matches!(mode, Mode::Unfollow | Mode::Unfund) {
+    if !mode.removes() {
         s.push_str("，地址后面可以空一格写备注");
     }
     s.push_str(&format!(
@@ -2671,6 +2759,18 @@ fn prompt(c: &Connection, cfg: &Config, w: &Watchlist, mode: Mode) -> Result<Str
         Mode::Unfund => {
             s.push('\n');
             s.push_str(&crate::monitor::funders_text(c, w)?);
+        }
+        Mode::Poly | Mode::PolyWatch => {
+            s.push_str(match mode {
+                Mode::Poly => "\n账号在 Polymarket 的 BTC 5 分钟场下注后，满足跟单条件就在 Predict 同一场买同方向。",
+                _ => "\n只观察的账号不跟单，只提醒首笔下注和余额。",
+            });
+            s.push_str("\n要填账号的交易地址，就是 polymarket.com/profile/ 后面那个 0x 地址，不是登录用的钱包地址。也可以直接发主页链接。\n");
+            s.push_str(&crate::poly::text(c, time)?);
+        }
+        Mode::Unpoly => {
+            s.push('\n');
+            s.push_str(&crate::poly::text(c, time)?);
         }
     }
     Ok(s)
@@ -3450,7 +3550,7 @@ impl Bot {
         // The follow list changes only in a private chat, which Telegram gives the id of the
         // person in it. An address pasted in a group is talk, not a request.
         let private = m["chat"]["type"] == "private" && chat == user;
-        if matches!(asked, Ask::Paste | Ask::Reply(_)) && !private {
+        if matches!(asked, Ask::Paste(_) | Ask::Reply(_)) && !private {
             return Ok(false);
         }
         // A page reads a lot, so it is built before the write lock that fills wait on.
@@ -3791,8 +3891,11 @@ impl Bot {
                         mode.list()
                     )
                 }
-                Ask::Paste if !private => {
-                    "跟单名单只能在和机器人的私信里修改，请私信机器人。".to_owned()
+                Ask::Paste(mode) if !private => {
+                    format!(
+                        "{}只能在和机器人的私信里修改，请私信机器人。",
+                        mode.list()
+                    )
                 }
                 Ask::Change(mode) | Ask::Apply(mode, _) | Ask::Prompt(mode) | Ask::Reply(mode)
                     if self.settings.is_none() =>
@@ -3802,19 +3905,17 @@ impl Bot {
                         mode.title()
                     )
                 }
-                Ask::Paste if self.settings.is_none() => "跟单名单只能由常驻进程修改。".to_owned(),
+                Ask::Paste(mode) if self.settings.is_none() => {
+                    format!("{}只能由常驻进程修改。", mode.list())
+                }
                 Ask::Prompt(mode) => {
                     let (cfg, w) = self.settings.as_deref().context("缺少设置")?;
                     key = format!("{key}:{}", mode.ask_tag());
-                    prompt(c, cfg, w, mode)?
+                    prompt(c, cfg, w, mode, time)?
                 }
-                Ask::Change(_) | Ask::Reply(_) | Ask::Paste => {
-                    let mode = match asked {
-                        Ask::Change(mode) | Ask::Reply(mode) => mode,
-                        _ => Mode::Follow,
-                    };
+                Ask::Change(mode) | Ask::Reply(mode) | Ask::Paste(mode) => {
                     let (cfg, w) = self.settings.as_deref().context("缺少设置")?;
-                    let (reply, save, revision) = checked(c, cfg, w, mode, text, message)?;
+                    let (reply, save, revision) = checked(c, cfg, w, mode, text, (message, time))?;
                     if !save.is_empty() {
                         let tag = format!("{}:{message}", mode.tag());
                         db::put(c, &waiting_key, &(tag.as_str(), time))?;
@@ -3857,6 +3958,18 @@ impl Bot {
                                         )
                                     })
                                 })
+                            } else if mode.polymarket() {
+                                let remove = mode.removes();
+                                crate::poly::change(c, cfg, &items, remove, by, time, &revision)
+                                    .map(|_| {
+                                        crate::poly::accounts(c).map(|list| {
+                                            let copied = list.values().filter(|x| x.follow).count();
+                                            format!(
+                                                "已保存。现在跟单 {copied} 个 Poly 账号，只观察 {} 个。",
+                                                list.len() - copied
+                                            )
+                                        })
+                                    })
                             } else {
                                 follow::change_checked(c, cfg, w, &items, by, time, &revision).map(
                                     |_| {
@@ -4865,6 +4978,9 @@ mod tests {
                     "watch",
                     "fund",
                     "unfund",
+                    "poly",
+                    "polywatch",
+                    "unpoly",
                     "pause",
                     "emergency",
                     "menu"
@@ -5212,6 +5328,163 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_private_chat_changes_the_list_of_poly_accounts_on_its_buttons() -> Result<()> {
+        use crate::poly;
+        let mut c = db::memory()?;
+        let (bot, cfg, w) = follow_bot(&c)?;
+        let _ = bot.name.set("Predict_Bot".into());
+        let first = "0x00000000000000000000000000000000000B0b01";
+        let second = "0x00000000000000000000000000000000000b0b02";
+        let lower = first.to_ascii_lowercase();
+        let link = format!("https://polymarket.com/profile/{first}?tab=activity");
+        let list = |c: &Connection| -> Result<Vec<(String, bool, String)>> {
+            let list = poly::accounts(c)?.into_iter();
+            Ok(list.map(|(a, x)| (a, x.follow, x.name)).collect())
+        };
+        // The command alone says which address is meant, and opens the reply box.
+        let (reply, keys) = dm(&bot, &mut c, 1, 7, "/poly")?.unwrap();
+        for part in [
+            "\n回复这条消息，发送要跟单的 Poly 账号地址。\n",
+            "满足跟单条件就在 Predict 同一场买同方向",
+            "不是登录用的钱包地址",
+            "\nPoly 账号：跟单 0 个，只观察 0 个（最多 20 个）\n还没有添加",
+        ] {
+            assert!(reply.contains(part), "{part}: {reply}");
+        }
+        assert_eq!(keys.len(), 1);
+        assert!(keys[0].starts_with("回复："), "{keys:?}");
+        // A link to the page of the account does as an answer. Nothing is saved yet.
+        let answer = format!("{link} 甲");
+        let (reply, keys) = dm_reply(&bot, &mut c, 2, 7, &answer, Some(&reply))?.unwrap();
+        for part in [
+            &format!("前的核对：\n添加，跟单：甲 {lower}\n保存后跟单 1 个 Poly 账号。") as &str,
+            "两边各用自己的价格源结算，涨跌很小的场次结果可能相反。",
+            "\n60 秒内点“确认跟单 Poly #2”保存，点“取消”放弃。",
+        ] {
+            assert!(reply.contains(part), "{part}: {reply}");
+        }
+        assert!(!reply.contains("真钱"), "{reply}");
+        assert_eq!(keys, ["确认跟单 Poly #2", "取消"]);
+        assert!(list(&c)?.is_empty());
+        // The button of another list saves nothing.
+        let (reply, _) = dm(&bot, &mut c, 3, 7, "确认跟单 #2")?.unwrap();
+        assert!(reply.contains("没有保存"), "{reply}");
+        assert!(list(&c)?.is_empty() && follow::has(&c, &lower)? == Some(false));
+        // Its own does. Real money is named where the ledger is one with real money.
+        db::put(&c, "live", &true)?;
+        let (reply, keys) = dm(&bot, &mut c, 4, 7, &format!("/poly {first} 甲"))?.unwrap();
+        assert!(
+            reply.contains("就用执行钱包的真钱在 Predict 同一场买同方向"),
+            "{reply}"
+        );
+        let (reply, _) = dm(&bot, &mut c, 5, 7, &keys[0])?.unwrap();
+        assert!(
+            reply.ends_with("已保存。现在跟单 1 个 Poly 账号，只观察 0 个。"),
+            "{reply}"
+        );
+        db::put(&c, "live", &false)?;
+        assert_eq!(list(&c)?, [(lower.clone(), true, "甲".to_owned())]);
+        let audit: String = c.query_row(
+            "SELECT data FROM audit WHERE kind='poly_accounts' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let audit: Value = serde_json::from_str(&audit)?;
+        assert_eq!(
+            (audit["by"].as_str(), audit["user"].as_i64()),
+            (Some("telegram"), Some(7))
+        );
+        // The list of Predict is as it was.
+        assert_eq!(follow::has(&c, &lower)?, Some(false));
+        // Links sent without a command ask for this list.
+        let text = format!("https://polymarket.com/profile/{second}");
+        let (reply, keys) = dm(&bot, &mut c, 6, 7, &text)?.unwrap();
+        assert!(
+            reply.contains(&format!("\n添加，跟单：{second}\n")),
+            "{reply}"
+        );
+        assert_eq!(keys, ["确认跟单 Poly #6", "取消"]);
+        // As links in a command for wallets of Predict are not taken for one of those.
+        let (reply, keys) = dm(&bot, &mut c, 7, 7, &format!("/follow {text}"))?.unwrap();
+        assert!(
+            reply.contains("Polymarket 的账号用 /poly 跟单，用 /polywatch 只观察。"),
+            "{reply}"
+        );
+        assert!(!keys.iter().any(|k| k.starts_with("确认")), "{keys:?}");
+        // One that is only watched.
+        let (reply, keys) = dm(&bot, &mut c, 8, 7, &format!("/polywatch {second}"))?.unwrap();
+        assert!(
+            reply.contains(&format!(
+                "\n添加，只观察：{second}\n保存后跟单 1 个 Poly 账号。只观察的账号不跟单"
+            )),
+            "{reply}"
+        );
+        let (reply, _) = dm(&bot, &mut c, 9, 7, &keys[0])?.unwrap();
+        assert!(
+            reply.ends_with("已保存。现在跟单 1 个 Poly 账号，只观察 1 个。"),
+            "{reply}"
+        );
+        // A share of its own is set by the page, the address or the name.
+        let shown = crate::units::checksum_address(first)?;
+        for (id, who) in [(10, link.as_str()), (11, first), (12, "甲")] {
+            let (reply, _) = dm(&bot, &mut c, id, 7, &format!("/wratio {who} 3%"))?.unwrap();
+            let asked = format!("\n钱包：甲（Poly）（{shown}）\n");
+            assert!(reply.contains(&asked), "{who}: {reply}");
+        }
+        let missing = format!("https://polymarket.com/profile/0x{:040x}", 9);
+        let (reply, _) = dm(&bot, &mut c, 13, 7, &format!("/wratio {missing} 3%"))?.unwrap();
+        assert!(reply.contains("未在 Poly 名单中找到"), "{reply}");
+        let page = wallet_ratio_detail_page(&c, &cfg, &w, first, now())?;
+        assert!(page.contains(&format!("• /wratio {shown} 10%")), "{page}");
+        let page = wallet_ratios_page(&c, &cfg, &w, now())?;
+        assert!(page.contains(&format!("• 甲（Poly） ({shown})")), "{page}");
+        // /list has both lists.
+        let pages: Pages = Arc::new(move |c: &Connection, page: Page| match page {
+            Page::List => crate::follow::text(c, &cfg, &w),
+            _ => Ok(String::new()),
+        });
+        let bot = bot.with_pages(pages);
+        let (reply, _) = dm(&bot, &mut c, 14, 7, "/list")?.unwrap();
+        for part in [
+            "\nPoly 账号：跟单 1 个，只观察 1 个（最多 20 个）".to_owned(),
+            format!("\n{lower} 甲 · 跟单 · 还没有看到下注"),
+            format!("\n{second} · 只观察 · 还没有看到下注"),
+        ] {
+            assert!(reply.contains(&part), "{part}: {reply}");
+        }
+        // Removing shows who is there, checks, and saves on its own button.
+        let (reply, keys) = dm(&bot, &mut c, 15, 7, "/unpoly")?.unwrap();
+        assert!(
+            reply.contains("发送要移除的 Poly 账号地址")
+                && reply.contains(&format!("\n{lower} 甲")),
+            "{reply}"
+        );
+        assert!(keys[0].starts_with("回复："), "{keys:?}");
+        let (reply, keys) = dm(&bot, &mut c, 16, 7, &format!("/unpoly {first}"))?.unwrap();
+        assert!(
+            reply.contains("\n移除：甲") && reply.contains("保存后跟单 0 个 Poly 账号。"),
+            "{reply}"
+        );
+        assert_eq!(keys, ["确认移除 Poly #16", "取消"]);
+        dm(&bot, &mut c, 17, 7, &keys[0])?;
+        assert_eq!(list(&c)?, [(second.to_owned(), false, String::new())]);
+        // Outside a private chat the list cannot be changed.
+        let group = json!({"update_id":18,"message":{"message_id":18,"chat":{"id":-100,"type":"supergroup"},
+            "from":{"id":7},"text":format!("/poly@Predict_Bot {first}")}});
+        let mut shared = bot.clone();
+        shared.chats.push(-100);
+        shared.install(&c)?;
+        assert!(shared.handle(&mut c, &group)?);
+        let told: String = c.query_row(
+            "SELECT body FROM alerts WHERE kind='机器人状态' ORDER BY rowid DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )?;
+        assert!(told.contains("只能在和机器人的私信里修改"), "{told}");
+        assert_eq!(list(&c)?.len(), 1);
+        Ok(())
+    }
     #[test]
     fn a_private_chat_adds_and_removes_funding_wallets_on_their_buttons() -> Result<()> {
         let mut c = db::memory()?;
@@ -6540,7 +6813,10 @@ mod tests {
 
         // Pasting a Predict portfolio URL alone in DM triggers follow preview (Ask::Paste),
         // while a BscScan tx URL is NOT misrecognized as a wallet address.
-        assert_eq!(ask(expected_url, Some("Bot"), None), Some(Ask::Paste));
+        assert_eq!(
+            ask(expected_url, Some("Bot"), None),
+            Some(Ask::Paste(Mode::Follow))
+        );
         let tx_url = format!("https://bscscan.com/tx/{}", crate::protocol::keccak("tx1"));
         assert_eq!(ask(&tx_url, Some("Bot"), None), None);
         Ok(())

@@ -102,6 +102,15 @@ fn fills_of(
     market: Option<&Market>,
     wallet: &str,
 ) -> Result<Option<Vec<Fill>>> {
+    if crate::poly::is(wallet) {
+        let mut read = c.prepare_cached("SELECT payload FROM raw WHERE source='poly' AND id=?")?;
+        let mut rows = read.query([id])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let fill = serde_json::from_str::<Fill>(row.get_ref(0)?.as_str()?);
+        return Ok(fill.ok().filter(|f| f.wallet == wallet).map(|f| vec![f]));
+    }
     let Some(m) = market else {
         return Ok(None);
     };
@@ -216,8 +225,7 @@ pub(super) fn shares(
         let (history, reason): (bool, String) = (r.get(4)?, r.get(5)?);
         // An order that the bot made up for shares it was short of follows no fill of
         // theirs: the buys it makes up for are counted where they were seen.
-        let own = !id.starts_with(crate::protocol::FILL_ID);
-        if own {
+        if !crate::poly::is_fill(&id) {
             continue;
         }
         let x = by_wallet.entry(wallet.clone()).or_default();
@@ -493,7 +501,7 @@ pub fn shares_page(
         day_start(day + 1)
     };
     let names = Names::new(&Graph::load(c, w)?);
-    let followed = crate::follow::list(c, cfg, w)?;
+    let followed = crate::follow::copied(c, cfg, w)?;
     let rows = shares(c, cfg, &followed, from, to)?;
     let mut s = if day == today {
         format!(

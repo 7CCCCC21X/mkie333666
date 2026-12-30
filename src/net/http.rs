@@ -81,6 +81,12 @@ pub struct ReadClients {
     pub(crate) predict_ws: Url,
     key: Option<HeaderValue>,
     next_rest: Arc<AtomicI64>,
+    /// Polymarket: the public data service, the live feed of trades, and nodes of Polygon for
+    /// what the accounts hold. None of them wants a login.
+    poly_data: Url,
+    pub(crate) poly_feed: Url,
+    polygon: Arc<[Url]>,
+    next_poly: Arc<AtomicI64>,
 }
 /// A node's host name, the only part of its address that is ever shown.
 pub(crate) fn host(u: &Url) -> String {
@@ -240,6 +246,14 @@ impl ReadClients {
             predict_ws: "wss://ws.predict.fun/ws".parse()?,
             key,
             next_rest: Arc::new(AtomicI64::new(0)),
+            poly_data: "https://data-api.polymarket.com/".parse()?,
+            poly_feed: "wss://ws-live-data.polymarket.com/".parse()?,
+            polygon: [
+                "https://polygon-bor-rpc.publicnode.com/".parse()?,
+                "https://polygon.drpc.org/".parse()?,
+            ]
+            .into(),
+            next_poly: Arc::new(AtomicI64::new(0)),
         })
     }
     #[cfg(test)]
@@ -261,10 +275,13 @@ impl ReadClients {
         let api = rpc[0].join("v1/")?;
         let api_v2 = rpc[0].join("v2/")?;
         let predict_ws = ws[0].clone();
+        let (poly_data, polygon) = (rpc[0].join("poly/")?, rpc[0].join("polygon/")?);
         let mut c = Self::new(rpc, ws, Some(HeaderValue::from_static("local-only")))?;
         c.api = api;
         c.api_v2 = api_v2;
+        c.poly_feed = predict_ws.clone();
         c.predict_ws = predict_ws;
+        (c.poly_data, c.polygon) = (poly_data, [polygon].into());
         Ok(c)
     }
     pub fn has_api(&self) -> bool {
@@ -656,5 +673,40 @@ impl ReadClients {
         let data = payload(res).await?;
         ensure!(data["success"] != false, "Predict GET 返回失败");
         Ok(Some(data))
+    }
+    /// Asks the public data service of Polymarket. A limit of its own fails the request at
+    /// once, until it is over.
+    pub(crate) async fn poly_get(&self, path: &str, params: &[(&str, String)]) -> Result<Value> {
+        let ms = self.next_poly.load(Ordering::Relaxed) - now();
+        ensure!(ms <= 0, "接口限流中，约 {} 秒后再请求", (ms + 999) / 1000);
+        let res = self
+            .client
+            .get(self.poly_data.join(path)?)
+            .query(params)
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("接口连接失败"))?;
+        backoff(&res, &self.next_poly, API_PAUSE_MS);
+        payload(res).await
+    }
+    /// What the contract `to` on Polygon answers to `data`, as of the newest block of the
+    /// first public node that answers.
+    pub(crate) async fn polygon_call(&self, to: &str, data: &str) -> Result<String> {
+        let params = json!([{"to": to, "data": data}, "latest"]);
+        let body = json!({"jsonrpc":"2.0","id":1,"method":"eth_call","params":params});
+        let mut why = anyhow::anyhow!("没有 Polygon 节点");
+        for url in self.polygon.iter() {
+            let asked = async {
+                let res = self.client.post(url.clone()).json(&body).send().await;
+                let answer = payload(res.map_err(|_| anyhow::anyhow!("连接失败"))?).await?;
+                let result = answer["result"].as_str().map(str::to_owned);
+                result.with_context(|| format!("返回错误 {}", answer["error"]["code"]))
+            };
+            match asked.await {
+                Ok(data) => return Ok(data),
+                Err(e) => why = e.context(format!("Polygon 节点 {}", host(url))),
+            }
+        }
+        Err(why)
     }
 }

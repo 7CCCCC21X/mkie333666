@@ -323,7 +323,9 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
             match h["time"].as_i64() {
                 Some(time) => {
                     writeln!(s, "最新区块 {height}，{}", ago(t, time))?;
-                    if running && network && t.saturating_sub(time) > HEAD_STALE_MS {
+                    // The program says the same of its record, with more of the reason.
+                    let told = down.iter().any(|d| d == crate::net::chain::RECORD);
+                    if running && network && !told && t.saturating_sub(time) > HEAD_STALE_MS {
                         p.push(format!("最新区块停在 {}，链上数据可能中断", ago(t, time)));
                     }
                 }
@@ -2881,6 +2883,36 @@ mod tests {
         }
         // A stopped feed is the program, not the chain.
         assert!(!report.contains("链上数据可能中断"), "{report}");
+        Ok(())
+    }
+
+    /// The program tells of a record that is behind as a source of its own, with more of
+    /// the reason. The check does not count the same thing twice then.
+    #[test]
+    fn a_record_that_is_behind_is_one_thing_to_look_at() -> Result<()> {
+        let (c, cfg, w) = ledger(true)?;
+        healthy(&c)?;
+        db::put(&c, "head", &json!({"height": 7, "time": T - 300_000}))?;
+        let stale = "最新区块停在 5 分钟前，链上数据可能中断";
+        let report = text(&c, &cfg, &w, T)?;
+        assert!(
+            report.contains(stale),
+            "an older program says nothing: {report}"
+        );
+        db::put(&c, "health:链上记录", &false)?;
+        db::put(
+            &c,
+            "why:链上记录",
+            &"落后 5 分 0 秒，最新确认的区块是 22:26:00 的（区块 7），没有在前进",
+        )?;
+        let report = text(&c, &cfg, &w, T)?;
+        let told = "⚠️ 数据源异常：链上记录（落后 5 分 0 秒，最新确认的区块是 22:26:00 的（区块 7），没有在前进）";
+        assert!(report.lines().any(|l| l == told), "{report}");
+        assert!(!report.contains(stale), "{report}");
+        assert!(
+            report.lines().any(|l| l == "最新区块 7，5 分钟前"),
+            "{report}"
+        );
         Ok(())
     }
 

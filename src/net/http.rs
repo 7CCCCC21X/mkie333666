@@ -60,6 +60,9 @@ enum Answer {
 struct Node {
     url: Url,
     next: AtomicI64,
+    /// Until when the node waits because it said that it is asked too often. `next` is
+    /// also set by an answer that only may mean that, like one that was too large.
+    limit: AtomicI64,
     chain: AtomicU8,
 }
 #[derive(Clone)]
@@ -226,6 +229,7 @@ impl ReadClients {
                 .map(|url| Node {
                     url,
                     next: AtomicI64::new(0),
+                    limit: AtomicI64::new(0),
                     chain: AtomicU8::new(0),
                 })
                 .collect(),
@@ -491,6 +495,16 @@ impl ReadClients {
         }
     }
     /// With several nodes, an error names the node it came from.
+    /// Whether a node has said that it is asked too often and waits that out, for no
+    /// longer than a request would wait: `RATE_WAIT_MS`. What fails meanwhile fails for
+    /// how often the node is asked, not for what it was asked.
+    pub(crate) fn limit_ends_soon(&self) -> bool {
+        let time = now();
+        self.rpc.iter().any(|node| {
+            let until = node.limit.load(Ordering::Relaxed);
+            until > time && until <= time + RATE_WAIT_MS
+        })
+    }
     fn named(&self, i: usize, e: anyhow::Error) -> anyhow::Error {
         if self.rpc.len() > 1 {
             anyhow::anyhow!("{e:#}（{}）", host(&self.rpc[i].url))
@@ -588,11 +602,21 @@ impl ReadClients {
             .send()
             .await
             .map_err(|_| anyhow::anyhow!("BSC 节点请求失败"))?;
+        let too_often = res.status().as_u16() == 429;
         backoff(&res, &node.next, NODE_PAUSE_MS);
+        if too_often {
+            let until = node.next.load(Ordering::Relaxed);
+            node.limit.fetch_max(until, Ordering::Relaxed);
+        }
         let mut data = payload(res).await?;
         if let Some(code) = data["error"]["code"].as_i64() {
             if matches!(code, 429 | -32005) {
-                node.next.fetch_max(now() + 3000, Ordering::Relaxed);
+                let until = now() + 3000;
+                node.next.fetch_max(until, Ordering::Relaxed);
+                // -32005 is also what a node says of an answer that would be too large.
+                if code == 429 {
+                    node.limit.fetch_max(until, Ordering::Relaxed);
+                }
             }
             bail!("RPC {method} 错误 {code}")
         }

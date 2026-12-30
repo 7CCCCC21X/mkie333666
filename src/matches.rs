@@ -330,6 +330,21 @@ pub fn record(
     }
     Ok(stored)
 }
+/// Why a round is frozen over the totals of the two sources. When the confirmed record is
+/// far behind at `time`, the chain's side cannot be complete, and the reason says that
+/// instead: nothing then tells that the sources disagree. The round is frozen all the
+/// same, since its fills cannot be checked.
+fn difference(c: &Connection, time: i64) -> Result<&'static str> {
+    let recorded = db::get::<Value>(c, "head")?.and_then(|head| head["time"].as_i64());
+    Ok(match recorded {
+        Some(made) if time.saturating_sub(made) > crate::net::chain::RECORD_LATE_MS => {
+            RECORD_BEHIND
+        }
+        _ => "双源数量不一致，请核对",
+    })
+}
+/// See [`difference`].
+pub const RECORD_BEHIND: &str = "链上记录落后，这一场的成交无法核对";
 pub fn check_due(c: &Connection, time: i64) -> Result<usize> {
     let mut q = c.prepare_cached(
         "SELECT id,market,chain_qty,rest_qty FROM totals WHERE due_ms<=? AND checked=0 LIMIT 2000",
@@ -374,7 +389,7 @@ pub fn check_due(c: &Connection, time: i64) -> Result<usize> {
                 serde_json::json!({"key":k,"chain":chain,"rest":rest}),
             )?;
         } else if chain != rest {
-            db::lock(c, &m, "双源数量不一致，请核对")?;
+            db::lock(c, &m, difference(c, time)?)?;
             db::audit(
                 c,
                 "mismatch",

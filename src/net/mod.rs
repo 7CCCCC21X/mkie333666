@@ -458,6 +458,9 @@ struct Cache {
     targets: BTreeSet<String>,
     addresses: BTreeSet<String>,
     checkpoint: u64,
+    /// When a round of the scan last found the record at the newest confirmed block of the
+    /// node asked first, in wall-clock milliseconds. Zero before that.
+    level: i64,
     /// See `chain::recorded_since`.
     recorded_since: i64,
     /// Slugs of the up/down series that are the configured market, and when they were read.
@@ -882,26 +885,21 @@ fn record_health(
     let outage_key = format!("outage:{source}");
     let outage = db::get::<Outage>(c, &outage_key)?;
     if !ok {
-        let note = match &reason {
-            Some(w) if needs_person(w) => format!("不可用：{w}"),
-            Some(w) => format!("不可用：{w}。等待退避重试"),
-            None => "不可用，等待退避重试".to_owned(),
-        };
+        let note = down_note(source, reason.as_deref(), None);
         if let Some(mut o) = outage.filter(|o| o.up.is_some()) {
             o.drops = o.drops.saturating_add(1);
             o.down_at = Some(t);
             o.up = None;
             eprintln!(
-                "{source} {note}（与上次中断间隔不足提醒时长，合并计算，第 {} 次）",
+                "{note}（与上次中断间隔不足提醒时长，合并计算，第 {} 次）",
                 o.drops
             );
             return db::put(c, &outage_key, &o);
         }
-        eprintln!("{source} {note}");
+        eprintln!("{note}");
         let alerted = grace == 0;
         if alerted {
-            let body = format!("{source} {note}");
-            db::emit(c, &format!("health:{source}:{t}"), "数据源状态", t, &body)?;
+            db::emit(c, &format!("health:{source}:{t}"), "数据源状态", t, &note)?;
         }
         let o = Outage {
             since: t,
@@ -978,13 +976,7 @@ fn overdue_outages(c: &Connection, grace: i64, t: i64) -> Result<usize> {
                 format!("{source} 反复中断：{}{why}", outage.summary(t))
             } else {
                 let lasted = lasted(t - outage.since);
-                match why {
-                    Some(w) if needs_person(&w) => {
-                        format!("{source} 不可用：{w}。已持续 {lasted}")
-                    }
-                    Some(w) => format!("{source} 不可用：{w}。已持续 {lasted}，等待退避重试"),
-                    None => format!("{source} 不可用，已持续 {lasted}，等待退避重试"),
-                }
+                down_note(source, why.as_deref(), Some(&lasted))
             };
             let id = format!("health:{source}:{}", outage.since);
             db::emit(c, &id, "数据源状态", t, &body)?;
@@ -1012,8 +1004,27 @@ fn overdue_outages(c: &Connection, grace: i64, t: i64) -> Result<usize> {
     }
     Ok(sent)
 }
+/// How often the record's newest block is compared with the clock.
+const RECORD_POLL: Duration = Duration::from_secs(5);
 /// Ends the reason of an outage that lasts until a missing setting is made.
 const SETUP_NEEDED: &str = "，配置后重启生效";
+/// What is said of a source that went down, or with `lasted`, of one that has stayed down
+/// for that long.
+fn down_note(source: &str, why: Option<&str>, lasted: Option<&str>) -> String {
+    match (why, lasted) {
+        // The record is read and written as ever, it is only behind. Its reason says by how
+        // much at the last look, which is what the reader has to know, not since when.
+        (Some(w), _) if source == chain::RECORD => format!("{source}{w}。{RECORD_MEANS}"),
+        (Some(w), None) if needs_person(w) => format!("{source} 不可用：{w}"),
+        (Some(w), None) => format!("{source} 不可用：{w}。等待退避重试"),
+        (None, None) => format!("{source} 不可用，等待退避重试"),
+        (Some(w), Some(l)) if needs_person(w) => format!("{source} 不可用：{w}。已持续 {l}"),
+        (Some(w), Some(l)) => format!("{source} 不可用：{w}。已持续 {l}，等待退避重试"),
+        (None, Some(l)) => format!("{source} 不可用，已持续 {l}，等待退避重试"),
+    }
+}
+/// What a record that is behind means for the person who follows trades with it.
+const RECORD_MEANS: &str = "追上之前，新的买入可能跟不上，场次也可能被冻结";
 /// Whether no retry ends an outage for this reason, only a person.
 fn needs_person(why: &str) -> bool {
     why.ends_with(SETUP_NEEDED) || why == chain::REORG_STOP
@@ -1063,6 +1074,67 @@ impl Network {
         tokio::select! {
             result = self.start() => result,
             result = self.outage_loop() => result,
+            result = self.record_loop() => result,
+        }
+    }
+    /// Tells when the confirmed record is behind the chain. The scan says nothing of that
+    /// while its rounds go through, and everything that is read at the record's newest
+    /// block is as old as that block. This reads the ledger alone, so that it tells of a
+    /// scan that does not come back as well.
+    async fn record_loop(&self) -> Result<()> {
+        let mut watch = chain::RecordWatch::default();
+        let mut behind = None;
+        loop {
+            sleep(RECORD_POLL).await;
+            // The watch is not what the program runs for: a look that fails is tried again.
+            if let Err(e) = self.record_once(&mut watch, &mut behind, now()).await {
+                eprintln!("查看链上记录的进度没有完成，稍后重试：{e:#}");
+            }
+        }
+    }
+    /// One look of [`Self::record_loop`] at time `t`. `behind` is what the look before
+    /// found.
+    async fn record_once(
+        &self,
+        watch: &mut chain::RecordWatch,
+        behind: &mut Option<bool>,
+        t: i64,
+    ) -> Result<()> {
+        let read = |c: &mut Connection| {
+            // A reorganisation stop keeps the record where it is, and says so itself.
+            if db::flag(c, "reorg")? {
+                return Ok(None);
+            }
+            db::get::<chain::Head>(c, "head")
+        };
+        let Some(head) = self.db.run(read).await? else {
+            return Ok(());
+        };
+        let level = self.cache.read().await.level;
+        let look = watch.look(&head, level, t);
+        match look.state {
+            // Still behind. What is shown of it follows the record, and the log has a line
+            // each time the record was compared: how fast it gets on tells what holds it.
+            Err(why) if *behind == Some(true) => {
+                if let Some((went, over)) = look.went {
+                    let over = lasted(over);
+                    eprintln!("{}{why}（最近 {over}前进 {went} 个区块）", chain::RECORD);
+                }
+                self.db
+                    .run(move |c| db::put(c, &format!("why:{}", chain::RECORD), &why))
+                    .await
+            }
+            state => {
+                let now_behind = state.is_err();
+                if *behind != Some(now_behind) {
+                    let grace = self.cfg.health_alert_ms;
+                    self.db
+                        .atomic(move |c| record_health(c, chain::RECORD, state, grace, t))
+                        .await?;
+                    *behind = Some(now_behind);
+                }
+                Ok(())
+            }
         }
     }
     async fn start(&self) -> Result<()> {

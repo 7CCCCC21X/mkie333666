@@ -13,7 +13,7 @@ use std::{
     collections::BTreeSet,
     sync::{
         Arc,
-        atomic::{AtomicI64, AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -60,9 +60,9 @@ enum Answer {
 struct Node {
     url: Url,
     next: AtomicI64,
-    /// Until when the node waits because it said that it is asked too often. `next` is
-    /// also set by an answer that only may mean that, like one that was too large.
-    limit: AtomicI64,
+    /// How often the node has said that it is asked too often. `next` is also set by an
+    /// answer that only may mean that, like one that was too large.
+    told: AtomicU64,
     chain: AtomicU8,
 }
 #[derive(Clone)]
@@ -229,7 +229,7 @@ impl ReadClients {
                 .map(|url| Node {
                     url,
                     next: AtomicI64::new(0),
-                    limit: AtomicI64::new(0),
+                    told: AtomicU64::new(0),
                     chain: AtomicU8::new(0),
                 })
                 .collect(),
@@ -494,17 +494,14 @@ impl ReadClients {
             eprintln!("BSC RPC 改用 {}：{why}", host(&self.rpc[i].url));
         }
     }
-    /// With several nodes, an error names the node it came from.
-    /// Whether a node has said that it is asked too often and waits that out, for no
-    /// longer than a request would wait: `RATE_WAIT_MS`. What fails meanwhile fails for
-    /// how often the node is asked, not for what it was asked.
-    pub(crate) fn limit_ends_soon(&self) -> bool {
-        let time = now();
-        self.rpc.iter().any(|node| {
-            let until = node.limit.load(Ordering::Relaxed);
-            until > time && until <= time + RATE_WAIT_MS
-        })
+    /// How often the nodes have said, to any request, that they are asked too often. When
+    /// that grows while something is read, the read failed for how often the node is asked,
+    /// not for what it was asked.
+    pub(crate) fn limits_told(&self) -> u64 {
+        let told = |node: &Node| node.told.load(Ordering::Relaxed);
+        self.rpc.iter().map(told).sum()
     }
+    /// With several nodes, an error names the node it came from.
     fn named(&self, i: usize, e: anyhow::Error) -> anyhow::Error {
         if self.rpc.len() > 1 {
             anyhow::anyhow!("{e:#}（{}）", host(&self.rpc[i].url))
@@ -602,20 +599,17 @@ impl ReadClients {
             .send()
             .await
             .map_err(|_| anyhow::anyhow!("BSC 节点请求失败"))?;
-        let too_often = res.status().as_u16() == 429;
-        backoff(&res, &node.next, NODE_PAUSE_MS);
-        if too_often {
-            let until = node.next.load(Ordering::Relaxed);
-            node.limit.fetch_max(until, Ordering::Relaxed);
+        if res.status().as_u16() == 429 {
+            node.told.fetch_add(1, Ordering::Relaxed);
         }
+        backoff(&res, &node.next, NODE_PAUSE_MS);
         let mut data = payload(res).await?;
         if let Some(code) = data["error"]["code"].as_i64() {
             if matches!(code, 429 | -32005) {
-                let until = now() + 3000;
-                node.next.fetch_max(until, Ordering::Relaxed);
+                node.next.fetch_max(now() + 3000, Ordering::Relaxed);
                 // -32005 is also what a node says of an answer that would be too large.
                 if code == 429 {
-                    node.limit.fetch_max(until, Ordering::Relaxed);
+                    node.told.fetch_add(1, Ordering::Relaxed);
                 }
             }
             bail!("RPC {method} 错误 {code}")

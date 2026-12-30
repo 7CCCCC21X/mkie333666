@@ -6154,22 +6154,25 @@ mod tests {
         let mut c = db::memory()?;
         let (bot, cfg, w) = follow_bot(&c)?;
         let leader = w.signals().into_iter().next().unwrap();
+        // Never before the last midnight in Beijing: the pages are about today.
         let t = now();
+        let midnight = t - (t + 28_800_000) % 86_400_000;
+        let ago = |ms: i64| (t - ms).max(midnight);
         // Record a freeze alert (db::lock_with format) + a frozen BUY skip + a passive BUY skip today.
         db::emit(
             &c,
             "freeze:9901",
             "市场已冻结",
-            t - 60_000,
+            ago(60_000),
             "市场 9901\n链上份额与目标成交账本不符，需先核对",
         )?;
         c.execute(
             "INSERT INTO decisions VALUES('tg-miss-1','9901',?,'BUY','U',?,?,?,0,'冻结',40,NULL,NULL,NULL)",
-            params![leader, t - 30_200, t - 30_000, t - 30_000],
+            params![leader, ago(30_200), ago(30_000), ago(30_000)],
         )?;
         c.execute(
             "INSERT INTO decisions VALUES('tg-miss-2','9901',?,'BUY','U',?,?,?,0,'被动买入',40,NULL,NULL,NULL)",
-            params![leader, t - 20_200, t - 20_000, t - 20_000],
+            params![leader, ago(20_200), ago(20_000), ago(20_000)],
         )?;
         let (cfg_p, w_p) = (cfg.clone(), w.clone());
         let bot = bot.with_pages(Arc::new(move |c: &Connection, page: Page| match page {

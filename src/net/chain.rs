@@ -6,19 +6,18 @@ use super::{
 };
 use crate::{
     check::{recover_command, resume_command},
-    config::{Config, EXCHANGES, PREDICT_EXCHANGE, USDT},
+    config::{Config, EXCHANGES, MULTICALL, PREDICT_EXCHANGE, USDT},
     db,
     engine::{Hold, Observation, brief, source_faults},
     monitor::{Balances, Graph, Tracker},
     protocol::{
-        FILLED, Log, ORDERS_MATCHED, Protocol, Side, TRANSFER, Transfer, scalar, topic_address,
+        FILLED, Log, ORDERS_MATCHED, Protocol, Side, TRANSFER, Transfer, keccak, scalar,
+        topic_address,
     },
     units::*,
 };
 use anyhow::{Context, Result, bail, ensure};
-use futures_util::{
-    FutureExt, StreamExt, TryStreamExt, future::BoxFuture, stream, stream::BoxStream,
-};
+use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream, stream::BoxStream};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -100,6 +99,95 @@ pub(super) struct Found {
     /// The round ended with the record at the newest confirmed block of the node that is
     /// asked first: when that block was made, in milliseconds.
     level: Option<i64>,
+    /// The round asked for the logs of its blocks. One that failed before that did not
+    /// fail for how many it asked for.
+    asked: bool,
+}
+/// How many balances the scan reads with one request.
+const BALANCES_AT_ONCE: usize = 100;
+/// How often a read of the scan is made again when a node says that it is asked too often.
+const LIMIT_TRIES: usize = 3;
+/// A read of the confirmed scan, by `$net`. When it fails while a node says that it is
+/// asked too often, it is made again: the request then waits for that node, if the node says
+/// to wait no longer than a request waits, and the round goes on from where it was. The
+/// round used to fail, and the next one asked again for all that this one had read. Under a
+/// limit that comes back every few seconds, most requests went to rounds that came to
+/// nothing, and the more a round reads, the more it would lose. Meanwhile the source is
+/// down, as it was when the round failed: whether to buy is decided by that, and nothing
+/// is bought on a node that does not answer. The end of the round sets it right.
+///
+/// A macro, because a function that took the read as a closure would return a future that
+/// cannot be shown to be `Send`, and the network runs in a task of its own.
+macro_rules! patient {
+    ($net:expr, $read:expr) => {{
+        let mut tries = 0;
+        loop {
+            let told = $net.http.limits_told();
+            match $read.await {
+                Err(e) if tries < LIMIT_TRIES && $net.http.limits_told() != told => {
+                    tries += 1;
+                    $net.health_of("BSC RPC", Err(format!("{e:#}"))).await?;
+                }
+                done => break done,
+            }
+        }
+    }};
+}
+/// How many blocks a round of the confirmed scan asks for. A round takes about as many
+/// requests whatever it reads, and public nodes count the requests. One that is asked too
+/// often allows fewer of them than rounds of `near` blocks take to keep up with the chain,
+/// so a record that is behind asks for more with each round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Reach {
+    /// What the next round asks for.
+    pub size: u64,
+    /// The most while the record keeps up: `maxBlockRange`. A node is taken to give that.
+    near: u64,
+    /// The most while it is behind: `catchUpBlockRange`, and no less than `near`.
+    far: u64,
+    /// No round that asked for more than `near` has failed since the record last kept up.
+    /// The size doubles then. After such a failure it grows by one block a round, as it
+    /// always has up to `near`: the node may give less than it was just asked for, and each
+    /// round that finds that out again fails, which stops buying for a moment.
+    unrefused: bool,
+}
+impl Reach {
+    pub(super) fn new(cfg: &Config) -> Self {
+        let near = cfg.max_block_range;
+        Self {
+            size: near,
+            near,
+            far: cfg.catch_up_block_range.max(near),
+            unrefused: true,
+        }
+    }
+    /// A round went through. `level` when the record is at the newest confirmed block,
+    /// `behind` when blocks are still waiting. Neither while a connection keeps the scan
+    /// at a block for a moment: that says nothing of what the nodes give.
+    pub(super) fn went(&mut self, level: bool, behind: bool) {
+        if level {
+            self.size = (self.size + 1).min(self.near);
+            self.unrefused = true;
+        } else if behind {
+            let more = if self.size >= self.near && self.unrefused {
+                self.size * 2
+            } else {
+                self.size + 1
+            };
+            self.size = more.min(self.far);
+        }
+    }
+    /// A round failed after it had asked for logs, and no node said meanwhile that it is
+    /// asked too often. Nothing says whether it asked for too much, so the next asks for
+    /// half. Above `near` the size does not go below it: a node is taken to give that.
+    pub(super) fn refused(&mut self) {
+        if self.size > self.near {
+            self.unrefused = false;
+            self.size = (self.size / 2).max(self.near);
+        } else {
+            self.size = (self.size / 2).max(1);
+        }
+    }
 }
 /// How the record got on over the last while, for the person who reads that it is behind.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -542,6 +630,42 @@ impl Behind {
         }
     }
 }
+/// The call of [`MULTICALL`] that reads the USDT balance of each of `wallets`: a list of
+/// contracts with what each is asked. Offsets count bytes from the first one of the list.
+fn balance_calls(wallets: &[String]) -> Result<String> {
+    // The contract, where its question begins, how long that is, and the question itself,
+    // a selector and an address, filled up to whole words.
+    const ENTRY: usize = 5 * 32;
+    let (count, usdt) = (wallets.len(), topic_address(USDT));
+    let selector = keccak("aggregate((address,bytes)[])");
+    let mut data = format!("{}{:064x}{count:064x}", &selector[..10], 32);
+    for i in 0..count {
+        data.push_str(&format!("{:064x}", 32 * count + ENTRY * i));
+    }
+    for wallet in wallets {
+        let (wallet, fill) = (topic_address(&address(wallet)?), "0".repeat(56));
+        data.push_str(&format!("{}{:064x}{:064x}", &usdt[2..], 64, 36));
+        data.push_str(&format!("70a08231{}{fill}", &wallet[2..]));
+    }
+    Ok(data)
+}
+/// What that call returned: the block it ran at, and the balances in the order asked for.
+fn balance_answers(data: &str, wallets: &[String], n: u64) -> Result<Balances> {
+    let count = wallets.len();
+    ensure!(hex(data, 32 * (3 + 3 * count)), "批量余额返回数量异常");
+    let word = |i: usize| Amount::from_hex(&data[2 + 64 * i..2 + 64 * (i + 1)]);
+    let is = |i: usize, v: usize| Ok::<_, anyhow::Error>(word(i)?.0 == v as u128);
+    ensure!(word(0)?.0 == u128::from(n), "批量余额来自另一个区块");
+    ensure!(is(1, 64)? && is(2, count)?, "批量余额返回格式异常");
+    let mut found = Balances::new();
+    for (i, wallet) in wallets.iter().enumerate() {
+        let at = 3 + count + 2 * i;
+        let laid = is(3 + i, 32 * count + 64 * i)? && is(at, 32)?;
+        ensure!(laid, "批量余额返回格式异常");
+        found.insert(wallet.clone(), word(at + 1)?);
+    }
+    Ok(found)
+}
 /// What an address holds as code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Code {
@@ -685,15 +809,10 @@ impl ReadClients {
         ensure!(hex(&v, 32), "balanceOf 无有效返回值");
         Amount::from_hex(&v)
     }
-    async fn balances(&self, addresses: &BTreeSet<String>, n: u64) -> Result<Balances> {
-        stream::iter(addresses.iter().cloned().collect::<Vec<_>>())
-            .map(|a| async move {
-                let value = self.balance(&a, n).await?;
-                Ok((a, value))
-            })
-            .buffer_unordered(6)
-            .try_collect()
-            .await
+    /// The balances of all `wallets` at block `n`, with one request.
+    async fn balances(&self, wallets: &[String], n: u64) -> Result<Balances> {
+        let call = json!([{"to":MULTICALL,"data":balance_calls(wallets)?},height(n)]);
+        balance_answers(&scalar(&self.rpc("eth_call", call).await?)?, wallets, n)
     }
     async fn code(&self, a: &str, n: u64) -> Result<Code> {
         let s = scalar(
@@ -768,11 +887,12 @@ impl Network {
             .map(|a| topic_address(a))
             .collect::<Vec<_>>();
         for chunk in targets.chunks(64) {
-            for log in self
-                .http
-                .logs(start, end, json!(EXCHANGES), json!([*FILLED, null, chunk]))
-                .await?
-            {
+            let topics = json!([*FILLED, null, chunk]);
+            let filled = patient!(
+                self,
+                self.http.logs(start, end, json!(EXCHANGES), topics.clone())
+            )?;
+            for log in filled {
                 ensure!(
                     EXCHANGES.contains(&log.address.to_ascii_lowercase().as_str())
                         && g.accounts.contains_key(&log.owner()?),
@@ -782,16 +902,13 @@ impl Network {
             }
         }
         if has_predict {
-            for log in self
-                .http
-                .logs(
-                    start,
-                    end,
-                    json!(PREDICT_EXCHANGE),
-                    json!([*ORDERS_MATCHED]),
-                )
-                .await?
-            {
+            let topics = json!([*ORDERS_MATCHED]);
+            let matched = patient!(
+                self,
+                self.http
+                    .logs(start, end, json!(PREDICT_EXCHANGE), topics.clone())
+            )?;
+            for log in matched {
                 ensure!(
                     log.address.eq_ignore_ascii_case(PREDICT_EXCHANGE),
                     "节点返回无关成交"
@@ -819,16 +936,14 @@ impl Network {
             let keys: Vec<_> = frontier.iter().map(|a| topic_address(a)).collect();
             frontier.clear();
             for chunk in keys.chunks(64) {
-                let mut rows = self
-                    .http
-                    .logs(start, end, json!(USDT), json!([*TRANSFER, chunk]))
-                    .await?;
+                let (sent, got) = (json!([*TRANSFER, chunk]), json!([*TRANSFER, null, chunk]));
+                let mut rows =
+                    patient!(self, self.http.logs(start, end, json!(USDT), sent.clone()))?;
                 if depth == 0 {
-                    rows.extend(
-                        self.http
-                            .logs(start, end, json!(USDT), json!([*TRANSFER, null, chunk]))
-                            .await?,
-                    );
+                    rows.extend(patient!(
+                        self,
+                        self.http.logs(start, end, json!(USDT), got.clone())
+                    )?);
                 }
                 for log in rows {
                     ensure!(log.address.eq_ignore_ascii_case(USDT), "非 USDT 合约");
@@ -853,7 +968,8 @@ impl Network {
         for ((block, _), log) in &mut found {
             ensure!(*block >= start && *block <= end, "节点返回越界日志");
             if !headers.contains_key(block) {
-                headers.insert(*block, self.http.header(*block).await?);
+                let header = self.header(*block).await?;
+                headers.insert(*block, header);
             }
             let h = &headers[block];
             if log.removed
@@ -907,6 +1023,36 @@ impl Network {
         }
         Ok(false)
     }
+    /// The newest block of the node asked first, for the scan: see `patient`.
+    async fn newest(&self) -> Result<u64> {
+        patient!(self, self.http.tip())
+    }
+    /// The header of block `n`, for the scan: see `patient`.
+    async fn header(&self, n: u64) -> Result<Head> {
+        patient!(self, self.http.header(n))
+    }
+    /// The balances of `addresses` at block `n`, for the scan: see `patient`. A check reads
+    /// those of all watched wallets. With a request for each of them, a node that limits the
+    /// requests refused some every time, so that the round never got past the check, nor the
+    /// record. A node that cannot read many at once is asked for one after the other.
+    pub(super) async fn balances(&self, addresses: &BTreeSet<String>, n: u64) -> Result<Balances> {
+        let all = addresses.iter().cloned().collect::<Vec<_>>();
+        let mut found = Balances::new();
+        for some in all.chunks(BALANCES_AT_ONCE) {
+            let told = self.http.limits_told();
+            match patient!(self, self.http.balances(some, n)) {
+                Ok(read) => found.extend(read),
+                Err(e) if self.http.limits_told() != told => return Err(e),
+                Err(_) => {
+                    for a in some {
+                        let value = patient!(self, self.http.balance(a, n))?;
+                        found.insert(a.clone(), value);
+                    }
+                }
+            }
+        }
+        Ok(found)
+    }
     pub async fn sync_once(&self, range: u64) -> Result<bool> {
         self.scan_blocks(range, false).await
     }
@@ -938,8 +1084,7 @@ impl Network {
             })
             .await?;
         let mut confirmed = self
-            .http
-            .tip()
+            .newest()
             .await?
             .checked_sub(self.cfg.blocks)
             .context("链高度不足")?;
@@ -949,7 +1094,7 @@ impl Network {
             }
             if restart {
                 ensure!(p.height < confirmed, "还没有更新的确认区块");
-            } else if !self.http.stands(p).await? {
+            } else if !patient!(self, self.http.stands(p))? {
                 return Err(Replaced(p.height).into());
             } else {
                 seen.stood = true;
@@ -979,9 +1124,10 @@ impl Network {
             }
             return Ok(false);
         }
-        let end = self.http.header(n).await?;
+        let end = self.header(n).await?;
         let has_predict = self.cache.read().await.has_predict() || has_provisional;
         let rows = if let Some(p) = after {
+            seen.asked = true;
             self.range(p.height + 1, n, &g, has_predict).await?
         } else {
             Vec::new()
@@ -1030,7 +1176,7 @@ impl Network {
         let mut contracts = BTreeSet::new();
         for a in relay_senders {
             // The newest state: nodes no longer have that of a block far behind.
-            if self.http.contract(&a, confirmed).await? {
+            if patient!(self, self.http.contract(&a, confirmed))? {
                 contracts.insert(a);
             }
         }
@@ -1062,7 +1208,7 @@ impl Network {
         let values = if after.is_none() {
             // Without the transfers up to here, no balance kept so far can be relied on.
             let every = g.addresses(&self.watch);
-            Some(self.http.balances(&every, n).await?)
+            Some(self.balances(&every, n).await?)
         } else if audit {
             let all_addrs = g.addresses(&self.watch);
             let cfg_sel = self.cfg.clone();
@@ -1083,7 +1229,7 @@ impl Network {
                     )
                 })
                 .await?;
-            Some(self.http.balances(&to_query, n).await?)
+            Some(self.balances(&to_query, n).await?)
         } else {
             None
         };
@@ -1094,13 +1240,10 @@ impl Network {
         let catchup = if report.is_empty() {
             None
         } else {
-            Some(self.http.balances(&report, confirmed).await?)
+            Some(self.balances(&report, confirmed).await?)
         };
         // Nothing of this round is stored yet. The next one reads it again.
-        ensure!(
-            self.http.header(n).await?.hash == end.hash,
-            "核对期间区块头变化"
-        );
+        ensure!(self.header(n).await?.hash == end.hash, "核对期间区块头变化");
         let settings = self.cfg.clone();
         let w = self.watch.clone();
         let engine = self.engine.clone();
@@ -1478,7 +1621,7 @@ impl Network {
     }
     /// `patience` is [`PATIENCE`], shorter in tests.
     pub(super) async fn scan_loop(&self, patience: Patience) -> Result<()> {
-        let mut size = self.cfg.max_block_range;
+        let mut reach = Reach::new(&self.cfg);
         let mut failures = 0;
         // Since when no node has had the checkpoint's block, and since when the nodes have
         // refused the logs of the block after it. The checkpoint only moves with a round that
@@ -1496,7 +1639,8 @@ impl Network {
         let old_ms = i64::try_from(patience.stalled.as_millis()).unwrap_or(i64::MAX);
         loop {
             let mut seen = Found::default();
-            match self.round(size, false, &mut seen).await {
+            let told = self.http.limits_told();
+            match self.round(reach.size, false, &mut seen).await {
                 Ok(behind) => {
                     let at = self.cache.read().await.checkpoint;
                     let since = match still {
@@ -1522,7 +1666,7 @@ impl Network {
                     self.health_of("BSC RPC", moving.map_err(|e| format!("{e:#}")))
                         .await?;
                     (failures, replaced, refused) = (0, None, None);
-                    size = (size + 1).min(self.cfg.max_block_range);
+                    reach.went(seen.level.is_some(), behind);
                     if behind || further {
                         continue;
                     }
@@ -1531,13 +1675,14 @@ impl Network {
                 Err(e) => {
                     // Fewer blocks at a time help a node that could not give so many at
                     // once. They take more requests for the same stretch, so they harm
-                    // with a node that has just said it is asked too often: its next
-                    // limit comes sooner, and a record that is behind falls further back.
-                    if !self.http.limit_ends_soon() {
-                        size = (size / 2).max(1);
+                    // with a node that says it is asked too often: its next limit comes
+                    // sooner, and a record that is behind falls further back. And a
+                    // round that had not asked for logs yet did not fail for their number.
+                    if seen.asked && self.http.limits_told() == told {
+                        reach.refused();
                     }
                     self.health_of("BSC RPC", Err(format!("{e:#}"))).await?;
-                    match self.recover(size).await {
+                    match self.recover(reach.size).await {
                         Ok(None) => {}
                         Ok(Some(true)) => {
                             (failures, replaced, refused) = (0, None, None);
@@ -1566,7 +1711,7 @@ impl Network {
                         if self.next_block_refused().await.is_some()
                             && refused.get_or_insert_with(now).elapsed() >= patience.refused
                         {
-                            match self.scan_blocks(size, true).await {
+                            match self.scan_blocks(reach.size, true).await {
                                 Ok(_) => {
                                     self.health("BSC RPC", true).await?;
                                     (failures, replaced, refused) = (0, None, None);

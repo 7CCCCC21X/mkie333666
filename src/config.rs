@@ -22,6 +22,9 @@ pub const EXCHANGES: [&str; 4] = [
 pub const PREDICT_EXCHANGE: &str = "0x00000000009b45227835cf7dffe6385d4ee937cc";
 pub const PREDICT_POSITION: &str = "0x00000000000b18e1d8f3f0e671490cd0c727b19c";
 pub const PREDICT_GATEWAY: &str = "0x00000000002617c0f2effe3a27b1c482f9c41090";
+/// Multicall3, which makes many reads for one request. It is at this address on every chain,
+/// has no owner and cannot be changed. Source: github.com/mds1/multicall3.
+pub const MULTICALL: &str = "0xca11bde05977b3631167028862be2a173976ca11";
 
 pub fn is_exchange(addr: &str) -> bool {
     let lower = addr.to_ascii_lowercase();
@@ -231,6 +234,10 @@ pub struct Config {
     pub review_ms: u64,
     pub refresh_ms: u64,
     pub max_block_range: u64,
+    /// The most blocks a round of the confirmed scan asks for while the record is behind:
+    /// see `net::chain::Reach`. No less than `max_block_range`, whatever this says.
+    #[serde(default = "default_catch_up_block_range")]
+    pub catch_up_block_range: u64,
     /// A data source must stay down this long before its outage is alerted. Shorter
     /// outages are only counted. Zero alerts every outage at once.
     #[serde(default = "default_health_alert_ms")]
@@ -253,6 +260,9 @@ pub struct Config {
 }
 fn default_health_alert_ms() -> i64 {
     30_000
+}
+fn default_catch_up_block_range() -> u64 {
+    500
 }
 fn default_daily_report() -> Option<String> {
     Some("23:55".into())
@@ -324,7 +334,8 @@ impl Config {
                 .all(|t| (100..=3_600_000).contains(&t))
                 && c.blocks > 0
                 && c.audit_blocks > 0
-                && (1..=1000).contains(&c.max_block_range),
+                && (1..=1000).contains(&c.max_block_range)
+                && (1..=1000).contains(&c.catch_up_block_range),
             "轮询或确认配置无效"
         );
         ensure!(

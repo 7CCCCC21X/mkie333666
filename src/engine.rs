@@ -4965,9 +4965,9 @@ impl Engine {
             }
             Ok(())
         };
-        // A sale on Predict is seen at once, one on Polymarket after some seconds. Those of a
-        // round's last moments come when it is over: nothing of it can be sold any more, what
-        // is held is settled as it is, and there is nothing in it for a person to check.
+        // It can take some seconds until a sale on Polymarket is seen. One of a round's last
+        // moments then comes when it is over: nothing of it can be sold any more, what is held
+        // is settled as it is, and there is nothing in it for a person to check.
         if follow_sell && crate::poly::is(&f.wallet) && time >= m.end {
             save_exit_gap(c, held_qty, POLY_AFTER)?;
             return Ok(Decision::skip(POLY_AFTER));

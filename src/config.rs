@@ -222,8 +222,8 @@ pub struct Config {
     pub max_price: Amount,
     pub sell_slip: Amount,
     pub expiry: i64,
-    /// `expiry` for the bets of accounts on Polymarket. They are read from its data service,
-    /// seconds after the fact, where a fill on Predict comes from the chain itself.
+    /// `expiry` for the bets of accounts on Polymarket. When no node of Polygon tells of one,
+    /// its data service does, and that has it only some seconds after the fact.
     #[serde(default = "default_poly_buy_ms")]
     pub poly_buy_ms: i64,
     /// The same for their sales. A late exit is better than none.

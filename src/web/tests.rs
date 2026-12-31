@@ -1792,6 +1792,7 @@ async fn the_cluster_page_adds_and_removes_accounts_on_polymarket() -> Result<()
         terms.contains("在 Predict 同一场买同方向") && !terms.contains("真钱"),
         "{terms}"
     );
+    assert!(terms.contains("（12%）结果相反"), "{terms}");
     assert!(accounts()?.is_empty() && s.alerts("Poly 名单已修改")?.is_empty());
 
     // Saved against that list: the page shows it, Telegram is told, the audit says who.

@@ -14,9 +14,9 @@ use predict_cluster::{
     protocol::{
         Book,
         Direction::{self, D, U},
-        Fill, Market,
+        Fill, Log, Market,
         Side::{self, Buy, Sell},
-        keccak,
+        keccak, topic_address,
     },
     replay::Simulation,
     review,
@@ -88,7 +88,7 @@ impl Sim {
         })
     }
     /// What an account did on Polymarket in a transaction of its own, `ago` milliseconds
-    /// before now.
+    /// before now. It took an offer.
     fn trade(&mut self, side: Side, dir: Direction, qty: &str, price: &str, ago: i64) -> Bet {
         self.n += 1;
         let start = self.m.start / 1000;
@@ -102,7 +102,9 @@ impl Sim {
             "price": price.parse::<f64>().unwrap(),
             "timestamp": (self.t - ago).div_euclid(1000),
         });
-        Bet(poly::trade(&row).unwrap())
+        let mut trade = poly::trade(&row).unwrap();
+        trade.taker = Some(true);
+        Bet(trade)
     }
     /// Gives the ledger what it does not have of a bet. None when it has it all.
     fn give(&mut self, bet: &Bet, history: bool) -> Result<Option<Decision>> {
@@ -403,7 +405,7 @@ fn a_full_list_and_rounds_that_polymarket_names_otherwise_are_refused() -> Resul
 }
 
 #[test]
-fn a_trade_is_read_from_either_source_and_a_broken_one_is_refused() -> Result<()> {
+fn a_trade_of_the_service_is_read_and_a_broken_one_is_refused() -> Result<()> {
     let tx = keccak("one");
     let service = json!({
         "proxy_wallet": FIRST.to_uppercase().replace("0X", "0x"), "side": "BUY",
@@ -412,16 +414,11 @@ fn a_trade_is_read_from_either_source_and_a_broken_one_is_refused() -> Result<()
         "outcome": "Up", "outcome_index": 0, "name": " alias ", "pseudonym": "Some-One",
         "transaction_hash": tx.to_uppercase().replace("0X", "0x"),
     });
-    let feed = json!({
-        "proxyWallet": FIRST, "side": "BUY", "asset": "1", "conditionId": keccak("c"),
-        "size": 12.5, "price": 0.52, "timestamp": 1_800_000_123, "slug": "btc-updown-5m-1800000000",
-        "eventSlug": "btc-updown-5m-1800000000", "outcome": "Up", "outcomeIndex": 0,
-        "name": "alias", "transactionHash": tx,
-    });
     let x = poly::trade(&service)?;
-    assert_eq!(x, poly::trade(&feed)?);
     assert_eq!((x.account.as_str(), x.outcome), (FIRST, Some(U)));
-    assert_eq!((x.qty, x.price, x.side), (a("12.5"), a("0.52"), Buy));
+    assert_eq!((x.qty, x.cash, x.side), (a("12.5"), a("6.5"), Buy));
+    // It does not say whether the account took an offer.
+    assert_eq!(x.taker, None);
     assert_eq!((x.time, x.name.as_str()), (1_800_000_123_000, "alias"));
     assert_eq!(
         x.key(),
@@ -467,6 +464,175 @@ fn a_trade_is_read_from_either_source_and_a_broken_one_is_refused() -> Result<()
         v[field] = wrong.clone();
         assert!(poly::trade(&v).is_err(), "{field} {wrong}");
     }
+    Ok(())
+}
+
+/// What an exchange there logs of an order: 12.5 shares for 6.5 dollars, in millionths.
+fn logged(sale: bool, taker: &str) -> Log {
+    let mut paid = [6_500_000, 12_500_000];
+    if sale {
+        paid.reverse();
+    }
+    let words = [u64::from(sale), 77, paid[0], paid[1], 9, 0, 0];
+    Log {
+        address: poly::EXCHANGES[0].to_uppercase().replace("0X", "0x"),
+        transaction_hash: keccak("one").to_uppercase().replace("0X", "0x"),
+        block_number: "0x5".into(),
+        log_index: "0x1".into(),
+        block_timestamp: Some(format!("0x{:x}", 1_800_000_123)),
+        block_hash: None,
+        removed: false,
+        topics: vec![
+            poly::FILLED.clone(),
+            keccak("order"),
+            topic_address(FIRST),
+            topic_address(taker),
+        ],
+        data: words
+            .iter()
+            .fold("0x".to_owned(), |s, w| s + &format!("{w:064x}")),
+    }
+}
+
+#[test]
+fn a_fill_is_read_from_the_log_of_an_exchange() -> Result<()> {
+    // The hash of the event as both exchanges log it.
+    assert_eq!(
+        *poly::FILLED,
+        "0xd543adfd945773f1a62f74f0ee55a5e3b9b1a28262980ba90b1a89f2ea84d8ee"
+    );
+    let x = poly::piece(&logged(false, poly::EXCHANGES[0]))?.unwrap();
+    assert_eq!((x.order, x.token.as_str()), (keccak("order"), "77"));
+    let mut t = x.trade;
+    assert_eq!(
+        (t.account.as_str(), t.tx.as_str()),
+        (FIRST, &*keccak("one"))
+    );
+    assert_eq!((t.side, t.qty, t.cash), (Buy, a("12.5"), a("6.5")));
+    assert_eq!((t.time, t.taker), (1_800_000_123_000, Some(true)));
+    // Which market it is, the log does not say. With that it goes by the same key as the
+    // trade that the service has.
+    assert_eq!((t.slug.as_str(), t.outcome), ("", None));
+    (t.slug, t.outcome) = ("btc-updown-5m-1800000000".into(), Some(U));
+    let same = json!({
+        "proxy_wallet": FIRST, "side": "BUY", "size": 12.5, "price": 0.52, "outcome": "Up",
+        "timestamp": 1_800_000_123, "slug": t.slug, "transaction_hash": keccak("one"),
+    });
+    assert_eq!(t.key(), poly::trade(&same)?.key());
+
+    let t = poly::piece(&logged(true, poly::EXCHANGES[0]))?
+        .unwrap()
+        .trade;
+    assert_eq!((t.side, t.qty, t.cash), (Sell, a("12.5"), a("6.5")));
+    // Somebody else took the offer of the account. The exchange that logs it counts: the
+    // other one is somebody as well.
+    for taker in [SECOND, poly::EXCHANGES[1]] {
+        let t = poly::piece(&logged(false, taker))?.unwrap().trade;
+        assert_eq!(t.taker, Some(false), "{taker}");
+    }
+    let mut older = logged(false, poly::EXCHANGES[1]);
+    older.address = poly::EXCHANGES[1].to_owned();
+    assert_eq!(poly::piece(&older)?.unwrap().trade.taker, Some(true));
+
+    // A reorganisation has undone it.
+    let mut undone = logged(false, SECOND);
+    undone.removed = true;
+    assert_eq!(poly::piece(&undone)?, None);
+    type Spoil = fn(&mut Log);
+    let wrong: [(&str, Spoil); 8] = [
+        ("another contract", |l| l.address = FIRST.into()),
+        ("another event", |l| l.topics[0] = keccak("other")),
+        ("a topic too few", |l| drop(l.topics.pop())),
+        ("a word too few", |l| l.data.truncate(2 + 6 * 64)),
+        ("neither side", |l| {
+            l.data.replace_range(65..66, "2");
+        }),
+        ("nothing paid", |l| {
+            l.data
+                .replace_range(2 + 2 * 64..2 + 3 * 64, &"0".repeat(64));
+        }),
+        // A dollar for a share, or more than any amount can be.
+        ("no price", |l| {
+            let paid = l.data[2 + 3 * 64..2 + 4 * 64].to_owned();
+            l.data.replace_range(2 + 2 * 64..2 + 3 * 64, &paid);
+        }),
+        ("no time", |l| l.block_timestamp = None),
+    ];
+    for (what, spoil) in wrong {
+        let mut l = logged(false, SECOND);
+        spoil(&mut l);
+        assert!(poly::piece(&l).is_err(), "{what}");
+    }
+    let mut l = logged(false, SECOND);
+    l.data
+        .replace_range(2 + 3 * 64..2 + 4 * 64, &"f".repeat(64));
+    assert!(poly::piece(&l).is_err());
+    Ok(())
+}
+
+#[test]
+fn the_tokens_of_a_round_are_read_from_its_market() -> Result<()> {
+    let market = json!({
+        "slug": "btc-updown-5m-1800000000", "outcomes": "[\"Up\", \"Down\"]",
+        "clobTokenIds": "[\"007\", \"11579208923731619542357098500868790785326998466564\"]",
+    });
+    let read = |v: &Value| poly::tokens("btc-updown-5m-", v);
+    let start = 1_800_000_000_000;
+    let long = "11579208923731619542357098500868790785326998466564";
+    assert_eq!(
+        read(&market)?,
+        [("7".to_owned(), (start, U)), (long.to_owned(), (start, D))]
+    );
+    let with = |field: &str, v: Value| {
+        let mut m = market.clone();
+        m[field] = v;
+        m
+    };
+    let turned = read(&with("outcomes", json!("[\"Down\", \"Up\"]")))?;
+    assert_eq!((turned[0].1, turned[1].1), ((start, D), (start, U)));
+    // Any other market is of no interest.
+    for slug in [
+        json!("btc-updown-15m-1800000000"),
+        json!("rain"),
+        Value::Null,
+    ] {
+        assert!(read(&with("slug", slug))?.is_empty());
+    }
+    for (field, wrong) in [
+        ("outcomes", json!("[\"Yes\", \"No\"]")),
+        ("outcomes", json!("[\"Up\", \"Up\"]")),
+        ("outcomes", json!("[\"Up\"]")),
+        ("outcomes", json!(["Up", "Down"])),
+        ("clobTokenIds", json!("[\"7\", \"7\"]")),
+        ("clobTokenIds", json!("[\"7\", \"x\"]")),
+        ("clobTokenIds", json!("[]")),
+        ("clobTokenIds", Value::Null),
+    ] {
+        let m = with(field, wrong.clone());
+        assert!(read(&m).is_err(), "{field} {wrong}");
+    }
+    Ok(())
+}
+
+/// The switch for offers of a followed account that others take covers Polymarket as well.
+#[test]
+fn a_bet_by_an_offer_that_was_taken_is_copied_only_when_that_is_on() -> Result<()> {
+    let mut s = Sim::copying()?;
+    let offered = |s: &mut Sim, taker: Option<bool>| {
+        let mut bet = s.trade(Buy, U, "1000", "0.5", 2000);
+        bet.0.taker = taker;
+        s.reason(&bet)
+    };
+    s.risk(|r| r.follow_maker_buys = false)?;
+    // Without a word on it, it is not taken for the kind that is copied.
+    for taker in [Some(false), None] {
+        assert_eq!(offered(&mut s, taker)?, "被动买入");
+    }
+    // It counts as what the account holds all the same.
+    assert_eq!((s.held()?, s.target(U)?), (ZERO, a("2000")));
+    s.risk(|r| r.follow_maker_buys = true)?;
+    assert_eq!(offered(&mut s, Some(false))?, "BUY");
+    assert!(s.held()? > ZERO);
     Ok(())
 }
 
@@ -652,6 +818,42 @@ fn an_account_that_is_only_watched_is_told_of_and_not_copied() -> Result<()> {
     s.advance(5000);
     let bet = s.trade(Buy, U, "1000", "0.5", 1000);
     assert_eq!(s.reason(&bet)?, "BUY");
+    Ok(())
+}
+
+/// The two sites end some rounds differently, see docs/validation.md. What counts for a
+/// copy is how the round ended here, so the result shown for an account goes by that.
+#[test]
+fn the_result_of_an_account_is_the_one_its_bets_would_have_had_here() -> Result<()> {
+    // 506 dollars were paid for 1000 shares of one side and 10 of the other.
+    for (winner, wins, pnl) in [(U, 1, "+494"), (D, 0, "-496")] {
+        let mut s = Sim::new()?;
+        s.change(&[item(FIRST, false, "甲")], false, s.m.start - 60_000)?;
+        for (dir, qty, price) in [(U, "1000", "0.5"), (D, "10", "0.6")] {
+            let bet = s.trade(Buy, dir, qty, price, 2000);
+            assert_eq!(s.reason(&bet)?, "仅观察");
+        }
+        let (cfg, t) = (s.e.cfg.clone(), s.m.end + 60_000);
+        let w = Watchlist::load("watchlist.json")?;
+        let row = |c: &Connection| -> Result<Option<Value>> {
+            let all = review::quality_report(c, &cfg, &w, t)?["by_wallet"].take();
+            let mut rows = all.as_array().context("no rows")?.iter();
+            Ok(rows.find(|x| x["wallet"] == poly::id(FIRST)).cloned())
+        };
+        // Nothing is counted before the round has ended here.
+        assert_eq!(row(&s.c)?, None);
+        db::write(&mut s.c, |c| orders::settle(c, &cfg, &s.m, winner, t))?;
+        let x = row(&s.c)?.context("not listed")?;
+        assert_eq!(
+            [&x["target_rounds"], &x["target_wins"], &x["my_rounds"]],
+            [&json!(1), &json!(wins), &json!(0)]
+        );
+        assert_eq!(x["follow"], json!(false));
+        assert_eq!(
+            (&x["name"], &x["target_pnl_u"]),
+            (&json!("甲（Poly）"), &json!(pnl))
+        );
+    }
     Ok(())
 }
 

@@ -5359,7 +5359,7 @@ mod tests {
         let (reply, keys) = dm_reply(&bot, &mut c, 2, 7, &answer, Some(&reply))?.unwrap();
         for part in [
             &format!("前的核对：\n添加，跟单：甲 {lower}\n保存后跟单 1 个 Poly 账号。") as &str,
-            "两边各用自己的价格源结算，涨跌很小的场次结果可能相反。",
+            "两边结算规则不同：实测 864 场里 104 场（12%）结果相反，多在涨跌很小时，对方赢了我们也可能输。",
             "\n60 秒内点“确认跟单 Poly #2”保存，点“取消”放弃。",
         ] {
             assert!(reply.contains(part), "{part}: {reply}");

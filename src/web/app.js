@@ -4903,7 +4903,7 @@
     $('poly-count').textContent = '跟单 ' + copied + ' 个，只观察 ' + (list.length - copied) + ' 个（最多 ' + (w.poly_limit || 20) + ' 个）';
     $('poly-note').textContent = '这些账号在 Polymarket 的 BTC 5 分钟场下注后，机器人在 Predict 同一场买同方向' + (w.live ? '，用执行钱包的真钱' : '') + '。'
       + '比例、限额、追价、跟卖和 Predict 账号用同一套设置，也可以给单个账号单独设。从添加时起生效，之前的下注不跟。'
-      + '两边各用自己的价格源结算，涨跌很小的场次结果可能相反。';
+      + '两边结算规则不同：实测 864 场里 104 场（12%）结果相反，多在涨跌很小时，对方赢了我们也可能输。';
     put('w-poly', table([
       { label: '账号', cell: (a) => who(a.address, a.name) },
       { label: '地址', cell: (a) => address(a.address) },

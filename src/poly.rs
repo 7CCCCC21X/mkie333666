@@ -25,7 +25,8 @@ use std::collections::BTreeMap;
 mod bets;
 pub(crate) use bets::settle_order;
 pub use bets::{
-    SOURCE, Total, Trade, delay, fresh, is_fill, round_name, round_start, series, trade,
+    EXCHANGES, FILLED, Piece, SOURCE, Total, Trade, delay, fresh, is_fill, millionths, piece,
+    round_name, round_start, series, tokens, trade,
 };
 
 /// What the id of an account on Polymarket starts with. Its address follows.
@@ -524,16 +525,17 @@ pub fn change(
     )?;
     Ok(text)
 }
-/// What a change of the list means, for the person asked to confirm it.
+/// What a change of the list means, for the person asked to confirm it. How often the two
+/// sites end a round differently was counted once, see docs/validation.md.
 pub fn terms(live: bool, follow: bool, remove: bool) -> &'static str {
     match (remove, follow, live) {
         (true, _, _) => "移除后不再看它的成交，它的单独比例和风控也一起清掉。",
         (_, false, _) => "只观察的账号不跟单，只提醒首笔下注和余额。",
         (_, true, true) => {
-            "它们在 Polymarket 的 BTC 5 分钟场下注后，满足跟单条件就用执行钱包的真钱在 Predict 同一场买同方向。两边各用自己的价格源结算，涨跌很小的场次结果可能相反。"
+            "它们在 Polymarket 的 BTC 5 分钟场下注后，满足跟单条件就用执行钱包的真钱在 Predict 同一场买同方向。两边结算规则不同：实测 864 场里 104 场（12%）结果相反，多在涨跌很小时，对方赢了我们也可能输。"
         }
         (_, true, false) => {
-            "它们在 Polymarket 的 BTC 5 分钟场下注后，满足跟单条件就在 Predict 同一场买同方向。两边各用自己的价格源结算，涨跌很小的场次结果可能相反。"
+            "它们在 Polymarket 的 BTC 5 分钟场下注后，满足跟单条件就在 Predict 同一场买同方向。两边结算规则不同：实测 864 场里 104 场（12%）结果相反，多在涨跌很小时，对方赢了我们也可能输。"
         }
     }
 }

@@ -179,17 +179,19 @@ Polymarket（下面简称 Poly）和 Predict 都有 BTC 5 分钟涨跌场，按�
 - **填哪个地址**：填交易地址，也就是 `polymarket.com/profile/` 后面那个 0x 地址。每个 Poly 账号还有一个登录签名用的钱包地址，填那个看不到任何成交；添加后查不到任何成交时，机器人会提醒核对地址。
 - **规则和 Predict 账号相同**：跟单比例、每单和每场上限、当日亏损、追价、最高买价、跟卖、暂停和紧急停止都是同一套。`/wratio` 可以给单个 Poly 账号设自己的比例，控制台的“风控”可以设它自己的上限。复盘、未跟排查、份额核对和跟单质量里，Poly 账号的名字后面带“（Poly）”。默认的跟单方式下，同一场只跟最先触发的一个账号，不管它在哪个网站。
 - **价格按 Poly 的算**：追价和卖出折让都拿 Predict 的盘口和对方在 Poly 的成交价比。两个网站的价格不一样，Predict 更贵、超过追价时照旧不买。
-- **时效**：Poly 的成交要过几秒才能看到，所以有自己的时限：买入 10 秒内（`polyBuyMs`），卖出 60 秒内（`polySellMs`）。超过的买入不跟，原因写“Poly 信号过期”。场次结束后才看到的卖出不再跟卖，仓位持有到结算。
+- **时效**：Poly 的成交在 Polygon 链上结算，正常在成交所在区块的时间后约 0.6 秒收到，收到就判断跟不跟。节点断线或漏推时靠成交记录补上，要晚几秒，所以 Poly 有自己的时限：买入 10 秒内（`polyBuyMs`），卖出 60 秒内（`polySellMs`）。超过的买入不跟，原因写“Poly 信号过期”。场次结束后才看到的卖出不再跟卖，仓位持有到结算。
 - **提前下注不跟**：Poly 的场次很早就能交易，Predict 要到上一场开始时才开放。对方在这之前下的注不跟，原因写“Predict 还没开放这一场”。按目标净持仓比例跟单时，这部分仍算进对方的持仓，但不会补买。
 - **从添加时起算**：添加之前的下注只记账，不跟单。
-- **两边结算可能不同**：两个网站各用自己的价格源定涨跌，涨跌很小的场次结果可能相反，对方赢了而我们输了，或者反过来。
+- **两边结算规则不同**：Poly 比较开始和结束时的 60 秒均价，Predict 比较开始和结束那一刻的价格，都来自 Chainlink。2026 年 12 月 28 日到 31 日的 864 场里，有 104 场（12%）两边结果相反：Poly 上涨跌不到 10 美元的场次有 38% 相反，10 到 30 美元的有 17%，超过 30 美元的有 2%。所以对方赢了我们也可能输，反过来也一样。价格完全没变时，Poly 判涨，Predict 两边各赔一半。建议先只观察几天：控制台“复盘”页的“跟单质量与盈亏归因”里，“目标”那几列就是这个账号的下注按 Predict 的结果算的输赢（`/quality` 也有，但只列 8 个钱包），看过再决定跟不跟。
 - **提醒**：账号第一次下注时提醒一次；账户现金超过 1000 U 时提醒，同一账号北京时间每天一次。
-- **看不到的情况**：拆分、合并和直接转账改变的份额不是成交，看不到，之后按比例跟卖会有偏差；资金路径只在 BNB Chain 上追，不追 Polygon，所以不会自动发现关联的 Poly 账号。`/maker` 开关不影响 Poly 账号：数据里不写对方是主动买还是挂单被吃，两种都跟。
-- **数据从哪来**：两个公开来源，都不用登录。实时推送 `ws-live-data.polymarket.com` 在成交后马上通知；成交记录 `data-api.polymarket.com` 稍晚一点，但最全，每隔几秒读一次，用来补上推送漏掉的，推送断线时改为每 2 秒读一次。现金余额从公共 Polygon 节点读，每分钟一次。它们在状态和全面检查里是三个数据源：“Poly 推送”“Poly 成交”“Poly 余额”，中断和恢复照样提醒，但不影响跟 Predict 账号。名单为空时不连接。
+- **主动买和挂单成交**：`/maker` 开关对 Poly 账号同样有效。关着时只跟对方主动买入，对方的挂单被别人吃掉的不跟，原因写“目标的挂单被别人吃掉”；开着时两种都跟。
+- **看不到的情况**：拆分、合并和直接转账改变的份额不是成交，看不到，之后按比例跟卖会有偏差；资金路径只在 BNB Chain 上追，不追 Polygon，所以不会自动发现关联的 Poly 账号。
+- **数据从哪来**：都是公开来源，不用登录。机器人同时连两个公共 Polygon 节点（`polygon-bor-rpc.publicnode.com` 和 `polygon.drpc.org`），名单里的账号一成交，哪个节点先推送就用哪个。成交记录 `data-api.polymarket.com` 晚几秒，但最全，每 5 秒读一次，用来补上节点漏推的和断线期间的；两个节点都断线时改为每 2 秒读一次。每一场在 Poly 的编号从 `gamma-api.polymarket.com` 查，提前一小时查好。现金余额从同样的节点读，每分钟一次。它们在状态和全面检查里是三个数据源：“Poly 推送”“Poly 成交”“Poly 余额”，中断和恢复照样提醒，但不影响跟 Predict 账号。名单为空时不连接。
+- **成交记录读不到时**：照常按节点推送的跟。只有刚加的地址，以及两个节点都断线超过半分钟再接上时，要先读到一次成交记录，或等到下一场在 Predict 开放，才接着跟：不知道对方之前买了多少，就算不出它卖了几成。
 
 ## 接入只读数据
 
-在本地 `.env` 中设置 `FEED=network`、`BSC_RPC`（HTTPS）、`BSC_WSS`（WSS），并填写 `PREDICT_API_KEY`。使用 `docker compose up -d --force-recreate --wait` 加载。需要允许访问你选择的 BSC 节点、api.predict.fun、ws.predict.fun。Telegram 需要 api.telegram.org。Poly 名单里有账号时，还需要 data-api.polymarket.com、ws-live-data.polymarket.com、polygon-bor-rpc.publicnode.com 和 polygon.drpc.org。
+在本地 `.env` 中设置 `FEED=network`、`BSC_RPC`（HTTPS）、`BSC_WSS`（WSS），并填写 `PREDICT_API_KEY`。使用 `docker compose up -d --force-recreate --wait` 加载。需要允许访问你选择的 BSC 节点、api.predict.fun、ws.predict.fun。Telegram 需要 api.telegram.org。Poly 名单里有账号时，还需要 data-api.polymarket.com、gamma-api.polymarket.com、polygon-bor-rpc.publicnode.com 和 polygon.drpc.org。
 
 - **多个节点**：`BSC_RPC` 和 `BSC_WSS` 各可填 1 至 4 个地址，用英文逗号分隔，例如 `BSC_RPC=https://bsc-rpc.publicnode.com,https://rpc-bsc.48.club`、`BSC_WSS=wss://bsc-rpc.publicnode.com,wss://rpc-bsc.48.club/ws/`。
 - **怎么切换**：先用第一个。HTTPS 节点出错、限流或还没看到所需区块时，同一请求立即改问下一个，之后一直用答上来的那个，直到它也出错。

@@ -18,7 +18,10 @@ use std::{
     },
     time::Duration,
 };
-use tokio::time::sleep;
+use tokio::{
+    sync::Mutex,
+    time::{Instant, sleep, sleep_until, timeout},
+};
 use url::Url;
 
 /// At most this many nodes in `BSC_RPC` or in `BSC_WSS`.
@@ -86,12 +89,43 @@ pub struct ReadClients {
     pub(crate) predict_ws: Url,
     key: Option<HeaderValue>,
     next_rest: Arc<AtomicI64>,
-    /// Polymarket: the public data service, the live feed of trades, and nodes of Polygon for
-    /// what the accounts hold. None of them wants a login.
-    poly_data: Url,
-    pub(crate) poly_feed: Url,
+    /// Polymarket: the service that has the trades of every account, the one that lists the
+    /// markets, and nodes of Polygon, where it settles. None of them wants a login.
+    poly_trades: Public,
+    poly_markets: Public,
     polygon: Arc<[Url]>,
-    next_poly: Arc<AtomicI64>,
+    pub(crate) polygon_ws: Arc<[Url]>,
+}
+/// Between the starts of two requests to a service of Polymarket. It allows far more than
+/// that (docs.polymarket.com/api-reference/rate-limits), but counts them by the address they
+/// come from, which others may share.
+const APART: Duration = Duration::from_millis(500);
+/// The longest one of them may take from its start.
+const PUBLIC_ANSWER: Duration = Duration::from_secs(8);
+#[cfg(test)]
+pub(crate) const QUICK_APART: Duration = Duration::from_millis(20);
+/// A service that anybody can ask.
+#[derive(Clone)]
+struct Public {
+    url: Url,
+    /// After it has refused a request for coming too soon: when it can be asked again.
+    next: Arc<AtomicI64>,
+    /// When the next request may start, and how long after it the one that follows.
+    turn: Arc<Mutex<Instant>>,
+    apart: Duration,
+    /// The longest it may take to answer one.
+    answer: Duration,
+}
+impl Public {
+    fn new(url: Url) -> Self {
+        Self {
+            url,
+            next: Arc::default(),
+            turn: Arc::new(Mutex::new(Instant::now())),
+            apart: APART,
+            answer: PUBLIC_ANSWER,
+        }
+    }
 }
 /// A node's host name, the only part of its address that is ever shown.
 pub(crate) fn host(u: &Url) -> String {
@@ -253,14 +287,18 @@ impl ReadClients {
             predict_ws: "wss://ws.predict.fun/ws".parse()?,
             key,
             next_rest: Arc::new(AtomicI64::new(0)),
-            poly_data: "https://data-api.polymarket.com/".parse()?,
-            poly_feed: "wss://ws-live-data.polymarket.com/".parse()?,
+            poly_trades: Public::new("https://data-api.polymarket.com/".parse()?),
+            poly_markets: Public::new("https://gamma-api.polymarket.com/".parse()?),
             polygon: [
                 "https://polygon-bor-rpc.publicnode.com/".parse()?,
                 "https://polygon.drpc.org/".parse()?,
             ]
             .into(),
-            next_poly: Arc::new(AtomicI64::new(0)),
+            polygon_ws: [
+                "wss://polygon-bor-rpc.publicnode.com/".parse()?,
+                "wss://polygon.drpc.org/".parse()?,
+            ]
+            .into(),
         })
     }
     #[cfg(test)]
@@ -282,13 +320,19 @@ impl ReadClients {
         let api = rpc[0].join("v1/")?;
         let api_v2 = rpc[0].join("v2/")?;
         let predict_ws = ws[0].clone();
-        let (poly_data, polygon) = (rpc[0].join("poly/")?, rpc[0].join("polygon/")?);
+        let poly = |path: &str| {
+            let mut service = Public::new(rpc[0].join(path)?);
+            service.apart = QUICK_APART;
+            anyhow::Ok(service)
+        };
+        let (trades, markets) = (poly("poly/")?, poly("gamma/")?);
+        let (polygon, polygon_ws) = (rpc[0].join("polygon/")?, ws.clone());
         let mut c = Self::new(rpc, ws, Some(HeaderValue::from_static("local-only")))?;
         c.api = api;
         c.api_v2 = api_v2;
-        c.poly_feed = predict_ws.clone();
         c.predict_ws = predict_ws;
-        (c.poly_data, c.polygon) = (poly_data, [polygon].into());
+        (c.poly_trades, c.poly_markets) = (trades, markets);
+        (c.polygon, c.polygon_ws) = ([polygon].into(), polygon_ws.into());
         Ok(c)
     }
     pub fn has_api(&self) -> bool {
@@ -329,6 +373,11 @@ impl ReadClients {
     #[cfg(test)]
     pub(crate) fn gap(&self) -> Duration {
         self.queue.gap()
+    }
+    /// Sets how far apart the requests for trades are and how long one may take, for the tests.
+    #[cfg(test)]
+    pub(crate) fn pace_poly(&mut self, apart: Duration, answer: Duration) {
+        (self.poly_trades.apart, self.poly_trades.answer) = (apart, answer);
     }
     /// Has the Predict API pause until then, for the tests.
     #[cfg(test)]
@@ -705,20 +754,37 @@ impl ReadClients {
         ensure!(data["success"] != false, "Predict GET 返回失败");
         Ok(Some(data))
     }
-    /// Asks the public data service of Polymarket. A limit of its own fails the request at
-    /// once, until it is over.
+    /// Whether the service that has the trades takes requests, as far as it has said.
+    pub(crate) fn poly_open(&self) -> bool {
+        self.poly_trades.next.load(Ordering::Relaxed) <= now()
+    }
+    /// Asks Polymarket for trades.
     pub(crate) async fn poly_get(&self, path: &str, params: &[(&str, String)]) -> Result<Value> {
-        let ms = self.next_poly.load(Ordering::Relaxed) - now();
+        self.public(&self.poly_trades, path, params).await
+    }
+    /// Asks Polymarket about markets.
+    pub(crate) async fn poly_list(&self, path: &str, params: &[(&str, String)]) -> Result<Value> {
+        self.public(&self.poly_markets, path, params).await
+    }
+    /// Requests to one service go out one after the other. A limit of its own fails them
+    /// until it is over.
+    async fn public(&self, of: &Public, path: &str, params: &[(&str, String)]) -> Result<Value> {
+        {
+            let mut turn = of.turn.lock().await;
+            sleep_until(*turn).await;
+            *turn = Instant::now() + of.apart;
+        }
+        let ms = of.next.load(Ordering::Relaxed) - now();
         ensure!(ms <= 0, "接口限流中，约 {} 秒后再请求", (ms + 999) / 1000);
-        let res = self
-            .client
-            .get(self.poly_data.join(path)?)
-            .query(params)
-            .send()
+        let asked = async {
+            let sent = self.client.get(of.url.join(path)?).query(params).send();
+            let res = sent.await.map_err(|_| anyhow::anyhow!("接口连接失败"))?;
+            backoff(&res, &of.next, API_PAUSE_MS);
+            payload(res).await
+        };
+        timeout(of.answer, asked)
             .await
-            .map_err(|_| anyhow::anyhow!("接口连接失败"))?;
-        backoff(&res, &self.next_poly, API_PAUSE_MS);
-        payload(res).await
+            .map_err(|_| anyhow::anyhow!("接口没有及时回答"))?
     }
     /// What the contract `to` on Polygon answers to `data`, as of the newest block of the
     /// first public node that answers.

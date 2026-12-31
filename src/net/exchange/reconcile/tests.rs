@@ -6781,13 +6781,18 @@ async fn a_bet_on_polymarket_is_copied_with_real_orders_within_their_own_time() 
     };
     list(&mut c, true)?;
     let m = market()?;
-    // What the account did in a transaction of its own, `ago` milliseconds before now.
+    // What the account did in a transaction of its own, `ago` milliseconds before now. It
+    // took an offer with it.
     let bet = |side: &str, qty: u32, ago: i64| {
         crate::poly::trade(&json!({
             "proxy_wallet": account, "transaction_hash": keccak(format!("{side} {qty} {ago}")),
             "slug": format!("btc-updown-5m-{}", m.start / 1000), "side": side, "outcome": "Up",
             "size": qty, "price": 0.5, "timestamp": (now() - ago) / 1000,
         }))
+        .map(|t| crate::poly::Trade {
+            taker: Some(true),
+            ..t
+        })
     };
     // The wallet as it is now, a book of now, and what the engine makes of the bet.
     let comes = |c: &mut Connection, bet: &crate::poly::Trade, held: Amount| {
@@ -6826,6 +6831,11 @@ async fn a_bet_on_polymarket_is_copied_with_real_orders_within_their_own_time() 
     // Older than such a bet may be, though a trader here would still be followed.
     let d = comes(&mut c, &bet("BUY", 1000, 12_000)?, ZERO)?;
     assert_eq!((d.reason, d.intent), ("Poly 信号过期", None));
+    // An offer of the account that somebody took is not copied unless that is turned on.
+    let mut offered = bet("BUY", 1000, 4_000)?;
+    offered.taker = Some(false);
+    let d = comes(&mut c, &offered, ZERO)?;
+    assert_eq!((d.reason, d.intent), ("被动买入", None));
     let buy = bet("BUY", 1000, 5_000)?;
     let d = comes(&mut c, &buy, ZERO)?;
     let hash = d.intent.context(d.reason)?;
@@ -6837,8 +6847,9 @@ async fn a_bet_on_polymarket_is_copied_with_real_orders_within_their_own_time() 
     let held = holds(&c)?;
     assert!(held > amount("9"), "{held}");
 
-    // A sale there half a minute ago is still followed, all of it.
-    let sale = bet("SELL", 2000, 30_000)?;
+    // A sale there half a minute ago is still followed. It is all that the account has of the
+    // three bets.
+    let sale = bet("SELL", 3000, 30_000)?;
     let d = comes(&mut c, &sale, held)?;
     let hash = d.intent.context(d.reason)?;
     let sub = db::get::<Submission>(&c, &format!("job:{hash}"))?.context("no order")?;

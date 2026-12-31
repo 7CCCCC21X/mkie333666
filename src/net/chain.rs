@@ -2,11 +2,12 @@
 use super::{
     Network, WsHub, backoff,
     http::{ReadClients, host},
+    many::{balance_answers, balance_calls},
     socket,
 };
 use crate::{
     check::{recover_command, resume_command},
-    config::{Config, EXCHANGES, PREDICT_EXCHANGE, USDT},
+    config::{Config, EXCHANGES, MULTICALL, PREDICT_EXCHANGE, USDT},
     db,
     engine::{Hold, Observation, brief, source_faults},
     monitor::{Balances, Graph, Tracker},
@@ -16,9 +17,7 @@ use crate::{
     units::*,
 };
 use anyhow::{Context, Result, bail, ensure};
-use futures_util::{
-    FutureExt, StreamExt, TryStreamExt, future::BoxFuture, stream, stream::BoxStream,
-};
+use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream, stream::BoxStream};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -51,7 +50,23 @@ const REVOKED: &str = "被跟账号的一笔成交已被链撤销";
 /// Set in the ledger by the operator's `recover`: the scan may lift a reorganisation stop.
 const RECOVER: &str = "recover";
 /// The kind of the alerts that say where the confirmed record goes on after a break.
-const RECORD: &str = "链上记录";
+pub(crate) const RECORD: &str = "链上记录";
+/// The record is behind once its newest block is this old. A confirmed block is a few
+/// seconds old when it is recorded, and after a short outage the record is back in seconds.
+pub(crate) const RECORD_LATE_MS: i64 = 60_000;
+/// It keeps up again once its newest block is this new.
+const RECORD_CURRENT_MS: i64 = 20_000;
+/// The record is compared with what it was this long ago, to tell how it gets on.
+const RECORD_SPAN_MS: i64 = 60_000;
+/// The first time it is compared this soon, and the first time after it has fallen
+/// behind: the alert waits half a minute, and it should say whether the record catches
+/// up by itself.
+const RECORD_FIRST_MS: i64 = 20_000;
+/// The record is as far as the node asked first while a round found it so this short a
+/// while ago. The scan looks every second or two.
+const RECORD_LEVEL_MS: i64 = 10_000;
+/// No node has got as far as the record.
+const NODE_BEHIND: &str = "当前节点落后于账本";
 /// Why a round fails when a fill the realtime feed has acted on cannot be looked up: no node
 /// that answers has the block the round ends in. The next round asks again.
 const NO_NODE_ON_CHAIN: &str = "没有与本轮区块一致的节点可核对实时成交";
@@ -76,6 +91,204 @@ const PATIENCE: Patience = Patience {
     replaced: Duration::from_secs(60),
     stalled: Duration::from_secs(15),
 };
+/// What a round of the confirmed scan found out, even one that failed after that.
+#[derive(Default)]
+pub(super) struct Found {
+    /// A node has shown the checkpoint's block.
+    stood: bool,
+    /// The round ended with the record at the newest confirmed block of the node that is
+    /// asked first: when that block was made, in milliseconds.
+    level: Option<i64>,
+    /// The round asked for the logs of its blocks. One that failed before that did not
+    /// fail for how many it asked for.
+    asked: bool,
+}
+/// How many balances the scan reads with one request.
+const BALANCES_AT_ONCE: usize = 100;
+/// How often a read of the scan is made again when a node says that it is asked too often.
+const LIMIT_TRIES: usize = 3;
+/// A read of the confirmed scan, by `$net`. When it fails while a node says that it is
+/// asked too often, it is made again: the request then waits for that node, if the node says
+/// to wait no longer than a request waits, and the round goes on from where it was. The
+/// round used to fail, and the next one asked again for all that this one had read. Under a
+/// limit that comes back every few seconds, most requests went to rounds that came to
+/// nothing, and the more a round reads, the more it would lose. Meanwhile the source is
+/// down, as it was when the round failed: whether to buy is decided by that, and nothing
+/// is bought on a node that does not answer. The end of the round sets it right.
+///
+/// A macro, because a function that took the read as a closure would return a future that
+/// cannot be shown to be `Send`, and the network runs in a task of its own.
+macro_rules! patient {
+    ($net:expr, $read:expr) => {{
+        let mut tries = 0;
+        loop {
+            let told = $net.http.limits_told();
+            match $read.await {
+                Err(e) if tries < LIMIT_TRIES && $net.http.limits_told() != told => {
+                    tries += 1;
+                    $net.health_of("BSC RPC", Err(format!("{e:#}"))).await?;
+                }
+                done => break done,
+            }
+        }
+    }};
+}
+/// How many blocks a round of the confirmed scan asks for. A round takes about as many
+/// requests whatever it reads, and public nodes count the requests. One that is asked too
+/// often allows fewer of them than rounds of `near` blocks take to keep up with the chain,
+/// so a record that is behind asks for more with each round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Reach {
+    /// What the next round asks for.
+    pub size: u64,
+    /// The most while the record keeps up: `maxBlockRange`. A node is taken to give that.
+    near: u64,
+    /// The most while it is behind: `catchUpBlockRange`, and no less than `near`.
+    far: u64,
+    /// No round that asked for more than `near` has failed since the record last kept up.
+    /// The size doubles then. After such a failure it grows by one block a round, as it
+    /// always has up to `near`: the node may give less than it was just asked for, and each
+    /// round that finds that out again fails, which stops buying for a moment.
+    unrefused: bool,
+}
+impl Reach {
+    pub(super) fn new(cfg: &Config) -> Self {
+        let near = cfg.max_block_range;
+        Self {
+            size: near,
+            near,
+            far: cfg.catch_up_block_range.max(near),
+            unrefused: true,
+        }
+    }
+    /// A round went through. `level` when the record is at the newest confirmed block,
+    /// `behind` when blocks are still waiting. Neither while a connection keeps the scan
+    /// at a block for a moment: that says nothing of what the nodes give.
+    pub(super) fn went(&mut self, level: bool, behind: bool) {
+        if level {
+            self.size = (self.size + 1).min(self.near);
+            self.unrefused = true;
+        } else if behind {
+            let more = if self.size >= self.near && self.unrefused {
+                self.size * 2
+            } else {
+                self.size + 1
+            };
+            self.size = more.min(self.far);
+        }
+    }
+    /// A round failed after it had asked for logs, and no node said meanwhile that it is
+    /// asked too often. Nothing says whether it asked for too much, so the next asks for
+    /// half. Above `near` the size does not go below it: a node is taken to give that.
+    pub(super) fn refused(&mut self) {
+        if self.size > self.near {
+            self.unrefused = false;
+            self.size = (self.size / 2).max(self.near);
+        } else {
+            self.size = (self.size / 2).max(1);
+        }
+    }
+}
+/// How the record got on over the last while, for the person who reads that it is behind.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+enum Progress {
+    /// Not compared yet.
+    #[default]
+    Unknown,
+    /// It is at the same block.
+    Standing,
+    /// It goes on, and no faster than the chain does.
+    Losing,
+    /// It goes on faster than the chain does.
+    Gaining,
+}
+impl Progress {
+    fn told(self) -> &'static str {
+        match self {
+            Self::Unknown => "",
+            Self::Standing => "，没有在前进",
+            Self::Losing => "，在前进，但比出块慢",
+            Self::Gaining => "，正在追赶",
+        }
+    }
+}
+/// What one look at the record found. See [`RecordWatch::look`].
+pub(super) struct Look {
+    /// How far behind the record is and how it gets on, when it is behind.
+    pub state: std::result::Result<(), String>,
+    /// Set when this look compared the record with what it was a while ago: the blocks it
+    /// has gone on by since, and how many milliseconds ago that was. The chain makes about
+    /// two blocks a second.
+    pub went: Option<(u64, i64)>,
+}
+/// Watches whether the confirmed record keeps up with the chain.
+#[derive(Default)]
+pub(super) struct RecordWatch {
+    /// Whether the record counted as behind at the last look.
+    behind: bool,
+    /// The record as it was when it was last compared, and when that was.
+    mark: Option<(Head, i64)>,
+    progress: Progress,
+}
+impl RecordWatch {
+    /// Whether the record keeps up at time `t`, and if not, how far behind it is and why,
+    /// as far as that shows. Between the two limits it stays what it was. `level` is when a
+    /// round last found the record at the newest confirmed block of the node asked first.
+    /// If that was just now, the node is no further than the record: the node is behind,
+    /// or this machine's clock is wrong. Else the record is behind the node, because its
+    /// rounds fail, take too long or do not come back, and the words say how it gets on.
+    pub(super) fn look(&mut self, head: &Head, level: i64, t: i64) -> Look {
+        let lag = t.saturating_sub(head.time);
+        let was = self.behind;
+        self.behind = lag > RECORD_LATE_MS || self.behind && lag > RECORD_CURRENT_MS;
+        if self.behind && !was {
+            // How it got on while it kept up says nothing of how it gets on now: a record
+            // that has just stopped would be told as one that goes on. Compared anew from
+            // here, soon enough for the alert.
+            self.mark = None;
+            self.progress = Progress::Unknown;
+        }
+        let mut went = None;
+        let span = match self.progress {
+            Progress::Unknown => RECORD_FIRST_MS,
+            _ => RECORD_SPAN_MS,
+        };
+        match &self.mark {
+            Some((old, at)) if t - at >= span => {
+                self.progress = if head.height <= old.height {
+                    Progress::Standing
+                } else if head.time - old.time > t - at {
+                    // Its newest block is later by more than the clock is.
+                    Progress::Gaining
+                } else {
+                    Progress::Losing
+                };
+                went = Some((head.height.saturating_sub(old.height), t - at));
+                self.mark = Some((head.clone(), t));
+            }
+            Some(_) => {}
+            None => self.mark = Some((head.clone(), t)),
+        }
+        if !self.behind {
+            return Look {
+                state: Ok(()),
+                went,
+            };
+        }
+        let how = if t.saturating_sub(level) <= RECORD_LEVEL_MS {
+            "，节点自己也只到这里：节点落后，或本机时间不准"
+        } else {
+            self.progress.told()
+        };
+        let state = Err(format!(
+            "落后 {}，最新确认的区块是 {} 的（区块 {}）{how}",
+            super::lasted(lag),
+            clock_seconds(head.time),
+            head.height
+        ));
+        Look { state, went }
+    }
+}
 /// How often a stopped scan looks whether the operator has asked to `recover`.
 const STOPPED_POLL: Duration = Duration::from_secs(2);
 /// No node that answers has the block of the checkpoint, at this height.
@@ -385,12 +598,12 @@ pub(super) struct Seen {
     pub header_ms: i64,
 }
 /// What is behind when a real-time fill of a tracked wallet is decided on.
-struct Behind {
+pub(super) struct Behind {
     why: Option<String>,
     brief: bool,
 }
 impl Behind {
-    fn now(
+    pub(super) fn now(
         c: &Connection,
         cfg: &Config,
         market: &str,
@@ -407,10 +620,10 @@ impl Behind {
             why: (!faults.is_empty()).then(|| faults.join("、")),
         })
     }
-    fn any(&self) -> bool {
+    pub(super) fn any(&self) -> bool {
         self.why.is_some()
     }
-    fn hold(&self) -> Hold<'_> {
+    pub(super) fn hold(&self) -> Hold<'_> {
         Hold {
             why: self.why.as_deref(),
             brief: self.brief,
@@ -560,15 +773,14 @@ impl ReadClients {
         ensure!(hex(&v, 32), "balanceOf 无有效返回值");
         Amount::from_hex(&v)
     }
-    async fn balances(&self, addresses: &BTreeSet<String>, n: u64) -> Result<Balances> {
-        stream::iter(addresses.iter().cloned().collect::<Vec<_>>())
-            .map(|a| async move {
-                let value = self.balance(&a, n).await?;
-                Ok((a, value))
-            })
-            .buffer_unordered(6)
-            .try_collect()
-            .await
+    /// The balances of all `wallets` at block `n`, with one request.
+    async fn balances(&self, wallets: &[String], n: u64) -> Result<Balances> {
+        let call = json!([{"to":MULTICALL,"data":balance_calls(USDT, wallets)?},height(n)]);
+        balance_answers(
+            &scalar(&self.rpc("eth_call", call).await?)?,
+            wallets,
+            Some(n),
+        )
     }
     async fn code(&self, a: &str, n: u64) -> Result<Code> {
         let s = scalar(
@@ -643,11 +855,13 @@ impl Network {
             .map(|a| topic_address(a))
             .collect::<Vec<_>>();
         for chunk in targets.chunks(64) {
-            for log in self
-                .http
-                .logs(start, end, json!(EXCHANGES), json!([*FILLED, null, chunk]))
-                .await?
-            {
+            let topics = json!([*FILLED, null, chunk]);
+            let filled = patient!(
+                self,
+                self.later
+                    .logs(start, end, json!(EXCHANGES), topics.clone())
+            )?;
+            for log in filled {
                 ensure!(
                     EXCHANGES.contains(&log.address.to_ascii_lowercase().as_str())
                         && g.accounts.contains_key(&log.owner()?),
@@ -657,16 +871,13 @@ impl Network {
             }
         }
         if has_predict {
-            for log in self
-                .http
-                .logs(
-                    start,
-                    end,
-                    json!(PREDICT_EXCHANGE),
-                    json!([*ORDERS_MATCHED]),
-                )
-                .await?
-            {
+            let topics = json!([*ORDERS_MATCHED]);
+            let matched = patient!(
+                self,
+                self.later
+                    .logs(start, end, json!(PREDICT_EXCHANGE), topics.clone())
+            )?;
+            for log in matched {
                 ensure!(
                     log.address.eq_ignore_ascii_case(PREDICT_EXCHANGE),
                     "节点返回无关成交"
@@ -694,16 +905,14 @@ impl Network {
             let keys: Vec<_> = frontier.iter().map(|a| topic_address(a)).collect();
             frontier.clear();
             for chunk in keys.chunks(64) {
-                let mut rows = self
-                    .http
-                    .logs(start, end, json!(USDT), json!([*TRANSFER, chunk]))
-                    .await?;
+                let (sent, got) = (json!([*TRANSFER, chunk]), json!([*TRANSFER, null, chunk]));
+                let mut rows =
+                    patient!(self, self.later.logs(start, end, json!(USDT), sent.clone()))?;
                 if depth == 0 {
-                    rows.extend(
-                        self.http
-                            .logs(start, end, json!(USDT), json!([*TRANSFER, null, chunk]))
-                            .await?,
-                    );
+                    rows.extend(patient!(
+                        self,
+                        self.later.logs(start, end, json!(USDT), got.clone())
+                    )?);
                 }
                 for log in rows {
                     ensure!(log.address.eq_ignore_ascii_case(USDT), "非 USDT 合约");
@@ -728,7 +937,8 @@ impl Network {
         for ((block, _), log) in &mut found {
             ensure!(*block >= start && *block <= end, "节点返回越界日志");
             if !headers.contains_key(block) {
-                headers.insert(*block, self.http.header(*block).await?);
+                let header = self.header(*block).await?;
+                headers.insert(*block, header);
             }
             let h = &headers[block];
             if log.removed
@@ -782,20 +992,49 @@ impl Network {
         }
         Ok(false)
     }
+    /// The newest block of the node asked first, for the scan: see `patient`.
+    async fn newest(&self) -> Result<u64> {
+        patient!(self, self.later.tip())
+    }
+    /// The header of block `n`, for the scan: see `patient`.
+    async fn header(&self, n: u64) -> Result<Head> {
+        patient!(self, self.later.header(n))
+    }
+    /// The balances of `addresses` at block `n`, for the scan: see `patient`. A check reads
+    /// those of all watched wallets. With a request for each of them, a node that limits the
+    /// requests refused some every time, so that the round never got past the check, nor the
+    /// record. A node that cannot read many at once is asked for one after the other.
+    pub(super) async fn balances(&self, addresses: &BTreeSet<String>, n: u64) -> Result<Balances> {
+        let all = addresses.iter().cloned().collect::<Vec<_>>();
+        let mut found = Balances::new();
+        for some in all.chunks(BALANCES_AT_ONCE) {
+            let told = self.http.limits_told();
+            match patient!(self, self.later.balances(some, n)) {
+                Ok(read) => found.extend(read),
+                Err(e) if self.http.limits_told() != told => return Err(e),
+                Err(_) => {
+                    for a in some {
+                        let value = patient!(self, self.later.balance(a, n))?;
+                        found.insert(a.clone(), value);
+                    }
+                }
+            }
+        }
+        Ok(found)
+    }
     pub async fn sync_once(&self, range: u64) -> Result<bool> {
         self.scan_blocks(range, false).await
     }
     /// A round for a caller that does not ask what became of the checkpoint.
     async fn scan_blocks(&self, range: u64, restart: bool) -> Result<bool> {
-        self.round(range, restart, &mut false).await
+        self.round(range, restart, &mut Found::default()).await
     }
     /// One round of the confirmed scan: the next `range` blocks after the checkpoint, or the
     /// first baseline. A `restart` leaves out the blocks after the checkpoint, whatever became
     /// of it, and takes a new baseline at the newest confirmed block. That ends a
     /// reorganisation stop too, if the operator asked for it. Returns whether more blocks are
-    /// waiting. `stood` is set once a node has shown the checkpoint's block, even if the round
-    /// fails after that.
-    async fn round(&self, range: u64, restart: bool, stood: &mut bool) -> Result<bool> {
+    /// waiting. `seen` is filled in along the way, whether or not the round goes through.
+    async fn round(&self, range: u64, restart: bool, seen: &mut Found) -> Result<bool> {
         let watch = self.watch.clone();
         let (previous, g, has_provisional) = self
             .db
@@ -813,22 +1052,26 @@ impl Network {
                 ))
             })
             .await?;
-        let confirmed = self
-            .http
-            .tip()
+        let mut confirmed = self
+            .newest()
             .await?
             .checked_sub(self.cfg.blocks)
             .context("链高度不足")?;
         if let Some(p) = &previous {
-            ensure!(p.height <= confirmed, "当前节点落后于账本");
+            if p.height > confirmed {
+                confirmed = self.caught_up(p.height).await?;
+            }
             if restart {
                 ensure!(p.height < confirmed, "还没有更新的确认区块");
-            } else if !self.http.stands(p).await? {
+            } else if !patient!(self, self.later.stands(p))? {
                 return Err(Replaced(p.height).into());
             } else {
-                *stood = true;
+                seen.stood = true;
                 if p.height == confirmed {
-                    self.cache.write().await.checkpoint = confirmed;
+                    let mut cache = self.cache.write().await;
+                    cache.checkpoint = confirmed;
+                    cache.level = now();
+                    seen.level = Some(p.time);
                     return Ok(false);
                 }
             }
@@ -850,9 +1093,10 @@ impl Network {
             }
             return Ok(false);
         }
-        let end = self.http.header(n).await?;
+        let end = self.header(n).await?;
         let has_predict = self.cache.read().await.has_predict() || has_provisional;
         let rows = if let Some(p) = after {
+            seen.asked = true;
             self.range(p.height + 1, n, &g, has_predict).await?
         } else {
             Vec::new()
@@ -901,7 +1145,7 @@ impl Network {
         let mut contracts = BTreeSet::new();
         for a in relay_senders {
             // The newest state: nodes no longer have that of a block far behind.
-            if self.http.contract(&a, confirmed).await? {
+            if patient!(self, self.later.contract(&a, confirmed))? {
                 contracts.insert(a);
             }
         }
@@ -933,7 +1177,7 @@ impl Network {
         let values = if after.is_none() {
             // Without the transfers up to here, no balance kept so far can be relied on.
             let every = g.addresses(&self.watch);
-            Some(self.http.balances(&every, n).await?)
+            Some(self.balances(&every, n).await?)
         } else if audit {
             let all_addrs = g.addresses(&self.watch);
             let cfg_sel = self.cfg.clone();
@@ -954,7 +1198,7 @@ impl Network {
                     )
                 })
                 .await?;
-            Some(self.http.balances(&to_query, n).await?)
+            Some(self.balances(&to_query, n).await?)
         } else {
             None
         };
@@ -965,13 +1209,10 @@ impl Network {
         let catchup = if report.is_empty() {
             None
         } else {
-            Some(self.http.balances(&report, confirmed).await?)
+            Some(self.balances(&report, confirmed).await?)
         };
         // Nothing of this round is stored yet. The next one reads it again.
-        ensure!(
-            self.http.header(n).await?.hash == end.hash,
-            "核对期间区块头变化"
-        );
+        ensure!(self.header(n).await?.hash == end.hash, "核对期间区块头变化");
         let settings = self.cfg.clone();
         let w = self.watch.clone();
         let engine = self.engine.clone();
@@ -1203,6 +1444,10 @@ impl Network {
         if baseline {
             cache.recorded_since = time;
         }
+        if n == confirmed {
+            cache.level = now();
+            seen.level = Some(time);
+        }
         cache.wallets(&self.watch, &graph);
         drop(cache);
         self.ws_hub.scanned.send_replace(());
@@ -1280,6 +1525,51 @@ impl Network {
     pub async fn sync_loop(&self) -> Result<()> {
         self.scan_loop(PATIENCE).await
     }
+    /// The newest confirmed block of the node that is furthest, when the node asked first
+    /// has not got as far as the record, which is at block `at`. The record was read from a
+    /// node that was further. The one asked first took its place since, when that one
+    /// failed once, or has fallen back by itself. This round used to fail then, and every
+    /// round after it for as long as that node stayed behind: only an error from the node
+    /// made the scan try another. The node that is furthest is asked first from now on. It
+    /// is an error when none has got as far as the record.
+    async fn caught_up(&self, at: u64) -> Result<u64> {
+        let leader = self.http.leader();
+        let tips = self.http.tips().await.unwrap_or_default();
+        let reached = furthest(&tips, leader)
+            .map(|(node, tip)| (node, tip.saturating_sub(self.cfg.blocks)))
+            .filter(|(_, confirmed)| *confirmed >= at);
+        let Some((node, confirmed)) = reached else {
+            bail!(NODE_BEHIND)
+        };
+        if node != leader {
+            self.http.prefer(node, "原节点落后于账本");
+        }
+        Ok(confirmed)
+    }
+    /// Called when the record is level with the node asked first, at block `at`, and that
+    /// block is old. A node can fall behind the chain and still take in blocks, more slowly
+    /// than they are made. The record then never stands for long, so [`Self::stalled`] does
+    /// not see it, and falls behind with the node. If another node is clearly further, it
+    /// is asked first from now on. Returns whether a node has blocks to read. It is nothing
+    /// to tell of when none has: the block may be old by this machine's clock alone.
+    pub(super) async fn further(&self, at: u64) -> bool {
+        let leader = self.http.leader();
+        let Ok(tips) = self.http.tips().await else {
+            return false;
+        };
+        let Some((node, tip)) = furthest(&tips, leader) else {
+            return false;
+        };
+        // By more than the nodes are apart when all is well: their answers come a block or
+        // two apart, and the node asked first should not change with every look.
+        if tip.saturating_sub(self.cfg.blocks) <= at + self.cfg.blocks {
+            return false;
+        }
+        if node != leader {
+            self.http.prefer(node, "原节点的最新区块落后");
+        }
+        true
+    }
     /// Called when the record has stood at block `at` for `since` although its rounds went
     /// through. If a node is further than the one that is asked first, it is asked first
     /// from now on. It is an error if no node has a confirmed block after `at`: the chain
@@ -1300,7 +1590,7 @@ impl Network {
     }
     /// `patience` is [`PATIENCE`], shorter in tests.
     pub(super) async fn scan_loop(&self, patience: Patience) -> Result<()> {
-        let mut size = self.cfg.max_block_range;
+        let mut reach = Reach::new(&self.cfg);
         let mut failures = 0;
         // Since when no node has had the checkpoint's block, and since when the nodes have
         // refused the logs of the block after it. The checkpoint only moves with a round that
@@ -1312,9 +1602,14 @@ impl Network {
         let now = tokio::time::Instant::now;
         // The block that the record is at, and since when.
         let mut still: Option<(u64, tokio::time::Instant)> = None;
+        // When the nodes were last compared because the newest block of the one asked first
+        // was old.
+        let mut compared: Option<tokio::time::Instant> = None;
+        let old_ms = i64::try_from(patience.stalled.as_millis()).unwrap_or(i64::MAX);
         loop {
-            let mut stood = false;
-            match self.round(size, false, &mut stood).await {
+            let mut seen = Found::default();
+            let told = self.http.limits_told();
+            match self.round(reach.size, false, &mut seen).await {
                 Ok(behind) => {
                     let at = self.cache.read().await.checkpoint;
                     let since = match still {
@@ -1322,23 +1617,41 @@ impl Network {
                         _ => now(),
                     };
                     still = Some((at, since));
+                    // The node asked first has nothing after the record, and what it has
+                    // is old: it may be behind the chain itself.
+                    let late = seen
+                        .level
+                        .is_some_and(|made| crate::units::now().saturating_sub(made) >= old_ms);
+                    let mut further = false;
                     let moving = match since.elapsed() {
                         waited if waited >= patience.stalled => self.stalled(at, waited).await,
+                        _ if late && compared.is_none_or(|t| t.elapsed() >= patience.stalled) => {
+                            compared = Some(now());
+                            further = self.further(at).await;
+                            Ok(())
+                        }
                         _ => Ok(()),
                     };
                     self.health_of("BSC RPC", moving.map_err(|e| format!("{e:#}")))
                         .await?;
                     (failures, replaced, refused) = (0, None, None);
-                    size = (size + 1).min(self.cfg.max_block_range);
-                    if behind {
+                    reach.went(seen.level.is_some(), behind);
+                    if behind || further {
                         continue;
                     }
                     tokio::select! {_=self.wake.notified()=>{},_=sleep(Duration::from_millis(self.cfg.poll_ms))=>{}}
                 }
                 Err(e) => {
+                    // Fewer blocks at a time help a node that could not give so many at
+                    // once. They take more requests for the same stretch, so they harm
+                    // with a node that says it is asked too often: its next limit comes
+                    // sooner, and a record that is behind falls further back. And a
+                    // round that had not asked for logs yet did not fail for their number.
+                    if seen.asked && self.http.limits_told() == told {
+                        reach.refused();
+                    }
                     self.health_of("BSC RPC", Err(format!("{e:#}"))).await?;
-                    size = (size / 2).max(1);
-                    match self.recover(size).await {
+                    match self.recover(reach.size).await {
                         Ok(None) => {}
                         Ok(Some(true)) => {
                             (failures, replaced, refused) = (0, None, None);
@@ -1361,13 +1674,13 @@ impl Network {
                             continue;
                         }
                     } else {
-                        if stood {
+                        if seen.stood {
                             replaced = None;
                         }
                         if self.next_block_refused().await.is_some()
                             && refused.get_or_insert_with(now).elapsed() >= patience.refused
                         {
-                            match self.scan_blocks(size, true).await {
+                            match self.scan_blocks(reach.size, true).await {
                                 Ok(_) => {
                                     self.health("BSC RPC", true).await?;
                                     (failures, replaced, refused) = (0, None, None);

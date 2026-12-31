@@ -592,7 +592,9 @@ pub fn metrics(db: &Connection, synthetic: bool) -> Result<Value> {
     let mut submit = vec![];
     let mut confirm = vec![];
     let mut counts = std::collections::BTreeMap::<String, u64>::new();
-    let mut q=db.prepare("SELECT source_ms,observed_ms,history,decision_us,submit_us,fill_us,reason FROM decisions ORDER BY rowid DESC LIMIT 10000")?;
+    // How late a fill is seen tells how the chain feed does. Bets on Polymarket come by
+    // another way, `poly::delay` has them.
+    let mut q=db.prepare("SELECT source_ms,observed_ms,history OR (id>'poly:' AND id<'poly;'),decision_us,submit_us,fill_us,reason FROM decisions ORDER BY rowid DESC LIMIT 10000")?;
     let mut rows = q.query([])?;
     while let Some(r) = rows.next()? {
         let block: i64 = r.get(0)?;
@@ -1001,7 +1003,7 @@ pub fn health_stats(c: &Connection, now_ms: i64) -> Result<Value> {
     let (raw_count, raw_capped) = {
         let n: i64 = c
             .prepare_cached(
-                "SELECT count(*) FROM (SELECT 1 FROM raw WHERE source IN ('chain','rest','unmapped','signer') AND observed_ms>=0 LIMIT ?1)",
+                "SELECT count(*) FROM (SELECT 1 FROM raw WHERE source IN ('chain','poly','rest','unmapped','signer') AND observed_ms>=0 LIMIT ?1)",
             )?
             .query_row([HEALTH_SCAN_CAP * 5 + 1], |r| r.get(0))?;
         (n.min(HEALTH_SCAN_CAP * 5), n > HEALTH_SCAN_CAP * 5)

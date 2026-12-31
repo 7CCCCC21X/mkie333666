@@ -1,7 +1,8 @@
 //! Loopback-only protocol tests. Every endpoint is bound to an ephemeral port on 127.0.0.1.
 use super::*;
 use crate::{
-    config::{EXCHANGES, USDT},
+    config::{EXCHANGES, MULTICALL, USDT},
+    monitor::Balances,
     net::chain::{ANNOUNCED_RETRY_MS, Head, Patience, recorded, request_recovery},
     net::http::Limited,
     protocol::{Direction, FILLED, TRANSFER, keccak, topic_address},
@@ -619,7 +620,9 @@ enum Between {
 /// ends with the request that shows it, so that no round depends on how long another took:
 /// 0 the ledger's own chain, for the baseline. 1 and 2, the first round: another block 1000.
 /// 3, the round `between`, if it finds the block. 4 and 5, the third round: another block
-/// 1000 again. 6: the ledger's own chain from then on.
+/// 1000 again. 6: the ledger's own chain from then on. 7, only in a round `between` that is
+/// blind: the node is asked for its newest block once more, with the others there may be,
+/// and is behind the ledger still.
 async fn replaced_twice(step: Arc<AtomicU64>, base: i64, between: Between) -> Result<Mock> {
     Mock::start(move |_, v| {
         let p = &v["params"];
@@ -628,7 +631,8 @@ async fn replaced_twice(step: Arc<AtomicU64>, base: i64, between: Between) -> Re
             "eth_blockNumber" => {
                 let (next, tip) = match (at, between) {
                     (0, _) => (0, 1_003),
-                    (2, Between::Blind) => (4, 1_001),
+                    (2, Between::Blind) => (7, 1_001),
+                    (7, _) => (4, 1_001),
                     (2, Between::Fails) => (3, 1_010),
                     (2, Between::Passes) => (3, 1_003),
                     (5, _) => (6, 1_010),
@@ -845,14 +849,28 @@ impl Forked {
     }
     /// With a newest block for each node. `tip` is that of the first.
     async fn with(tips: [Arc<AtomicU64>; 2], cfg: Config) -> Result<Self> {
-        let w = settings()?.1;
-        let tip = tips[0].clone();
+        Self::aged(tips, cfg, 0).await
+    }
+    /// The same on a chain whose blocks are `age` milliseconds older than the clock says
+    /// they should be: every node is behind.
+    async fn aged(tips: [Arc<AtomicU64>; 2], cfg: Config, age: i64) -> Result<Self> {
         let forks = [Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0))];
-        let base = now() - 1_003 * 450;
+        let base = now() - 1_003 * 450 - age;
         let nodes = [
             forked_node(tips[0].clone(), forks[0].clone(), base).await?,
             forked_node(tips[1].clone(), forks[1].clone(), base).await?,
         ];
+        Self::over(nodes, tips[0].clone(), forks, base, cfg).await
+    }
+    /// The same over nodes of the test's own. Block `n` was made at `base + 450 * n`.
+    async fn over(
+        nodes: [Mock; 2],
+        tip: Arc<AtomicU64>,
+        forks: [Arc<AtomicU64>; 2],
+        base: i64,
+        cfg: Config,
+    ) -> Result<Self> {
+        let w = settings()?.1;
         let clients = ReadClients::local_nodes(
             nodes.iter().map(|n| n.url.clone()).collect(),
             vec![local_ws().await?.1],
@@ -984,6 +1002,1045 @@ async fn a_node_that_stands_still_is_left_for_one_that_goes_on() -> Result<()> {
     tips[0].store(1_030, SeqCst);
     assert_eq!(until(&mut scan, healthy_at(1_027, 0)).await?, Some(true));
     assert_eq!(f.flags()?, [false; 3]);
+    Ok(())
+}
+
+/// The record is read from the node that is furthest. When another one comes to be asked
+/// first, it may not have got as far as the record. Every round used to fail then for as
+/// long as that node stayed behind: only an error of the node made the scan try another.
+#[tokio::test]
+async fn a_node_behind_the_record_is_left_for_one_that_has_reached_it() -> Result<()> {
+    let tips = [1_003, 1_003].map(|n| Arc::new(AtomicU64::new(n)));
+    let f = Forked::with(tips.clone(), settings()?.0).await?;
+    let at = || anyhow::Ok((f.height()?, f.net.http.leader()));
+    assert_eq!(at()?, (1_000, 0));
+    // The node asked first is behind the record now. The other has gone on.
+    tips[0].store(1_001, SeqCst);
+    tips[1].store(1_010, SeqCst);
+    assert!(!f.net.sync_once(100).await?);
+    assert_eq!(at()?, (1_007, 1));
+    // A node that has just reached the record will do: there is nothing new to read yet.
+    tips[0].store(1_010, SeqCst);
+    tips[1].store(1_005, SeqCst);
+    assert!(!f.net.sync_once(100).await?);
+    assert_eq!(at()?, (1_007, 0));
+    // No node has got as far as the record. That is the error it was, and no node is left.
+    tips[0].store(1_004, SeqCst);
+    let failed = f.net.sync_once(100).await.unwrap_err();
+    assert_eq!(format!("{failed:#}"), "当前节点落后于账本");
+    assert_eq!(at()?, (1_007, 0));
+    // Nor when none answers but the one that is behind.
+    f.forks[1].store(1, SeqCst);
+    let failed = f.net.sync_once(100).await.unwrap_err();
+    assert_eq!(format!("{failed:#}"), "当前节点落后于账本");
+    assert_eq!(at()?, (1_007, 0));
+    assert_eq!(f.flags()?, [false; 3]);
+    Ok(())
+}
+
+/// A node can fall behind the chain and still take in blocks, more slowly than they are
+/// made. The record then never stands still for long. It used to fall behind with the node
+/// for as long as that one was asked first, and nothing said so.
+#[tokio::test]
+async fn a_node_that_falls_behind_while_it_goes_on_is_left_for_one_that_is_further() -> Result<()> {
+    let tips = [1_003, 1_003].map(|n| Arc::new(AtomicU64::new(n)));
+    let mut cfg = settings()?.0;
+    (cfg.poll_ms, cfg.max_block_range) = (20, 1_000);
+    // Every block of this chain is ten minutes old when a node has it.
+    let f = Forked::aged(tips.clone(), cfg, 600_000).await?;
+    let patience = Patience {
+        stalled: Duration::from_millis(300),
+        ..patience(60, 60)
+    };
+    let health = || db::get::<bool>(&f.c, "health:BSC RPC");
+    let at = || anyhow::Ok((f.height()?, f.net.http.leader()));
+    // The node asked first takes in a block every 40 ms, so the record never stands for
+    // as long as the scan waits before it asks whether a node stands still.
+    let slow = tips[0].clone();
+    let going = tokio::spawn(async move {
+        loop {
+            sleep(Duration::from_millis(40)).await;
+            slow.fetch_add(1, SeqCst);
+        }
+    });
+    let scan = f.net.scan_loop(patience);
+    tokio::pin!(scan);
+    // The other node is no further. Old blocks alone are nothing to act on or to tell of:
+    // they may be old by this machine's clock only.
+    until(&mut scan, || Ok((f.height()? >= 1_015).then_some(()))).await?;
+    assert_eq!((f.net.http.leader(), health()?), (0, Some(true)));
+    // Now it is far ahead. The record goes on with it, although the first node never stood.
+    tips[1].store(1_500, SeqCst);
+    until(&mut scan, || Ok((at()? == (1_497, 1)).then_some(()))).await?;
+    assert_eq!(health()?, Some(true));
+    going.abort();
+    assert_eq!(f.flags()?, [false; 3]);
+    Ok(())
+}
+
+/// The nodes' answers come a block or two apart when all is well. The node asked first is
+/// only left for one that is clearly further: by more blocks than the scan stays behind
+/// the newest one.
+#[tokio::test]
+async fn a_node_is_not_left_for_one_that_is_a_few_blocks_further() -> Result<()> {
+    let tips = [1_003, 1_006].map(|n| Arc::new(AtomicU64::new(n)));
+    let f = Forked::aged(tips.clone(), settings()?.0, 600_000).await?;
+    assert_eq!((f.height()?, f.net.cfg.blocks), (1_000, 3));
+    assert!(!f.net.further(1_000).await, "three blocks are not enough");
+    assert_eq!(f.net.http.leader(), 0);
+    tips[1].store(1_007, SeqCst);
+    assert!(f.net.further(1_000).await);
+    assert_eq!(f.net.http.leader(), 1);
+    // The one asked first is the furthest itself and has blocks to read: nothing changes.
+    tips[1].store(1_500, SeqCst);
+    tips[0].store(1_400, SeqCst);
+    assert!(f.net.further(1_000).await);
+    assert_eq!(f.net.http.leader(), 1);
+    Ok(())
+}
+
+/// What a node at block `tip` answers to everything but a request for logs. Block `n` was
+/// made at `base + 450 * n`.
+fn plain_read(tip: &AtomicU64, base: i64, v: &Value) -> (u16, Value) {
+    match v["method"].as_str().unwrap() {
+        "eth_chainId" => rpc(json!("0x38")),
+        "eth_blockNumber" => rpc(json!(format!("0x{:x}", tip.load(SeqCst)))),
+        "eth_getBlockByNumber" => {
+            let n = hex_height(v["params"][0].as_str().unwrap()).unwrap();
+            rpc(block(n, base + 450 * n as i64))
+        }
+        "eth_call" => rpc(json!(format!("0x{:064x}", amount("5000").0))),
+        method => panic!("unexpected read {method}"),
+    }
+}
+/// The blocks a request for logs is about, first and last.
+fn asked_range(v: &Value) -> (u64, u64) {
+    let height = |key: &str| hex_height(v["params"][0][key].as_str().unwrap()).unwrap();
+    (height("fromBlock"), height("toBlock"))
+}
+
+/// A node for the block range tests: block `n` was made at `base + 450 * n`, and `logs`
+/// says what a request for the logs of the blocks from the first to the second gets.
+async fn log_node(
+    tip: Arc<AtomicU64>,
+    base: i64,
+    logs: impl Fn(u64, u64, &Value) -> (u16, Value, &'static str) + Send + Sync + 'static,
+) -> Result<Mock> {
+    Mock::start_with_headers(move |_, v| {
+        if v["method"] == "eth_getLogs" {
+            let (from, to) = asked_range(v);
+            return logs(from, to, v);
+        }
+        let (code, body) = plain_read(&tip, base, v);
+        (code, body, "")
+    })
+    .await
+}
+fn no_logs() -> (u16, Value, &'static str) {
+    (200, json!({"jsonrpc":"2.0","id":1,"result":[]}), "")
+}
+fn logs_refused(code: i64) -> (u16, Value, &'static str) {
+    let e = json!({"code":code,"message":"not so many"});
+    (200, json!({"jsonrpc":"2.0","id":1,"error":e}), "")
+}
+const TOO_OFTEN: (u16, Value, &str) = (429, Value::Null, "Retry-After: 1\r\n");
+/// The scan at block 1000 of a chain whose blocks are an hour old when a node has them, and
+/// that has got as far as `tip`. The first node answers requests for logs as `logs` says.
+/// The second has the logs of its newest blocks only, and none this far back.
+async fn behind(
+    tip: u64,
+    cfg: Config,
+    logs: impl Fn(u64, u64, &Value) -> (u16, Value, &'static str) + Send + Sync + 'static,
+) -> Result<Forked> {
+    let at = Arc::new(AtomicU64::new(1_003));
+    let base = now() - 1_003 * 450 - 3_600_000;
+    let nodes = [
+        log_node(at.clone(), base, logs).await?,
+        log_node(at.clone(), base, |_, _, _| logs_refused(-32602)).await?,
+    ];
+    let forks = [Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0))];
+    let f = Forked::over(nodes, at, forks, base, cfg).await?;
+    f.tip.store(tip, SeqCst);
+    Ok(f)
+}
+/// How many blocks each of these requests is for, as long as it is the same several in a
+/// row said once: a round asks for several kinds of logs of the same blocks.
+fn steps(ranges: &[(u64, u64)]) -> Vec<u64> {
+    let mut ranges = ranges.to_vec();
+    ranges.dedup();
+    ranges.iter().map(|(from, to)| to - from + 1).collect()
+}
+
+/// The questions in a call of [`MULTICALL`], as that contract reads them: each a contract and
+/// what it is asked. Every offset counts the bytes from the beginning of the list it is in.
+pub(super) fn questions(data: &str) -> Vec<(String, String)> {
+    let data = data.strip_prefix("0x252dba42").unwrap();
+    let word = |at: usize| usize::from_str_radix(&data[2 * at..2 * at + 64], 16).unwrap();
+    let list = word(0);
+    let entries = list + 32;
+    let one = |i: usize| {
+        let entry = entries + word(entries + 32 * i);
+        let contract = &data[2 * entry..2 * entry + 64];
+        assert_eq!(&contract[..24], "0".repeat(24));
+        let question = entry + word(entry + 32);
+        let (from, digits) = (2 * (question + 32), 2 * word(question));
+        (
+            format!("0x{}", &contract[24..]),
+            format!("0x{}", &data[from..from + digits]),
+        )
+    };
+    (0..word(list)).map(one).collect()
+}
+/// What that contract returns at `block` when the questions have these answers.
+pub(super) fn answered(block: u64, answers: &[String]) -> String {
+    let (mut offsets, mut list) = (String::new(), String::new());
+    for answer in answers {
+        let answer = answer.strip_prefix("0x").unwrap();
+        offsets += &format!("{:064x}", 32 * answers.len() + list.len() / 2);
+        list += &format!("{:064x}{answer}", answer.len() / 2);
+        while list.len() % 64 != 0 {
+            list.push('0');
+        }
+    }
+    format!(
+        "0x{block:064x}{:064x}{:064x}{offsets}{list}",
+        64,
+        answers.len()
+    )
+}
+
+/// What a wallet holds on the nodes of the balance tests, for each one another amount.
+fn holds(wallet: &str) -> Amount {
+    Amount(1 + u128::from_str_radix(&wallet[wallet.len() - 8..], 16).unwrap())
+}
+/// A request for balances as a node reads it.
+struct Asked {
+    wallets: Vec<String>,
+    block: u64,
+    /// One call asks for all of them.
+    at_once: bool,
+}
+impl Asked {
+    fn read(v: &Value) -> Self {
+        let p = &v["params"];
+        let (to, data) = (p[0]["to"].as_str(), p[0]["data"].as_str().unwrap());
+        let block = hex_height(p[1].as_str().unwrap()).unwrap();
+        let wallet = |question: &str| {
+            assert_eq!(&question[..8], "70a08231");
+            assert_eq!(question.len(), 72);
+            format!("0x{}", &question[32..])
+        };
+        if to == Some(USDT) {
+            let wallets = vec![wallet(&data[2..])];
+            return Self {
+                wallets,
+                block,
+                at_once: false,
+            };
+        }
+        assert_eq!(to, Some(MULTICALL));
+        let one = |(contract, question): &(String, String)| {
+            assert_eq!(contract, USDT);
+            wallet(&question[2..])
+        };
+        Self {
+            wallets: questions(data).iter().map(one).collect(),
+            block,
+            at_once: true,
+        }
+    }
+    /// What the node returns, as words.
+    fn words(&self) -> Vec<u128> {
+        if !self.at_once {
+            return vec![holds(&self.wallets[0]).0];
+        }
+        let count = self.wallets.len();
+        let mut words = vec![u128::from(self.block), 64, count as u128];
+        words.extend((0..count).map(|i| (32 * count + 64 * i) as u128));
+        words.extend(self.wallets.iter().flat_map(|w| [32, holds(w).0]));
+        words
+    }
+}
+fn told(words: &[u128]) -> (u16, Value, &'static str) {
+    let data = words.iter().map(|w| format!("{w:064x}"));
+    let (code, body) = rpc(json!(format!("0x{}", data.collect::<String>())));
+    (code, body, "")
+}
+/// A ledger over a node at block 1003 that answers requests for balances as `read` says.
+struct Purse {
+    net: Network,
+    /// How many wallets each request that was answered was for, and of which block.
+    asked: Arc<Mutex<Vec<(bool, usize, u64)>>>,
+    _mock: Mock,
+    dir: tempfile::TempDir,
+}
+impl Purse {
+    async fn over(
+        read: impl Fn(&Asked) -> (u16, Value, &'static str) + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let (tip, base) = (AtomicU64::new(1_003), now() - 1_003 * 450);
+        let asked = Arc::new(Mutex::new(vec![]));
+        let seen = asked.clone();
+        let _mock = Mock::start_with_headers(move |_, v| {
+            if v["method"] != "eth_call" {
+                let (code, body) = plain_read(&tip, base, v);
+                return (code, body, "");
+            }
+            let ask = Asked::read(v);
+            let answer = read(&ask);
+            if answer.0 == 200 {
+                let one = (ask.at_once, ask.wallets.len(), ask.block);
+                seen.lock().unwrap().push(one);
+            }
+            answer
+        })
+        .await?;
+        let dir = tempfile::tempdir()?;
+        let (cfg, w) = settings()?;
+        let http = ReadClients::local(_mock.url.clone(), local_ws().await?.1)?;
+        let net = Network::new(&dir.path().join("purse.sqlite"), cfg, w, http, vec![])?;
+        Ok(Self {
+            net,
+            asked,
+            _mock,
+            dir,
+        })
+    }
+    fn asked(&self) -> Vec<(bool, usize, u64)> {
+        std::mem::take(&mut *self.asked.lock().unwrap())
+    }
+}
+/// The first `n` wallets, and what they hold.
+fn wallets(n: u64) -> (BTreeSet<String>, Balances) {
+    let all = (1..=n)
+        .map(|i| format!("0x{i:040x}"))
+        .collect::<BTreeSet<_>>();
+    let cash = all.iter().map(|w| (w.clone(), holds(w))).collect();
+    (all, cash)
+}
+
+/// A check of the balances reads those of all watched wallets. That takes one request, not
+/// one for each of them.
+#[tokio::test]
+async fn one_request_reads_the_balances_of_a_whole_check() -> Result<()> {
+    let p = Purse::over(|ask| told(&ask.words())).await?;
+    assert!(!p.net.sync_once(12).await?);
+    assert_eq!(p.asked(), [(true, 56, 1_000)]);
+    let c = db::open(p.dir.path().join("purse.sqlite"))?;
+    let g = Graph::load(&c, &p.net.watch)?;
+    assert_eq!(g.balances.len(), 56);
+    for (wallet, cash) in &g.balances {
+        assert_eq!(*cash, holds(wallet), "{wallet}");
+    }
+    // Very many go out in several requests, each no longer than a node takes.
+    let (all, cash) = wallets(250);
+    assert_eq!(p.net.balances(&all, 990).await?, cash);
+    assert_eq!(
+        p.asked(),
+        [(true, 100, 990), (true, 100, 990), (true, 50, 990)]
+    );
+    assert_eq!(p.net.balances(&wallets(0).0, 990).await?, Balances::new());
+    assert_eq!(p.asked(), []);
+    Ok(())
+}
+
+/// A node that does not carry out such a call, or whose answer to it does not add up, is
+/// asked for one wallet after the other.
+#[tokio::test]
+async fn balances_are_read_one_by_one_when_they_cannot_be_read_at_once() -> Result<()> {
+    let kind = Arc::new(AtomicU64::new(0));
+    let k = kind.clone();
+    let p = Purse::over(move |ask| {
+        let mut words = ask.words();
+        if ask.at_once {
+            match k.load(SeqCst) {
+                0 => return logs_refused(-32000),
+                // No contract at that address.
+                1 => words.clear(),
+                // The state of the block after it.
+                2 => words[0] += 1,
+                3 => {
+                    words.pop();
+                }
+                4 => words.push(0),
+                5 => words[1] = 96,
+                6 => words[2] += 1,
+                7 => words[4] = words[3],
+                _ => words[8] = 64,
+            }
+        }
+        told(&words)
+    })
+    .await?;
+    let (all, cash) = wallets(3);
+    for k in 0..9 {
+        kind.store(k, SeqCst);
+        assert_eq!(p.net.balances(&all, 990).await?, cash, "{k}");
+        let asked = p.asked();
+        assert_eq!(asked.first(), Some(&(true, 3, 990)), "{k}");
+        assert_eq!(asked[1..], [(false, 1, 990); 3], "{k}");
+    }
+    Ok(())
+}
+
+/// However few requests a node allows, the balances get read: what it refused is asked for
+/// again when its limit ends, and only that. A long limit ends the round at once.
+#[tokio::test]
+async fn a_check_of_the_balances_gets_through_a_rate_limit() -> Result<()> {
+    // The node refuses every third request. `kind` 1 cannot read many balances at once, 2
+    // refuses to every time, and 3 says to come back in a minute.
+    let (count, kind) = (Arc::new(AtomicU64::new(2)), Arc::new(AtomicU64::new(0)));
+    let (n, k) = (count.clone(), kind.clone());
+    let p = Purse::over(move |ask| {
+        let kind = k.load(SeqCst);
+        if n.fetch_add(1, SeqCst) % 3 == 2 {
+            let long = (429, Value::Null, "Retry-After: 60\r\n");
+            return if kind == 3 { long } else { TOO_OFTEN };
+        }
+        if ask.at_once && kind == 2 {
+            return TOO_OFTEN;
+        }
+        if ask.at_once && kind == 1 {
+            return logs_refused(-32000);
+        }
+        told(&ask.words())
+    })
+    .await?;
+    let (all, cash) = wallets(56);
+    assert_eq!(p.net.balances(&all, 990).await?, cash);
+    assert_eq!(p.asked(), [(true, 56, 990)]);
+    assert_eq!(count.load(SeqCst), 4, "refused once, then answered");
+    kind.store(1, SeqCst);
+    let (all, cash) = wallets(5);
+    assert_eq!(p.net.balances(&all, 990).await?, cash);
+    let mut asked = vec![(false, 1, 990); 5];
+    asked.insert(0, (true, 5, 990));
+    assert_eq!(p.asked(), asked, "no balance is read twice");
+    // A node that keeps saying so is not asked for each of them on top.
+    kind.store(2, SeqCst);
+    count.store(0, SeqCst);
+    let e = p.net.balances(&all, 990).await.unwrap_err().to_string();
+    assert_eq!(e, "只读请求 HTTP 429");
+    assert_eq!((count.load(SeqCst), p.asked()), (4, vec![]));
+    sleep(Duration::from_millis(1100)).await;
+    kind.store(3, SeqCst);
+    count.store(2, SeqCst);
+    let started = std::time::Instant::now();
+    let e = p.net.balances(&all, 990).await.unwrap_err().to_string();
+    assert!(e.contains("限流中"), "{e}");
+    // Only until it was the turn of the second request, which is a second at most.
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(count.load(SeqCst), 3, "a node that is to be left alone is");
+    assert_eq!(p.asked(), []);
+    Ok(())
+}
+
+/// How many blocks a round asks for: `maxBlockRange` while the record keeps up, twice as
+/// many with each round while it is behind, and carefully once a node has refused that.
+#[test]
+fn a_round_asks_for_more_while_the_record_is_behind_and_for_less_when_refused() -> Result<()> {
+    let mut cfg = settings()?.0;
+    assert_eq!((cfg.max_block_range, cfg.catch_up_block_range), (12, 500));
+    let sizes = |reach: &mut chain::Reach, rounds: usize| -> Vec<u64> {
+        let went = |_| {
+            reach.went(false, true);
+            reach.size
+        };
+        (0..rounds).map(went).collect()
+    };
+    let mut reach = chain::Reach::new(&cfg);
+    assert_eq!(reach.size, 12);
+    assert_eq!(sizes(&mut reach, 3), [24, 48, 96]);
+    // A round that a connection held up says nothing about the nodes.
+    reach.went(false, false);
+    assert_eq!(reach.size, 96);
+    assert_eq!(sizes(&mut reach, 4), [192, 384, 500, 500]);
+    // Once the record keeps up, a round asks for what the setting says at most.
+    reach.went(true, false);
+    assert_eq!(reach.size, 12);
+    // A node that refuses so many is asked for half, and from then on for one more with
+    // each round: doubling would have every second round refused.
+    assert_eq!(sizes(&mut reach, 4), [24, 48, 96, 192]);
+    reach.refused();
+    assert_eq!(reach.size, 96);
+    assert_eq!(sizes(&mut reach, 3), [97, 98, 99]);
+    reach.refused();
+    assert_eq!(reach.size, 49);
+    // Not for less than a node is taken to give, while it was asked for more than that.
+    reach.refused();
+    reach.refused();
+    assert_eq!(reach.size, 12);
+    assert_eq!(sizes(&mut reach, 1), [13]);
+    reach.refused();
+    assert_eq!(reach.size, 12);
+    // It is asked for less than that once it refuses that as well, as ever.
+    for less in [6, 3, 1, 1] {
+        reach.refused();
+        assert_eq!(reach.size, less);
+    }
+    assert_eq!(sizes(&mut reach, 12), (2..=13).collect::<Vec<_>>());
+    // The next time the record falls behind, the node has a new chance.
+    reach.went(true, false);
+    assert_eq!(sizes(&mut reach, 2), [24, 48]);
+    // An outage that made the rounds small does not keep them from growing afterwards.
+    let mut reach = chain::Reach::new(&cfg);
+    for _ in 0..4 {
+        reach.refused();
+    }
+    assert_eq!(reach.size, 1);
+    assert_eq!(
+        sizes(&mut reach, 13),
+        [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 24, 48]
+    );
+    // No more than usual can be asked for, but not less.
+    cfg.catch_up_block_range = 1;
+    let mut reach = chain::Reach::new(&cfg);
+    assert_eq!(sizes(&mut reach, 2), [12, 12]);
+    Ok(())
+}
+
+/// The setting may be left out, as the file that comes with the bot does.
+#[test]
+fn the_catch_up_range_is_optional_and_checked() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("config.json");
+    let shipped: Value = serde_json::from_str(&std::fs::read_to_string("config.json")?)?;
+    assert!(shipped.get("catchUpBlockRange").is_none());
+    let with = |n: Value| {
+        let mut c = shipped.clone();
+        c["catchUpBlockRange"] = n;
+        std::fs::write(&path, c.to_string())?;
+        Config::load(&path)
+    };
+    for n in [1, 12, 1_000] {
+        assert_eq!(with(json!(n))?.catch_up_block_range, n);
+    }
+    for n in [0, 1_001] {
+        assert!(with(json!(n)).is_err(), "{n}");
+    }
+    Ok(())
+}
+
+/// The scan read `maxBlockRange` blocks a round however far the record was behind, and a
+/// round takes about as many requests for twelve blocks as for hundreds. A public node that
+/// allows two requests a second then let the scan read no more than the chain makes.
+#[tokio::test]
+async fn a_record_far_behind_is_read_in_steps_that_grow() -> Result<()> {
+    let ranges = Arc::new(Mutex::new(vec![]));
+    let asked = ranges.clone();
+    let f = behind(4_003, settings()?.0, move |from, to, _| {
+        asked.lock().unwrap().push((from, to));
+        no_logs()
+    })
+    .await?;
+    let scan = f.net.scan_loop(patience(60, 60));
+    tokio::pin!(scan);
+    until(&mut scan, || Ok((f.height()? == 4_000).then_some(()))).await?;
+    let read = std::mem::take(&mut *ranges.lock().unwrap());
+    assert_eq!(
+        steps(&read),
+        [12, 24, 48, 96, 192, 384, 500, 500, 500, 500, 244]
+    );
+    assert!(read.len() <= 33, "{} requests for logs", read.len());
+    // Each block was read, and none twice.
+    let mut last = 1_000;
+    for (from, to) in read.iter().copied().collect::<BTreeSet<_>>() {
+        assert_eq!(from, last + 1);
+        last = to;
+    }
+    // The record keeps up now. The next blocks are read as ever.
+    until(&mut scan, || {
+        let up = db::get::<bool>(&f.c, "health:BSC RPC")? == Some(true);
+        Ok(up.then_some(()))
+    })
+    .await?;
+    f.tip.store(4_023, SeqCst);
+    f.net.wake.notify_one();
+    until(&mut scan, || Ok((f.height()? == 4_020).then_some(()))).await?;
+    assert_eq!(steps(&ranges.lock().unwrap()), [12, 8]);
+    assert_eq!(f.flags()?, [false; 3]);
+    Ok(())
+}
+
+/// A node may give the logs of fewer blocks at once than the scan would like. It says so by
+/// refusing, and nothing else. A round that is refused fails, and nothing is bought until
+/// the next one has gone through, so a node must not be asked for too much again and again.
+#[tokio::test]
+async fn a_node_that_gives_fewer_blocks_at_once_is_seldom_asked_for_too_many() -> Result<()> {
+    let (ranges, refused) = (Arc::new(Mutex::new(vec![])), Arc::new(AtomicU64::new(0)));
+    let (asked, no) = (ranges.clone(), refused.clone());
+    let f = behind(3_003, settings()?.0, move |from, to, _| {
+        if to - from >= 100 {
+            no.fetch_add(1, SeqCst);
+            return logs_refused(-32602);
+        }
+        // Once a round has failed, the scan asks for a single block to find out why.
+        if to > from {
+            asked.lock().unwrap().push((from, to));
+        }
+        no_logs()
+    })
+    .await?;
+    let scan = f.net.scan_loop(patience(60, 60));
+    tokio::pin!(scan);
+    until(&mut scan, || Ok((f.height()? == 3_000).then_some(()))).await?;
+    let steps = steps(&ranges.lock().unwrap());
+    // Twelve blocks, then twice as many a round up to 96. Asked for 192, the node refuses.
+    // The rounds after that grow by a block until it refuses once more.
+    let first = [12, 24, 48, 96, 96, 97, 98, 99, 100, 50, 51, 52];
+    assert_eq!(steps[..first.len()], first, "{steps:?}");
+    assert_eq!(refused.load(SeqCst), 2);
+    assert_eq!(f.flags()?, [false; 3]);
+    Ok(())
+}
+
+/// A public node that is asked too often says so and is left alone for a second or two. The
+/// scan used to give up the round, and the next one asked again for all that this one had
+/// read: with a limit every few seconds, most of what the node allows went to that. Now the
+/// round waits and goes on from there. Nothing is bought meanwhile, as after a round that
+/// failed: whether to buy is decided by whether the source is up.
+#[tokio::test]
+async fn a_round_waits_out_a_short_rate_limit_and_asks_for_nothing_twice() -> Result<()> {
+    let answered = Arc::new(Mutex::new(vec![]));
+    // Which request for logs is answered with a limit, counted from one.
+    let limited_at = Arc::new(AtomicU64::new(0));
+    let (seen, at, count) = (answered.clone(), limited_at.clone(), AtomicU64::new(0));
+    let f = behind(1_103, settings()?.0, move |from, to, v| {
+        if count.fetch_add(1, SeqCst) + 1 == at.load(SeqCst) {
+            return TOO_OFTEN;
+        }
+        let topics = v["params"][0]["topics"].to_string();
+        seen.lock().unwrap().push((from, to, topics));
+        no_logs()
+    })
+    .await?;
+    let health = || db::get::<bool>(&f.c, "health:BSC RPC");
+    // The second of the round. None was made up to block 1000, where the ledger starts.
+    assert_eq!(answered.lock().unwrap().len(), 0);
+    limited_at.store(2, SeqCst);
+    assert_ne!(health()?, Some(false));
+    let started = std::time::Instant::now();
+    let round = f.net.sync_once(12);
+    tokio::pin!(round);
+    // It is told while the round waits, not only after it.
+    let told = async {
+        while db::get::<bool>(&f.c, "health:BSC RPC")? != Some(false) {
+            sleep(Duration::from_millis(5)).await;
+        }
+        anyhow::Ok(started.elapsed())
+    };
+    let told = tokio::select! {
+        over = &mut round => anyhow::bail!("the round did not wait: {over:?}"),
+        told = timeout(Duration::from_secs(5), told) => told??,
+    };
+    assert!(round.await?, "there is more to scan");
+    let took = started.elapsed();
+    assert!(
+        told + Duration::from_millis(500) < took,
+        "{told:?} {took:?}"
+    );
+    assert_eq!(f.height()?, 1_012);
+    let read = std::mem::take(&mut *answered.lock().unwrap());
+    assert_eq!(read.len(), 3, "{read:?}");
+    assert_eq!(read.iter().collect::<BTreeSet<_>>().len(), 3, "{read:?}");
+    // The source is up again with the end of a round, as the loop has it.
+    assert_eq!(health()?, Some(false));
+    let scan = f.net.scan_loop(patience(60, 60));
+    tokio::pin!(scan);
+    until(&mut scan, || Ok((health()? == Some(true)).then_some(()))).await?;
+    Ok(())
+}
+
+/// A node that wants to be left alone for a minute is not waited for: the round fails at
+/// once and is told, as it always was.
+#[tokio::test]
+async fn a_round_does_not_wait_out_a_long_rate_limit() -> Result<()> {
+    let long = Arc::new(AtomicBool::new(false));
+    let on = long.clone();
+    let f = behind(1_103, settings()?.0, move |_, _, _| {
+        if on.load(SeqCst) {
+            return (429, Value::Null, "Retry-After: 60\r\n");
+        }
+        no_logs()
+    })
+    .await?;
+    long.store(true, SeqCst);
+    let started = std::time::Instant::now();
+    let e = format!("{:#}", f.net.sync_once(12).await.unwrap_err());
+    assert!(started.elapsed() < Duration::from_secs(5), "{e}");
+    assert_eq!(f.height()?, 1_000);
+    assert_eq!(db::get::<bool>(&f.c, "health:BSC RPC")?, Some(false));
+    Ok(())
+}
+
+/// A node says that it is asked too often with the HTTP status or with the same number as
+/// the code of an RPC error. The other code for a limit is also what a node says of an
+/// answer that would be too large, so that one must not keep a round from asking for less.
+#[tokio::test]
+async fn only_a_clear_word_counts_as_being_asked_too_often() -> Result<()> {
+    let kind = Arc::new(AtomicU64::new(0));
+    let k = kind.clone();
+    let mock = Mock::start(move |_, _| {
+        let error = |code: i64| {
+            let e = json!({"code":code,"message":"no"});
+            (200, json!({"jsonrpc":"2.0","id":1,"error":e}))
+        };
+        match k.load(SeqCst) {
+            0 => (429, json!({})),
+            1 => error(429),
+            2 => error(-32005),
+            3 => error(-32602),
+            _ => (500, json!({})),
+        }
+    })
+    .await?;
+    for (k, told) in [(0, 1), (1, 1), (2, 0), (3, 0), (4, 0)] {
+        // A client of its own each time, so that none waits for a pause of the last one.
+        let http = ReadClients::local(mock.url.clone(), local_ws().await?.1)?;
+        kind.store(k, SeqCst);
+        assert!(http.rpc("eth_blockNumber", json!([])).await.is_err());
+        assert_eq!(http.limits_told(), told, "{k}");
+    }
+    Ok(())
+}
+
+/// A round gives up when a node says again and again that it is asked too often. That is
+/// not about how many blocks it was asked for. The scan used to ask for half as many after
+/// it, and it adds only one back with each round: that took several times the requests for
+/// the same stretch, so the limits came sooner, and a record that was behind fell further
+/// back.
+#[tokio::test]
+async fn a_round_that_rate_limits_fail_asks_for_as_many_blocks_again() -> Result<()> {
+    let mut cfg = settings()?.0;
+    cfg.catch_up_block_range = 12;
+    let ranges = Arc::new(Mutex::new(vec![]));
+    let limits = Arc::new(AtomicU64::new(0));
+    let (asked, told, count) = (ranges.clone(), limits.clone(), AtomicU64::new(0));
+    let f = behind(1_063, cfg, move |from, to, _| {
+        // Four in a row, in the middle of the third round.
+        if (7..11).contains(&count.fetch_add(1, SeqCst)) {
+            told.fetch_add(1, SeqCst);
+            return TOO_OFTEN;
+        }
+        asked.lock().unwrap().push((from, to));
+        no_logs()
+    })
+    .await?;
+    let scan = f.net.scan_loop(patience(60, 60));
+    tokio::pin!(scan);
+    until(&mut scan, || Ok((f.height()? == 1_060).then_some(()))).await?;
+    assert_eq!(limits.load(SeqCst), 4);
+    let ranges = ranges.lock().unwrap().clone();
+    assert_eq!(steps(&ranges), [12; 5]);
+    // The round that failed was made again: it had read one kind of logs by then.
+    let third = ranges.iter().filter(|r| **r == (1_025, 1_036)).count();
+    assert_eq!((third, ranges.len()), (4, 16));
+    assert_eq!(f.flags()?, [false; 3]);
+    Ok(())
+}
+
+/// A round can fail before it has asked for any logs: a node that is out for a moment
+/// answers nothing at all. That says nothing about how many blocks it gives at once. The
+/// rounds used to end up at one block after a short outage, and to catch up from there.
+#[tokio::test]
+async fn a_round_that_fails_before_it_asks_for_logs_asks_for_as_many_afterwards() -> Result<()> {
+    let mut cfg = settings()?.0;
+    cfg.catch_up_block_range = 12;
+    let tip = Arc::new(AtomicU64::new(1_003));
+    let out = Arc::new(AtomicBool::new(false));
+    let base = now() - 1_003 * 450 - 3_600_000;
+    let ranges = Arc::new(Mutex::new(vec![]));
+    let node = || {
+        let (tip, out, ranges) = (tip.clone(), out.clone(), ranges.clone());
+        Mock::start(move |_, v| {
+            if out.load(SeqCst) {
+                return (500, json!({}));
+            }
+            if v["method"] != "eth_getLogs" {
+                return plain_read(&tip, base, v);
+            }
+            ranges.lock().unwrap().push(asked_range(v));
+            rpc(json!([]))
+        })
+    };
+    let nodes = [node().await?, node().await?];
+    let forks = [Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0))];
+    let f = Forked::over(nodes, tip.clone(), forks, base, cfg).await?;
+    tip.store(1_063, SeqCst);
+    out.store(true, SeqCst);
+    let scan = f.net.scan_loop(patience(60, 60));
+    tokio::pin!(scan);
+    let health = || db::get::<bool>(&f.c, "health:BSC RPC");
+    until(&mut scan, || Ok((health()? == Some(false)).then_some(()))).await?;
+    out.store(false, SeqCst);
+    until(&mut scan, || Ok((f.height()? == 1_060).then_some(()))).await?;
+    assert_eq!(steps(&ranges.lock().unwrap()), [12; 5]);
+    Ok(())
+}
+
+/// A node that cannot give the logs of so many blocks at once has an error for that, and
+/// some nodes use the same one when they are asked too often. Then nothing says which it
+/// was, and the scan asks for fewer blocks as before: it would not get on otherwise.
+#[tokio::test]
+async fn a_round_that_may_have_asked_for_too_much_asks_for_fewer_blocks() -> Result<()> {
+    let tip = Arc::new(AtomicU64::new(1_003));
+    let mut cfg = settings()?.0;
+    cfg.max_block_range = 12;
+    let base = now() - 1_003 * 450 - 600_000;
+    // Both nodes give the logs of six blocks at most.
+    let ranges = Arc::new(Mutex::new(vec![]));
+    let node = || {
+        let (tip, ranges) = (tip.clone(), ranges.clone());
+        Mock::start(move |_, v| {
+            if v["method"] != "eth_getLogs" {
+                return plain_read(&tip, base, v);
+            }
+            let (from, to) = asked_range(v);
+            if to - from >= 6 {
+                let refused = json!({"code":-32005,"message":"query returned too many results"});
+                return (200, json!({"jsonrpc":"2.0","id":1,"error":refused}));
+            }
+            ranges.lock().unwrap().push((from, to));
+            rpc(json!([]))
+        })
+    };
+    let nodes = [node().await?, node().await?];
+    let forks = [Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0))];
+    let f = Forked::over(nodes, tip, forks, base, cfg).await?;
+    f.tip.store(1_123, SeqCst);
+    let scan = f.net.scan_loop(patience(60, 60));
+    tokio::pin!(scan);
+    until(&mut scan, || Ok((f.height()? > 1_000).then_some(()))).await?;
+    assert_eq!(f.height()?, 1_006);
+    assert_eq!(ranges.lock().unwrap().first(), Some(&(1_001, 1_006)));
+    assert_eq!(f.flags()?, [false; 3]);
+    Ok(())
+}
+
+/// How the watch reads the record: behind once its newest block is a minute old, current
+/// again when that is a few seconds old, and in between what it was. While it is behind,
+/// the words say how far, where it is and how it gets on.
+#[test]
+fn the_record_is_behind_by_the_age_of_its_newest_block() {
+    let head = |height, time| Head {
+        height,
+        hash: String::new(),
+        time,
+    };
+    // 01:00:00 Beijing time, today.
+    let t = beijing_day(now()) * 86_400_000 - 28_800_000 + 3_600_000;
+    let told = |watch: &mut chain::RecordWatch, height, made, level, at| {
+        let look = watch.look(&head(height, t + made), t + level, t + at);
+        (look.state.err().unwrap_or_default(), look.went)
+    };
+    let never = -t;
+    let mut watch = chain::RecordWatch::default();
+    // A confirmed block is a few seconds old.
+    assert_eq!(
+        told(&mut watch, 1_000, -4_000, never, 0),
+        (String::new(), None)
+    );
+    // The first time, the record is compared with what it was after 20 seconds. After
+    // that every minute.
+    assert_eq!(
+        told(&mut watch, 1_000, -4_000, never, 19_999),
+        (String::new(), None)
+    );
+    assert_eq!(
+        told(&mut watch, 1_000, -4_000, never, 20_000),
+        (String::new(), Some((0, 20_000)))
+    );
+    // A minute is the limit, and one over is behind.
+    assert_eq!(
+        told(&mut watch, 1_000, -4_000, never, 56_000),
+        (String::new(), None)
+    );
+    // How it got on while it kept up is not told of it now. It is compared anew from
+    // here, after 20 seconds again, so that an alert, which waits half a minute, can say
+    // how it gets on.
+    assert_eq!(
+        told(&mut watch, 1_000, -4_000, never, 57_000),
+        (
+            "落后 1 分 1 秒，最新确认的区块是 00:59:56 的（区块 1000）".into(),
+            None
+        )
+    );
+    assert_eq!(
+        told(&mut watch, 1_000, -4_000, never, 76_999),
+        (
+            "落后 1 分 20 秒，最新确认的区块是 00:59:56 的（区块 1000）".into(),
+            None
+        )
+    );
+    assert_eq!(
+        told(&mut watch, 1_000, -4_000, never, 77_000),
+        (
+            "落后 1 分 21 秒，最新确认的区块是 00:59:56 的（区块 1000），没有在前进".into(),
+            Some((0, 20_000))
+        )
+    );
+    // It goes on by 40 blocks, 18 seconds of the chain, in a minute.
+    assert_eq!(
+        told(&mut watch, 1_040, 14_000, never, 137_000),
+        (
+            "落后 2 分 3 秒，最新确认的区块是 01:00:14 的（区块 1040），在前进，但比出块慢".into(),
+            Some((40, 60_000))
+        )
+    );
+    // Then by more of the chain than the clock went on.
+    assert_eq!(
+        told(&mut watch, 1_440, 167_000, never, 197_000),
+        (
+            "落后 30 秒，最新确认的区块是 01:02:47 的（区块 1440），正在追赶".into(),
+            Some((400, 60_000))
+        )
+    );
+    // It keeps up again once its newest block is 20 seconds old, not before.
+    assert_eq!(
+        told(&mut watch, 1_480, 184_999, never, 205_000).0,
+        "落后 20 秒，最新确认的区块是 01:03:04 的（区块 1480），正在追赶"
+    );
+    assert_eq!(told(&mut watch, 1_480, 185_000, never, 205_000).0, "");
+    // And is not behind again at 21 seconds, only after a minute. It caught up before
+    // it stopped: that is not told of it now either.
+    assert_eq!(told(&mut watch, 1_480, 185_000, never, 245_000).0, "");
+    assert_eq!(
+        told(&mut watch, 1_480, 185_000, never, 245_001),
+        (
+            "落后 1 分 0 秒，最新确认的区块是 01:03:05 的（区块 1480）".into(),
+            None
+        )
+    );
+    assert_eq!(
+        told(&mut watch, 1_480, 185_000, never, 265_001),
+        (
+            "落后 1 分 20 秒，最新确认的区块是 01:03:05 的（区块 1480），没有在前进".into(),
+            Some((0, 20_000))
+        )
+    );
+    // A round has just found the record at the newest block of the node asked first: the
+    // record is not what is behind. Ten seconds later that says nothing any more.
+    let mut watch = chain::RecordWatch::default();
+    assert_eq!(
+        told(&mut watch, 1_000, -90_000, -2_000, 0).0,
+        "落后 1 分 30 秒，最新确认的区块是 00:58:30 的（区块 1000），节点自己也只到这里：节点落后，或本机时间不准"
+    );
+    assert_eq!(
+        told(&mut watch, 1_000, -90_000, -2_000, 8_001).0,
+        "落后 1 分 38 秒，最新确认的区块是 00:58:30 的（区块 1000）"
+    );
+}
+
+/// A record that is behind is a data source that is down. The status lists it, the alert
+/// says how far behind it is at that moment and what that means, and nothing is said
+/// while a reorganisation stop keeps the record where it is.
+#[tokio::test]
+async fn a_record_that_is_behind_is_alerted_with_what_it_means() -> Result<()> {
+    let f = Forked::new().await?;
+    let grace = f.net.cfg.health_alert_ms;
+    let head = db::get::<Head>(&f.c, "head")?.unwrap();
+    let made = crate::units::clock_seconds(head.time);
+    let (mut watch, mut behind) = (chain::RecordWatch::default(), None);
+    let health = || db::get::<bool>(&f.c, "health:链上记录");
+    let why = || db::get::<String>(&f.c, "why:链上记录");
+    // The level of the scan's own round is of the real clock. The looks here are later.
+    let t = now() + 60_000;
+    assert_eq!(health()?, None);
+    f.net
+        .record_once(&mut watch, &mut behind, head.time + 4_000)
+        .await?;
+    assert_eq!((health()?, why()?), (Some(true), None));
+    db::put(&f.c, "reorg", &true)?;
+    f.net
+        .record_once(&mut watch, &mut behind, t + 600_000)
+        .await?;
+    assert_eq!(health()?, Some(true), "the stop says so itself");
+    db::put(&f.c, "reorg", &false)?;
+    // Behind: down at once in the status, with the reason. How it gets on is not known
+    // yet.
+    f.net
+        .record_once(&mut watch, &mut behind, t + 61_000)
+        .await?;
+    let lag = |ms: i64| lasted(t + ms - head.time);
+    let first = format!(
+        "落后 {}，最新确认的区块是 {made} 的（区块 1000）",
+        lag(61_000)
+    );
+    assert_eq!((health()?, why()?), (Some(false), Some(first)));
+    assert!(source_alerts(&f.c)?.is_empty());
+    // The alert comes when it has lasted, and tells how far behind the record is by then.
+    assert_eq!(overdue_outages(&f.c, grace, t + 61_000 + grace - 1)?, 0);
+    f.net
+        .record_once(&mut watch, &mut behind, t + 90_000)
+        .await?;
+    assert_eq!(overdue_outages(&f.c, grace, t + 61_000 + grace)?, 1);
+    let alert = format!(
+        "链上记录落后 {}，最新确认的区块是 {made} 的（区块 1000），没有在前进。\
+         追上之前，新的买入可能跟不上，场次也可能被冻结",
+        lag(90_000)
+    );
+    assert_eq!(source_alerts(&f.c)?, [alert]);
+    // The record catches up: up again, and that is told once it has stayed so.
+    let caught = Head {
+        height: 1_300,
+        hash: head.hash.clone(),
+        time: t + 117_000,
+    };
+    db::put(&f.c, "head", &caught)?;
+    f.net
+        .record_once(&mut watch, &mut behind, t + 120_000)
+        .await?;
+    assert_eq!((health()?, why()?), (Some(true), None));
+    assert_eq!(overdue_outages(&f.c, grace, t + 120_000 + grace)?, 1);
+    assert_eq!(source_alerts(&f.c)?[1], "链上记录 已恢复，中断 59 秒");
+    Ok(())
+}
+
+/// The totals of the two sources are compared half a minute after a fill. When the record
+/// is far behind by then, the chain's side cannot be complete, and the freeze says that
+/// instead of naming a difference nobody can find.
+#[test]
+fn a_freeze_over_the_two_sources_says_when_the_record_is_behind() -> Result<()> {
+    let c = db::memory()?;
+    let t = now();
+    let due = |market: &str, key: &str| {
+        c.execute(
+            "INSERT INTO totals(id,market,chain_qty,rest_qty,due_ms,checked) VALUES(?,?,'0','5',?,0)",
+            rusqlite::params![key, market, t],
+        )
+    };
+    // What the alert of a round's freeze says under the round.
+    let why = |market: &str| -> Result<String> {
+        let body: String = c.query_row(
+            "SELECT body FROM alerts WHERE kind='市场已冻结' AND id LIKE 'lock:' || ? || ':%'",
+            [market],
+            |r| r.get(0),
+        )?;
+        Ok(body.lines().nth(2).unwrap_or_default().to_owned())
+    };
+    // No record yet, as in a ledger that has never read the chain.
+    due("71", "0xa1:0xw1:o1:71:U:Buy")?;
+    assert_eq!(crate::matches::check_due(&c, t)?, 1);
+    assert_eq!(why("71")?, "双源数量不一致，请核对");
+    // The record keeps up: the two sources do differ.
+    db::put(
+        &c,
+        "head",
+        &json!({"height": 1, "hash": "0x1", "time": t - 60_000}),
+    )?;
+    due("72", "0xa2:0xw1:o2:72:U:Buy")?;
+    assert_eq!(crate::matches::check_due(&c, t)?, 1);
+    assert_eq!(why("72")?, "双源数量不一致，请核对");
+    // It is behind: the round is frozen all the same, and for what is really wrong.
+    db::put(
+        &c,
+        "head",
+        &json!({"height": 1, "hash": "0x1", "time": t - 60_001}),
+    )?;
+    due("73", "0xa3:0xw1:o3:73:U:Buy")?;
+    assert_eq!(crate::matches::check_due(&c, t)?, 1);
+    assert_eq!(why("73")?, "链上记录落后，这一场的成交无法核对");
+    assert!(db::flag(&c, "lock:73")?);
     Ok(())
 }
 
@@ -4184,16 +5241,51 @@ async fn an_announced_header_comes_from_whichever_node_answers_first() -> Result
     Ok(())
 }
 
+/// What can wait goes apart once no node takes a request, and not when another node takes what
+/// one refuses. What cannot wait is never held up, but counts.
+#[tokio::test]
+async fn what_can_wait_goes_apart_once_no_node_takes_a_request() -> Result<()> {
+    let (http, (modes, _asked, _mocks)) = two_nodes(0, 0).await?;
+    let later = http.queued(queue::Place::After);
+    for i in 0..5 {
+        assert_eq!(later.rpc("eth_blockNumber", json!([])).await?, "0x80");
+        // From the second time on the first node is limited, and the other one answers.
+        modes[0].store(7, SeqCst);
+        assert!(later.gap().is_zero(), "{i}");
+    }
+    assert!(http.limits_told() > 0);
+    // Now the other one is limited as well, for a minute.
+    modes[1].store(7, SeqCst);
+    assert!(http.rpc("eth_blockNumber", json!([])).await.is_err());
+    assert!(later.gap().is_zero(), "nobody has waited yet");
+    assert!(later.rpc("eth_blockNumber", json!([])).await.is_err());
+    assert!(later.gap() >= Duration::from_millis(200));
+    // The next one that can wait does, and one that cannot does not.
+    let started = std::time::Instant::now();
+    for _ in 0..20 {
+        assert!(http.rpc("eth_blockNumber", json!([])).await.is_err());
+    }
+    assert!(started.elapsed() < Duration::from_millis(100));
+    assert!(later.rpc("eth_blockNumber", json!([])).await.is_err());
+    assert!(started.elapsed() >= Duration::from_millis(150));
+    // None of them was sent, as both nodes were known to be limited. They count all the same,
+    // or the gap would have become shorter by now.
+    assert_eq!(later.gap(), Duration::from_millis(200));
+    Ok(())
+}
+
 #[tokio::test]
 async fn nodes_that_wait_out_a_rate_limit_are_waited_for_unless_it_is_long() -> Result<()> {
     let (http, (modes, asked, _mocks)) = two_nodes(5, 5).await?;
     let take = |i: usize| std::mem::take(&mut *asked[i].lock().unwrap());
+    assert_eq!(http.limits_told(), 0);
     // Both answer that they are rate limited for a second.
     let e = format!(
         "{:#}",
         http.rpc("eth_blockNumber", json!([])).await.unwrap_err()
     );
     assert_eq!(e, "只读请求 HTTP 429（127.0.0.1）");
+    assert_eq!(http.limits_told(), 2, "each node has said so once");
     // Both wait out their limit now. The request waits for the one free first, which
     // a single node always did, rather than fail at once and end a WebSocket session.
     modes[0].store(0, SeqCst);
@@ -4215,6 +5307,7 @@ async fn nodes_that_wait_out_a_rate_limit_are_waited_for_unless_it_is_long() -> 
     modes[0].store(7, SeqCst);
     modes[1].store(7, SeqCst);
     assert!(http.rpc("eth_blockNumber", json!([])).await.is_err());
+    assert!(http.limits_told() >= 3, "a long limit is told as well");
     take(0);
     take(1);
     let started = std::time::Instant::now();

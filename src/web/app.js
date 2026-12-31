@@ -210,6 +210,21 @@
     if (typeof tx !== 'string' || !TX_HASH.test(tx)) return null;
     return 'https://bscscan.com/tx/' + tx.toLowerCase();
   }
+  // An account on Polymarket stands in the ledger as "poly-" and its address.
+  function polyAddress(id) {
+    return typeof id === 'string' && id.startsWith('poly-') ? checksumAddress(id.slice(5)) : null;
+  }
+  function polygonscanUrl(kind, id) {
+    if (kind === 'address') {
+      const cs = checksumAddress(id);
+      return cs ? 'https://polygonscan.com/address/' + cs : null;
+    }
+    return typeof id === 'string' && TX_HASH.test(id) ? 'https://polygonscan.com/tx/' + id.toLowerCase() : null;
+  }
+  function polymarketProfileUrl(addr) {
+    const cs = checksumAddress(addr);
+    return cs ? 'https://polymarket.com/profile/' + cs : null;
+  }
   function extractWalletAddress(raw) {
     if (typeof raw !== 'string') return null;
     const token = raw.trim().replace(/^[<([（"'`]+|[>)\])）"'`]+$/g, '');
@@ -261,6 +276,12 @@
         const url = bscscanTxUrl(segs[1]);
         return url ? { href: url, text: url } : null;
       }
+    }
+    if (segs.length === 2) {
+      let url = null;
+      if (host === 'polymarket.com' && segs[0] === 'profile') url = polymarketProfileUrl(segs[1]);
+      if (host === 'polygonscan.com' && (segs[0] === 'address' || segs[0] === 'tx')) url = polygonscanUrl(segs[0], segs[1]);
+      return url ? { href: url, text: url } : null;
     }
     return null;
   }
@@ -336,15 +357,16 @@
       sub ? h('div', { class: 'sub', text: sub }) : null);
   }
   function address(addr) {
-    const cs = checksumAddress(addr);
+    const poly = polyAddress(addr);
+    const cs = poly || checksumAddress(addr);
     if (!cs) return h('span', { class: 'mono', text: addr || '—' });
     return h('span', { class: 'addr-cell' },
       h('a', {
         class: 'mono',
-        href: bscscanAddressUrl(cs),
+        href: poly ? polygonscanUrl('address', cs) : bscscanAddressUrl(cs),
         target: '_blank',
         rel: 'noopener noreferrer',
-        title: '在 BscScan 查看 ' + cs,
+        title: '在 ' + (poly ? 'PolygonScan' : 'BscScan') + ' 查看 ' + cs,
         text: short(cs),
       }),
       h('button', {
@@ -357,16 +379,17 @@
       }));
   }
   function who(addr, name) {
-    const cs = checksumAddress(addr);
+    const poly = polyAddress(addr);
+    const cs = poly || checksumAddress(addr);
     const known = name && (!addr || name.toLowerCase() !== addr.slice(0, 10).toLowerCase() + '…');
     if (cs) {
       return h('a', {
         class: known ? null : 'mono',
-        href: predictPortfolioUrl(cs),
+        href: poly ? polymarketProfileUrl(cs) : predictPortfolioUrl(cs),
         target: '_blank',
         rel: 'noopener noreferrer',
-        title: '在 Predict 查看 ' + cs,
-        text: known ? name : short(cs),
+        title: '在 ' + (poly ? 'Polymarket' : 'Predict') + ' 查看 ' + cs,
+        text: known ? name : (poly ? 'Poly ' : '') + short(cs),
       });
     }
     return h('span', { title: addr || '' }, name || '—');
@@ -2874,7 +2897,7 @@
     risk: new Set(['紧急停止', '暂停新开仓', '自动恢复开仓', '开仓仍在暂停', '市场已冻结', '链上记录', '数据源状态', '复核队列已满', '本地恢复', '机器人状态', '机器人启动', '每日巡检', '钱包风控冷却', '反向持仓提醒', '退出队列已满', '异常手续费告警', '持仓比例偏离提醒', '监控覆盖异常', '持续查询失败', '数据恢复']),
     missed: new Set(['未买上', '未卖出']),
     trade: new Set(['实盘意图', '模拟跟单', '本人订单核对', '本期复盘', '首笔观察', '跳过', '手动接管已有持仓']),
-    follow: new Set(['跟单名单已修改', '观察账号已添加', '屏蔽名单已修改', '自动跟单已开启', '自动跟单已关闭', '新关联账号', '余额超线', '风控已修改', '关联路径待复核', '资金钱包动向', '资金钱包已修改', '单钱包跟单比例已修改', '观察账号已删除', '观察账号已恢复', '自动唤醒']),
+    follow: new Set(['跟单名单已修改', '观察账号已添加', '屏蔽名单已修改', '自动跟单已开启', '自动跟单已关闭', '新关联账号', '余额超线', '风控已修改', '关联路径待复核', '资金钱包动向', '资金钱包已修改', 'Poly 名单已修改', 'Poly 地址待核对', '单钱包跟单比例已修改', '观察账号已删除', '观察账号已恢复', '自动唤醒']),
   };
   function renderAlerts(list) {
     alertRows = list || [];
@@ -2906,6 +2929,8 @@
   // The cluster page as the server last sent it, for the follow buttons and the import box.
   let watchView = null;
   const editable = () => !!(watchView && watchView.follow_editable);
+  // An account of either site as the cluster page has it.
+  const accountOf = (view, id) => [...((view && view.accounts) || []), ...((view && view.poly) || [])].find((a) => a.address === id);
   const mini = (text, data) => h('button', { type: 'button', class: 'mini', ...data, text });
   const ACTIVITY_SOURCE = {
     tracked: '跟踪市场',
@@ -3588,6 +3613,7 @@
       { label: '下次复核', cell: (c) => when(c.next_ms) },
       edit && { label: '操作', cell: (c) => mini('确认并跟单', { 'data-address': c.address, 'data-follow': 'true' }) },
     ].filter(Boolean), w.candidates, { empty: '没有待复核地址' }));
+    drawPoly(w);
     drawFunders(w);
     const external = Object.entries(w.external_above || {}).sort((a, b) => Number(b[1]) - Number(a[1]));
     put('w-external', table([
@@ -3704,7 +3730,7 @@
   function renderRatioLivePreview() {
     const box = $('ratio-live-preview');
     if (!box || !watchView || !ratioWallet) return;
-    const acc = (watchView.accounts || []).find((a) => a.address === ratioWallet);
+    const acc = accountOf(watchView, ratioWallet);
     if (!acc) return;
     const gr = watchView.global_risk || {};
     const er = acc.effective_rule || {};
@@ -3798,14 +3824,14 @@
   }
   function openRatioDialog(addr) {
     if (!watchView || !editable() || !$('ratio-dialog')) return;
-    const acc = (watchView.accounts || []).find((a) => a.address === addr);
+    const acc = accountOf(watchView, addr);
     if (!acc) return;
     ratioDialogGen += 1;
     ratioWallet = addr;
     ratioRevision = watchView.wallet_rules_revision || null;
     const gr = watchView.global_risk || {};
     const ri = acc.ratio_info || {};
-    const cs = checksumAddress(addr) || addr;
+    const cs = polyAddress(addr) || checksumAddress(addr) || addr;
     const hasIndep = !!(acc.rule && acc.rule.ratio !== undefined && acc.rule.ratio !== null);
     const curEff = ri.display_cn || ri.display || (
       hasIndep
@@ -4012,14 +4038,14 @@
   }
   function openWalletRule(addr) {
     if (!watchView || !editable()) return;
-    const acc = (watchView.accounts || []).find((a) => a.address === addr);
+    const acc = accountOf(watchView, addr);
     if (!acc) return;
     ruleDialogGen += 1;
     ruleWallet = addr;
     ruleBase = watchView;
     const r = acc.rule || {};
     $('rule-title').textContent = '单钱包风控 · ' + (acc.name || short(addr));
-    $('rule-sub').textContent = (checksumAddress(addr) || addr) + '（留空项沿用全局风控；比例统一填百分比，如 5 表示 5%；立即从下一笔决策生效）';
+    $('rule-sub').textContent = (polyAddress(addr) || checksumAddress(addr) || addr) + '（留空项沿用全局风控；比例统一填百分比，如 5 表示 5%；立即从下一笔决策生效）';
     $('wr-ratio').value = r.ratio !== undefined && r.ratio !== null ? decimalToPctInput(r.ratio) : '';
     if ($('wr-sizing-mode')) $('wr-sizing-mode').value = r.sizingMode || '';
     if ($('wr-catchup-enabled')) {
@@ -4185,7 +4211,7 @@
   });
   $('rule-clear').addEventListener('click', async () => {
     if (!ruleWallet || !ruleBase) return;
-    const acc = (ruleBase.accounts || []).find((a) => a.address === ruleWallet);
+    const acc = accountOf(ruleBase, ruleWallet);
     if (acc && acc.rule) {
       const gen = ruleDialogGen;
       const sGen = sessionGen;
@@ -4282,7 +4308,7 @@
     const nextRule = Object.keys(rule).length ? rule : null;
     // BUG 26 & B07: Require explicit confirmation before saving high-risk per-wallet rule changes
     // (including setting a first independent ratio above global or switching from fixed to ratio).
-    const acc = (ruleBase.accounts || []).find((a) => a.address === ruleWallet);
+    const acc = accountOf(ruleBase, ruleWallet);
     const prev = (acc && acc.rule) || {};
     const risks = [];
     if (rule.followSell === false && prev.followSell !== false) {
@@ -4678,7 +4704,7 @@
       }
     });
   }
-  for (const id of ['w-accounts', 'w-candidates', 'w-external']) {
+  for (const id of ['w-accounts', 'w-candidates', 'w-external', 'w-poly']) {
     $(id).addEventListener('click', async (e) => {
       const b = e.target.closest('button');
       if (!b || !$(id).contains(b)) return;
@@ -4860,6 +4886,126 @@
       flash(err.message, 'bad');
     } finally {
       button.disabled = !editable();
+    }
+  });
+
+  // ---------- accounts on Polymarket ----------
+  // Bumped by every edit, check and logout, as `fundersSeq` is.
+  let polySeq = 0;
+  function polyError(text) {
+    $('poly-error').textContent = text || '';
+    $('poly-error').hidden = !text;
+  }
+  function drawPoly(w) {
+    const list = w.poly || [];
+    const edit = editable();
+    const copied = list.filter((a) => a.follow).length;
+    $('poly-count').textContent = '跟单 ' + copied + ' 个，只观察 ' + (list.length - copied) + ' 个（最多 ' + (w.poly_limit || 20) + ' 个）';
+    $('poly-note').textContent = '这些账号在 Polymarket 的 BTC 5 分钟场下注后，机器人在 Predict 同一场买同方向' + (w.live ? '，用执行钱包的真钱' : '') + '。'
+      + '比例、限额、追价、跟卖和 Predict 账号用同一套设置，也可以给单个账号单独设。从添加时起生效，之前的下注不跟。'
+      + '两边结算规则不同：实测 864 场里 104 场（12%）结果相反，多在涨跌很小时，对方赢了我们也可能输。';
+    put('w-poly', table([
+      { label: '账号', cell: (a) => who(a.address, a.name) },
+      { label: '地址', cell: (a) => address(a.address) },
+      { label: '跟单权限', cell: (a) => (a.follow ? chip('good', w.live ? '实盘跟单' : '模拟跟单') : '仅观察') },
+      { label: '最近下注', cell: (a) => (a.last_bet_ms
+        ? formatActivityTime(a.last_bet_ms) + (a.last_bet_tracked === false ? '（其他市场）' : '')
+        : h('span', { class: 'muted', text: '还没有看到下注' })) },
+      { label: '生效比例', cell: effectiveRatioCell },
+      { label: '单笔 / 单场上限', num: true, cell: capCell },
+      { label: '我的跟单（胜率）', cell: myPerfRateCell },
+      { label: '我的盈亏', num: true, cell: myPerfPnlCell },
+      { label: '独立风控', wrap: true, cell: walletRuleCell },
+      { label: 'Poly 余额', num: true, cell: (a) => (a.cash === null || a.cash === undefined ? h('span', { class: 'muted', text: '未知' }) : usd(a.cash)) },
+      edit && {
+        label: '操作',
+        cls: 'stay',
+        cell: (a) => h('span', { class: 'act-group' },
+          mini('修改比例', { 'data-ratio-address': a.address }),
+          mini('风控', { 'data-rule-address': a.address }),
+          mini('历史交易', { 'data-jump-decisions': a.address }),
+          mini(a.follow ? '改为只观察' : '跟单', { 'data-poly': a.address, 'data-poly-to': a.follow ? 'watch' : 'follow' }),
+          a.can_delete === false
+            ? h('span', { title: a.delete_block_reason || '' }, h('button', { type: 'button', class: 'mini', disabled: true, text: '移除' }))
+            : mini('移除', { 'data-poly': a.address, 'data-poly-to': 'remove' })),
+      },
+    ].filter(Boolean), list, { empty: '还没有添加 Poly 账号' }));
+    $('poly-form').hidden = !edit;
+  }
+  // Checks the change, asks, and saves it against the list the check saw. `to` is follow,
+  // watch or remove.
+  async function savePoly(text, to, report) {
+    const seq = ++polySeq;
+    const session = token;
+    const sGen = sessionGen;
+    const valid = () => !!token && token === session && sGen === sessionGen && seq === polySeq;
+    const change = { text, follow: to === 'follow', remove: to === 'remove' };
+    try {
+      const plan = await api('/api/poly', 'POST', { ...change, check: true });
+      if (!valid()) return false;
+      const lines = plan.lines || [];
+      const problems = plan.problems || [];
+      if (problems.length || !plan.save) {
+        report([...lines, ...problems, plan.save ? '' : '没有需要保存的改动。'].filter(Boolean).join('；'));
+        return false;
+      }
+      const verb = { follow: '跟单', watch: '只观察', remove: '移除' }[to];
+      const ok = await confirmed({
+        title: verb + ' Poly 账号？',
+        text: [...lines, '', '保存后跟单 ' + plan.count + ' 个 Poly 账号。' + (plan.terms || '')].join('\n'),
+        ok: '确认' + verb,
+        danger: to === 'follow' && !!(watchView && watchView.live),
+      });
+      if (!ok || !valid()) return false;
+      const view = await api('/api/poly', 'POST', { ...change, revision: plan.revision });
+      if (!token || token !== session || sGen !== sessionGen) return false;
+      controlGen += 1;
+      drawn.delete('watch');
+      if (tab === 'watch') renderWatch(view);
+      const now = view.poly || [];
+      const copied = now.filter((a) => a.follow).length;
+      flash('已保存：现在跟单 ' + copied + ' 个 Poly 账号，只观察 ' + (now.length - copied) + ' 个', 'ok');
+      refresh();
+      return true;
+    } catch (err) {
+      if (err instanceof AuthError) {
+        logout('令牌已失效，请重新输入');
+        return false;
+      }
+      if (valid()) {
+        report(err.message);
+        if (err.message && err.message.includes('刚被改过')) refresh();
+      }
+      return false;
+    }
+  }
+  $('poly-text').addEventListener('input', () => {
+    polySeq += 1;
+    polyError('');
+  });
+  $('poly-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    polyError('');
+    if (!$('poly-text').value.trim()) return polyError('请先填地址');
+    // Without a button, as when a script submits the form, nothing is followed.
+    const to = e.submitter && e.submitter.value === 'follow' ? 'follow' : 'watch';
+    const buttons = [$('poly-follow'), $('poly-watch')];
+    for (const b of buttons) b.disabled = true;
+    try {
+      const saved = await savePoly($('poly-text').value, to, polyError);
+      if (saved) $('poly-text').value = '';
+    } finally {
+      for (const b of buttons) b.disabled = false;
+    }
+  });
+  $('w-poly').addEventListener('click', async (e) => {
+    const b = e.target.closest('button[data-poly]');
+    if (!b || !$('w-poly').contains(b)) return;
+    b.disabled = true;
+    try {
+      await savePoly(b.dataset.poly, b.dataset.polyTo, (text) => flash(text, 'bad'));
+    } finally {
+      b.disabled = false;
     }
   });
 
@@ -5705,6 +5851,10 @@
     fundersError('');
     $('funders-text').value = '';
     $('w-funders').replaceChildren();
+    polySeq += 1;
+    polyError('');
+    $('poly-text').value = '';
+    $('w-poly').replaceChildren();
     editBase = null;
     editWindowMs = null;
     limitsView = null;

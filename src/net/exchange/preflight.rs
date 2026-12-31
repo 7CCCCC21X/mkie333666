@@ -11,15 +11,16 @@ use crate::{
         Network,
         chain::Head,
         http::ReadClients,
-        positions::{conditional_tokens, tokens_for},
+        many::{Question, question},
+        positions::{self, conditional_tokens, tokens_for},
         predict::{find_rounds, find_series, period},
+        queue::Place,
     },
-    protocol::{Market, Protocol, TRANSFER, keccak, scalar, topic_address},
+    protocol::{Market, Protocol, TRANSFER, scalar, topic_address},
     units::*,
 };
 use anyhow::{Context, Result, ensure};
 use ethnum::U256;
-use futures_util::future::{join_all, try_join_all};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, time::Duration};
 use tokio::time::sleep;
@@ -278,19 +279,14 @@ async fn view(
     args: &[&str],
     height: u64,
 ) -> Result<U256> {
-    let mut calldata = keccak(method)[..10].to_owned();
-    for arg in args {
-        calldata.push_str(&topic_address(&address(arg)?)[2..]);
-    }
-    let res = http
-        .rpc(
-            "eth_call",
-            json!([{"to":contract,"data":calldata},format!("0x{height:x}")]),
-        )
-        .await?;
-    let text = scalar(&res)?;
-    ensure!(hex(&text, 32), "链上查询返回错误");
-    Ok(U256::from_str_radix(&text[2..], 16)?)
+    let (to, data) = question(contract, method, args)?;
+    let call = json!([{"to":to,"data":data},format!("0x{height:x}")]);
+    number(&scalar(&http.rpc("eth_call", call).await?)?)
+}
+/// The number a view returned.
+fn number(answer: &str) -> Result<U256> {
+    ensure!(hex(answer, 32), "链上查询返回错误");
+    Ok(U256::from_str_radix(&answer[2..], 16)?)
 }
 /// Pending payout lots one wallet check looks at.
 const BURN_CHECKS: usize = 8;
@@ -325,7 +321,11 @@ const AHEAD_OF_CLOCK: &str = "区块时间比服务器时钟还晚，请检查�
 /// every node is asked where it stands, and the block is read at the height of the node
 /// that is furthest along: a node that has it answers, and is asked first from then on.
 /// Whether the block is new enough is for the caller to say.
-async fn confirmed(http: &ReadClients, depth: u64, oldest: i64) -> Result<(u64, Head, i64)> {
+pub(super) async fn confirmed(
+    http: &ReadClients,
+    depth: u64,
+    oldest: i64,
+) -> Result<(u64, Head, i64)> {
     let below = |tip: u64| tip.checked_sub(depth).context("尚无确认高度");
     let tip = http.tip().await?;
     let seen = now();
@@ -350,13 +350,8 @@ async fn confirmed(http: &ReadClients, depth: u64, oldest: i64) -> Result<(u64, 
         _ => Ok((h, head, seen)),
     }
 }
-async fn erc1155_balance_of(
-    http: &ReadClients,
-    contract: &str,
-    owner: &str,
-    token_id: &str,
-    height: u64,
-) -> Result<U256> {
+/// The question how many shares `token_id` of `contract` the `owner` has.
+fn shares_of(contract: &str, owner: &str, token_id: &str) -> Result<Question> {
     let tid = if let Some(h) = token_id
         .strip_prefix("0x")
         .or_else(|| token_id.strip_prefix("0X"))
@@ -365,18 +360,8 @@ async fn erc1155_balance_of(
     } else {
         token_id.parse::<U256>()?
     };
-    let mut calldata = keccak("balanceOf(address,uint256)")[..10].to_owned();
-    calldata.push_str(&topic_address(&address(owner)?)[2..]);
-    calldata.push_str(&format!("{tid:064x}"));
-    let res = http
-        .rpc(
-            "eth_call",
-            json!([{"to":contract,"data":calldata},format!("0x{height:x}")]),
-        )
-        .await?;
-    let text = scalar(&res)?;
-    ensure!(hex(&text, 32), "链上 ERC-1155 持仓查询返回错误");
-    Ok(U256::from_str_radix(&text[2..], 16)?)
+    let (to, asked) = question(contract, "balanceOf(address,uint256)", &[owner])?;
+    Ok((to, format!("{asked}{tid:064x}")))
 }
 
 impl Exchange {
@@ -417,65 +402,15 @@ impl Exchange {
         turn: usize,
     ) -> Result<()> {
         let t = now();
+        let http = net.http.queued(Place::First);
         let account = &self.api.signer.wallet;
         let limit = net.cfg.reconcile_ms.min(10000);
-        let (h, head, seen) = confirmed(&net.http, net.cfg.blocks, t - limit).await?;
+        let (h, head, seen) = confirmed(&http, net.cfg.blocks, t - limit).await?;
         ensure!(t - head.time <= limit, "执行钱包所在节点落后");
         // A node that answers late names a block made after `t`, and that says nothing. A
         // block made after a node said the chain had come that far says that this machine's
         // clock is behind, and then nothing here that counts as new can be trusted to be.
         ensure!(head.time <= seen + CLOCK_SKEW_MS, AHEAD_OF_CLOCK);
-        let has_predict = ms.iter().any(|m| m.protocol == Protocol::Predict);
-        let (cash, orders_clear) = tokio::try_join!(
-            net.http.balance(account, h),
-            self.api.no_open_orders(has_predict)
-        )?;
-        let states = try_join_all(ms.iter().map(|m| {
-            let head = &head;
-            async move {
-                let accounts = std::slice::from_ref(account);
-                let spenders = [account.as_str(), m.exchange.as_str()];
-                let (allowance, can_sell, nonce, shares) = if m.protocol == Protocol::Predict {
-                    // Predict v2 sells need no ERC-1155 approval and orders carry no nonce.
-                    let (allowance, shares) = tokio::try_join!(
-                        view(&net.http, USDT, "allowance(address,address)", &spenders, h),
-                        net.http.holdings(m, accounts, head)
-                    )?;
-                    (allowance, true, "0".to_owned(), shares)
-                } else {
-                    let owner = [account.as_str()];
-                    let (allowance, approved, nonce, shares) = tokio::try_join!(
-                        view(&net.http, USDT, "allowance(address,address)", &spenders, h),
-                        view(
-                            &net.http,
-                            conditional_tokens(m),
-                            "isApprovedForAll(address,address)",
-                            &spenders,
-                            h
-                        ),
-                        view(&net.http, &m.exchange, "nonces(address)", &owner, h),
-                        net.http.holdings(m, accounts, head)
-                    )?;
-                    (allowance, approved == U256::ONE, nonce.to_string(), shares)
-                };
-                let [up, down] = *shares.entries.get(account).context("本人持仓不全")?;
-                Ok::<_, anyhow::Error>((
-                    m.id.clone(),
-                    State {
-                        time: t,
-                        height: h,
-                        cash,
-                        allowance: Amount(u128::try_from(allowance).unwrap_or(u128::MAX)),
-                        can_sell,
-                        up,
-                        down,
-                        nonce,
-                        orders_clear,
-                    },
-                ))
-            }
-        }))
-        .await?;
         // B12: When pending settled winning lots exist, verify on-chain ERC-1155 winning token
         // burn AND check incoming USDT Transfer provenance so an exact-amount external deposit
         // can never falsely retire an unredeemed winning lot.
@@ -493,17 +428,71 @@ impl Exchange {
                 Ok((prev_h, meta, has_lots))
             })
             .await?;
-        // The queries go out together, and only for a few lots a check: a wallet state must be
-        // no older when it is stored however many payouts are pending.
-        let looked_at = burn_checks(unredeemed_meta.len(), turn);
-        let balances = join_all(looked_at.iter().map(|&i| {
-            let lot = &unredeemed_meta[i];
-            erc1155_balance_of(&net.http, &lot.token_contract, account, &lot.token_id, h)
-        }))
-        .await;
+        // Everything about the wallet is asked with one request: nodes count them, and this
+        // check comes every few seconds. Only a few lots a check, however many are pending.
+        let accounts = std::slice::from_ref(account);
+        let mut asked = vec![question(USDT, "balanceOf(address)", &[account])?];
+        for m in &ms {
+            let (tokens, spenders) = (conditional_tokens(m), [account.as_str(), &m.exchange]);
+            asked.push(question(USDT, "allowance(address,address)", &spenders)?);
+            asked.push((tokens.to_owned(), positions::encode(m, accounts)?));
+            // Predict v2 sells need no ERC-1155 approval and orders carry no nonce.
+            if m.protocol != Protocol::Predict {
+                asked.push(question(
+                    tokens,
+                    "isApprovedForAll(address,address)",
+                    &spenders,
+                )?);
+                asked.push(question(&m.exchange, "nonces(address)", &[account])?);
+            }
+        }
+        // A lot whose tokens cannot be named counts as one whose shares cannot be read.
+        let looked_at = burn_checks(unredeemed_meta.len(), turn)
+            .into_iter()
+            .filter_map(|i| {
+                let lot = &unredeemed_meta[i];
+                let shares = shares_of(&lot.token_contract, account, &lot.token_id).ok()?;
+                asked.push(shares);
+                Some(i)
+            })
+            .collect::<Vec<_>>();
+        let has_predict = ms.iter().any(|m| m.protocol == Protocol::Predict);
+        let (told, orders_clear) =
+            tokio::try_join!(http.many(&asked, h), self.api.no_open_orders(has_predict))?;
+        let mut told = told.into_iter();
+        let mut next = || told.next().context("链上查询返回数量不符")?;
+        let capped = |n: U256| Amount(u128::try_from(n).unwrap_or(u128::MAX));
+        let cash = Amount(u128::try_from(number(&next()?)?)?);
+        let mut states = Vec::with_capacity(ms.len());
+        for m in &ms {
+            let allowance = number(&next()?)?;
+            let shares = positions::decode(&next()?, accounts)?;
+            let [up, down] = *shares.get(account).context("本人持仓不全")?;
+            let (can_sell, nonce) = if m.protocol == Protocol::Predict {
+                (true, "0".to_owned())
+            } else {
+                (
+                    number(&next()?)? == U256::ONE,
+                    number(&next()?)?.to_string(),
+                )
+            };
+            let state = State {
+                time: t,
+                height: h,
+                cash,
+                allowance: capped(allowance),
+                can_sell,
+                up,
+                down,
+                nonce,
+                orders_clear,
+            };
+            states.push((m.id.clone(), state));
+        }
         let mut gone = vec![false; unredeemed_meta.len()];
-        for (&i, balance) in looked_at.iter().zip(&balances) {
-            gone[i] = matches!(balance, Ok(b) if *b < U256::from(crate::protocol::MIN_SHARES.0));
+        for i in looked_at {
+            let held = next().and_then(|answer| number(&answer));
+            gone[i] = matches!(held, Ok(n) if n < U256::from(crate::protocol::MIN_SHARES.0));
         }
         let mut unburned_markets = BTreeSet::new();
         let mut burned = BTreeSet::new();
@@ -523,8 +512,7 @@ impl Exchange {
             && h > prev_h
         {
             let from_h = (prev_h + 1).max(h.saturating_sub(200));
-            if let Ok(logs) = net
-                .http
+            if let Ok(logs) = http
                 .logs(
                     from_h,
                     h,
@@ -534,7 +522,7 @@ impl Exchange {
                 .await
             {
                 for (from, amount) in paid_in(logs, account) {
-                    if matches!(net.http.contract(&from, h).await, Ok(false)) {
+                    if matches!(http.contract(&from, h).await, Ok(false)) {
                         external_inflow_wei = external_inflow_wei
                             .saturating_add(i128::try_from(amount.0).unwrap_or(i128::MAX));
                     }
@@ -543,7 +531,7 @@ impl Exchange {
         }
         // Whether that block is still on the chain is for the confirmed scan to decide.
         ensure!(
-            net.http.header(h).await?.hash == head.hash,
+            http.header(h).await?.hash == head.hash,
             "钱包核对期间区块头变化"
         );
         let refreshed_ids: Vec<String> = states.iter().map(|(id, _)| id.clone()).collect();
@@ -735,6 +723,7 @@ mod tests {
     //! Loopback only: a fake node and venue. Nothing leaves the machine.
     use super::*;
     use crate::net::tests::{Mock, amount, block, round, rpc, series_list, settings};
+    use crate::protocol::keccak;
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use std::sync::{Arc, Mutex};
     use url::Url;

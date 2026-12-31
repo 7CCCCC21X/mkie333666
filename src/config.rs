@@ -22,6 +22,9 @@ pub const EXCHANGES: [&str; 4] = [
 pub const PREDICT_EXCHANGE: &str = "0x00000000009b45227835cf7dffe6385d4ee937cc";
 pub const PREDICT_POSITION: &str = "0x00000000000b18e1d8f3f0e671490cd0c727b19c";
 pub const PREDICT_GATEWAY: &str = "0x00000000002617c0f2effe3a27b1c482f9c41090";
+/// Multicall3, which makes many reads for one request. It is at this address on every chain,
+/// has no owner and cannot be changed. Source: github.com/mds1/multicall3.
+pub const MULTICALL: &str = "0xca11bde05977b3631167028862be2a173976ca11";
 
 pub fn is_exchange(addr: &str) -> bool {
     let lower = addr.to_ascii_lowercase();
@@ -219,6 +222,13 @@ pub struct Config {
     pub max_price: Amount,
     pub sell_slip: Amount,
     pub expiry: i64,
+    /// `expiry` for the bets of accounts on Polymarket. When no node of Polygon tells of one,
+    /// its data service does, and that has it only some seconds after the fact.
+    #[serde(default = "default_poly_buy_ms")]
+    pub poly_buy_ms: i64,
+    /// The same for their sales. A late exit is better than none.
+    #[serde(default = "default_poly_sell_ms")]
+    pub poly_sell_ms: i64,
     pub book_age: i64,
     pub cutoff: i64,
     pub reversals: u32,
@@ -231,6 +241,11 @@ pub struct Config {
     pub review_ms: u64,
     pub refresh_ms: u64,
     pub max_block_range: u64,
+    /// The most blocks a round of the confirmed scan asks for while the record is behind:
+    /// see `net::chain::Reach`. Also the most that are read at once for the fills of an order.
+    /// No less than `max_block_range`, whatever this says.
+    #[serde(default = "default_catch_up_block_range")]
+    pub catch_up_block_range: u64,
     /// A data source must stay down this long before its outage is alerted. Shorter
     /// outages are only counted. Zero alerts every outage at once.
     #[serde(default = "default_health_alert_ms")]
@@ -253,6 +268,9 @@ pub struct Config {
 }
 fn default_health_alert_ms() -> i64 {
     30_000
+}
+fn default_catch_up_block_range() -> u64 {
+    500
 }
 fn default_daily_report() -> Option<String> {
     Some("23:55".into())
@@ -313,6 +331,8 @@ impl Config {
                 && c.buy_batch_ms <= 250
                 && (c.buy_batch_ms as i64) < c.expiry
                 && c.buy_quiet_ms <= 250
+                && (1..=60_000).contains(&c.poly_buy_ms)
+                && (1..=120_000).contains(&c.poly_sell_ms)
                 && c.cutoff >= 0
                 && c.cutoff < c.seconds * 1000
                 && (0..=600_000).contains(&c.health_alert_ms),
@@ -324,7 +344,8 @@ impl Config {
                 .all(|t| (100..=3_600_000).contains(&t))
                 && c.blocks > 0
                 && c.audit_blocks > 0
-                && (1..=1000).contains(&c.max_block_range),
+                && (1..=1000).contains(&c.max_block_range)
+                && (1..=1000).contains(&c.catch_up_block_range),
             "轮询或确认配置无效"
         );
         ensure!(
@@ -359,7 +380,21 @@ fn default_buy_batch_ms() -> u64 {
 fn default_buy_quiet_ms() -> u64 {
     30
 }
+fn default_poly_buy_ms() -> i64 {
+    10_000
+}
+fn default_poly_sell_ms() -> i64 {
+    60_000
+}
 impl Config {
+    /// How old a trader's fill may be when it is copied.
+    pub fn expiry_for(&self, wallet: &str, side: crate::protocol::Side) -> i64 {
+        match (crate::poly::is(wallet), side) {
+            (false, _) => self.expiry,
+            (true, crate::protocol::Side::Buy) => self.poly_buy_ms,
+            (true, crate::protocol::Side::Sell) => self.poly_sell_ms,
+        }
+    }
     /// How long a buy sweep may stay silent before it is decided. Never beyond the window.
     pub fn buy_quiet(&self) -> u64 {
         match self.buy_quiet_ms {

@@ -424,7 +424,7 @@ pub fn capital_breakdown_for(
     let global_ref = risk.max_order_for_wallet(None, available_cash);
     let global_next_cap = global_ref.min(available_cash).min(order_room);
     let (max_wallet_ref, next_cap) = if let Some(watchlist) = w {
-        let followed = crate::follow::list(c, cfg, watchlist)?;
+        let followed = crate::follow::copied(c, cfg, watchlist)?;
         if followed.is_empty() {
             (global_ref, global_next_cap)
         } else {
@@ -559,6 +559,9 @@ fn names(g: &Graph) -> BTreeMap<&str, String> {
         .collect();
     for (a, account) in &g.accounts {
         out.insert(a.as_str(), clean(&account.name));
+    }
+    for (id, name) in &g.poly_labels {
+        out.insert(id.as_str(), name.clone());
     }
     out
 }
@@ -1065,10 +1068,20 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
     let perf_map = crate::review::wallet_perf_map(c, t)?;
     let mut muted_count = 0usize;
     let mut missing_predict_count = 0usize;
-    let accounts = g
+    // An account on Polymarket has the settings and the results of one here. They come last.
+    let everybody = g
         .accounts
         .iter()
-        .map(|(a, x)| {
+        .map(|(a, x)| (a.clone(), &x.name, x.group.as_str(), followed.contains(a)))
+        .chain(g.poly.iter().map(|(a, x)| {
+            let id = crate::poly::id(a);
+            let name = g.poly_labels.get(&id).unwrap_or(&x.name);
+            (id, name, "poly", x.follow)
+        }))
+        .collect::<Vec<_>>();
+    let mut accounts = everybody
+        .iter()
+        .map(|(a, name, group, copied)| {
             let bet = bets.get(a);
             let act_status = activity_statuses.get(a);
             let last = bet.and_then(follow::LastBet::latest_detail);
@@ -1196,7 +1209,7 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
                 .filter(|p| p.today.settled > 0)
                 .and_then(|_| perf_json.as_ref().and_then(|j| j.get("today_pnl").cloned()));
             let mut row = json!({
-                "address":a,"name":clean(&x.name),"group":clean(&x.group),"follow":followed.contains(a),
+                "address":a,"name":clean(name),"group":clean(group),"follow":copied,
                 "muted":is_muted,"predict_exists":predict_exists,
                 "can_delete":delete_block_reason.is_none(),
                 "delete_block_reason":delete_block_reason,
@@ -1248,6 +1261,11 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
             row
         })
         .collect::<Vec<_>>();
+    let mut poly = accounts.split_off(g.accounts.len());
+    for (row, (a, x)) in poly.iter_mut().zip(&g.poly) {
+        row["added_ms"] = json!(x.added_ms);
+        row["cash"] = json!(crate::poly::cash(c, a)?);
+    }
     let mut deleted_accounts: Vec<Value> = deleted_map
         .iter()
         .map(|(a, meta)| {
@@ -1327,6 +1345,7 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
         "accounts":accounts,"candidates":candidates,"external_above":external,
         "funders":funders,"funders_revision":crate::monitor::funders_revision(&g.funders)?,
         "funders_limit":crate::monitor::MOST_FUNDERS,"builtin_funders":w.funding_and_relay.len(),
+        "poly":poly,"poly_limit":crate::poly::MOST,
         "public":g.public.len(),"contracts":g.contracts.len(),"paths":g.paths.len(),
         "threshold":cfg.threshold,"head":db::get::<Value>(c,"head")?,
         "marks":db::get::<Value>(c,"balance_report")?,

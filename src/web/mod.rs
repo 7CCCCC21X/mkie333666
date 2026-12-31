@@ -382,6 +382,24 @@ struct FunderItem {
     name: String,
 }
 
+/// Adds accounts on Polymarket or changes how they are followed, or with `remove` takes them
+/// off the list. They come as the text the person typed: addresses or links to their page,
+/// each with a name if there is one. With `check`, nothing is saved: the reply says what
+/// saving would do to each.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolyChange {
+    text: String,
+    #[serde(default)]
+    follow: bool,
+    #[serde(default)]
+    remove: bool,
+    #[serde(default)]
+    check: bool,
+    #[serde(default)]
+    revision: Option<String>,
+}
+
 /// Sets or clears independent risk overrides for one watched wallet.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -835,6 +853,12 @@ impl App {
                 }
                 return self.funders(req).await;
             }
+            "/api/poly" => {
+                if get {
+                    return Ok(not_allowed("POST"));
+                }
+                return self.poly(req).await;
+            }
             "/api/wallet-rule" => {
                 if get {
                     return Ok(not_allowed("POST"));
@@ -1232,6 +1256,48 @@ impl App {
             },
         }
     }
+    /// Adds, changes or removes accounts on Polymarket.
+    async fn poly(self: Arc<Self>, req: Request<Incoming>) -> Result<Reply> {
+        let body = match body(req, limit("/api/poly")).await {
+            Ok(body) => body,
+            Err(reply) => return Ok(reply),
+        };
+        let Ok(change) = serde_json::from_slice::<PolyChange>(&body) else {
+            return Ok(error(StatusCode::BAD_REQUEST, "Poly 账号的格式不对"));
+        };
+        let (items, bad) = crate::poly::parse(&change.text, change.follow);
+        if !bad.is_empty() {
+            let more = if bad.len() > 3 {
+                format!(" 等 {} 处", bad.len())
+            } else {
+                String::new()
+            };
+            let shown = bad.iter().take(3).map(String::as_str).collect::<Vec<_>>();
+            return Ok(error(
+                StatusCode::BAD_REQUEST,
+                &format!(
+                    "不是有效的账号地址：{}{more}。要填 0x 加 40 位十六进制的交易地址，或 polymarket.com/profile/0x… 链接",
+                    shown.join("、")
+                ),
+            ));
+        }
+        let most = crate::poly::MOST;
+        if items.is_empty() || items.len() > most {
+            return Ok(error(
+                StatusCode::BAD_REQUEST,
+                &format!("一次填 1 到 {most} 个地址"),
+            ));
+        }
+        let app = self.clone();
+        let saved = tokio::task::spawn_blocking(move || app.change_poly(&items, &change)).await?;
+        match saved {
+            Ok(view) => Ok(json_reply(StatusCode::OK, &view)),
+            Err(e) => match e.downcast_ref::<Refused>() {
+                Some(refused) => Ok(error(StatusCode::CONFLICT, &refused.0)),
+                None => Err(e),
+            },
+        }
+    }
     /// Turns automatic following on or off. The reply is the cluster page.
     async fn follow_auto(self: Arc<Self>, req: Request<Incoming>) -> Result<Reply> {
         let body = match body(req, limit("/api/follow-auto")).await {
@@ -1271,7 +1337,7 @@ impl App {
         let Ok(change) = serde_json::from_slice::<WalletRuleChange>(&body) else {
             return Ok(error(StatusCode::BAD_REQUEST, "单钱包风控的格式不对"));
         };
-        let Ok(wallet) = crate::units::address(&change.wallet) else {
+        let Ok(wallet) = crate::poly::wallet(&change.wallet) else {
             return Ok(error(StatusCode::BAD_REQUEST, "钱包地址格式错误"));
         };
         let revision = match decided_on(
@@ -1319,7 +1385,7 @@ impl App {
         let Ok(change) = serde_json::from_slice::<WalletRatioChange>(&body) else {
             return Ok(error(StatusCode::BAD_REQUEST, "单钱包比例请求的格式不对"));
         };
-        let Ok(wallet) = crate::units::address(&change.wallet) else {
+        let Ok(wallet) = crate::poly::wallet(&change.wallet) else {
             return Ok(error(StatusCode::BAD_REQUEST, "钱包地址格式错误"));
         };
         if change.clear_ratio && change.ratio.is_some() {
@@ -1774,6 +1840,43 @@ impl App {
         view["changes"] = json!(told.lines().skip(1).collect::<Vec<_>>());
         Ok(view)
     }
+    /// A check reads one snapshot and saves nothing. A change is checked again in the
+    /// transaction that saves it, against the list the check saw, and the reply is the
+    /// cluster page with the change.
+    fn change_poly(&self, items: &[Item], change: &PolyChange) -> Result<Value> {
+        if change.check {
+            let mut c = self.lock_reader();
+            let tx = c.transaction()?;
+            let p = crate::poly::preview(&tx, &self.cfg, items, change.remove, now())?;
+            return Ok(json!({
+                "lines": p.lines, "save": p.save.len(), "count": p.count,
+                "problems": p.problems, "revision": p.revision,
+                "terms": crate::poly::terms(self.live, change.follow, change.remove),
+            }));
+        }
+        let told = {
+            let mut c = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+            let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let told = crate::poly::change(
+                &tx,
+                &self.cfg,
+                items,
+                change.remove,
+                follow::By::Web,
+                now(),
+                change.revision.as_deref().unwrap_or(""),
+            )?;
+            tx.commit()?;
+            told
+        };
+        self.clear_caches();
+        let mut r = self.lock_reader();
+        let tx = r.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let mut view = report::watch(&tx, &self.cfg, &self.w)?;
+        // Without the line that says where the change came from.
+        view["changes"] = json!(told.lines().skip(1).collect::<Vec<_>>());
+        Ok(view)
+    }
     /// A check runs the change in a transaction that is rolled back, so that it refuses and
     /// lists exactly what saving would.
     fn change_limits(&self, change: &LimitsChange) -> Result<Value> {
@@ -1959,6 +2062,7 @@ fn limit(path: &str) -> usize {
         path,
         "/api/follow"
             | "/api/funders"
+            | "/api/poly"
             | "/api/mute"
             | "/api/delete-accounts"
             | "/api/restore-accounts"

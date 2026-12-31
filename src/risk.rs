@@ -33,7 +33,7 @@ const CONFIGURED_STRATEGY: &str = "risk_file_strategy";
 /// The capital the strategy's cash was last set to.
 const CAPITAL: &str = "capital";
 /// Per-wallet independent risk overrides.
-const WALLET_RULES: &str = "wallet_rules";
+pub(crate) const WALLET_RULES: &str = "wallet_rules";
 /// Runtime consecutive-loss and per-wallet daily loss tracker.
 const STREAK_STATE: &str = "streak_state";
 const STREAK_ROUNDS: &str = "streak_rounds";
@@ -2802,7 +2802,7 @@ fn set_wallet_rule_inner(
     rule: Option<WalletRule>,
     time: i64,
 ) -> Result<String> {
-    let addr = crate::units::address(wallet)
+    let addr = crate::poly::wallet(wallet)
         .map_err(|_| anyhow::Error::new(Refused("钱包地址格式不正确".into())))?;
     let mut all = wallet_rules(c)?;
     let risk_in_force = match cfg {
@@ -2856,7 +2856,8 @@ fn set_wallet_rule_inner(
         )?;
     }
     let who = crate::monitor::display_name(c, &addr)?;
-    let msg = format!("单钱包风控已更新：{who}（{addr}）\n规则：{desc}");
+    let shown = crate::poly::address_of(&addr).unwrap_or(&addr);
+    let msg = format!("单钱包风控已更新：{who}（{shown}）\n规则：{desc}");
     db::audit(c, "wallet_rule", json!({"wallet": addr, "desc": desc}))?;
     db::emit(c, &alert_id(c), CHANGED, time, &msg)?;
     Ok(msg)
@@ -2926,7 +2927,7 @@ pub fn preview_wallet_ratio_change(
             "不支持的生效方式：{other}（仅支持 next_trade 或 reevaluate_now）"
         ))),
     };
-    let addr = crate::units::address(wallet)
+    let addr = crate::poly::wallet(wallet)
         .map_err(|_| anyhow::Error::new(Refused("钱包地址格式不正确".into())))?;
     let risk = Risk::load(c, cfg)?;
     let all = wallet_rules(c)?;
@@ -2941,7 +2942,7 @@ pub fn preview_wallet_ratio_change(
     let old_info = risk.effective_ratio_info(old_rule);
     let new_info = risk.effective_ratio_info(next_rule.as_ref());
     let who = crate::monitor::display_name(c, &addr)?;
-    let eip55 = crate::units::checksum_address(&addr).unwrap_or_else(|_| addr.clone());
+    let eip55 = crate::poly::shown(&addr);
     let eff_max_order = next_rule
         .as_ref()
         .and_then(|r| r.max_order)
@@ -3270,8 +3271,9 @@ pub fn set_wallet_ratio_checked(
         .get(&addr)
         .and_then(|r| r.max_market)
         .map_or(risk.max_market, |v| v.min(risk.max_market));
+    let shown = crate::poly::address_of(&addr).unwrap_or(&addr);
     let msg = format!(
-        "目标钱包 {who}\n钱包地址 {addr}\n\n原跟单比例 {old_cn}\n新跟单比例 {new_cn}\n\n当前跟单方式 {mode_cn}\n生效方式 {eff_cn}\n单笔金额上限 {} U\n单场累计上限 {} U\n来源：{by}\n\n其他钱包跟单比例保持不变。",
+        "目标钱包 {who}\n钱包地址 {shown}\n\n原跟单比例 {old_cn}\n新跟单比例 {new_cn}\n\n当前跟单方式 {mode_cn}\n生效方式 {eff_cn}\n单笔金额上限 {} U\n单场累计上限 {} U\n来源：{by}\n\n其他钱包跟单比例保持不变。",
         short(eff_max_order),
         short(eff_max_market),
     );

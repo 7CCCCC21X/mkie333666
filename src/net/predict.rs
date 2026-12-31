@@ -1079,9 +1079,9 @@ impl Network {
         let mut contract = false;
         let mut balance = None;
         if confirmed {
-            balance = Some(self.http.balance(&a, block).await?);
+            balance = Some(self.later.balance(&a, block).await?);
         } else {
-            contract = self.http.contract(&a, block).await?;
+            contract = self.later.contract(&a, block).await?;
         }
         let watch = self.watch.clone();
         let cfg = self.cfg.clone();

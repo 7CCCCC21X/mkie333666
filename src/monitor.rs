@@ -79,6 +79,12 @@ pub struct Graph {
     /// its receiver, like what the funding addresses of the watchlist send.
     #[serde(skip)]
     pub funders: BTreeMap<String, Funder>,
+    /// The accounts on Polymarket, by address, and how reports name them, by the id each has
+    /// as a trader. They are no part of the graph: nothing here is found out from them.
+    #[serde(skip)]
+    pub poly: crate::poly::Accounts,
+    #[serde(skip)]
+    pub poly_labels: BTreeMap<String, String>,
 }
 impl Graph {
     pub fn new(accounts: &[Account]) -> Self {
@@ -97,6 +103,8 @@ impl Graph {
             last_snapshot: None,
             deleted_names: BTreeMap::new(),
             funders: BTreeMap::new(),
+            poly: BTreeMap::new(),
+            poly_labels: BTreeMap::new(),
         }
     }
     pub fn load(db: &Connection, w: &Watchlist) -> Result<Self> {
@@ -123,6 +131,8 @@ impl Graph {
             graph.balances.remove(a);
         }
         graph.funders = db::get(db, FUNDERS)?.unwrap_or_default();
+        graph.poly = crate::poly::accounts(db)?;
+        graph.poly_labels = crate::poly::labels(db)?;
         // A balance is right only while the scan reads every transfer of its address. One
         // left behind by a dropped candidate misses what the address received since.
         let scanned = graph.addresses(w);

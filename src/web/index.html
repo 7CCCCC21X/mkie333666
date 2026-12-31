@@ -625,6 +625,20 @@
         <div id="w-candidates" class="scroll"></div>
       </div>
       <div class="card">
+        <div class="card-head"><h2>Poly 账号</h2><span id="poly-count" class="muted small"></span></div>
+        <p id="poly-note" class="muted small auto-note"></p>
+        <div id="w-poly" class="scroll"></div>
+        <form id="poly-form" class="import-form funders-form" autocomplete="off" novalidate>
+          <label for="poly-text" class="muted small">每行一个账号：交易地址（polymarket.com/profile/ 后面那个 0x 地址）或主页链接，后空一格可写备注。先核对，确认后才保存。</label>
+          <textarea id="poly-text" rows="2" spellcheck="false" placeholder="0x… 或 https://polymarket.com/profile/0x… 备注"></textarea>
+          <p id="poly-error" class="error" role="alert" hidden></p>
+          <div class="form-actions">
+            <button id="poly-watch" type="submit" value="watch">只观察</button>
+            <button id="poly-follow" type="submit" value="follow" class="primary">跟单</button>
+          </div>
+        </form>
+      </div>
+      <div class="card">
         <div class="card-head"><h2>资金钱包</h2><span id="funders-count" class="muted small"></span></div>
         <p id="funders-note" class="muted small auto-note"></p>
         <div id="w-funders" class="scroll"></div>

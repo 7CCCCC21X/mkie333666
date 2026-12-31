@@ -903,6 +903,8 @@ fn short_skip_reason(raw: &str, cfg: &Config) -> String {
         "小额暂存待合并" => "小额暂存（不到起订额，等合并）".into(),
         "临近收盘" => format!("离收盘不到 {} 秒", cfg.cutoff / 1000),
         "买入信号过期" => "买入信号过期".into(),
+        crate::engine::POLY_LATE => crate::engine::POLY_LATE.into(),
+        crate::engine::POLY_EARLY => crate::engine::POLY_EARLY.into(),
         other => explain(other, cfg).trim_start_matches("没跟：").to_owned(),
     }
 }
@@ -1896,7 +1898,7 @@ pub fn page_for(c: &Connection, cfg: &Config, w: &Watchlist, arg: &str, t: i64) 
     let day_word = if is_today { "今天" } else { "当天" };
     let g = Graph::load(c, w)?;
     let names = Names::new(&g);
-    let followed = crate::follow::list(c, cfg, w)?;
+    let followed = crate::follow::copied(c, cfg, w)?;
     let all = rounds(c, None)?;
     let metas = load_metas(c)?;
     let freezes = market_freeze_reasons(c, from, to)?;
@@ -2146,11 +2148,16 @@ pub fn page_for(c: &Connection, cfg: &Config, w: &Watchlist, arg: &str, t: i64) 
 
 /// Resolves a username, remark, address, or address prefix into exact or ambiguous matches.
 fn find_wallets(g: &Graph, names: &Names, all: &[Round], query: &str) -> Vec<String> {
-    let ql = crate::units::extract_wallet_address(query.trim())
+    let ql = crate::poly::linked(query)
+        .map(|a| crate::poly::id(&a))
+        .or_else(|| crate::units::extract_wallet_address(query.trim()))
         .unwrap_or_else(|| clean(query.trim()).to_ascii_lowercase());
     let mut candidates = BTreeMap::<String, String>::new();
     for (a, acc) in &g.accounts {
         candidates.insert(a.clone(), clean(&acc.name));
+    }
+    for (a, x) in &g.poly {
+        candidates.insert(crate::poly::id(a), clean(&x.name));
     }
     for x in all {
         candidates
@@ -2251,7 +2258,7 @@ pub fn missed_page(
     let trimmed = arg.trim();
     let g = Graph::load(c, w)?;
     let names = Names::new(&g);
-    let followed = crate::follow::list(c, cfg, w)?;
+    let followed = crate::follow::copied(c, cfg, w)?;
     let all = rounds(c, None)?;
 
     let mut tokens: Vec<&str> = trimmed.split_whitespace().collect();
@@ -2309,7 +2316,8 @@ pub fn missed_page(
                 matches.len()
             );
             for a in matches.iter().take(8) {
-                writeln!(s, "{} {a}", names.of(a)).ok();
+                let shown = crate::poly::address_of(a).unwrap_or(a);
+                writeln!(s, "{} {shown}", names.of(a)).ok();
             }
             return Ok(s.trim_end().to_owned());
         } else if let Some(kw) = rest
@@ -3087,7 +3095,7 @@ pub struct QualityStamp {
     pub intents_terminal: i64,
     pub decisions_max_rowid: i64,
     pub winners_count: i64,
-    pub raw_chain_max_ms: i64,
+    pub raw_fills_max_ms: i64,
     pub kv_hash: u64,
 }
 impl QualityStamp {
@@ -3100,9 +3108,7 @@ impl QualityStamp {
         )?;
         let decisions_max_rowid = one("SELECT coalesce(max(rowid),0) FROM decisions")?;
         let winners_count = one("SELECT count(*) FROM kv WHERE key>'winner:' AND key<'winner;'")?;
-        // Uses `raw_source_observed` index in O(log N).
-        let raw_chain_max_ms =
-            one("SELECT coalesce(max(observed_ms),0) FROM raw WHERE source='chain'")?;
+        let raw_fills_max_ms = newest_fill(c)?;
         let mut h = DefaultHasher::new();
         let mut q = c.prepare_cached(
             "SELECT key, value FROM kv
@@ -3119,26 +3125,31 @@ impl QualityStamp {
             intents_terminal,
             decisions_max_rowid,
             winners_count,
-            raw_chain_max_ms,
+            raw_fills_max_ms,
             kv_hash: h.finish(),
         })
     }
 }
 
+/// When the latest fill of a trader came, on either site. Each of the two reads one entry of
+/// the index `raw_source_observed`.
+fn newest_fill(c: &Connection) -> Result<i64> {
+    let sql = "SELECT max((SELECT coalesce(max(observed_ms),0) FROM raw WHERE source='chain'),
+                          (SELECT coalesce(max(observed_ms),0) FROM raw WHERE source='poly'))";
+    Ok(c.prepare_cached(sql)?.query_row([], |r| r.get(0))?)
+}
 fn round_time(x: &Round) -> i64 {
     x.end.or(x.first_ms).unwrap_or(0)
 }
 
 fn followed_hint(c: &Connection, w: &Watchlist) -> Result<std::collections::BTreeSet<String>> {
-    if let Some(list) = crate::follow::stored(c)? {
-        return Ok(list);
-    }
-    let live = db::flag(c, "live")?;
-    Ok(if live {
-        w.live_allowlist.iter().cloned().collect()
-    } else {
-        w.signals()
-    })
+    let mut list = match crate::follow::stored(c)? {
+        Some(list) => list,
+        None if db::flag(c, "live")? => w.live_allowlist.iter().cloned().collect(),
+        None => w.signals(),
+    };
+    list.extend(crate::poly::followed(c)?);
+    Ok(list)
 }
 
 fn leaderboard(
@@ -3328,7 +3339,7 @@ pub fn wallet_page(
     }
     let g = Graph::load(c, w)?;
     let names = Names::new(&g);
-    let followed = crate::follow::list(c, cfg, w)?;
+    let followed = crate::follow::copied(c, cfg, w)?;
     let all = rounds(c, None)?;
     let matches = find_wallets(&g, &names, &all, q);
     if matches.is_empty() {
@@ -3343,7 +3354,8 @@ pub fn wallet_page(
             matches.len()
         );
         for a in matches.iter().take(8) {
-            writeln!(s, "{} {a}", names.of(a)).ok();
+            let shown = crate::poly::address_of(a).unwrap_or(a);
+            writeln!(s, "{} {shown}", names.of(a)).ok();
         }
         return Ok(s.trim_end().to_owned());
     }
@@ -3355,15 +3367,18 @@ pub fn wallet_page(
         "已屏蔽（仍正常查询自动关联）"
     } else if followed.contains(addr) {
         if live { "实盘跟单" } else { "模拟跟单" }
-    } else if g.accounts.contains_key(addr) {
+    } else if g.accounts.contains_key(addr)
+        || crate::poly::address_of(addr).is_some_and(|a| g.poly.contains_key(a))
+    {
         "仅观察"
     } else {
         "历史跟单对象"
     };
-    let cash = g
-        .balances
-        .get(addr)
-        .map_or_else(|| "未知".to_owned(), |n| format!("{} U", short(*n)));
+    let cash = match crate::poly::address_of(addr) {
+        Some(a) => crate::poly::cash(c, a)?,
+        None => g.balances.get(addr).copied(),
+    }
+    .map_or_else(|| "未知".to_owned(), |n| format!("{} U", short(n)));
     let bets = crate::follow::last_bets_at(c, t)?;
     let statuses = crate::follow::activity_statuses(c)?;
     let bet = bets.get(addr);
@@ -3396,8 +3411,12 @@ pub fn wallet_page(
     let bsc_line = crate::units::bscscan_address_url(addr)
         .map(|u| format!("BscScan：{u}\n"))
         .unwrap_or_default();
+    let poly_line = crate::poly::profile_url(addr)
+        .map(|u| format!("Polymarket 主页：{u}\n"))
+        .unwrap_or_default();
+    let shown = crate::poly::address_of(addr).unwrap_or(addr);
     let mut s = format!(
-        "钱包详情：{display}\n{addr}\n{portfolio_line}{bsc_line}状态：{role}{predict_note} · 最近确认现金 {cash} · 最近投注 {recent_bet}\n"
+        "钱包详情：{display}\n{shown}\n{portfolio_line}{bsc_line}{poly_line}状态：{role}{predict_note} · 最近确认现金 {cash} · 最近投注 {recent_bet}\n"
     );
     if let Some(st) = act_status
         && (st.consecutive_failures > 0 || st.v1_ok == Some(false) || st.v2_ok == Some(false))
@@ -3726,7 +3745,7 @@ pub fn view(
     all.iter().for_each(|x| total.add(x));
     let mut delays = of(day).filter_map(|x| x.delay_ms).collect::<Vec<_>>();
     delays.sort_unstable();
-    let followed = crate::follow::list(c, cfg, w)?;
+    let followed = crate::follow::copied(c, cfg, w)?;
     let people = |rows: Vec<(String, Tally)>| {
         rows.into_iter()
             .map(|(a, x)| {
@@ -4263,13 +4282,13 @@ struct TargetWalletAcc {
     per_market: HashMap<String, i128>,
 }
 
-/// Process-local memoized target-wallet raw PnL built from settled `raw WHERE source='chain'`
-/// rows, keyed by `(winners_count, raw_chain_max_ms)` so repeated quality refreshes never
+/// Process-local memoized target-wallet raw PnL built from the traders' settled fills in
+/// `raw`, keyed by `(winners_count, raw_fills_max_ms)` so repeated quality refreshes never
 /// re-scan and re-decode the entire `raw` table on multi-gigabyte databases.
 #[derive(Clone, Default)]
 pub struct RawTargetPnlCache {
     winners_count: usize,
-    raw_chain_max_ms: i64,
+    raw_fills_max_ms: i64,
     target_wallets: HashMap<String, TargetWalletAcc>,
 }
 
@@ -4445,7 +4464,7 @@ pub fn quality_report(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Re
 }
 
 /// Like [`quality_report`], reusing a caller-owned [`RawTargetPnlCache`] when settled markets
-/// and `raw(source='chain')` have not changed, and computing `wallet_baselines` in the same
+/// and the traders' fills have not changed, and computing `wallet_baselines` in the same
 /// single `decisions` pass without reloading `Graph`, `follow`, or `rounds`.
 pub fn quality_report_cached(
     c: &Connection,
@@ -4456,19 +4475,17 @@ pub fn quality_report_cached(
 ) -> Result<Value> {
     let cfg = &crate::risk::Risk::config(c, cfg)?;
     let names = Names::new(&Graph::load(c, w)?);
-    let followed = crate::follow::list(c, cfg, w)?;
+    let followed = crate::follow::copied(c, cfg, w)?;
     let all_rounds = rounds(c, None)?;
     let winners = load_winners(c)?;
-    let raw_chain_max_ms: i64 = c
-        .prepare_cached("SELECT coalesce(max(observed_ms),0) FROM raw WHERE source='chain'")?
-        .query_row([], |r| r.get(0))?;
+    let raw_fills_max_ms = newest_fill(c)?;
 
-    // 1. Reconstruct each target wallet's raw settled PnL from recorded `raw` chain fills.
-    // Reuse memoized settled PnL when `(winners.len(), raw_chain_max_ms)` is unchanged.
+    // 1. Reconstruct each target wallet's raw settled PnL from its recorded `raw` fills.
+    // Reuse memoized settled PnL when `(winners.len(), raw_fills_max_ms)` is unchanged.
     let cached_target_wallets = raw_cache.as_ref().and_then(|slot| {
         slot.as_ref()
             .filter(|hit| {
-                hit.winners_count == winners.len() && hit.raw_chain_max_ms == raw_chain_max_ms
+                hit.winners_count == winners.len() && hit.raw_fills_max_ms == raw_fills_max_ms
             })
             .map(|hit| hit.target_wallets.clone())
     });
@@ -4550,6 +4567,22 @@ pub fn quality_report_cached(
                     }
                 }
             }
+            // Bets on Polymarket, as they would have ended on Predict. No block orders them:
+            // the time does, and of one second the buys come first.
+            if !winners.is_empty() {
+                let mut q = c.prepare_cached("SELECT payload FROM raw WHERE source='poly'")?;
+                let mut rows = q.query([])?;
+                while let Some(r) = rows.next()? {
+                    let fill =
+                        serde_json::from_str::<crate::protocol::Fill>(r.get_ref(0)?.as_str()?);
+                    let Some(mut f) = fill.ok().filter(|f| winners.contains_key(&f.market)) else {
+                        continue;
+                    };
+                    (f.block, f.index) = (f.time.max(0) as u64, u64::from(f.side == Side::Sell));
+                    let key = (f.wallet.clone(), f.market.clone());
+                    fills_by_wm.entry(key).or_default().push(f);
+                }
+            }
             let mut computed: HashMap<String, TargetWalletAcc> = HashMap::new();
             for ((wallet, market), mut fills) in fills_by_wm {
                 let Some(&winner) = winners.get(&market) else {
@@ -4606,7 +4639,7 @@ pub fn quality_report_cached(
             if let Some(slot) = raw_cache {
                 *slot = Some(RawTargetPnlCache {
                     winners_count: winners.len(),
-                    raw_chain_max_ms,
+                    raw_fills_max_ms,
                     target_wallets: computed.clone(),
                 });
             }
@@ -5068,7 +5101,7 @@ pub fn wallet_behavior_baselines(
 ) -> Result<Vec<Value>> {
     let cfg = &crate::risk::Risk::config(c, cfg)?;
     let names = Names::new(&Graph::load(c, w)?);
-    let followed = crate::follow::list(c, cfg, w)?;
+    let followed = crate::follow::copied(c, cfg, w)?;
     let from_7d = t.saturating_sub(7 * 86_400_000);
     let from_30d = t.saturating_sub(30 * 86_400_000);
     // Use indexed `observed_ms` range (`decision_time` index) with a small 60s slack so SQLite

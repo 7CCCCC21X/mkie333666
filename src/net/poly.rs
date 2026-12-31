@@ -11,9 +11,10 @@
 //! A sale is followed by the share of the holding that it was. What was bought while nobody
 //! listened would be missing from that holding. So a new connection first reads the blocks of
 //! the last two minutes, and if that does not reach back to where our knowledge ends, what it
-//! tells waits until the service has been read once more. Only a round that Predict opens
-//! later on needs no such reading: it has been watched from the beginning. The bets go on
-//! that way even if the service cannot be read at all.
+//! tells waits until the service has been read once more. For a round that Predict opens
+//! later on it is enough that the service has been asked. Should that be in vain, the bets
+//! there go on all the same, and only one made hours ahead can be missing: Polymarket lists
+//! its rounds a day before they begin, Predict five minutes.
 //!
 //! The chain knows a side of a market by a number only. Those of the rounds around now are
 //! looked up ahead of time, at the service that lists the markets.
@@ -60,9 +61,11 @@ pub const TRADES: &str = "Poly 成交";
 pub const FEED: &str = "Poly 推送";
 pub const CASH: &str = "Poly 余额";
 
-/// How far back the first reading of an account goes: over the round that runs, and what was
-/// bought for it before it began.
-const BACK_MS: i64 = 30 * 60_000;
+/// How far back a reading of an account goes at most, and the first one always: over the
+/// round that runs, and all that can have been bought for it before it began. The rounds are
+/// listed a day ahead. The newest trades come first, so that of a very long list only the
+/// oldest are left out.
+const BACK_MS: i64 = 25 * 3_600_000;
 /// Every further one begins this long before the one before it. The service can have a trade
 /// some time after it was made.
 const OVERLAP_MS: i64 = 120_000;
@@ -149,11 +152,13 @@ struct Order {
     /// The most that one reading of the service has had of it.
     read: Total,
     /// What the lines have told of it, and the hashes of the orders. All of them tell of the
-    /// same ones.
+    /// same ones. The service does not have the hashes.
     told: Total,
     pieces: BTreeSet<String>,
     /// When the last new piece came.
     came: i64,
+    /// When its block was made, as the lines know it.
+    made: Option<i64>,
     /// Shares of it that the ledger has.
     given: Amount,
     /// The lines are known to have left it out.
@@ -167,6 +172,7 @@ impl Order {
             told: Total::default(),
             pieces: BTreeSet::new(),
             came,
+            made: None,
             given: ZERO,
             missed: false,
         }
@@ -178,6 +184,12 @@ impl Order {
         } else {
             self.read
         }
+    }
+    /// The hash of the order of the account's that it is a part of. Empty when that is not
+    /// known, or when there are several.
+    fn hash(&self) -> String {
+        let one = self.pieces.first().filter(|_| self.pieces.len() == 1);
+        one.cloned().unwrap_or_default()
     }
 }
 
@@ -195,6 +207,8 @@ struct Journal {
     /// Up to when all that it did was known without what such a line has told since: when the
     /// newest reading was begun, or a line went away.
     whole: Option<Instant>,
+    /// When the newest reading that has come to an end was begun, with an answer or without.
+    tried: Option<Instant>,
     /// When the newest reading that came in was begun, and the newest that went back far.
     read_at: Option<i64>,
     deep_at: i64,
@@ -218,6 +232,7 @@ impl Journal {
             orders: BTreeMap::new(),
             covered: None,
             whole: None,
+            tried: None,
             read_at: None,
             deep_at: 0,
             due: at,
@@ -243,10 +258,17 @@ impl Journal {
     }
     /// Whether nothing is missing between what was known before and what a line tells.
     fn level(&self, past: Duration) -> bool {
-        let Some(whole) = self.whole else {
-            return false;
-        };
-        self.covered.is_none_or(|(at, _)| whole + past >= at)
+        self.reaches(self.whole, past)
+    }
+    /// Whether what a line tells begins no later than `at`.
+    fn reaches(&self, at: Option<Instant>, past: Duration) -> bool {
+        at.is_some_and(|at| self.covered.is_none_or(|(since, _)| at + past >= since))
+    }
+    /// Since when a line has told of it, once the service has been asked for what was before
+    /// that, be it in vain.
+    fn watched(&self, past: Duration) -> Option<i64> {
+        let since = self.covered.map(|(_, since)| since);
+        since.filter(|_| self.reaches(self.tried, past))
     }
     /// Notes what a trade says besides itself.
     fn meet(&mut self, trade: &Trade) {
@@ -293,6 +315,10 @@ struct Item {
     trade: Trade,
     total: Total,
     came: i64,
+    /// When its block was made, to half a second.
+    made: i64,
+    /// The hash of the order that it is a part of, if that is known.
+    order: String,
     market: Market,
     /// Why it is only taken in: it was made before anybody could have copied it.
     before: Option<&'static str>,
@@ -500,6 +526,7 @@ impl Desk {
             return None;
         }
         self.mute = false;
+        order.made = order.made.max(Some(piece.made));
         order.trade.time = order.trade.time.min(trade.time);
         // It took an offer if it did so with any of its orders. The service sees it that way.
         order.trade.taker = trade.taker.max(order.trade.taker);
@@ -516,6 +543,9 @@ impl Desk {
     /// Takes in what a reading has come to. `came` is when it did.
     fn take(&mut self, reading: Reading, came: i64) -> Result<()> {
         let at = Instant::now();
+        if let Some(journal) = self.accounts.get_mut(&reading.account) {
+            journal.tried = journal.tried.max(Some(reading.began));
+        }
         let trades = match reading.trades {
             Ok(trades) => {
                 self.failures = 0;
@@ -573,7 +603,7 @@ impl Desk {
                 .entry(key)
                 .or_insert_with(|| Order::new(&first, came));
             order.trade.time = order.trade.time.min(first.time);
-            order.trade.taker = order.trade.taker.or(first.taker);
+            order.trade.taker = order.trade.taker.max(first.taker);
             if total.qty > order.read.qty {
                 if total.qty > order.told.qty {
                     order.came = came;
@@ -644,12 +674,13 @@ impl Desk {
         let mut items = vec![];
         for (account, journal) in &self.accounts {
             let level = journal.level(self.pace.past);
+            let watched = journal.watched(self.pace.past);
             for (start, orders) in &journal.orders {
                 let Some(market) = self.rounds.get(start) else {
                     continue;
                 };
                 let opens = start - self.length;
-                let level = level || journal.covered.is_some_and(|(_, since)| since <= opens);
+                let level = level || watched.is_some_and(|since| since <= opens);
                 for (key, order) in orders {
                     let total = order.known(level);
                     if total.qty <= order.given {
@@ -657,9 +688,13 @@ impl Desk {
                     }
                     let trade = order.trade.clone();
                     let limit = cfg.expiry_for(&poly::id(account), trade.side);
+                    // Nobody could have copied a buy from before Predict opened the round,
+                    // whether the bot was at work or not.
+                    let early = trade.side == Side::Buy && trade.time < opens;
+                    let late = order.came - trade.time > limit;
                     let before = if trade.time < journal.added {
                         Some("加入 Poly 名单前的下注")
-                    } else if trade.time < journal.since && order.came - trade.time > limit {
+                    } else if trade.time < journal.since && late && !early {
                         Some("机器人启动前的下注")
                     } else {
                         None
@@ -667,9 +702,11 @@ impl Desk {
                     items.push(Item {
                         start: *start,
                         key: key.clone(),
-                        trade,
                         total,
                         came: order.came,
+                        made: order.made.unwrap_or(trade.time),
+                        order: order.hash(),
+                        trade,
                         market: market.clone(),
                         before,
                     });
@@ -1024,14 +1061,14 @@ impl Network {
             let mut trades = self.http.poly_trades(account, *from, false).await?;
             // The service does not say who took the offer, but it can leave out the others.
             // The lines say it of every fill, so that this is only asked without them.
-            let open = |t: &Trade| {
+            let open = |t: &&Trade| {
                 let start = poly::round_start(series, &t.slug);
                 start.is_some_and(|start| start > q.over) && !q.roles.contains(&t.key())
             };
-            if trades.iter().any(open) {
-                let took = self.http.poly_trades(account, *from, true).await?;
+            if let Some(first) = trades.iter().filter(open).map(|t| t.time).min() {
+                let took = self.http.poly_trades(account, first, true).await?;
                 let took = took.iter().map(Trade::key).collect::<BTreeSet<_>>();
-                for t in &mut trades {
+                for t in trades.iter_mut().filter(|t| t.time >= first) {
                     t.taker = Some(took.contains(&t.key()));
                 }
             }
@@ -1095,23 +1132,36 @@ impl Network {
         let engine = self.engine.clone();
         let can_trade = self.http.has_api();
         let fresh = items.iter().any(|i| i.before.is_none());
+        let flushed = now();
         let job = move |c: &Connection| {
             // The user may have taken an account off the list a moment ago.
             let list = poly::accounts(c)?;
+            let mut timing = c.prepare_cached("INSERT OR IGNORE INTO timings VALUES(?,?,?,?)")?;
             for i in &items {
                 let m = &i.market;
                 if !list.contains_key(&i.trade.account) {
                     continue;
                 }
-                let Some(f) = poly::fresh(c, &i.trade, i.total, m)? else {
+                let Some(mut f) = poly::fresh(c, &i.trade, i.total, m)? else {
+                    // A sale that is no news after all: see `poly_new`.
+                    if let (Side::Sell, Some(dir)) = (i.trade.side, i.trade.outcome) {
+                        let (wallet, place) = (poly::id(&i.trade.account), (i.came as u64, 0));
+                        engine.target_sale_void(&m.id, &wallet, dir, place);
+                    }
                     continue;
                 };
+                f.hash.clone_from(&i.order);
                 let t = now();
                 let behind = Behind::now(c, &engine.cfg, &m.id, &f.wallet, can_trade, t)?;
                 let (history, hold) = match i.before {
                     Some(_) => (true, Hold::from(i.before)),
                     None => (behind.any(), behind.hold()),
                 };
+                // Its block needs no check of its own: it counts as looked at when it came. A bet
+                // from before Predict opened the round waited for that, for up to a day.
+                if !history && f.time >= m.trade_open() {
+                    timing.execute(rusqlite::params![&f.id, i.made, i.came, flushed])?;
+                }
                 let seen = Observation {
                     fill: &f,
                     market: m,

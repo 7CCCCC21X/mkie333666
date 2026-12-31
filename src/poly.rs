@@ -25,8 +25,8 @@ use std::collections::BTreeMap;
 mod bets;
 pub(crate) use bets::settle_order;
 pub use bets::{
-    EXCHANGES, FILLED, Piece, SOURCE, Total, Trade, delay, fresh, is_fill, millionths, piece,
-    round_name, round_start, series, tokens, trade,
+    EXCHANGES, FILLED, Piece, SOURCE, Total, Trade, fresh, is_fill, millionths, piece, round_name,
+    round_start, series, tokens, trade,
 };
 
 /// What the id of an account on Polymarket starts with. Its address follows.
@@ -109,6 +109,19 @@ pub fn labels(c: &Connection) -> Result<BTreeMap<String, String>> {
         }
     }
     Ok(all.iter().map(|(a, n)| (id(a), label(a, n))).collect())
+}
+/// The whole name of each account on the list, by address: its note, or what it goes by on
+/// Polymarket. Empty when it has neither.
+pub fn called(c: &Connection) -> Result<BTreeMap<String, String>> {
+    let mut known = names(c)?;
+    let mut name = |a: &str, x: Account| match x.name.trim() {
+        "" => known.remove(a).unwrap_or_default(),
+        note => note.to_owned(),
+    };
+    let list = accounts(c)?.into_iter();
+    Ok(list
+        .map(|(a, x)| (a.clone(), name(&a, x)))
+        .collect::<BTreeMap<_, _>>())
 }
 /// Takes note of the name an account goes by on Polymarket, for as long as the user has
 /// given it none.
@@ -206,6 +219,14 @@ pub fn label(address: &str, name: &str) -> String {
 pub fn shown(wallet: &str) -> String {
     checksum_address(address_of(wallet).unwrap_or(wallet)).unwrap_or_else(|_| wallet.to_owned())
 }
+/// What to send to mean this account and no other: its address, or its id where `taken` says
+/// that the address by itself means a wallet on Predict.
+pub fn typed(wallet: &str, taken: impl Fn(&str) -> bool) -> String {
+    match address_of(wallet) {
+        Some(a) if taken(a) => format!("{PREFIX}{}", shown(wallet)),
+        _ => shown(wallet),
+    }
+}
 /// The public page of the account with this id.
 pub fn profile_url(wallet: &str) -> Result<String> {
     let a = address_of(wallet).context("不是 Poly 账号")?;
@@ -221,6 +242,10 @@ pub fn transaction_url(tx: &str) -> Result<String> {
         "https://polygonscan.com/tx/{}",
         tx.to_ascii_lowercase()
     ))
+}
+/// The rounds the accounts are followed in, as people name them.
+pub fn rounds(cfg: &Config) -> String {
+    format!("BTC {} 分钟场", cfg.seconds / 60)
 }
 /// Names the list as it stands, so that a change checked against it is saved to no other.
 pub fn revision(list: &Accounts) -> Result<String> {
@@ -485,7 +510,7 @@ pub fn change(
     if p.save.is_empty() {
         bail!(Refused("没有需要保存的改动".into()));
     }
-    let before = accounts(c)?;
+    let (before, was) = (accounts(c)?, followed(c)?);
     db::put(c, ACCOUNTS, &p.next)?;
     for i in &p.save {
         let (a, now) = (&i.address, p.next.get(&i.address));
@@ -493,6 +518,14 @@ pub fn change(
             forget(c, a, before.get(a))?;
         }
         save_context(c, a, now)?;
+    }
+    // Whom the bot follows from now on and whom no longer, as with an account on Predict.
+    let is = followed(c)?;
+    if was != is {
+        crate::risk::bump_risk_version(c)?;
+        let begun = is.difference(&was).cloned().collect::<Vec<_>>();
+        let ended = was.difference(&is).cloned().collect::<Vec<_>>();
+        crate::net_pos::on_follow_change(c, cfg, &begun, &ended, time)?;
     }
     let mut audit = json!({"by": "web", "remove": remove, "items": p.save, "count": p.next.len()});
     if let By::Telegram(user) = by {
@@ -513,7 +546,8 @@ pub fn change(
             ""
         };
         text.push_str(&format!(
-            "。它们在 Polymarket 的 BTC 5 分钟场里下注后，满足跟单条件就在 Predict 同一场买同方向{money}"
+            "。它们在 Polymarket 的 {}里下注后，满足跟单条件就在 Predict 同一场买同方向{money}",
+            rounds(cfg)
         ));
     }
     db::emit(
@@ -527,17 +561,18 @@ pub fn change(
 }
 /// What a change of the list means, for the person asked to confirm it. How often the two
 /// sites end a round differently was counted once, see docs/validation.md.
-pub fn terms(live: bool, follow: bool, remove: bool) -> &'static str {
-    match (remove, follow, live) {
-        (true, _, _) => "移除后不再看它的成交，它的单独比例和风控也一起清掉。",
-        (_, false, _) => "只观察的账号不跟单，只提醒首笔下注和余额。",
-        (_, true, true) => {
-            "它们在 Polymarket 的 BTC 5 分钟场下注后，满足跟单条件就用执行钱包的真钱在 Predict 同一场买同方向。两边结算规则不同：实测 864 场里 104 场（12%）结果相反，多在涨跌很小时，对方赢了我们也可能输。"
-        }
-        (_, true, false) => {
-            "它们在 Polymarket 的 BTC 5 分钟场下注后，满足跟单条件就在 Predict 同一场买同方向。两边结算规则不同：实测 864 场里 104 场（12%）结果相反，多在涨跌很小时，对方赢了我们也可能输。"
-        }
+pub fn terms(cfg: &Config, live: bool, follow: bool, remove: bool) -> String {
+    if remove {
+        return "移除后不再看它的成交，它的单独比例和风控也一起清掉。".into();
     }
+    if !follow {
+        return "只观察的账号不跟单，只提醒首笔下注和余额。".into();
+    }
+    let money = if live { "用执行钱包的真钱" } else { "" };
+    format!(
+        "它们在 Polymarket 的 {}下注后，满足跟单条件就{money}在 Predict 同一场买同方向。两边结算规则不同：5 分钟场实测 864 场里 104 场（12%）结果相反，多在涨跌很小时，对方赢了我们也可能输。",
+        rounds(cfg)
+    )
 }
 /// The words the alerts about an account start with, as an account of the graph has them.
 /// `x` is what the list has of it.
@@ -576,7 +611,7 @@ fn forget(c: &Connection, address: &str, was: Option<&Account>) -> Result<()> {
     Ok(())
 }
 /// The list as a chat shows it.
-pub fn text(c: &Connection, time: i64) -> Result<String> {
+pub fn text(c: &Connection, cfg: &Config, time: i64) -> Result<String> {
     let list = accounts(c)?;
     let copied = list.values().filter(|x| x.follow).count();
     let mut s = format!(
@@ -584,9 +619,10 @@ pub fn text(c: &Connection, time: i64) -> Result<String> {
         list.len() - copied
     );
     if list.is_empty() {
-        s.push_str(
-            "\n还没有添加。账号在 Polymarket 的 BTC 5 分钟场里下注后，在 Predict 同一场买同方向",
-        );
+        s.push_str(&format!(
+            "\n还没有添加。账号在 Polymarket 的 {}里下注后，在 Predict 同一场买同方向",
+            rounds(cfg)
+        ));
         return Ok(s);
     }
     let bets = follow::last_bets_at(c, time)?;
@@ -613,24 +649,15 @@ pub fn text(c: &Connection, time: i64) -> Result<String> {
     Ok(s)
 }
 
-/// What the full check says of the accounts, and of how soon their bets are known. None
-/// without any.
+/// What the full check says of the accounts. None without any.
 pub fn check_line(c: &Connection) -> Result<Option<String>> {
     let list = accounts(c)?;
     if list.is_empty() {
         return Ok(None);
     }
     let copied = list.values().filter(|x| x.follow).count();
-    let mut s = format!(
+    Ok(Some(format!(
         "Poly 账号：跟单 {copied} 个，只观察 {} 个",
         list.len() - copied
-    );
-    match delay(c)? {
-        Some((ms, n)) => s.push_str(&format!(
-            "；下注到我们看到，中位数 {:.1} 秒（最近 {n} 笔）",
-            ms.max(0) as f64 / 1000.0
-        )),
-        None => s.push_str("；还没有实时看到它们下注"),
-    }
-    Ok(Some(s))
+    )))
 }

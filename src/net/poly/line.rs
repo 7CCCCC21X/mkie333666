@@ -37,6 +37,31 @@ pub(super) enum News {
     Fill(Piece, i64),
 }
 
+/// The times of the newest blocks by their numbers, as their heads have them.
+#[derive(Default)]
+struct Times(BTreeMap<u64, i64>);
+impl Times {
+    fn learn(&mut self, head: &Value) {
+        let field = |name: &str| hex_height(head[name].as_str()?).ok();
+        if let (Some(number), Some(seconds)) = (field("number"), field("timestamp")) {
+            self.0.insert(number, seconds as i64 * 1000);
+            while self.0.len() > 4 {
+                self.0.pop_first();
+            }
+        }
+    }
+    /// When a block was made that says it was at `time`. There is one every one and a half
+    /// seconds, and they have whole ones: every other one leaves out half a second. It is the
+    /// one that comes one second after the block before it, which came two after its own.
+    fn made(&self, block: u64, time: i64) -> i64 {
+        let at = |back: u64| self.0.get(&block.checked_sub(back)?).copied();
+        match (at(1), at(2)) {
+            (Some(last), Some(older)) if (time - last, last - older) == (1000, 2000) => time + 500,
+            _ => time,
+        }
+    }
+}
+
 /// The accounts a node has been asked to tell of.
 struct Topic {
     accounts: BTreeSet<String>,
@@ -65,10 +90,17 @@ async fn ask(ws: &mut Socket, id: u64, method: &str, params: Value) -> Result<()
 }
 /// A fill from a log. A log that is none at all ends the line: nodes push such a thing when
 /// they drop a subscription.
-fn fill(v: &Value) -> Result<Option<Piece>> {
+fn fill(v: &Value, times: &Times) -> Result<Option<Piece>> {
     let log = serde_json::from_value::<Log>(v.clone());
     let log = log.map_err(|_| anyhow::anyhow!("推送的日志无效"))?;
-    Ok(poly::piece(&log).unwrap_or_else(|e| {
+    let read = || -> Result<Option<Piece>> {
+        let Some(mut piece) = poly::piece(&log)? else {
+            return Ok(None);
+        };
+        piece.made = times.made(log.order()?.0, piece.made);
+        Ok(Some(piece))
+    };
+    Ok(read().unwrap_or_else(|e| {
         eprintln!("Polygon 上有一笔成交无法识别：{e:#}");
         None
     }))
@@ -112,7 +144,7 @@ async fn listen(
         .map_err(|_| anyhow::anyhow!("连接超时"))??;
     ask(&mut ws, 1, "eth_chainId", json!([])).await?;
     ask(&mut ws, 2, "eth_subscribe", json!(["newHeads"])).await?;
-    let (mut heads, mut last) = (String::new(), 2);
+    let (mut heads, mut last, mut times) = (String::new(), 2, Times::default());
     let (mut on, mut next): (Option<Topic>, Option<Topic>) = (None, None);
     let again = wanted.borrow().again;
     let mut heard = Instant::now();
@@ -162,7 +194,8 @@ async fn listen(
                 (_, Some(topic)) if id == topic.id => topic.name = scalar(&message["result"])?,
                 (_, Some(topic)) if id == topic.id + 1 => {
                     let past = message["result"].as_array().context("补读的日志无效")?;
-                    let past = past.iter().map(fill).collect::<Result<Vec<_>>>()?;
+                    let past = past.iter().map(|v| fill(v, &times));
+                    let past = past.collect::<Result<Vec<_>>>()?;
                     tell.send(News::Up(line, topic.accounts.clone())).await?;
                     let past = past.into_iter().flatten().map(|piece| (piece, came));
                     for (piece, came) in past.chain(std::mem::take(&mut topic.held)) {
@@ -182,6 +215,7 @@ async fn listen(
         let result = &message["params"]["result"];
         if name == heads {
             heard = Instant::now();
+            times.learn(result);
             // The first block after the node has agreed: it pushes what comes from here on.
             if let Some(topic) = next.as_mut().filter(|t| !t.name.is_empty() && !t.past) {
                 topic.past = true;
@@ -194,11 +228,12 @@ async fn listen(
                 ask(&mut ws, topic.id + 1, "eth_getLogs", json!([logs])).await?;
             }
         } else if on.as_ref().is_some_and(|t| t.name == name) {
-            if let Some(piece) = fill(result)? {
+            if let Some(piece) = fill(result, &times)? {
                 tell.send(News::Fill(piece, came)).await?;
             }
         } else if let Some(topic) = next.as_mut().filter(|t| t.name == name) {
-            topic.held.extend(fill(result)?.map(|piece| (piece, came)));
+            let piece = fill(result, &times)?;
+            topic.held.extend(piece.map(|piece| (piece, came)));
         }
     }
 }

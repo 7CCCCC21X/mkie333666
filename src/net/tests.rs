@@ -521,10 +521,10 @@ async fn blocks_no_node_serves_any_more_are_left_out_and_the_scan_goes_on() -> R
     // A block that is still served, or one too close to call, is no reason to give up on.
     for height in [1_200, 11_000] {
         tip.store(height, SeqCst);
-        assert_eq!(net.next_block_refused().await, None, "{height}");
+        assert_eq!(net.next_block_refused().await, Some(false), "{height}");
     }
     tip.store(20_003, SeqCst);
-    assert_eq!(net.next_block_refused().await, Some(1_000));
+    assert_eq!(net.next_block_refused().await, Some(true));
     // Not before the nodes have refused for as long as it takes.
     let patient = net.scan_loop(patience(60, 60));
     assert!(timeout(Duration::from_secs(1), patient).await.is_err());
@@ -581,6 +581,107 @@ async fn blocks_no_node_serves_any_more_are_left_out_and_the_scan_goes_on() -> R
     let clients = ReadClients::local(mock.url.clone(), local_ws().await?.1)?;
     let again = Network::new(&path, settings()?.0, w, clients, vec![])?;
     assert_eq!(again.cache.read().await.recorded_since, at(20_000));
+    Ok(())
+}
+/// Blocks are left out only if the nodes no longer serve them. A node that fails once, or
+/// that is asked too often, looked like one that serves the newest block and not the old
+/// one, because the second question waited for the limit to end.
+#[tokio::test]
+async fn an_error_that_passes_does_not_say_that_blocks_are_no_longer_served() -> Result<()> {
+    const FAILS: (u16, Value, &str) = (500, Value::Null, "");
+    let tip = Arc::new(AtomicU64::new(1_003));
+    // What the node answers to requests for logs, in turn. It gives them after that.
+    let turns = Arc::new(Mutex::new(VecDeque::new()));
+    let (next, asked) = (turns.clone(), Arc::new(Mutex::new(vec![])));
+    let blocks = asked.clone();
+    let mock = log_node(tip.clone(), now() - 3_600_000, move |from, to, _| {
+        blocks.lock().unwrap().push((from, to));
+        next.lock().unwrap().pop_front().unwrap_or_else(no_logs)
+    })
+    .await?;
+    let (cfg, w) = settings()?;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("test.sqlite");
+    let clients = ReadClients::local(mock.url.clone(), local_ws().await?.1)?;
+    let net = Network::new(&path, cfg, w.clone(), clients, vec![])?;
+    stopped_at(&net, &db::open(&path)?, &w, 1_000).await?;
+    tip.store(5_003, SeqCst);
+    let old = || logs_refused(-32602);
+    let (one, new) = ((1_001, 1_001), (5_000, 5_000));
+    for (answers, refused, order) in [
+        (vec![], Some(false), vec![one]),
+        (
+            vec![old(), no_logs(), old()],
+            Some(true),
+            vec![one, new, one],
+        ),
+        // The node fails, or refuses, only once.
+        (vec![FAILS], Some(false), vec![one, new, one]),
+        (vec![TOO_OFTEN], Some(false), vec![one, new, one]),
+        // It is asked too often each time it is asked for the old block.
+        (
+            vec![TOO_OFTEN, no_logs(), TOO_OFTEN],
+            None,
+            vec![one, new, one],
+        ),
+        // It serves nothing at all.
+        (vec![old(), old()], None, vec![one, new]),
+    ] {
+        let case = format!("{answers:?}");
+        turns.lock().unwrap().extend(answers);
+        assert_eq!(net.next_block_refused().await, refused, "{case}");
+        let asked = std::mem::take(&mut *asked.lock().unwrap());
+        assert_eq!(asked, order, "{case}");
+        assert!(turns.lock().unwrap().is_empty(), "{case}");
+    }
+    Ok(())
+}
+/// What is asked to find that out waits for its turn, like the scan it is asked for.
+#[tokio::test]
+async fn the_questions_about_old_blocks_go_out_one_after_the_other() -> Result<()> {
+    let came = Arc::new(Mutex::new(vec![]));
+    let (times, limited) = (came.clone(), AtomicBool::new(true));
+    let (tip, base) = (AtomicU64::new(5_003), now() - 3_600_000);
+    let mock = Mock::start_with_headers(move |_, v| {
+        // Before it gives logs, it is asked for the last block of them at once.
+        if v["method"] != "eth_getBlockByNumber" {
+            times.lock().unwrap().push(std::time::Instant::now());
+        }
+        if limited.swap(false, SeqCst) {
+            return TOO_OFTEN;
+        }
+        if v["method"] == "eth_getLogs" {
+            return match asked_range(v) {
+                (1_001, _) => logs_refused(-32602),
+                _ => no_logs(),
+            };
+        }
+        let (code, body) = plain_read(&tip, base, v);
+        (code, body, "")
+    })
+    .await?;
+    let (cfg, w) = settings()?;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("test.sqlite");
+    let clients = ReadClients::local(mock.url.clone(), local_ws().await?.1)?;
+    let net = Network::new(&path, cfg, w.clone(), clients, vec![])?;
+    let head = Head {
+        height: 1_000,
+        hash: keccak("1000"),
+        time: base,
+    };
+    db::put(&db::open(&path)?, "head", &head)?;
+    assert!(net.later.tip().await.is_err());
+    assert_eq!(net.later.tip().await?, 5_003);
+    assert_eq!(net.next_block_refused().await, Some(true));
+    let came = came.lock().unwrap();
+    // The one refused and the one that waited for that, then the newest block, and logs three
+    // times.
+    assert_eq!(came.len(), 6);
+    for pair in came[1..].windows(2) {
+        let apart = pair[1].duration_since(pair[0]);
+        assert!(apart >= Duration::from_millis(150), "{apart:?}");
+    }
     Ok(())
 }
 /// Runs the scan until it has either stopped everything over a reorganisation or read on
@@ -713,6 +814,8 @@ enum Meanwhile {
     Silent,
     /// The node shows another block in the checkpoint's place.
     Replaced,
+    /// The node gives the logs of the next block, and the round fails over something else.
+    Given,
     /// The node serves every block, and the round goes through.
     Served,
 }
@@ -723,12 +826,13 @@ async fn left_out_the_second_time(between: Meanwhile) -> Result<bool> {
     let tip = Arc::new(AtomicU64::new(1_003));
     let (height, base) = (tip.clone(), now() - 20_003 * 450);
     // 1 and 3: logs older than the newest 10,000 blocks are refused. The round ends when the
-    // scan has seen that those of the newest block are not. 2, the round between: it ends
-    // with the second question for the newest block, which is the first of the round after
-    // it, or the scan's own when it looks at what was refused. 4, as 0: every block is
-    // served.
+    // scan has seen that those of the newest block are not, and has asked for the old ones
+    // once more. 2, the round between: it ends with the second question for the newest
+    // block, which is the first of the round after it, or the scan's own when it looks at
+    // what was refused. When it is given that, it ends there. 4, as 0: every block is served.
     let step = Arc::new(AtomicU64::new(0));
     let (script, asked) = (step.clone(), AtomicU64::new(0));
+    let newest = AtomicBool::new(false);
     let mock = Mock::start(move |_, v| {
         let p = &v["params"];
         let tip = height.load(SeqCst);
@@ -737,7 +841,8 @@ async fn left_out_the_second_time(between: Meanwhile) -> Result<bool> {
         let error = |why: &str| (200, json!({"jsonrpc":"2.0","id":1,"error":{"message":why}}));
         match v["method"].as_str().unwrap() {
             "eth_blockNumber" => {
-                if at == 2 && asked.fetch_add(1, SeqCst) == 1 {
+                let given = between == Meanwhile::Given;
+                if at == 2 && !given && asked.fetch_add(1, SeqCst) == 1 {
                     script.store(3, SeqCst);
                 }
                 if at == 2 && between == Meanwhile::Silent {
@@ -756,9 +861,20 @@ async fn left_out_the_second_time(between: Meanwhile) -> Result<bool> {
             "eth_call" => rpc(json!(format!("0x{:064x}", amount("5000").0))),
             "eth_getLogs" if [1, 3].contains(&at) => {
                 if number(&p[0]["fromBlock"]) + 10_000 < tip {
+                    if newest.swap(false, SeqCst) {
+                        script.store(at + 1, SeqCst);
+                    }
                     return error("archive");
                 }
-                script.store(at + 1, SeqCst);
+                newest.store(true, SeqCst);
+                rpc(json!([]))
+            }
+            "eth_getLogs" if at == 2 && between == Meanwhile::Given => {
+                // A round asks for several blocks.
+                if p[0]["fromBlock"] != p[0]["toBlock"] {
+                    return error("busy");
+                }
+                script.store(3, SeqCst);
                 rpc(json!([]))
             }
             "eth_getLogs" => rpc(json!([])),
@@ -797,16 +913,18 @@ async fn left_out_the_second_time(between: Meanwhile) -> Result<bool> {
 /// The same for blocks the nodes no longer serve. A round in which the node cannot be asked,
 /// or shows another block in the checkpoint's place, does not start the wait over, and the
 /// scan leaves the refused blocks out as it says it does. A round that goes through has read
-/// the blocks after the checkpoint: whatever is refused after it is waited for from the
-/// start.
+/// the blocks after the checkpoint, and a node that gives the logs of the next one serves
+/// them: whatever is refused after that is waited for from the start.
 #[tokio::test]
-async fn the_wait_for_refused_blocks_starts_over_only_when_a_round_goes_through() -> Result<()> {
-    let (silent, replaced, served) = tokio::try_join!(
+async fn the_wait_for_refused_blocks_starts_over_only_when_they_are_served() -> Result<()> {
+    let (silent, replaced, given, served) = tokio::try_join!(
         left_out_the_second_time(Meanwhile::Silent),
         left_out_the_second_time(Meanwhile::Replaced),
+        left_out_the_second_time(Meanwhile::Given),
         left_out_the_second_time(Meanwhile::Served),
     )?;
-    assert_eq!((silent, replaced, served), (true, true, false));
+    assert_eq!((silent, replaced), (true, true));
+    assert_eq!((given, served), (false, false));
     Ok(())
 }
 /// A node at block `tip` without any logs. From block `fork` on, unless that is 0, its blocks
@@ -1673,33 +1791,41 @@ async fn a_round_does_not_wait_out_a_long_rate_limit() -> Result<()> {
     Ok(())
 }
 
-/// A node says that it is asked too often with the HTTP status or with the same number as
-/// the code of an RPC error. The other code for a limit is also what a node says of an
-/// answer that would be too large, so that one must not keep a round from asking for less.
+/// A node says that it is asked too often with the HTTP status, with the same number as the
+/// code of an RPC error, or in words. The other code for a limit is also what a node says of
+/// an answer that would be too large, so that one must not keep a round from asking for less.
 #[tokio::test]
 async fn only_a_clear_word_counts_as_being_asked_too_often() -> Result<()> {
-    let kind = Arc::new(AtomicU64::new(0));
-    let k = kind.clone();
-    let mock = Mock::start(move |_, _| {
-        let error = |code: i64| {
-            let e = json!({"code":code,"message":"no"});
-            (200, json!({"jsonrpc":"2.0","id":1,"error":e}))
-        };
-        match k.load(SeqCst) {
-            0 => (429, json!({})),
-            1 => error(429),
-            2 => error(-32005),
-            3 => error(-32602),
-            _ => (500, json!({})),
-        }
-    })
-    .await?;
-    for (k, told) in [(0, 1), (1, 1), (2, 0), (3, 0), (4, 0)] {
+    let answer = Arc::new(Mutex::new((200, json!({}))));
+    let a = answer.clone();
+    let mock = Mock::start(move |_, _| a.lock().unwrap().clone()).await?;
+    let error = |code: i64, message: &str| {
+        let e = json!({"code":code,"message":message});
+        (200, json!({"jsonrpc":"2.0","id":1,"error":e}))
+    };
+    for (says, told) in [
+        ((429, json!({})), 1),
+        ((500, json!({})), 0),
+        (error(429, "no"), 1),
+        (error(-32602, "no"), 0),
+        (error(-32005, "limit exceeded"), 0),
+        (error(-32005, "query returned more than 10000 results"), 0),
+        (
+            error(-32005, "requested too many blocks, maximum is 500"),
+            0,
+        ),
+        (
+            error(-32005, "daily count exceeded, Request Rate Limited"),
+            1,
+        ),
+        (error(-32007, "50/second request limit reached"), 1),
+        (error(15, "Too many request, try again later"), 1),
+    ] {
         // A client of its own each time, so that none waits for a pause of the last one.
         let http = ReadClients::local(mock.url.clone(), local_ws().await?.1)?;
-        kind.store(k, SeqCst);
+        *answer.lock().unwrap() = says.clone();
         assert!(http.rpc("eth_blockNumber", json!([])).await.is_err());
-        assert_eq!(http.limits_told(), told, "{k}");
+        assert_eq!(http.limits_told(), told, "{says:?}");
     }
     Ok(())
 }
@@ -1993,6 +2119,28 @@ async fn a_record_that_is_behind_is_alerted_with_what_it_means() -> Result<()> {
     assert_eq!((health()?, why()?), (Some(true), None));
     assert_eq!(overdue_outages(&f.c, grace, t + 120_000 + grace)?, 1);
     assert_eq!(source_alerts(&f.c)?[1], "链上记录 已恢复，中断 59 秒");
+    // A stop that comes while the record is behind keeps it there. What is shown says that,
+    // and no longer how far behind it was when the stop came.
+    let mut look = async |at: i64| f.net.record_once(&mut watch, &mut behind, t + at).await;
+    look(240_000).await?;
+    assert_eq!(health()?, Some(false));
+    db::put(&f.c, "reorg", &true)?;
+    look(270_000).await?;
+    let stopped = "停在区块 1300，链重组停机期间不会前进";
+    assert_eq!((health()?, why()?.as_deref()), (Some(false), Some(stopped)));
+    // Once it is lifted, the record is not said to stand still for the time of the stop: how
+    // it gets on is looked at anew.
+    look(900_000).await?;
+    db::put(&f.c, "reorg", &false)?;
+    look(901_000).await?;
+    let told = why()?.unwrap_or_default();
+    assert!(
+        told.starts_with("落后 ") && !told.contains("没有在前进"),
+        "{told}"
+    );
+    look(935_000).await?;
+    let told = why()?.unwrap_or_default();
+    assert!(told.ends_with("没有在前进"), "{told}");
     Ok(())
 }
 
@@ -5100,10 +5248,10 @@ async fn several_rpc_nodes_hand_over_lagging_failing_and_rate_limited_requests()
     )?;
     let take = |i: usize| std::mem::take(&mut *asked[i].lock().unwrap());
     let logs = json!([{"fromBlock":"0x70","toBlock":"0x7d"}]);
-    // The first node lags: its error hands the request to the second, which then leads.
-    // The second gives logs only once it has shown it has the last block of the range.
+    // The first node lags: it does not have the last block of the range, and hands the
+    // request to the second, which then leads.
     assert_eq!(http.rpc("eth_getLogs", logs.clone()).await?, json!([]));
-    assert_eq!(take(0), ["eth_chainId", "eth_getLogs"]);
+    assert_eq!(take(0), ["eth_chainId", "eth_getBlockByNumber"]);
     assert_eq!(
         take(1),
         ["eth_chainId", "eth_getBlockByNumber", "eth_getLogs"]
@@ -5271,6 +5419,121 @@ async fn what_can_wait_goes_apart_once_no_node_takes_a_request() -> Result<()> {
     // None of them was sent, as both nodes were known to be limited. They count all the same,
     // or the gap would have become shorter by now.
     assert_eq!(later.gap(), Duration::from_millis(200));
+    // But they are no reason for a longer one, however long it goes on: the nodes have said
+    // nothing new.
+    sleep(Duration::from_millis(2_000)).await;
+    for _ in 0..3 {
+        assert!(later.rpc("eth_blockNumber", json!([])).await.is_err());
+        assert_eq!(later.gap(), Duration::from_millis(200));
+    }
+    Ok(())
+}
+
+/// Several requests can wait for the same limit to end. They used to go out all at once then,
+/// which is what brings the next limit.
+#[tokio::test]
+async fn those_that_waited_for_the_same_limit_go_out_one_after_the_other() -> Result<()> {
+    let came = Arc::new(Mutex::new(vec![]));
+    // Until when the node refuses what it is asked, and says so.
+    let (times, limited) = (came.clone(), Arc::new(AtomicBool::new(true)));
+    let on = limited.clone();
+    let mock = Mock::start_with_headers(move |_, _| {
+        times.lock().unwrap().push(std::time::Instant::now());
+        if on.swap(false, SeqCst) {
+            return TOO_OFTEN;
+        }
+        let (code, body) = rpc(json!("0x80"));
+        (code, body, "")
+    })
+    .await?;
+    let http = ReadClients::local(mock.url.clone(), local_ws().await?.1)?;
+    let (check, later) = (
+        http.queued(queue::Place::First),
+        http.queued(queue::Place::After),
+    );
+    let ask = |of: &ReadClients| {
+        let of = of.clone();
+        async move { of.rpc("eth_blockNumber", json!([])).await }
+    };
+    assert!(ask(&later).await.is_err());
+    let started = std::time::Instant::now();
+    let all = tokio::join!(ask(&later), ask(&later), ask(&later), ask(&check));
+    for one in [all.0, all.1, all.2, all.3] {
+        assert_eq!(one?, "0x80");
+    }
+    assert!(started.elapsed() < Duration::from_secs(4));
+    let came = came.lock().unwrap();
+    assert_eq!(came.len(), 5);
+    for pair in came[1..].windows(2) {
+        let apart = pair[1].duration_since(pair[0]);
+        assert!(apart >= Duration::from_millis(150), "{apart:?}");
+    }
+    Ok(())
+}
+
+/// A limit that is told to one that has waited for the limit before widens the gap as well,
+/// also if nobody asks again before it has ended.
+#[tokio::test]
+async fn a_limit_right_after_another_widens_the_gap_too() -> Result<()> {
+    let came = Arc::new(Mutex::new(vec![]));
+    let times = came.clone();
+    let mock = Mock::start_with_headers(move |_, _| {
+        let mut times = times.lock().unwrap();
+        times.push(std::time::Instant::now());
+        if times.len() <= 2 {
+            return TOO_OFTEN;
+        }
+        let (code, body) = rpc(json!("0x80"));
+        (code, body, "")
+    })
+    .await?;
+    let http = ReadClients::local(mock.url.clone(), local_ws().await?.1)?;
+    let later = http.queued(queue::Place::After);
+    let ask = || later.rpc("eth_blockNumber", json!([]));
+    assert!(ask().await.is_err());
+    // This one waits for the first limit to end, and gets the second.
+    assert!(ask().await.is_err());
+    // The gap has just grown for the first, and does not grow twice at once.
+    sleep(Duration::from_millis(2_100)).await;
+    let (one, other) = tokio::join!(ask(), ask());
+    assert_eq!((one?, other?), (json!("0x80"), json!("0x80")));
+    let came = came.lock().unwrap();
+    assert_eq!(came.len(), 4);
+    let apart = came[3].duration_since(came[2]);
+    assert!(apart >= Duration::from_millis(250), "{apart:?}");
+    Ok(())
+}
+
+/// Who reads logs has read the last block of them before. Another node can take the lead in
+/// between. One that is behind gives the logs that it has, and leaves out the rest without a
+/// word: a fill would be missing from the record, or from the result of an order.
+#[tokio::test]
+async fn a_node_that_took_the_lead_shows_the_last_block_before_it_gives_logs() -> Result<()> {
+    let (http, (modes, asked, _mocks)) = two_nodes(0, 8).await?;
+    let take = |i: usize| std::mem::take(&mut *asked[i].lock().unwrap());
+    let logs = |to: &str| json!([{"fromBlock":"0x70","toBlock":to}]);
+    let header = json!(["0x7f", false]);
+    assert!(http.rpc("eth_getBlockByNumber", header).await.is_ok());
+    // The leader has shown it, and is asked for nothing twice.
+    assert_eq!(http.rpc("eth_getLogs", logs("0x7f")).await?, json!([]));
+    assert_eq!(
+        take(0),
+        ["eth_chainId", "eth_getBlockByNumber", "eth_getLogs"]
+    );
+    http.prefer(1, "test");
+    assert_eq!(http.rpc("eth_getLogs", logs("0x7f")).await?, json!([]));
+    assert_eq!(take(1), ["eth_chainId", "eth_getBlockByNumber"]);
+    assert_eq!(take(0), ["eth_getBlockByNumber", "eth_getLogs"]);
+    assert_eq!(http.leader(), 0);
+    // What it has shown does not count for a block after that.
+    assert_eq!(http.rpc("eth_getLogs", logs("0x80")).await?, json!([]));
+    assert_eq!(take(0), ["eth_getBlockByNumber", "eth_getLogs"]);
+    // Nor does it for one that has the lead and has fallen behind what others have shown.
+    modes[0].store(8, SeqCst);
+    modes[1].store(0, SeqCst);
+    assert_eq!(http.rpc("eth_getLogs", logs("0x80")).await?, json!([]));
+    assert_eq!(take(0), ["eth_getBlockByNumber"]);
+    assert_eq!(take(1), ["eth_getBlockByNumber", "eth_getLogs"]);
     Ok(())
 }
 

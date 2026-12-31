@@ -430,9 +430,11 @@ pub fn may_end_by_itself(db: &Connection) -> Result<bool> {
         // An order the venue took out of its book had rested there. That waits for a
         // person, and so does one whose removal a version answered that did not keep how.
         let shown = crate::orders::shown_open_key(&hash);
-        if get::<Value>(db, &shown)?
-            .is_some_and(|sent| sent["cancel_requested"] != true || sent["not_held"] == true)
-        {
+        if get::<Value>(db, &shown)?.is_some_and(|sent| {
+            sent["cancel_requested"] != true
+                || sent["not_held"] == true
+                || sent["removal_unclear"] == true
+        }) {
             ending.push(pause_alert(db, &shown)?);
         }
     }
@@ -593,7 +595,7 @@ pub fn metrics(db: &Connection, synthetic: bool) -> Result<Value> {
     let mut confirm = vec![];
     let mut counts = std::collections::BTreeMap::<String, u64>::new();
     // How late a fill is seen tells how the chain feed does. Bets on Polymarket come by
-    // another way, `poly::delay` has them.
+    // another way, `report::latency` has them.
     let mut q=db.prepare("SELECT source_ms,observed_ms,history OR (id>'poly:' AND id<'poly;'),decision_us,submit_us,fill_us,reason FROM decisions ORDER BY rowid DESC LIMIT 10000")?;
     let mut rows = q.query([])?;
     while let Some(r) = rows.next()? {
@@ -817,6 +819,10 @@ pub fn prune(c: &mut Connection, now_ms: i64) -> Result<PruneStats> {
     let book_evidence = Walk::next(c, "book_ev:", "prune_book_ev_cursor", |_, v| {
         Ok(before(v, "updated_ms"))
     })?;
+    // What was sold of a side of a round on Polymarket, by when the last of it was.
+    let poly_sales = Walk::next(c, "poly_sold:", "prune_poly_sold_cursor", |_, v| {
+        Ok(before(v, "at"))
+    })?;
     let stats = write(c, |tx| {
         let mut protected = std::collections::BTreeSet::<String>::new();
         // Never prune snapshots for markets with unresolved orders.
@@ -917,7 +923,13 @@ pub fn prune(c: &mut Connection, now_ms: i64) -> Result<PruneStats> {
             }
         }
         let mut del_kv = tx.prepare_cached("DELETE FROM kv WHERE key=?1")?;
-        for walk in [&diags, &closed_tracks, &old_tracks, &book_evidence] {
+        for walk in [
+            &diags,
+            &closed_tracks,
+            &old_tracks,
+            &book_evidence,
+            &poly_sales,
+        ] {
             for (key, _) in &walk.found {
                 // Kept as long as the snapshots of its market are.
                 let market = key.strip_prefix("book_ev:");
@@ -2014,12 +2026,11 @@ mod tests {
         let empty = json!({"cancel_requested": true, "not_held": false});
         put(&c, &shown, &empty)?;
         assert!(!may_end_by_itself(&c)?);
-        put(
-            &c,
-            &shown,
-            &json!({"cancel_requested": true, "not_held": true}),
-        )?;
-        assert!(may_end_by_itself(&c)?);
+        // Or where nobody knows, but it may still turn out to have filled.
+        for how in ["not_held", "removal_unclear"] {
+            put(&c, &shown, &json!({"cancel_requested": true, how: true}))?;
+            assert!(may_end_by_itself(&c)?, "{how}");
+        }
         // Without a result as well, it has two pauses, and both can end by themselves.
         c.execute("UPDATE intents SET status='UNKNOWN' WHERE hash='0xa'", [])?;
         pause(&c, "unsettled:0xa", "订单结果不明")?;
@@ -2300,6 +2311,13 @@ mod tests {
         raw(&c, "unmapped", "u-fresh", fresh, &json!({}))?;
         raw(&c, "chain", "c-old", old, &json!({}))?;
         raw(&c, "rest", "r-old", old, &json!({}))?;
+        // What was sold on Polymarket, by the last sale.
+        for (key, at) in [
+            ("poly_sold:1:poly-a:U", old),
+            ("poly_sold:2:poly-a:U", fresh),
+        ] {
+            put(&c, key, &json!({"at": at, "over": []}))?;
+        }
         let stats = prune(&mut c, now_ms)?;
         assert_eq!(
             stats,
@@ -2316,6 +2334,9 @@ mod tests {
         assert_eq!(books_left, 3);
         assert_eq!(frames_left, 3);
         assert_eq!(raw_left, 3);
+        let sales = "SELECT group_concat(key) FROM kv WHERE key LIKE 'poly_sold:%'";
+        let sales: String = c.query_row(sales, [], |r| r.get(0))?;
+        assert_eq!(sales, "poly_sold:2:poly-a:U");
         Ok(())
     }
 

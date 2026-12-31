@@ -127,6 +127,9 @@ pub struct Piece {
     pub token: String,
     /// The trade it is, but for the market and the side of it, which the token has to tell.
     pub trade: Trade,
+    /// When its block was made. The block itself has whole seconds, whoever knows it better
+    /// puts that here.
+    pub made: i64,
 }
 /// An amount in millionths, as shares and dollars are counted there.
 pub fn millionths(n: Amount) -> Result<Amount> {
@@ -160,6 +163,7 @@ pub fn piece(log: &Log) -> Result<Option<Piece>> {
         Side::Sell => (given, got),
     };
     ensure!(cash > ZERO && cash < qty, "成交的数量或金额无效");
+    let time = log.time()?;
     Ok(Some(Piece {
         order: log.topics[1].to_ascii_lowercase(),
         token: U256::from_str_radix(word(1), 16)?.to_string(),
@@ -173,9 +177,10 @@ pub fn piece(log: &Log) -> Result<Option<Piece>> {
             cash,
             // The order that takes the offers of others is logged against the exchange itself.
             taker: Some(log.taker_leg()),
-            time: log.time()?,
+            time,
             name: String::new(),
         },
+        made: time,
     }))
 }
 /// The tokens of the two sides of a round, with its start, from what Polymarket says of the
@@ -354,19 +359,4 @@ pub(crate) fn settle_order(c: &Connection, f: &mut Fill, before: Amount) -> Resu
 /// are orders that the bot makes up for shares it is short of.
 pub fn is_fill(id: &str) -> bool {
     id.starts_with(crate::protocol::FILL_ID) || id.starts_with(FILL_ID)
-}
-
-/// How long it takes from a bet there until the bot knows of it: the middle one of the latest,
-/// and how many those are.
-pub fn delay(c: &Connection) -> Result<Option<(i64, usize)>> {
-    let mut q = c.prepare_cached(
-        "SELECT observed_ms-source_ms FROM (
-             SELECT id,source_ms,observed_ms,history FROM decisions ORDER BY rowid DESC LIMIT 5000
-         ) WHERE history=0 AND id>'poly:' AND id<'poly;' LIMIT 200",
-    )?;
-    let mut all = q
-        .query_map([], |r| r.get::<_, i64>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    all.sort_unstable();
-    Ok(all.get(all.len() / 2).map(|ms| (*ms, all.len())))
 }

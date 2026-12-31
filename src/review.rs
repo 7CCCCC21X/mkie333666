@@ -443,6 +443,19 @@ fn delay(
     Ok(Some((done - block as f64).round() as i64))
 }
 
+/// The middle one of the times from block to order: of the rounds that followed accounts on
+/// Predict, and of those that followed accounts on Polymarket.
+fn delays<'a>(rounds: impl Iterator<Item = &'a Round>) -> [Option<i64>; 2] {
+    let mut all = [vec![], vec![]];
+    for x in rounds {
+        all[usize::from(crate::poly::is(&x.leader))].extend(x.delay_ms);
+    }
+    all.map(|mut v| {
+        v.sort_unstable();
+        v.get(v.len() / 2).copied()
+    })
+}
+
 /// One round in a few lines: whom it followed, at what price and how fast, and what it made.
 pub fn text(x: &Round, name: &str) -> String {
     let mut s = format!("市场 {}（{}）", x.market, x.window());
@@ -1991,11 +2004,15 @@ pub fn page_for(c: &Connection, cfg: &Config, w: &Watchlist, arg: &str, t: i64) 
         s.push_str(&bought);
     } else {
         write!(s, "{}，共花 {} U", tally.line(), short(tally.cost)).ok();
-        let mut delays = of(day).filter_map(|x| x.delay_ms).collect::<Vec<_>>();
-        if !delays.is_empty() {
-            delays.sort_unstable();
-            write!(s, "\n出块到下单，中位数 {} 毫秒", delays[delays.len() / 2]).ok();
+        match delays(of(day)) {
+            [Some(ours), Some(poly)] => write!(
+                s,
+                "\n出块到下单，中位数：Predict 账号 {ours} 毫秒，Poly 账号 {poly} 毫秒"
+            ),
+            [Some(ms), None] | [None, Some(ms)] => write!(s, "\n出块到下单，中位数 {ms} 毫秒"),
+            [None, None] => Ok(()),
         }
+        .ok();
         s.push_str("\n\n按跟单对象：");
         for (a, x) in by_leader(of(day)) {
             write!(s, "\n{}：{}", names.of(&a), x.line()).ok();
@@ -2178,6 +2195,19 @@ fn find_wallets(g: &Graph, names: &Names, all: &[Round], query: &str) -> Vec<Str
     if !exact.is_empty() { exact } else { partial }
 }
 
+/// Asks which of the accounts a query found was meant, with what to send for each.
+fn choices(g: &Graph, names: &Names, all: &[Round], found: &[String]) -> String {
+    let taken = |a: &str| g.accounts.contains_key(a) || all.iter().any(|x| x.leader == a);
+    let mut s = format!(
+        "匹配到 {} 个钱包，请输入更精确的用户名或地址：\n",
+        found.len()
+    );
+    for a in found.iter().take(8) {
+        writeln!(s, "{} {}", names.of(a), crate::poly::typed(a, taken)).ok();
+    }
+    s.trim_end().to_owned()
+}
+
 /// Parses an optional Telegram pagination token (`2`, `p2`, `第2页`).
 fn parse_page_token(tok: &str) -> Option<usize> {
     let t = tok.trim();
@@ -2311,15 +2341,7 @@ pub fn missed_page(
         if matches.len() == 1 {
             only_wallet = Some(matches[0].clone());
         } else if matches.len() > 1 {
-            let mut s = format!(
-                "匹配到 {} 个钱包，请输入更精确的用户名或地址：\n",
-                matches.len()
-            );
-            for a in matches.iter().take(8) {
-                let shown = crate::poly::address_of(a).unwrap_or(a);
-                writeln!(s, "{} {shown}", names.of(a)).ok();
-            }
-            return Ok(s.trim_end().to_owned());
+            return Ok(choices(&g, &names, &all, &matches));
         } else if let Some(kw) = rest
             .strip_prefix("原因:")
             .or_else(|| rest.strip_prefix("原因："))
@@ -2470,14 +2492,15 @@ pub fn missed_page(
     );
 
     if let Some(a) = filter {
+        let address = crate::poly::address_of(a);
         let role = if followed.contains(a) {
             "跟单中"
-        } else if g.accounts.contains_key(a) {
+        } else if g.accounts.contains_key(a) || address.is_some_and(|x| g.poly.contains_key(x)) {
             "仅观察（不在跟单名单）"
         } else {
             "历史账号（不在跟单名单）"
         };
-        write!(s, "\n钱包：{a}\n状态：{role}").ok();
+        write!(s, "\n钱包：{}\n状态：{role}", address.unwrap_or(a)).ok();
     }
 
     let mut any = false;
@@ -3045,6 +3068,7 @@ impl StatsStamp {
                 SELECT key, value FROM kv WHERE key IN (
                     'pause','emergency','reorg','live','risk','follow',
                     'muted_accounts','deleted_accounts','watch_graph','execution_cash',
+                    'poly_accounts','poly_names',
                     'cash_dirty','funds_ready','wallet_ready','streak_state','wallet_rules',
                     'unredeemed_pending','unredeemed_ref_cash','live_cash_baseline',
                     'monitor_tier_cfg','pending_waits','markets_recent'
@@ -3112,7 +3136,8 @@ impl QualityStamp {
         let mut h = DefaultHasher::new();
         let mut q = c.prepare_cached(
             "SELECT key, value FROM kv
-             WHERE key IN ('live','risk','follow','muted_accounts','deleted_accounts','watch_graph')
+             WHERE key IN ('live','risk','follow','muted_accounts','deleted_accounts',
+                 'watch_graph','poly_accounts','poly_names')
              ORDER BY key",
         )?;
         for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
@@ -3349,15 +3374,7 @@ pub fn wallet_page(
         ));
     }
     if matches.len() > 1 {
-        let mut s = format!(
-            "匹配到 {} 个钱包，请输入更精确的用户名或地址：\n",
-            matches.len()
-        );
-        for a in matches.iter().take(8) {
-            let shown = crate::poly::address_of(a).unwrap_or(a);
-            writeln!(s, "{} {shown}", names.of(a)).ok();
-        }
-        return Ok(s.trim_end().to_owned());
+        return Ok(choices(&g, &names, &all, &matches));
     }
     let addr = &matches[0];
     let display = names.of(addr);
@@ -3743,8 +3760,7 @@ pub fn view(
     let (mut tally, mut total) = (Tally::default(), Tally::default());
     of(day).for_each(|x| tally.add(x));
     all.iter().for_each(|x| total.add(x));
-    let mut delays = of(day).filter_map(|x| x.delay_ms).collect::<Vec<_>>();
-    delays.sort_unstable();
+    let [delay_ms, poly_delay_ms] = delays(of(day));
     let followed = crate::follow::copied(c, cfg, w)?;
     let people = |rows: Vec<(String, Tally)>| {
         rows.into_iter()
@@ -3824,7 +3840,8 @@ pub fn view(
         "day": date(day), "today": date(today),
         "days": days.iter().map(|d| date(*d)).collect::<Vec<_>>(),
         "summary": tally.json(),
-        "delay_ms": delays.get(delays.len() / 2),
+        "delay_ms": delay_ms,
+        "poly_delay_ms": poly_delay_ms,
         "rounds": list,
         "missed": missed_rows,
         "missed_total": missed_total,
@@ -5357,7 +5374,7 @@ pub fn quality_page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Resu
 }
 
 mod shares;
-pub use shares::shares_page;
+pub use shares::{shares_page, shares_view};
 
 #[cfg(test)]
 mod tests;

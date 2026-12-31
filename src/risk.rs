@@ -549,6 +549,71 @@ impl WalletRule {
         }
         p
     }
+    /// Which of these limits are looser than the global ones, which hold then, in words.
+    /// They are saved all the same, and count once the global one is raised.
+    pub fn overruled(&self, risk: &Risk, cfg: &Config) -> Vec<String> {
+        let mut lines = vec![];
+        let mut tell =
+            |what: &str, own: Option<Amount>, all: Amount, shown: fn(Amount) -> String| {
+                if let Some(own) = own.filter(|&v| v > all) {
+                    lines.push(format!(
+                        "{what}填的 {} 高于全局的 {}，按 {} 生效",
+                        shown(own),
+                        shown(all),
+                        shown(all)
+                    ));
+                }
+            };
+        // Zero is no limit in the settings that may be left out.
+        let or_none = |v: Amount| if v > ZERO { v } else { Amount(u128::MAX) };
+        let cash = |v| format!("{} U", short(v));
+        let price = |v: Amount| v.to_string();
+        tell("每单金额", self.fixed, risk.max_order, cash);
+        tell("单笔上限", self.max_order, risk.max_order, cash);
+        let balance = or_none(risk.max_balance_pct);
+        tell(
+            "单笔余额占比上限",
+            self.max_balance_pct,
+            balance,
+            format_pct,
+        );
+        tell("单场累计上限", self.max_market, risk.max_market, cash);
+        let most_add = or_none(risk.add_max_order).min(risk.max_order);
+        tell("单次加仓上限", self.add_max_order, most_add, cash);
+        tell("日亏损上限", self.daily_loss, or_none(risk.loss), cash);
+        tell("允许追价", self.chase, cfg.chase, price);
+        let chase = or_none(risk.max_chase_pct);
+        tell("相对追价上限", self.max_chase_pct, chase, format_pct);
+        tell(
+            "最高买价",
+            self.max_price,
+            risk.effective_max_price(cfg),
+            price,
+        );
+        if let Some(own) = self.max_adds.filter(|&n| n > 0) {
+            match risk.add_limit(Some(self)) {
+                AddLimit::Disabled => {
+                    lines.push(format!(
+                        "同向加仓上限填的 {own} 次不起作用：全局关着同向加仓"
+                    ));
+                }
+                AddLimit::Max(n) if n < own => lines.push(format!(
+                    "同向加仓上限填的 {own} 次高于全局的 {n} 次，按 {n} 次生效"
+                )),
+                _ => {}
+            }
+        }
+        if let Some(own) = self
+            .add_min_interval_ms
+            .filter(|&ms| ms < risk.add_min_interval_ms)
+        {
+            let all = risk.add_min_interval_ms;
+            lines.push(format!(
+                "加仓最小间隔填的 {own} 毫秒短于全局的 {all} 毫秒，按 {all} 毫秒生效"
+            ));
+        }
+        lines
+    }
     pub fn describe(&self) -> String {
         let mut parts = vec![];
         if let Some(v) = self.ratio {
@@ -2821,7 +2886,13 @@ fn set_wallet_rule_inner(
             if !probs.is_empty() {
                 bail!(Refused(probs.join("；")));
             }
-            let d = r.describe();
+            let mut d = r.describe();
+            if let (Some(cfg), Some(rk)) = (cfg, &risk_in_force) {
+                for line in r.overruled(rk, cfg) {
+                    d.push_str("\n注意：");
+                    d.push_str(&line);
+                }
+            }
             all.insert(addr.clone(), r);
             d
         }

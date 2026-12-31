@@ -12,6 +12,7 @@ const TOKEN: &str = "test-token-0123456789-abcdef";
 struct Console {
     addr: SocketAddr,
     path: PathBuf,
+    app: Arc<App>,
     _dir: tempfile::TempDir,
     _stop: oneshot::Sender<()>,
 }
@@ -42,13 +43,14 @@ impl Console {
                 .build = build;
         }
         let (stop, stopped) = oneshot::channel::<()>();
-        tokio::spawn(serve(listener, app, async {
+        tokio::spawn(serve(listener, app.clone(), async {
             let _ = stopped.await;
             Ok(())
         }));
         Ok(Self {
             addr,
             path,
+            app,
             _dir: dir,
             _stop: stop,
         })
@@ -293,6 +295,8 @@ async fn every_view_needs_the_token_and_a_wrong_one_is_slow() -> Result<()> {
         "/api/latency",
         "/api/review",
         "/api/review?day=2026-12-16",
+        "/api/shares",
+        "/api/shares?day=2026-12-16",
     ] {
         let a = s.get(path, Some(TOKEN)).await?;
         assert!(a.status == 200 && a.hardened(), "{path}");
@@ -1148,6 +1152,87 @@ async fn the_review_view_shows_a_chosen_day_and_refuses_anything_else() -> Resul
     Ok(())
 }
 
+/// 份额核对 reads every fill of a day again. The console works it out once a minute, and at
+/// once after a change of the settings it shows.
+#[tokio::test]
+async fn the_share_check_is_worked_out_once_a_minute() -> Result<()> {
+    let s = Console::start(false).await?;
+    let mut c = db::open(&s.path)?;
+    let cfg = Config::load("config.json")?;
+    db::write(&mut c, |c| risk::adopt(c, &cfg, now()))?;
+    // A buy seen after a reconnect is counted by its line alone.
+    let late = |n: usize| {
+        let at = now() - 1000;
+        c.execute(
+            "INSERT INTO decisions VALUES(?1,'7','0xaa','BUY','U',?2,?2,?2,1,'历史补账',1,NULL,NULL,NULL)",
+            rusqlite::params![format!("56:tx:{n}"), at],
+        )
+    };
+    let shown = async || -> Result<Value> {
+        let a = s.get("/api/shares", Some(TOKEN)).await?;
+        assert_eq!(a.status, 200, "{}", a.body);
+        Ok(a.body)
+    };
+    let set = async |fixed: &str| -> Result<()> {
+        let o = s.get("/api/overview", Some(TOKEN)).await?.body;
+        let base = o["limits"]["risk"].clone();
+        let mut limits = base.clone();
+        limits["fixed"] = json!(fixed);
+        let a = s
+            .post_json("/api/limits", &json!({"base": base, "limits": limits}))
+            .await?;
+        assert_eq!(a.status, 200, "{}", a.body);
+        Ok(())
+    };
+    let minute = || {
+        let t = now();
+        (t.div_euclid(60_000), crate::units::beijing_day(t - 1000))
+    };
+    // Again if a minute ended meanwhile, or the day did.
+    loop {
+        let began = minute();
+        c.execute("DELETE FROM decisions", [])?;
+        set("1").await?;
+        late(1)?;
+        let first = shown().await?;
+        late(2)?;
+        let second = shown().await?;
+        set("2").await?;
+        let after = shown().await?;
+        // It is as if that had been a minute ago.
+        late(3)?;
+        s.app
+            .shares_cache
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .minute_bucket -= 1;
+        let next = shown().await?;
+        if minute() == began {
+            assert_eq!((&first["late"], &first), (&json!(1), &second));
+            assert_eq!((&after["late"], &next["late"]), (&json!(2), &json!(3)));
+            for (v, size) in [(&first, "每单固定 1 U，"), (&after, "每单固定 2 U，")] {
+                assert!(v["sizing"].as_str().unwrap().starts_with(size), "{v}");
+            }
+            break;
+        }
+    }
+    // Another day is not answered with this one.
+    let v = s.get("/api/shares?day=2026-12-15", Some(TOKEN)).await?.body;
+    assert_eq!((&v["day"], &v["late"]), (&json!("2026-12-15"), &json!(0)));
+    for bad in ["/api/shares?day=2026-12-32", "/api/shares?date=2026-12-16"] {
+        let a = s.get(bad, Some(TOKEN)).await?;
+        assert_eq!(
+            (a.status, &a.body["error"]),
+            (400, &json!("日期格式应为 2026-12-18")),
+            "{bad}"
+        );
+    }
+    assert_eq!(s.get("/api/shares", None).await?.status, 401);
+    Ok(())
+}
+
 #[tokio::test]
 async fn latency_view_splits_each_signal_into_stages_and_lists_saved_tests() -> Result<()> {
     let s = Console::start(false).await?;
@@ -1171,6 +1256,13 @@ async fn latency_view_splits_each_signal_into_stages_and_lists_saved_tests() -> 
         "INSERT INTO decisions VALUES('56:tx:3','7',?,'Buy','U',3000,9000,9100,1,'仅观察',20,NULL,NULL,NULL)",
         [leader],
     )?;
+    // A bet on Polymarket is told of by another chain: made at 4500, there at 4560, handed
+    // over at 4600 and decided on from 4602.
+    c.execute(
+        "INSERT INTO decisions VALUES('poly:b:0','7','poly-0xb','Buy','U',4000,4560,4602,0,'BUY',40,10,5,'h2')",
+        [],
+    )?;
+    c.execute("INSERT INTO timings VALUES('poly:b:0',4500,4560,4600)", [])?;
     for (time, p50) in [(100, 210.0), (200, 190.0)] {
         c.execute(
             "INSERT INTO latency_runs(started_ms,report) VALUES(?,?)",
@@ -1237,6 +1329,22 @@ async fn latency_view_splits_each_signal_into_stages_and_lists_saved_tests() -> 
         (&json!(2), &json!(1))
     );
     assert_eq!(v["signals"]["orders"]["p50"], 233.05);
+    // It has figures of its own, and no header to wait for.
+    let stages = &v["poly"]["stages"];
+    assert_eq!(
+        ["push", "wait", "queue", "total"].map(|k| (&stages[k]["n"], &stages[k]["p50"])),
+        [60.0, 40.0, 2.0, 102.05]
+            .map(|p50| (json!(1), json!(p50)))
+            .each_ref()
+            .map(|x| (&x.0, &x.1))
+    );
+    assert!(stages["header"].is_null());
+    assert_eq!(v["poly"]["orders"]["p50"], 102.05);
+    let bet = &v["poly"]["recent"][0];
+    assert_eq!(
+        (&bet["wallet"], &bet["header"], &v["poly"]["recent"][1]),
+        (&json!("poly-0xb"), &Value::Null, &Value::Null)
+    );
     // A live order counts from the decision until the venue answered.
     db::put(&c, "live", &true)?;
     db::put(&c, "transmit:h1", &1250_i64)?;
@@ -1910,8 +2018,71 @@ async fn the_cluster_page_adds_and_removes_accounts_on_polymarket() -> Result<()
         a.body
     );
 
-    // Removing is checked and saved the same way, and takes its own share with it.
+    // The overview counts them, by whether they are followed.
+    let o = s.get("/api/overview", Some(TOKEN)).await?.body;
+    assert_eq!(
+        (&o["poly_followed"], &o["poly_watched"]),
+        (&json!(1), &json!(1)),
+        "{o}"
+    );
+    // Whether a position of ours came after one of them, or an order without a result.
+    let ours = |body: &Value, address: &str| {
+        let row = of(body["poly"].as_array().unwrap(), address);
+        (
+            row["has_open_position"].clone(),
+            row["has_pending_order"].clone(),
+        )
+    };
+    let a = s.get("/api/watch", Some(TOKEN)).await?.body;
+    assert_eq!(a["poly_rounds"], json!("BTC 5 分钟场"));
+    assert_eq!(ours(&a, first), (json!(false), json!(false)));
+    let id = crate::poly::id(first);
+    let intent = json!({
+        "id": "cluster:1:1", "hash": "0xh1", "market": m.id, "source": "56:tx:1",
+        "leader": id, "dir": "U", "side": "BUY", "seq": 1,
+        "target_qty": "0", "requested": "5", "limit": "0.6", "vwap": "0.5", "slippage": "",
+        "expected": {"qty":"10","cash":"5","fee":"0","fee_in_received_asset":"0","avg":"0.5","worst":"0.5","impact":"","full":true},
+        "status": "UNKNOWN", "filled": {"cash":"0","qty":"0","fee_asset":"0"}
+    });
+    c.execute(
+        "INSERT INTO intents VALUES('cluster:1:1','0xh1',?,'UNKNOWN','56:tx:1',?)",
+        rusqlite::params![m.id, intent.to_string()],
+    )?;
+    let a = s.get("/api/watch", Some(TOKEN)).await?.body;
+    assert_eq!(ours(&a, first), (json!(false), json!(true)));
+    assert_eq!(ours(&a, second), (json!(false), json!(false)));
+    c.execute("DELETE FROM intents", [])?;
+    db::write(&mut c, |c| {
+        let mut p = Portfolio::load(c, &cfg, seen)?;
+        let mut held = serde_json::Map::new();
+        for (key, value) in [
+            ("leader", json!(id)),
+            ("dir", json!("U")),
+            ("opens", json!(1)),
+            ("sold", json!(false)),
+            ("seq", json!(1)),
+        ] {
+            held.insert(key.into(), value);
+        }
+        for key in ["qty", "basis", "spent"] {
+            held.insert(key.into(), json!("10"));
+        }
+        let held = serde_json::from_value(Value::Object(held))?;
+        p.positions.insert(format!("{}#{id}", m.id), held);
+        p.save(c)
+    })?;
+    let a = s.get("/api/watch", Some(TOKEN)).await?.body;
+    assert_eq!(ours(&a, first), (json!(true), json!(false)));
+    assert_eq!(ours(&a, second), (json!(false), json!(false)));
+
+    // It stays on the list until that position is closed.
     let gone = json!({"text": first, "remove": true, "check": true});
+    let plan = s.post_json("/api/poly", &gone).await?.body;
+    let kept = plan["lines"][0].as_str().unwrap_or_default();
+    assert!(kept.starts_with(&format!("不能移除：{first}")), "{plan}");
+    assert_eq!(plan["save"], json!(0));
+    c.execute("DELETE FROM kv WHERE key='portfolio'", [])?;
+    // Removing is checked and saved the same way, and takes its own share with it.
     let plan = s.post_json("/api/poly", &gone).await?;
     assert_eq!(
         plan.body["lines"],
@@ -2086,6 +2257,15 @@ async fn extended_limits_and_wallet_rule_api_work_end_to_end() -> Result<()> {
         )
         .await?;
     assert_eq!(set_res.status, 200, "{}", set_res.body);
+    // Two of them are above the global limits. The answer and the alert say what holds.
+    let over = [
+        "每单金额填的 12 U 高于全局的 5 U，按 5 U 生效",
+        "日亏损上限填的 30 U 高于全局的 20 U，按 20 U 生效",
+    ];
+    assert_eq!(set_res.body["overruled"], json!(over));
+    let told = s.alerts("风控已修改")?.pop().unwrap_or_default();
+    let notes = over.map(|line| format!("\n注意：{line}")).concat();
+    assert!(told.ends_with(&notes), "{told}");
     let rev1 = decided_on(&set_res.body);
     assert_ne!(rev0, rev1);
 
@@ -2126,6 +2306,7 @@ async fn extended_limits_and_wallet_rule_api_work_end_to_end() -> Result<()> {
         )
         .await?;
     assert_eq!(clr_res.status, 200, "{}", clr_res.body);
+    assert_eq!(clr_res.body["overruled"], json!([]));
     let acc2 = clr_res.body["accounts"]
         .as_array()
         .unwrap()

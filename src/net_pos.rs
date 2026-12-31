@@ -1201,6 +1201,33 @@ pub fn seed_waiting_for_existing_targets_opts(
     Ok(seeded)
 }
 
+/// What a change of whom the bot follows does to the rounds that run, on either site. Of a
+/// wallet in `ended` nothing is made up for any more, and a takeover nobody has bought on is
+/// taken back. One in `begun` that holds a side already is waited for until it starts anew,
+/// whatever was noted when it was followed before.
+pub fn on_follow_change(
+    c: &Connection,
+    cfg: &Config,
+    begun: &[String],
+    ended: &[String],
+    time: i64,
+) -> Result<()> {
+    for wallet in ended {
+        clear_wallet_gaps(c, wallet, "已取消跟单，清空待补齐漏单", time)?;
+        revoke_unused_takeovers(
+            c,
+            Some(std::slice::from_ref(wallet)),
+            false,
+            "已取消跟单，撤销未开仓手动接管",
+            time,
+        )?;
+    }
+    if !begun.is_empty() {
+        seed_waiting_for_existing_targets_opts(c, cfg, Some(begun), true, time)?;
+    }
+    Ok(())
+}
+
 /// Force-seeds `waiting_new_round = true` for one wallet newly transitioning into
 /// `SizingMode::TargetNetPosition` (via per-wallet rule) without requiring `&Config`.
 pub fn seed_waiting_for_wallet(

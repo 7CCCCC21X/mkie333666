@@ -9,6 +9,7 @@
 //! was a cent too dear are the same line in a list of reasons.
 use super::*;
 use crate::protocol::{Fill, Log, Market};
+use crate::risk::{EffectiveRatioInfo, Risk, WalletRule};
 
 /// How many accounts each part of the page lists.
 const SHOWN_FOLLOWED: usize = 12;
@@ -150,8 +151,14 @@ fn gap_of(c: &Connection, id: &str) -> Result<usize> {
     Ok(match (d.best_ask, d.strict_limit) {
         (None, Some(_)) if d.cause_code == "EMPTY_BOOK" => NO_ASKS,
         (Some(ask), Some(limit)) if ask <= limit => TOO_FEW,
-        // No chase reaches past the highest price a buy may have.
-        (Some(_), Some(_)) if d.cause_code == "BEST_ASK_OVER_MAX_PRICE" => PAST_MOST,
+        // No chase reaches past the highest price a buy may have. The bot names that price
+        // as the cause only where it stopped the buy before the chase did.
+        (Some(ask), Some(_))
+            if d.cause_code == "BEST_ASK_OVER_MAX_PRICE"
+                || d.max_price.is_some_and(|m| ask > m) =>
+        {
+            PAST_MOST
+        }
         (Some(ask), Some(limit)) => {
             let above = ask.0 - limit.0;
             STEPS
@@ -373,15 +380,83 @@ fn theirs_line(x: &Shares) -> String {
     line
 }
 
+/// A day's `Shares`, parted and added up.
+struct Day {
+    /// The accounts we buy after, and those that are only watched.
+    mine: Vec<Shares>,
+    watched: Vec<Shares>,
+    /// All of `mine` as one account.
+    all: Shares,
+    /// What the ratios come to for all of them, while every one of them has a ratio.
+    all_at: Option<Amount>,
+    /// `late` and `unread` of every account.
+    late: usize,
+    unread: usize,
+}
+impl Day {
+    fn new(rows: Vec<Shares>, risk: &Risk, rules: &BTreeMap<String, WalletRule>) -> Result<Self> {
+        let late = rows.iter().map(|x| x.late).sum();
+        let unread = rows.iter().map(|x| x.unread).sum();
+        let (mine, watched): (Vec<Shares>, Vec<Shares>) = rows
+            .into_iter()
+            .filter(|x| x.buys + x.orders > 0)
+            .partition(|x| x.ours());
+        let mut all = Shares::default();
+        let mut went: BTreeMap<String, (Amount, usize)> = BTreeMap::new();
+        let mut all_at = Some(ZERO);
+        for x in &mine {
+            let set = risk.effective_ratio_info(rules.get(&x.wallet));
+            all_at = match (all_at, at_ratio(x, &set)?) {
+                (Some(sum), Some(at)) => Some(sum.plus(at)?),
+                _ => None,
+            };
+            all.buys += x.buys;
+            all.qty = all.qty.plus(x.qty)?;
+            all.cash = all.cash.plus(x.cash)?;
+            all.sold = all.sold.plus(x.sold)?;
+            all.orders += x.orders;
+            all.waiting += x.waiting;
+            all.our_qty = all.our_qty.plus(x.our_qty)?;
+            all.our_cash = all.our_cash.plus(x.our_cash)?;
+            for (way, qty, n) in &x.went {
+                let e = went.entry(way.clone()).or_default();
+                *e = (e.0.plus(*qty)?, e.1 + n);
+            }
+            for (sum, gap) in all.gaps.iter_mut().zip(&x.gaps) {
+                *sum = (sum.0.plus(gap.0)?, sum.1 + gap.1);
+            }
+        }
+        all.went = ranked(went);
+        Ok(Self {
+            mine,
+            watched,
+            all,
+            all_at,
+            late,
+            unread,
+        })
+    }
+}
+
 /// What the ratio set for an account makes of the shares it bought. Nothing for a fixed
 /// amount, or for a ratio of our own balance: neither goes by the size of their buys.
-fn at_ratio(x: &Shares, set: &crate::risk::EffectiveRatioInfo) -> Result<Option<Amount>> {
+fn at_ratio(x: &Shares, set: &EffectiveRatioInfo) -> Result<Option<Amount>> {
     match set.effective_ratio {
         Some(ratio) if set.sizing_mode != crate::risk::SizingMode::Balance => {
             Ok(Some(x.qty.cost(ratio)?))
         }
         _ => Ok(None),
     }
+}
+
+/// The size set for an account, and what a ratio is a ratio of where that is not what the
+/// settings for all of them say.
+fn set_for(set: &EffectiveRatioInfo, risk: &Risk) -> String {
+    let mut s = set.display_cn();
+    if set.sizing_mode != risk.sizing_mode {
+        write!(s, "，{}", set.sizing_mode.cn()).ok();
+    }
+    s
 }
 
 /// About how many shares, without calling a few thousandths none.
@@ -392,16 +467,21 @@ fn about(qty: Amount) -> String {
     }
 }
 
-/// How far off the book was for the buys that went by because of it: nothing without
-/// such a buy, or when the book of none of them is kept any more.
-fn gaps(all: &Shares, cfg: &Config, risk: &crate::risk::Risk) -> Result<String> {
+/// The buys that went by because of the book, all of them: their shares, and how many.
+/// None without such a buy, or when the book of not one of them is kept any more.
+fn gaps_whole(all: &Shares) -> Result<Option<(Amount, usize)>> {
     let mut whole = (ZERO, 0);
     for gap in &all.gaps {
         whole = (whole.0.plus(gap.0)?, whole.1 + gap.1);
     }
-    if whole.1 == all.gaps[NOT_KEPT].1 {
+    Ok(Some(whole).filter(|w| w.1 > all.gaps[NOT_KEPT].1))
+}
+
+/// How far off the book was for the buys that went by because of it.
+fn gaps(all: &Shares, cfg: &Config, risk: &Risk) -> Result<String> {
+    let Some(whole) = gaps_whole(all)? else {
         return Ok(String::new());
-    }
+    };
     let mut s = format!(
         "\n\n【“{}”差多少】\n{} 笔（{} 份），当时最便宜的卖单（卖一）和我们的限价比：",
         short_skip_reason(BOOK, cfg),
@@ -418,7 +498,8 @@ fn gaps(all: &Shares, cfg: &Config, risk: &crate::risk::Risk) -> Result<String> 
             )?;
         }
     }
-    let mut chase = format!("现在最多加 {}", short(cfg.chase));
+    // Half a cent is a chase as well.
+    let mut chase = format!("现在最多加 {}", crate::units::price(cfg.chase));
     if risk.max_chase_pct > ZERO {
         write!(
             chase,
@@ -465,7 +546,7 @@ pub(super) fn review_lines(rows: &[Shares], names: &Names) -> Vec<String> {
 }
 
 /// What the orders are sized by, in the words of the settings.
-pub(super) fn sizing(cfg: &Config, risk: &crate::risk::Risk) -> String {
+pub(super) fn sizing(cfg: &Config, risk: &Risk) -> String {
     let size = if cfg.ratio == ZERO {
         format!("每单固定 {} U", short(cfg.fixed.min(cfg.max_order)))
     } else {
@@ -477,6 +558,70 @@ pub(super) fn sizing(cfg: &Config, risk: &crate::risk::Risk) -> String {
         )
     };
     format!("{size}，单个市场最多 {} U", short(cfg.max_market))
+}
+
+/// When `day` begins, and ends or has come to at `t`.
+fn span(day: i64, t: i64) -> (i64, i64) {
+    let from = day_start(day);
+    (from, day_start(day + 1).min(t.saturating_add(1)).max(from))
+}
+
+/// 份额核对 of a day for the console: the page below as numbers, with every account.
+pub fn shares_view(
+    c: &Connection,
+    cfg: &Config,
+    w: &Watchlist,
+    day: Option<i64>,
+    t: i64,
+) -> Result<Value> {
+    let today = beijing_day(t);
+    let day = day.unwrap_or(today);
+    let risk = Risk::load(c, cfg)?;
+    let rules = crate::risk::wallet_rules(c)?;
+    let cfg = &Risk::config(c, cfg)?;
+    let (from, to) = span(day, t);
+    let names = Names::new(&Graph::load(c, w)?);
+    let followed = crate::follow::copied(c, cfg, w)?;
+    let d = Day::new(shares(c, cfg, &followed, from, to)?, &risk, &rules)?;
+    let part = |of: Amount, whole: Amount| (whole > ZERO).then(|| pct(of, whole));
+    let json = |x: &Shares, at: Option<Amount>| {
+        json!({
+            "buys": x.buys, "qty": x.qty, "cash": x.cash, "sold": x.sold,
+            "orders": x.orders, "our_qty": x.our_qty, "our_cash": x.our_cash,
+            "waiting": x.waiting, "part": part(x.our_qty, x.qty),
+            "at_ratio": at.filter(|_| x.qty > ZERO),
+            "went": x.went.iter().map(|(way, qty, n)| {
+                json!({"way": way, "qty": qty, "buys": n, "part": part(*qty, x.qty)})
+            }).collect::<Vec<_>>(),
+        })
+    };
+    let one = |x: &Shares| -> Result<Value> {
+        let set = risk.effective_ratio_info(rules.get(&x.wallet));
+        let mut v = json(x, at_ratio(x, &set)?);
+        v["leader"] = json!(x.wallet);
+        v["name"] = json!(names.of(&x.wallet));
+        v["set"] = json!(set_for(&set, &risk));
+        Ok(v)
+    };
+    let gaps = match gaps_whole(&d.all)? {
+        Some(whole) => GAPS
+            .iter()
+            .zip(&d.all.gaps)
+            .filter(|(_, gap)| gap.1 > 0)
+            .map(|(name, (qty, n))| {
+                json!({"gap": name, "qty": qty, "buys": n, "part": part(*qty, whole.0)})
+            })
+            .collect(),
+        None => vec![],
+    };
+    Ok(json!({
+        "day": date(day), "today": date(today),
+        "followed": d.mine.iter().map(one).collect::<Result<Vec<_>>>()?,
+        "watched": d.watched.iter().map(one).collect::<Result<Vec<_>>>()?,
+        "all": json(&d.all, d.all_at),
+        "gaps": gaps, "late": d.late, "unread": d.unread,
+        "sizing": sizing(cfg, &risk),
+    }))
 }
 
 /// 份额核对 for the day that `arg` names: today without one.
@@ -491,18 +636,20 @@ pub fn shares_page(
     let Some(day) = parse_day_arg(arg, today) else {
         return Ok("用法：/shares、/shares 昨天 或 /shares 2026-12-18".into());
     };
-    let risk = crate::risk::Risk::load(c, cfg)?;
+    let risk = Risk::load(c, cfg)?;
     let rules = crate::risk::wallet_rules(c)?;
-    let cfg = &crate::risk::Risk::config(c, cfg)?;
-    let from = day_start(day);
-    let to = if day == today {
-        t.saturating_add(1)
-    } else {
-        day_start(day + 1)
-    };
+    let cfg = &Risk::config(c, cfg)?;
+    let (from, to) = span(day, t);
     let names = Names::new(&Graph::load(c, w)?);
     let followed = crate::follow::copied(c, cfg, w)?;
-    let rows = shares(c, cfg, &followed, from, to)?;
+    let Day {
+        mine,
+        watched,
+        all,
+        all_at,
+        late,
+        unread,
+    } = Day::new(shares(c, cfg, &followed, from, to)?, &risk, &rules)?;
     let mut s = if day == today {
         format!(
             "份额核对 · 今天 {}",
@@ -512,49 +659,16 @@ pub fn shares_page(
         format!("份额核对 · {}", date(day))
     };
     s.push_str("\n对方买入的份额，和我们跟着买上的份额。只算当时实时看到的成交。");
-    let (mine, watched): (Vec<&Shares>, Vec<&Shares>) = rows
-        .iter()
-        .filter(|x| x.buys + x.orders > 0)
-        .partition(|x| x.ours());
     if mine.is_empty() && watched.is_empty() {
         s.push_str("\n\n这一天没有看到名单里的账号买入。");
     }
     if !mine.is_empty() {
         s.push_str("\n\n【跟单中】");
-        let mut all = Shares::default();
-        let mut all_ways: BTreeMap<String, (Amount, usize)> = BTreeMap::new();
-        // What the ratios come to for all of them, while every one of them has a ratio.
-        let mut all_at = Some(ZERO);
-        for x in &mine {
-            let set = risk.effective_ratio_info(rules.get(&x.wallet));
-            all_at = match (all_at, at_ratio(x, &set)?) {
-                (Some(sum), Some(at)) => Some(sum.plus(at)?),
-                _ => None,
-            };
-            all.buys += x.buys;
-            all.qty = all.qty.plus(x.qty)?;
-            all.cash = all.cash.plus(x.cash)?;
-            all.sold = all.sold.plus(x.sold)?;
-            all.orders += x.orders;
-            all.waiting += x.waiting;
-            all.our_qty = all.our_qty.plus(x.our_qty)?;
-            all.our_cash = all.our_cash.plus(x.our_cash)?;
-            for (way, qty, n) in &x.went {
-                let e = all_ways.entry(way.clone()).or_default();
-                *e = (e.0.plus(*qty)?, e.1 + n);
-            }
-            for (sum, gap) in all.gaps.iter_mut().zip(&x.gaps) {
-                *sum = (sum.0.plus(gap.0)?, sum.1 + gap.1);
-            }
-        }
         for x in mine.iter().take(SHOWN_FOLLOWED) {
             // The ratio set for this account, which may be its own.
             let set = risk.effective_ratio_info(rules.get(&x.wallet));
             let mut ours = ours_line(x);
-            write!(ours, "；设置 {}", set.display_cn())?;
-            if set.sizing_mode != risk.sizing_mode {
-                write!(ours, "，{}", set.sizing_mode.cn())?;
-            }
+            write!(ours, "；设置 {}", set_for(&set, &risk))?;
             if let Some(at) = at_ratio(x, &set)?.filter(|_| x.qty > ZERO) {
                 write!(ours, "，照这个比例{}", about(at))?;
             }
@@ -585,7 +699,7 @@ pub fn shares_page(
             write!(
                 s,
                 "\n\n【对方的份额去了哪】\n{}",
-                ways(&ranked(all_ways), SHOWN_WAYS_ALL, all.qty, true)
+                ways(&all.went, SHOWN_WAYS_ALL, all.qty, true)
             )?;
         }
         s.push_str(&gaps(&all, cfg, &risk)?);
@@ -599,17 +713,12 @@ pub fn shares_page(
             write!(s, "\n… 还有 {} 个", watched.len() - SHOWN_WATCHED)?;
         }
     }
-    let late: usize = rows.iter().map(|x| x.late).sum();
-    let unread: usize = rows.iter().map(|x| x.unread).sum();
     let mut set = sizing(cfg, &risk);
     if risk.follow_maker_buys {
         set.push_str("；对方的挂单成交也跟");
         // A buy is only passed over as a resting one while that is off.
         let resting = short_skip_reason("被动买入", cfg);
-        if rows
-            .iter()
-            .any(|x| x.went.iter().any(|way| way.0 == resting))
-        {
+        if (mine.iter().chain(&watched)).any(|x| x.went.iter().any(|way| way.0 == resting)) {
             write!(set, "（上面“{resting}”的是开启之前的）")?;
         }
     }

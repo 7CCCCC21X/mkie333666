@@ -43,7 +43,8 @@ struct Pace {
     gap: Duration,
     /// The next request goes no earlier.
     next: Instant,
-    /// How many requests no node had taken when the last one went.
+    /// What the queue had counted when the last one went: see `Queue`.
+    limits: u64,
     refused: u64,
     /// When the gap last grew.
     grew: Instant,
@@ -53,26 +54,28 @@ impl Pace {
         Self {
             gap: Duration::ZERO,
             next: now,
+            limits: 0,
             refused: 0,
             grew: now,
         }
     }
-    /// A request goes at `now`, and so far no node took `refused` of them. When there is one
-    /// more since the last request, the gap grows by half. Otherwise it gets a little shorter
-    /// with each request, until it ends.
-    fn goes(&mut self, refused: u64, now: Instant) {
-        if refused != self.refused {
-            self.refused = refused;
+    /// A request goes at `now`. When one has run into a new limit since the last, the gap
+    /// grows by half. When requests have only run into a limit that was known, it stays: they
+    /// were not sent, and say nothing about how often the nodes can be asked. Otherwise it
+    /// gets a little shorter with each request, until it ends.
+    fn goes(&mut self, limits: u64, refused: u64, now: Instant) {
+        if limits != self.limits {
             if self.gap.is_zero() || now.duration_since(self.grew) >= SETTLES {
                 self.gap = (self.gap * 3 / 2).clamp(LEAST, MOST);
                 self.grew = now;
             }
-        } else {
+        } else if refused == self.refused {
             self.gap = self.gap * 199 / 200;
             if self.gap < OVER {
                 self.gap = Duration::ZERO;
             }
         }
+        (self.limits, self.refused) = (limits, refused);
         self.next = now + self.gap;
     }
 }
@@ -86,6 +89,8 @@ pub(super) struct Queue {
     after: tokio::sync::Mutex<()>,
     /// How many wait in the first place.
     waiting: AtomicUsize,
+    /// How many limits the nodes had told of when one last stood in the way of a request.
+    limits: AtomicU64,
     /// How many requests no node took because of how often they are asked, whether or not
     /// they were made to wait here.
     refused: AtomicU64,
@@ -97,6 +102,7 @@ impl Default for Queue {
             first: Default::default(),
             after: Default::default(),
             waiting: AtomicUsize::new(0),
+            limits: AtomicU64::new(0),
             refused: AtomicU64::new(0),
         }
     }
@@ -115,8 +121,11 @@ impl Drop for Waits<'_> {
     }
 }
 impl Queue {
-    /// No node took a request, and at least one because it is asked too often.
-    pub(super) fn refused(&self) {
+    /// No node took a request, and at least one because it is asked too often. The nodes have
+    /// told of `limits` limits by now. One can stand in the way of many requests: that makes
+    /// it no more than one.
+    pub(super) fn refused(&self, limits: u64) {
+        self.limits.fetch_max(limits, Ordering::Relaxed);
         self.refused.fetch_add(1, Ordering::Relaxed);
     }
     #[cfg(test)]
@@ -137,7 +146,8 @@ impl Queue {
                 if now < pace.next {
                     pace.next
                 } else if mine {
-                    pace.goes(self.refused.load(Ordering::Relaxed), now);
+                    let count = |of: &AtomicU64| of.load(Ordering::Relaxed);
+                    pace.goes(count(&self.limits), count(&self.refused), now);
                     return;
                 } else {
                     now + LOOK
@@ -160,25 +170,30 @@ mod tests {
         let mut pace = Pace::new(start);
         let ms = |n: u64| start + Duration::from_millis(n);
         // While the nodes take everything, there is no gap.
-        pace.goes(0, ms(0));
+        pace.goes(0, 0, ms(0));
         assert_eq!((pace.gap, pace.next), (Duration::ZERO, ms(0)));
-        // The first refusal starts it.
-        pace.goes(1, ms(10));
+        // The first limit starts it.
+        pace.goes(1, 1, ms(10));
         assert_eq!((pace.gap, pace.next), (LEAST, ms(210)));
-        // What is refused right after may have left before that. Later, the gap grows by half,
-        // up to the most.
-        pace.goes(5, ms(300));
+        // What is refused right after may have left before that.
+        pace.goes(5, 5, ms(300));
         assert_eq!(pace.gap, LEAST);
+        // However many run into that limit, and however long it lasts, the gap stays.
+        for refused in 6..40 {
+            pace.goes(5, refused, ms(1000 * refused));
+            assert_eq!(pace.gap, LEAST, "{refused}");
+        }
+        // With each new limit it grows by half, up to the most.
         let mut gaps = vec![];
-        for refused in 6..12 {
-            pace.goes(refused, ms(10 + 2000 * (refused - 5)));
+        for limits in 6..12 {
+            pace.goes(limits, 40, ms(40_000 + 2000 * limits));
             gaps.push(pace.gap.as_millis());
         }
         assert_eq!(gaps, [300, 450, 675, 1000, 1000, 1000]);
         // Without a refusal it gets shorter, a little each time, and ends.
         let (mut last, mut requests) = (pace.gap, 0);
         while !pace.gap.is_zero() {
-            pace.goes(11, ms(20_000));
+            pace.goes(11, 40, ms(20_000));
             assert!(pace.gap < last && pace.next == ms(20_000) + pace.gap);
             assert!(pace.gap.is_zero() || pace.gap >= OVER);
             (last, requests) = (pace.gap, requests + 1);
@@ -204,7 +219,7 @@ mod tests {
     #[tokio::test]
     async fn after_a_refusal_requests_go_apart_and_the_wallet_check_goes_first() {
         let queue = Arc::new(Queue::default());
-        queue.refused();
+        queue.refused(1);
         // The first one finds out, and does not wait itself.
         queue.turn(Place::After).await;
         let began = Instant::now();
@@ -239,7 +254,7 @@ mod tests {
     #[tokio::test]
     async fn one_that_gave_up_holds_nobody_up() {
         let queue = Queue::default();
-        queue.refused();
+        queue.refused(1);
         queue.turn(Place::After).await;
         for place in [Place::First, Place::After] {
             let soon = timeout(Duration::from_millis(20), queue.turn(place)).await;

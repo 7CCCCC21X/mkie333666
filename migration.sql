@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS market_frames(
 -- When each realtime fill reached each stage, for review. Older versions leave it intact.
 -- block_ms is the block time to the millisecond, header_ms when its header had been checked,
 -- flush_ms when the fill was handed to the decision. Arrival is decisions.observed_ms.
+-- A bet on Polymarket has its block time to half a second, and header_ms is its arrival.
 CREATE TABLE IF NOT EXISTS timings(
   id TEXT PRIMARY KEY, block_ms INTEGER NOT NULL, header_ms INTEGER NOT NULL,
   flush_ms INTEGER NOT NULL

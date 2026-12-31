@@ -360,6 +360,7 @@ fn shares_of(contract: &str, owner: &str, token_id: &str) -> Result<Question> {
     } else {
         token_id.parse::<U256>()?
     };
+    let contract = &address(contract)?;
     let (to, asked) = question(contract, "balanceOf(address,uint256)", &[owner])?;
     Ok((to, format!("{asked}{tid:064x}")))
 }

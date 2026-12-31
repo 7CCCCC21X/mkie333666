@@ -204,6 +204,56 @@ fn delay_counts_from_the_block_to_the_order() -> Result<()> {
     Ok(())
 }
 
+/// A bet on Polymarket comes another way than a fill of our chain, so one figure for both would
+/// say how many there were of each rather than how fast it went.
+#[test]
+fn bets_on_polymarket_have_a_delay_of_their_own() -> Result<()> {
+    let (c, cfg, w) = ledger()?;
+    let theirs = "poly-0x00000000000000000000000000000000000000bb";
+    let day = |days: i64| beijing_day(T) - days;
+    let both = |days: i64| -> Result<(String, Value)> {
+        Ok((
+            page_for(&c, &cfg, &w, &bjt(day_start(day(days)))[..10], T)?,
+            view(&c, &cfg, &w, Some(day(days)), T)?,
+        ))
+    };
+    // One of the bets alone the day before, and one account of each kind today. The bets were
+    // made 900 and 700 ms before they were decided on.
+    for (id, ago, who, made) in [
+        ("1", 86_400_000, theirs, Some(700)),
+        ("2", 1_800_000, theirs, Some(900)),
+        ("3", 900_000, LEADER, None),
+    ] {
+        market(&c, id, ago)?;
+        let decided = T - ago - 200_000;
+        let of = (Side::Buy, U);
+        order(&c, id, 1, who, of, "FILLED", ("5", "10", "0"), decided)?;
+        db::put(&c, &format!("winner:{id}"), &U)?;
+        if let Some(ago) = made {
+            c.execute(
+                "UPDATE timings SET block_ms=? WHERE id=?",
+                params![decided - ago, format!("fill:{id}:1")],
+            )?;
+        }
+    }
+    let (page, v) = both(0)?;
+    assert!(
+        page.contains("\n出块到下单，中位数：Predict 账号 400 毫秒，Poly 账号 1000 毫秒\n"),
+        "{page}"
+    );
+    assert_eq!(
+        (&v["delay_ms"], &v["poly_delay_ms"]),
+        (&json!(400), &json!(1000))
+    );
+    let (page, v) = both(1)?;
+    assert!(page.contains("\n出块到下单，中位数 800 毫秒\n"), "{page}");
+    assert_eq!(
+        (&v["delay_ms"], &v["poly_delay_ms"]),
+        (&Value::Null, &json!(800))
+    );
+    Ok(())
+}
+
 #[test]
 fn rounds_count_on_the_day_their_market_closed() -> Result<()> {
     let (c, cfg, w) = ledger()?;
@@ -899,7 +949,7 @@ fn a_market_among_the_missed_buys_counts_its_filled_orders() -> Result<()> {
         .find(|l| l.starts_with("市场 5263346（") && l.contains("未买上"))
         .unwrap_or_else(|| panic!("{page}"));
     assert!(line.contains("）：已成交 3 笔，未买上 "), "{line}");
-    // The console counts the accounts as before, and has the orders as well.
+    // The console gets both: the accounts we followed there and the orders that were filled.
     let v = view(&c, &cfg, &w, None, T)?;
     let row = &v["missed_by_market"][0];
     assert_eq!(
@@ -1240,6 +1290,53 @@ fn the_share_check_sets_what_they_bought_against_what_we_got() -> Result<()> {
 发 /missed 看每一笔没跟的原因，/shares 昨天 或 /shares YYYY-MM-DD 看别的日子。"
     );
     assert_eq!(page, expected);
+    // The console gets the same as numbers, with every way the shares went.
+    let v = shares_view(&c, &cfg, &w, None, T)?;
+    let mut all = json!({
+        "buys": 6, "qty": "750", "cash": "380.4", "sold": "60",
+        "orders": 2, "our_qty": "3", "our_cash": "1.5", "waiting": 1,
+        "part": "0.40%", "at_ratio": null,
+        "went": [
+            {"way": "挂单被吃（只跟主动买）", "qty": "480", "buys": 2, "part": "64%"},
+            {"way": "已跟单成交", "qty": "100", "buys": 1, "part": "13.33%"},
+            {"way": "目标同时持有涨和跌", "qty": "100", "buys": 1, "part": "13.33%"},
+            {"way": "下了单没成交", "qty": "50", "buys": 1, "part": "6.67%"},
+            {"way": "已下单，还没有结果", "qty": "20", "buys": 1, "part": "2.67%"},
+        ],
+    });
+    assert_eq!(v["all"], all);
+    all["leader"] = json!(LEADER);
+    all["name"] = json!(name);
+    all["set"] = json!("固定 5 U（全局固定）");
+    assert_eq!(v["followed"], json!([all]));
+    let watched = &v["watched"][0];
+    assert_eq!(
+        (&watched["leader"], &watched["qty"], &watched["part"]),
+        (&json!(OTHER), &json!("1000"), &json!("0%"))
+    );
+    assert_eq!(v["watched"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        [&v["day"], &v["today"], &v["late"], &v["unread"], &v["gaps"]],
+        [
+            &json!("2026-12-16"),
+            &json!("2026-12-16"),
+            &json!(1),
+            &json!(1),
+            &json!([])
+        ]
+    );
+    assert_eq!(v["sizing"], json!("每单固定 5 U，单个市场最多 10 U"));
+    let before = shares_view(&c, &cfg, &w, Some(beijing_day(T) - 1), T)?;
+    assert_eq!(before["day"], json!("2026-12-15"));
+    assert_eq!(before["followed"][0]["qty"], json!("900"));
+    assert_eq!(before["watched"], json!([]));
+    // A day that has not come yet has nothing.
+    let after = shares_view(&c, &cfg, &w, Some(beijing_day(T) + 1), T)?;
+    assert_eq!(after["followed"], json!([]));
+    assert_eq!(
+        (&after["all"]["qty"], &after["all"]["part"]),
+        (&json!("0"), &Value::Null)
+    );
     // The day before has the one buy, and nothing of ours.
     let page = shares_page(&c, &cfg, &w, "昨天", T)?;
     assert!(page.starts_with("份额核对 · 2026-12-15\n"), "{page}");
@@ -1754,6 +1851,87 @@ fn book_seen(
         ..Default::default()
     };
     db::put(c, &format!("diag:{id}"), &seen)
+}
+
+/// An account on Polymarket that is only watched is on a list, like a wallet on Predict that
+/// is. One that was taken off is of the past. Either is shown by its address.
+#[test]
+fn what_went_by_names_a_watched_account_on_polymarket_as_one() -> Result<()> {
+    use crate::{follow::By, poly};
+    let (c, cfg, w) = ledger()?;
+    let who = "0x00000000000000000000000000000000000b0b01";
+    let list = [crate::follow::Item {
+        address: who.into(),
+        follow: false,
+        name: "Watched".into(),
+    }];
+    let saved = |remove: bool| {
+        let p = poly::preview(&c, &cfg, &list, remove, T)?;
+        poly::change(&c, &cfg, &list, remove, By::Web, T, &p.revision)
+    };
+    saved(false)?;
+    // It stays known by a round that followed it once.
+    market(&c, "9", 600_000)?;
+    let (of, got) = ((Side::Buy, U), ("5", "10", "0"));
+    order(&c, "9", 1, &poly::id(who), of, "FILLED", got, T - 800_000)?;
+    for (role, remove) in [("仅观察", true), ("历史账号", false)] {
+        let page = missed_page(&c, &cfg, &w, &poly::id(who), T)?;
+        let line = format!("\n钱包：{who}\n状态：{role}（不在跟单名单）\n");
+        assert!(page.contains(&line), "{line}: {page}");
+        if remove {
+            saved(true)?;
+        }
+    }
+    Ok(())
+}
+
+/// Where the chase is the tighter limit, it gives its name to the reason of an ask that is
+/// over the highest price as well. No wider chase reaches that one, so it is counted with
+/// the asks over that price, and it is the highest price the account had then that counts.
+#[test]
+fn an_ask_past_the_highest_price_is_not_put_down_to_the_chase() -> Result<()> {
+    let (c, mut cfg, w) = ledger()?;
+    let m = chain_market(&c, "9", 60_000)?;
+    let at = T - 200_000;
+    // The shares, the first ask, and the highest price the engine wrote down.
+    let cases = [
+        ("1", "0.95", Some("0.95")),
+        ("2", "0.950000000000000001", Some("0.95")),
+        ("4", "0.95", Some("0.8")),
+        // From before the engine wrote it down.
+        ("8", "0.97", None),
+    ];
+    for (n, (qty, ask, most)) in cases.into_iter().enumerate() {
+        let (n, at) = (n as u64 + 1, at + n as i64);
+        let f = chain_fill(&c, &m, n, LEADER, (Side::Buy, U, true), (qty, "0.4"), at)?;
+        let id = decided(
+            &c,
+            &m,
+            &[f],
+            LEADER,
+            "BUY",
+            (false, "深度、限价或起订量"),
+            at,
+        )?;
+        let seen = crate::engine::DecisionDiag {
+            cause_code: "BEST_ASK_OVER_CHASE_LIMIT".into(),
+            best_ask: Some(a(ask)),
+            strict_limit: Some(a("0.51")),
+            max_price: most.map(a),
+            recorded_ms: T,
+            ..Default::default()
+        };
+        db::put(&c, &format!("diag:{id}"), &seen)?;
+    }
+    let list = crate::follow::list(&c, &cfg, &w)?;
+    let rows = shares::shares(&c, &cfg, &list, day_start(beijing_day(T)), T + 1)?;
+    let gaps = &rows[0].gaps;
+    assert_eq!((gaps[3], gaps[4]), ((a("9"), 2), (a("6"), 2)));
+    // A chase of half a cent is told as that, not as none.
+    cfg.chase = a("0.005");
+    let page = shares_page(&c, &cfg, &w, "", T)?;
+    assert!(page.contains("追价（现在最多加 0.005）"), "{page}");
+    Ok(())
 }
 
 /// A buy that went by because of the book says little by its reason: an ask a tick above
@@ -3422,6 +3600,15 @@ fn the_stamp_notices_a_new_market_and_a_change_of_the_last_days() -> Result<()> 
     for date in ["2026-12-24", "2026-12-23"] {
         day(date, 7, 2)?;
         assert!(moved(&c)?, "{date}");
+    }
+    // Who is on the list of Polymarket and what they go by there, which no other table tells.
+    let mut quality = QualityStamp::load(&c)?;
+    for key in ["poly_accounts", "poly_names"] {
+        db::put(&c, key, &json!({"0x01": "a name"}))?;
+        assert!(moved(&c)?, "{key}");
+        let now = QualityStamp::load(&c)?;
+        assert!(now != quality, "{key}");
+        quality = now;
     }
     Ok(())
 }

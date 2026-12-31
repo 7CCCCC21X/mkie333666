@@ -8,7 +8,7 @@ use predict_cluster::{
     db,
     engine::{self, Decision, Engine, ExitGap, Hold, Observation},
     follow::{self, By, Item},
-    net_pos::NetTrackState,
+    net_pos::{NetTrackState, TakeoverSnapshot, manual_takeover_checked},
     orders::{self, Intent, Portfolio, Receipt, Status},
     poly::{self, Total},
     protocol::{
@@ -821,6 +821,66 @@ fn an_account_that_is_only_watched_is_told_of_and_not_copied() -> Result<()> {
     Ok(())
 }
 
+/// What the bot knew of an account the last time it followed it says nothing about what the
+/// account has done since. The same goes for one on Predict.
+#[test]
+fn an_account_followed_again_is_waited_for_until_it_starts_anew() -> Result<()> {
+    let id = poly::id(FIRST);
+    let mut s = Sim::copying()?;
+    s.risk(|r| {
+        (r.sizing_mode, r.ratio) = (SizingMode::TargetNetPosition, a("0.1"));
+        (r.instant_follow, r.allow_manual_takeover) = (true, true);
+    })?;
+    let track = |s: &Sim| -> Result<NetTrackState> {
+        NetTrackState::load(&s.c, &s.m.id, &id, U)?.context("nothing noted")
+    };
+    // Followed into a side and out of it.
+    for (side, reason) in [(Buy, "BUY"), (Sell, "SELL")] {
+        let bet = s.trade(side, U, "200", "0.5", 1000);
+        assert_eq!(s.reason(&bet)?, reason);
+        s.advance(5000);
+    }
+    assert!(!track(&s)?.waiting_new_round && s.held()? == ZERO);
+    // A name is no change of whom to follow.
+    let version = predict_cluster::risk::risk_version(&s.c)?;
+    s.change(&[item(FIRST, true, "乙")], false, s.t)?;
+    assert_eq!(predict_cluster::risk::risk_version(&s.c)?, version);
+    // It buys again while it is only watched.
+    s.change(&[item(FIRST, false, "")], false, s.t)?;
+    let bet = s.trade(Buy, U, "1000", "0.5", 1000);
+    assert_eq!(s.reason(&bet)?, "仅观察");
+    s.advance(5000);
+    s.change(&[item(FIRST, true, "")], false, s.t)?;
+    assert!(predict_cluster::risk::risk_version(&s.c)? > version);
+    assert!(track(&s)?.waiting_new_round);
+    let bet = s.trade(Buy, U, "200", "0.5", 1000);
+    assert_eq!(s.reason(&bet)?, "等待目标新轮开仓");
+
+    // The user takes it over as it is. What was shown before the list changed does not count
+    // any more, nor does the takeover once nobody follows the account.
+    let cfg = s.e.cfg.clone();
+    let take = |s: &mut Sim, shown: Option<&TakeoverSnapshot>| {
+        let (market, check, t) = (s.m.id.clone(), shown.is_none(), s.t);
+        db::write(&mut s.c, |c| {
+            manual_takeover_checked(c, &cfg, &market, &id, U, "", check, "me", shown, t)
+        })
+    };
+    let read = |mut shown: Value| {
+        shown["session_hash"] = json!("me");
+        serde_json::from_value::<TakeoverSnapshot>(shown)
+    };
+    let shown = read(take(&mut s, None)?)?;
+    s.change(&[item(SECOND, true, "")], false, s.t)?;
+    let why = take(&mut s, Some(&shown)).unwrap_err().to_string();
+    assert!(why.contains("风控配置在预览后已变动"), "{why}");
+    let shown = read(take(&mut s, None)?)?;
+    take(&mut s, Some(&shown))?;
+    assert!(track(&s)?.taken_over);
+    s.change(&[item(FIRST, false, "")], false, s.t)?;
+    assert!(!track(&s)?.taken_over);
+    Ok(())
+}
+
 /// The two sites end some rounds differently, see docs/validation.md. What counts for a
 /// copy is how the round ended here, so the result shown for an account goes by that.
 #[test]
@@ -1053,15 +1113,11 @@ fn what_was_bet_before_is_taken_in_and_never_copied() -> Result<()> {
     // It counts for the share that a sale is of.
     assert_eq!(s.target(U)?, a("1000"));
     assert!(s.told()?.is_empty());
-    // How soon bets are seen is told by those seen as they were made. The figure of the
-    // chain feed has nothing to do with them.
-    assert_eq!(poly::delay(&s.c)?, None);
-    for (n, ago) in [(1, 4000), (2, 2000), (3, 3000)] {
+    // How soon bets are seen has nothing to do with the figure of the chain feed.
+    for ago in [4000, 2000, 3000] {
         let bet = s.trade(Buy, U, "10", "0.5", ago);
         s.give(&bet, false)?.unwrap();
-        assert_eq!(poly::delay(&s.c)?.context("no delay")?.1, n);
     }
-    assert_eq!(poly::delay(&s.c)?, Some((3000, 3)));
     let all = db::metrics(&s.c, false)?;
     assert_eq!(all["samples"], 4);
     assert!(all["source_seconds_upper"].is_null(), "{all}");
@@ -1231,7 +1287,7 @@ fn cash_that_rises_above_the_line_is_told_once_a_day() -> Result<()> {
     save(&mut s, "10", t + 1)?;
     save(&mut s, "3000", t + 86_400_000)?;
     assert_eq!(s.alerts("余额超线")?.len(), 2);
-    assert!(poly::text(&s.c, t)?.contains("现金 3000 U"));
+    assert!(poly::text(&s.c, &s.e.cfg, t)?.contains("现金 3000 U"));
     Ok(())
 }
 
@@ -1277,6 +1333,12 @@ fn no_text_shows_the_id_that_is_only_used_inside() -> Result<()> {
     s.advance(1000);
     let sale = s.trade(Sell, U, "1000", "0.6", 1000);
     s.reason(&sale)?;
+    // When each had come this far. They were made at half a second, which the bet leaves out.
+    s.c.execute(
+        "INSERT INTO timings SELECT id,source_ms+500,observed_ms,observed_ms+40 FROM decisions
+         WHERE history=0 AND reason NOT LIKE '%过期'",
+        [],
+    )?;
     let t = s.t;
     let mut pages = vec![
         ("check", check::text(&s.c, &cfg, &w, t)?),
@@ -1325,10 +1387,16 @@ fn no_text_shows_the_id_that_is_only_used_inside() -> Result<()> {
         texts.collect::<Vec<_>>().join("\n")
     };
     for (name, part) in [
+        ("check", "\nPoly 账号：跟单 2 个，只观察 0 个\n"),
         (
             "check",
-            "\nPoly 账号：跟单 2 个，只观察 0 个；下注到我们看到，中位数",
+            "\nPredict 成交：还没有样本\nPoly 成交 3 笔的中位数：推送 500 ms，合并等待 40 ms，决策 ",
         ),
+        (
+            "latency",
+            "\n\nPredict 成交：还没有样本\n\nPoly 成交：3 笔（单位：ms）\n链上推送：P50 500｜",
+        ),
+        ("latency", "\n合并等待：P50 40｜"),
         ("check", "\n最近一笔：01:55 甲（Poly） 卖涨"),
         (
             "decisions",
@@ -1366,5 +1434,26 @@ fn no_text_shows_the_id_that_is_only_used_inside() -> Result<()> {
         .matches("Polymarket 主页：https://polymarket.com/")
         .count();
     assert_eq!(found, 4, "by name, by address and by link");
+    Ok(())
+}
+
+/// What the messages call the rounds follows the ones that are configured.
+#[test]
+fn the_rounds_are_called_by_their_length() -> Result<()> {
+    let mut cfg = Config::load("config.json")?;
+    assert_eq!(poly::rounds(&cfg), "BTC 5 分钟场");
+    cfg.seconds = 900;
+    assert_eq!(poly::rounds(&cfg), "BTC 15 分钟场");
+    let c = db::memory()?;
+    let page = poly::text(&c, &cfg, 0)?;
+    let terms = poly::terms(&cfg, false, true, false);
+    for said in [&page, &terms] {
+        assert!(said.contains("BTC 15 分钟场"), "{said}");
+        // What was measured was measured in the shorter ones, and that is all of these.
+        let rest = said
+            .replace("BTC 15 分钟场", "")
+            .replace("5 分钟场实测", "");
+        assert!(!rest.contains("分钟场"), "{said}");
+    }
     Ok(())
 }

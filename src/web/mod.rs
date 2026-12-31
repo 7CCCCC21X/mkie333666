@@ -277,6 +277,7 @@ enum View {
     Quality,
     /// A Beijing day, today when none is given.
     Review(Option<i64>),
+    Shares(Option<i64>),
 }
 type Reply = Response<Full<Bytes>>;
 
@@ -543,6 +544,13 @@ struct QualityCache {
     stamp: review::QualityStamp,
     value: Value,
 }
+/// 份额核对 of a day reads every fill of it again, and each new one changes what it says.
+/// It is worked out at most once a minute, whatever is stored in between.
+struct SharesCache {
+    day: Option<i64>,
+    minute_bucket: i64,
+    value: Value,
+}
 /// Sliding-window metrics (24h/7d rankings and active market-lock expiry) refresh at most once
 /// per minute when no trading/control/settlement data changed, avoiding cache churn on the
 /// daemon's 4-second heartbeat writes.
@@ -571,14 +579,15 @@ pub struct App {
     /// behind one mutex.
     readers: Vec<Mutex<Connection>>,
     next_reader: AtomicUsize,
-    /// Dedicated read connection for `/api/quality` so heavy historical attribution never blocks
-    /// `/api/overview`, `/api/review`, `/api/positions`, or `/api/watch`.
+    /// Dedicated read connection for `/api/quality` and `/api/shares` so heavy historical
+    /// attribution never blocks `/api/overview`, `/api/review`, `/api/positions`, or `/api/watch`.
     quality_reader: Mutex<Connection>,
     writer: Mutex<Connection>,
     review_cache: Mutex<Option<ReviewCache>>,
     review_build: Mutex<()>,
     perf_cache: Mutex<Option<PerfCache>>,
     quality_cache: Mutex<Option<QualityCache>>,
+    shares_cache: Mutex<Option<SharesCache>>,
     raw_pnl_cache: Mutex<Option<review::RawTargetPnlCache>>,
     db_health_cache: Mutex<Option<(i64, Value)>>,
 }
@@ -624,6 +633,7 @@ impl App {
             review_build: Mutex::new(()),
             perf_cache: Mutex::new(None),
             quality_cache: Mutex::new(None),
+            shares_cache: Mutex::new(None),
             raw_pnl_cache: Mutex::new(None),
             db_health_cache: Mutex::new(None),
         }))
@@ -656,6 +666,10 @@ impl App {
             .unwrap_or_else(PoisonError::into_inner) = None;
         *self
             .quality_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        *self
+            .shares_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
         *self
@@ -829,6 +843,10 @@ impl App {
                 Ok(day) => View::Review(day),
                 Err(reply) => return Ok(reply),
             },
+            "/api/shares" => match review_day(req.uri().query()) {
+                Ok(day) => View::Shares(day),
+                Err(reply) => return Ok(reply),
+            },
             "/api/limits" => {
                 if get {
                     return Ok(not_allowed("POST"));
@@ -930,7 +948,7 @@ impl App {
             .map(str::to_owned);
         let app = self.clone();
         let (value, page_meta) = tokio::task::spawn_blocking(move || {
-            let mut conn = if matches!(view, View::Quality) {
+            let mut conn = if matches!(view, View::Quality | View::Shares(_)) {
                 app.quality_reader
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -1049,6 +1067,29 @@ impl App {
                                 value: computed.clone(),
                             });
                             computed
+                        }
+                    }
+                }
+                View::Shares(day) => {
+                    let t = now();
+                    let minute_bucket = t.div_euclid(WINDOW_BUCKET_MS);
+                    let mut slot = app
+                        .shares_cache
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    match slot
+                        .as_ref()
+                        .filter(|hit| hit.day == day && hit.minute_bucket == minute_bucket)
+                    {
+                        Some(hit) => hit.value.clone(),
+                        None => {
+                            let value = review::shares_view(&c, &app.cfg, &app.w, day, t)?;
+                            *slot = Some(SharesCache {
+                                day,
+                                minute_bucket,
+                                value: value.clone(),
+                            });
+                            value
                         }
                     }
                 }
@@ -1349,9 +1390,11 @@ impl App {
         };
         let app = self.clone();
         let saved = tokio::task::spawn_blocking(move || {
-            {
+            let overruled = {
                 let mut c = app.writer.lock().unwrap_or_else(PoisonError::into_inner);
                 let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let risk = Risk::load(&tx, &app.cfg)?;
+                let lines = change.rule.as_ref().map(|r| r.overruled(&risk, &app.cfg));
                 risk::set_wallet_rule_checked_with_risk(
                     &tx,
                     &app.cfg,
@@ -1361,11 +1404,14 @@ impl App {
                     now(),
                 )?;
                 tx.commit()?;
-            }
+                lines.unwrap_or_default()
+            };
             app.clear_caches();
             let mut r = app.lock_reader();
             let tx = r.transaction_with_behavior(TransactionBehavior::Deferred)?;
-            report::watch(&tx, &app.cfg, &app.w)
+            let mut view = report::watch(&tx, &app.cfg, &app.w)?;
+            view["overruled"] = json!(overruled);
+            anyhow::Ok(view)
         });
         match saved.await? {
             Ok(view) => Ok(json_reply(StatusCode::OK, &view)),
@@ -1851,7 +1897,7 @@ impl App {
             return Ok(json!({
                 "lines": p.lines, "save": p.save.len(), "count": p.count,
                 "problems": p.problems, "revision": p.revision,
-                "terms": crate::poly::terms(self.live, change.follow, change.remove),
+                "terms": crate::poly::terms(&self.cfg, self.live, change.follow, change.remove),
             }));
         }
         let told = {

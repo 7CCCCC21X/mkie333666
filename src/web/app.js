@@ -12,6 +12,11 @@
   let qualityBusy = false;
   let qualityStampKey = '';
   let qualityLastAt = 0;
+  // 份额核对: the day it was last asked for and when, and what came back.
+  let sharesBusy = false;
+  let sharesDay = null;
+  let sharesLastAt = 0;
+  let sharesData = null;
   let live = false;
   let sessionGen = 0;
   let actionGen = 0;
@@ -248,6 +253,31 @@
       if (segs.length === 2 && /^address$/i.test(segs[0])) candidate = segs[1];
     }
     return candidate && ADDRESS.test(candidate) ? candidate.toLowerCase() : null;
+  }
+  // The id of the account on Polymarket that a link to its page, there or on Polygonscan,
+  // or its id names. Its address alone can mean a wallet on Predict as well.
+  function extractPolyId(raw) {
+    const token = raw.trim().replace(/^[<([（"'`]+|[>)\])）"'`]+$/g, '');
+    if (/^poly-0x[0-9a-f]{40}$/i.test(token)) return token.toLowerCase();
+    if (!token.startsWith('https://')) return null;
+    let parsed;
+    try {
+      parsed = new URL(token);
+    } catch {
+      return null;
+    }
+    if (parsed.username || parsed.password || parsed.port) return null;
+    const host = parsed.hostname.toLowerCase();
+    const segs = parsed.pathname.toLowerCase().split('/').filter(Boolean);
+    const [kind, last] = [segs[segs.length - 2], segs[segs.length - 1] || ''];
+    let candidate = null;
+    if (host === 'polymarket.com' || host === 'www.polymarket.com') {
+      if (kind === 'profile') candidate = last;
+      else if (last.startsWith('@')) candidate = last.slice(1);
+    } else if (host === 'polygonscan.com' && kind === 'address') {
+      candidate = last;
+    }
+    return candidate && ADDRESS.test(candidate) ? 'poly-' + candidate : null;
   }
   function safeAlertLink(token) {
     if (typeof token !== 'string' || !token.startsWith('https://')) return null;
@@ -1156,7 +1186,9 @@
         const why = typeof o.sources['why:' + name] === 'string' ? '：' + o.sources['why:' + name] : '';
         const brief = o.sources['brief:' + name];
         const back = typeof brief === 'number' && brief > 0 ? '（今日短暂中断 ' + brief + ' 次，已自动恢复）' : '';
-        items.push(h('li', null, v === true ? chip('good', name + ' 正常' + back) : chip('critical', name + ' 不可用' + why)));
+        // The record of the chain is read as ever when it is behind, and its reason says so.
+        const down = name === '链上记录' && why ? name + why.slice(1) : name + ' 不可用' + why;
+        items.push(h('li', null, v === true ? chip('good', name + ' 正常' + back) : chip('critical', down)));
       } else if (k.startsWith('lock:') && v === true) {
         const mid = k.slice(5);
         items.push(h('li', null, heldSet.has(mid)
@@ -1221,13 +1253,15 @@
     return String(height) + (head && head.time > 0 ? '（' + when(head.time) + '）' : '');
   }
   function renderRuntime(o) {
+    const poly = o.poly_followed || o.poly_watched
+      ? '，Poly 账号跟单 ' + o.poly_followed + ' 个、只观察 ' + o.poly_watched + ' 个' : '';
     const pairs = [
       ['账本', (o.live ? '实盘' : '模拟') + (o.exchange_compiled ? '，已编入交易组件' : '，未编入交易组件')],
       ['数据源', { offline: '离线', network: '联网' }[o.feed] || '尚未运行'],
       ['心跳', o.heartbeat ? o.heartbeat + '（' + ago(o.now - o.heartbeat_ms) + '）' : '无'],
       ['最新确认区块', blockText(o.head) || '—'],
       ['Telegram', (o.telegram === 'enabled' ? '已启用发送' : '仅预览') + '；投递 ' + delivery(o.delivery)],
-      ['观察范围', '初始钱包 ' + o.wallets + '，跟单账号 ' + o.signals + (o.follow_auto ? '（新关联账号自动跟单）' : '') + '，图谱账号 ' + o.accounts + '，待复核 ' + o.candidates],
+      ['观察范围', '初始钱包 ' + o.wallets + '，跟单账号 ' + o.signals + (o.follow_auto ? '（新关联账号自动跟单）' : '') + '，图谱账号 ' + o.accounts + '，待复核 ' + o.candidates + poly],
     ];
     if (o.live) {
       pairs.push(['执行钱包', address(o.executor)]);
@@ -2317,7 +2351,7 @@
     const hide = $('d-history').checked;
     const missedOnly = $('d-missed').checked;
     const rawQ = $('d-search').value.trim();
-    const q = (extractWalletAddress(rawQ) || rawQ).toLowerCase();
+    const q = (extractPolyId(rawQ) || extractWalletAddress(rawQ) || rawQ).toLowerCase();
     const rows = decisionRows.filter((d) => {
       if (reason && d.reason !== reason) return false;
       if (cause && d.cause_code !== cause) return false;
@@ -2713,8 +2747,12 @@
     $('v-dd-sub').textContent = t.settled
       ? '当天连胜 ' + num(dst.max_win_streak, 0) + ' · 连亏 ' + num(dst.max_loss_streak, 0) + '（全部最大回撤 ' + usd(st.max_drawdown) + '）'
       : (o.settled ? '全部最大连胜 ' + num(st.max_win_streak, 0) + ' · 最大连亏 ' + num(st.max_loss_streak, 0) : '');
-    value('v-delay', v.delay_ms === null || v.delay_ms === undefined ? '—' : ms(v.delay_ms), v.delay_ms === null || v.delay_ms === undefined ? null : '毫秒');
-    $('v-delay-sub').textContent = v.live ? '从目标成交的出块到接口回复' : '从目标成交的出块到模拟下单记账';
+    // Predict accounts and Poly accounts are told of by different chains.
+    const [ours, poly] = [v.delay_ms ?? null, v.poly_delay_ms ?? null];
+    const delay = ours ?? poly;
+    value('v-delay', delay === null ? '—' : ms(delay), delay === null ? null : '毫秒');
+    $('v-delay-sub').textContent = (v.live ? '从目标成交的出块到接口回复' : '从目标成交的出块到模拟下单记账')
+      + (poly === null ? '' : ours === null ? '，都是 Poly 账号' : '。Poly 账号 ' + ms(poly) + ' 毫秒');
     const pts = st.points || [];
     const settledTotal = st.settled_rounds ?? pts.length;
     const ratioNote = st.payoff_ratio !== null && st.payoff_ratio !== undefined
@@ -2781,11 +2819,71 @@
       { label: '市场', cell: (r) => r.market },
     ], frozen) : null);
   }
+  // 份额核对: what the accounts bought that day and how much of it we got after them.
+  function renderShares(v) {
+    sharesData = v;
+    drawShares();
+  }
+  function drawShares() {
+    const v = sharesData;
+    if (!v) return;
+    const leader = $('v-leader').value;
+    const mine = (r) => !leader || r.leader === leader;
+    const followed = v.followed.filter(mine).map((r) => ({ ...r, follow: true }));
+    const watched = v.watched.filter(mine).map((r) => ({ ...r, follow: false }));
+    const all = v.all;
+    // Cut off after two decimals, as the server does in its own texts.
+    const cut = (x) => num(cents(x));
+    const got = Number(all.our_qty) > 0
+      ? '我们买上 ' + cut(all.our_qty) + ' 份' + (all.part ? '（' + all.part + '）' : '')
+      : (all.waiting ? '我们还没有买上' : '我们没有买上');
+    $('v-shares-sub').textContent = v.followed.length
+      ? num(v.followed.length, 0) + ' 个跟单对象买入 ' + cut(all.qty) + ' 份，' + got
+        + (all.at_ratio ? '，照各自的比例约 ' + cut(all.at_ratio) + ' 份' : '')
+      : '';
+    const ways = (r) => {
+      const named = r.went.slice(0, 4).map((x) => x.way + ' ' + cut(x.qty) + ' 份' + (x.part ? '（' + x.part + '）' : ''));
+      const rest = r.went.slice(4).reduce((sum, x) => sum + Number(x.qty), 0);
+      return [...named, rest ? '其他 ' + cut(rest) + ' 份' : ''].filter(Boolean).join('；') || '—';
+    };
+    put('v-shares', table([
+      { label: '账号', cell: (r) => who(r.leader, r.name) },
+      { label: '状态', cell: (r) => (r.follow ? chip('good', '跟单') : chip('neutral', '仅观察')) },
+      { label: '对方买入（份）', num: true, cell: (r) => cut(r.qty) },
+      { label: '对方花费', num: true, cell: (r) => usd(r.cash) },
+      { label: '笔数', num: true, cell: (r) => num(r.buys, 0) },
+      {
+        label: '我们买上（份）',
+        num: true,
+        cell: (r) => (r.follow
+          ? h('strong', { text: cut(r.our_qty) + (r.waiting ? '，' + num(r.waiting, 0) + ' 笔还没有结果' : '') })
+          : '—'),
+      },
+      { label: '占对方', num: true, cell: (r) => (r.follow && r.part) || '—' },
+      { label: '跟单设置', wrap: true, cell: (r) => (r.follow ? r.set : '—') },
+      { label: '照比例约（份）', num: true, cell: (r) => (r.follow && r.at_ratio ? cut(r.at_ratio) : '—') },
+      { label: '对方的份额去向', wrap: true, cell: ways },
+    ], [...followed, ...watched], {
+      empty: leader ? '这一天没有看到该钱包买入' : '这一天没有看到名单里的账号买入',
+      tableClass: 'watch-table',
+    }));
+    // How far off the book was is added up over all accounts.
+    put('v-shares-gaps', v.gaps.length && !leader ? table([
+      { label: '因为盘口没买上的：卖一比我们的限价', cell: (r) => r.gap },
+      { label: '对方的份额', num: true, cell: (r) => cut(r.qty) },
+      { label: '占比', num: true, cell: (r) => r.part || '—' },
+      { label: '笔数', num: true, cell: (r) => num(r.buys, 0) },
+    ], v.gaps) : null);
+    const notes = ['只算当时实时看到的成交，约每分钟更新一次。当前设置：' + v.sizing + '。'];
+    if (v.late) notes.push('另有 ' + num(v.late, 0) + ' 笔买入是断线重连后才补看到的，来不及跟，没有算进来。');
+    if (v.unread) notes.push('另有 ' + num(v.unread, 0) + ' 笔买入的成交记录读不出来，没有算进来。');
+    $('v-shares-note').textContent = notes.join('');
+  }
   function summarizeMissedByMarketClient(missed, rounds) {
     const map = new Map();
     const filledByMarket = new Map();
     for (const r of rounds) {
-      filledByMarket.set(r.market, (filledByMarket.get(r.market) || 0) + 1);
+      filledByMarket.set(r.market, (filledByMarket.get(r.market) || 0) + (r.buys || 0));
     }
     for (const m of missed) {
       let row = map.get(m.market);
@@ -2793,7 +2891,7 @@
         row = {
           market: m.market,
           window: m.window || '',
-          filled_rounds: filledByMarket.get(m.market) || 0,
+          filled_buys: filledByMarket.get(m.market) || 0,
           missed_total: 0,
           order_unfilled: 0,
           latest_ms: m.time_ms || 0,
@@ -2812,7 +2910,7 @@
       .map((row) => ({
         market: row.market,
         window: row.window,
-        filled_rounds: row.filled_rounds,
+        filled_buys: row.filled_buys,
         missed_total: row.missed_total,
         order_unfilled: row.order_unfilled,
         latest_ms: row.latest_ms,
@@ -2853,7 +2951,7 @@
       put('v-missed-markets', table([
         { label: '市场', cell: (r) => r.market },
         { label: '时段', cell: (r) => r.window || '—' },
-        { label: '已成交', num: true, cell: (r) => (r.filled_rounds ? chip('good', num(r.filled_rounds, 0) + ' 场') : '0') },
+        { label: '已成交', num: true, cell: (r) => (r.filled_buys ? chip('good', num(r.filled_buys, 0) + ' 笔') : '0') },
         { label: '未买上', num: true, cell: (r) => num(r.missed_total, 0) + ' 笔' },
         { label: '下单未成', num: true, cell: (r) => (r.order_unfilled ? chip('serious', num(r.order_unfilled, 0) + ' 笔') : '0') },
         {
@@ -2929,6 +3027,7 @@
   // The cluster page as the server last sent it, for the follow buttons and the import box.
   let watchView = null;
   const editable = () => !!(watchView && watchView.follow_editable);
+  const LOCKED = '机器人换上新版本后，才能在这里修改。';
   // An account of either site as the cluster page has it.
   const accountOf = (view, id) => [...((view && view.accounts) || []), ...((view && view.poly) || [])].find((a) => a.address === id);
   const mini = (text, data) => h('button', { type: 'button', class: 'mini', ...data, text });
@@ -4184,7 +4283,9 @@
         ruleWallet = null;
         ruleBase = null;
       }
-      flash(rule ? '单钱包独立风控已保存' : '已恢复该钱包为全局风控', 'ok');
+      // What was entered above a global limit is saved, and does not count for now.
+      const over = view.overruled || [];
+      flash(!rule ? '已恢复该钱包为全局风控' : ['单钱包独立风控已保存', ...over].join('。'), over.length ? 'warn' : 'ok');
       refresh();
     } catch (err) {
       if (err instanceof AuthError) return logout('令牌已失效，请重新输入');
@@ -4357,7 +4458,7 @@
       const ok = await confirmed({
         title: (watchView && watchView.live ? '确认实盘单钱包高风险修改？' : '确认单钱包风控修改？'),
         text: [
-          '目标账号：' + whoLabel + '（' + (checksumAddress(ruleWallet) || ruleWallet) + '）',
+          '目标账号：' + whoLabel + '（' + (polyAddress(ruleWallet) || checksumAddress(ruleWallet) || ruleWallet) + '）',
           posLine,
           '',
           '本次将生效的风险改动：',
@@ -4890,7 +4991,7 @@
   });
 
   // ---------- accounts on Polymarket ----------
-  // Bumped by every edit, check and logout, as `fundersSeq` is.
+  // Bumped by every edit and check of the form and by a logout, as `fundersSeq` is.
   let polySeq = 0;
   function polyError(text) {
     $('poly-error').textContent = text || '';
@@ -4901,9 +5002,9 @@
     const edit = editable();
     const copied = list.filter((a) => a.follow).length;
     $('poly-count').textContent = '跟单 ' + copied + ' 个，只观察 ' + (list.length - copied) + ' 个（最多 ' + (w.poly_limit || 20) + ' 个）';
-    $('poly-note').textContent = '这些账号在 Polymarket 的 BTC 5 分钟场下注后，机器人在 Predict 同一场买同方向' + (w.live ? '，用执行钱包的真钱' : '') + '。'
+    $('poly-note').textContent = '这些账号在 Polymarket 的 ' + (w.poly_rounds || 'BTC 涨跌场') + '下注后，机器人在 Predict 同一场买同方向' + (w.live ? '，用执行钱包的真钱' : '') + '。'
       + '比例、限额、追价、跟卖和 Predict 账号用同一套设置，也可以给单个账号单独设。从添加时起生效，之前的下注不跟。'
-      + '两边结算规则不同：实测 864 场里 104 场（12%）结果相反，多在涨跌很小时，对方赢了我们也可能输。';
+      + '两边结算规则不同：5 分钟场实测 864 场里 104 场（12%）结果相反，多在涨跌很小时，对方赢了我们也可能输。';
     put('w-poly', table([
       { label: '账号', cell: (a) => who(a.address, a.name) },
       { label: '地址', cell: (a) => address(a.address) },
@@ -4929,16 +5030,21 @@
             ? h('span', { title: a.delete_block_reason || '' }, h('button', { type: 'button', class: 'mini', disabled: true, text: '移除' }))
             : mini('移除', { 'data-poly': a.address, 'data-poly-to': 'remove' })),
       },
-    ].filter(Boolean), list, { empty: '还没有添加 Poly 账号' }));
+    ].filter(Boolean), list, { tableClass: 'watch-table', empty: '还没有添加 Poly 账号' }));
     $('poly-form').hidden = !edit;
   }
   // Checks the change, asks, and saves it against the list the check saw. `to` is follow,
-  // watch or remove.
-  async function savePoly(text, to, report) {
-    const seq = ++polySeq;
+  // watch or remove. Whatever the person starts meanwhile, like a pause, ends it, and so
+  // does `stillValid`: the form's text has changed.
+  async function savePoly(text, to, report, stillValid = () => true) {
+    if (!editable()) {
+      report(LOCKED);
+      return false;
+    }
     const session = token;
     const sGen = sessionGen;
-    const valid = () => !!token && token === session && sGen === sessionGen && seq === polySeq;
+    const aGen = ++actionGen;
+    const valid = () => !!token && token === session && sGen === sessionGen && aGen === actionGen && stillValid();
     const change = { text, follow: to === 'follow', remove: to === 'remove' };
     try {
       const plan = await api('/api/poly', 'POST', { ...change, check: true });
@@ -4990,9 +5096,10 @@
     // Without a button, as when a script submits the form, nothing is followed.
     const to = e.submitter && e.submitter.value === 'follow' ? 'follow' : 'watch';
     const buttons = [$('poly-follow'), $('poly-watch')];
+    const seq = ++polySeq;
     for (const b of buttons) b.disabled = true;
     try {
-      const saved = await savePoly($('poly-text').value, to, polyError);
+      const saved = await savePoly($('poly-text').value, to, polyError, () => seq === polySeq);
       if (saved) $('poly-text').value = '';
     } finally {
       for (const b of buttons) b.disabled = false;
@@ -5015,8 +5122,8 @@
     public: '短时间内给很多地址转过账，已判为公共钱包，不再用它做关联',
     contract: '是合约地址，不能用它做关联',
   };
-  // Bumped by every edit, check and logout, so a late reply cannot open a confirm box for
-  // text that has changed.
+  // Bumped by every edit and check of the form and by a logout, so a late reply cannot open a
+  // confirm box for text that has changed.
   let fundersSeq = 0;
   function fundersError(text) {
     $('funders-error').textContent = text || '';
@@ -5036,12 +5143,17 @@
       { label: '操作', cell: (f) => mini('移除', { 'data-funder': f.address }) },
     ], list, { empty: '还没有添加资金钱包。内置的资金地址一直在盯。' }));
   }
-  // Checks the change, asks, and saves it against the list the check saw.
-  async function saveFunders(items, remove, report) {
-    const seq = ++fundersSeq;
+  // Checks the change, asks, and saves it against the list the check saw. It ends as that of
+  // the accounts on Polymarket does.
+  async function saveFunders(items, remove, report, stillValid = () => true) {
+    if (!editable()) {
+      report(LOCKED);
+      return false;
+    }
     const session = token;
     const sGen = sessionGen;
-    const valid = () => !!token && token === session && sGen === sessionGen && seq === fundersSeq;
+    const aGen = ++actionGen;
+    const valid = () => !!token && token === session && sGen === sessionGen && aGen === actionGen && stillValid();
     try {
       const plan = await api('/api/funders', 'POST', { items, remove, check: true });
       if (!valid()) return false;
@@ -5104,9 +5216,10 @@
     if (!items.length) return fundersError('请先填地址');
     if (items.length > most.items) return fundersError('一次最多 ' + most.items + ' 个地址，现在有 ' + items.length + ' 个');
     const button = $('funders-add');
+    const seq = ++fundersSeq;
     button.disabled = true;
     try {
-      const saved = await saveFunders(items.map((i) => ({ address: i.address, name: i.name })), false, fundersError);
+      const saved = await saveFunders(items.map((i) => ({ address: i.address, name: i.name })), false, fundersError, () => seq === fundersSeq);
       if (saved) $('funders-text').value = '';
     } finally {
       button.disabled = false;
@@ -5380,21 +5493,29 @@
       notes.push('实盘两行用接口往返估算，测速不会真的下单。');
       put('l-notes', ...notes.map((t) => h('li', { text: t })));
     }
-    // Real signals
-    const sig = v.signals || {};
-    const st = sig.stages || {};
-    $('s-sub').textContent = st.push ? '最近 ' + num(st.push.n, 0) + ' 次实时决策，单位：毫秒' : '';
-    put('s-stages', st.push ? table(spreadCols('阶段', [samples]), [
-      ['出块 → 收到推送', st.push],
-      ['收到推送 → 区块头就绪', st.header],
-      ['合并等待：卖出等同一订单，主动买入等同一钱包', st.wait],
-      ['等待写入线程', st.queue],
-      ['决策', st.decision],
-      [v.live ? '下单：决策后到接口回复' : '模拟下单：预留并记账', st.order],
-      ['出块 → 决策完成或下单完成', st.total],
-      ['其中下单的信号：出块 → 下单完成', sig.orders],
-    ]) : h('p', { class: 'empty', text: '还没有实时信号。常驻进程以 FEED=network 运行并收到跟踪账号的成交后，这里会按阶段列出耗时。' }));
-    signalRows = sig.recent || [];
+    // Real signals, those of Poly accounts in a table of their own
+    const sites = [v.signals || {}, v.poly || {}];
+    const [n, m] = sites.map((sig) => ((sig.stages || {}).push || {}).n || 0);
+    $('s-sub').textContent = m ? '最近 Predict ' + num(n, 0) + ' 次、Poly ' + num(m, 0) + ' 次实时决策，单位：毫秒'
+      : n ? '最近 ' + num(n, 0) + ' 次实时决策，单位：毫秒' : '';
+    const stagesOf = (sig, name, wait) => {
+      const st = sig.stages || {};
+      return table(spreadCols(name, [samples]), [
+        ['出块 → 收到推送', st.push],
+        ...(st.header ? [['收到推送 → 区块头就绪', st.header]] : []),
+        [wait, st.wait],
+        ['等待写入线程', st.queue],
+        ['决策', st.decision],
+        [v.live ? '下单：决策后到接口回复' : '模拟下单：预留并记账', st.order],
+        ['出块 → 决策完成或下单完成', st.total],
+        ['其中下单的信号：出块 → 下单完成', sig.orders],
+      ]);
+    };
+    put('s-stages',
+      n ? stagesOf(sites[0], m ? 'Predict 账号' : '阶段', '合并等待：卖出等同一订单，主动买入等同一钱包') : null,
+      m ? stagesOf(sites[1], 'Poly 账号', '合并等待：同一个区块里的其余成交') : null,
+      n || m ? null : h('p', { class: 'empty', text: '还没有实时信号。常驻进程以 FEED=network 运行并收到跟踪账号的成交后，这里会按阶段列出耗时。' }));
+    signalRows = sites.flatMap((sig) => sig.recent || []).sort((a, b) => b.observed_ms - a.observed_ms).slice(0, 200);
     drawSignals();
     // History
     $('r-sub').textContent = runs.length ? '最近 ' + runs.length + ' 次，单位：毫秒' : '';
@@ -5520,9 +5641,10 @@
   function flash(text, kind) {
     banner(text, kind, null, false);
     clearTimeout(notice);
+    // Long enough to read it.
     notice = setTimeout(() => {
       if (!$('banner').dataset.stale) banner('');
-    }, 6000);
+    }, Math.max(6000, String(text).length * 150));
   }
   let pollGen = 0;
   function abortStalledPolls() {
@@ -5592,6 +5714,39 @@
     }
     qualityBusy = false;
   }
+  // Every fill of the day is read for it: asked for once a minute, and with another day.
+  async function refreshShares(day) {
+    if (!token || document.hidden || tab !== 'review' || sharesBusy || !day) return;
+    if (sharesDay === day && drawn.has('shares') && (Date.now() - sharesLastAt) < 60000) return;
+    if (sharesDay !== day) {
+      sharesData = null;
+      drawn.delete('shares');
+      $('v-shares-sub').textContent = '正在核对……';
+      $('v-shares-note').textContent = '';
+      put('v-shares');
+      put('v-shares-gaps');
+    }
+    sharesBusy = true;
+    sharesDay = day;
+    const sGen = sessionGen;
+    try {
+      const v = await api('/api/shares?day=' + encodeURIComponent(day), 'GET', {}, 30000);
+      if (sGen !== sessionGen) return;
+      sharesLastAt = Date.now();
+      // Another day may have been picked meanwhile: the next round asks for that one.
+      if (tab === 'review' && v && v.day === reviewData?.day && changed('shares', v)) renderShares(v);
+    } catch (e) {
+      if (sGen !== sessionGen) return;
+      if (e instanceof AuthError) {
+        sharesBusy = false;
+        logout('令牌已失效，请重新输入');
+        return;
+      }
+      if (!sharesData) $('v-shares-sub').textContent = '没能读到，稍后再试';
+    } finally {
+      if (sGen === sessionGen) sharesBusy = false;
+    }
+  }
   async function refresh() {
     clearTimeout(timer);
     if (!token || document.hidden) return;
@@ -5632,6 +5787,7 @@
           data?.day ?? '',
         ].join(':');
         void refreshQuality(qKey, !drawn.has('quality'));
+        void refreshShares(data?.day);
       }
       setStale(null);
       $('updated').textContent = '更新于 ' + clockFmt.format(new Date());
@@ -5698,7 +5854,10 @@
     reviewDay = today && today.value === e.target.value ? '' : e.target.value;
     refresh();
   });
-  $('v-leader').addEventListener('change', drawReviewTables);
+  $('v-leader').addEventListener('change', () => {
+    drawReviewTables();
+    drawShares();
+  });
   $('d-reason').addEventListener('change', drawDecisions);
   $('d-search').addEventListener('input', drawDecisions);
   $('d-missed').addEventListener('change', drawDecisions);
@@ -5843,6 +6002,10 @@
     qualityBusy = false;
     qualityStampKey = '';
     qualityLastAt = 0;
+    sharesBusy = false;
+    sharesDay = null;
+    sharesLastAt = 0;
+    sharesData = null;
     failStreak = 0;
     drawn.clear();
     watchSelected.clear();

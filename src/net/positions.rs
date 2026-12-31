@@ -29,7 +29,7 @@ pub(super) fn tokens_for(yield_bearing: bool, neg_risk: bool) -> &'static str {
     }
 }
 /// Dynamic arrays in ABI calldata use byte offsets relative to the first argument.
-fn encode(m: &Market, wallets: &[String]) -> Result<String> {
+pub(super) fn encode(m: &Market, wallets: &[String]) -> Result<String> {
     let selector = keccak("balanceOfBatch(address[],uint256[])");
     let len = wallets.len() * 2;
     let mut data = format!(
@@ -59,7 +59,7 @@ fn encode(m: &Market, wallets: &[String]) -> Result<String> {
     data.push_str(&pair.repeat(wallets.len()));
     Ok(data)
 }
-fn decode(values: &str, wallets: &[String]) -> Result<BTreeMap<String, [Amount; 2]>> {
+pub(super) fn decode(values: &str, wallets: &[String]) -> Result<BTreeMap<String, [Amount; 2]>> {
     let len = wallets.len() * 2;
     ensure!(hex(values, (len + 2) * 32), "balanceOfBatch 返回数量异常");
     let word = |i: usize| &values[2 + 64 * i..2 + 64 * (i + 1)];
@@ -150,7 +150,7 @@ impl Network {
             }
             snapshots.push((
                 m.id.clone(),
-                self.http.holdings(&m, &accounts, &head).await?,
+                self.later.holdings(&m, &accounts, &head).await?,
             ));
         }
         if snapshots.is_empty() {
@@ -158,7 +158,7 @@ impl Network {
         }
         // Whether that block is still on the chain is for the confirmed scan to decide.
         ensure!(
-            self.http.header(head.height).await?.hash == head.hash,
+            self.later.header(head.height).await?.hash == head.hash,
             "持仓核对期间区块头变化"
         );
         let woke_any = self

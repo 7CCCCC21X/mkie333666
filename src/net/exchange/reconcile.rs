@@ -1,6 +1,7 @@
 //! Durable dispatch and hash-based reconciliation. A successful POST is never a fill.
 use super::{
     Exchange, Plan, State, Submission,
+    preflight::confirmed,
     signing::size_step,
     venue::{CancelOutcome, NotSent, VenueHttpError},
 };
@@ -23,7 +24,8 @@ use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    sync::Arc,
+    collections::{BTreeMap, btree_map::Entry},
+    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 use tokio::time::sleep;
@@ -1377,7 +1379,108 @@ pub fn settle(c: &mut Connection, cfg: &Config, confirmed: bool, t: i64) -> Resu
     }
     Ok(text.join("\n\n"))
 }
+/// How old the newest block of the confirmed scan may be for an order to be checked no
+/// further than that. A round comes every second or two as long as the nodes keep up.
+const RECORD_FRESH_MS: i64 = 5_000;
+/// How long a check waits for nodes that say they are asked too often, for an order that has
+/// stopped opening already.
+const LATE_PATIENCE_MS: i64 = 15_000;
+/// A check gave way to an order that has yet to be sent. It says nothing of its own order.
+#[derive(Debug)]
+struct OrderFirst;
+impl std::fmt::Display for OrderFirst {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("链上成交还没核对完，先发出新订单")
+    }
+}
+impl std::error::Error for OrderFirst {}
+/// Until when the check of a sent order waits for nodes that say they are asked too often. An
+/// order without a result by its deadline stops opening, and waiting does not put that off.
+fn patience(job: &Job, time: i64, reconcile_ms: i64) -> i64 {
+    match job.submission.attempted {
+        Some(sent) if job.intent.status == Status::Pending => sent + reconcile_ms,
+        _ => time + LATE_PATIENCE_MS,
+    }
+}
+/// A read of the chain for the result of a sent order, by the exchange `$x`. When it fails
+/// because a node says that it is asked too often, it is made again, up to `$until`: the
+/// request then waits for the node that is ready first. The check used to fail as a whole, and
+/// the next one asked again for all that this one had read, while the order ran out of time.
+///
+/// An order that has yet to be sent comes first: the read ends with [`OrderFirst`].
+///
+/// A macro for the reason `patient!` of the confirmed scan is one.
+macro_rules! result_read {
+    ($x:expr, $net:expr, $until:expr, $read:expr) => {
+        loop {
+            let told = $net.http.limits_told();
+            let read = tokio::select! {
+                biased;
+                read = $read => read,
+                () = $x.order_to_send() => Err(anyhow::Error::new(OrderFirst)),
+            };
+            match read {
+                Err(e)
+                    if !e.is::<OrderFirst>()
+                        && now() < $until
+                        && $net.http.limits_told() != told => {}
+                done => break done,
+            }
+        }
+    };
+}
+/// The fills of the order of `job` in the blocks `from` to `end`, as the node has them.
+async fn own_logs(net: &Network, job: &Job, from: u64, end: u64) -> Result<Vec<Log>> {
+    let plan = &job.submission.plan;
+    if plan.protocol == Protocol::Legacy {
+        let topics = serde_json::json!([*FILLED, job.hash, topic_address(&plan.wallet)]);
+        let exchange = serde_json::json!(plan.exchange);
+        return net.http.logs(from, end, exchange, topics).await;
+    }
+    let (exchange, topics) = (
+        serde_json::json!(PREDICT_EXCHANGE),
+        serde_json::json!([*ORDERS_MATCHED]),
+    );
+    let mut matched = vec![];
+    for l in net.http.logs(from, end, exchange, topics).await? {
+        ensure!(!l.removed, "节点返回已撤销的执行日志");
+        // Never silently skip malformed or unknown-version OrdersMatched logs
+        // before advancing the evidence checkpoint (ORD-07).
+        let raw = l.raw_orders_matched()?;
+        if raw.iter().any(|r| r.0 == job.hash && r.1 == plan.wallet) {
+            matched.push(l);
+        }
+    }
+    Ok(matched)
+}
 impl Exchange {
+    /// Comes back once an order has been made that is still to be sent.
+    async fn order_to_send(&self) {
+        while !self.to_send.load(Ordering::Acquire) {
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
+    /// The block up to which an order is checked: as a rule the newest of the confirmed scan,
+    /// `head`. The scan keeps the record of every watched wallet and asks for much more than
+    /// one order needs. When the nodes allow few requests it falls behind, and an order that
+    /// waited for it would have no result in time. So once `head` is old, the block that a
+    /// wallet check would take now counts, which is as far below the tip. Not while a
+    /// reorganisation has `stopped` everything: then a person decides what stands.
+    ///
+    /// Also whether the node that is asked first has just given that block.
+    async fn up_to(&self, net: &Network, head: &Head, stopped: bool) -> Result<(Head, bool)> {
+        let t = now();
+        if stopped || t - head.time <= RECORD_FRESH_MS {
+            return Ok((head.clone(), false));
+        }
+        let oldest = t - net.cfg.reconcile_ms.min(10_000);
+        let (_, own, _) = confirmed(&net.http, net.cfg.blocks, oldest).await?;
+        Ok(if own.height > head.height {
+            (own, true)
+        } else {
+            (head.clone(), false)
+        })
+    }
     async fn evidence(&self, net: &Network, job: &Job) -> Result<Evidence> {
         let k = format!("proof:{}", job.hash);
         let key = k.clone();
@@ -1385,16 +1488,22 @@ impl Exchange {
             .db
             .run(move |c| Ok(db::get::<Evidence>(c, &key)?.unwrap_or_default()))
             .await?;
-        let Some(head) = net.db.run(|c| db::get::<Head>(c, "head")).await? else {
-            bail!("尚无确认快照")
-        };
+        let (head, stopped) = net
+            .db
+            .run(|c| Ok((db::get::<Head>(c, "head")?, db::flag(c, "reorg")?)))
+            .await?;
+        let head = head.context("尚无确认快照")?;
+        let until = patience(job, now(), net.cfg.reconcile_ms);
         if let Some(prev) = &e.checkpoint
-            && !net.http.stands(prev).await?
+            && !result_read!(self, net, until, net.http.stands(prev))?
         {
             // Once the confirmed scan has started again after a reorganisation, the fills of
             // this order are read again from the block it was signed at. Until then the scan
             // relies on the replaced blocks too, and decides what becomes of them.
-            ensure!(net.http.stands(&head).await?, "核对执行记录期间区块头变化");
+            ensure!(
+                result_read!(self, net, until, net.http.stands(&head))?,
+                "核对执行记录期间区块头变化"
+            );
             let (key, hash, at) = (k.clone(), job.hash.clone(), prev.height);
             net.db
                 .atomic(move |c| {
@@ -1416,57 +1525,46 @@ impl Exchange {
             .checkpoint
             .as_ref()
             .map_or(job.submission.from, |prev| prev.height);
+        let (head, given) = result_read!(self, net, until, self.up_to(net, &head, stopped))?;
         if from >= head.height {
             return Ok(e);
         }
-        let end = head.height.min(from + net.cfg.max_block_range);
-        let last = net.http.header(end).await?;
-        let rows = match job.submission.plan.protocol {
-            Protocol::Legacy => {
-                net.http
-                    .logs(
-                        from + 1,
-                        end,
-                        serde_json::json!(job.submission.plan.exchange),
-                        serde_json::json!([
-                            *FILLED,
-                            job.hash,
-                            topic_address(&job.submission.plan.wallet)
-                        ]),
-                    )
-                    .await?
-            }
-            Protocol::Predict => {
-                let all = net
-                    .http
-                    .logs(
-                        from + 1,
-                        end,
-                        serde_json::json!(PREDICT_EXCHANGE),
-                        serde_json::json!([*ORDERS_MATCHED]),
-                    )
-                    .await?;
-                let mut matched = vec![];
-                for l in all {
-                    ensure!(!l.removed, "节点返回已撤销的执行日志");
-                    // Never silently skip malformed or unknown-version OrdersMatched logs
-                    // before advancing the evidence checkpoint (ORD-07).
-                    let raw = l.raw_orders_matched()?;
-                    if raw
-                        .iter()
-                        .any(|r| r.0 == job.hash && r.1 == job.submission.plan.wallet)
-                    {
-                        matched.push(l);
-                    }
+        let near = net.cfg.max_block_range;
+        let mut reach = net.cfg.catch_up_block_range.max(near);
+        let (last, rows) = loop {
+            let end = head.height.min(from + reach);
+            // A node that has yet to see the last of these blocks leaves out what is in it
+            // without a word. So it is asked for that block before it is asked for the logs.
+            let last = if given && end == head.height {
+                head.clone()
+            } else {
+                result_read!(self, net, until, net.http.header(end))?
+            };
+            let told = net.http.limits_told();
+            match result_read!(self, net, until, own_logs(net, job, from + 1, end)) {
+                // The node may give fewer blocks at once than it was asked for.
+                Err(e)
+                    if end > from + near
+                        && !e.is::<OrderFirst>()
+                        && net.http.limits_told() == told =>
+                {
+                    reach = near;
                 }
-                matched
+                rows => break (last, rows?),
             }
         };
+        let end = last.height;
+        let mut blocks = BTreeMap::from([(end, last.clone())]);
         let mut logs = vec![];
         for mut l in rows {
             let (n, _) = l.order()?;
             ensure!(n > from && n <= end && !l.removed, "执行日志区块异常");
-            let h = net.http.header(n).await?;
+            let h = match blocks.entry(n) {
+                Entry::Occupied(read) => read.into_mut(),
+                Entry::Vacant(new) => {
+                    new.insert(result_read!(self, net, until, net.http.header(n))?)
+                }
+            };
             ensure!(
                 l.block_hash
                     .as_ref()
@@ -1478,7 +1576,7 @@ impl Exchange {
         }
         // Nothing of this step is stored yet. The next poll reads it again.
         ensure!(
-            net.http.header(end).await?.hash == last.hash
+            result_read!(self, net, until, net.http.header(end))?.hash == last.hash
                 && (end < head.height || head.hash == last.hash),
             "核对执行记录期间区块头变化"
         );
@@ -1980,8 +2078,10 @@ impl Exchange {
         let (state, remote, by_owner) = match answer {
             Ok(v) => v,
             Err((code, why)) => {
-                let proof = self.evidence(net, job).await;
-                let proof = proof.map_err(|e| anyhow!("{why}；{e}"))?;
+                let proof = match self.evidence(net, job).await {
+                    Err(e) if !e.is::<OrderFirst>() => bail!("{why}；{e}"),
+                    proof => proof?,
+                };
                 return self.settle_by_chain(net, job, proof, code, why).await;
             }
         };
@@ -2533,6 +2633,8 @@ impl Exchange {
     pub(super) async fn orders(&self, net: &Network) -> Result<()> {
         loop {
             let cfg = Arc::clone(&net.cfg);
+            // Whatever has been made up to here is found below.
+            self.to_send.store(false, Ordering::Release);
             // Most 2s ticks find nothing open. Check the partial index read-only before taking
             // an IMMEDIATE write lock on the priority lane.
             let (jobs, voided) = net
@@ -2557,7 +2659,7 @@ impl Exchange {
                 }
             }
             if !jobs.is_empty() {
-                let mut failed = None;
+                let (mut failed, mut order_first) = (None, false);
                 for j in jobs {
                     let result = if j.send {
                         self.dispatch(net, &j).await
@@ -2569,8 +2671,15 @@ impl Exchange {
                         if gives_up(&j, now(), net.cfg.reconcile_ms) {
                             self.unknown(net, &j.hash, &why).await?;
                         }
+                        order_first = e.is::<OrderFirst>();
+                        if order_first {
+                            break;
+                        }
                         failed = Some(why);
                     }
+                }
+                if order_first {
+                    continue;
                 }
                 net.health_of("本人订单检查", failed.map_or(Ok(()), Err))
                     .await?;

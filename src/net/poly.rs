@@ -17,8 +17,9 @@
 //! list is looked at every few seconds.
 use super::{
     Network, backoff,
-    chain::{Behind, balance_answers, balance_calls},
+    chain::Behind,
     http::ReadClients,
+    many::{balance_answers, balance_calls},
     socket::{self, Socket},
 };
 use crate::{

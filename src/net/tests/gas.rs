@@ -34,6 +34,8 @@ struct Chain {
     asked: Mutex<Vec<String>>,
     /// Whose transfers were asked for, as each such question named the senders.
     senders: Mutex<Vec<String>>,
+    /// When each question came.
+    came: Mutex<Vec<std::time::Instant>>,
 }
 impl Chain {
     /// How far the count of `a` has come with everything added so far.
@@ -121,6 +123,7 @@ impl Chain {
         let full = method == "eth_getBlockByNumber" && p[1] == json!(true);
         let what = if full { "full" } else { method };
         self.asked.lock().unwrap().push(what.to_owned());
+        self.came.lock().unwrap().push(std::time::Instant::now());
         if self.down.lock().unwrap().contains(what) {
             let error = json!({"code": -32000, "message": "missing trie node"});
             return (200, json!({"jsonrpc": "2.0", "id": 1, "error": error}));
@@ -269,6 +272,47 @@ fn at(nonce: u64, block: u64, misses: u32) -> (u64, u64, u32) {
 }
 fn made_up(i: u32) -> String {
     format!("0x{i:040x}")
+}
+
+/// The scan and the checks beside it can wait. Once the nodes refuse requests, those of all of
+/// them come one at a time, and leave the rest to the orders.
+#[tokio::test]
+async fn the_scan_and_the_checks_beside_it_leave_room_once_nodes_refuse_requests() -> Result<()> {
+    let b = Watching::start().await?;
+    b.net
+        .cache
+        .write()
+        .await
+        .markets
+        .insert("77".to_owned(), market()?);
+    // Something for each of them to do.
+    let fresh = made_up(0xf1);
+    b.chain.send(105, &b.source, Some(&fresh), "0.004", "0x");
+    b.net.http.refused();
+    b.net.later.rpc("eth_blockNumber", json!([])).await?;
+    for what in ["scan", "gas", "candidate", "shares"] {
+        // The last request before is one of those that can wait, and so is the one after.
+        let last = b.chain.came.lock().unwrap().pop().context("no request")?;
+        *b.chain.came.lock().unwrap() = vec![last];
+        match what {
+            "scan" => b.scan(106).await?,
+            "gas" => b.net.gas_once().await?,
+            "candidate" => {
+                assert!(b.graph()?.candidates.contains_key(&fresh));
+                b.net.review_once().await?;
+            }
+            // This chain knows nothing of shares. How it is asked is what counts here.
+            _ => assert!(b.net.positions_once().await.is_err()),
+        }
+        b.net.later.rpc("eth_blockNumber", json!([])).await?;
+        let came = b.chain.came.lock().unwrap().clone();
+        assert!(came.len() > 2, "{what} asked nothing");
+        for (i, pair) in came.windows(2).enumerate() {
+            let apart = pair[1] - pair[0];
+            assert!(apart >= Duration::from_millis(100), "{what} {i}: {apart:?}");
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]

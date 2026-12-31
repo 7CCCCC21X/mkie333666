@@ -1171,6 +1171,44 @@ fn steps(ranges: &[(u64, u64)]) -> Vec<u64> {
     ranges.iter().map(|(from, to)| to - from + 1).collect()
 }
 
+/// The questions in a call of [`MULTICALL`], as that contract reads them: each a contract and
+/// what it is asked. Every offset counts the bytes from the beginning of the list it is in.
+pub(super) fn questions(data: &str) -> Vec<(String, String)> {
+    let data = data.strip_prefix("0x252dba42").unwrap();
+    let word = |at: usize| usize::from_str_radix(&data[2 * at..2 * at + 64], 16).unwrap();
+    let list = word(0);
+    let entries = list + 32;
+    let one = |i: usize| {
+        let entry = entries + word(entries + 32 * i);
+        let contract = &data[2 * entry..2 * entry + 64];
+        assert_eq!(&contract[..24], "0".repeat(24));
+        let question = entry + word(entry + 32);
+        let (from, digits) = (2 * (question + 32), 2 * word(question));
+        (
+            format!("0x{}", &contract[24..]),
+            format!("0x{}", &data[from..from + digits]),
+        )
+    };
+    (0..word(list)).map(one).collect()
+}
+/// What that contract returns at `block` when the questions have these answers.
+pub(super) fn answered(block: u64, answers: &[String]) -> String {
+    let (mut offsets, mut list) = (String::new(), String::new());
+    for answer in answers {
+        let answer = answer.strip_prefix("0x").unwrap();
+        offsets += &format!("{:064x}", 32 * answers.len() + list.len() / 2);
+        list += &format!("{:064x}{answer}", answer.len() / 2);
+        while list.len() % 64 != 0 {
+            list.push('0');
+        }
+    }
+    format!(
+        "0x{block:064x}{:064x}{:064x}{offsets}{list}",
+        64,
+        answers.len()
+    )
+}
+
 /// What a wallet holds on the nodes of the balance tests, for each one another amount.
 fn holds(wallet: &str) -> Amount {
     Amount(1 + u128::from_str_radix(&wallet[wallet.len() - 8..], 16).unwrap())
@@ -1183,7 +1221,6 @@ struct Asked {
     at_once: bool,
 }
 impl Asked {
-    /// Every offset counts the bytes from the beginning of the list it is in.
     fn read(v: &Value) -> Self {
         let p = &v["params"];
         let (to, data) = (p[0]["to"].as_str(), p[0]["data"].as_str().unwrap());
@@ -1202,19 +1239,12 @@ impl Asked {
             };
         }
         assert_eq!(to, Some(MULTICALL));
-        let data = data.strip_prefix("0x252dba42").unwrap();
-        let word = |at: usize| usize::from_str_radix(&data[2 * at..2 * at + 64], 16).unwrap();
-        let list = word(0);
-        let entries = list + 32;
-        let one = |i: usize| {
-            let entry = entries + word(entries + 32 * i);
-            assert_eq!(data[2 * entry..2 * entry + 64], topic_address(USDT)[2..]);
-            let question = entry + word(entry + 32);
-            let from = 2 * (question + 32);
-            wallet(&data[from..from + 2 * word(question)])
+        let one = |(contract, question): &(String, String)| {
+            assert_eq!(contract, USDT);
+            wallet(&question[2..])
         };
         Self {
-            wallets: (0..word(list)).map(one).collect(),
+            wallets: questions(data).iter().map(one).collect(),
             block,
             at_once: true,
         }
@@ -1398,7 +1428,8 @@ async fn a_check_of_the_balances_gets_through_a_rate_limit() -> Result<()> {
     let started = std::time::Instant::now();
     let e = p.net.balances(&all, 990).await.unwrap_err().to_string();
     assert!(e.contains("限流中"), "{e}");
-    assert!(started.elapsed() < Duration::from_secs(1));
+    // Only until it was the turn of the second request, which is a second at most.
+    assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(count.load(SeqCst), 3, "a node that is to be left alone is");
     assert_eq!(p.asked(), []);
     Ok(())
@@ -5207,6 +5238,39 @@ async fn an_announced_header_comes_from_whichever_node_answers_first() -> Result
     mode.store(0, SeqCst);
     assert!(one.header_race(json!(["0x7f", false])).await?.is_some());
     task.abort();
+    Ok(())
+}
+
+/// What can wait goes apart once no node takes a request, and not when another node takes what
+/// one refuses. What cannot wait is never held up, but counts.
+#[tokio::test]
+async fn what_can_wait_goes_apart_once_no_node_takes_a_request() -> Result<()> {
+    let (http, (modes, _asked, _mocks)) = two_nodes(0, 0).await?;
+    let later = http.queued(queue::Place::After);
+    for i in 0..5 {
+        assert_eq!(later.rpc("eth_blockNumber", json!([])).await?, "0x80");
+        // From the second time on the first node is limited, and the other one answers.
+        modes[0].store(7, SeqCst);
+        assert!(later.gap().is_zero(), "{i}");
+    }
+    assert!(http.limits_told() > 0);
+    // Now the other one is limited as well, for a minute.
+    modes[1].store(7, SeqCst);
+    assert!(http.rpc("eth_blockNumber", json!([])).await.is_err());
+    assert!(later.gap().is_zero(), "nobody has waited yet");
+    assert!(later.rpc("eth_blockNumber", json!([])).await.is_err());
+    assert!(later.gap() >= Duration::from_millis(200));
+    // The next one that can wait does, and one that cannot does not.
+    let started = std::time::Instant::now();
+    for _ in 0..20 {
+        assert!(http.rpc("eth_blockNumber", json!([])).await.is_err());
+    }
+    assert!(started.elapsed() < Duration::from_millis(100));
+    assert!(later.rpc("eth_blockNumber", json!([])).await.is_err());
+    assert!(started.elapsed() >= Duration::from_millis(150));
+    // None of them was sent, as both nodes were known to be limited. They count all the same,
+    // or the gap would have become shorter by now.
+    assert_eq!(later.gap(), Duration::from_millis(200));
     Ok(())
 }
 

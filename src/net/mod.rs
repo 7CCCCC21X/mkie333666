@@ -685,6 +685,8 @@ impl Archive {
 #[derive(Clone)]
 pub struct Network {
     http: ReadClients,
+    /// The same nodes for what can wait: the scan of the chain and the checks beside it.
+    later: ReadClients,
     db: Writer,
     engine: Arc<Engine>,
     cfg: Arc<Config>,
@@ -751,6 +753,7 @@ impl Network {
         cache.recorded_since = chain::recorded_since(&conn)?.unwrap_or(i64::MAX);
         let ws_count = http.bsc_ws.len();
         Ok(Self {
+            later: http.queued(queue::Place::After),
             http,
             db: Writer::start(path)?,
             engine: Arc::new(Engine::new(&cfg, &watch)),
@@ -1049,9 +1052,11 @@ async fn backoff(failures: &mut u32) {
     sleep(Duration::from_millis(delay.max(100))).await;
 }
 pub mod chain;
+mod many;
 pub mod poly;
 mod positions;
 pub mod predict;
+mod queue;
 impl Network {
     async fn predict_loop(&self) -> Result<()> {
         if !self.http.has_api() {

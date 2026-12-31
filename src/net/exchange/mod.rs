@@ -1,5 +1,6 @@
 //! Optional execution module. Neither compilation nor authentication enables it by itself.
 //! Only market orders with signed protection. No allowance grants, chain writes or transfers.
+mod ask;
 mod preflight;
 mod reconcile;
 mod signing;
@@ -20,7 +21,15 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use signing::{Plan, Signer};
-use std::{env, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    env,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{sync::Notify, time::timeout};
 use venue::Venue;
 
@@ -234,6 +243,8 @@ pub(crate) struct Exchange {
     wake: Notify,
     /// Asks the wallet check to run now, after an order has settled.
     recheck: Notify,
+    /// An order was made since the order loop last looked for some, and has yet to be sent.
+    to_send: AtomicBool,
     /// Execution lease owner ID for pre-send / pre-cancel verification (C03).
     lease_id: Option<String>,
     /// True in `--reconcile-only` mode: skips all order submission AND `cancel_owned` mutations (C03).
@@ -468,6 +479,7 @@ impl Exchange {
             exit: exit.map(|(pe, _)| pe.clone()),
         };
         db::put(c, &format!("job:{}", i.hash), &job)?;
+        self.to_send.store(true, Ordering::Release);
         self.wake.notify_one();
         Ok(true)
     }
@@ -589,6 +601,7 @@ impl Network {
             api: Venue::new(signer)?,
             wake: Notify::new(),
             recheck: Notify::new(),
+            to_send: AtomicBool::new(false),
             lease_id,
             reconcile_only,
         });

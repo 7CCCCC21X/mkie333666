@@ -1,3 +1,4 @@
+use super::queue::{Place, Queue};
 use crate::{
     telegram::secret,
     units::{clock_seconds, now},
@@ -74,6 +75,10 @@ pub struct ReadClients {
     /// first from then on.
     rpc: Arc<[Node]>,
     rpc_in_use: Arc<AtomicUsize>,
+    /// Where this client's requests to the nodes wait when those are asked too often. They go
+    /// at once when it has no place there.
+    queue: Arc<Queue>,
+    place: Option<Place>,
     api: Url,
     api_v2: Url,
     /// Tried in turn: a WebSocket session that fails moves on to the next node.
@@ -240,6 +245,8 @@ impl ReadClients {
                 })
                 .collect(),
             rpc_in_use: Arc::default(),
+            queue: Arc::default(),
+            place: None,
             api: "https://api.predict.fun/v1/".parse()?,
             api_v2: "https://api.predict.fun/v2/".parse()?,
             bsc_ws: bsc_ws.into(),
@@ -313,6 +320,16 @@ impl ReadClients {
             sleep(Duration::from_millis(ms as u64)).await;
         }
     }
+    /// As if no node had taken a request.
+    #[cfg(test)]
+    pub(crate) fn refused(&self) {
+        self.queue.refused();
+    }
+    /// How far apart requests that can wait go now.
+    #[cfg(test)]
+    pub(crate) fn gap(&self) -> Duration {
+        self.queue.gap()
+    }
     /// Has the Predict API pause until then, for the tests.
     #[cfg(test)]
     pub(crate) fn pause_api(&self, until: i64) {
@@ -347,6 +364,13 @@ impl ReadClients {
         }
         Ok((res.status().as_u16(), started.elapsed()))
     }
+    /// The same client for requests to the nodes that can wait: see `queue`.
+    pub(crate) fn queued(&self, place: Place) -> Self {
+        Self {
+            place: Some(place),
+            ..self.clone()
+        }
+    }
     pub async fn rpc(&self, method: &str, params: Value) -> Result<Value> {
         self.rpc_opt(method, params)
             .await?
@@ -372,9 +396,13 @@ impl ReadClients {
             ),
             "不支持的 RPC 方法"
         );
+        if let Some(place) = self.place {
+            self.queue.turn(place).await;
+        }
         let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
         let count = self.rpc.len();
         let first = self.rpc_in_use.load(Ordering::Relaxed) % count;
+        let told = self.limits_told();
         let (mut empty, mut failure) = (false, None::<anyhow::Error>);
         // What became of the leader, for the log line when another node takes over.
         let mut leader = String::new();
@@ -411,6 +439,9 @@ impl ReadClients {
         }
         if empty {
             return Ok(None);
+        }
+        if soonest.is_some() || self.limits_told() != told {
+            self.queue.refused();
         }
         let Some((until, i)) = soonest else {
             return Err(failure.unwrap_or_else(|| anyhow::anyhow!("BSC 节点请求失败")));

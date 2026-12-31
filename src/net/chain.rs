@@ -2,6 +2,7 @@
 use super::{
     Network, WsHub, backoff,
     http::{ReadClients, host},
+    many::{balance_answers, balance_calls},
     socket,
 };
 use crate::{
@@ -11,8 +12,7 @@ use crate::{
     engine::{Hold, Observation, brief, source_faults},
     monitor::{Balances, Graph, Tracker},
     protocol::{
-        FILLED, Log, ORDERS_MATCHED, Protocol, Side, TRANSFER, Transfer, keccak, scalar,
-        topic_address,
+        FILLED, Log, ORDERS_MATCHED, Protocol, Side, TRANSFER, Transfer, scalar, topic_address,
     },
     units::*,
 };
@@ -630,45 +630,6 @@ impl Behind {
         }
     }
 }
-/// The call of [`MULTICALL`] that reads how much of `token` each of `wallets` has: a list of
-/// contracts with what each is asked. Offsets count bytes from the first one of the list.
-pub(super) fn balance_calls(token: &str, wallets: &[String]) -> Result<String> {
-    // The contract, where its question begins, how long that is, and the question itself,
-    // a selector and an address, filled up to whole words.
-    const ENTRY: usize = 5 * 32;
-    let (count, token) = (wallets.len(), topic_address(token));
-    let selector = keccak("aggregate((address,bytes)[])");
-    let mut data = format!("{}{:064x}{count:064x}", &selector[..10], 32);
-    for i in 0..count {
-        data.push_str(&format!("{:064x}", 32 * count + ENTRY * i));
-    }
-    for wallet in wallets {
-        let (wallet, fill) = (topic_address(&address(wallet)?), "0".repeat(56));
-        data.push_str(&format!("{}{:064x}{:064x}", &token[2..], 64, 36));
-        data.push_str(&format!("70a08231{}{fill}", &wallet[2..]));
-    }
-    Ok(data)
-}
-/// What that call returned: the block it ran at, and the balances in the order asked for.
-/// With `n`, that has to be the block.
-pub(super) fn balance_answers(data: &str, wallets: &[String], n: Option<u64>) -> Result<Balances> {
-    let count = wallets.len();
-    ensure!(hex(data, 32 * (3 + 3 * count)), "批量余额返回数量异常");
-    let word = |i: usize| Amount::from_hex(&data[2 + 64 * i..2 + 64 * (i + 1)]);
-    let is = |i: usize, v: usize| Ok::<_, anyhow::Error>(word(i)?.0 == v as u128);
-    if let Some(n) = n {
-        ensure!(word(0)?.0 == u128::from(n), "批量余额来自另一个区块");
-    }
-    ensure!(is(1, 64)? && is(2, count)?, "批量余额返回格式异常");
-    let mut found = Balances::new();
-    for (i, wallet) in wallets.iter().enumerate() {
-        let at = 3 + count + 2 * i;
-        let laid = is(3 + i, 32 * count + 64 * i)? && is(at, 32)?;
-        ensure!(laid, "批量余额返回格式异常");
-        found.insert(wallet.clone(), word(at + 1)?);
-    }
-    Ok(found)
-}
 /// What an address holds as code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Code {
@@ -897,7 +858,8 @@ impl Network {
             let topics = json!([*FILLED, null, chunk]);
             let filled = patient!(
                 self,
-                self.http.logs(start, end, json!(EXCHANGES), topics.clone())
+                self.later
+                    .logs(start, end, json!(EXCHANGES), topics.clone())
             )?;
             for log in filled {
                 ensure!(
@@ -912,7 +874,7 @@ impl Network {
             let topics = json!([*ORDERS_MATCHED]);
             let matched = patient!(
                 self,
-                self.http
+                self.later
                     .logs(start, end, json!(PREDICT_EXCHANGE), topics.clone())
             )?;
             for log in matched {
@@ -945,11 +907,11 @@ impl Network {
             for chunk in keys.chunks(64) {
                 let (sent, got) = (json!([*TRANSFER, chunk]), json!([*TRANSFER, null, chunk]));
                 let mut rows =
-                    patient!(self, self.http.logs(start, end, json!(USDT), sent.clone()))?;
+                    patient!(self, self.later.logs(start, end, json!(USDT), sent.clone()))?;
                 if depth == 0 {
                     rows.extend(patient!(
                         self,
-                        self.http.logs(start, end, json!(USDT), got.clone())
+                        self.later.logs(start, end, json!(USDT), got.clone())
                     )?);
                 }
                 for log in rows {
@@ -1032,11 +994,11 @@ impl Network {
     }
     /// The newest block of the node asked first, for the scan: see `patient`.
     async fn newest(&self) -> Result<u64> {
-        patient!(self, self.http.tip())
+        patient!(self, self.later.tip())
     }
     /// The header of block `n`, for the scan: see `patient`.
     async fn header(&self, n: u64) -> Result<Head> {
-        patient!(self, self.http.header(n))
+        patient!(self, self.later.header(n))
     }
     /// The balances of `addresses` at block `n`, for the scan: see `patient`. A check reads
     /// those of all watched wallets. With a request for each of them, a node that limits the
@@ -1047,12 +1009,12 @@ impl Network {
         let mut found = Balances::new();
         for some in all.chunks(BALANCES_AT_ONCE) {
             let told = self.http.limits_told();
-            match patient!(self, self.http.balances(some, n)) {
+            match patient!(self, self.later.balances(some, n)) {
                 Ok(read) => found.extend(read),
                 Err(e) if self.http.limits_told() != told => return Err(e),
                 Err(_) => {
                     for a in some {
-                        let value = patient!(self, self.http.balance(a, n))?;
+                        let value = patient!(self, self.later.balance(a, n))?;
                         found.insert(a.clone(), value);
                     }
                 }
@@ -1101,7 +1063,7 @@ impl Network {
             }
             if restart {
                 ensure!(p.height < confirmed, "还没有更新的确认区块");
-            } else if !patient!(self, self.http.stands(p))? {
+            } else if !patient!(self, self.later.stands(p))? {
                 return Err(Replaced(p.height).into());
             } else {
                 seen.stood = true;
@@ -1183,7 +1145,7 @@ impl Network {
         let mut contracts = BTreeSet::new();
         for a in relay_senders {
             // The newest state: nodes no longer have that of a block far behind.
-            if patient!(self, self.http.contract(&a, confirmed))? {
+            if patient!(self, self.later.contract(&a, confirmed))? {
                 contracts.insert(a);
             }
         }

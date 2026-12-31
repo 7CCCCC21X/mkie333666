@@ -1,12 +1,14 @@
 //! All HTTP calls terminate on loopback. No mainnet SDK provider, wallets or user tokens.
 use super::*;
 use crate::{
-    config::USDT,
+    config::{MULTICALL, USDT},
     engine::{Engine, ExitWait, Observation, PendingExit, load_pending_exits},
     net::{
         exchange::{State, signing::Signer, venue::Venue},
         http::ReadClients,
-        tests::{Mock, amount, block, local_ws, market, rpc, settings, upgrade},
+        tests::{
+            Mock, amount, answered, block, local_ws, market, questions, rpc, settings, upgrade,
+        },
     },
     protocol::TRANSFER,
     protocol::{Book, Direction, Fill, keccak},
@@ -60,6 +62,16 @@ struct Calls {
     winning: Mutex<std::collections::BTreeMap<String, Option<Amount>>>,
     /// Reads of one token's share balance so far.
     share_reads: AtomicUsize,
+    /// The node does not carry out a call that puts many questions.
+    one_by_one: AtomicBool,
+    /// The methods the node was asked for, in order.
+    asked: Mutex<Vec<String>>,
+    /// How many more requests the node refuses because it is asked too often.
+    busy: AtomicUsize,
+    /// The most blocks the node gives the logs of at once, if it has such a limit.
+    narrow: std::sync::atomic::AtomicU64,
+    /// The block of this height is replaced once the node has been asked for logs.
+    replaced: std::sync::atomic::AtomicU64,
     /// What a sell with the status `CANCELLED` had filled, if anything.
     cut: Mutex<Option<Amount>>,
     /// The HTTP status every new order is refused with. 0 takes them.
@@ -78,8 +90,37 @@ struct Calls {
     /// USDT that came into the bot's wallet: who sent it, the block, and how much.
     paid_in: Mutex<Vec<(String, u64, Amount)>>,
 }
+impl Calls {
+    /// What a contract answers to a question about the bot's wallet.
+    fn view(&self, asked: &str) -> Option<String> {
+        let told = |n: u128| Some(format!("0x{n:064x}"));
+        let selector = &asked[..10];
+        if selector == &keccak("balanceOfBatch(address[],uint256[])")[..10] {
+            let (up, down) = (amount("1.01").0, amount("2.02").0);
+            return Some(format!("0x{:064x}{:064x}{up:064x}{down:064x}", 32, 2));
+        }
+        if selector == &keccak("balanceOf(address,uint256)")[..10] {
+            let token = ethnum::U256::from_str_radix(&asked[74..138], 16).unwrap();
+            self.share_reads.fetch_add(1, SeqCst);
+            let held = self.winning.lock().unwrap();
+            let held = held.get(&token.to_string()).expect("unexpected share read");
+            return held.and_then(|held| told(held.0));
+        }
+        told(match selector {
+            "0x70a08231" => amount("12.34").0,
+            "0xdd62ed3e" => amount("5.1").0,
+            "0xe985e9c5" => 1,
+            s if s == &keccak("nonces(address)")[..10] => 55,
+            _ => panic!("unexpected view call"),
+        })
+    }
+}
 async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
     Mock::start(move|line,b|{
+        if let Some(method)=b["method"].as_str() {
+            calls.asked.lock().unwrap().push(method.to_owned());
+            if calls.busy.fetch_update(SeqCst,SeqCst,|n|n.checked_sub(1)).is_ok() {return (429,json!({}))}
+        }
         let ok=|data:Value|(200,json!({"success":true,"data":data}));
         match line.split_whitespace().nth(1).unwrap_or_default(){
             "/v1/auth/message"=>ok(json!({"message":"loopback challenge"})),
@@ -149,7 +190,11 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
                 let n=hex_height(&scalar(&b["params"][0]).unwrap()).unwrap();
                 let behind=calls.behind.load(SeqCst);
                 if behind>0 && n>0x36-behind {return rpc(Value::Null)}
-                rpc(block(n,now()+calls.clock.load(SeqCst)-450*behind as i64))
+                let mut header=block(n,now()+calls.clock.load(SeqCst)-450*behind as i64);
+                if n==calls.replaced.load(SeqCst) && calls.asked.lock().unwrap().iter().any(|m|m=="eth_getLogs") {
+                    header["hash"]=json!(keccak("another block"));
+                }
+                rpc(header)
             },
             "/" if b["method"]=="eth_chainId"=>rpc(json!("0x38")),
             "/" if b["method"]=="eth_blockNumber"=>{
@@ -172,27 +217,22 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
                     assert_eq!(b["params"][0]["to"],crate::net::exchange::signing::VALIDATOR);
                     return rpc(json!(topic_address(calls.owner.lock().unwrap().as_ref().unwrap())));
                 }
-                assert_eq!(b["params"][1],format!("0x{:x}",0x33-behind));
-                if selector==&keccak("balanceOfBatch(address[],uint256[])")[..10] {
-                    return rpc(json!(format!("0x{:064x}{:064x}{:064x}{:064x}",32,2,amount("1.01").0,amount("2.02").0)));
-                }
-                if selector==&keccak("balanceOf(address,uint256)")[..10] {
-                    let data=b["params"][0]["data"].as_str().unwrap();
-                    let token=ethnum::U256::from_str_radix(&data[74..138],16).unwrap().to_string();
-                    calls.share_reads.fetch_add(1,SeqCst);
-                    return match calls.winning.lock().unwrap().get(&token).expect("unexpected share read") {
-                        Some(held)=>rpc(json!(format!("0x{:064x}",held.0))),
-                        None=>(200,json!({"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"header not found"}})),
-                    };
-                }
-                let result = match selector {
-                    "0x70a08231"=>amount("12.34").0,
-                    "0xdd62ed3e"=>amount("5.1").0,
-                    "0xe985e9c5"=>1u128,
-                    s if s==&keccak("nonces(address)")[..10] => 55,
-                    _ => panic!("unexpected view call")
+                let at=0x33-behind;
+                assert_eq!(b["params"][1],format!("0x{at:x}"));
+                let (to,data)=(b["params"][0]["to"].as_str().unwrap(),b["params"][0]["data"].as_str().unwrap());
+                let answer=if to!=MULTICALL {
+                    calls.view(data)
+                } else if calls.one_by_one.load(SeqCst) {
+                    None
+                } else {
+                    // One question without an answer leaves all of them without.
+                    let found:Option<Vec<_>>=questions(data).iter().map(|(_,asked)|calls.view(asked)).collect();
+                    found.map(|found|answered(at,&found))
                 };
-                rpc(json!(format!("0x{result:064x}")))
+                match answer {
+                    Some(data)=>rpc(json!(data)),
+                    None=>(200,json!({"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"execution reverted"}})),
+                }
             },
             "/" if b["method"]=="eth_getLogs" && b["params"][0]["topics"][0]==json!(*TRANSFER)=>{
                 // What came into the wallet, as the wallet check asks for it.
@@ -214,13 +254,21 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
             "/" if b["method"]=="eth_getLogs"=>{
                 let o=calls.order.lock().unwrap();
                 let filter=&b["params"][0];
-                assert!(filter["topics"][1]==o["hash"]);
+                // It has nothing of any other order.
+                if filter["topics"][1]!=o["hash"] {return rpc(json!([]))}
                 let status = calls.status.lock().unwrap().clone();
                 let partial = status == "OPEN" && calls.partial_open.load(SeqCst);
                 let cut = calls.cut.lock().unwrap().filter(|_| status == "CANCELLED");
                 if status != "FILLED" && !partial && cut.is_none() {return rpc(json!([]))}
                 let n=match calls.fill_block.load(SeqCst){0=>51,n=>n};
                 let asked=|k:&str|hex_height(filter[k].as_str().unwrap()).unwrap();
+                let most=calls.narrow.load(SeqCst);
+                if most>0 && asked("toBlock")-asked("fromBlock")>=most {
+                    return (200,json!({"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"block range too large"}}));
+                }
+                // A node that is behind leaves out what it has not seen, without a word.
+                let behind=calls.behind.load(SeqCst);
+                if behind>0 && n>0x36-behind {return rpc(json!([]))}
                 if !(asked("fromBlock")..=asked("toBlock")).contains(&n) {return rpc(json!([]))}
                 let token=o["tokenId"].as_str().unwrap().parse::<ethnum::U256>().unwrap();
                 let is_sell = o["side"] == 1;
@@ -275,6 +323,7 @@ impl TestRun {
             api: Venue::local(signer, srv.url.join("v1/")?)?,
             wake: Notify::new(),
             recheck: Notify::new(),
+            to_send: AtomicBool::new(false),
             lease_id: None,
             reconcile_only: false,
         });
@@ -318,9 +367,12 @@ impl TestRun {
     /// The account's buy number `n`, from 0, as a wave of its own. Our order for it has all
     /// it needs.
     fn buy(&self, n: u64, limit: Amount) -> Result<Option<String>> {
-        let mut c = db::open(&self.path)?;
         let listed = self.net.cache.try_read()?.markets.get("77").cloned();
-        let mut m = listed.map_or_else(market, Ok)?;
+        self.buy_in(listed.map_or_else(market, Ok)?, n, limit)
+    }
+    /// The same in the market `m`.
+    fn buy_in(&self, mut m: Market, n: u64, limit: Amount) -> Result<Option<String>> {
+        let mut c = db::open(&self.path)?;
         m.valid_until = m.end;
         let t = now();
         let mut tag = String::new();
@@ -377,7 +429,7 @@ impl TestRun {
             nonce: "0".into(),
             orders_clear: true,
         };
-        db::put(&c, "funds:77", &state)?;
+        db::put(&c, &format!("funds:{}", m.id), &state)?;
         db::put(&c, "execution_cash", &state.cash)?;
         db::write(&mut c, |c| Ok(self.net.engine.ingest(c, ob, &f)?.intent))
     }
@@ -404,6 +456,8 @@ impl TestRun {
         Ok((c, h))
     }
     fn take(&self) -> Result<Option<Job>> {
+        // As the order loop does before it looks for orders.
+        self.x.to_send.store(false, SeqCst);
         // New connection mimics a new process observing a durable dispatch marker.
         let mut f = db::open(&self.path)?;
         db::write(&mut f, |c| claim(c, &self.net.cfg, now()))
@@ -847,6 +901,7 @@ async fn wallet_owner_collateral_and_manual_orders_are_checked_read_only() -> Re
         api: Venue::local(signer, t._server.url.join("v1/")?)?,
         wake: Notify::new(),
         recheck: Notify::new(),
+        to_send: AtomicBool::new(false),
         lease_id: None,
         reconcile_only: false,
     };
@@ -905,7 +960,86 @@ async fn money_from_a_wallet_that_lends_its_name_is_a_deposit_and_no_payout() ->
     Ok(())
 }
 
-/// A payout lot the ledger waits for, on the standard conditional tokens.
+/// The same round as `market()` under another number and with other tokens.
+fn another_market() -> Result<Market> {
+    let mut m = market()?;
+    m.id = "78".to_owned();
+    let next = |(token, dir): (String, Direction)| {
+        let token = token.parse::<ethnum::U256>().unwrap() + 1000;
+        (token.to_string(), dir)
+    };
+    m.tokens = m.tokens.into_iter().map(next).collect();
+    Ok(m)
+}
+/// A wallet check asks a node for its newest block, for one header, for all it wants to know
+/// of the wallet at once, and for that header again, however many markets there are. From a
+/// node that takes one question at a time it learns the same.
+#[tokio::test]
+async fn a_wallet_check_asks_for_all_of_the_wallet_at_once() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    let c = db::open(&t.path)?;
+    let markets = || Ok::<_, anyhow::Error>(vec![market()?, another_market()?]);
+    let found = || {
+        let of = |id: &str| -> Result<Value> {
+            let mut state = db::get::<Value>(&c, &format!("funds:{id}"))?.context("no state")?;
+            assert!(state["time"].take().as_i64().is_some());
+            c.execute("DELETE FROM kv WHERE key=?", [format!("funds:{id}")])?;
+            Ok(state)
+        };
+        Ok::<_, anyhow::Error>([of("77")?, of("78")?])
+    };
+    let asked = || std::mem::take(&mut *t.calls.asked.lock().unwrap());
+    t.x.snapshot(&t.net, markets()?).await?;
+    let (tip, header, call) = ("eth_blockNumber", "eth_getBlockByNumber", "eth_call");
+    assert_eq!(asked(), [tip, header, call, header]);
+    let at_once = found()?;
+    for state in &at_once {
+        assert_eq!(state["cash"], "12.34");
+        assert_eq!(state["allowance"], "5.1");
+        assert_eq!(
+            (&state["up"], &state["down"]),
+            (&json!("1.01"), &json!("2.02"))
+        );
+        assert_eq!(
+            (&state["nonce"], &state["height"]),
+            (&json!("55"), &json!(51))
+        );
+        assert_eq!(state["can_sell"], true);
+    }
+    t.calls.one_by_one.store(true, SeqCst);
+    t.x.snapshot(&t.net, markets()?).await?;
+    // The money of the wallet, and four questions for each market, after the one for all.
+    let singles = asked();
+    assert_eq!(singles.iter().filter(|m| *m == call).count(), 1 + 1 + 2 * 4);
+    assert_eq!(found()?, at_once);
+    Ok(())
+}
+/// Once the nodes refuse requests, a wallet check goes before what else waits, however long
+/// that has waited: without a new check nothing is bought.
+#[tokio::test]
+async fn a_wallet_check_goes_before_the_scan_when_nodes_refuse_requests() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    t.net.http.refused();
+    let header = || {
+        t.net
+            .later
+            .rpc("eth_getBlockByNumber", json!(["0x33", false]))
+    };
+    let scan = futures_util::future::join_all((0..8).map(|_| header()));
+    let check = async {
+        sleep(Duration::from_millis(50)).await;
+        t.x.snapshot(&t.net, vec![market()?]).await
+    };
+    tokio::select! {
+        checked = check => checked?,
+        _ = scan => bail!("the scan went first"),
+    }
+    // One request of the scan had gone before the check came.
+    let (tip, header, call) = ("eth_blockNumber", "eth_getBlockByNumber", "eth_call");
+    let asked = std::mem::take(&mut *t.calls.asked.lock().unwrap());
+    assert_eq!(asked, [header, tip, header, call, header]);
+    Ok(())
+}
 /// Why a wallet check failed.
 async fn refused(t: &TestRun) -> Result<String> {
     let failed = t.x.snapshot(&t.net, vec![market()?]).await;
@@ -1005,6 +1139,7 @@ async fn a_node_that_is_further_along_may_answer_late_as_well() -> Result<()> {
     Ok(())
 }
 
+/// A payout lot the ledger waits for, on the standard conditional tokens.
 fn payout_lot(market: u32, token: u32, qty: &str) -> crate::orders::UnredeemedLot {
     crate::orders::UnredeemedLot {
         market: market.to_string(),
@@ -1081,8 +1216,9 @@ async fn a_wallet_check_settles_a_payout_lot_once_its_winning_shares_are_gone() 
         crate::orders::unexplained_cash_delta(&c, amount("12.34"))?,
         0
     );
-    // One read a pending lot a check.
-    assert_eq!(t.calls.share_reads.load(SeqCst), 3 + 2 + 1);
+    // One read a pending lot a check. In the first check the request for everything came to
+    // nothing for the third lot, and each was read once more on its own.
+    assert_eq!(t.calls.share_reads.load(SeqCst), (3 + 3) + 2 + 1);
     Ok(())
 }
 
@@ -1440,6 +1576,7 @@ async fn a_buy_stopped_before_it_was_signed_names_the_check_that_stopped_it() ->
                         api: Venue::local(Signer::ephemeral(false)?, t._server.url.join("v1/")?)?,
                         wake: Notify::new(),
                         recheck: Notify::new(),
+                        to_send: AtomicBool::new(false),
                         lease_id: Some("gone".into()),
                         reconcile_only: false,
                     });
@@ -1727,6 +1864,7 @@ async fn a_buy_whose_connection_hangs_has_not_been_sent() -> Result<()> {
         api: Venue::local(Signer::ephemeral(false)?, base)?,
         wake: Notify::new(),
         recheck: Notify::new(),
+        to_send: AtomicBool::new(false),
         lease_id: None,
         reconcile_only: false,
     });
@@ -2637,6 +2775,236 @@ async fn an_unanswered_order_is_voided_only_once_the_chain_passes_its_expiration
         };
         assert!(lifted.len() == 1 && lifted[0].contains(how), "{lifted:?}");
     }
+    Ok(())
+}
+
+impl TestRun {
+    /// A buy that was sent just now and that the venue calls filled, with the fill in block 51.
+    async fn sent(&self) -> Result<(Connection, String)> {
+        let h = self.plan(amount("10"))?.unwrap();
+        self.x.dispatch(&self.net, &self.take()?.unwrap()).await?;
+        self.calls.asked.lock().unwrap().clear();
+        Ok((db::open(&self.path)?, h))
+    }
+    /// The requests to the node since the last look.
+    fn asked(&self) -> Vec<String> {
+        std::mem::take(&mut *self.calls.asked.lock().unwrap())
+    }
+}
+fn status(c: &Connection, h: &str) -> Result<Status> {
+    Ok(Intent::by_hash(c, h)?.unwrap().status)
+}
+/// The record of all watched wallets asks a node for much more than one order needs, and falls
+/// behind when the node allows few requests. An order does not wait for it, or results come
+/// too late one after the other, and opening stays paused. It waits for a record that keeps
+/// up, and while a reorganisation has stopped everything.
+#[tokio::test]
+async fn an_order_does_not_wait_for_a_record_that_has_fallen_behind() -> Result<()> {
+    for (age, stopped, end) in [
+        (6_000, false, Status::Filled),
+        (1_000, false, Status::Pending),
+        (6_000, true, Status::Pending),
+    ] {
+        let t = TestRun::init(false).await?;
+        let (c, h) = t.sent().await?;
+        // The block with the fill is not in the record yet. The node has had it for a while.
+        let head = Head {
+            height: 50,
+            hash: keccak("50"),
+            time: now() - age,
+        };
+        db::put(&c, "head", &head)?;
+        db::put(&c, "reorg", &stopped)?;
+        t.check_once(&h).await?;
+        assert_eq!(status(&c, &h)?, end, "{age} {stopped}");
+        assert!(!db::flag(&c, "pause")?);
+        let read = db::get::<Evidence>(&c, &format!("proof:{h}"))?;
+        let read = read.and_then(|e| e.checkpoint).map(|b| b.height);
+        assert_eq!(read, (end == Status::Filled).then_some(51));
+    }
+    Ok(())
+}
+
+/// Fills only count in blocks that stay. When the last block of a check is replaced while its
+/// logs are read, or the record has another block of that height, the order is read again.
+#[tokio::test]
+async fn a_block_that_does_not_stay_gives_no_result() -> Result<()> {
+    for of_the_record in [false, true] {
+        let t = TestRun::init(false).await?;
+        let (c, h) = t.sent().await?;
+        let mut head = db::get::<Head>(&c, "head")?.context("no record")?;
+        if of_the_record {
+            head.hash = keccak("another block");
+            db::put(&c, "head", &head)?;
+        } else {
+            t.calls.replaced.store(51, SeqCst);
+        }
+        let e = t.x.poll(&t.net, &t.take()?.unwrap()).await.unwrap_err();
+        assert_eq!(e.to_string(), "核对执行记录期间区块头变化");
+        assert!(t.asked().contains(&"eth_getLogs".to_owned()));
+        assert_eq!(status(&c, &h)?, Status::Pending);
+        assert!(db::get::<Evidence>(&c, &format!("proof:{h}"))?.is_none());
+        t.calls.replaced.store(0, SeqCst);
+        head.hash = keccak("51");
+        db::put(&c, "head", &head)?;
+        t.check_once(&h).await?;
+        assert_eq!(status(&c, &h)?, Status::Filled);
+    }
+    Ok(())
+}
+
+/// A check whose node says that it is asked too often waits for that node and goes on from
+/// where it was.
+#[tokio::test]
+async fn the_check_of_an_order_waits_for_a_node_that_is_asked_too_often() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    let (c, h) = t.sent().await?;
+    t.calls.busy.store(1, SeqCst);
+    t.x.poll(&t.net, &t.take()?.unwrap()).await?;
+    assert_eq!(status(&c, &h)?, Status::Filled);
+    let (header, logs) = ("eth_getBlockByNumber", "eth_getLogs");
+    assert_eq!(t.asked(), [header, header, logs, header]);
+    Ok(())
+}
+
+/// Waiting for a node does not put off the pause for an order without a result. An order that
+/// has paused opening is waited for all the same, because its result ends the pause.
+#[tokio::test]
+async fn waiting_for_a_node_puts_off_no_pause() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    let (c, h) = t.sent().await?;
+    age(&c, &h, t.net.cfg.reconcile_ms + 1)?;
+    t.calls.busy.store(1, SeqCst);
+    let began = Instant::now();
+    t.check_once(&h).await?;
+    assert!(began.elapsed() < Duration::from_secs(1));
+    assert_eq!(t.asked().len(), 1);
+    assert_eq!(status(&c, &h)?, Status::Unknown);
+    assert!(db::flag(&c, "pause")?);
+    // The node is still left alone, and then refuses once more.
+    t.calls.busy.store(1, SeqCst);
+    t.check_once(&h).await?;
+    assert_eq!(status(&c, &h)?, Status::Filled);
+    assert!(!db::flag(&c, "pause")?);
+    Ok(())
+}
+
+/// How long the check of an order waits: while opening goes on, until its result is due.
+#[tokio::test]
+async fn the_patience_of_a_check_ends_when_the_result_is_due() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    t.sent().await?;
+    let mut j = t.take()?.unwrap();
+    let sent = j.submission.attempted.unwrap();
+    for time in [sent, sent + 29_000, sent + 31_000] {
+        assert_eq!(patience(&j, time, 30_000), sent + 30_000);
+    }
+    j.intent.status = Status::Unknown;
+    assert_eq!(
+        patience(&j, sent + 31_000, 30_000),
+        sent + 31_000 + LATE_PATIENCE_MS
+    );
+    Ok(())
+}
+
+/// The check of one order waits for a node that takes nothing. A follow sell in another round
+/// leaves at once all the same, and the order under check is not given up for that. So it is
+/// too when the venue does not know the other order, which is then looked for on chain alone.
+#[tokio::test]
+async fn a_follow_sell_does_not_wait_for_the_check_of_another_order() -> Result<()> {
+    tokio::try_join!(sell_overtakes_a_check(true), sell_overtakes_a_check(false))?;
+    Ok(())
+}
+async fn sell_overtakes_a_check(known: bool) -> Result<()> {
+    let mut s = Exit::with(|risk| risk.max_markets = 2).await?;
+    let buy = s.t.buy_in(another_market()?, 1, amount("10"))?;
+    let buy = buy.context("no buy")?;
+    s.send().await?;
+    s.before = s.t.calls.submits.load(SeqCst);
+    s.t.asked();
+    s.t.calls.missing.store(!known, SeqCst);
+    s.t.calls.busy.store(usize::MAX, SeqCst);
+    let (x, net) = (s.t.x.clone(), s.t.net.clone());
+    let orders = tokio::spawn(async move { x.orders(&net).await });
+    while s.t.calls.asked.lock().unwrap().is_empty() {
+        sleep(Duration::from_millis(5)).await;
+    }
+    // The node is left alone for two seconds from here on, and the check waits for that.
+    sleep(Duration::from_millis(50)).await;
+    let made = Instant::now();
+    let sell = s.sells(1, "1000").await?.intent.context("no sell")?;
+    while s.sent() == 0 {
+        ensure!(made.elapsed() < Duration::from_secs(1), "the sell waits");
+        sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(status(&s.c, &buy)?, Status::Pending);
+    // To give way is no failure of the check.
+    let failed: i64 = s.c.query_row(
+        "SELECT count(*) FROM audit WHERE kind='health' AND data->>'source'='本人订单检查'
+         AND NOT data->>'ok'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(failed, 0, "{known}");
+    // Sending it is over, so the checks go on: the sell gets its own result once the node
+    // answers again. This venue knows only the order it took last, and nothing of the buy.
+    s.t.calls.missing.store(false, SeqCst);
+    let head = Head {
+        height: 53,
+        hash: keccak("53"),
+        time: now(),
+    };
+    db::put(&s.c, "head", &head)?;
+    s.t.calls.busy.store(0, SeqCst);
+    while status(&s.c, &sell)? == Status::Pending {
+        ensure!(
+            made.elapsed() < Duration::from_secs(10),
+            "the sell has no result"
+        );
+        sleep(Duration::from_millis(20)).await;
+    }
+    orders.abort();
+    assert_eq!(status(&s.c, &sell)?, Status::Filled);
+    Ok(())
+}
+
+/// An order signed 41 blocks ago is read with one request for the logs. A node that gives
+/// those of fewer blocks at once is asked for as many as a round of the scan.
+#[tokio::test]
+async fn the_blocks_since_an_order_are_read_with_few_requests() -> Result<()> {
+    for (narrow, checks, requests) in [(0, 1, 1), (12, 4, 7)] {
+        let t = TestRun::init(false).await?;
+        let (c, h) = t.sent().await?;
+        let k = format!("job:{h}");
+        let mut sub = db::get::<Submission>(&c, &k)?.context("no order")?;
+        sub.from = 10;
+        db::put(&c, &k, &sub)?;
+        t.calls.narrow.store(narrow, SeqCst);
+        for check in 1..=checks {
+            assert_eq!(status(&c, &h)?, Status::Pending, "{narrow} {check}");
+            t.check_once(&h).await?;
+        }
+        assert_eq!(status(&c, &h)?, Status::Filled, "{narrow}");
+        let logs = t.asked().iter().filter(|m| *m == "eth_getLogs").count();
+        assert_eq!(logs, requests, "{narrow}");
+    }
+    Ok(())
+}
+
+/// The node that is asked first has not seen the block with the fill, and says nothing of
+/// that when it is asked for logs. It is not believed that there are none.
+#[tokio::test]
+async fn a_node_that_is_behind_hides_no_fill() -> Result<()> {
+    let lagging = Arc::new(Calls::default());
+    *lagging.status.lock().unwrap() = "FILLED".to_owned();
+    lagging.behind.store(5, SeqCst);
+    let behind = server(false, lagging.clone()).await?;
+    let t = TestRun::init_after(false, Some(behind.url.clone())).await?;
+    let (c, h) = t.sent().await?;
+    *lagging.order.lock().unwrap() = t.calls.order.lock().unwrap().clone();
+    assert_eq!(t.net.http.leader(), 0);
+    t.check_once(&h).await?;
+    assert_eq!(status(&c, &h)?, Status::Filled);
     Ok(())
 }
 
@@ -4095,6 +4463,7 @@ async fn predict_v2_malformed_evidence_log_errors_without_advancing_checkpoint()
         api: Venue::local(signer, mock.url.join("v1/")?)?,
         wake: Notify::new(),
         recheck: Notify::new(),
+        to_send: AtomicBool::new(false),
         lease_id: None,
         reconcile_only: false,
     });
@@ -4750,6 +5119,7 @@ async fn a03_c03_pre_send_recheck_reconcile_only_and_exec_lease_guards() -> Resu
         api: Venue::local(Signer::ephemeral(false)?, t._server.url.join("v1/")?)?,
         wake: Notify::new(),
         recheck: Notify::new(),
+        to_send: AtomicBool::new(false),
         lease_id: Some("inst-owner".into()),
         reconcile_only: true,
     };

@@ -242,7 +242,8 @@ pub struct Config {
     pub refresh_ms: u64,
     pub max_block_range: u64,
     /// The most blocks a round of the confirmed scan asks for while the record is behind:
-    /// see `net::chain::Reach`. No less than `max_block_range`, whatever this says.
+    /// see `net::chain::Reach`. Also the most that are read at once for the fills of an order.
+    /// No less than `max_block_range`, whatever this says.
     #[serde(default = "default_catch_up_block_range")]
     pub catch_up_block_range: u64,
     /// A data source must stay down this long before its outage is alerted. Shorter

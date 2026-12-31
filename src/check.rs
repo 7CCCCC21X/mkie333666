@@ -1015,41 +1015,11 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
     // Latency of real signals, and the last latency test.
     s.push_str("\n【延迟】\n");
     let timing = report::latency(c, w, 1, 0)?;
-    let stages = &timing["signals"]["stages"];
-    match stages["total"]["n"].as_u64() {
-        Some(n) if n > 0 => {
-            let p50 = |k: &str| ms(&stages[k]["p50"]);
-            write!(
-                s,
-                "实时成交 {n} 笔的中位数：推送 {} ms，区块头 {} ms，决策 {} ms",
-                p50("push"),
-                p50("header"),
-                p50("decision")
-            )?;
-            if stages["order"]["n"].as_u64().is_some_and(|n| n > 0) {
-                write!(s, "，下单 {} ms", p50("order"))?;
-            }
-            writeln!(s, "，从出块算起共 {} ms", p50("total"))?;
-            if n >= 2 {
-                write!(
-                    s,
-                    "长尾延迟（出块到完成）：P95 {} ms，P99 {} ms，最大 {} ms",
-                    ms(&stages["total"]["p95"]),
-                    ms(&stages["total"]["p99"]),
-                    ms(&stages["total"]["max"])
-                )?;
-                if stages["order"]["n"].as_u64().is_some_and(|m| m >= 2) {
-                    write!(
-                        s,
-                        "；下单 P95 {} ms，P99 {} ms",
-                        ms(&stages["order"]["p95"]),
-                        ms(&stages["order"]["p99"])
-                    )?;
-                }
-                s.push('\n');
-            }
-        }
-        _ => s.push_str("实时成交：还没有样本\n"),
+    if with_poly(c, &timing)? {
+        speed(&mut s, "Predict 成交", &timing["signals"]["stages"])?;
+        speed(&mut s, "Poly 成交", &timing["poly"]["stages"])?;
+    } else {
+        speed(&mut s, "实时成交", &timing["signals"]["stages"])?;
     }
     if let Some(run) = timing["runs"].get(0) {
         let est = if live {
@@ -1993,20 +1963,73 @@ pub fn risk_page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<
     Ok(s.trim_end().to_owned())
 }
 
+/// Whether the times of bets on Polymarket are of interest: there are some, or accounts there.
+fn with_poly(c: &Connection, timing: &Value) -> Result<bool> {
+    let some = timing["poly"]["stages"]["total"]["n"].as_u64();
+    Ok(some.is_some_and(|n| n > 0) || !crate::poly::accounts(c)?.is_empty())
+}
+/// How long the latest signals of one site took: the middle of each stage, and the slowest.
+fn speed(s: &mut String, what: &str, stages: &Value) -> Result<()> {
+    let n = |k: &str| stages[k]["n"].as_u64().unwrap_or(0);
+    if n("total") == 0 {
+        writeln!(s, "{what}：还没有样本")?;
+        return Ok(());
+    }
+    write!(s, "{what} {} 笔的中位数：", n("total"))?;
+    for (label, key) in [
+        ("推送", "push"),
+        ("区块头", "header"),
+        ("合并等待", "wait"),
+        ("决策", "decision"),
+        ("下单", "order"),
+    ] {
+        if n(key) > 0 {
+            write!(s, "{label} {} ms，", ms(&stages[key]["p50"]))?;
+        }
+    }
+    writeln!(s, "从出块算起共 {} ms", ms(&stages["total"]["p50"]))?;
+    if n("total") >= 2 {
+        write!(
+            s,
+            "长尾延迟（出块到完成）：P95 {} ms，P99 {} ms，最大 {} ms",
+            ms(&stages["total"]["p95"]),
+            ms(&stages["total"]["p99"]),
+            ms(&stages["total"]["max"])
+        )?;
+        if n("order") >= 2 {
+            write!(
+                s,
+                "；下单 P95 {} ms，P99 {} ms",
+                ms(&stages["order"]["p95"]),
+                ms(&stages["order"]["p99"])
+            )?;
+        }
+        s.push('\n');
+    }
+    Ok(())
+}
+
 /// Telegram `/latency`: full P50/P95/P99/Max signal and order latency breakdown.
 pub fn latency_page(c: &Connection, w: &Watchlist, t: i64) -> Result<String> {
     let live = db::flag(c, "live")?;
     let timing = report::latency(c, w, 5, 0)?;
-    let stages = &timing["signals"]["stages"];
     let mut s = String::from("延迟诊断（出块 → 推送 → 决策 → 下单）\n");
-    let n = stages["total"]["n"].as_u64().unwrap_or(0);
-    if n == 0 {
-        s.push_str("\n暂无实时成交延迟样本。");
-    } else {
-        writeln!(s, "\n实时样本：{n} 笔（单位：ms）")?;
+    let mut parts = vec![("实时样本", "signals")];
+    if with_poly(c, &timing)? {
+        parts = vec![("Predict 成交", "signals"), ("Poly 成交", "poly")];
+    }
+    for (what, site) in parts {
+        let stages = &timing[site]["stages"];
+        let n = stages["total"]["n"].as_u64().unwrap_or(0);
+        if n == 0 {
+            writeln!(s, "\n{what}：还没有样本")?;
+            continue;
+        }
+        writeln!(s, "\n{what}：{n} 笔（单位：ms）")?;
         for (label, key) in [
             ("链上推送", "push"),
             ("区块头校验", "header"),
+            ("合并等待", "wait"),
             ("本地决策", "decision"),
             ("下单往返", "order"),
             ("端到端总计", "total"),
@@ -3092,7 +3115,7 @@ mod tests {
                 .to_owned(),
             format!("最近一笔：22:32 {name} 买跌（市场 5263346）→ 未首次跨线"),
             "其他市场：今日 3 笔，最近 22:30 0x00000000…".to_owned(),
-            "实时成交 1 笔的中位数：推送 300 ms，区块头 50 ms，决策 0.04 ms，下单 100 ms，从出块算起共 460 ms"
+            "实时成交 1 笔的中位数：推送 300 ms，区块头 50 ms，合并等待 5.0 ms，决策 0.04 ms，下单 100 ms，从出块算起共 460 ms"
                 .to_owned(),
             "最近测速：12-15 22:32，出块到发出订单中位数 812 ms".to_owned(),
         ] {

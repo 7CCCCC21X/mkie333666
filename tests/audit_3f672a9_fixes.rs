@@ -314,6 +314,14 @@ fn bug02_03_04_risk_wallet_rule_isolation_and_global_ceilings() -> Result<()> {
         chase: Some(a("0.05")),
         ..Default::default()
     };
+    // Whoever sets them is told what holds instead.
+    assert_eq!(
+        loose_rule.overruled(&r_cap, &cfg),
+        [
+            "允许追价填的 0.05 高于全局的 0.01，按 0.01 生效",
+            "最高买价填的 0.95 高于全局的 0.8，按 0.8 生效",
+        ]
+    );
     assert_eq!(
         r_cap.effective_max_price_for(&cfg, Some(&loose_rule)),
         a("0.80")
@@ -2215,5 +2223,112 @@ fn bug18_25_26_27_30_web_css_and_telegram_contracts() -> Result<()> {
 
     // BUG 30: Decision dialog uses `d.submitted_to_venue` instead of blindly trusting `d.intent`.
     assert!(js.contains("d.submitted_to_venue"));
+    Ok(())
+}
+
+/// A wallet's own limit counts only where it is the tighter one. Which of them do not is
+/// said when they are saved, and it is the same limits that the orders are held to.
+#[test]
+fn own_limits_that_the_global_ones_overrule_are_named() -> Result<()> {
+    let cfg = Config::load("config.json")?;
+    let mut risk = Risk::of(&cfg);
+    risk.max_order = a("50");
+    risk.max_market = a("200");
+    risk.loss = a("300");
+    risk.max_price = Some(a("0.8"));
+    risk.max_balance_pct = a("0.1");
+    risk.max_chase_pct = a("0.02");
+    risk.add_max_order = a("20");
+    risk.max_adds = 2;
+    risk.add_min_interval_ms = 3_000;
+    let own = |n: usize| {
+        // Below, at and above the global limit. An interval is stricter the longer it is.
+        let at = |three: [&str; 3]| Some(a(three[n]));
+        WalletRule {
+            max_order: at(["49", "50", "80"]),
+            max_market: at(["199", "200", "201"]),
+            daily_loss: at(["299", "300", "300.5"]),
+            max_price: at(["0.79", "0.8", "0.81"]),
+            chase: at(["0.009", "0.01", "0.015"]),
+            max_balance_pct: at(["0.05", "0.1", "0.2"]),
+            max_chase_pct: at(["0.01", "0.02", "0.025"]),
+            add_max_order: at(["19", "20", "21"]),
+            max_adds: Some([1, 2, 3][n]),
+            add_min_interval_ms: Some([3_001, 3_000, 0][n]),
+            ..Default::default()
+        }
+    };
+    let none: [&str; 0] = [];
+    assert_eq!(own(0).overruled(&risk, &cfg), none);
+    assert_eq!(own(1).overruled(&risk, &cfg), none);
+    let loose = own(2);
+    assert_eq!(
+        loose.overruled(&risk, &cfg),
+        [
+            "单笔上限填的 80 U 高于全局的 50 U，按 50 U 生效",
+            "单笔余额占比上限填的 20% 高于全局的 10%，按 10% 生效",
+            "单场累计上限填的 201 U 高于全局的 200 U，按 200 U 生效",
+            "单次加仓上限填的 21 U 高于全局的 20 U，按 20 U 生效",
+            "日亏损上限填的 300.5 U 高于全局的 300 U，按 300 U 生效",
+            "允许追价填的 0.015 高于全局的 0.01，按 0.01 生效",
+            "相对追价上限填的 2.5% 高于全局的 2%，按 2% 生效",
+            "最高买价填的 0.81 高于全局的 0.8，按 0.8 生效",
+            "同向加仓上限填的 3 次高于全局的 2 次，按 2 次生效",
+            "加仓最小间隔填的 0 毫秒短于全局的 3000 毫秒，按 3000 毫秒生效",
+        ]
+    );
+    // These are what holds for the wallet.
+    let rule = Some(&loose);
+    assert_eq!(risk.effective_max_order_for(rule), a("50"));
+    assert_eq!(risk.effective_max_balance_pct_for(rule), a("0.1"));
+    assert_eq!(risk.effective_max_chase_pct_for(rule), a("0.02"));
+    assert_eq!(risk.effective_add_max_order_for(rule), a("20"));
+    assert_eq!(risk.effective_max_price_for(&cfg, rule), a("0.8"));
+    assert_eq!(risk.effective_max_adds_for(rule), 2);
+    assert_eq!(risk.effective_add_min_interval_ms_for(rule), 3_000);
+
+    // Global settings that are left out hold nothing back.
+    risk.max_balance_pct = ZERO;
+    risk.max_chase_pct = ZERO;
+    risk.add_max_order = ZERO;
+    let some = WalletRule {
+        max_balance_pct: Some(a("0.2")),
+        max_chase_pct: Some(a("0.5")),
+        add_max_order: Some(a("50")),
+        ..Default::default()
+    };
+    assert_eq!(some.overruled(&risk, &cfg), none);
+    // An add is an order as well.
+    let add = WalletRule {
+        add_max_order: Some(a("51")),
+        ..Default::default()
+    };
+    assert_eq!(
+        add.overruled(&risk, &cfg),
+        ["单次加仓上限填的 51 U 高于全局的 50 U，按 50 U 生效"]
+    );
+    // The amount of each buy is held to the limit of one order.
+    let fixed = WalletRule {
+        fixed: Some(a("60")),
+        ..Default::default()
+    };
+    assert_eq!(
+        fixed.overruled(&risk, &cfg),
+        ["每单金额填的 60 U 高于全局的 50 U，按 50 U 生效"]
+    );
+    let (budget, ..) =
+        risk.budget_for_wallet(a("500"), a("1000"), a("0.5"), a("900"), Some(&fixed))?;
+    assert_eq!(budget, a("50"));
+    // Where adding is switched off for all, no number of adds switches it on.
+    risk.max_adds = 0;
+    let adds = WalletRule {
+        max_adds: Some(3),
+        ..Default::default()
+    };
+    assert_eq!(risk.effective_max_adds_for(Some(&adds)), 0);
+    assert_eq!(
+        adds.overruled(&risk, &cfg),
+        ["同向加仓上限填的 3 次不起作用：全局关着同向加仓"]
+    );
     Ok(())
 }

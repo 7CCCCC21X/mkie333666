@@ -224,6 +224,11 @@ struct Submission {
     /// says that it rested there, and for a record of a version that did not keep the answer.
     #[serde(default)]
     not_held: bool,
+    /// The venue was asked to take the order out of its book, and nobody knows whether that
+    /// request did it: it is under way, or was accepted but not confirmed, or has no answer.
+    /// That the book is not holding the order says nothing from then on.
+    #[serde(default)]
+    removal_unclear: bool,
     /// Original signal context for bounded safe re-quote when a primary BUY ends strictly zero-fill EXPIRED/CANCELLED.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     requote: Option<RequoteContext>,
@@ -473,6 +478,7 @@ impl Exchange {
             cancel_requested: false,
             locked_until: None,
             not_held: false,
+            removal_unclear: false,
             requote,
             lease_id: self.lease_id.clone(),
             target_qty_at_reserve,

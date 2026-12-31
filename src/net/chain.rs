@@ -1453,11 +1453,14 @@ impl Network {
         self.ws_hub.scanned.send_replace(());
         Ok(n < confirmed)
     }
-    /// The checkpoint, if the nodes refuse the logs of the block after it while they give
+    /// Whether the nodes refuse the logs of the block after the checkpoint while they give
     /// those of the newest confirmed block. After a long stop, that block is older than any
-    /// they still serve. An error that is not about its age leaves the newest failing too, or
-    /// the old one served.
-    pub(super) async fn next_block_refused(&self) -> Option<u64> {
+    /// they still serve. `None` when this cannot be told.
+    ///
+    /// An error that is not about the age of a block leaves the newest failing too, or the
+    /// old one served. It can also come and go: so the old one is asked for once more after
+    /// the newest. And a node that is asked too often refuses whatever it is asked for.
+    pub(super) async fn next_block_refused(&self) -> Option<bool> {
         let head = self
             .db
             .run(|c| {
@@ -1468,17 +1471,28 @@ impl Network {
             })
             .await
             .ok()??;
-        let confirmed = self.http.tip().await.ok()?.checked_sub(self.cfg.blocks)?;
+        let told = self.http.limits_told();
+        let confirmed = self.later.tip().await.ok()?.checked_sub(self.cfg.blocks)?;
         if confirmed.saturating_sub(head.height) <= SERVED_BLOCKS {
-            return None;
+            return Some(false);
         }
         let served = async |n| {
-            self.http
+            self.later
                 .logs(n, n, json!(EXCHANGES), json!([*FILLED]))
                 .await
                 .is_ok()
         };
-        (!served(head.height + 1).await && served(confirmed).await).then_some(head.height)
+        let next = head.height + 1;
+        if served(next).await {
+            return Some(false);
+        }
+        if !served(confirmed).await {
+            return None;
+        }
+        if served(next).await {
+            return Some(false);
+        }
+        (self.http.limits_told() == told).then_some(true)
     }
     /// Lifts a reorganisation stop once the operator has asked for it. The record goes on
     /// from the checkpoint if a node has that block after all, else from the newest confirmed
@@ -1597,7 +1611,8 @@ impl Network {
         // goes through, and that ends both waits. A round that fails without finding out
         // leaves them as they are: with public nodes such rounds are common, and a wait that
         // each of them started over might never end. A round that finds the block on a node
-        // starts the first one over, even if it fails after that.
+        // starts the first one over, even if it fails after that. So does a node that gives
+        // the logs of the block after it with the second one.
         let (mut replaced, mut refused) = (None, None);
         let now = tokio::time::Instant::now;
         // The block that the record is at, and since when.
@@ -1677,9 +1692,17 @@ impl Network {
                         if seen.stood {
                             replaced = None;
                         }
-                        if self.next_block_refused().await.is_some()
-                            && refused.get_or_insert_with(now).elapsed() >= patience.refused
-                        {
+                        let given_up = match self.next_block_refused().await {
+                            Some(true) => {
+                                refused.get_or_insert_with(now).elapsed() >= patience.refused
+                            }
+                            Some(false) => {
+                                refused = None;
+                                false
+                            }
+                            None => false,
+                        };
+                        if given_up {
                             match self.scan_blocks(reach.size, true).await {
                                 Ok(_) => {
                                     self.health("BSC RPC", true).await?;

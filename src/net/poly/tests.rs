@@ -63,6 +63,9 @@ fn token(start: i64, up: bool) -> u64 {
 fn logged(row: &Value) -> Value {
     let who = row["proxy_wallet"].as_str().unwrap();
     let slug = row["slug"].as_str().unwrap();
+    // Every row that differs is an order of its own, unless it names the order.
+    let order = row["order"].as_str().map(keccak);
+    let order = order.unwrap_or_else(|| keccak(row.to_string()));
     let start = poly::round_start("btc-updown-5m-", slug);
     let token = start.map_or(9, |start| token(start, row["outcome"] == "Up"));
     let qty = row["size"].as_f64().unwrap() * 1e6;
@@ -78,8 +81,7 @@ fn logged(row: &Value) -> Value {
         "address": poly::EXCHANGES[0], "transactionHash": row["transaction_hash"],
         "blockNumber": "0x1", "logIndex": "0x1", "removed": false,
         "blockTimestamp": format!("0x{:x}", row["timestamp"].as_i64().unwrap()),
-        // Every row that differs is an order of its own.
-        "topics": [*poly::FILLED, keccak(row.to_string()), topic_address(who), topic_address(other)],
+        "topics": [*poly::FILLED, order, topic_address(who), topic_address(other)],
         "data": words.iter().fold("0x".to_owned(), |s, w| s + &format!("{w:064x}")),
     })
 }
@@ -223,6 +225,11 @@ struct Seen {
     /// What it never answers: a method, or a subscription to this.
     deaf: Mutex<&'static str>,
 }
+/// The time that a block of it says, in seconds. There is one every one and a half, and what is
+/// more than a whole second is left out.
+fn stamp(block: u64) -> u64 {
+    1_800_000_000 + block * 3 / 2
+}
 /// A node of Polygon with a new block every few milliseconds. It tells what a test has it
 /// tell, to those who have asked for the like.
 struct Node {
@@ -314,7 +321,10 @@ impl Node {
                         }
                         _ = tick.tick(), if !at.still.load(SeqCst) => {
                             let block = at.block.fetch_add(1, SeqCst) + 1;
-                            let head = json!({"number": format!("0x{block:x}")});
+                            let head = json!({
+                                "number": format!("0x{block:x}"),
+                                "timestamp": format!("0x{:x}", stamp(block)),
+                            });
                             heads.iter().map(|name| push(name, &head)).collect()
                         }
                         Some(say) = said.recv() => match say {
@@ -751,11 +761,15 @@ async fn bets_from_before_the_list_or_the_start_are_only_taken_in() -> Result<()
     assert!(notes[0].contains("加入 Poly 名单前的下注"), "{notes:?}");
     assert!(notes[1].contains("机器人启动前的下注"), "{notes:?}");
     assert_eq!(bot.target(U)?, amount("1000"));
-    // The first reading goes back over the round that ran before, the later ones not.
+    // The first reading goes back over more than a day, the later ones not.
     until("readings", || Ok(bot.site.asked() > 12)).await?;
     let asked = bot.site.asked.lock().unwrap().clone();
     let since = |q: &BTreeMap<String, String>| now() / 1000 - q["start"].parse::<i64>().unwrap();
-    assert!((1798..1810).contains(&since(&asked[0])), "{:?}", asked[0]);
+    let first = since(&asked[0]);
+    assert!((89_998..90_010).contains(&first), "{:?}", asked[0]);
+    // Who took an offer is only asked for as far back as that is not known.
+    let took = asked.iter().find(|q| q["taker_only"] == "true").unwrap();
+    assert!((0..60).contains(&since(took)), "{took:?}");
     let last = asked.last().unwrap();
     assert!((118..140).contains(&since(last)), "{last:?}");
     assert_eq!((last["limit"].as_str(), last.get("cursor")), ("1000", None));
@@ -1095,6 +1109,44 @@ async fn a_new_line_first_tells_what_was_in_the_blocks_before() -> Result<()> {
         line.node.say.send(Say::Log(log)).unwrap();
     }
     assert_eq!(line.next().await?, "01 BUY 7");
+    Ok(())
+}
+
+/// The times of blocks are in whole seconds, and every other block there is made at half a one.
+#[tokio::test]
+async fn a_line_knows_to_half_a_second_when_a_block_was_made() -> Result<()> {
+    let mut line = Line::start(Node::start().await?, &[FIRST], QUICK).await;
+    assert_eq!(line.next().await?, "7 up 01");
+    let node = &line.node;
+    // It knows of the blocks that have come. The one that is told of now comes after them.
+    until("blocks", || Ok(node.seen.block.load(SeqCst) > 0x1010)).await?;
+    node.seen.still.store(true, SeqCst);
+    sleep(Duration::from_millis(50)).await;
+    let last = node.seen.block.load(SeqCst);
+    let in_block = |block: u64, second: u64, qty: f64| {
+        let mut log = logged(&deal(FIRST, "BUY", qty));
+        log["blockNumber"] = json!(format!("0x{block:x}"));
+        log["blockTimestamp"] = json!(format!("0x{second:x}"));
+        node.say.send(Say::Log(log)).unwrap();
+    };
+    let even = last + last % 2;
+    let odd = last + 1 - last % 2;
+    in_block(even, stamp(even), 1.0);
+    in_block(odd, stamp(odd), 2.0);
+    // One that is late is made when it says, as far as one can tell.
+    in_block(last + 1, stamp(last) + 4, 3.0);
+    // Nor is there more to know about one of long ago, or one after a gap.
+    in_block(last - 9, stamp(last - 9), 4.0);
+    in_block(last + 3, stamp(last + 3), 5.0);
+    let mut more = vec![];
+    for _ in 0..5 {
+        let news = timeout(Duration::from_secs(5), line.news.recv()).await?;
+        let Some(News::Fill(x, _)) = news else {
+            panic!("no fill");
+        };
+        more.push(x.made - x.trade.time);
+    }
+    assert_eq!(more, [0, 500, 0, 0, 0]);
     Ok(())
 }
 
@@ -1467,10 +1519,10 @@ async fn a_reading_begun_long_before_the_line_was_up_is_followed_by_another() ->
     Ok(())
 }
 
-/// Nothing of such a round can have been missed. That is why the bets there are copied even
-/// if the service never answers.
+/// All that can be missing of such a round was bet long before Predict had it. That is why the
+/// bets there are copied even if the service never answers, once it has been asked.
 #[tokio::test]
-async fn a_round_that_opens_while_the_lines_tell_needs_no_reading() -> Result<()> {
+async fn a_round_that_opens_while_the_lines_tell_waits_for_no_answer() -> Result<()> {
     let (cfg, _) = settings()?;
     let (mut desk, m) = running()?;
     let next = Market {
@@ -1485,17 +1537,36 @@ async fn a_round_that_opens_while_the_lines_tell_needs_no_reading() -> Result<()
         let bet = row(FIRST, start, "BUY", true, 10.0, &n.to_string(), 1);
         assert!(desk.hear(told(&bet, now())).is_some());
     }
-    let mut ready = |since: i64| {
+    let ready = |desk: &mut Desk, since: i64| {
         let journal = desk.accounts.get_mut(FIRST).unwrap();
         journal.covered = Some((Instant::now(), since));
         let ready = desk.ready(&cfg).into_iter();
         ready.map(|i| i.market.id).collect::<Vec<_>>()
     };
+    let fails = |desk: &mut Desk, began: Instant| {
+        let trades = Err(anyhow::anyhow!("no"));
+        let failed = Reading {
+            began,
+            trades,
+            ..read(FIRST, now(), vec![])
+        };
+        desk.take(failed, now())
+    };
+    // The answer may be on its way. So it is after a break that was longer than what a new
+    // line reads.
+    assert!(ready(&mut desk, m.start - 300_000).is_empty());
+    let past = desk.pace.past;
+    fails(&mut desk, Instant::now() - past - Duration::from_millis(1))?;
+    assert!(ready(&mut desk, m.start - 300_000).is_empty());
+    fails(&mut desk, Instant::now())?;
     // Each opens on Predict when the one before it starts.
-    assert!(ready(m.start + 1).is_empty());
-    assert_eq!(ready(m.start), ["78"]);
-    assert_eq!(ready(m.start - 300_000 + 1), ["78"]);
-    assert_eq!(ready(m.start - 300_000).len(), 2);
+    assert!(ready(&mut desk, m.start + 1).is_empty());
+    assert_eq!(ready(&mut desk, m.start), ["78"]);
+    assert_eq!(ready(&mut desk, m.start - 300_000 + 1), ["78"]);
+    assert_eq!(ready(&mut desk, m.start - 300_000).len(), 2);
+    // With an answer nothing is missing of any.
+    desk.take(read(FIRST, now(), vec![]), now())?;
+    assert_eq!(ready(&mut desk, m.start + 1).len(), 2);
     Ok(())
 }
 
@@ -1588,12 +1659,15 @@ async fn a_reading_reaches_further_back_once_a_minute() -> Result<()> {
         let question = desk.next(t).unwrap();
         ((t - question.from) / 1000, question.deep)
     };
-    // The first one goes over the round that runs and the time before it.
-    assert_eq!(ask(&mut desk, 0), (1800, true));
+    // The first one goes over all that can have been bought for the round that runs.
+    assert_eq!(ask(&mut desk, 0), (90_000, true));
     desk.take(read(FIRST, t - 5000, vec![]), t)?;
     assert_eq!(desk.accounts[FIRST].deep_at, t - 5000);
     assert_eq!(ask(&mut desk, 59_999), (125, false));
     assert_eq!(ask(&mut desk, 60_000), (900, true));
+    // After an outage the next one goes over all of it.
+    desk.accounts.get_mut(FIRST).unwrap().read_at = Some(t - 7_200_000);
+    assert_eq!(ask(&mut desk, 0), (7320, false));
     Ok(())
 }
 
@@ -1674,11 +1748,45 @@ async fn an_offer_was_taken_if_any_of_the_orders_did_so() -> Result<()> {
     }
     desk.hear(told(&resting(bet(1.0, "three")), now()));
     assert_eq!(took(&desk, "three"), Some(false));
-    // What is known is not asked for, and what the lines say stands.
+    // What is known is not asked for.
     let known = desk.next(now()).unwrap().roles;
     assert_eq!(known.len(), 3);
-    desk.take(read(FIRST, now(), vec![trade(&bet(1.0, "three"))]), now())?;
-    assert_eq!(took(&desk, "three"), Some(false));
+    // The service names those in which an offer was taken. That it does not name one, or not
+    // yet, says less than any word of it.
+    let reads = |desk: &mut Desk, row: &Value| {
+        let read = read(FIRST, now(), vec![trade(row)]);
+        desk.take(read, now())
+    };
+    reads(&mut desk, &resting(bet(1.0, "one")))?;
+    assert_eq!(took(&desk, "one"), Some(true));
+    for (row, want) in [
+        (resting(bet(1.0, "four")), false),
+        (bet(1.0, "four"), true),
+        (resting(bet(1.0, "four")), true),
+        (bet(1.0, "three"), true),
+    ] {
+        reads(&mut desk, &row)?;
+        let tx = if row["transaction_hash"] == keccak("three") {
+            "three"
+        } else {
+            "four"
+        };
+        assert_eq!(took(&desk, tx), Some(want), "{tx}");
+    }
+
+    // Each line tells of one of them first. The line that has just come about does not know
+    // yet that the block was made at half a second.
+    for (qty, more) in [(1.0, 0), (2.0, 500)] {
+        let News::Fill(mut piece, came) = told(&bet(qty, "five"), now()) else {
+            unreachable!()
+        };
+        piece.made += more;
+        desk.hear(News::Fill(piece, came));
+    }
+    let ready = desk.ready(&settings()?.0);
+    let five = ready.iter().find(|i| i.trade.tx == keccak("five"));
+    let five = five.context("not handed on")?;
+    assert_eq!(five.made, five.trade.time + 500);
     Ok(())
 }
 
@@ -1707,6 +1815,162 @@ async fn a_sale_the_lines_tell_of_stops_a_buy_that_is_on_its_way() -> Result<()>
     Ok(())
 }
 
+/// A new line tells of the last two minutes once more. After a start nobody remembers that
+/// the ledger has all of that.
+#[tokio::test]
+async fn a_sale_that_is_no_news_stops_no_buy_for_long() -> Result<()> {
+    let bot = Bot::new().await?;
+    bot.list(&[(FIRST, true)], false, now() - 3_600_000)?;
+    let market = bot.net.poly_rounds().await.remove(0);
+    // A desk as it is after a start, with the service read.
+    let begin = || -> Result<Desk> {
+        let mut desk = Desk::new("btc-updown-5m-", 300, QUICK);
+        let list = crate::db::get(&bot.c, poly::ACCOUNTS)?.unwrap();
+        desk.list(&list, now() - 60_000);
+        desk.rounds(vec![market.clone()], now());
+        desk.name(found([bot.start]), now());
+        bot.net.poly_hear(&mut desk, up(0, &[FIRST]));
+        desk.take(read(FIRST, now(), vec![]), now())?;
+        Ok(desk)
+    };
+    let sold = |since: i64| {
+        let (engine, wallet) = (&bot.net.engine, poly::id(FIRST));
+        engine.has_recent_target_sell("77", &wallet, U, since, now())
+    };
+    // Whether a sale stops the buys while it is only heard of, and once the ledger was asked.
+    let hear = async |desk: &mut Desk, bet: &Value| -> Result<(bool, bool)> {
+        sleep(Duration::from_millis(3)).await;
+        let since = now();
+        bot.net.poly_hear(desk, told(bet, since));
+        let heard = sold(since);
+        bot.net.poly_hand_on(desk).await?;
+        Ok((heard, sold(since)))
+    };
+    let mut desk = begin()?;
+    let (bought, sale) = (
+        bot.bet("BUY", true, 100.0, "one", 3),
+        bot.bet("SELL", true, 40.0, "two", 2),
+    );
+    assert_eq!(hear(&mut desk, &bought).await?, (false, false));
+    assert_eq!(hear(&mut desk, &sale).await?, (true, true));
+    assert_eq!(bot.target(U)?, amount("60"));
+    // Less than can be traded.
+    let crumb = bot.bet("SELL", true, 0.001, "three", 1);
+    assert_eq!(hear(&mut desk, &crumb).await?, (true, false));
+    let mut desk = begin()?;
+    assert_eq!(hear(&mut desk, &sale).await?, (true, false));
+    // The next one stops them again.
+    let sale = bot.bet("SELL", true, 10.0, "four", 1);
+    assert_eq!(hear(&mut desk, &sale).await?, (true, true));
+    assert_eq!(bot.target(U)?, amount("50"));
+    // One that has come after it is still to be waited for.
+    let (engine, wallet, t) = (&bot.net.engine, poly::id(SECOND), now());
+    for place in [(5, 1), (7, 1)] {
+        engine.notify_target_sell_seen("77", &wallet, U, place, t);
+    }
+    for (place, stops) in [((5, 1), true), ((7, 1), false)] {
+        engine.target_sale_void("77", &wallet, U, place);
+        let recent = engine.has_recent_target_sell("77", &wallet, U, t, t);
+        assert_eq!(recent, stops, "{place:?}");
+    }
+    Ok(())
+}
+
+/// The service alone does not know of orders.
+#[tokio::test]
+async fn parts_of_one_order_are_one_bet_whatever_transaction_they_are_in() -> Result<()> {
+    let bot = Bot::copying().await?;
+    let part = |qty: f64, tx: &str| {
+        let mut row = bot.bet("BUY", true, qty, tx, 1);
+        row["order"] = json!("an order");
+        row
+    };
+    bot.fresh_book().await;
+    bot.nodes[0].tells(&[&part(1000.0, "one")]);
+    until("a purchase", || Ok(bot.reasons()?.len() == 1)).await?;
+    let held = bot.held()?;
+    assert!(bot.reasons()? == ["BUY"] && held > ZERO);
+    crate::db::put(&bot.c, "risk", &{
+        let mut risk = crate::risk::Risk::load(&bot.c, &bot.net.cfg)?;
+        (risk.max_adds, risk.instant_follow) = (3, true);
+        risk
+    })?;
+    bot.fresh_book().await;
+    bot.nodes[0].tells(&[&part(900.0, "two")]);
+    until("the second part", || Ok(bot.reasons()?.len() == 2)).await?;
+    assert_eq!((bot.held()?, bot.target(U)?), (held, amount("1900")));
+    let sql = "SELECT detail FROM decision_notes JOIN decisions USING(id)
+        ORDER BY decisions.rowid DESC LIMIT 1";
+    let note: String = bot.c.query_row(sql, [], |r| r.get(0))?;
+    assert!(note.contains("同笔目标订单"), "{note}");
+
+    // Two orders in one transaction, and one that only the service tells of.
+    bot.nodes[0].tells(&[
+        &bot.bet("BUY", false, 5.0, "three", 1),
+        &bot.bet("BUY", false, 6.0, "three", 1),
+    ]);
+    bot.site.has(&[&bot.bet("BUY", false, 7.0, "four", 1)]);
+    until("the others", || Ok(bot.target(D)? == amount("18"))).await?;
+    let sql = "SELECT group_concat(DISTINCT payload->>'hash') FROM raw WHERE id LIKE ?";
+    let hash = |tx: &str| {
+        let id = format!("poly:{}:%", keccak(tx));
+        bot.c.query_row(sql, [id], |r| r.get::<_, String>(0))
+    };
+    assert_eq!(
+        (hash("one")?, hash("two")?),
+        (keccak("an order"), keccak("an order"))
+    );
+    assert_eq!(
+        (hash("three")?, hash("four")?),
+        (String::new(), String::new())
+    );
+    Ok(())
+}
+
+/// Polymarket has a round for a day before it starts.
+#[tokio::test]
+async fn what_was_bet_hours_ahead_counts_in_what_the_account_holds() -> Result<()> {
+    let mut bot = Bot::new().await?;
+    bot.list(&[(FIRST, true)], false, now() - 30 * 3_600_000)?;
+    let risk = {
+        let mut risk = crate::risk::Risk::load(&bot.c, &bot.net.cfg)?;
+        (risk.sizing_mode, risk.ratio) =
+            (crate::risk::SizingMode::TargetNetPosition, amount("0.05"));
+        (risk.max_order, risk.max_market) = (amount("100"), amount("500"));
+        (risk.capital, risk.loss) = (amount("1000"), amount("1000"));
+        risk.instant_follow = true;
+        risk
+    };
+    crate::db::put(&bot.c, "risk", &risk)?;
+    // Made while the bot was off, the first of them 23 hours ago.
+    bot.site.has(&[
+        &bot.bet("BUY", true, 300.0, "one", 23 * 3600),
+        &bot.bet("BUY", true, 100.0, "two", 2 * 3600),
+    ]);
+    bot.run();
+    until("both", || Ok(bot.target(U)? == amount("400"))).await?;
+    assert_eq!(bot.reasons()?, ["Predict 还没开放这一场"; 2]);
+    // What is bought from now on is copied, and a sale takes the same part of ours as of all
+    // that the account holds.
+    let near = |want: &str| -> Result<()> {
+        let (held, want) = (bot.held()?, amount(want));
+        let off = held.saturating_sub(want).max(want.saturating_sub(held));
+        assert!(off <= amount("0.03"), "{held} instead of {want}");
+        Ok(())
+    };
+    bot.fresh_book().await;
+    bot.site.has(&[&bot.bet("BUY", true, 600.0, "three", 1)]);
+    until("a purchase", || Ok(bot.reasons()?.len() == 3)).await?;
+    assert_eq!(bot.reasons()?[2], "BUY");
+    near("30")?;
+    bot.fresh_book().await;
+    bot.site.has(&[&bot.bet("SELL", true, 500.0, "four", 1)]);
+    until("the sale", || Ok(bot.reasons()?.len() == 4)).await?;
+    assert_eq!(bot.reasons()?[3], "SELL");
+    near("15")?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn the_ledger_gets_when_a_bet_came_and_nothing_of_an_account_just_removed() -> Result<()> {
     let bot = Bot::new().await?;
@@ -1721,13 +1985,15 @@ async fn the_ledger_gets_when_a_bet_came_and_nothing_of_an_account_just_removed(
     let rounds = bot.net.poly_rounds().await;
     assert_eq!(rounds.iter().map(|m| &m.id).collect::<Vec<_>>(), ["77"]);
 
-    let item = |tx: &str, came: i64| -> Result<Item> {
-        let trade = trade(&bot.bet("BUY", true, 1000.0, tx, 3));
+    let item = |tx: &str, ago: i64, came: i64| -> Result<Item> {
+        let trade = trade(&bot.bet("BUY", true, 1000.0, tx, ago));
         let mut total = Total::default();
         total.add(&trade)?;
         Ok(Item {
             start: bot.start,
             key: trade.key(),
+            made: trade.time + 500,
+            order: String::new(),
             trade,
             total,
             came,
@@ -1736,13 +2002,32 @@ async fn the_ledger_gets_when_a_bet_came_and_nothing_of_an_account_just_removed(
         })
     };
     let came = now() - 700;
-    bot.net.poly_give(vec![item("one", came)?]).await?;
+    let old = Item {
+        before: Some("机器人启动前的下注"),
+        ..item("old", 3, came)?
+    };
+    bot.net.poly_give(vec![old]).await?;
+    // Bet hours before the round could be traded on Predict: it was not on its way for hours.
+    bot.net.poly_give(vec![item("early", 7200, came)?]).await?;
+    assert_eq!(bot.reasons()?[1], "Predict 还没开放这一场");
+    bot.c.execute("DELETE FROM decisions", [])?;
+    let (first, given) = (item("one", 3, came)?, now());
+    let made = first.made;
+    bot.net.poly_give(vec![first]).await?;
     let sql = "SELECT group_concat(observed_ms) FROM decisions";
     let seen = || bot.c.query_row(sql, [], |r| r.get::<_, String>(0));
     assert_eq!(seen()?, came.to_string());
+    // And how far it had come by when. What nobody could have copied has no such times.
+    let sql = "SELECT group_concat(id=(SELECT id FROM decisions)),max(block_ms),max(header_ms),
+        max(flush_ms) FROM timings";
+    let times = bot.c.query_row(sql, [], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)?))
+    })?;
+    assert_eq!((times.0, times.1, times.2), ("1".to_owned(), made, came));
+    assert!((given..=now()).contains(&times.3));
     // Taken off the list after the desk had looked at it the last time.
     crate::db::put(&bot.c, poly::ACCOUNTS, &Accounts::new())?;
-    bot.net.poly_give(vec![item("two", now())?]).await?;
+    bot.net.poly_give(vec![item("two", 3, now())?]).await?;
     assert_eq!(seen()?, came.to_string());
     Ok(())
 }

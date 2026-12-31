@@ -53,7 +53,8 @@ struct Calls {
     /// When true, `/v1/orders/remove-by-hash` fails with HTTP 503 to test cancel retry.
     fail_cancel: AtomicBool,
     /// The list of the venue's answer that names the order it was asked to remove:
-    /// `removed` unless set to `noop`, `pending` or `rejected`.
+    /// `removed` unless set to `noop`, `pending` or `rejected`. Or the HTTP status that it
+    /// answers with instead.
     removal: Mutex<String>,
     /// When true, an `OPEN` order already has 5 partially filled shares on-chain and at the venue.
     partial_open: AtomicBool,
@@ -157,6 +158,7 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
                 } else {
                     let mut answer = json!({"success": true, "removed": [], "noop": []});
                     let list = calls.removal.lock().unwrap().clone();
+                    if let Ok(code)=list.parse::<u16>() {return (code,json!({"success":false}))}
                     answer[if list.is_empty() { "removed" } else { list.as_str() }] = json!([hash]);
                     (200, answer)
                 }
@@ -299,6 +301,33 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
             _=>(404,json!({}))
         }
     }).await
+}
+
+/// Runs the cases at the same time, each on a thread of its own. Their ledgers are written
+/// where the case stands: with all of them on one thread, a slow disk held up the loopback
+/// answers of the others until one of their requests gave up. `name` is what a case that
+/// fails is called.
+fn side_by_side<T, F>(cases: &[T], name: fn(&T) -> String, case: fn(T) -> F) -> Result<()>
+where
+    T: Copy + Send + 'static,
+    F: Future<Output = Result<()>> + 'static,
+{
+    let run = |&one: &T| {
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(case(one))
+        })
+    };
+    let threads = cases.iter().map(run).collect::<Vec<_>>();
+    for (one, thread) in cases.iter().zip(threads) {
+        match thread.join() {
+            Ok(r) => r.with_context(|| name(one))?,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+    Ok(())
 }
 
 struct TestRun {
@@ -1222,6 +1251,30 @@ async fn a_wallet_check_settles_a_payout_lot_once_its_winning_shares_are_gone() 
     Ok(())
 }
 
+/// All questions of a wallet check go out as one request. One that cannot be put holds its
+/// lot back, and not the check: nothing would be bought as long as the lot is there.
+#[tokio::test]
+async fn a_payout_lot_without_a_usable_contract_or_token_holds_up_no_wallet_check() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    let c = db::open(&t.path)?;
+    db::put(&c, "live_cash_baseline", &amount("5").0.to_string())?;
+    let mut lots = [
+        payout_lot(9001, 101, "7"),
+        payout_lot(9002, 102, "9"),
+        payout_lot(9003, 103, "11"),
+    ];
+    lots[0].token_contract = "0x22da".into();
+    lots[1].token_id = "none".into();
+    db::put(&c, "unredeemed_lots", &lots.each_ref().map(|lot| lot.qty))?;
+    crate::orders::write_unredeemed_lot_meta(&c, &lots)?;
+    let gone = ("103".to_owned(), Some(ZERO));
+    t.calls.winning.lock().unwrap().extend([gone]);
+    t.x.snapshot(&t.net, vec![market()?]).await?;
+    assert!(db::flag(&c, "funds_ready")?);
+    assert_eq!(pending_payouts(&c)?.1, ["9001", "9002"]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn many_pending_payout_lots_cost_a_wallet_check_a_bounded_number_of_reads() -> Result<()> {
     let t = TestRun::init(false).await?;
@@ -1322,8 +1375,8 @@ const PAUSED: &str = "暂停新开仓";
 
 /// A buy that never left cost nothing, whatever stopped it. It is over, one message says
 /// why, and the next buy goes out. It used to pause opening until a person came.
-#[tokio::test]
-async fn a_buy_that_never_left_is_told_and_opening_goes_on() -> Result<()> {
+#[test]
+fn a_buy_that_never_left_is_told_and_opening_goes_on() -> Result<()> {
     async fn case((fault, why): (&str, &str)) -> Result<()> {
         let t = TestRun::init(false).await?;
         let c = db::open(&t.path)?;
@@ -1420,20 +1473,14 @@ async fn a_buy_that_never_left_is_told_and_opening_goes_on() -> Result<()> {
             "订单未发出（交易所触发限频 [HTTP_429: {\"success\":false}]），已作废",
         ),
     ];
-    for (fault, r) in faults
-        .iter()
-        .zip(futures_util::future::join_all(faults.map(case)).await)
-    {
-        r.with_context(|| fault.0.to_owned())?;
-    }
-    Ok(())
+    side_by_side(&faults, |fault| fault.0.to_owned(), case)
 }
 
 /// A buy that is stopped right before it is signed says which check stopped it. One
 /// sentence used to stand for all of them, so that nobody could tell a book that had gone
 /// stale from a wallet that had not been checked again. What is stopped is as before.
-#[tokio::test]
-async fn a_buy_stopped_before_it_was_signed_names_the_check_that_stopped_it() -> Result<()> {
+#[test]
+fn a_buy_stopped_before_it_was_signed_names_the_check_that_stopped_it() -> Result<()> {
     async fn case(what: &'static str) -> Result<()> {
         let t = TestRun::init(false).await?;
         let c = db::open(&t.path)?;
@@ -1752,20 +1799,14 @@ async fn a_buy_stopped_before_it_was_signed_names_the_check_that_stopped_it() ->
         "allowance",
     ];
     // A few at a time: each has a venue and a node of its own.
-    for some in all.chunks(8) {
-        let results = futures_util::future::join_all(some.iter().copied().map(case)).await;
-        for (what, r) in some.iter().zip(results) {
-            r.with_context(|| (*what).to_owned())?;
-        }
-    }
-    Ok(())
+    all.chunks(8)
+        .try_for_each(|some| side_by_side(some, |what| (*what).to_owned(), case))
 }
 
 /// A sale that is stopped right before it is signed names the check as well, in the words
 /// of a sale: bids where a buy has asks, and shares where a buy has cash.
-#[tokio::test]
-async fn a_follow_sell_stopped_before_it_was_signed_names_the_check_that_stopped_it() -> Result<()>
-{
+#[test]
+fn a_follow_sell_stopped_before_it_was_signed_names_the_check_that_stopped_it() -> Result<()> {
     async fn case(what: &'static str) -> Result<()> {
         let mut s = Exit::new().await?;
         let d = s.sells(1, "1000").await?;
@@ -1830,11 +1871,7 @@ async fn a_follow_sell_stopped_before_it_was_signed_names_the_check_that_stopped
         "less than its least",
         "shares",
     ];
-    let results = futures_util::future::join_all(all.iter().copied().map(case)).await;
-    for (what, r) in all.iter().zip(results) {
-        r.with_context(|| (*what).to_owned())?;
-    }
-    Ok(())
+    side_by_side(&all, |what| (*what).to_owned(), case)
 }
 
 /// Two amounts that differ are never shown as the same number: with two decimals where
@@ -2134,8 +2171,8 @@ async fn a_buy_voided_by_a_persons_stop_leaves_it_theirs() -> Result<()> {
 
 /// A money limit becomes tighter while a buy of 5 U is on its way. The buy was made under the
 /// old one and must not go out any more. What still leaves room for it does not stop it.
-#[tokio::test]
-async fn a_limit_tightened_before_a_buy_is_sent_stops_it() -> Result<()> {
+#[test]
+fn a_limit_tightened_before_a_buy_is_sent_stops_it() -> Result<()> {
     use crate::risk::{Risk, WalletRule};
     type Change = fn(&mut Risk, &mut WalletRule);
     async fn case((name, room, tight, why): (&str, Change, Change, &str)) -> Result<()> {
@@ -2305,12 +2342,7 @@ async fn a_limit_tightened_before_a_buy_is_sent_stops_it() -> Result<()> {
             "超过追价上限（本单最高可成交到 0.51，对方均价 0.5，按现在的追价最高 0.505）",
         ),
     ];
-    // Each on the heap: side by side they do not fit the stack of a test.
-    let all = futures_util::future::join_all(cases.map(|one| Box::pin(case(one))));
-    for (one, r) in cases.iter().zip(all.await) {
-        r.with_context(|| one.0.to_owned())?;
-    }
-    Ok(())
+    side_by_side(&cases, |one| one.0.to_owned(), case)
 }
 
 /// While nothing has changed the last check lets every buy go that was just made, whatever
@@ -2907,22 +2939,54 @@ async fn the_patience_of_a_check_ends_when_the_result_is_due() -> Result<()> {
     Ok(())
 }
 
+/// The order under check when a follow sell comes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Checked {
+    Known,
+    /// The venue does not know it, so it is looked for on chain alone.
+    Unheard,
+    /// Its result falls due while a node is waited for.
+    Due,
+    /// It has no result in time, and opening is paused for it.
+    Overdue,
+}
 /// The check of one order waits for a node that takes nothing. A follow sell in another round
-/// leaves at once all the same, and the order under check is not given up for that. So it is
-/// too when the venue does not know the other order, which is then looked for on chain alone.
+/// leaves at once all the same, and the order under check is not given up for that, however
+/// long it has waited: the check that gave way has found nothing out.
 #[tokio::test]
 async fn a_follow_sell_does_not_wait_for_the_check_of_another_order() -> Result<()> {
-    tokio::try_join!(sell_overtakes_a_check(true), sell_overtakes_a_check(false))?;
+    use Checked::*;
+    tokio::try_join!(
+        sell_overtakes_a_check(Known),
+        sell_overtakes_a_check(Unheard),
+        sell_overtakes_a_check(Due),
+        sell_overtakes_a_check(Overdue)
+    )?;
     Ok(())
 }
-async fn sell_overtakes_a_check(known: bool) -> Result<()> {
+async fn sell_overtakes_a_check(checked: Checked) -> Result<()> {
     let mut s = Exit::with(|risk| risk.max_markets = 2).await?;
     let buy = s.t.buy_in(another_market()?, 1, amount("10"))?;
     let buy = buy.context("no buy")?;
     s.send().await?;
     s.before = s.t.calls.submits.load(SeqCst);
+    let due = s.t.net.cfg.reconcile_ms;
+    let why = "交易所说成交 10 份，链上确认 0 份";
+    match checked {
+        Checked::Known | Checked::Unheard => {}
+        Checked::Due => age(&s.c, &buy, due - 300)?,
+        Checked::Overdue => {
+            age(&s.c, &buy, due + 1)?;
+            s.t.x.unknown(&s.t.net, &buy, why).await?;
+        }
+    }
+    let was = status(&s.c, &buy)?;
+    // The check before this one has failed.
+    let source = "health:本人订单检查";
+    db::put(&s.c, source, &false)?;
     s.t.asked();
-    s.t.calls.missing.store(!known, SeqCst);
+    let unheard = checked == Checked::Unheard;
+    s.t.calls.missing.store(unheard, SeqCst);
     s.t.calls.busy.store(usize::MAX, SeqCst);
     let (x, net) = (s.t.x.clone(), s.t.net.clone());
     let orders = tokio::spawn(async move { x.orders(&net).await });
@@ -2930,22 +2994,29 @@ async fn sell_overtakes_a_check(known: bool) -> Result<()> {
         sleep(Duration::from_millis(5)).await;
     }
     // The node is left alone for two seconds from here on, and the check waits for that.
-    sleep(Duration::from_millis(50)).await;
+    sleep(Duration::from_millis(400)).await;
     let made = Instant::now();
     let sell = s.sells(1, "1000").await?.intent.context("no sell")?;
     while s.sent() == 0 {
         ensure!(made.elapsed() < Duration::from_secs(1), "the sell waits");
         sleep(Duration::from_millis(5)).await;
     }
-    assert_eq!(status(&s.c, &buy)?, Status::Pending);
-    // To give way is no failure of the check.
+    let i = Intent::by_hash(&s.c, &buy)?.unwrap();
+    assert_eq!(i.status, was, "{checked:?}");
+    let overdue = checked == Checked::Overdue;
+    assert_eq!(was == Status::Unknown, overdue);
+    assert_eq!(db::flag(&s.c, "pause")?, overdue, "{checked:?}");
+    let kept = orders::unsettled(&s.c, &i)?;
+    assert_eq!(kept.as_deref(), overdue.then_some(why), "{checked:?}");
+    // To give way is no failure of the check, and does not show that it goes well again.
+    assert_eq!(db::get::<bool>(&s.c, source)?, Some(false), "{checked:?}");
     let failed: i64 = s.c.query_row(
         "SELECT count(*) FROM audit WHERE kind='health' AND data->>'source'='本人订单检查'
          AND NOT data->>'ok'",
         [],
         |r| r.get(0),
     )?;
-    assert_eq!(failed, 0, "{known}");
+    assert_eq!(failed, 0, "{checked:?}");
     // Sending it is over, so the checks go on: the sell gets its own result once the node
     // answers again. This venue knows only the order it took last, and nothing of the buy.
     s.t.calls.missing.store(false, SeqCst);
@@ -3061,7 +3132,9 @@ impl TestRun {
         let Some(j) = self.take()? else {
             return Ok(());
         };
-        if let Err(e) = self.x.poll(&self.net, &j).await {
+        if let Err(e) = self.x.poll(&self.net, &j).await
+            && gives_up(&j, now(), self.net.cfg.reconcile_ms)
+        {
             self.x.unknown(&self.net, h, &e.to_string()).await?;
         }
         Ok(())
@@ -3415,6 +3488,36 @@ async fn opening_stays_paused_when_an_order_shown_as_open_rested_or_left_somethi
             Status::Cancelled,
             Some(("CANCELLED", "EXCHANGE")),
         ),
+        // Nor does a reason that is not on the venue's list, or one that says that it was
+        // there until the market ended.
+        (
+            "for no reason that it names",
+            "pending",
+            Some(cancelled(Some(""))),
+            Status::Cancelled,
+            Some(("CANCELLED", "EXCHANGE")),
+        ),
+        (
+            "for a new reason",
+            "pending",
+            Some(cancelled(Some("SOMETHING_NEW"))),
+            Status::Cancelled,
+            Some(("CANCELLED", "EXCHANGE")),
+        ),
+        (
+            "with the market",
+            "rejected",
+            Some(cancelled(Some("MARKET_RESOLVED"))),
+            Status::Cancelled,
+            Some(("CANCELLED", "EXCHANGE")),
+        ),
+        (
+            "by the owner, spelled otherwise",
+            "noop",
+            Some(cancelled(Some("user"))),
+            Status::Cancelled,
+            Some(("BOT_CANCELLED", "BOT")),
+        ),
         // It lasted until its signature expired.
         (
             "expired",
@@ -3477,6 +3580,76 @@ async fn opening_stays_paused_when_an_order_shown_as_open_rested_or_left_somethi
         db::control(&c, db::Control::Resume)?;
         assert!(!db::flag(&c, "pause")? && db::lifts_left(&c)?);
     }
+    Ok(())
+}
+
+/// The venue may take an order out of its book and say so only later, or not at all. Asked
+/// again, it then answers that its book is not holding the order. That is no sign that the
+/// order never rested, unless the first request cannot have done anything.
+#[tokio::test]
+async fn an_empty_book_says_nothing_after_a_removal_without_a_clear_answer() -> Result<()> {
+    // What the venue answers first, how the order ends, and whether opening goes on.
+    for (first, end, goes_on) in [
+        ("pending", Some(cancelled(None)), false),
+        ("503", Some(cancelled(None)), false),
+        // The bot stopped before the answer came.
+        ("stopped", Some(cancelled(None)), false),
+        ("rejected", Some(cancelled(None)), true),
+        ("403", Some(cancelled(None)), true),
+        // It filled, or the venue names a reason of its own.
+        ("pending", None, true),
+        ("503", Some(cancelled(Some("NO_MARKET_MATCH"))), true),
+    ] {
+        let name = format!("{first} {end:?}");
+        let t = TestRun::init(false).await?;
+        let sent = |c: &Connection, h: &str| -> Result<Submission> {
+            db::get(c, &format!("job:{h}"))?.context("no order")
+        };
+        let (c, h) = if first == "stopped" {
+            let (c, h) = t.shown_open("rejected").await?;
+            let mut sub = sent(&c, &h)?;
+            sub.removal_unclear = true;
+            db::put(&c, &format!("job:{h}"), &sub)?;
+            (c, h)
+        } else {
+            t.shown_open(first).await?
+        };
+        let unclear = !matches!(first, "rejected" | "403");
+        let sub = sent(&c, &h)?;
+        assert_eq!(
+            (sub.cancel_requested, sub.not_held, sub.removal_unclear),
+            (false, false, unclear),
+            "{name}"
+        );
+        // A request that got no answer says nothing of the next one.
+        *t.calls.removal.lock().unwrap() = "noop".to_owned();
+        t.check_once(&h).await?;
+        assert_eq!(t.calls.cancels.load(SeqCst), 2, "{name}");
+        let sub = sent(&c, &h)?;
+        assert_eq!(
+            (sub.cancel_requested, sub.not_held, sub.removal_unclear),
+            (true, !unclear, unclear),
+            "{name}"
+        );
+        // It may still turn out to have filled.
+        assert!(db::may_end_by_itself(&c)?, "{name}");
+        let ended = match end {
+            None => t.comes(&c, &h, Late::Filled).await?,
+            Some(answer) => t.ends(&c, &h, answer).await?,
+        };
+        assert!(matches!(ended, Status::Filled | Status::Cancelled));
+        assert_eq!(db::flag(&c, "pause")?, !goes_on, "{name}");
+        assert_eq!(told(&c, LIFTED)?.len(), usize::from(goes_on), "{name}");
+        assert_eq!(t.calls.cancels.load(SeqCst), 2, "{name}");
+    }
+    // Removed at the second request, it was there until then.
+    let t = TestRun::init(false).await?;
+    let (c, h) = t.shown_open("pending").await?;
+    *t.calls.removal.lock().unwrap() = "removed".to_owned();
+    t.check_once(&h).await?;
+    assert!(!db::may_end_by_itself(&c)?);
+    assert_eq!(t.comes(&c, &h, Late::Filled).await?, Status::Filled);
+    assert!(db::flag(&c, "pause")?);
     Ok(())
 }
 
@@ -4303,6 +4476,7 @@ async fn claim_all_prioritizes_unsent_protective_sell_ahead_of_stale_unknown_ord
         cancel_requested: false,
         locked_until: None,
         not_held: false,
+        removal_unclear: false,
         requote: None,
         lease_id: None,
         target_qty_at_reserve: None,
@@ -4566,6 +4740,7 @@ async fn predict_v2_malformed_evidence_log_errors_without_advancing_checkpoint()
             cancel_requested: false,
             locked_until: None,
             not_held: false,
+            removal_unclear: false,
             requote: None,
             lease_id: None,
             target_qty_at_reserve: None,
@@ -4856,6 +5031,7 @@ async fn bug10_independent_sell_funds_check_requires_combined_subposition_balanc
         cancel_requested: false,
         locked_until: None,
         not_held: false,
+        removal_unclear: false,
         requote: None,
         lease_id: None,
         target_qty_at_reserve: None,
@@ -5741,8 +5917,8 @@ async fn until(time: i64) {
 
 /// Nothing was sold when the order never left for the venue, so the exit waits a moment
 /// and goes again. It used to be given up with a pause, however short the fault was.
-#[tokio::test]
-async fn a_follow_sell_that_never_left_is_made_again_and_sent_once() -> Result<()> {
+#[test]
+fn a_follow_sell_that_never_left_is_made_again_and_sent_once() -> Result<()> {
     async fn case(fault: &str) -> Result<()> {
         let mut s = Exit::new().await?;
         let d = s.sells(1, "1000").await?;
@@ -5817,13 +5993,7 @@ async fn a_follow_sell_that_never_left_is_made_again_and_sent_once() -> Result<(
         "order refused",
         "token refused",
     ];
-    for (fault, r) in faults
-        .iter()
-        .zip(futures_util::future::join_all(faults.map(case)).await)
-    {
-        r.with_context(|| (*fault).to_owned())?;
-    }
-    Ok(())
+    side_by_side(&faults, |fault| (*fault).to_owned(), case)
 }
 
 /// A sale that did not leave is made again when its time has come, by the timer. It used to
@@ -6024,8 +6194,8 @@ async fn no_limit_keeps_a_follow_sell_from_leaving() -> Result<()> {
 
 /// The trader buys back after their sale, while our order for it has not left yet. Shares
 /// they hold again are not sold: the order is voided, and what is still due goes at once.
-#[tokio::test]
-async fn a_follow_sell_does_not_leave_with_shares_the_trader_has_bought_back() -> Result<()> {
+#[test]
+fn a_follow_sell_does_not_leave_with_shares_the_trader_has_bought_back() -> Result<()> {
     /// How much they sell of their 1000 shares, how much they buy back, and what we sell of
     /// every 1000 of ours in the end.
     async fn case((sold, back, ours): (&str, &str, u128)) -> Result<()> {
@@ -6084,13 +6254,7 @@ async fn a_follow_sell_does_not_leave_with_shares_the_trader_has_bought_back() -
         ("1000", "5", 1000),
         ("1000", "0", 1000),
     ];
-    for (what, r) in cases
-        .iter()
-        .zip(futures_util::future::join_all(cases.map(case)).await)
-    {
-        r.with_context(|| format!("{what:?}"))?;
-    }
-    Ok(())
+    side_by_side(&cases, |what| format!("{what:?}"), case)
 }
 
 /// The same with the trader's net position followed. Their purchase came while our order was

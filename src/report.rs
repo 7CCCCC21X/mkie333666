@@ -258,8 +258,13 @@ pub fn status(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
         "reconcile_only":db::flag(c,"reconcile_only")?,
         "exec_lease":db::active_exec_lease(c, t)?,
     });
-    if let (Value::Object(map), Some(total)) = (&mut v, total_loss) {
-        map.insert("total_loss".into(), total);
+    if let Value::Object(map) = &mut v {
+        let copied = g.poly.values().filter(|x| x.follow).count();
+        map.insert("poly_followed".into(), json!(copied));
+        map.insert("poly_watched".into(), json!(g.poly.len() - copied));
+        if let Some(total) = total_loss {
+            map.insert("total_loss".into(), total);
+        }
     }
     Ok(v)
 }
@@ -1255,9 +1260,10 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
             row["last_wake_ms"] = json!(wmon.and_then(|m| m.state.last_wake_ms));
             row["last_wake_day"] = json!(wmon.map(|m| m.state.last_wake_day).unwrap_or(0));
             row["wake_reason"] = json!(wmon.and_then(|m| m.state.wake_reason.as_deref()));
-            row["has_open_position"] = json!(wmon.is_some_and(|m| m.has_our_position));
+            // The monitor above knows nothing of the accounts on Polymarket.
+            row["has_open_position"] = json!(open_pos_leaders.contains(a.as_str()));
             row["has_target_position"] = json!(wmon.is_some_and(|m| m.has_target_position));
-            row["has_pending_order"] = json!(wmon.is_some_and(|m| m.has_pending_order));
+            row["has_pending_order"] = json!(open_intent_leaders.contains(a));
             row
         })
         .collect::<Vec<_>>();
@@ -1345,7 +1351,7 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
         "accounts":accounts,"candidates":candidates,"external_above":external,
         "funders":funders,"funders_revision":crate::monitor::funders_revision(&g.funders)?,
         "funders_limit":crate::monitor::MOST_FUNDERS,"builtin_funders":w.funding_and_relay.len(),
-        "poly":poly,"poly_limit":crate::poly::MOST,
+        "poly":poly,"poly_limit":crate::poly::MOST,"poly_rounds":crate::poly::rounds(cfg),
         "public":g.public.len(),"contracts":g.contracts.len(),"paths":g.paths.len(),
         "threshold":cfg.threshold,"head":db::get::<Value>(c,"head")?,
         "marks":db::get::<Value>(c,"balance_report")?,
@@ -1364,7 +1370,8 @@ pub fn spread(mut v: Vec<f64>) -> Value {
 }
 
 /// Saved latency tests, newest first, and how long recent realtime signals spent in
-/// each stage, from the block time to our order.
+/// each stage, from the block time to our order. Those from Polymarket come by another chain
+/// and other nodes, and so they have figures of their own.
 pub fn latency(c: &Connection, w: &Watchlist, runs: usize, recent: usize) -> Result<Value> {
     let mut q = c.prepare("SELECT id,report FROM latency_runs ORDER BY id DESC LIMIT ?")?;
     let mut rows = q.query([runs as i64])?;
@@ -1377,11 +1384,28 @@ pub fn latency(c: &Connection, w: &Watchlist, runs: usize, recent: usize) -> Res
     let live = db::flag(c, "live")?;
     let g = Graph::load(c, w)?;
     let names = names(&g);
-    let mut q = c.prepare(
+    let signals = |poly| signals(c, &names, live, poly, recent);
+    Ok(json!({"runs":saved,"live":live,"signals":signals(false)?,"poly":signals(true)?}))
+}
+/// How long the newest realtime signals of one site spent in each stage.
+fn signals(
+    c: &Connection,
+    names: &BTreeMap<&str, String>,
+    live: bool,
+    poly: bool,
+    recent: usize,
+) -> Result<Value> {
+    // There can be few bets from Polymarket among many fills, so those are looked up by id.
+    let of = if poly {
+        "timings t JOIN decisions d ON d.id=t.id WHERE t.id>'poly:' AND t.id<'poly;'"
+    } else {
+        "decisions d JOIN timings t ON t.id=d.id WHERE NOT (d.id>'poly:' AND d.id<'poly;')"
+    };
+    let mut q = c.prepare_cached(&format!(
         "SELECT d.id,d.market,d.wallet,d.side,d.outcome,d.reason,d.observed_ms,d.decided_ms,d.decision_us,
            d.submit_us,d.intent,t.block_ms,t.header_ms,t.flush_ms
-         FROM decisions d JOIN timings t ON t.id=d.id WHERE d.history=0 ORDER BY d.rowid DESC LIMIT 1000",
-    )?;
+         FROM {of} AND d.history=0 ORDER BY d.rowid DESC LIMIT 1000"
+    ))?;
     let mut rows = q.query([])?;
     let mut list = vec![];
     let keys = [
@@ -1405,7 +1429,8 @@ pub fn latency(c: &Connection, w: &Watchlist, runs: usize, recent: usize) -> Res
         };
         let stages = [
             ("push", Some((observed - block) as f64)),
-            ("header", Some((header - observed) as f64)),
+            // There is none to wait for on Polygon.
+            ("header", (!poly).then_some((header - observed) as f64)),
             ("wait", Some((flushed - header) as f64)),
             ("queue", Some((decided - flushed) as f64)),
             ("decision", Some(decision)),
@@ -1437,8 +1462,5 @@ pub fn latency(c: &Connection, w: &Watchlist, runs: usize, recent: usize) -> Res
     for (k, v) in all {
         stages.insert(k.to_owned(), spread(v));
     }
-    Ok(json!({
-        "runs":saved,"live":live,
-        "signals":{"stages":stages,"orders":spread(placed),"recent":list},
-    }))
+    Ok(json!({"stages":stages,"orders":spread(placed),"recent":list}))
 }

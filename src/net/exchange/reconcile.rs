@@ -578,11 +578,28 @@ fn shown_open(c: &Connection, hash: &str, waited: i64) -> Result<String> {
     ))
 }
 /// Who the venue says ended a cancelled order, where it says: true for its owner, through
-/// the API as this bot asks for an order that rests, or on chain. False for the book itself.
-/// The newer protocol gives the reason. The older one gives none.
+/// the API as this bot asks for an order that rests, or on chain. False for the venue itself.
+/// The newer protocol gives the reason. The older one gives none. A reason that is not in the
+/// venue's list tells as little, and neither does the end of the market: the order may have
+/// rested until then.
 fn ended_by_owner(status: &Value) -> Option<bool> {
-    let why = status["statusReason"].as_str()?;
-    Some(matches!(why, "USER" | "ONCHAIN"))
+    let why = status["statusReason"].as_str()?.to_ascii_uppercase();
+    match why.as_str() {
+        "USER" | "ONCHAIN" => Some(true),
+        "REJECTED_POST_ONLY"
+        | "SELF_TRADE"
+        | "NO_MARKET_MATCH"
+        | "INSUFFICIENT_BALANCE"
+        | "INSUFFICIENT_ALLOWANCE"
+        | "INVALID_SIGNATURE"
+        | "SELF_EXCLUDED"
+        | "SETTLEMENT_FAILED"
+        | "ORDERBOOK_UNMATCHABLE"
+        | "BLOCKED"
+        | "PROTOCOL_HALTED"
+        | "SYSTEM" => Some(false),
+        _ => None,
+    }
 }
 /// Voids an order that has not left. A buy is over with that. The exit a sale was for goes
 /// back into the queue if anything of it is still due; the venue takes requests at `from`.
@@ -2091,6 +2108,7 @@ impl Exchange {
         let mut cancel_err = None;
         let mut cancel_requested_now = job.submission.cancel_requested;
         let mut book_empty = job.submission.not_held;
+        let mut removal_unclear = job.submission.removal_unclear;
         if !self.reconcile_only
             && state == "OPEN"
             && !cancel_requested_now
@@ -2103,11 +2121,12 @@ impl Exchange {
             let key = format!("job:{hash}");
             let lease_id = self.lease_id.clone();
             let (shown, waited) = (hash.clone(), now() - attempted);
-            let need_cancel = net
+            // Whether to ask, and if so whether an earlier request had no clear answer.
+            let asks = net
                 .db
                 .atomic(move |c| {
                     if db::flag(c, "reconcile_only")? {
-                        return Ok(false);
+                        return Ok(None);
                     }
                     if let Some(lid) = lease_id.as_deref()
                         && !db::verify_exec_lease(c, lid, now())?
@@ -2116,45 +2135,49 @@ impl Exchange {
                             "执行租约已失效，禁止执行撤单（instance={lid}）"
                         ))));
                     }
-                    let sub = db::get::<Submission>(c, &key)?.context("无原始意图")?;
+                    let mut sub = db::get::<Submission>(c, &key)?.context("无原始意图")?;
                     if sub.cancel_requested {
-                        return Ok(false);
+                        return Ok(None);
                     }
                     let why = shown_open(c, &shown, waited)?;
                     db::pause(c, &orders::shown_open_key(&shown), &why)?;
-                    Ok(true)
+                    // So it is until the answer says more, also if the bot stops before that.
+                    let earlier = std::mem::replace(&mut sub.removal_unclear, true);
+                    db::put(c, &key, &sub)?;
+                    Ok(Some(earlier))
                 })
                 .await?;
-            if need_cancel {
-                match self.api.cancel_owned(&job.submission.plan).await {
-                    Ok(answer @ (CancelOutcome::Removed | CancelOutcome::Noop)) => {
-                        cancel_requested_now = true;
-                        // Removed, the order had rested in the book. A no-op says the
-                        // book was not holding it: it had matched, or had ended already.
-                        book_empty = answer == CancelOutcome::Noop;
-                        let key = format!("job:{hash}");
-                        net.db
-                            .atomic(move |c| {
-                                let mut sub =
-                                    db::get::<Submission>(c, &key)?.context("无原始意图")?;
-                                if !sub.cancel_requested {
-                                    sub.cancel_requested = true;
-                                    sub.not_held = book_empty;
-                                    db::put(c, &key, &sub)?;
-                                }
-                                Ok(())
-                            })
-                            .await?;
-                    }
-                    Ok(CancelOutcome::Pending | CancelOutcome::Rejected) => {
-                        // Removal is still pending in the matching engine or rejected by removalLock:
-                        // keep cancel_requested=false so the next poll retries removal while still
-                        // reconciling any on-chain fills right now.
-                    }
-                    Err(e) => {
-                        cancel_err = Some(e);
-                    }
+            if let Some(earlier) = asks {
+                let answer = self.api.cancel_owned(&job.submission.plan).await;
+                // Removed, the order had rested in the book. A no-op says the book was not
+                // holding it: it had matched, or had ended already. After a request without a
+                // clear answer it may have ended by that one. Until the book has let go of the
+                // order (`Pending` and `Rejected` do not say so) the next poll asks again.
+                (cancel_requested_now, removal_unclear) = match &answer {
+                    Ok(CancelOutcome::Removed) => (true, false),
+                    Ok(CancelOutcome::Noop) => (true, earlier),
+                    // Too early to remove it, or the request never got there.
+                    Ok(CancelOutcome::Rejected) => (false, earlier),
+                    Err(e) if e.is::<NotSent>() => (false, earlier),
+                    Ok(CancelOutcome::Pending) | Err(_) => (false, true),
+                };
+                book_empty = matches!(answer, Ok(CancelOutcome::Noop)) && !earlier;
+                if cancel_requested_now || !removal_unclear {
+                    let key = format!("job:{hash}");
+                    net.db
+                        .atomic(move |c| {
+                            let mut sub = db::get::<Submission>(c, &key)?.context("无原始意图")?;
+                            if !sub.cancel_requested {
+                                sub.cancel_requested = cancel_requested_now;
+                                sub.not_held = book_empty;
+                                sub.removal_unclear = removal_unclear;
+                                db::put(c, &key, &sub)?;
+                            }
+                            Ok(())
+                        })
+                        .await?;
                 }
+                cancel_err = answer.err();
             }
         }
         let proof = self.evidence(net, job).await?;
@@ -2225,7 +2248,7 @@ impl Exchange {
         }
         // The venue took the order out of its book for the bot, as far as the bot can tell:
         // its removal was answered, and not with a book that was not holding the order.
-        let taken_out = cancel_requested_now && !book_empty;
+        let taken_out = cancel_requested_now && !book_empty && !removal_unclear;
         // The bot's removal ended the order only then, unless the venue itself says who
         // did. Asked for an order its book was not holding, the venue changes nothing,
         // and what ends the order is the venue's own doing.
@@ -2667,13 +2690,14 @@ impl Exchange {
                         self.poll(net, &j).await
                     };
                     if let Err(e) = result {
-                        let why = e.to_string();
-                        if gives_up(&j, now(), net.cfg.reconcile_ms) {
-                            self.unknown(net, &j.hash, &why).await?;
-                        }
+                        // Says nothing of the order under check, however long it has waited.
                         order_first = e.is::<OrderFirst>();
                         if order_first {
                             break;
+                        }
+                        let why = e.to_string();
+                        if gives_up(&j, now(), net.cfg.reconcile_ms) {
+                            self.unknown(net, &j.hash, &why).await?;
                         }
                         failed = Some(why);
                     }

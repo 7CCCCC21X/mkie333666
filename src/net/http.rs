@@ -67,6 +67,10 @@ struct Node {
     /// How often the node has said that it is asked too often. `next` is also set by an
     /// answer that only may mean that, like one that was too large.
     told: AtomicU64,
+    /// How often an answer has set `next`, whatever it meant.
+    paused: AtomicU64,
+    /// The newest block it has given the header of.
+    seen: AtomicU64,
     chain: AtomicU8,
 }
 #[derive(Clone)]
@@ -206,12 +210,14 @@ pub(crate) fn parse_endpoints(key: &str, scheme: &str, text: &str) -> Result<Vec
     Ok(urls)
 }
 /// Sets when to ask again if the answer calls for a pause, at most `most` milliseconds
-/// from now.
-fn backoff(res: &Response, next: &AtomicI64, most: i64) {
+/// from now. Returns whether it does.
+fn backoff(res: &Response, next: &AtomicI64, most: i64) -> bool {
     let num = |name: &str| res.headers().get(name)?.to_str().ok()?.parse::<i64>().ok();
     let remaining_zero =
         num("x-ratelimit-remaining") == Some(0) || num("ratelimit-remaining") == Some(0);
-    if res.status().as_u16() == 429 || remaining_zero || res.headers().contains_key(RETRY_AFTER) {
+    let pause =
+        res.status().as_u16() == 429 || remaining_zero || res.headers().contains_key(RETRY_AFTER);
+    if pause {
         let delay = num("retry-after").unwrap_or(2).clamp(1, 3600) * 1000;
         let time = now();
         let reset_val = num("x-ratelimit-reset").or_else(|| num("ratelimit-reset"));
@@ -224,6 +230,23 @@ fn backoff(res: &Response, next: &AtomicI64, most: i64) {
         let until = (time + delay).max(reset).min(time + most);
         next.fetch_max(until, Ordering::Relaxed);
     }
+    pause
+}
+/// Whether an error of a node says that it is asked too often. Its code can say so, or its
+/// words can, whatever the code is. The code for limits, -32005, does not: it is also what a
+/// node says of an answer that would be too large.
+fn too_often(error: &Value) -> bool {
+    const WORDS: [&str; 6] = [
+        "rate limit",
+        "rate exceeded",
+        "too many request",
+        "request limit reached",
+        "per second",
+        "rps limit",
+    ];
+    let words = error["message"].as_str().unwrap_or_default();
+    let words = words.to_ascii_lowercase();
+    error["code"] == 429 || WORDS.iter().any(|w| words.contains(w))
 }
 /// Why a node was not asked: it waits out a rate limit for `ms` more.
 fn limited(ms: i64) -> anyhow::Error {
@@ -275,6 +298,8 @@ impl ReadClients {
                     url,
                     next: AtomicI64::new(0),
                     told: AtomicU64::new(0),
+                    paused: AtomicU64::new(0),
+                    seen: AtomicU64::new(0),
                     chain: AtomicU8::new(0),
                 })
                 .collect(),
@@ -367,7 +392,7 @@ impl ReadClients {
     /// As if no node had taken a request.
     #[cfg(test)]
     pub(crate) fn refused(&self) {
-        self.queue.refused();
+        self.queue.refused(self.pauses() + 1);
     }
     /// How far apart requests that can wait go now.
     #[cfg(test)]
@@ -490,7 +515,7 @@ impl ReadClients {
             return Ok(None);
         }
         if soonest.is_some() || self.limits_told() != told {
-            self.queue.refused();
+            self.queue.refused(self.pauses());
         }
         let Some((until, i)) = soonest else {
             return Err(failure.unwrap_or_else(|| anyhow::anyhow!("BSC 节点请求失败")));
@@ -500,17 +525,25 @@ impl ReadClients {
             return Err(failure.unwrap_or_else(|| self.named(i, limited(wait))));
         }
         sleep(Duration::from_millis(wait.max(0) as u64)).await;
-        match self.answer(i, first, method, &body).await {
+        // More requests may have waited for the same limit. If all of them went now, that
+        // would bring the next one.
+        if let Some(place) = self.place {
+            self.queue.turn(place).await;
+        }
+        let told = self.limits_told();
+        let (busy, e) = match self.answer(i, first, method, &body).await {
             Ok(Answer::Data(v)) => {
                 self.lead(i, first, &leader);
-                Ok(Some(v))
+                return Ok(Some(v));
             }
-            Ok(Answer::Empty) => Ok(None),
-            Ok(Answer::Busy(until)) => {
-                Err(failure.unwrap_or_else(|| self.named(i, limited(until - now()))))
-            }
-            Err(e) => Err(failure.unwrap_or(e)),
+            Ok(Answer::Empty) => return Ok(None),
+            Ok(Answer::Busy(until)) => (true, self.named(i, limited(until - now()))),
+            Err(e) => (false, e),
+        };
+        if busy || self.limits_told() != told {
+            self.queue.refused(self.pauses());
         }
+        Err(failure.unwrap_or(e))
     }
     /// Like `rpc_opt` for the header of a block a WebSocket log has just announced, but
     /// every node is asked at once and the first answer with the header wins. The
@@ -598,6 +631,11 @@ impl ReadClients {
         let told = |node: &Node| node.told.load(Ordering::Relaxed);
         self.rpc.iter().map(told).sum()
     }
+    /// How many limits the nodes have told of, in whatever way.
+    fn pauses(&self) -> u64 {
+        let paused = |node: &Node| node.paused.load(Ordering::Relaxed);
+        self.rpc.iter().map(paused).sum()
+    }
     /// With several nodes, an error names the node it came from.
     fn named(&self, i: usize, e: anyhow::Error) -> anyhow::Error {
         if self.rpc.len() > 1 {
@@ -606,13 +644,19 @@ impl ReadClients {
             e
         }
     }
-    /// Asks node `i` once and never waits for its rate limit. A node other than the
-    /// leader `first` gives logs only once it has the last block of the range: a node
-    /// that is behind can answer with the logs it has seen so far and leave out the rest.
+    /// Asks node `i` once and never waits for its rate limit. A node gives logs only once it
+    /// has the last block of the range: a node that is behind can answer with the logs it has
+    /// seen so far and leave out the rest. The leader `first` is asked for that block only
+    /// if it has not given one as new yet. Who reads logs has read their last block before,
+    /// but the lead can have changed since.
     async fn answer(&self, i: usize, first: usize, method: &str, body: &Value) -> Result<Answer> {
         let node = &self.rpc[i];
-        let to = body["params"][0].get("toBlock").filter(|_| i != first);
-        let checked = match to {
+        let has = |to: &str| {
+            let to = crate::units::hex_height(to).unwrap_or(u64::MAX);
+            i == first && node.seen.load(Ordering::Relaxed) >= to
+        };
+        let to = body["params"][0]["toBlock"].as_str();
+        let checked = match to.filter(|to| !has(to)) {
             Some(to) if method == "eth_getLogs" => {
                 let head = json!({"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":[to,false]});
                 match self.ask(node, "eth_getBlockByNumber", &head).await {
@@ -699,20 +743,29 @@ impl ReadClients {
         if res.status().as_u16() == 429 {
             node.told.fetch_add(1, Ordering::Relaxed);
         }
-        backoff(&res, &node.next, NODE_PAUSE_MS);
+        if backoff(&res, &node.next, NODE_PAUSE_MS) {
+            node.paused.fetch_add(1, Ordering::Relaxed);
+        }
         let mut data = payload(res).await?;
         if let Some(code) = data["error"]["code"].as_i64() {
-            if matches!(code, 429 | -32005) {
+            let often = too_often(&data["error"]);
+            if often || code == -32005 {
                 node.next.fetch_max(now() + 3000, Ordering::Relaxed);
-                // -32005 is also what a node says of an answer that would be too large.
-                if code == 429 {
-                    node.told.fetch_add(1, Ordering::Relaxed);
-                }
+                node.paused.fetch_add(1, Ordering::Relaxed);
+            }
+            if often {
+                node.told.fetch_add(1, Ordering::Relaxed);
             }
             bail!("RPC {method} 错误 {code}")
         }
         ensure!(data["id"] == 1, "RPC {method} 返回空或不匹配的结果");
         let result = data["result"].take();
+        if method == "eth_getBlockByNumber"
+            && let Some(number) = result["number"].as_str()
+            && let Ok(number) = crate::units::hex_height(number)
+        {
+            node.seen.fetch_max(number, Ordering::Relaxed);
+        }
         Ok((!result.is_null()).then_some(result))
     }
     pub async fn get(&self, path: &str, params: &[(&str, String)]) -> Result<Option<Value>> {

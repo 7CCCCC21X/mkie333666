@@ -1107,15 +1107,24 @@ impl Network {
         t: i64,
     ) -> Result<()> {
         let read = |c: &mut Connection| {
-            // A reorganisation stop keeps the record where it is, and says so itself.
-            if db::flag(c, "reorg")? {
-                return Ok(None);
-            }
-            db::get::<chain::Head>(c, "head")
+            let head = db::get::<chain::Head>(c, "head")?;
+            Ok((db::flag(c, "reorg")?, head))
         };
-        let Some(head) = self.db.run(read).await? else {
+        let (stopped, Some(head)) = self.db.run(read).await? else {
             return Ok(());
         };
+        if stopped {
+            // A reorganisation stop keeps the record where it is, and says so itself. What
+            // was said of a record behind is of the time before it. How it gets on is
+            // looked at anew once the stop is lifted.
+            *watch = chain::RecordWatch::default();
+            if *behind == Some(true) {
+                let why = format!("停在区块 {}，链重组停机期间不会前进", head.height);
+                let key = format!("why:{}", chain::RECORD);
+                self.db.run(move |c| db::put(c, &key, &why)).await?;
+            }
+            return Ok(());
+        }
         let level = self.cache.read().await.level;
         let look = watch.look(&head, level, t);
         match look.state {

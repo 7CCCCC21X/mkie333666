@@ -37,8 +37,8 @@
       <span id="updated" class="muted small"></span>
       <button id="logout" type="button" class="link">退出</button>
     </div>
+    <div id="banner" class="banner" role="status" hidden></div>
   </header>
-  <div id="banner" class="banner" role="status" hidden></div>
   <div id="version-banner" class="banner bad" role="alert" hidden>
     <span>控制台已更新，请刷新页面后再保存配置。暂停和紧急停止不受影响，可以直接点。</span>
     <button id="version-reload" type="button" class="mini primary">立即刷新</button>
@@ -464,6 +464,12 @@
       <div class="card flush">
         <div class="card-head pad"><h2>每一期</h2><span class="muted small">新的在上。盈亏 = 卖出所得 + 结算可兑付 − 买入花费</span></div>
         <div id="v-table" class="scroll"></div>
+      </div>
+      <div class="card flush">
+        <div class="card-head pad"><h2>份额核对</h2><span id="v-shares-sub" class="muted small"></span></div>
+        <div id="v-shares" class="scroll"></div>
+        <div id="v-shares-gaps" class="scroll"></div>
+        <p id="v-shares-note" class="muted small"></p>
       </div>
       <div class="card">
         <div class="card-head"><h2>漏单四桶汇总与细粒度原因</h2><span id="v-buckets-sub" class="muted small"></span></div>

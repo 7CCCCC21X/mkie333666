@@ -63,8 +63,10 @@ mod tests {
         one_by_one: bool,
         /// Questions without an answer.
         silent: Vec<Question>,
-        /// It takes this many requests and says of the rest that it is asked too often.
+        /// It takes this many requests and says of the rest that it is asked too often, in
+        /// `words` if there are any.
         takes: Option<usize>,
+        words: Option<&'static str>,
     }
     fn echo((contract, asked): &Question) -> String {
         format!("{contract}{}", &asked[2..])
@@ -79,7 +81,11 @@ mod tests {
             let one = (text("to"), text("data"));
             log.push(one.clone());
             if told.takes.is_some_and(|takes| log.len() > takes) {
-                return (429, json!({}));
+                let Some(words) = told.words else {
+                    return (429, json!({}));
+                };
+                let error = json!({"code": -32005, "message": words});
+                return (200, json!({"jsonrpc":"2.0","id":1,"error":error}));
             }
             assert_eq!(b["params"][1], "0x9");
             let known = |q: &Question| (!told.silent.contains(q)).then(|| echo(q));
@@ -136,7 +142,7 @@ mod tests {
         let told = |silent: &[usize]| Told {
             one_by_one: true,
             silent: silent.iter().map(|i| want[*i].clone()).collect(),
-            takes: None,
+            ..Told::default()
         };
         // A question without an answer costs that one only.
         let (_node, http, asked) = node(told(&[3, 11])).await?;
@@ -158,14 +164,18 @@ mod tests {
 
     #[tokio::test]
     async fn a_node_that_is_asked_too_often_is_not_asked_one_by_one() -> Result<()> {
-        let told = Told {
-            takes: Some(0),
-            ..Told::default()
-        };
-        let (_node, http, asked) = node(told).await?;
-        let failed = http.many(&some(20), 9).await.unwrap_err();
-        assert!(failed.to_string().contains("429"), "{failed}");
-        assert_eq!(asked.lock().unwrap().len(), 1);
+        let limited = Some("daily request count exceeded, request rate limited");
+        for (words, code) in [(None, "429"), (limited, "-32005")] {
+            let told = Told {
+                takes: Some(0),
+                words,
+                ..Told::default()
+            };
+            let (_node, http, asked) = node(told).await?;
+            let failed = http.many(&some(20), 9).await.unwrap_err();
+            assert!(failed.to_string().contains(code), "{failed}");
+            assert_eq!(asked.lock().unwrap().len(), 1);
+        }
         Ok(())
     }
 }

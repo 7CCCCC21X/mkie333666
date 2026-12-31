@@ -389,7 +389,7 @@ const MENU_TEXT: &str = "按钮在输入框下方：
 私信机器人：
 • 改跟单名单：点“添加跟单”或发 /follow、/watch、/unfollow，核对后 60 秒内点确认保存。
 • 盯资金钱包：发 /fund 地址 备注 添加，/unfund 地址 移除，单发 /fund 看现在盯的。它给新地址转 Gas 或 USDT 会提醒，并继续盯收款地址转出的 USDT。
-• Poly 账号：发 /poly 地址 备注 跟单，/polywatch 只观察，/unpoly 移除，单发 /poly 看名单。它们在 Polymarket 的 BTC 5 分钟场下注后，满足跟单条件就在 Predict 同一场买同方向。
+• Poly 账号：发 /poly 地址 备注 跟单，/polywatch 只观察，/unpoly 移除，单发 /poly 看名单。它们在 Polymarket 的 BTC 涨跌场下注后，满足跟单条件就在 Predict 同一场买同方向。
 • 唤醒与刷新：发 /wake 地址或名称 手动唤醒，/refresh 地址或名称 立即核验（不改跟单授权）。
 • 切跟单模式：发 /mode independent（多地址独立跟单）、/mode single（单地址先到先跟）或 /mode quorum 2（多钱包同向确认）。
 • 设全局跟单比例/固定金额：发 /ratio 5% 50 net（按目标实时净持仓 5%，上限 50 U）、/ratio 10% 50 或 /fixed 20。
@@ -562,6 +562,16 @@ impl Mode {
     /// Whether the change is one of the accounts on Polymarket.
     fn polymarket(self) -> bool {
         matches!(self, Self::Poly | Self::PolyWatch | Self::Unpoly)
+    }
+    /// The most addresses in one message: no more than its list can hold.
+    fn most(self) -> usize {
+        if self.funding() {
+            crate::monitor::MOST_FUNDERS
+        } else if self.polymarket() {
+            crate::poly::MOST
+        } else {
+            follow::MOST_ITEMS
+        }
     }
     /// Whether it takes addresses off its list.
     fn removes(self) -> bool {
@@ -1404,6 +1414,30 @@ fn preview_ratio(
     preview_risk_change(c, cfg, "修改跟单比例", next, Some(extra), code)
 }
 
+/// The account a `/wratio` command means.
+struct Meant {
+    /// Its address, or its id when it is on Polymarket.
+    wallet: String,
+    name: String,
+    /// What to send to mean it again.
+    typed: String,
+    /// What to send for the account on Polymarket that has the address of this wallet.
+    twin: Option<String>,
+}
+impl Meant {
+    /// Added to a reply about a wallet that a person may have meant as the other one.
+    fn twin_line(&self) -> String {
+        match &self.twin {
+            Some(id) => {
+                format!(
+                    "\n注意：Poly 名单里也有这个地址，这里是 Predict 上的账号。Poly 账号请用 {id}"
+                )
+            }
+            None => String::new(),
+        }
+    }
+}
+
 /// Strictly resolves a wallet query for `/wratio` commands.
 /// Accepts a full 20-byte `0x...` address (any casing, or Predict/BscScan URL), or a unique
 /// username / address prefix. Refuses ambiguous or duplicate usernames listing every candidate's
@@ -1412,7 +1446,7 @@ fn resolve_wallet_for_ratio(
     c: &Connection,
     w: &Watchlist,
     query: &str,
-) -> Result<std::result::Result<(String, String), String>> {
+) -> Result<std::result::Result<Meant, String>> {
     let q = query.trim();
     if q.is_empty() {
         return Ok(Err("请提供钱包地址或唯一用户名。".into()));
@@ -1421,10 +1455,19 @@ fn resolve_wallet_for_ratio(
     let rules = risk::wallet_rules(c)?;
     // An account on Polymarket goes by its own id. Its plain address finds it as well,
     // unless a wallet here has the same one.
+    let called = crate::poly::called(c)?;
+    let taken = |a: &str| g.accounts.contains_key(a) || rules.contains_key(a);
+    let meant = |wallet: String, name: String| Meant {
+        typed: crate::poly::typed(&wallet, taken),
+        twin: called
+            .contains_key(&wallet)
+            .then(|| crate::poly::typed(&crate::poly::id(&wallet), taken)),
+        wallet,
+        name,
+    };
     let poly = |a: &str| {
-        g.poly
-            .contains_key(a)
-            .then(|| (crate::poly::id(a), crate::poly::label(a, &g.poly[a].name)))
+        let name = called.get(a)?;
+        Some(meant(crate::poly::id(a), crate::poly::label(a, name)))
     };
     if let Some(a) = crate::poly::linked(q) {
         return Ok(poly(&a).ok_or_else(|| {
@@ -1433,10 +1476,10 @@ fn resolve_wallet_for_ratio(
     }
     if let Some(addr) = crate::units::extract_wallet_address(q) {
         if let Some(acc) = g.accounts.get(&addr) {
-            return Ok(Ok((addr, acc.name.clone())));
+            return Ok(Ok(meant(addr, acc.name.clone())));
         }
         if rules.contains_key(&addr) {
-            return Ok(Ok((addr, String::new())));
+            return Ok(Ok(meant(addr, String::new())));
         }
         if let Some(found) = poly(&addr) {
             return Ok(Ok(found));
@@ -1447,24 +1490,36 @@ fn resolve_wallet_for_ratio(
         )));
     }
     let q_low = q.to_ascii_lowercase();
-    let all: Vec<(String, String)> = g
+    // Each with the names it is found by. One on Polymarket is told apart from a wallet here
+    // by what messages call it, which can be sent as well.
+    let all: Vec<(String, String, Vec<String>)> = g
         .accounts
         .iter()
-        .map(|(a, acc)| (a.clone(), acc.name.clone()))
-        .chain(
-            g.poly
-                .iter()
-                .map(|(a, x)| (crate::poly::id(a), x.name.clone())),
-        )
+        .map(|(a, acc)| {
+            (
+                a.clone(),
+                acc.name.clone(),
+                vec![acc.name.to_ascii_lowercase()],
+            )
+        })
+        .chain(called.iter().map(|(a, name)| {
+            let label = crate::poly::label(a, name);
+            let names = match name.as_str() {
+                "" => vec![],
+                name => vec![name.to_ascii_lowercase(), label.to_ascii_lowercase()],
+            };
+            (crate::poly::id(a), label, names)
+        }))
         .collect();
     let mut exact: Vec<(String, String)> = all
         .iter()
-        .filter(|(_, name)| !name.is_empty() && name.eq_ignore_ascii_case(q))
-        .cloned()
+        .filter(|(.., names)| names.contains(&q_low))
+        .map(|(a, name, _)| (a.clone(), name.clone()))
         .collect();
     exact.sort_by(|x, y| x.0.cmp(&y.0));
     if exact.len() == 1 {
-        return Ok(Ok(exact.remove(0)));
+        let (a, name) = exact.remove(0);
+        return Ok(Ok(meant(a, name)));
     }
     if exact.len() > 1 {
         let mut msg = format!(
@@ -1472,30 +1527,34 @@ fn resolve_wallet_for_ratio(
             exact.len()
         );
         for (a, name) in exact.iter().take(10) {
-            let cs = crate::poly::shown(a);
+            let cs = crate::poly::typed(a, taken);
             msg.push_str(&format!("• {name}：{cs}\n"));
         }
         return Ok(Err(msg.trim_end().to_owned()));
     }
     let mut partial: Vec<(String, String)> = all
         .into_iter()
-        .filter(|(a, name)| {
+        .filter(|(a, _, names)| {
             let a = crate::poly::address_of(a).unwrap_or(a);
             (q_low.starts_with("0x") && q_low.len() >= 6 && a.starts_with(&q_low))
-                || (!name.is_empty() && name.to_ascii_lowercase().contains(&q_low))
+                || names.iter().any(|name| name.contains(&q_low))
         })
+        .map(|(a, name, _)| (a, name))
         .collect();
     partial.sort_by(|x, y| x.0.cmp(&y.0));
     match partial.len() {
         0 => Ok(Err(format!(
             "未找到匹配的观察钱包：{q}。\n请检查用户名或直接输入完整 0x 地址。"
         ))),
-        1 => Ok(Ok(partial.remove(0))),
+        1 => {
+            let (a, name) = partial.remove(0);
+            Ok(Ok(meant(a, name)))
+        }
         n => {
             let mut msg =
                 format!("「{q}」匹配到 {n} 个钱包，为防改错对象已拒绝操作，请改用完整 0x 地址：\n");
             for (a, name) in partial.iter().take(10) {
-                let cs = crate::poly::shown(a);
+                let cs = crate::poly::typed(a, taken);
                 let label = if name.is_empty() {
                     cs.clone()
                 } else {
@@ -1558,7 +1617,8 @@ fn wallet_ratios_page(c: &Connection, cfg: &Config, w: &Watchlist, time: i64) ->
                 .map(|x| x.name.as_str())
                 .or_else(|| g.poly_labels.get(a).map(String::as_str))
                 .filter(|s| !s.is_empty());
-            let cs = crate::poly::shown(a);
+            // What it is changed with, too.
+            let cs = crate::poly::typed(a, |x| g.accounts.contains_key(x) || rules.contains_key(x));
             let who = match name {
                 Some(n) => format!("{n} ({cs})"),
                 None => cs,
@@ -1606,10 +1666,17 @@ fn wallet_ratio_detail_page(
     query: &str,
     time: i64,
 ) -> Result<String> {
-    let (addr, name) = match resolve_wallet_for_ratio(c, w, query)? {
+    let meant = match resolve_wallet_for_ratio(c, w, query)? {
         Ok(found) => found,
         Err(msg) => return Ok(msg),
     };
+    let twin = meant.twin_line();
+    let Meant {
+        wallet: addr,
+        name,
+        typed,
+        ..
+    } = meant;
     let risk = Risk::load(c, cfg)?;
     let rules = risk::wallet_rules(c)?;
     let rule = rules.get(&addr);
@@ -1618,7 +1685,7 @@ fn wallet_ratio_detail_page(
     let followed = follow::copied(c, cfg, w)?.contains(&addr);
     let cs = crate::poly::shown(&addr);
     let who = if name.is_empty() {
-        cs.clone()
+        cs
     } else {
         format!("{name} ({cs})")
     };
@@ -1682,10 +1749,11 @@ fn wallet_ratio_detail_page(
             pv["unknown_orders_count"].as_u64().unwrap_or(0),
         ));
     }
+    out.push_str(&twin);
     out.push_str(&format!(
         "\n\n快捷修改（私信发送，确认后生效）：\n\
-         • /wratio {cs} 10% — 设为独立比例 10%\n\
-         • /wratio {cs} default — 恢复全局默认比例（保留其余独立风控）"
+         • /wratio {typed} 10% — 设为独立比例 10%\n\
+         • /wratio {typed} default — 恢复全局默认比例（保留其余独立风控）"
     ));
     Ok(out)
 }
@@ -1711,10 +1779,12 @@ fn preview_wallet_ratio(
             None,
         ));
     }
-    let (addr, _) = match resolve_wallet_for_ratio(c, w, parts[0])? {
+    let meant = match resolve_wallet_for_ratio(c, w, parts[0])? {
         Ok(found) => found,
         Err(msg) => return Ok((msg, None)),
     };
+    let twin = meant.twin_line();
+    let (addr, typed) = (meant.wallet, meant.typed);
     let val_low = parts[1].trim().to_ascii_lowercase();
     let is_reset = matches!(
         val_low.as_str(),
@@ -1741,9 +1811,8 @@ fn preview_wallet_ratio(
             }
             Ok(r) => Some(r),
             Err(msg) => {
-                let cs = crate::poly::shown(&addr);
                 return Ok((
-                    format!("{msg}\n示例：/wratio {cs} 10% 或 /wratio {cs} default"),
+                    format!("{msg}\n示例：/wratio {typed} 10% 或 /wratio {typed} default"),
                     None,
                 ));
             }
@@ -1827,6 +1896,7 @@ fn preview_wallet_ratio(
             }
         }
     }
+    text.push_str(&twin);
     text.push_str(&format!(
         "\n\n60 秒内点“{WALLET_RATIO_CONFIRM_BUTTON} #{code}”保存（绝不自动买卖已有持仓），点“取消”放弃。"
     ));
@@ -2642,11 +2712,11 @@ fn checked(
     } else {
         follow::parse(addresses(text), mode == Mode::Follow)
     };
-    if items.len() > follow::MOST_ITEMS {
+    if items.len() > mode.most() {
         return Ok((
             format!(
                 "一次最多 {} 个地址，这次有 {} 个，请分几次发送。没有保存任何改动。",
-                follow::MOST_ITEMS,
+                mode.most(),
                 items.len()
             ),
             vec![],
@@ -2685,7 +2755,12 @@ fn checked(
         reply.push_str(&format!(
             "\n保存后跟单 {} 个 Poly 账号。{}",
             p.count,
-            crate::poly::terms(db::flag(c, "live")?, mode == Mode::Poly, mode.removes())
+            crate::poly::terms(
+                cfg,
+                db::flag(c, "live")?,
+                mode == Mode::Poly,
+                mode.removes()
+            )
         ));
     } else {
         reply.push_str(&format!("\n保存后跟单 {} 个账号", p.count));
@@ -2736,7 +2811,7 @@ fn prompt(c: &Connection, cfg: &Config, w: &Watchlist, mode: Mode, time: i64) ->
     }
     s.push_str(&format!(
         "，一次最多 {} 个。\n发送后先核对，再点“{}”才保存。",
-        follow::MOST_ITEMS,
+        mode.most(),
         mode.confirm_button()
     ));
     match mode {
@@ -2761,16 +2836,19 @@ fn prompt(c: &Connection, cfg: &Config, w: &Watchlist, mode: Mode, time: i64) ->
             s.push_str(&crate::monitor::funders_text(c, w)?);
         }
         Mode::Poly | Mode::PolyWatch => {
-            s.push_str(match mode {
-                Mode::Poly => "\n账号在 Polymarket 的 BTC 5 分钟场下注后，满足跟单条件就在 Predict 同一场买同方向。",
-                _ => "\n只观察的账号不跟单，只提醒首笔下注和余额。",
+            s.push_str(&match mode {
+                Mode::Poly => format!(
+                    "\n账号在 Polymarket 的 {}下注后，满足跟单条件就在 Predict 同一场买同方向。",
+                    crate::poly::rounds(cfg)
+                ),
+                _ => "\n只观察的账号不跟单，只提醒首笔下注和余额。".to_owned(),
             });
             s.push_str("\n要填账号的交易地址，就是 polymarket.com/profile/ 后面那个 0x 地址，不是登录用的钱包地址。也可以直接发主页链接。\n");
-            s.push_str(&crate::poly::text(c, time)?);
+            s.push_str(&crate::poly::text(c, cfg, time)?);
         }
         Mode::Unpoly => {
             s.push('\n');
-            s.push_str(&crate::poly::text(c, time)?);
+            s.push_str(&crate::poly::text(c, cfg, time)?);
         }
     }
     Ok(s)
@@ -3139,8 +3217,8 @@ impl Bot {
             let mut statement=c.prepare_cached("SELECT d.alert,d.chat,a.kind,a.body,d.attempts FROM delivery d JOIN alerts a ON a.id=d.alert
                 WHERE d.state='queued' AND d.due_ms<=? AND d.lease_until<=?
                 AND d.chat IN (SELECT value FROM json_each(?)) ORDER BY CASE
-                    WHEN a.kind IN ('紧急停止','暂停新开仓','自动恢复开仓','开仓仍在暂停','市场已冻结','链上记录','机器人状态','风控已修改','单钱包跟单比例已修改','跟单名单已修改','资金钱包已修改','退出队列已满','异常手续费告警','手动接管已有持仓') THEN 0
-                    WHEN a.kind IN ('余额超线','新关联账号','资金钱包动向','观察账号已添加','数据源状态','反向持仓提醒','持仓比例偏离提醒','监控覆盖异常') THEN 1
+                    WHEN a.kind IN ('紧急停止','暂停新开仓','自动恢复开仓','开仓仍在暂停','市场已冻结','链上记录','机器人状态','风控已修改','单钱包跟单比例已修改','跟单名单已修改','Poly 名单已修改','资金钱包已修改','退出队列已满','异常手续费告警','手动接管已有持仓') THEN 0
+                    WHEN a.kind IN ('余额超线','新关联账号','资金钱包动向','观察账号已添加','Poly 地址待核对','数据源状态','反向持仓提醒','持仓比例偏离提醒','监控覆盖异常') THEN 1
                     ELSE 2 END,d.rowid LIMIT 1")?;
             let job = statement
                 .query_row(params![time, time, routes], |r| {
@@ -3311,7 +3389,7 @@ impl Bot {
             pages.push(format!(
                 "{}。\n一行一个 0x 地址，一次最多 {} 个。发送后先核对，再点“{}”才保存。",
                 mode.prompt(),
-                follow::MOST_ITEMS,
+                mode.most(),
                 mode.confirm_button()
             ));
         }
@@ -4437,10 +4515,14 @@ mod tests {
             // A position the person took over, and accounts that are no longer watched.
             ("8", "手动接管已有持仓"),
             ("9", "监控覆盖异常"),
+            // Whom the bot follows on Polymarket was changed, with real money maybe, and an
+            // address that is no account there.
+            ("10", "Poly 名单已修改"),
+            ("11", "Poly 地址待核对"),
         ] {
             db::emit(&c, id, kind, 0, kind)?;
         }
-        for id in ["3", "4", "5", "6", "8", "2", "7", "9", "1"] {
+        for id in ["3", "4", "5", "6", "8", "10", "2", "7", "9", "11", "1"] {
             let job = bot.claim(&mut c, 0)?.unwrap();
             assert_eq!(job.id, id);
             bot.finish(&c, &job, SendResult::Sent, 1)?;
@@ -5359,7 +5441,8 @@ mod tests {
         let (reply, keys) = dm_reply(&bot, &mut c, 2, 7, &answer, Some(&reply))?.unwrap();
         for part in [
             &format!("前的核对：\n添加，跟单：甲 {lower}\n保存后跟单 1 个 Poly 账号。") as &str,
-            "两边结算规则不同：实测 864 场里 104 场（12%）结果相反，多在涨跌很小时，对方赢了我们也可能输。",
+            "它们在 Polymarket 的 BTC 5 分钟场下注后，满足跟单条件就在 Predict 同一场买同方向。",
+            "两边结算规则不同：5 分钟场实测 864 场里 104 场（12%）结果相反，多在涨跌很小时，对方赢了我们也可能输。",
             "\n60 秒内点“确认跟单 Poly #2”保存，点“取消”放弃。",
         ] {
             assert!(reply.contains(part), "{part}: {reply}");
@@ -5483,6 +5566,162 @@ mod tests {
         )?;
         assert!(told.contains("只能在和机器人的私信里修改"), "{told}");
         assert_eq!(list(&c)?.len(), 1);
+        Ok(())
+    }
+    /// One address can be a wallet on Predict and an account on Polymarket. By itself it
+    /// means the first. What the bot prints to be sent back means what it is printed for.
+    #[test]
+    fn an_address_on_both_lists_is_told_apart_in_what_can_be_copied() -> Result<()> {
+        use crate::poly;
+        let mut c = db::memory()?;
+        let (bot, cfg, w) = follow_bot(&c)?;
+        let named = |(a, x): (&String, &crate::config::Account)| {
+            (!x.name.is_empty()).then(|| (a.clone(), x.name.clone()))
+        };
+        let g = crate::monitor::Graph::load(&c, &w)?;
+        g.save(&c)?;
+        let (both, name) = g.accounts.iter().find_map(named).unwrap();
+        let shown = crate::units::checksum_address(&both)?;
+        let id = format!("poly-{shown}");
+        let other = "0x00000000000000000000000000000000000b0b02";
+        let other_shown = crate::units::checksum_address(other)?;
+        let time = now();
+        let item = |a: &str, name: &str| follow::Item {
+            address: a.into(),
+            follow: true,
+            name: name.into(),
+        };
+        let items = [item(&both, &name), item(other, "")];
+        let p = poly::preview(&c, &cfg, &items, false, time)?;
+        poly::change(&c, &cfg, &items, false, By::Web, time, &p.revision)?;
+        poly::learn_name(&c, other, "Learned Name")?;
+        let label = poly::label(&both, &name);
+        assert_ne!(label, name);
+
+        // The wallet on Predict, and what to send for the other one.
+        let (reply, _) = dm(&bot, &mut c, 1, 7, &format!("/wratio {both} 3%"))?.unwrap();
+        assert!(
+            reply.contains(&format!("\n钱包：{name}（{shown}）\n")),
+            "{reply}"
+        );
+        let twin = format!(
+            "\n注意：Poly 名单里也有这个地址，这里是 Predict 上的账号。Poly 账号请用 {id}\n"
+        );
+        assert!(reply.contains(&twin), "{reply}");
+        let page = wallet_ratio_detail_page(&c, &cfg, &w, &both, time)?;
+        assert!(page.contains(&twin), "{page}");
+        assert!(
+            page.contains(&format!("• /wratio {shown} default")),
+            "{page}"
+        );
+        // Sent back, the id means the account on Polymarket, and so does what that prints.
+        let (reply, _) = dm(&bot, &mut c, 2, 7, &format!("/wratio {id} 3%"))?.unwrap();
+        assert!(
+            reply.contains(&format!("\n钱包：{label}（{shown}）\n")),
+            "{reply}"
+        );
+        assert!(!reply.contains("Poly 名单里也有这个地址"), "{reply}");
+        let page = wallet_ratio_detail_page(&c, &cfg, &w, &id, time)?;
+        assert!(page.contains(&format!("• /wratio {id} 10%")), "{page}");
+        assert!(page.contains(&format!("{label} ({shown})")), "{page}");
+        let (reply, _) = dm(&bot, &mut c, 3, 7, &format!("/wratio {id} 太多"))?.unwrap();
+        assert!(
+            reply.contains(&format!("示例：/wratio {id} 10%")),
+            "{reply}"
+        );
+        // The two go by one name. They are listed as what has to be sent for each.
+        let (reply, keys) = dm(&bot, &mut c, 4, 7, &format!("/wratio {name} 3%"))?.unwrap();
+        for line in [format!("• {name}：{shown}\n"), format!("• {label}：{id}")] {
+            assert!(reply.contains(&line), "{line}: {reply}");
+        }
+        assert!(!keys.iter().any(|k| k.starts_with("确认")), "{keys:?}");
+        // As messages call it, it is the one on Polymarket.
+        let (reply, _) = dm(&bot, &mut c, 5, 7, &format!("/wratio {label} 3%"))?.unwrap();
+        assert!(reply.contains(&format!("\n钱包：{label}（")), "{reply}");
+
+        let page = wallet_ratios_page(&c, &cfg, &w, time)?;
+        for line in [
+            format!("• {name} ({shown})\n"),
+            format!("• {label} ({id})\n"),
+        ] {
+            assert!(page.contains(&line), "{line}: {page}");
+        }
+
+        // An address on that list alone needs no more than itself, and the name it goes by
+        // there finds it like a note does.
+        let page = wallet_ratio_detail_page(&c, &cfg, &w, other, time)?;
+        assert!(
+            page.contains(&format!("• /wratio {other_shown} 10%")),
+            "{page}"
+        );
+        let named = poly::label(other, "Learned Name");
+        for who in ["Learned Name", "learned", &named] {
+            let page = wallet_ratio_detail_page(&c, &cfg, &w, who, time)?;
+            assert!(
+                page.contains(&format!("{named} ({other_shown})")),
+                "{who}: {page}"
+            );
+        }
+        // The pages about one account list the same choices for the name, and take an address
+        // the same way.
+        for (page, asked) in [
+            (
+                crate::review::wallet_page(&c, &cfg, &w, &name, time)?,
+                "/wallet",
+            ),
+            (
+                crate::review::missed_page(&c, &cfg, &w, &name, time)?,
+                "/missed",
+            ),
+        ] {
+            for line in [format!("\n{name} {shown}"), format!("\n{label} {id}")] {
+                assert!(page.contains(&line), "{asked} {line}: {page}");
+            }
+        }
+        for (who, called) in [(&both, &name), (&shown, &name), (&id, &label)] {
+            let page = crate::review::wallet_page(&c, &cfg, &w, who, time)?;
+            let first = format!("钱包详情：{called}\n{both}\n");
+            assert!(page.starts_with(&first), "{who}: {page}");
+            let page = crate::review::missed_page(&c, &cfg, &w, who, time)?;
+            let told = format!("\n钱包：{both}\n状态：跟单中\n");
+            assert!(
+                page.contains(&told) && page.contains(called),
+                "{who}: {page}"
+            );
+        }
+        Ok(())
+    }
+    /// A message holds no more addresses than the list it changes.
+    #[test]
+    fn a_message_takes_as_many_addresses_as_its_list_can_hold() -> Result<()> {
+        let mut c = db::memory()?;
+        let (bot, ..) = follow_bot(&c)?;
+        let _ = bot.name.set("Predict_Bot".into());
+        let many = |n: usize| -> String {
+            (0..n)
+                .map(|i| format!("0x{:040x}\n", 0xb0b00 + i))
+                .collect()
+        };
+        for (at, (command, most)) in [
+            ("/follow", follow::MOST_ITEMS),
+            ("/poly", crate::poly::MOST),
+            ("/fund", crate::monitor::MOST_FUNDERS),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = 10 * at as i64;
+            let (reply, _) = dm(&bot, &mut c, id + 1, 7, command)?.unwrap();
+            assert!(reply.contains(&format!("一次最多 {most} 个")), "{reply}");
+            let text = format!("{command} {}", many(most + 1));
+            let (reply, keys) = dm(&bot, &mut c, id + 2, 7, &text)?.unwrap();
+            let told = format!("一次最多 {most} 个地址，这次有 {} 个", most + 1);
+            assert!(reply.contains(&told), "{reply}");
+            assert!(!keys.iter().any(|k| k.starts_with("确认")), "{keys:?}");
+            let text = format!("{command} {}", many(most));
+            let (reply, keys) = dm(&bot, &mut c, id + 3, 7, &text)?.unwrap();
+            assert!(keys[0].starts_with("确认"), "{command}: {reply}");
+        }
         Ok(())
     }
     #[test]

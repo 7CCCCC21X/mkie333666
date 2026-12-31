@@ -847,36 +847,16 @@ fn apply_change(
     }
     crate::risk::bump_risk_version(c)?;
     p.graph.save(c)?;
-    let mut newly_followed = Vec::new();
+    let (mut begun, mut ended) = (vec![], vec![]);
     for r in &changed {
         if r.follow && !r.followed {
             let _ = crate::tier::wake_wallet(c, &r.address, "新增跟单授权", "follow", time, false)?;
-            newly_followed.push(r.address.clone());
+            begun.push(r.address.clone());
         } else if r.followed && !r.follow {
-            let _ = crate::net_pos::clear_wallet_gaps(
-                c,
-                &r.address,
-                "已取消跟单，清空待补齐漏单",
-                time,
-            )?;
-            let _ = crate::net_pos::revoke_unused_takeovers(
-                c,
-                Some(std::slice::from_ref(&r.address)),
-                false,
-                "已取消跟单，撤销未开仓手动接管",
-                time,
-            )?;
+            ended.push(r.address.clone());
         }
     }
-    if !newly_followed.is_empty() {
-        let _ = crate::net_pos::seed_waiting_for_existing_targets_opts(
-            c,
-            cfg,
-            Some(&newly_followed),
-            true,
-            time,
-        )?;
-    }
+    crate::net_pos::on_follow_change(c, cfg, &begun, &ended, time)?;
     let lines = changed.iter().map(|r| r.line()).collect::<Vec<_>>();
     let mut audit = json!({"by": "web", "items": items, "from": p.before, "to": p.list});
     if let By::Telegram(user) = by {
@@ -1817,7 +1797,7 @@ fn text_at(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<String
         ));
     }
     if !g.poly.is_empty() {
-        s.push_str(&crate::poly::text(c, t)?);
+        s.push_str(&crate::poly::text(c, cfg, t)?);
         s.push('\n');
     }
     let auto = if auto(c)? { "已打开" } else { "已关闭" };

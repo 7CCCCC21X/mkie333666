@@ -923,9 +923,10 @@ type SaleSide = (String, String, Direction);
 /// The sales of one followed wallet on one side of a round, as they came from the feed.
 #[derive(Clone, Copy, Debug, Default)]
 struct SalesSeen {
-    /// When the last one came for the first time, or went into the ledger.
+    /// When the last one went into the ledger.
     at: i64,
-    /// The newest by its place on the chain, its block and log, and when that one came.
+    /// The newest by its place on the chain, its block and log, and when that one came for
+    /// the first time.
     newest: (u64, u64),
     came: i64,
     /// The newest one in the ledger.
@@ -937,6 +938,14 @@ impl SalesSeen {
     fn on_its_way(&self, time: i64) -> bool {
         const LONGEST_MS: i64 = 10_000;
         self.newest > self.booked && time.saturating_sub(self.came) <= LONGEST_MS
+    }
+    /// When the last one came, or went into the ledger.
+    fn last(&self) -> i64 {
+        if self.newest > self.booked {
+            self.at.max(self.came)
+        } else {
+            self.at
+        }
     }
 }
 pub struct Observation<'a> {
@@ -1117,12 +1126,28 @@ impl Engine {
         let key = (market.to_owned(), wallet.to_ascii_lowercase(), dir);
         let side = guard.entry(key).or_default();
         if place > side.newest {
-            (side.newest, side.came) = (place, time_ms);
-            side.at = side.at.max(time_ms);
+            (side.newest, side.came) = (place, side.came.max(time_ms));
         }
         if guard.len() > 256 {
             let cutoff = time_ms.saturating_sub(60_000);
-            guard.retain(|_, side| side.at >= cutoff);
+            guard.retain(|_, side| side.last() >= cutoff);
+        }
+    }
+    /// The sale noted at `place` is not one that the ledger lacks: it had it before the
+    /// program was started, or there is too little of it to count. It is as if that sale,
+    /// and any noted before it, had not come.
+    pub(crate) fn target_sale_void(
+        &self,
+        market: &str,
+        wallet: &str,
+        dir: Direction,
+        place: (u64, u64),
+    ) {
+        let key = (market.to_owned(), wallet.to_ascii_lowercase(), dir);
+        if let Some(side) = self.sales_seen().get_mut(&key)
+            && side.newest <= place
+        {
+            side.booked = side.booked.max(side.newest);
         }
     }
     /// The ledger has the sale `f` now, and with it every one before.
@@ -1146,7 +1171,7 @@ impl Engine {
     ) -> bool {
         self.sales_seen()
             .get(&(market.to_owned(), wallet.to_ascii_lowercase(), dir))
-            .is_some_and(|side| side.at >= since_ms || side.on_its_way(time))
+            .is_some_and(|side| side.last() >= since_ms || side.on_its_way(time))
     }
     /// Whether a sale of that wallet on that side has come that the ledger does not have yet.
     #[cfg(feature = "exchange")]

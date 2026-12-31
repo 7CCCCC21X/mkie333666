@@ -132,6 +132,8 @@ input, select {
   background: var(--surface);
   overflow-wrap: anywhere;
 }
+/* What a click led to is told in the header, which stays in view on a long page. */
+.top .banner { flex: 1 0 100%; min-width: 0; max-height: 40vh; margin: 0; overflow-y: auto; }
 .banner.bad { border-color: var(--critical); }
 .banner.warn { border-color: var(--warning); }
 .banner.ok { border-color: var(--good); }
@@ -234,6 +236,8 @@ main.stale { opacity: 0.55; }
 .bar-value { font-size: 12px; color: var(--ink); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .empty { color: var(--ink-2); padding: 12px 0; }
 .card.flush .empty { padding: 12px 16px 16px; }
+.card.flush > p { margin: 0; padding: 10px 16px 14px; }
+#v-shares-gaps th:first-child { white-space: normal; }
 
 .tooltip {
   position: fixed;

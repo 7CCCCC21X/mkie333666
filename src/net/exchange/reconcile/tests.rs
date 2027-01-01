@@ -6452,10 +6452,13 @@ async fn a_lasting_fault_makes_a_handful_of_orders_and_then_a_report() -> Result
         assert!(db::write(c, |tx| claim(tx, &cfg, time))?.is_none());
         db::put(c, "wallet_ready", &true)
     };
-    fails(&mut s.c, now())?;
+    // The pauses run from the first failure and the exit ends by the time of the sale, a
+    // moment earlier. The steps count from the failure, or a busy machine moves the first.
+    let first = now();
+    fails(&mut s.c, first)?;
     let at = s.queue()?[0].queued_ms;
-    for ms in (50..=limit).step_by(50) {
-        let time = at + ms;
+    for ms in (50..=limit - (first - at)).step_by(50) {
+        let time = first + ms;
         wallet_check(&s.c, s.held, time)?;
         engine.mark_exits_dirty();
         let b = bids("50", time);

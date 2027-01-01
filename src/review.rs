@@ -3515,9 +3515,9 @@ pub fn wallet_page(
         }
         _ => format!("每单 {} U（全局）", short(risk.fixed.min(eff_max_order))),
     };
-    let eff_price = rule
-        .and_then(|r| r.max_price)
-        .unwrap_or_else(|| risk.effective_max_price(cfg));
+    // What is in force: a wallet's own highest price, chase and number of adds count only
+    // as far as the settings for everybody allow.
+    let eff_price = risk.effective_max_price_for(cfg, rule);
     let eff_streak = rule
         .and_then(|r| r.loss_streak)
         .unwrap_or(risk.wallet_loss_streak);
@@ -3577,8 +3577,8 @@ pub fn wallet_page(
     if let Some(mm) = rule.and_then(|r| r.max_market) {
         extra_rules.push(format!("单场上限 {} U", short(mm.min(risk.max_market))));
     }
-    if let Some(ch) = rule.and_then(|r| r.chase) {
-        extra_rules.push(format!("追价 {}", price(ch)));
+    if rule.and_then(|r| r.chase).is_some() {
+        extra_rules.push(format!("追价 {}", price(risk.fixed_chase_for(cfg, rule))));
     }
     if rule.and_then(|r| r.follow_sell) == Some(false) {
         extra_rules.push("不跟卖".into());
@@ -3586,11 +3586,11 @@ pub fn wallet_page(
     if rule.and_then(|r| r.allow_reversal) == Some(false) {
         extra_rules.push("不反手".into());
     }
-    if let Some(adds) = rule.and_then(|r| r.max_adds) {
-        extra_rules.push(if adds == 0 {
-            "禁止加仓".into()
-        } else {
-            format!("最多加仓 {adds} 次")
+    if rule.and_then(|r| r.max_adds).is_some() {
+        extra_rules.push(match risk.add_limit(rule) {
+            crate::risk::AddLimit::Disabled => "禁止加仓".into(),
+            crate::risk::AddLimit::Max(adds) => format!("最多加仓 {adds} 次"),
+            crate::risk::AddLimit::Unlimited => "加仓不限次数".into(),
         });
     }
     let extra_suffix = if extra_rules.is_empty() {

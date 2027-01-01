@@ -130,6 +130,9 @@ pub struct Piece {
     /// When its block was made. The block itself has whole seconds, whoever knows it better
     /// puts that here.
     pub made: i64,
+    /// Read from past blocks by a line that had been away, not told when it happened. Who
+    /// reads it that way says so: nothing then tells how long it was on its way.
+    pub reread: bool,
 }
 /// An amount in millionths, as shares and dollars are counted there.
 pub fn millionths(n: Amount) -> Result<Amount> {
@@ -181,6 +184,7 @@ pub fn piece(log: &Log) -> Result<Option<Piece>> {
             name: String::new(),
         },
         made: time,
+        reread: false,
     }))
 }
 /// The tokens of the two sides of a round, with its start, from what Polymarket says of the

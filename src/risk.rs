@@ -2670,26 +2670,36 @@ pub fn chase_notes(c: &Connection, cfg: &Config, old: &Risk, new: &Risk) -> Resu
             price(chase)
         ));
     }
-    let mut tighter = vec![];
+    // Who has a smaller chase or highest price of their own stays below the new limit. Some
+    // of them were held by the old one and not by their own: those move, up to what is theirs.
+    let (mut same, mut moved) = (vec![], vec![]);
     for (wallet, rule) in wallet_rules(c)? {
         let own = new.most_for(cfg, seen, Some(&rule))?;
         if own < most && crate::follow::has(c, &wallet)? != Some(false) {
-            tighter.push((wallet, own));
+            let was = old.most_for(cfg, seen, Some(&rule))?;
+            let name = crate::monitor::display_name(c, &wallet)?;
+            if was == own {
+                same.push(format!("{name}（0.5 → {}）", price(own)));
+            } else {
+                moved.push(format!(
+                    "{name}（0.5 → 原来 {}，现在 {}）",
+                    price(was),
+                    price(own)
+                ));
+            }
         }
     }
-    if !tighter.is_empty() {
-        let mut shown = vec![];
-        for (wallet, own) in tighter.iter().take(SHOWN_TIGHTER) {
-            let name = crate::monitor::display_name(c, wallet)?;
-            shown.push(format!("{name}（0.5 → {}）", price(*own)));
+    for (what, named) in [("不受影响", same), ("只变到自己的设置为止", moved)] {
+        if named.is_empty() {
+            continue;
         }
-        let more = match tighter.len() {
+        let more = match named.len() {
             n if n > SHOWN_TIGHTER => format!("等 {n} 个"),
             _ => String::new(),
         };
         notes.push(format!(
-            "自己设了更低追价或最高买价的账号不受影响：{}{more}",
-            shown.join("、")
+            "自己设了更低追价或最高买价的账号{what}：{}{more}",
+            named[..named.len().min(SHOWN_TIGHTER)].join("、")
         ));
     }
     Ok(notes)

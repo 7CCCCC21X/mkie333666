@@ -94,7 +94,8 @@ async fn listen(
 /// The bot's own steps: connect, check the chain, subscribe, and check the header of each
 /// new block before anything can be decided.
 async fn session(http: &ReadClients, s: &mut Chain, lookups: &mut JoinSet<Lookup>) -> Result<()> {
-    // The node the bot prefers. Others in the list take over only after a failure.
+    // The first node of the list. The bot itself listens to all of them at once and takes each
+    // fill from the one that pushes it first: see `text`.
     let mut ws = socket::connect(http.bsc_ws[0].clone(), false, None).await?;
     socket::send(
         &mut ws,
@@ -331,9 +332,11 @@ pub async fn run(
         "live_sent":shift(&buy_ready,sent),
         "live_ack":p50(&api).map(|rtt|shift(&buy_ready,sent+rtt)),
     });
-    // Only the first WebSocket node is measured. The others take over after a failure.
+    // Only the first WebSocket node is measured. How many there are is kept, for the note
+    // that the bot listens to all of them.
     let mut nodes = http.hosts();
     nodes["wss"] = json!(host(&http.bsc_ws[0]));
+    nodes["wss_nodes"] = json!(http.bsc_ws.len());
     let mut report = json!({
         "version":3,"started_ms":started,"seconds":seconds,"nodes":nodes,
         "api_key":http.has_api(),
@@ -453,6 +456,11 @@ pub fn text(r: &Value) -> String {
     } else {
         notes.push(format!(
             "卖出的 {batch} 毫秒合并等待从收到推送时开始计，与等区块头同时进行。"
+        ));
+    }
+    if let Some(all) = n["wss_nodes"].as_u64().filter(|all| *all > 1) {
+        notes.push(format!(
+            "配置了 {all} 个 BSC WSS 节点，本次只测了第一个。常驻进程同时连着全部节点，每笔成交取最先推送的那个，实际收到推送只会和这里一样快或更快。"
         ));
     }
     if s["decision"].is_null() {

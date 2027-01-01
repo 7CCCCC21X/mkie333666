@@ -340,10 +340,15 @@
     if (last < raw.length) p.append(document.createTextNode(raw.slice(last)));
     return p;
   }
+  // Throws when nothing was copied, so that the caller can say so.
   async function copyText(text) {
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      await navigator.clipboard.writeText(text);
-      return;
+      try {
+        await navigator.clipboard.writeText(text);
+        return;
+      } catch {
+        // Refused, as in a preview frame without the permission. The older way may work.
+      }
     }
     const ta = document.createElement('textarea');
     ta.value = text;
@@ -351,9 +356,14 @@
     ta.style.position = 'fixed';
     ta.style.opacity = '0';
     document.body.append(ta);
-    ta.select();
-    document.execCommand('copy');
-    ta.remove();
+    let copied = false;
+    try {
+      ta.select();
+      copied = document.execCommand('copy');
+    } finally {
+      ta.remove();
+    }
+    if (!copied) throw new Error('copy refused');
   }
 
   // ---------- DOM ----------
@@ -726,6 +736,9 @@
         data = null;
       }
       if (!res.ok) throw new ApiError((data && data.error) || '请求失败（' + res.status + '）');
+      // A saved change (ratio, limits, the list) is part of what 份额核对 says. The server
+      // works it out anew after one, so the page asks again and does not wait out its minute.
+      if (method === 'POST') sharesLastAt = 0;
       if (method === 'GET' && res.headers && typeof res.headers.get === 'function') {
         const etag = res.headers.get('ETag');
         if (etag) {
@@ -5490,6 +5503,7 @@
         notes.push('区块头用 WSS 节点推送的：' + num(k.header_pushed_first, 0) + ' 个区块在第一条成交日志之前就推送到了，' + num(k.header_pushed_after, 0) + ' 个在之后由推送补上，' + num(k.header_https_first, 0) + ' 个由 HTTPS 节点先答。');
         notes.push('推送和 HTTPS 等满 ' + wait + ' 毫秒都没拿到区块头的 ' + num(k.header_late, 0) + ' 个，常驻进程遇到这种区块会断开重连，其中的成交来不及跟单；HTTPS 节点先答了另一个区块 ' + num(k.hash_mismatch, 0) + ' 次，常驻进程遇到会停下等复核；WebSocket 重连 ' + num(k.reconnects, 0) + ' 次。');
       }
+      if (n.wss_nodes > 1) notes.push('配置了 ' + num(n.wss_nodes, 0) + ' 个 BSC WSS 节点，这次只测了第一个。常驻进程同时连着全部节点，每笔成交取最先推送的那个，实际收到推送只会和这里一样快或更快。');
       if (!s.decision) notes.push('该账本当时还没有实时决策，决策和模拟下单按 0 计，平时只有几十微秒。');
       if (r.api_key !== true) notes.push('当时未配置 PREDICT_API_KEY，接口回复 HTTP ' + (s.api_status ?? '—') + '，只测了网络往返。');
       notes.push('实盘两行用接口往返估算，测速不会真的下单。');

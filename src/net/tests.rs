@@ -6555,6 +6555,17 @@ async fn latency_test_times_each_block_alone_and_saves_hosts_only() -> Result<()
     ] {
         assert!(text.contains(part), "{part}\n{text}");
     }
+    // One node here, so nothing is said of others. With several, only the first was measured
+    // while the bot listens to all of them.
+    assert_eq!(report["nodes"]["wss_nodes"], 1);
+    assert!(!text.contains("只测了第一个"), "{text}");
+    let mut several = report.clone();
+    several["nodes"]["wss_nodes"] = json!(3);
+    let text = latency::text(&several);
+    assert!(
+        text.contains("配置了 3 个 BSC WSS 节点，本次只测了第一个"),
+        "{text}"
+    );
     // A run saved before buys waited prints as it did.
     let mut old = report.clone();
     let settings = old["settings"].as_object_mut().unwrap();

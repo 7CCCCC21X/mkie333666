@@ -3265,6 +3265,55 @@ fn live_return_pct_handles_pre_settle_and_multi_market_redemptions_plus_missed_a
             && wd.contains("单钱包日亏 25 / 40 U（剩 15 U）"),
         "{wd}"
     );
+    // A highest price, a chase and a number of adds of its own count only as far as those
+    // for everybody allow. The line of what is in force says that, not what was typed.
+    let mut all = crate::risk::Risk::load(&c, &cfg)?;
+    let before = all.clone();
+    all.max_price = Some(a("0.6"));
+    all.max_adds = 2;
+    db::put(&c, "risk", &all)?;
+    crate::risk::set_wallet_rule(
+        &c,
+        LEADER,
+        Some(crate::risk::WalletRule {
+            max_price: Some(a("0.9")),
+            chase: Some(a("0.2")),
+            max_adds: Some(5),
+            ..Default::default()
+        }),
+        T,
+    )?;
+    let wd = wallet_page(&c, &cfg, &w, LEADER, T)?;
+    let in_force = wd.lines().find(|l| l.starts_with("生效风控：")).unwrap();
+    assert!(
+        in_force.contains("最高买价 0.6 ·")
+            && in_force.contains(&format!("追价 {}", price(all.fixed_chase(&cfg))))
+            && in_force.contains("最多加仓 2 次"),
+        "{wd}"
+    );
+    assert!(all.fixed_chase(&cfg) < a("0.2"), "{wd}");
+    // Below them, its own are what counts.
+    crate::risk::set_wallet_rule(
+        &c,
+        LEADER,
+        Some(crate::risk::WalletRule {
+            max_price: Some(a("0.55")),
+            chase: Some(a("0.001")),
+            max_adds: Some(1),
+            ..Default::default()
+        }),
+        T,
+    )?;
+    let wd = wallet_page(&c, &cfg, &w, LEADER, T)?;
+    let in_force = wd.lines().find(|l| l.starts_with("生效风控：")).unwrap();
+    assert!(
+        in_force.contains("最高买价 0.55 ·")
+            && in_force.contains("追价 0.001")
+            && in_force.contains("最多加仓 1 次"),
+        "{wd}"
+    );
+    db::put(&c, "risk", &before)?;
+    crate::risk::set_wallet_rule(&c, LEADER, None, T)?;
 
     // 7. `/missed 补录 2` paginates backfills across pages independently.
     for idx in 1..=25_u32 {

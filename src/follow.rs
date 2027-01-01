@@ -171,6 +171,11 @@ pub fn auto(c: &Connection) -> Result<bool> {
 }
 /// Turns automatic following on or off from the web console, with an alert and an audit.
 pub fn set_auto(c: &Connection, on: bool, time: i64) -> Result<()> {
+    set_auto_by(c, on, By::Web, false, time)
+}
+/// Like `set_auto`, for whoever asked. `emptied` says that the list was emptied in the same
+/// change, which is why the switch goes off: left on, the list would fill again by itself.
+pub fn set_auto_by(c: &Connection, on: bool, by: By, emptied: bool, time: i64) -> Result<()> {
     if !editable(c)? {
         bail!(Refused(OLD.into()));
     }
@@ -185,7 +190,13 @@ pub fn set_auto(c: &Connection, on: bool, time: i64) -> Result<()> {
         ));
     }
     db::put(c, AUTO, &on)?;
-    db::audit(c, "follow_auto", json!({"by": "web", "on": on}))?;
+    let mut audit = json!({"by": "web", "on": on});
+    if let By::Telegram(user) = by {
+        audit["by"] = json!("telegram");
+        audit["user"] = json!(user);
+    }
+    db::audit(c, "follow_auto", audit)?;
+    let from = by.text();
     let text = if on {
         let money = if db::flag(c, "live")? {
             "，满足跟单条件时用执行钱包的真钱下单"
@@ -193,11 +204,14 @@ pub fn set_auto(c: &Connection, on: bool, time: i64) -> Result<()> {
             ""
         };
         format!(
-            "来自网页控制台：新关联账号自动跟单已打开\n机器人核实的新关联账号会自动加入跟单{money}。每加入一个都会提醒，可在控制台“集群”页取消"
+            "{from}：新关联账号自动跟单已打开\n机器人核实的新关联账号会自动加入跟单{money}。每加入一个都会提醒，可在控制台“集群”页取消"
+        )
+    } else if emptied {
+        format!(
+            "{from}：新关联账号自动跟单已关闭\n清空跟单名单或只留一个账号时一并关闭，新发现的账号只观察。要重新打开，在网页控制台“集群”页操作"
         )
     } else {
-        "来自网页控制台：新关联账号自动跟单已关闭\n新发现的账号只观察。已经自动加入的账号继续跟单"
-            .into()
+        format!("{from}：新关联账号自动跟单已关闭\n新发现的账号只观察。已经自动加入的账号继续跟单")
     };
     db::emit(c, &alert_id(c), CHANGED, time, &text).map(|_| ())
 }
@@ -1464,10 +1478,112 @@ pub fn preview(
     })
 }
 
+/// The addresses of `items` a change can save: those it does not refuse.
+pub fn savable(
+    c: &Connection,
+    cfg: &Config,
+    w: &Watchlist,
+    items: &[Item],
+) -> Result<BTreeSet<String>> {
+    Ok(plan(c, cfg, w, items)?
+        .rows
+        .into_iter()
+        .filter(|r| r.refused.is_none())
+        .map(|r| r.address)
+        .collect())
+}
+
+/// The list emptied at once, worked out against the ledger and not saved.
+pub struct Emptied {
+    /// What saving does to the one address that is kept, or why it cannot be. None without one.
+    pub kept: Option<String>,
+    /// That address as the ledger spells it, where it can be followed.
+    pub kept_address: Option<String>,
+    /// The accounts taken off the list, one entry each. They stay watched.
+    pub off: Vec<String>,
+    /// Accounts that cannot be taken off it, each with the reason.
+    pub stay: Vec<String>,
+    /// What a confirmation saves.
+    pub save: Vec<Item>,
+    /// Accounts followed once it is saved.
+    pub count: usize,
+    /// Follow-list revision when checked, verified again on confirmation.
+    pub revision: String,
+    /// Why nothing can be saved.
+    pub problems: Vec<String>,
+}
+/// What taking everybody off the list would do. With `keep`, that address is followed alone
+/// afterwards, whether it is on the list now or not. An account taken off stays watched, as
+/// after an unfollow, so its own ratio and limits wait for the day it is followed again.
+pub fn preview_emptied(
+    c: &Connection,
+    cfg: &Config,
+    w: &Watchlist,
+    keep: Option<&Item>,
+) -> Result<Emptied> {
+    let alone = keep.and_then(|i| address(i.address.trim()).ok());
+    let mut items = list(c, cfg, w)?
+        .into_iter()
+        .filter(|a| Some(a) != alone.as_ref())
+        .map(|address| Item {
+            address,
+            follow: false,
+            name: String::new(),
+        })
+        .collect::<Vec<_>>();
+    let others = items.len();
+    if let Some(i) = keep {
+        items.push(Item {
+            follow: true,
+            ..i.clone()
+        });
+    }
+    let p = plan(c, cfg, w, &items)?;
+    let (mut kept, mut kept_address) = (None, None);
+    let (mut off, mut stay, mut save) = (vec![], vec![], vec![]);
+    let mut problems = p.problems;
+    for (n, (row, item)) in p.rows.iter().zip(&items).enumerate() {
+        match (&row.refused, n < others) {
+            (Some(why), true) => stay.push(format!("{}，{why}", row.label())),
+            (Some(why), false) => {
+                kept = Some(format!("不能加入：{}，{why}", row.address));
+                // The others stay followed when the one to keep cannot be.
+                problems.push("要留下的地址不能加入跟单".into());
+            }
+            (None, others_row) => {
+                if others_row {
+                    off.push(row.label());
+                } else {
+                    kept = Some(row.line());
+                    kept_address = Some(row.address.clone());
+                }
+                if row.changes() {
+                    save.push(item.clone());
+                }
+            }
+        }
+    }
+    if !editable(c)? {
+        problems.insert(0, OLD.into());
+    }
+    Ok(Emptied {
+        kept,
+        kept_address,
+        off,
+        stay,
+        save,
+        count: p.list.len(),
+        revision: p.revision,
+        problems,
+    })
+}
+
 /// How to change the list from Telegram.
 pub const HOW: &str = "加入跟单：点“添加跟单”或发送 /follow，在弹出的回复框里发地址
 只观察：发送 /watch，取消跟单：发送 /unfollow，同样直接回复地址
-也可以把地址写在指令后面一次发完，例如 /follow 地址 备注
+也可以把地址写在指令后面一次发完，例如 /follow 地址 备注。行末加上比例（/follow 地址 备注 5%）同时设它的单独比例
+清空名单：点“清空跟单”或发送 /clear，全部账号改为只观察
+只跟一个：发送 /only 地址 5%，其余账号全部取消跟单，只跟它，并把它的比例设为 5%
 一行一个地址，备注可以不写，一次最多 50 个。机器人先核对，60 秒内点确认才保存。只能在和机器人的私信里修改，网页控制台的“集群”页也能改。";
 
 /// Writes an activity timestamp to `kv` when valid and either newer than the stored value or

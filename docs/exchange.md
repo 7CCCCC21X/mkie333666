@@ -47,12 +47,14 @@ cargo build --locked --offline --release --features exchange --target-dir target
 | maxOrder、maxMarket、loss、trigger、fixed | 十进制字符串，单位 U，分别为单笔、单期、当日亏损、触发额和固定金额 |
 | capital | 十进制字符串，单位 U。只是必填项，不限制实盘能动用的金额：实盘按执行钱包的实际 USDT 余额下单 |
 | ratio | 十进制字符串。大于 0 时优先于 fixed：目标 windowMs 内主动买入首次超过 trigger 时的累计额乘以此值，0.01 即 1%。仍受单笔限额约束 |
-| chase、maxPrice、sellSlip | 十进制字符串，单位 U/份，绝对追价上限、最高买价和卖出折让 |
+| chase、maxPrice、sellSlip | 十进制字符串，单位 U/份，固定追价、最高买价和卖出折让 |
 | expiry、bookAge、cutoff、windowMs、confirmMs、sellBatchMs | 整数毫秒，信号有效期、盘口有效期、收盘前保护期、成交窗口、多人确认窗口和卖单合并窗口 |
 | buyBatchMs、buyQuietMs | 整数毫秒，可省略。主动买入合并窗口（默认 80）和窗口内的静默间隔（默认 30）：同一钱包的后续成交超过静默间隔没来就决策，最晚到窗口结束 |
 | maxMarkets、reversals、confirmations | 整数，同时持有市场数、每期额外反手上限、所需同向人数 |
 
 fixed、ratio、maxOrder、maxMarket、maxMarkets、loss 六个资金字段启动时写入实盘账本，网页控制台可以在运行中调高或调低，下一笔决策起生效。之后启动时，风控文件里这六个字段与上次启动相同，就沿用账本里的数值；有任何不同，就全部改用文件里的数值。累计亏损上限没有对应的文件字段，只在网页控制台设置，存在实盘账本里，规则见 README 的“累计亏损上限”。`live-check` 的 `limits` 显示启动后生效的数值，`source` 注明来自风控文件还是网页控制台。
+
+chase、maxPrice、trigger、windowMs 四个策略字段也能在网页控制台改，chase 还能在 Telegram 改（`/chase`）。它们和六个资金字段分开记，账本里只存和文件不同的数值。之后启动时，文件里这四项中哪一项和上次启动不同，就只有那一项改用文件里的数值，其余沿用账本里的。在线改 chase 要小于 1。追价越大，盘口最差一档到限价的空间越大，换成的 slippageBps 也越大，最多 9999；接口允许 0 到 10000。
 
 ## 订单保护与异常处置
 

@@ -285,6 +285,11 @@
               <span class="hint" id="h-max-price">0 到 1 之间（例如 0.85），限制高价低赔率追单</span>
             </div>
             <div class="field-row">
+              <label for="f-chase">固定追价</label>
+              <span class="field"><input id="f-chase" inputmode="decimal" spellcheck="false" aria-describedby="h-chase"></span>
+              <span class="hint" id="h-chase">填价格，不是百分比：0.05 就是最多比对方均价贵 0.05，0 就是不比对方贵。和下面的相对追价上限取更小的一个，再不超过最高买价</span>
+            </div>
+            <div class="field-row">
               <label for="f-max-chase-pct">相对追价上限</label>
               <span class="field"><input id="f-max-chase-pct" inputmode="decimal" spellcheck="false" aria-describedby="h-max-chase-pct" placeholder="0 为关闭，如 5"><span class="unit">%</span></span>
               <span class="hint" id="h-max-chase-pct">0 为关闭；统一填百分比，例如 20 表示低价档追价不超过目标均价 +20%（且不超过固定追价）</span>

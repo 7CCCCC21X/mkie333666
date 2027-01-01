@@ -599,7 +599,8 @@ fn limits(c: &Connection, cfg: &Config) -> Result<Value> {
         "instant_follow":risk.instant_follow,
         "trigger":risk.effective_trigger(cfg),"window_ms":risk.effective_window_ms(cfg),
         "confirmations":risk.effective_confirmations(cfg),
-        "chase":cfg.chase,"max_price":risk.effective_max_price(cfg),"cutoff_ms":cfg.cutoff,
+        "chase":risk.fixed_chase(cfg),
+        "max_price":risk.effective_max_price(cfg),"cutoff_ms":cfg.cutoff,
         "max_loss_streak":risk.max_loss_streak,
         "wallet_loss_streak":risk.wallet_loss_streak,
         "wallet_cooldown_mins":risk.wallet_cooldown_mins,
@@ -1130,7 +1131,7 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
             let eff_add_min_interval_ms = risk.effective_add_min_interval_ms_for(rule);
             let eff_ratio = rule.and_then(|r| r.ratio).filter(|&v| v > ZERO);
             let eff_fixed = rule.and_then(|r| r.fixed).map(|f| f.min(eff_max_order));
-            let eff_chase = rule.and_then(|r| r.chase).map_or(cfg.chase, |v| v.min(cfg.chase));
+            let eff_chase = risk.fixed_chase_for(cfg, rule);
             let eff_max_price = risk.effective_max_price_for(cfg, rule);
             let eff_streak = rule
                 .and_then(|r| r.loss_streak)

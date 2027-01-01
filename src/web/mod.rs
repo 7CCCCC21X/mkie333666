@@ -1936,6 +1936,7 @@ impl App {
                 None
             } else {
                 let mut notes = TotalLoss::notes(&tx, &old, &change.limits)?;
+                notes.extend(risk::chase_notes(&tx, &self.cfg, &old, &change.limits)?);
                 let cash_dirty = db::flag(&tx, "cash_dirty")?;
                 let pf = Portfolio::load(&tx, &self.cfg, now())?;
                 let wallet = db::get::<Value>(&tx, "execution_cash")?

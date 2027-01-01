@@ -686,6 +686,7 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
             cfg.confirmations
         )?;
     }
+    write!(s, "，固定追价 +{}", price(cfg.chase))?;
     if risk.max_price.is_some() {
         write!(s, "，最高买价 {}", price(cfg.max_price))?;
     }
@@ -1775,7 +1776,7 @@ pub fn risk_page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<
     )?;
     writeln!(
         s,
-        "追价：+{} · 最高买价：{} · 收盘前停开：{} 秒",
+        "固定追价：+{} · 最高买价：{} · 收盘前停开：{} 秒",
         price(eff.chase),
         price(eff.max_price),
         eff.cutoff / 1000
@@ -2493,7 +2494,7 @@ mod tests {
 可用余额：执行钱包全部可用（持仓成本 0 U）
 今日已实现亏损 0 / 20 U
 每单固定 5 U；单个市场最多 10 U，同时最多 1 个市场
-跟单条件：3 秒内主动买入满 500 U，1 个钱包同向
+跟单条件：3 秒内主动买入满 500 U，1 个钱包同向，固定追价 +0.01
 下一单：额度够，可以开（亏损额度还剩 20 U）
 
 【持仓与订单】
@@ -2532,12 +2533,16 @@ mod tests {
                 max_market: a("16"),
                 max_markets: 2,
                 loss: a("30"),
+                chase: Some(a("0.035")),
                 ..base.clone()
             };
             crate::risk::change(c, &cfg, &base, &new, T)
         })?;
+        let page = risk_page(&c, &cfg, &w, T)?;
+        assert!(page.contains("\n固定追价：+0.035 · 最高买价："), "{page}");
         let report = text(&c, &cfg, &w, T)?;
         for line in [
+            "，固定追价 +0.035\n",
             "\n可用余额：执行钱包全部可用（持仓成本 0 U）\n",
             "\n今日已实现亏损 0 / 30 U\n",
             "\n每单固定 8 U；单个市场最多 16 U，同时最多 2 个市场\n",

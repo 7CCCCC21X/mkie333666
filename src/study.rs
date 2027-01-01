@@ -480,7 +480,7 @@ impl SweepSpec {
         Self {
             label,
             delay_ms: 0,
-            chase: cfg.chase,
+            chase: risk.fixed_chase(cfg),
             ratio: risk.ratio,
             fixed: risk.fixed,
             capital: risk.capital,

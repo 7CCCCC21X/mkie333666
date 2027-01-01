@@ -2741,6 +2741,92 @@ async fn monitor_tier_and_wake_endpoints_work_end_to_end() -> Result<()> {
     Ok(())
 }
 
+/// The fixed chase is changed on the console like the highest price. The check before saving
+/// says what the change comes to.
+#[tokio::test]
+async fn the_fixed_chase_is_changed_on_the_console() -> Result<()> {
+    let s = Console::start(false).await?;
+    let cfg = Config::load("config.json")?;
+    assert_eq!(cfg.chase, "0.01".parse()?);
+    let mut c = db::open(&s.path)?;
+    db::write(&mut c, |c| risk::adopt(c, &cfg, now()))?;
+    let limits = async || -> Result<Value> {
+        Ok(s.get("/api/overview", Some(TOKEN)).await?.body["limits"].clone())
+    };
+    let first = limits().await?;
+    let base = first["risk"].clone();
+    assert_eq!(first["chase"], json!("0.01"));
+    assert!(base.get("chase").is_none(), "{base}");
+
+    let mut next = base.clone();
+    next["chase"] = json!("0.2");
+    let ask = json!({"base": base, "limits": next, "check": true});
+    let check = s.post_json("/api/limits", &ask).await?;
+    assert_eq!(check.status, 200, "{}", check.body);
+    assert_eq!(check.body["changes"], json!(["固定追价：0.01 → 0.2"]));
+    assert_eq!(check.body["raises"], json!(true));
+    let notes = check.body["notes"].as_array().context("no notes")?;
+    let note = |part: &str| {
+        notes
+            .iter()
+            .any(|n| n.as_str().is_some_and(|n| n.contains(part)))
+    };
+    assert!(
+        note("0.2 → 0.4，0.5 → 0.7") && note("胜率要超过 70%"),
+        "{notes:?}"
+    );
+    assert_eq!(limits().await?["chase"], json!("0.01"));
+
+    // One of an account's own stays below that for all.
+    let who = Watchlist::load("watchlist.json")?.accounts[0]
+        .address
+        .clone();
+    for own in ["0.05", "0.5"] {
+        let rule = risk::WalletRule {
+            chase: Some(own.parse()?),
+            ..Default::default()
+        };
+        db::write(&mut c, |c| {
+            risk::set_wallet_rule(c, &who, Some(rule), now())
+        })?;
+    }
+    let saved = json!({"base": base, "limits": next});
+    let saved = s.post_json("/api/limits", &saved).await?;
+    assert_eq!(saved.status, 200, "{}", saved.body);
+    let now_in_force = limits().await?;
+    assert_eq!(now_in_force["chase"], json!("0.2"));
+    assert_eq!(now_in_force["risk"]["chase"], json!("0.2"));
+    let watch = s.get("/api/watch", Some(TOKEN)).await?.body;
+    let accounts = watch["accounts"].as_array().context("no accounts")?;
+    let row = accounts.iter().find(|a| a["address"] == json!(who));
+    let row = &row.context("no row")?["effective_rule"];
+    assert_eq!(row["chase"], json!("0.2"));
+
+    // A percentage or cents typed by mistake is refused with the reason.
+    let current = now_in_force["risk"].clone();
+    for bad in ["1", "20"] {
+        let mut next = current.clone();
+        next["chase"] = json!(bad);
+        let r = json!({"base": current, "limits": next});
+        let r = s.post_json("/api/limits", &r).await?;
+        assert_eq!(r.status, 409, "{}", r.body);
+        let why = r.body["error"].as_str().unwrap_or_default();
+        assert!(why.contains("固定追价是价格，不是百分比"), "{why}");
+    }
+    // Something else changed: no word on the chase.
+    let mut next = current.clone();
+    next["maxMarkets"] = json!(3);
+    let ask = json!({"base": current, "limits": next, "check": true});
+    let check = s.post_json("/api/limits", &ask).await?;
+    assert_eq!(check.status, 200, "{}", check.body);
+    assert!(
+        !check.body.to_string().contains("最多出到"),
+        "{}",
+        check.body
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn execution_enhancement_limits_round_trip_via_api() -> Result<()> {
     let s = Console::start(false).await?;

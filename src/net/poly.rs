@@ -611,7 +611,9 @@ impl Desk {
             order.trade.taker = order.trade.taker.max(first.taker);
             if total.qty > order.read.qty {
                 if total.qty > order.told.qty {
+                    // The newest of it came with this reading, not with a line.
                     order.came = came;
+                    order.reread = false;
                 }
                 order.read = total;
             }

@@ -1358,6 +1358,27 @@ async fn the_desk_looks_up_the_rounds_around_now_and_keeps_none_for_long() -> Re
     part["size"] = json!(4);
     desk.take(read(FIRST, t + 7000, vec![trade(&part)]), t + 8000)?;
     assert!(desk.ready(&cfg).is_empty());
+    // What a line read again after a break is marked. What the service then has beyond
+    // that came with the reading, and is marked no longer.
+    let mut second = row(FIRST, m.start, "BUY", true, 6.0, "two", 0);
+    second["timestamp"] = json!(t / 1000 + 6);
+    let News::Fill(mut piece, _) = told(&second, 0) else {
+        unreachable!()
+    };
+    piece.reread = true;
+    assert!(desk.hear(News::Fill(piece, t + 9000)).is_some());
+    let ready = desk.ready(&cfg);
+    let marks = |items: &[Item]| -> Vec<_> { items.iter().map(|i| (i.reread, i.came)).collect() };
+    assert_eq!(marks(&ready), [(true, t + 9000)]);
+    desk.given(&ready);
+    let mut more = second.clone();
+    more["size"] = json!(9);
+    let both = vec![trade(&bet), trade(&more)];
+    desk.take(read(FIRST, t + 9500, both), t + 9600)?;
+    let ready = desk.ready(&cfg);
+    assert_eq!(marks(&ready), [(false, t + 9600)]);
+    assert_eq!(ready[0].total.qty, amount("9"));
+    desk.given(&ready);
 
     // Long after its end the round is gone, and a late word on it is of no use.
     desk.rounds(vec![], round(2) + KEPT_MS - 1);

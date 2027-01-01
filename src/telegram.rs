@@ -228,7 +228,7 @@ const WALLET_RATIO_CONFIRM_TAG: &str = "confirm_wratio";
 /// A confirmation counts only this soon after the tap that asked for it.
 const CONFIRM_MS: i64 = 60_000;
 /// The list behind Telegram's menu button. Picking one sends it at once, like typing it.
-const MENU: [(&str, &str); 48] = [
+const MENU: [(&str, &str); 49] = [
     ("status", "查看数据源、暂停状态和持仓"),
     (
         "check",
@@ -315,6 +315,10 @@ const MENU: [(&str, &str); 48] = [
     ),
     ("fixed", "设置每单固定金额：如 /fixed 20（或 /fixed 20 50）"),
     (
+        "chase",
+        "固定追价：如 /chase 0.05（最多比对方均价贵 0.05；单发看现在的）",
+    ),
+    (
         "tracking",
         "净持仓跟踪：查看目标净持仓、我方持仓、偏离与等待新轮状态（/tracking [钱包]）",
     ),
@@ -394,6 +398,7 @@ const MENU_TEXT: &str = "按钮在输入框下方：
 • 切跟单模式：发 /mode independent（多地址独立跟单）、/mode single（单地址先到先跟）或 /mode quorum 2（多钱包同向确认）。
 • 设全局跟单比例/固定金额：发 /ratio 5% 50 net（按目标实时净持仓 5%，上限 50 U）、/ratio 10% 50 或 /fixed 20。
 • 设单钱包独立比例：发 /wratio 地址或名称 10%（修改独立比例）、/wratio 地址或名称 default（仅恢复全局比例，保留其余风控）、/wratio 地址或名称（查看详情）或 /wratios（列表）。
+• 改追价：发 /chase 0.05，最多比对方均价贵 0.05（单发 /chase 看现在的），/chasepct off 关掉相对追价上限。
 • 快捷开关菜单：点“跟单开关”或发 /switches，或直接发 /catchup on 30、/catchup_price on|off、/autosync on|off、/maker on|off、/instant on|off、/tickfix on|off、/shrink on 40%、/wait 250、/add 2 或 /requote on|off。";
 
 /// The two risk-reducing actions a chat can take.
@@ -618,6 +623,8 @@ enum Ask {
     Shrink(String),
     /// `/wait <ms|off>`: configure orderbook-triggered limit-wait duration (0–2000 ms).
     Wait(String),
+    /// `/chase <price>`: the most a buy may cost above the trader's average price.
+    Chase(String),
     /// `/chasepct <pct_or_off>`: configure relative slippage cap above target avg price.
     ChasePct(String),
     /// `/mode <single|independent|quorum [N]>`: configure market copy mode.
@@ -796,6 +803,9 @@ fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
         }
         if name == "/wait" {
             return Some(Ask::Wait(addresses(text).trim().to_owned()));
+        }
+        if name == "/chase" {
+            return Some(Ask::Chase(addresses(text).trim().to_owned()));
         }
         if name == "/chasepct" {
             return Some(Ask::ChasePct(addresses(text).trim().to_owned()));
@@ -1121,7 +1131,7 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
 触发模式：{trigger}\n\
 执行保护：{exec_opts}\n\
 资金风控：每期累计最多 {} U · 同时最多 {} 个市场 · 当日亏损上限 {} U{}\n\
-买价与连亏：最高买价 {} · 连亏保护：{streak}\n\n\
+买价与连亏：固定追价 +{} · 最高买价 {} · 连亏保护：{streak}\n\n\
 快捷修改（私信机器人发送，核对后点确认保存）：\n\
 • 点下方“跟单开关”或发 /switches — 一键切换漏单补齐、补齐按当前价、确认后自动补单、跟被动挂单、多地址独立跟单\n\
 • /mode independent — 切为多地址独立跟单（single 单地址 / quorum 2 多钱包同向确认）\n\
@@ -1140,6 +1150,7 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
 • /wait 250 — 盘口超限价时短等 250ms 按推送触发（/wait off 关闭）\n\
 • /requote on — 零成交作废重报（实盘仅只读影子实验，不自动重发订单；/requote off 关闭）\n\
 • /add 2 — 允许同地址同方向连续加仓最多 2 次（/add off 禁止加仓；按净持仓跟单时可用 /add on 不限次数）\n\
+• /chase 0.05 — 固定追价，最多比对方均价贵 0.05（不超过最高买价）\n\
 • /chasepct 20% — 低价档相对追价上限 +20%（/chasepct off 关闭）\n\
 • /instant on — 开启即时跟单（/instant off 恢复 {eff_window_s} 秒满 {} U 门槛）\n\
 • 直接点下方“即时跟单”按钮可一键核对切换",
@@ -1147,6 +1158,7 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
         risk.max_markets,
         short(risk.loss),
         TotalLoss::load(c, &risk)?.map_or(String::new(), |t| format!(" · {}", t.line(&risk))),
+        crate::check::price(risk.fixed_chase(cfg)),
         crate::check::price(eff_max_price),
         short(eff_trigger),
     ))
@@ -1249,6 +1261,10 @@ fn preview_risk_change(
     if let Some(note) = extra
         && !note.is_empty()
     {
+        reply.push('\n');
+        reply.push_str(&note);
+    }
+    for note in risk::chase_notes(c, cfg, &current, &next)? {
         reply.push('\n');
         reply.push_str(&note);
     }
@@ -2168,6 +2184,62 @@ fn preview_cap(
         }
     }
     preview_risk_change(c, cfg, "修改单笔余额占比上限", next, None, code)
+}
+
+/// Reads the chase the way the pages show it, as a price: `0.05` or `+0.05`. A percentage and
+/// a number of cents are what it is easily taken for, so those are told what to send.
+fn parse_chase(raw: &str) -> std::result::Result<Amount, String> {
+    let s = raw.trim();
+    if matches!(s.to_ascii_lowercase().as_str(), "off" | "关" | "关闭") {
+        return Err(
+            "固定追价没有“关”，最小是 0，也就是不比对方均价贵（发 /chase 0）。要关的是相对追价上限，就发 /chasepct off"
+                .into(),
+        );
+    }
+    if s.ends_with(['%', '％']) {
+        return Err(format!(
+            "固定追价填价格，不填百分比：最多比对方均价贵 0.05，就发 /chase 0.05。要按百分比限制，发 /chasepct {s}"
+        ));
+    }
+    let number = s
+        .trim_start_matches(['+', '＋'])
+        .parse::<Amount>()
+        .map_err(|_| format!("追价的格式不对：{s}。请填价格，如 /chase 0.05"))?;
+    if number >= ONE {
+        return Err("固定追价是每份最多贵多少，必须小于 1：最多贵 0.2，就发 /chase 0.2".into());
+    }
+    Ok(number)
+}
+
+fn preview_chase(
+    c: &Connection,
+    cfg: &Config,
+    arg: &str,
+    code: i64,
+) -> Result<(String, Option<(Risk, Risk)>)> {
+    let current = Risk::load(c, cfg)?;
+    if arg.trim().is_empty() {
+        let chase = crate::check::price(current.fixed_chase(cfg));
+        let mut reply = format!("当前：最多比对方均价贵 {chase}");
+        if current.max_chase_pct > ZERO {
+            reply.push_str(&format!(
+                "，并且不超过均价的 +{}（相对追价上限，/chasepct）",
+                risk::format_pct(current.max_chase_pct)
+            ));
+        }
+        reply.push_str(&format!(
+            "；最高买价 {}\n{}\n用法：/chase 0.05（填价格，不是百分比；0 就是不比对方贵）",
+            crate::check::price(current.effective_max_price(cfg)),
+            current.chase_examples(cfg)?
+        ));
+        return Ok((reply, None));
+    }
+    let mut next = current.clone();
+    match parse_chase(arg) {
+        Ok(chase) => next.chase = Some(chase),
+        Err(msg) => return Ok((msg, None)),
+    }
+    preview_risk_change(c, cfg, "修改固定追价", next, None, code)
 }
 
 fn preview_chase_pct(
@@ -3853,6 +3925,7 @@ impl Bot {
                 | Ask::Cap(_)
                 | Ask::Shrink(_)
                 | Ask::Wait(_)
+                | Ask::Chase(_)
                 | Ask::ChasePct(_)
                 | Ask::Mode(_)
                 | Ask::Add(_)
@@ -3873,6 +3946,7 @@ impl Bot {
                 | Ask::Cap(_)
                 | Ask::Shrink(_)
                 | Ask::Wait(_)
+                | Ask::Chase(_)
                 | Ask::ChasePct(_)
                 | Ask::Mode(_)
                 | Ask::Add(_)
@@ -3893,6 +3967,7 @@ impl Bot {
                 | Ask::Cap(_)
                 | Ask::Shrink(_)
                 | Ask::Wait(_)
+                | Ask::Chase(_)
                 | Ask::ChasePct(_)
                 | Ask::Mode(_)
                 | Ask::Add(_)
@@ -3910,6 +3985,7 @@ impl Bot {
                         Ask::Cap(arg) => preview_cap(c, cfg, arg, message)?,
                         Ask::Shrink(arg) => preview_shrink(c, cfg, arg, message)?,
                         Ask::Wait(arg) => preview_wait(c, cfg, arg, message)?,
+                        Ask::Chase(arg) => preview_chase(c, cfg, arg, message)?,
                         Ask::ChasePct(arg) => preview_chase_pct(c, cfg, arg, message)?,
                         Ask::Mode(arg) => preview_mode(c, cfg, arg, message)?,
                         Ask::Add(arg) => preview_add(c, cfg, arg, message)?,
@@ -5046,6 +5122,7 @@ mod tests {
                     "wratios",
                     "wratio",
                     "fixed",
+                    "chase",
                     "tracking",
                     "gaps",
                     "catchup",
@@ -7141,6 +7218,116 @@ mod tests {
         dm(&bot, &mut c, 23, 7, "确认修改风控 #22")?.unwrap();
         let r_off = Risk::load(&c, &cfg)?;
         assert!(!r_off.dynamic_shrink && r_off.min_fill_ratio == ZERO);
+        Ok(())
+    }
+
+    #[test]
+    fn the_fixed_chase_is_changed_in_a_private_chat() -> Result<()> {
+        let mut c = db::memory()?;
+        let (mut bot, mut cfg, w) = follow_bot(&c)?;
+        cfg.chase = "0.01".parse()?;
+        cfg.max_price = "0.95".parse()?;
+        bot = bot.with_settings(cfg.clone(), w.clone());
+        risk::adopt(&c, &cfg, now())?;
+        bot.chats.push(42);
+        bot.install(&c)?;
+        let chase = |c: &Connection| -> Result<Option<Amount>> { Ok(Risk::load(c, &cfg)?.chase) };
+        let asks = |keys: &[String]| keys.iter().any(|k| k.contains("确认"));
+
+        let (group, _) = tap(&bot, &mut c, 1, 7, "/chase 0.2")?.unwrap();
+        assert!(group.contains("只能在和机器人的私信里修改"), "{group}");
+
+        // Alone it says what is in force and what that comes to.
+        let (shown, keys) = dm(&bot, &mut c, 2, 7, "/chase")?.unwrap();
+        assert!(
+            shown.contains("当前：最多比对方均价贵 0.01；最高买价 0.95")
+                && shown.contains("0.2 → 0.21，0.5 → 0.51，0.7 → 0.71")
+                && shown.contains("用法：/chase 0.05"),
+            "{shown}"
+        );
+        assert!(!asks(&keys), "{keys:?}");
+
+        // What is easily typed by mistake is explained and changes nothing.
+        for (n, (typed, hint)) in [
+            ("off", "发 /chase 0）"),
+            ("关闭", "/chasepct off"),
+            ("20%", "发 /chasepct 20%"),
+            ("20％", "填价格，不填百分比"),
+            ("1", "必须小于 1"),
+            ("20", "必须小于 1"),
+            ("-0.2", "格式不对"),
+            ("0.2 0.7", "格式不对"),
+            ("两毛", "格式不对"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let typed = format!("/chase {typed}");
+            let (said, keys) = dm(&bot, &mut c, 10 + n as i64, 7, &typed)?.unwrap();
+            assert!(said.contains(hint), "{typed}: {said}");
+            assert!(!asks(&keys), "{typed}: {keys:?}");
+        }
+        assert_eq!(chase(&c)?, None);
+
+        // The check before saving, with what it comes to. Nothing is saved without the button.
+        db::put(&c, "live", &true)?;
+        let (check, keys) = dm(&bot, &mut c, 30, 7, "/chase 0.2")?.unwrap();
+        assert!(
+            check.contains("修改固定追价前的核对：\n固定追价：0.01 → 0.2\n最多出到")
+                && check.contains("0.5 → 0.7")
+                && check.contains("胜率要超过 70% 才不亏")
+                && check.contains("⚠️ 实盘提醒"),
+            "{check}"
+        );
+        assert!(!check.contains("相对追价上限"), "{check}");
+        assert_eq!(keys, ["确认修改风控 #30", "取消"]);
+        assert_eq!(chase(&c)?, None);
+        let (saved, _) = dm(&bot, &mut c, 31, 7, "确认修改风控 #30")?.unwrap();
+        assert!(saved.contains("已保存"), "{saved}");
+        assert_eq!(chase(&c)?, Some("0.2".parse()?));
+        let (page, _) = dm(&bot, &mut c, 32, 7, "/settings")?.unwrap();
+        assert!(page.contains("固定追价 +0.2 · 最高买价 0.95"), "{page}");
+        let page = crate::check::text(&c, &cfg, &w, now())?;
+        assert!(page.contains("，固定追价 +0.2"), "{page}");
+
+        // Written the way the pages show it. A smaller one is no risk to warn of.
+        for (n, typed, want) in [(40, "+0.15", "0.15"), (42, "＋0.1", "0.1")] {
+            let (check, keys) = dm(&bot, &mut c, n, 7, &format!("/chase {typed}"))?.unwrap();
+            assert!(
+                !check.contains("实盘提醒") && !check.contains("胜率"),
+                "{check}"
+            );
+            assert!(asks(&keys), "{typed}: {keys:?}");
+            dm(&bot, &mut c, n + 1, 7, &format!("确认修改风控 #{n}"))?.unwrap();
+            assert_eq!(chase(&c)?, Some(want.parse()?), "{typed}");
+        }
+
+        // With a tighter cap in percent a larger chase changes nothing, and the check says so.
+        dm(&bot, &mut c, 50, 7, "/chasepct 5%")?.unwrap();
+        dm(&bot, &mut c, 51, 7, "确认修改风控 #50")?.unwrap();
+        let (shown, _) = dm(&bot, &mut c, 52, 7, "/chase")?.unwrap();
+        assert!(
+            shown.contains("最多比对方均价贵 0.1，并且不超过均价的 +5%")
+                && shown.contains("0.5 → 0.525"),
+            "{shown}"
+        );
+        let (check, _) = dm(&bot, &mut c, 53, 7, "/chase 0.3")?.unwrap();
+        assert!(
+            check.contains("0.5 → 0.525")
+                && check.contains("相对追价上限 +5% 比固定追价 0.3 更紧，先按它算"),
+            "{check}"
+        );
+        dm(&bot, &mut c, 54, 7, "取消")?.unwrap();
+        let (check, _) = dm(&bot, &mut c, 55, 7, "/chasepct off")?.unwrap();
+        assert!(check.contains("0.5 → 0.6，0.7 → 0.8"), "{check}");
+        dm(&bot, &mut c, 56, 7, "确认修改风控 #55")?.unwrap();
+
+        // Back at the file's own value there is nothing of it left in the ledger.
+        dm(&bot, &mut c, 60, 7, "/chase 0.01")?.unwrap();
+        dm(&bot, &mut c, 61, 7, "确认修改风控 #60")?.unwrap();
+        assert_eq!(chase(&c)?, None);
+        let (same, keys) = dm(&bot, &mut c, 62, 7, "/chase 0.01")?.unwrap();
+        assert!(same.contains("没有改动") && !asks(&keys), "{same}");
         Ok(())
     }
 

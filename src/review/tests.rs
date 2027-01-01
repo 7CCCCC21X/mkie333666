@@ -1931,6 +1931,14 @@ fn an_ask_past_the_highest_price_is_not_put_down_to_the_chase() -> Result<()> {
     cfg.chase = a("0.005");
     let page = shares_page(&c, &cfg, &w, "", T)?;
     assert!(page.contains("追价（现在最多加 0.005）"), "{page}");
+    // One that was set while running counts, not the file's.
+    let set = crate::risk::Risk {
+        chase: Some(a("0.15")),
+        ..crate::risk::Risk::of(&cfg)
+    };
+    db::put(&c, "risk", &set)?;
+    let page = shares_page(&c, &cfg, &w, "", T)?;
+    assert!(page.contains("追价（现在最多加 0.15）"), "{page}");
     Ok(())
 }
 

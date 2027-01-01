@@ -11,7 +11,7 @@ use crate::{
     db,
     orders::{Portfolio, Position},
     protocol::MIN_SHARES,
-    units::{Amount, ONE, ZERO, beijing_day, bjt, clock, now, short},
+    units::{Amount, ONE, ZERO, beijing_day, bjt, clock, now, price, short},
 };
 use anyhow::{Context, Result, bail};
 use rusqlite::Connection;
@@ -26,7 +26,7 @@ use std::{
 const IN_FORCE: &str = "risk";
 /// The configured limits at the last start.
 const CONFIGURED: &str = "risk_file";
-/// The configured strategy fields (`trigger`, `window_ms`, `max_price`) at the last start,
+/// The configured strategy fields (`trigger`, `window_ms`, `max_price`, `chase`) at the last start,
 /// stored separately so `CONFIGURED` keeps its 7-field wire shape while restarts still detect
 /// edits to `config.json` / `risk.json` strategy parameters.
 const CONFIGURED_STRATEGY: &str = "risk_file_strategy";
@@ -47,6 +47,9 @@ struct FileStrategy {
     trigger: Amount,
     window_ms: i64,
     max_price: Amount,
+    /// None when a version noted this that could only change the chase in the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chase: Option<Amount>,
 }
 impl FileStrategy {
     fn of(cfg: &Config) -> Self {
@@ -54,7 +57,13 @@ impl FileStrategy {
             trigger: cfg.trigger,
             window_ms: cfg.window_ms,
             max_price: cfg.max_price,
+            chase: Some(cfg.chase),
         }
+    }
+    /// The chase of the last start, if `cfg` has another one now. A note without one tells
+    /// nothing of a change.
+    fn old_chase(&self, cfg: &Config) -> Option<Amount> {
+        self.chase.filter(|&v| v != cfg.chase)
     }
 }
 /// Typing errors stop here. A real allotment is far smaller.
@@ -252,6 +261,10 @@ pub struct Risk {
     /// Optional live-editable max buy price (0..=1); None inherits config.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_price: Option<Amount>,
+    /// The most a buy may cost above the trader's average price, in price (0..1). None
+    /// inherits config. `max_chase_pct` can only make it smaller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chase: Option<Amount>,
     /// Auto-pause new entries after this many consecutive settled losses globally (0 = off).
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub max_loss_streak: u32,
@@ -581,7 +594,7 @@ impl WalletRule {
         let most_add = or_none(risk.add_max_order).min(risk.max_order);
         tell("单次加仓上限", self.add_max_order, most_add, cash);
         tell("日亏损上限", self.daily_loss, or_none(risk.loss), cash);
-        tell("允许追价", self.chase, cfg.chase, price);
+        tell("允许追价", self.chase, risk.fixed_chase(cfg), price);
         let chase = or_none(risk.max_chase_pct);
         tell("相对追价上限", self.max_chase_pct, chase, format_pct);
         tell(
@@ -1060,6 +1073,7 @@ impl Risk {
             trigger: None,
             window_ms: None,
             max_price: None,
+            chase: None,
             max_loss_streak: 0,
             wallet_loss_streak: 0,
             wallet_cooldown_mins: 0,
@@ -1111,6 +1125,9 @@ impl Risk {
         if let Some(v) = self.max_price {
             cfg.max_price = v;
         }
+        if let Some(v) = self.chase {
+            cfg.chase = v;
+        }
         cfg.confirmations = self.effective_confirmations(cfg);
     }
     pub fn effective_trigger(&self, cfg: &Config) -> Amount {
@@ -1121,6 +1138,10 @@ impl Risk {
     }
     pub fn effective_max_price(&self, cfg: &Config) -> Amount {
         self.max_price.unwrap_or(cfg.max_price)
+    }
+    /// The fixed chase in force, before `max_chase_pct` makes it smaller for a low price.
+    pub fn fixed_chase(&self, cfg: &Config) -> Amount {
+        self.chase.unwrap_or(cfg.chase)
     }
     pub fn effective_confirmations(&self, cfg: &Config) -> usize {
         match self.copy_mode {
@@ -1144,14 +1165,15 @@ impl Risk {
         self.effective_chase_for(cfg, vwap, None)
     }
     /// Like `effective_chase`, honoring an optional per-wallet absolute chase override.
-    /// Global `cfg.chase` is a hard ceiling: per-wallet `chase` can only tighten (BUG 04).
+    /// The global `fixed_chase` is a hard ceiling: per-wallet `chase` can only tighten (BUG 04).
     pub fn effective_chase_for(
         &self,
         cfg: &Config,
         vwap: Amount,
         wallet_chase: Option<Amount>,
     ) -> Result<Amount> {
-        let base = wallet_chase.map_or(cfg.chase, |wc| wc.min(cfg.chase));
+        let all = self.fixed_chase(cfg);
+        let base = wallet_chase.map_or(all, |wc| wc.min(all));
         if self.max_chase_pct > ZERO {
             Ok(base.min(vwap.cost(self.max_chase_pct)?))
         } else {
@@ -1166,15 +1188,40 @@ impl Risk {
         vwap: Amount,
         rule: Option<&WalletRule>,
     ) -> Result<Amount> {
-        let base = rule
-            .and_then(|r| r.chase)
-            .map_or(cfg.chase, |wc| wc.min(cfg.chase));
+        let base = self.fixed_chase_for(cfg, rule);
         let eff_pct = self.effective_max_chase_pct_for(rule);
         if eff_pct > ZERO {
             Ok(base.min(vwap.cost(eff_pct)?))
         } else {
             Ok(base)
         }
+    }
+    /// The most a share may cost when the trader paid `seen` on average.
+    pub fn most_for(
+        &self,
+        cfg: &Config,
+        seen: Amount,
+        rule: Option<&WalletRule>,
+    ) -> Result<Amount> {
+        let chase = self.effective_chase_for_rule(cfg, seen, rule)?;
+        Ok(self
+            .effective_max_price_for(cfg, rule)
+            .min(seen.plus(chase)?))
+    }
+    /// What the chase, its relative cap and the highest price come to together.
+    pub fn chase_examples(&self, cfg: &Config) -> Result<String> {
+        let mut shown = vec![];
+        for tenths in [2, 5, 7] {
+            let seen = Amount(tenths * ONE.0 / 10);
+            let most = self.most_for(cfg, seen, None)?;
+            shown.push(format!("{} → {}", price(seen), price(most)));
+        }
+        Ok(format!("最多出到（对方均价 → 我们）：{}", shown.join("，")))
+    }
+    /// The fixed chase for a wallet, which the global one limits.
+    pub fn fixed_chase_for(&self, cfg: &Config, rule: Option<&WalletRule>) -> Amount {
+        let all = self.fixed_chase(cfg);
+        rule.and_then(|r| r.chase).map_or(all, |own| own.min(all))
     }
     /// Effective max price for a wallet; global `effective_max_price(cfg)` is a hard ceiling (BUG 04).
     pub fn effective_max_price_for(&self, cfg: &Config, rule: Option<&WalletRule>) -> Amount {
@@ -1248,6 +1295,7 @@ impl Risk {
             trigger: Some(r.effective_trigger(cfg)),
             window_ms: Some(r.effective_window_ms(cfg)),
             max_price: Some(r.effective_max_price(cfg)),
+            chase: Some(r.fixed_chase(cfg)),
             confirmations: Some(r.effective_confirmations(cfg)),
             min_fill_ratio: if !r.dynamic_shrink || r.min_fill_ratio == DEFAULT_MIN_FILL_RATIO {
                 ZERO
@@ -1689,6 +1737,9 @@ impl Risk {
         {
             p.push("最高买价必须在 0 到 1 之间（例如 0.85）".into());
         }
+        if self.chase.is_some_and(|v| v >= ONE) {
+            p.push("固定追价是价格，不是百分比，必须小于 1（例如 0.05 就是最多贵 0.05）".into());
+        }
         if self.max_loss_streak > MOST_STREAK || self.wallet_loss_streak > MOST_STREAK {
             p.push(format!("连续亏损保护次数最多 {MOST_STREAK} 次"));
         }
@@ -1828,6 +1879,7 @@ impl Risk {
             || matches!((self.trigger, new.trigger), (Some(o), Some(n)) if n < o)
             || matches!((self.window_ms, new.window_ms), (Some(o), Some(n)) if n > o)
             || matches!((self.max_price, new.max_price), (Some(o), Some(n)) if n > o)
+            || matches!((self.chase, new.chase), (Some(o), Some(n)) if n > o)
             || weaker_streak(self.max_loss_streak, new.max_loss_streak)
             || weaker_streak(self.wallet_loss_streak, new.wallet_loss_streak)
             || eff_cd(new.wallet_cooldown_mins) < eff_cd(self.wallet_cooldown_mins)
@@ -1838,6 +1890,7 @@ impl Risk {
             || new.effective_trigger(cfg) < self.effective_trigger(cfg)
             || new.effective_window_ms(cfg) > self.effective_window_ms(cfg)
             || new.effective_max_price(cfg) > self.effective_max_price(cfg)
+            || new.fixed_chase(cfg) > self.fixed_chase(cfg)
             || new.effective_confirmations(cfg) < self.effective_confirmations(cfg)
     }
     /// One line per change, old → new.
@@ -1963,6 +2016,10 @@ impl Risk {
             if op != np {
                 lines.push(format!("最高买价：{op} → {np}"));
             }
+            let (oc, nc) = (self.fixed_chase(cfg), new.fixed_chase(cfg));
+            if oc != nc {
+                lines.push(format!("固定追价：{oc} → {nc}"));
+            }
         } else {
             if self.trigger != new.trigger
                 && let Some(n) = new.trigger
@@ -1986,6 +2043,14 @@ impl Risk {
                 match self.max_price {
                     Some(o) => lines.push(format!("最高买价：{o} → {n}")),
                     None => lines.push(format!("最高买价：调整为 {n}")),
+                }
+            }
+            if self.chase != new.chase
+                && let Some(n) = new.chase
+            {
+                match self.chase {
+                    Some(o) => lines.push(format!("固定追价：{o} → {n}")),
+                    None => lines.push(format!("固定追价：调整为 {n}")),
                 }
             }
         }
@@ -2412,7 +2477,8 @@ pub fn configured(c: &Connection, cfg: &Config) -> Result<Risk> {
 /// The limits a start with `cfg` puts in force: the configured ones on a first start and
 /// whenever they differ from those of the last start, otherwise those in force.
 /// - In live mode, changes to the deprecated `capital` field never reset console edits.
-/// - Changes to file strategy fields (`trigger`, `window_ms`, `max_price`) take effect on restart.
+/// - Changes to file strategy fields (`trigger`, `window_ms`, `max_price`, `chase`) take effect
+///   on restart.
 /// - Console consecutive-loss protections and execution helpers (not present in config files) are preserved across file edits.
 pub fn next_start(c: &Connection, cfg: &Config) -> Result<Risk> {
     let live = db::flag(c, "live")?;
@@ -2485,6 +2551,7 @@ pub fn next_start(c: &Connection, cfg: &Config) -> Result<Risk> {
             trigger: current.trigger,
             window_ms: current.window_ms,
             max_price: current.max_price,
+            chase: current.chase,
             ..configured
         }
     } else {
@@ -2499,6 +2566,9 @@ pub fn next_start(c: &Connection, cfg: &Config) -> Result<Risk> {
         }
         if prev_s.max_price != cur_strategy.max_price {
             next.max_price = None;
+        }
+        if prev_s.old_chase(cfg).is_some() {
+            next.chase = None;
         }
     }
     Ok(next)
@@ -2541,6 +2611,12 @@ pub fn adopt(c: &Connection, cfg: &Config, time: i64) -> Result<Option<String>> 
                 prev_s.max_price, cfg.max_price
             ));
         }
+        if old_in_force.as_ref().is_none_or(|o| o.chase.is_none())
+            && new.chase.is_none()
+            && let Some(old) = prev_s.old_chase(cfg)
+        {
+            lines.push(format!("固定追价：{old} → {}", cfg.chase));
+        }
     }
     db::put(c, CONFIGURED, &Risk::of(cfg))?;
     db::put(c, CONFIGURED_STRATEGY, &FileStrategy::of(cfg))?;
@@ -2557,6 +2633,66 @@ pub fn adopt(c: &Connection, cfg: &Config, time: i64) -> Result<Option<String>> 
     db::audit(c, "risk", json!({"by": "start", "to": new}))?;
     db::emit(c, &alert_id(c), CHANGED, time, &text)?;
     Ok(Some(text))
+}
+
+/// How many wallets with a smaller chase of their own are named.
+const SHOWN_TIGHTER: usize = 3;
+/// What a change of the chase, its relative cap or the highest price comes to, said before it
+/// is saved. Empty when none of the three changes.
+pub fn chase_notes(c: &Connection, cfg: &Config, old: &Risk, new: &Risk) -> Result<Vec<String>> {
+    let set = |r: &Risk| {
+        (
+            r.fixed_chase(cfg),
+            r.max_chase_pct,
+            r.effective_max_price(cfg),
+        )
+    };
+    if set(old) == set(new) {
+        return Ok(vec![]);
+    }
+    let mut notes = vec![new.chase_examples(cfg)?];
+    let seen = Amount(ONE.0 / 2);
+    let most = new.most_for(cfg, seen, None)?;
+    if most <= old.most_for(cfg, seen, None)? && new.fixed_chase(cfg) <= old.fixed_chase(cfg) {
+        return Ok(notes);
+    }
+    // A share pays 1, so its price is the part of the rounds that has to be won.
+    notes.push(format!(
+        "按 {} 买到的，胜率要超过 {} 才不亏，手续费还没算",
+        price(most),
+        format_pct(most)
+    ));
+    let chase = new.fixed_chase(cfg);
+    if chase > old.fixed_chase(cfg) && new.effective_chase_for_rule(cfg, seen, None)? < chase {
+        notes.push(format!(
+            "相对追价上限 +{} 比固定追价 {} 更紧，先按它算。要用满固定追价，把它关掉（Telegram 发 /chasepct off，控制台填 0）",
+            format_pct(new.max_chase_pct),
+            price(chase)
+        ));
+    }
+    let mut tighter = vec![];
+    for (wallet, rule) in wallet_rules(c)? {
+        let own = new.most_for(cfg, seen, Some(&rule))?;
+        if own < most && crate::follow::has(c, &wallet)? != Some(false) {
+            tighter.push((wallet, own));
+        }
+    }
+    if !tighter.is_empty() {
+        let mut shown = vec![];
+        for (wallet, own) in tighter.iter().take(SHOWN_TIGHTER) {
+            let name = crate::monitor::display_name(c, wallet)?;
+            shown.push(format!("{name}（0.5 → {}）", price(*own)));
+        }
+        let more = match tighter.len() {
+            n if n > SHOWN_TIGHTER => format!("等 {n} 个"),
+            _ => String::new(),
+        };
+        notes.push(format!(
+            "自己设了更低追价或最高买价的账号不受影响：{}{more}",
+            shown.join("、")
+        ));
+    }
+    Ok(notes)
 }
 
 /// A change from the web console. `base` is what the page showed, so that a change made
@@ -2630,6 +2766,9 @@ fn change_by(
     }
     if new.max_price == Some(cfg.max_price) {
         new.max_price = None;
+    }
+    if new.chase == Some(cfg.chase) {
+        new.chase = None;
     }
     if !new.dynamic_shrink || new.min_fill_ratio == DEFAULT_MIN_FILL_RATIO {
         new.min_fill_ratio = ZERO;

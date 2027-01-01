@@ -25,6 +25,37 @@ fn book(c: &Connection, t: i64, seen: i64, ask: &str) -> Result<Book> {
     )?;
     Ok(b)
 }
+/// The comparison starts from the chase in force, also when that is not the one in the file,
+/// and each try runs under the one it names.
+#[test]
+fn every_try_runs_under_the_chase_it_names() -> Result<()> {
+    let cfg = Config::load("config.json")?;
+    let w = Watchlist::load("watchlist.json")?;
+    let set = a("0.2");
+    assert_ne!(cfg.chase, set);
+    let risk = crate::risk::Risk {
+        chase: Some(set),
+        ..crate::risk::Risk::of(&cfg)
+    };
+    let mut tried = 0;
+    for (group, specs) in default_sweep_specs(&cfg, &risk, &BTreeMap::new(), false) {
+        let named = group == "chase_cents";
+        for (n, spec) in specs.iter().enumerate() {
+            let want = if named {
+                Amount(SWEEP_CHASE_CENTS[n].1)
+            } else {
+                set
+            };
+            let (cfg, _, db) = init_spec_context(&cfg, &w, spec, false)?;
+            let used = crate::risk::Risk::load(&db, &cfg)?.fixed_chase(&cfg);
+            assert_eq!(used, want, "{group} {}", spec.label);
+            tried += usize::from(named);
+        }
+    }
+    assert_eq!(tried, SWEEP_CHASE_CENTS.len());
+    Ok(())
+}
+
 #[test]
 fn no_archive_or_incomplete_evidence_returns_no_profit_estimate() -> Result<()> {
     let cfg = Config::load("config.json")?;

@@ -634,42 +634,35 @@ fn the_entry_rules_are_asked_again_before_the_refill() -> Result<()> {
 
 #[test]
 fn a_smaller_chase_or_top_price_holds_for_the_refill_too() -> Result<()> {
+    type Change = fn(&mut Risk, &mut WalletRule);
     // Seen at 0.50 with a chase of 0.01: up to 0.51.
-    for (name, change, bought) in [
-        ("没改", None, true),
-        (
-            "追价改成 0",
-            Some(WalletRule {
-                chase: Some(ZERO),
-                ..Default::default()
-            }),
-            false,
-        ),
+    let cases: [(&str, Change, bool); 7] = [
+        ("没改", |_, _| {}, true),
+        ("追价改成 0", |_, w| w.chase = Some(ZERO), false),
         (
             "最高买价改成 0.50",
-            Some(WalletRule {
-                max_price: Some(a("0.50")),
-                ..Default::default()
-            }),
+            |_, w| w.max_price = Some(a("0.50")),
             false,
         ),
+        ("固定追价改成 0", |r, _| r.chase = Some(ZERO), false),
+        ("固定追价改小", |r, _| r.chase = Some(a("0.009")), false),
         // More room than the buy had when it came is not used.
-        (
-            "追价改大",
-            Some(WalletRule {
-                chase: Some(a("0.05")),
-                ..Default::default()
-            }),
-            true,
-        ),
-    ] {
+        ("追价改大", |_, w| w.chase = Some(a("0.05")), true),
+        ("固定追价改大", |r, _| r.chase = Some(a("0.05")), true),
+    ];
+    for (name, change, bought) in cases {
         let mut r = Room::known(|_| {})?;
         r.order_open()?;
         r.later(500);
         assert_eq!(r.buys(0, "600")?, "冻结");
         r.later(500);
         let (who, t) = (r.who[0].clone(), r.t);
-        db::write(&mut r.c, |c| risk::set_wallet_rule(c, &who, change, t))?;
+        let (mut all, mut own) = (Risk::load(&r.c, &r.cfg)?, WalletRule::default());
+        change(&mut all, &mut own);
+        db::write(&mut r.c, |c| {
+            db::put(c, "risk", &all)?;
+            risk::set_wallet_rule(c, &who, Some(own), t)
+        })?;
         r.order_over()?;
         r.ask = "0.52";
         r.refill()?;

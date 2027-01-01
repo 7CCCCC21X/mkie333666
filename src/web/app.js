@@ -1423,7 +1423,7 @@
       ['累计亏损上限', L.total_loss ? usd(L.total_loss.limit) + '（' + minute(L.total_loss.since) + ' 起算）' : '未设置（可在下方修改）'],
       ['触发', triggerCell],
       ['同向确认', copyMode === 'independent' ? '独立分仓（单钱包触发）' : L.confirmations + ' 个账号'],
-      ['追价与最高买价', '追价 ' + num(L.chase, 4) + chaseExtra + '，最高 ' + num(L.max_price, 4)],
+      ['追价与最高买价', '固定追价 +' + num(L.chase, 4) + chaseExtra + '，最高 ' + num(L.max_price, 4)],
       ['盘口执行保护', execParts.join(' · ')],
       ...(netParts.length ? [['净持仓同步选项', netParts.join(' · ')]] : []),
       ['盘前开仓', preRoundText],
@@ -1433,7 +1433,7 @@
     kv('limits', pairs);
     const restart = o.live ? '改风控文件后执行 sudo bash live.sh start' : '改 config.json 后重启模拟盘';
     $('limits-note').textContent = L.editable
-      ? '跟单模式、按目标实时净持仓比例、漏单补齐、补齐按当前价、确认后自动补单、跟被动挂单、小额合并、金额风控、比例模式、余额占比上限、相对追价上限、单笔精确跳档还原、动态缩单（10%–100%）、限价短等、零成交影子重报实验、同向加仓护栏、盘前开仓开关、即时跟单和连亏保护均可在线调整（也支持 Telegram 私信点“跟单开关”或发 /switches、/catchup、/catchup_price、/autosync、/maker、/mode、/ratio 5% 50 net、/tracking、/gaps、/fixed、/instant），保存后从下一笔决策起生效。其余几项' + restart + '。在服务器上改了' + file + '里这些项中的任何一项再重启，全部以文件为准。'
+      ? '跟单模式、按目标实时净持仓比例、漏单补齐、补齐按当前价、确认后自动补单、跟被动挂单、小额合并、金额风控、比例模式、余额占比上限、最高买价、固定追价、相对追价上限、单笔精确跳档还原、动态缩单（10%–100%）、限价短等、零成交影子重报实验、同向加仓护栏、盘前开仓开关、即时跟单和连亏保护均可在线调整（也支持 Telegram 私信点“跟单开关”或发 /switches、/catchup、/catchup_price、/autosync、/maker、/mode、/ratio 5% 50 net、/tracking、/gaps、/fixed、/chase、/instant），保存后从下一笔决策起生效。其余几项' + restart + '。在服务器上改了' + file + '里这些项中的任何一项再重启，全部以文件为准。'
       : '机器人换上新版本后，才能在这里在线调整风控参数（' + (o.live ? '实盘：sudo bash live.sh start' : '重启模拟盘') + '）。';
     const editing = !$('limits-form').hidden;
     $('limits-edit').hidden = !L.editable || editing;
@@ -1579,6 +1579,7 @@
       $('f-net-dev-alert').value = bps > 0 ? norm((bps / 100).toFixed(2)) : '0';
     }
     $('f-max-price').value = String(v.R.maxPrice !== undefined ? v.R.maxPrice : v.L.max_price);
+    $('f-chase').value = String(v.R.chase !== undefined ? v.R.chase : v.L.chase);
     $('f-trigger-mode').value = v.R.instantFollow ? 'instant' : 'threshold';
     if ($('f-follow-maker-buys')) $('f-follow-maker-buys').value = v.R.followMakerBuys ? 'on' : 'off';
     $('f-trigger').value = String(v.R.trigger !== undefined ? v.R.trigger : v.L.trigger);
@@ -1592,7 +1593,7 @@
       'f-max-adds', 'f-add-min-interval', 'f-add-max-order', 'f-add-cutoff',
       'f-pre-round-secs', 'f-pre-round-max-order',
       'f-catchup-max-age', 'f-catchup-max-order', 'f-net-dev-alert',
-      'f-max-price', 'f-trigger', 'f-window-sec', 'f-max-loss-streak',
+      'f-max-price', 'f-chase', 'f-trigger', 'f-window-sec', 'f-max-loss-streak',
       'f-wallet-loss-streak', 'f-wallet-cooldown-mins',
     ]) {
       if ($(id)) $(id).removeAttribute('aria-invalid');
@@ -1915,6 +1916,7 @@
       if (editBase[key] !== undefined || v !== norm(defVal)) out[key] = v;
     };
     readDecOpt('f-max-price', '最高买价', 'maxPrice', L.max_price);
+    readDecOpt('f-chase', '固定追价', 'chase', L.chase);
     if (instant) {
       if (editBase.trigger !== undefined) out.trigger = editBase.trigger;
       if (editBase.windowMs !== undefined) out.windowMs = editBase.windowMs;
@@ -1949,7 +1951,7 @@
       }
     }
     if (bad.length) {
-      limitsError(bad.join('、') + '：请填写有效数字（余额占比、相对追价 0–100%，同向确认 2–10，缩单最低 10–100%，短等 0–2000 毫秒，加仓 0–10 次，加仓间隔 0–300000 毫秒，补齐有效期 1–300 秒，偏离 0–100%，窗口 1–299 秒）');
+      limitsError(bad.join('、') + '：请填写有效数字（固定追价是 0 到 1 之间的价格，余额占比、相对追价 0–100%，同向确认 2–10，缩单最低 10–100%，短等 0–2000 毫秒，加仓 0–10 次，加仓间隔 0–300000 毫秒，补齐有效期 1–300 秒，偏离 0–100%，窗口 1–299 秒）');
       return null;
     }
     return out;

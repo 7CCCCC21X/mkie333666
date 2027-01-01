@@ -2233,7 +2233,7 @@ fn a_limit_tightened_before_a_buy_is_sent_stops_it() -> Result<()> {
         }
         Ok(())
     }
-    let cases: [(&str, Change, Change, &str); 17] = [
+    let cases: [(&str, Change, Change, &str); 19] = [
         (
             "one order",
             |r, _| r.max_order = amount("6"),
@@ -2322,6 +2322,19 @@ fn a_limit_tightened_before_a_buy_is_sent_stops_it() -> Result<()> {
             |r, _| r.max_chase_pct = amount("0.02"),
             |r, _| r.max_chase_pct = amount("0.01"),
             "超过追价上限（本单最高可成交到 0.51，对方均价 0.5，按现在的追价最高 0.505）",
+        ),
+        (
+            "the fixed chase",
+            |r, _| r.chase = Some(amount("0.01")),
+            |r, _| r.chase = Some(amount("0.004")),
+            "超过追价上限（本单最高可成交到 0.51，对方均价 0.5，按现在的追价最高 0.504）",
+        ),
+        // One of the wallet's own is no way round a smaller one for all.
+        (
+            "the fixed chase below the wallet's",
+            |r, w| (r.chase, w.chase) = (Some(amount("0.2")), Some(amount("0.01"))),
+            |r, w| (r.chase, w.chase) = (Some(ZERO), Some(amount("0.01"))),
+            "超过追价上限（本单最高可成交到 0.51，对方均价 0.5，按现在的追价最高 0.5）",
         ),
         (
             "the wallet's chase",
@@ -2499,9 +2512,10 @@ async fn the_last_check_agrees_with_the_one_that_made_the_buy() -> Result<()> {
         let above = signed.saturating_sub(i.vwap);
         chased += usize::from(above > ZERO);
         type Set = fn(&mut Risk, &mut WalletRule, Amount);
-        let limits: [(&str, Set, Amount); 13] = [
+        let limits: [(&str, Set, Amount); 14] = [
             ("超过最高买价", |r, _, x| r.max_price = Some(x), price),
             ("超过最高买价", |_, w, x| w.max_price = Some(x), price),
+            ("超过追价上限", |r, _, x| r.chase = Some(x), above),
             ("超过追价上限", |_, w, x| w.chase = Some(x), above),
             ("单笔金额超限", |r, _, x| r.max_order = x, order),
             ("单笔金额超限", |_, w, x| w.max_order = Some(x), order),

@@ -7,7 +7,7 @@ use crate::{
         tests::{Made, SELECTOR, call, fill_log, receipt},
     },
     net::tests::{Mock, amount, local_ws, market, rpc, settings, upgrade},
-    protocol::{Book, Direction, keccak},
+    protocol::{Book, Direction, Log, keccak},
 };
 use ethnum::U256;
 use futures_util::{SinkExt, future::try_join_all};
@@ -1174,6 +1174,39 @@ async fn a_transaction_that_was_bought_with_is_not_bought_with_after_a_restart()
     until(|| Ok(scene.left()?.contains(&("这笔成交已经上链".to_owned(), 1)))).await?;
     assert_eq!(scene.early()?, once);
     assert_eq!(scene.bought()?.made, 1);
+    Ok(())
+}
+
+/// The fill of a buy is in the ledger as one of an unknown market: the list of markets could
+/// not be read when it came. The list is back, and a node pushes the transaction, again with
+/// every connection that is made anew. No order is made for it. One that no block holds yet
+/// gets its one order.
+#[tokio::test]
+async fn what_settled_under_an_unknown_market_is_not_bought_with_after_a_reconnect() -> Result<()> {
+    let mut scene = scene_with(15_000, 2).await?;
+    scene.follows_by_share(true)?;
+    scene.knows(&scene.market.exchange, None)?;
+    let late = settlement(&scene.buys("50", "26"), 1, VENUES);
+    let new = settlement(&scene.buys("50", "26"), 2, VENUES);
+    let log: Log = serde_json::from_value(scene.log_of(&late))?;
+    scene.net.engine.unmapped(&scene.c, &log, now())?;
+    let push = |of: &Settlement| told(PUSHES, &of.pushed);
+    let landed = |times: u64| [("这笔成交已经上链".to_owned(), times)];
+    let node = scene.node(Pending::Whole, vec![(50, push(&late))]);
+    for times in 1..=2 {
+        let running = scene.watch(pace(60_000, 60_000));
+        until(|| Ok(scene.left()? == landed(times))).await?;
+        settle().await;
+        assert!(scene.early()?.is_empty(), "connection {times}");
+        running.abort();
+        until(|| Ok(node.gone() == times)).await?;
+    }
+    scene.node(Pending::Whole, vec![(400, push(&new)), (50, push(&new))]);
+    scene.watch(pace(60_000, 60_000));
+    until(|| Ok(scene.bought()?.made == 1)).await?;
+    settle().await;
+    assert_eq!(scene.early()?, [(new.tx.clone(), amount("5"))]);
+    assert_eq!(scene.left()?, landed(3));
     Ok(())
 }
 

@@ -1315,7 +1315,7 @@ pub fn last_ordered(c: &Connection) -> Result<i64> {
 /// Whether the ledger holds a fill of `tx`. A fill of a followed account is kept under one
 /// of these two, whether it came as it happened or with the confirmed record, and whether
 /// or not its market was one the bot knew.
-fn landed(c: &Connection, tx: &str) -> Result<bool> {
+pub(crate) fn landed(c: &Connection, tx: &str) -> Result<bool> {
     Ok(c.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM raw WHERE source IN ('chain','unmapped')
          AND id>?1||':' AND id<?1||';')",

@@ -3030,22 +3030,18 @@ impl Engine {
         {
             return Ok(Early::Left("这一场有卖出在排队"));
         }
-        // Its logs have come already, by the feed that decisions are made on: this push is
-        // late, and the buy is in the account's holding. Or an order was made for it before,
-        // maybe by a program that ran before this one, and nothing came of it since.
-        let id = seen.id();
-        let (settled, made): (bool, bool) = c
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM raw WHERE source='chain' AND id>?1||':' AND id<?1||';'),
-                     EXISTS(SELECT 1 FROM decisions WHERE id=?2)",
-            )?
-            .query_row(
-                params![format!("{}{}", crate::protocol::FILL_ID, seen.tx), &id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-        if settled {
+        // Its logs have come already, by the feed that decisions are made on or with the
+        // confirmed record, maybe while its market was not known: this push is late, and the
+        // buy is in the account's holding. What settles an early order is asked the same way.
+        if crate::ahead::landed(c, seen.tx)? {
             return Ok(Early::Left("这笔成交已经上链"));
         }
+        // Or an order was made for it before, maybe by a program that ran before this one,
+        // and nothing came of it since.
+        let id = seen.id();
+        let made: bool = c
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM decisions WHERE id=?)")?
+            .query_row([&id], |r| r.get(0))?;
         if made {
             return Ok(Early::Left("这笔推送已经下过单"));
         }

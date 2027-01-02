@@ -15,7 +15,7 @@ use predict_cluster::{
     net::chain::Head,
     net_pos::{self, NetTrackState},
     orders::{Intent, Portfolio},
-    protocol::{Book, Direction, Fill, Market, Protocol, Side, keccak},
+    protocol::{Book, Direction, FILLED, Fill, Log, Market, Protocol, Side, keccak, topic_address},
     replay::Simulation,
     review,
     risk::{self, Risk, SizingMode, StreakState},
@@ -690,11 +690,15 @@ fn every_rule_that_holds_a_buy_back_holds_one_that_no_block_holds_yet() -> Resul
     };
     assert_eq!(left(exit)?, "这一场有卖出在排队");
 
-    let landed = |d: &mut Desk, _: &Engine, s: &mut Seen| {
-        db::raw(&d.c, "chain", &format!("56:{}:3", s.tx), d.t, &json!({}))?;
-        Ok(())
-    };
-    assert_eq!(left(landed)?, "这笔成交已经上链");
+    // Its fill is in the ledger, under a market that the bot knew or under none: it may
+    // have come while the list of markets could not be read, and be known by now.
+    for source in ["chain", "unmapped"] {
+        let landed = |d: &mut Desk, _: &Engine, s: &mut Seen| {
+            db::raw(&d.c, source, &format!("56:{}:3", s.tx), d.t, &json!({}))?;
+            Ok(())
+        };
+        assert_eq!(left(landed)?, "这笔成交已经上链", "{source}");
+    }
 
     let both = |d: &mut Desk, _: &Engine, _: &mut Seen| {
         let held = json!({"up": "0", "down": "100"});
@@ -1372,5 +1376,63 @@ fn a_record_that_begins_right_before_the_order_cannot_say_it_never_settled() -> 
     db::put(&d.c, "first_snapshot", &(t - 6_000))?;
     assert!(!ahead::unsettled(&d.c, &d.cfg, t + ahead::LOST_MS + 1_000)?);
     assert_eq!(d.alerts(ahead::UNSETTLED)?.len(), 1);
+    Ok(())
+}
+
+/// The list of markets cannot be read for a while, so the log of a buy is kept as one of an
+/// unknown market. The list is back when another node pushes the transaction, late: no order
+/// is made for it, by this program or by one that starts anew on the same ledger. One of
+/// which no log has come is bought with, and once, however often it is pushed.
+#[test]
+fn a_buy_that_settled_while_its_market_was_not_known_is_not_bought_ahead() -> Result<()> {
+    let mut d = Desk::new()?;
+    let e = d.engine();
+    let word = |n: u128| format!("{n:064x}");
+    let token = d.m.tokens.iter().find(|(_, dir)| **dir == Direction::U);
+    let token = ethnum::U256::from_str_radix(token.expect("a token").0, 10)?;
+    let late = Seen::of(&d, 1);
+    let log = Log {
+        address: d.m.exchange.clone(),
+        transaction_hash: late.tx.clone(),
+        block_number: "0x3e8".into(),
+        log_index: "0x3".into(),
+        block_timestamp: Some(format!("0x{:x}", d.t / 1000)),
+        block_hash: None,
+        removed: false,
+        topics: vec![
+            FILLED.clone(),
+            late.orders[0].clone(),
+            topic_address(&late.wallet),
+            topic_address(&d.m.exchange),
+        ],
+        data: format!(
+            "0x{}{token:064x}{}{}{}",
+            word(0),
+            word(late.cash.0),
+            word(late.qty.0),
+            word(0)
+        ),
+    };
+    e.unmapped(&d.c, &log, d.t)?;
+    let kept: String =
+        d.c.query_row("SELECT source||':'||id FROM raw", [], |r| r.get(0))?;
+    assert_eq!(kept, format!("unmapped:56:{}:3", late.tx));
+    for e in [&e, &d.engine()] {
+        match d.early(e, &late)? {
+            Early::Left(why) => assert_eq!(why, "这笔成交已经上链"),
+            Early::Bought(decision) => panic!("an order was made: {}", decision.reason),
+        }
+    }
+    assert_eq!(d.orders()?, 0);
+
+    let new = Seen::of(&d, 2);
+    bought(d.early(&e, &new)?);
+    for e in [&e, &d.engine()] {
+        match d.early(e, &new)? {
+            Early::Left(why) => assert_eq!(why, UNPROVEN),
+            Early::Bought(decision) => panic!("a second order was made: {}", decision.reason),
+        }
+    }
+    assert_eq!(d.orders()?, 1);
     Ok(())
 }

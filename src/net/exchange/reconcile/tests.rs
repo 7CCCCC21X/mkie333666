@@ -88,6 +88,11 @@ struct Calls {
     behind: std::sync::atomic::AtomicU64,
     /// The node names the tip of the others although it is behind.
     boasts: AtomicBool,
+    /// How far below its tip the block stands that the node calls final. At 0 it does not
+    /// know the word and says so.
+    final_below: std::sync::atomic::AtomicU64,
+    /// How far below the tip the wallet is read: three blocks, unless a test says otherwise.
+    reads_below: std::sync::atomic::AtomicU64,
     /// What addresses hold as code, where it is not what the bot's own wallet holds.
     codes: Mutex<std::collections::BTreeMap<String, String>>,
     /// USDT that came into the bot's wallet: who sent it, the block, and how much.
@@ -192,6 +197,13 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
                 }
                 ok(data)
             },
+            "/" if b["method"]=="eth_getBlockByNumber" && b["params"][0]=="finalized"=>{
+                let below=calls.final_below.load(SeqCst);
+                if below==0 {
+                    return (200,json!({"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid argument 0"}}));
+                }
+                rpc(block(0x36-calls.behind.load(SeqCst)-below,now()+calls.clock.load(SeqCst)))
+            },
             "/" if b["method"]=="eth_getBlockByNumber"=>{
                 let n=hex_height(&scalar(&b["params"][0]).unwrap()).unwrap();
                 let behind=calls.behind.load(SeqCst);
@@ -223,7 +235,7 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
                     assert_eq!(b["params"][0]["to"],crate::net::exchange::signing::VALIDATOR);
                     return rpc(json!(topic_address(calls.owner.lock().unwrap().as_ref().unwrap())));
                 }
-                let at=0x33-behind;
+                let at=0x36-behind-match calls.reads_below.load(SeqCst){0=>3,below=>below};
                 assert_eq!(b["params"][1],format!("0x{at:x}"));
                 let (to,data)=(b["params"][0]["to"].as_str().unwrap(),b["params"][0]["data"].as_str().unwrap());
                 let answer=if to!=MULTICALL {
@@ -2881,6 +2893,79 @@ async fn an_order_does_not_wait_for_a_record_that_has_fallen_behind() -> Result<
         let read = db::get::<Evidence>(&c, &format!("proof:{h}"))?;
         let read = read.and_then(|e| e.checkpoint).map(|b| b.height);
         assert_eq!(read, (end == Status::Filled).then_some(51));
+    }
+    Ok(())
+}
+
+/// With the setting on, the result of an order counts and the wallet is read after it at the
+/// block two below the tip, once the node calls it final: a block sooner than the three that
+/// are configured. Without the setting, and with a node that does not say what is final,
+/// both stay where they were. The question for the final block is one request more, and it
+/// is asked only while something waits for the answer: a wallet that is read every few
+/// seconds for nothing in particular costs what it did.
+#[tokio::test]
+async fn a_final_block_brings_an_order_and_the_wallet_check_after_it_a_block_sooner() -> Result<()>
+{
+    let (tip, header, call) = ("eth_blockNumber", "eth_getBlockByNumber", "eth_call");
+    // What is asked with and without the question for the final block.
+    let costs = |asked: &[String], on: bool| {
+        let headers = asked.iter().filter(|m| *m == header).count();
+        (asked.len(), headers) == if on { (5, 3) } else { (4, 2) }
+    };
+    for (name, on, final_below, at) in [
+        ("off, the node says", false, 1, 51),
+        ("on, the node says", true, 1, 52),
+        ("on, the node does not say", true, 0, 51),
+    ] {
+        let start = || async {
+            let t = TestRun::init(false).await?;
+            let c = db::open(&t.path)?;
+            if on {
+                let mut r = crate::risk::Risk::load(&c, &t.net.cfg)?;
+                r.final_sooner = true;
+                db::put(&c, "risk", &r)?;
+            }
+            t.calls.final_below.store(final_below, SeqCst);
+            Ok::<_, anyhow::Error>((t, c))
+        };
+        let (t, c) = start().await?;
+        let read_at = || {
+            let read = db::get::<Value>(&c, "funds:77")?.context("no state")?;
+            read["height"].as_u64().context("no height")
+        };
+        // Nothing waits for the wallet.
+        t.asked();
+        t.x.snapshot(&t.net, vec![market()?]).await?;
+        assert_eq!(read_at()?, 51, "{name}");
+        assert_eq!(t.asked(), [tip, header, call, header], "{name}");
+        // Now something does, as after an order.
+        db::put(&c, "funds_ready", &false)?;
+        t.calls.reads_below.store(54 - at, SeqCst);
+        t.x.snapshot(&t.net, vec![market()?]).await?;
+        assert_eq!(read_at()?, at, "{name}");
+        assert!(db::flag(&c, "funds_ready")?, "{name}");
+        assert!(costs(&t.asked(), on), "{name}");
+        // An order that fills in the block two below the tip. Nobody has asked this node
+        // what is final, and the wallet has been read since the order went out: the order
+        // waits for its result all the same.
+        let (t, _) = start().await?;
+        let (c, h) = t.sent().await?;
+        db::put(&c, "funds_ready", &true)?;
+        t.calls.fill_block.store(52, SeqCst);
+        t.check_once(&h).await?;
+        let end = if at == 52 {
+            Status::Filled
+        } else {
+            Status::Pending
+        };
+        assert_eq!(status(&c, &h)?, end, "{name}");
+        // How far the order has been read, with or without a fill.
+        let proof = db::get::<Evidence>(&c, &format!("proof:{h}"))?;
+        let proof = proof.and_then(|e| e.checkpoint).map(|b| b.height);
+        assert_eq!(proof, Some(at), "{name}");
+        assert_eq!(db::get::<u64>(&c, "proof_height:77")?, Some(at), "{name}");
+        assert!(!db::flag(&c, "pause")?, "{name}");
+        assert!(costs(&t.asked(), on), "{name}");
     }
     Ok(())
 }

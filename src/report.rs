@@ -645,6 +645,7 @@ fn limits(c: &Connection, cfg: &Config) -> Result<Value> {
         );
         map.insert("follow_maker_buys".into(), json!(risk.follow_maker_buys));
         map.insert("ioc_buys".into(), json!(risk.ioc_buys));
+        map.insert("final_sooner".into(), json!(risk.final_sooner));
         map.insert("total_loss".into(), json!(total_loss(c, &risk)?));
     }
     Ok(obj)

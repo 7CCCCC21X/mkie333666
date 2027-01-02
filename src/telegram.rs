@@ -235,7 +235,7 @@ const ONLY_CONFIRM_TAG: &str = "confirm_only";
 /// A confirmation counts only this soon after the tap that asked for it.
 const CONFIRM_MS: i64 = 60_000;
 /// The list behind Telegram's menu button. Picking one sends it at once, like typing it.
-const MENU: [(&str, &str); 52] = [
+const MENU: [(&str, &str); 53] = [
     ("status", "查看数据源、暂停状态和持仓"),
     (
         "check",
@@ -351,6 +351,10 @@ const MENU: [(&str, &str); 52] = [
         "买单部分成交开关：/ioc on|off（实盘买单能成交多少算多少，其余取消，默认关闭）",
     ),
     (
+        "final",
+        "确认加快开关：/final on|off（自己订单和钱包核对按链上最终确认算，通常早 1 个区块，默认关闭）",
+    ),
+    (
         "instant",
         "即时跟单开关：/instant on|off（开启后一有主动买入就自动跟）",
     ),
@@ -423,7 +427,7 @@ const MENU_TEXT: &str = "按钮在输入框下方：
 • 设全局跟单比例/固定金额：发 /ratio 5% 50 net（按目标实时净持仓 5%，上限 50 U）、/ratio 10% 50 或 /fixed 20。
 • 设单钱包独立比例：发 /wratio 地址或名称 10%（修改独立比例）、/wratio 地址或名称 default（仅恢复全局比例，保留其余风控）、/wratio 地址或名称（查看详情）或 /wratios（列表）。
 • 改追价：发 /chase 0.05，最多比对方均价贵 0.05（单发 /chase 看现在的），/chasepct off 关掉相对追价上限。
-• 快捷开关菜单：点“跟单开关”或发 /switches，或直接发 /catchup on 30、/catchup_price on|off、/autosync on|off、/maker on|off、/ioc on|off、/instant on|off、/tickfix on|off、/shrink on 40%、/wait 250、/add 2 或 /requote on|off。";
+• 快捷开关菜单：点“跟单开关”或发 /switches，或直接发 /catchup on 30、/catchup_price on|off、/autosync on|off、/maker on|off、/ioc on|off、/final on|off、/instant on|off、/tickfix on|off、/shrink on 40%、/wait 250、/add 2 或 /requote on|off。";
 
 /// The two risk-reducing actions a chat can take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -669,6 +673,9 @@ enum Ask {
     Maker(String),
     /// `/ioc [on|off]`: whether a live buy goes out as IOC and may fill in part.
     Ioc(String),
+    /// `/final [on|off]`: whether a block that the chain has made final counts sooner for
+    /// the bot's own orders and wallet.
+    Final(String),
     /// `/switches` or `跟单开关`: show switch status panel and open switch submenu keyboard.
     Switches,
     /// `返回主菜单`: return from submenu keyboard back to main persistent keyboard.
@@ -895,6 +902,9 @@ fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
         }
         if name == "/ioc" {
             return Some(Ask::Ioc(addresses(text).trim().to_owned()));
+        }
+        if name == "/final" {
+            return Some(Ask::Final(addresses(text).trim().to_owned()));
         }
         if name == "/gaps" {
             return Some(Ask::Gaps(addresses(text).trim().to_owned()));
@@ -1158,6 +1168,9 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
         if risk.ioc_buys {
             parts.push("买单可部分成交（IOC）".into());
         }
+        if risk.final_sooner {
+            parts.push("确认加快开（按链上最终确认）".into());
+        }
         if risk.small_fill_accumulate {
             parts.push("小额合并开".into());
         }
@@ -1221,6 +1234,7 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
 • /autosync on|off — 前笔买单确认完成后是否自动补齐在途期间差额\n\
 • /maker on|off — 是否跟随目标被动挂单（maker）买入\n\
 • /ioc on|off — 实盘买单是否用 IOC：能成交多少算多少，其余取消（默认关，整单成交或整单取消）\n\
+• /final on|off — 自己订单的结果和执行钱包核对是否按链上最终确认算：通常早 1 个区块（默认关，按固定的确认区块数）\n\
 • /fixed 20 — 切回每单固定 20 U（也可 /fixed 20 50 同时设单笔上限）\n\
 • /cap 10% — 单笔不超过可用余额 10%（/cap off 关闭）\n\
 • /tickfix on — 开启单笔精确 1-wei 跳档还原（默认关闭，仅还原可证明的取整截断）\n\
@@ -1280,6 +1294,14 @@ fn switches_page(c: &Connection, cfg: &Config, private: bool) -> Result<String> 
     } else {
         "⚪ 已关闭（默认，FOK：整单成交或整单取消）"
     };
+    let final_state = if risk.final_sooner {
+        format!(
+            "🟢 已开启（按链上最终确认，至少低于最新区块 {} 个）",
+            risk::FINAL_DEPTH
+        )
+    } else {
+        format!("⚪ 已关闭（默认，固定等 {} 个确认区块）", cfg.blocks)
+    };
     let indep_state = match risk.copy_mode {
         risk::CopyMode::Independent => "🟢 已开启（多地址独立分仓，互不占位）".to_owned(),
         risk::CopyMode::SingleLeader => "⚪ 已关闭（当前：单地址先到先跟）".to_owned(),
@@ -1307,6 +1329,8 @@ fn switches_page(c: &Connection, cfg: &Config, private: bool) -> Result<String> 
    开启后同一场内多个跟单钱包各自独立开仓、加仓与跟卖，不再互相抢占名额\n\n\
 6. 买单部分成交（/ioc）：{ioc_state}\n\
    只影响实盘买单。开启后盘口被别人抢先吃掉一部分时，买到剩下的那部分，不再整单作废；没有按钮，发 /ioc on 或 /ioc off 切换\n\n\
+7. 确认加快（/final）：{final_state}\n\
+   只影响实盘。开启后自己订单的结果和执行钱包的核对按节点报告的“已最终确认”区块算，通常早 1 个区块，下一笔买单能早一点发出；没有按钮，发 /final on 或 /final off 切换\n\n\
 {footer}"
     ))
 }
@@ -2898,6 +2922,63 @@ fn preview_ioc(
         "实盘买单改用 IOC（可部分成交）"
     } else {
         "实盘买单改回 FOK（整单成交或取消）"
+    };
+    preview_risk_change(c, cfg, title, next, Some(note), code)
+}
+/// `/final [on|off]`: whether a block that the chain has made final counts sooner for the
+/// bot's own orders and wallet, with what changes written out before the button saves it.
+fn preview_final(
+    c: &Connection,
+    cfg: &Config,
+    arg: &str,
+    code: i64,
+) -> Result<(String, Option<(Risk, Risk)>)> {
+    let current = Risk::load(c, cfg)?;
+    let target = match arg.trim().to_ascii_lowercase().as_str() {
+        "" => !current.final_sooner,
+        "on" | "1" | "true" | "open" | "开" | "开启" => true,
+        "off" | "0" | "false" | "close" | "关" | "关闭" => false,
+        other => {
+            return Ok((
+                format!(
+                    "无法识别：{other}\n用法：/final on（自己订单和钱包核对按链上最终确认算）或 /final off（按固定的确认区块数），直接发 /final 可一键切换。"
+                ),
+                None,
+            ));
+        }
+    };
+    let (blocks, least) = (cfg.blocks, risk::FINAL_DEPTH);
+    if target == current.final_sooner {
+        let msg = if current.final_sooner {
+            "自己订单和执行钱包的核对已经按链上最终确认算。要改回固定的确认区块数，请发 /final off。"
+        } else {
+            "自己订单和执行钱包的核对已经按固定的确认区块数算（默认）。要改成按链上最终确认算，请发 /final on。"
+        };
+        return Ok((msg.into(), None));
+    }
+    if target && blocks <= least {
+        let msg = format!(
+            "现在的确认区块数已经是 {blocks} 个，按链上最终确认也不会更早（最少也要低于最新区块 {least} 个），不用打开。"
+        );
+        return Ok((msg, None));
+    }
+    let mut next = current.clone();
+    next.final_sooner = target;
+    let note = if target {
+        format!(
+            "开启后：自己订单的结果和执行钱包的核对，改按节点报告的“已最终确认”区块算，并且至少低于最新区块 {least} 个；现在是固定等 {blocks} 个区块。通常早 1 个区块知道上一笔买单的结果，下一笔买单也就能早这么多发出。\n\
+不变的：跟单对象的成交记录、余额与资金监控、启动前检查仍按固定的 {blocks} 个确认区块。节点不报告最终确认、报告的区块不够新，或者节点正在限流时，照旧按 {blocks} 个区块算。\n\
+要知道的：只在订单刚发出、或成交后等钱包核对的时候，每次核对多问节点 1 次，平时不多问，节点限流期间也不问。最坏的情况是节点把还没有最终确认的区块报成已最终确认，这时相当于只等 {least} 个区块，也就是实盘本来允许的最低确认数。模拟盘不受影响。"
+        )
+    } else {
+        format!(
+            "关闭后：自己订单的结果和执行钱包的核对恢复按固定的 {blocks} 个确认区块算，不再多问节点；已经确认的结果不受影响。"
+        )
+    };
+    let title = if target {
+        "开启确认加快（按链上最终确认）"
+    } else {
+        "关闭确认加快（按固定确认区块数）"
     };
     preview_risk_change(c, cfg, title, next, Some(note), code)
 }
@@ -4541,6 +4622,7 @@ impl Bot {
                 | Ask::AutoSync(_)
                 | Ask::Maker(_)
                 | Ask::Ioc(_)
+                | Ask::Final(_)
                 | Ask::ApplyRisk(_)
                     if !private =>
                 {
@@ -4563,6 +4645,7 @@ impl Bot {
                 | Ask::AutoSync(_)
                 | Ask::Maker(_)
                 | Ask::Ioc(_)
+                | Ask::Final(_)
                 | Ask::ApplyRisk(_)
                     if self.settings.is_none() =>
                 {
@@ -4584,7 +4667,8 @@ impl Bot {
                 | Ask::CatchupPrice(_)
                 | Ask::AutoSync(_)
                 | Ask::Maker(_)
-                | Ask::Ioc(_) => {
+                | Ask::Ioc(_)
+                | Ask::Final(_) => {
                     let (cfg, _) = self.settings.as_deref().context("缺少设置")?;
                     let (reply, plan) = match &asked {
                         Ask::Ratio(arg) => preview_ratio(c, cfg, arg, message)?,
@@ -4604,6 +4688,7 @@ impl Bot {
                         Ask::AutoSync(arg) => preview_autosync(c, cfg, arg, message)?,
                         Ask::Maker(arg) => preview_maker(c, cfg, arg, message)?,
                         Ask::Ioc(arg) => preview_ioc(c, cfg, arg, message)?,
+                        Ask::Final(arg) => preview_final(c, cfg, arg, message)?,
                         _ => unreachable!(),
                     };
                     if let Some((base, next)) = plan {
@@ -5792,6 +5877,7 @@ mod tests {
                     "autosync",
                     "maker",
                     "ioc",
+                    "final",
                     "instant",
                     "mode",
                     "tickfix",
@@ -8983,6 +9069,103 @@ mod tests {
         assert_eq!(keys, ["确认修改风控 #9", "取消"]);
         dm(&bot, &mut c, 10, 7, "确认修改风控 #9")?.unwrap();
         assert!(!Risk::load(&c, &cfg)?.ioc_buys);
+        Ok(())
+    }
+
+    /// `/final on` writes out what changes, what stays and what the worst case is before
+    /// anything is saved, and only the button saves it. A group chat changes nothing. Where
+    /// the configured depth is the least there is already, there is nothing to turn on.
+    #[test]
+    fn a_final_block_counts_sooner_only_after_a_confirmation_in_a_private_chat() -> Result<()> {
+        let mut c = db::memory()?;
+        let cfg = Config::load("config.json")?;
+        assert_eq!(cfg.blocks, 3);
+        let w = Watchlist::load("watchlist.json")?;
+        risk::adopt(&c, &cfg, now())?;
+        let mut bot = test_bot()?.with_settings(cfg.clone(), w.clone());
+        bot.chats = vec![42, 7];
+        bot.users = vec![7];
+        bot.install(&c)?;
+        assert!(!Risk::load(&c, &cfg)?.final_sooner, "off unless asked for");
+        let (refused, _) = tap(&bot, &mut c, 1, 7, "/final on")?.unwrap();
+        assert!(refused.contains("私信"), "{refused}");
+        assert!(!Risk::load(&c, &cfg)?.final_sooner);
+        // Nothing to change, and no button for it. Nor for a word it does not know.
+        let (same, keys) = dm(&bot, &mut c, 2, 7, "/final off")?.unwrap();
+        assert!(same.contains("已经按固定的确认区块数算"), "{same}");
+        assert!(!keys.iter().any(|b| b.contains("确认修改")), "{keys:?}");
+        let (unknown, keys) = dm(&bot, &mut c, 3, 7, "/final maybe")?.unwrap();
+        assert!(unknown.contains("无法识别：maybe"), "{unknown}");
+        assert!(!keys.iter().any(|b| b.contains("确认修改")), "{keys:?}");
+        let (panel, _) = dm(&bot, &mut c, 4, 7, "/switches")?.unwrap();
+        assert!(
+            panel.contains("确认加快（/final）：⚪ 已关闭（默认，固定等 3 个确认区块）"),
+            "{panel}"
+        );
+        let (preview, keys) = dm(&bot, &mut c, 5, 7, "/final on")?.unwrap();
+        for part in [
+            "开启确认加快（按链上最终确认）前的核对：",
+            "自己订单和执行钱包的确认方式：按固定的确认区块数 → 按链上最终确认（至少低于最新区块 2 个）",
+            "并且至少低于最新区块 2 个；现在是固定等 3 个区块",
+            "通常早 1 个区块",
+            "跟单对象的成交记录、余额与资金监控、启动前检查仍按固定的 3 个确认区块",
+            "节点正在限流时，照旧按 3 个区块算",
+            "只在订单刚发出、或成交后等钱包核对的时候，每次核对多问节点 1 次，平时不多问",
+            "相当于只等 2 个区块，也就是实盘本来允许的最低确认数",
+            "模拟盘不受影响",
+        ] {
+            assert!(preview.contains(part), "{part}: {preview}");
+        }
+        assert_eq!(keys, ["确认修改风控 #5", "取消"]);
+        assert!(
+            !Risk::load(&c, &cfg)?.final_sooner,
+            "nothing is saved before the button"
+        );
+        dm(&bot, &mut c, 6, 7, "确认修改风控 #5")?.unwrap();
+        assert!(Risk::load(&c, &cfg)?.final_sooner);
+        assert!(Risk::final_counts_sooner(&c)?);
+        let (panel, _) = dm(&bot, &mut c, 7, 7, "/switches")?.unwrap();
+        assert!(
+            panel
+                .contains("确认加快（/final）：🟢 已开启（按链上最终确认，至少低于最新区块 2 个）"),
+            "{panel}"
+        );
+        let (settings, _) = dm(&bot, &mut c, 8, 7, "/settings")?.unwrap();
+        assert!(
+            settings.contains("确认加快开（按链上最终确认）"),
+            "{settings}"
+        );
+        let (same, keys) = dm(&bot, &mut c, 9, 7, "/final on")?.unwrap();
+        assert!(same.contains("已经按链上最终确认算"), "{same}");
+        assert!(!keys.iter().any(|b| b.contains("确认修改")), "{keys:?}");
+        // Alone it turns to the other way, here back to the default.
+        let (back, keys) = dm(&bot, &mut c, 10, 7, "/final")?.unwrap();
+        assert!(
+            back.contains(
+                "自己订单和执行钱包的确认方式：按链上最终确认（至少低于最新区块 2 个） → 按固定的确认区块数"
+            ) && back.contains("恢复按固定的 3 个确认区块算，不再多问节点"),
+            "{back}"
+        );
+        assert_eq!(keys, ["确认修改风控 #10", "取消"]);
+        dm(&bot, &mut c, 11, 7, "确认修改风控 #10")?.unwrap();
+        assert!(!Risk::load(&c, &cfg)?.final_sooner);
+        assert!(!Risk::final_counts_sooner(&c)?);
+        // Two blocks are the least a block may stand below the tip either way.
+        let mut least = cfg.clone();
+        least.blocks = 2;
+        let mut c = db::memory()?;
+        risk::adopt(&c, &least, now())?;
+        let mut bot = test_bot()?.with_settings(least.clone(), w);
+        bot.chats = vec![7];
+        bot.users = vec![7];
+        bot.install(&c)?;
+        let (no_use, keys) = dm(&bot, &mut c, 1, 7, "/final on")?.unwrap();
+        assert!(
+            no_use.contains("现在的确认区块数已经是 2 个") && no_use.contains("不用打开"),
+            "{no_use}"
+        );
+        assert!(!keys.iter().any(|b| b.contains("确认修改")), "{keys:?}");
+        assert!(!Risk::load(&c, &least)?.final_sooner);
         Ok(())
     }
 

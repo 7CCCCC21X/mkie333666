@@ -1402,6 +1402,7 @@
       execParts.push('仅跟主动买入');
     }
     if (L.ioc_buys) execParts.push('实盘买单可部分成交（IOC）');
+    if (L.final_sooner) execParts.push('确认加快开（按链上最终确认）');
     let preRoundText;
     if (L.allow_pre_round === false) {
       preRoundText = '禁止盘前开仓（仅正式开盘后买入，不影响跟卖）';
@@ -1799,6 +1800,8 @@
     // The form has no input for the order type of a live buy: Telegram's /ioc sets it, and a
     // save here keeps it as it is.
     if (editBase && editBase.iocBuys) out.iocBuys = true;
+    // Nor one for how the bot's own orders and wallet count as confirmed: /final sets that.
+    if (editBase && editBase.finalSooner) out.finalSooner = true;
     const readPctZeroOpt = (id, label, key) => {
       const inp = $(id);
       const p = parseOptPctInput(inp.value, label, 0, 100);

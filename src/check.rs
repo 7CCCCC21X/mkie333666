@@ -713,6 +713,9 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
     if risk.ioc_buys {
         s.push_str("，实盘买单 IOC（可部分成交）");
     }
+    if risk.final_sooner {
+        s.push_str("，确认加快开（按链上最终确认）");
+    }
     match risk.add_limit(None) {
         AddLimit::Disabled => {}
         AddLimit::Max(n) => write!(s, "，同地址最多加仓 {n} 次")?,
@@ -1939,6 +1942,14 @@ pub fn risk_page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<
             "实盘买单的订单类型：IOC（能成交多少算多少，其余取消；发 /ioc off 改回整单成交或取消）"
         )?;
     }
+    if risk.final_sooner {
+        writeln!(
+            s,
+            "自己订单和执行钱包的确认：按链上最终确认（至少低于最新区块 {} 个；发 /final off 改回固定的 {} 个确认区块）",
+            crate::risk::FINAL_DEPTH,
+            cfg.blocks
+        )?;
+    }
     let cooling: Vec<String> = streaks
         .wallet_cooldown
         .iter()
@@ -2592,6 +2603,34 @@ mod tests {
             ),
             "{risks}"
         );
+        Ok(())
+    }
+
+    /// How the bot's own orders and wallet count as confirmed is named where it is not the
+    /// usual way, and only there.
+    #[test]
+    fn the_pages_say_when_a_final_block_counts_sooner() -> Result<()> {
+        let (mut c, cfg, w) = ledger(true)?;
+        healthy(&c)?;
+        db::write(&mut c, |c| crate::risk::adopt(c, &cfg, T))?;
+        let (check, risks) = (text(&c, &cfg, &w, T)?, risk_page(&c, &cfg, &w, T)?);
+        assert!(!check.contains("最终确认"), "{check}");
+        assert!(!risks.contains("最终确认"), "{risks}");
+        db::write(&mut c, |c| {
+            let base = Risk::load(c, &cfg)?;
+            let new = Risk {
+                final_sooner: true,
+                ..base.clone()
+            };
+            crate::risk::change(c, &cfg, &base, &new, T)
+        })?;
+        let (check, risks) = (text(&c, &cfg, &w, T)?, risk_page(&c, &cfg, &w, T)?);
+        assert!(check.contains("，确认加快开（按链上最终确认）"), "{check}");
+        let line = format!(
+            "\n自己订单和执行钱包的确认：按链上最终确认（至少低于最新区块 2 个；发 /final off 改回固定的 {} 个确认区块）\n",
+            cfg.blocks
+        );
+        assert!(risks.contains(&line), "{risks}");
         Ok(())
     }
 

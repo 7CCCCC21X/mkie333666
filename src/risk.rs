@@ -81,6 +81,12 @@ const MIN_ALLOWED_FILL_RATIO: Amount = Amount(10 * ONE.0 / 100);
 pub const MOST_ADDS: u32 = 10;
 /// Maximum permitted minimum add-on interval in milliseconds (5 minutes).
 const MOST_ADD_INTERVAL_MS: u32 = 300_000;
+/// How far below the tip a block that the chain has made final has to stand at least before
+/// it counts as confirmed for the bot's own orders and wallet, where that is asked for (see
+/// `Risk::final_sooner`). By the chain's rules a block becomes final two blocks after it at
+/// the soonest, so a node that names a shallower one is taken at its word no further than
+/// this. It is also the least depth a live process may be given at all.
+pub const FINAL_DEPTH: u64 = 2;
 /// The alert kind of every change.
 pub const CHANGED: &str = "风控已修改";
 
@@ -371,6 +377,12 @@ pub struct Risk {
     /// decided on and are the same either way.
     #[serde(default, skip_serializing_if = "is_false")]
     pub ioc_buys: bool,
+    /// Opt-in: for the bot's own wallet and orders, a block that the chain has made final
+    /// counts as confirmed once it is two below the newest, and not only after the
+    /// configured number of blocks (default: false). The record of the watched wallets
+    /// keeps the configured depth either way.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub final_sooner: bool,
 }
 
 /// Optional per-wallet independent risk overrides. Unset fields inherit global limits.
@@ -1113,6 +1125,7 @@ impl Risk {
             auto_sync_in_flight: true,
             follow_maker_buys: false,
             ioc_buys: false,
+            final_sooner: false,
         }
     }
     pub fn apply(&self, cfg: &mut Config) {
@@ -1335,6 +1348,11 @@ impl Risk {
     /// The limits in force: those in the ledger, else the configured ones.
     pub fn load(c: &Connection, cfg: &Config) -> Result<Self> {
         Ok(db::get(c, IN_FORCE)?.unwrap_or_else(|| Self::of(cfg)))
+    }
+    /// Whether `final_sooner` is turned on. Without limits in the ledger it is not: the
+    /// configured ones never turn it on.
+    pub fn final_counts_sooner(c: &Connection) -> Result<bool> {
+        Ok(db::get::<Self>(c, IN_FORCE)?.is_some_and(|risk| risk.final_sooner))
     }
     /// `cfg` with the limits in force, for the pages that show them.
     pub fn config(c: &Connection, cfg: &Config) -> Result<Config> {
@@ -1857,6 +1875,7 @@ impl Risk {
             || (!self.auto_sync_in_flight && new.auto_sync_in_flight)
             || (!self.follow_maker_buys && new.follow_maker_buys)
             || (!self.ioc_buys && new.ioc_buys)
+            || (!self.final_sooner && new.final_sooner)
             || eff_catchup_age(new) > eff_catchup_age(self)
             || weaker_cap(self.catchup_max_order, new.catchup_max_order)
             || (!self.net_continuous_add && new.net_continuous_add)
@@ -2371,6 +2390,20 @@ impl Risk {
                 named(new.ioc_buys)
             ));
         }
+        if self.final_sooner != new.final_sooner {
+            let named = |on: bool| {
+                if on {
+                    format!("按链上最终确认（至少低于最新区块 {FINAL_DEPTH} 个）")
+                } else {
+                    "按固定的确认区块数".to_owned()
+                }
+            };
+            lines.push(format!(
+                "自己订单和执行钱包的确认方式：{} → {}",
+                named(self.final_sooner),
+                named(new.final_sooner)
+            ));
+        }
         if self.catchup_max_order != new.catchup_max_order {
             let fmt_co = |v: Amount| {
                 if v == ZERO {
@@ -2570,6 +2603,7 @@ pub fn next_start(c: &Connection, cfg: &Config) -> Result<Risk> {
             auto_sync_in_flight: current.auto_sync_in_flight,
             follow_maker_buys: current.follow_maker_buys,
             ioc_buys: current.ioc_buys,
+            final_sooner: current.final_sooner,
             // Preserve unchanged strategy overrides when only money limits changed.
             trigger: current.trigger,
             window_ms: current.window_ms,

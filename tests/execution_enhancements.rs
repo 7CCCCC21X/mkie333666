@@ -1693,6 +1693,52 @@ fn turning_ioc_buys_on_is_a_change_to_look_at_twice() -> Result<()> {
     Ok(())
 }
 
+/// Letting a final block count sooner takes a confirmation the bot waited for before, so
+/// turning it on is a change to be looked at twice. Turning it off is not. Without limits in
+/// the ledger it is off.
+#[test]
+fn letting_a_final_block_count_sooner_is_a_change_to_look_at_twice() -> Result<()> {
+    let cfg = Config::load("config.json")?;
+    let off = Risk::of(&cfg);
+    assert!(!off.final_sooner);
+    let mut on = off.clone();
+    on.final_sooner = true;
+    let (fixed, by_final) = (
+        "按固定的确认区块数",
+        "按链上最终确认（至少低于最新区块 2 个）",
+    );
+    for live in [false, true] {
+        assert!(off.raises_with(&on, &cfg, live));
+        assert!(!on.raises_with(&off, &cfg, live));
+        assert!(!off.same_for(&on, &cfg, live));
+        assert_eq!(
+            off.changes_with(&on, &cfg, live),
+            [format!(
+                "自己订单和执行钱包的确认方式：{fixed} → {by_final}"
+            )]
+        );
+        assert_eq!(
+            on.changes_with(&off, &cfg, live),
+            [format!(
+                "自己订单和执行钱包的确认方式：{by_final} → {fixed}"
+            )]
+        );
+    }
+    // Stored only when it is on: an older version still reads a ledger where it never was.
+    assert!(!serde_json::to_string(&off)?.contains("finalSooner"));
+    assert!(serde_json::to_string(&on)?.contains("\"finalSooner\":true"));
+    let mut c = db::memory()?;
+    assert!(!Risk::final_counts_sooner(&c)?);
+    db::write(&mut c, |tx| risk::adopt(tx, &cfg, 1_797_770_000_000))?;
+    assert!(!Risk::final_counts_sooner(&c)?);
+    let base = Risk::load(&c, &cfg)?;
+    db::write(&mut c, |tx| {
+        risk::change(tx, &cfg, &base, &on, 1_797_770_001_000)
+    })?;
+    assert!(Risk::final_counts_sooner(&c)?);
+    Ok(())
+}
+
 /// 8. Risk restart preservation (`risk::next_start`) keeps console execution helpers across file edits.
 #[test]
 fn risk_restart_preserves_new_console_execution_helpers() -> Result<()> {
@@ -1709,6 +1755,7 @@ fn risk_restart_preserves_new_console_execution_helpers() -> Result<()> {
     edited.min_fill_ratio = a("0.9");
     edited.limit_wait_ms = 250;
     edited.ioc_buys = true;
+    edited.final_sooner = true;
     db::write(&mut c, |tx| {
         risk::change(tx, &cfg, &base, &edited, t + 1_000)
     })?;
@@ -1719,8 +1766,8 @@ fn risk_restart_preserves_new_console_execution_helpers() -> Result<()> {
     let adopted = risk::next_start(&c, &cfg2)?;
     assert_eq!(adopted.max_order, a("25"));
     assert!(
-        adopted.ioc_buys,
-        "set in the chat, the file has no place for it"
+        adopted.ioc_buys && adopted.final_sooner,
+        "set in the chat, the file has no place for them"
     );
     assert_eq!(adopted.sizing_mode, SizingMode::Balance);
     assert_eq!(adopted.max_balance_pct, a("0.1"));

@@ -1533,7 +1533,8 @@ impl Exchange {
             return Ok((head.clone(), false));
         }
         let oldest = t - net.cfg.reconcile_ms.min(10_000);
-        let (_, own, _) = confirmed(&net.http, net.cfg.blocks, oldest).await?;
+        let depth = self.depth(net, true).await?;
+        let (_, own, _) = confirmed(&net.http, depth, oldest).await?;
         Ok(if own.height > head.height {
             (own, true)
         } else {

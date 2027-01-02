@@ -676,6 +676,13 @@ impl ReadClients {
             .await?
             .context("RPC eth_getBlockByNumber 返回空或不匹配的结果")
     }
+    /// The newest block that the node asked first calls final: one that the validators have
+    /// agreed never to replace. `None` when it does not say: see `spare`.
+    #[cfg(feature = "exchange")]
+    pub(super) async fn finalized(&self) -> Option<Head> {
+        let said = self.spare("eth_getBlockByNumber", json!(["finalized", false]));
+        parse_header(&said.await?).ok().map(|(head, _)| head)
+    }
     /// Whether the chain still has this block. When the node in use names another one at its
     /// height, every node is asked. One that has the block is asked first from then on: the
     /// nodes disagree for a while, and the record goes on with one that shares it.

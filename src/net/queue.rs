@@ -132,6 +132,13 @@ impl Queue {
     pub(super) fn gap(&self) -> Duration {
         self.pace.lock().unwrap().gap
     }
+    /// Whether the requests that can wait are held apart now, as they are for a while after
+    /// the nodes have limited them.
+    #[cfg(feature = "exchange")]
+    pub(super) fn held(&self) -> bool {
+        let pace = self.pace.lock().unwrap_or_else(PoisonError::into_inner);
+        !pace.gap.is_zero()
+    }
     /// Waits until a request may go.
     pub(super) async fn turn(&self, place: Place) {
         let first = place == Place::First;

@@ -82,6 +82,9 @@ pub struct ReadClients {
     /// first from then on.
     rpc: Arc<[Node]>,
     rpc_in_use: Arc<AtomicUsize>,
+    /// The highest block that a node has called final: see `made_final`.
+    #[cfg(feature = "exchange")]
+    made_final: Arc<AtomicU64>,
     /// Where this client's requests to the nodes wait when those are asked too often. They go
     /// at once when it has no place there.
     queue: Arc<Queue>,
@@ -304,6 +307,8 @@ impl ReadClients {
                 })
                 .collect(),
             rpc_in_use: Arc::default(),
+            #[cfg(feature = "exchange")]
+            made_final: Arc::default(),
             queue: Arc::default(),
             place: None,
             api: "https://api.predict.fun/v1/".parse()?,
@@ -544,6 +549,37 @@ impl ReadClients {
             self.queue.refused(self.pauses());
         }
         Err(failure.unwrap_or(e))
+    }
+    /// What the node that is asked first says to a question that not every node answers,
+    /// and no other node: none is asked in its place and none takes its place, since a node
+    /// that does not answer this is no worse a node. The caller can do without the answer,
+    /// so nothing is asked while the nodes limit how often they are asked. `None` without
+    /// an answer, whatever the reason.
+    #[cfg(feature = "exchange")]
+    pub(crate) async fn spare(&self, method: &str, params: Value) -> Option<Value> {
+        if method != "eth_getBlockByNumber" || self.queue.held() {
+            return None;
+        }
+        let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+        let first = self.leader();
+        let told = self.limits_told();
+        let answer = self.answer(first, first, method, &body).await;
+        if self.limits_told() != told {
+            self.queue.refused(self.pauses());
+        }
+        match answer {
+            Ok(Answer::Data(said)) => Some(said),
+            _ => None,
+        }
+    }
+    /// The highest block that a node has called final so far, or `heard` if that one is
+    /// higher. What the chain has made final stays final, so a block that a node named
+    /// before still counts when none says anything this time.
+    #[cfg(feature = "exchange")]
+    pub(crate) fn made_final(&self, heard: Option<u64>) -> u64 {
+        let heard = heard.unwrap_or(0);
+        let before = self.made_final.fetch_max(heard, Ordering::Relaxed);
+        before.max(heard)
     }
     /// Like `rpc_opt` for the header of a block a WebSocket log has just announced, but
     /// every node is asked at once and the first answer with the header wins. The

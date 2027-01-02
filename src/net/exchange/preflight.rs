@@ -68,7 +68,7 @@ async fn inspect(
     http.check_chain().await?;
     // The confirmed height the resident process reads balances at, found as it finds it.
     let (began, limit) = (now(), cfg.reconcile_ms.min(10000));
-    let (h, head, seen) = confirmed(http, cfg.blocks, began - limit).await?;
+    let (h, head, seen) = confirmed(http, Depth::of(cfg.blocks), began - limit).await?;
     let lag = began - head.time;
     if lag > limit {
         problems.push(format!("BSC 节点落后约 {} 秒，请换节点", lag / 1000));
@@ -313,6 +313,50 @@ fn paid_in(logs: Vec<crate::protocol::Log>, account: &str) -> Vec<(String, Amoun
 /// What a wallet check says of a block made later than this machine's clock shows.
 const AHEAD_OF_CLOCK: &str = "区块时间比服务器时钟还晚，请检查服务器时间";
 
+pub(super) use crate::risk::FINAL_DEPTH;
+/// How far below the tip a block has to stand before the wallet is read at it and the
+/// result of an order counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Depth {
+    /// This many blocks below the tip a block counts, whatever else is known of it.
+    pub blocks: u64,
+    /// Whether a block counts sooner once the chain has made it final: then `FINAL_DEPTH`
+    /// below the tip is enough.
+    pub sooner: bool,
+    /// Whether the node is asked now which block is final. That is one request more, so it
+    /// is asked only where the answer is waited for. Without it, what a node said before
+    /// still counts.
+    pub ask: bool,
+}
+impl Depth {
+    /// By depth alone.
+    pub(super) fn of(blocks: u64) -> Self {
+        Self {
+            blocks,
+            sooner: false,
+            ask: false,
+        }
+    }
+}
+/// The block that counts before `plain`, the one `depth.blocks` below `tip`: the newest
+/// that is `FINAL_DEPTH` below the tip or deeper and that the chain has made final. That
+/// goes by `last`, the block the node calls final now, and by what a node called final
+/// before: without that, a check for which the node says nothing would read at a block
+/// below the one before it, and what was found there would seem to be gone. Whatever goes
+/// wrong leaves the caller the plain one.
+async fn sooner(http: &ReadClients, tip: u64, plain: u64, last: Option<Head>) -> Option<Head> {
+    // No node knows of a final block above the tip it names itself.
+    let heard = last.as_ref().map(|head| head.height.min(tip));
+    let at = http.made_final(heard).min(tip.checked_sub(FINAL_DEPTH)?);
+    if at <= plain {
+        return None;
+    }
+    match last {
+        Some(last) if last.height == at => Some(last),
+        _ => http.header_opt(at).await.ok().flatten(),
+    }
+}
+
 /// The block the wallet is read at, `depth` below the tip: its height, its header, and this
 /// machine's clock when a node said that the chain had come that far.
 ///
@@ -321,15 +365,31 @@ const AHEAD_OF_CLOCK: &str = "区块时间比服务器时钟还晚，请检查�
 /// every node is asked where it stands, and the block is read at the height of the node
 /// that is furthest along: a node that has it answers, and is asked first from then on.
 /// Whether the block is new enough is for the caller to say.
+///
+/// A depth that lets a final block count `sooner` costs one more question to the node where
+/// it is asked. The block it brings is taken when it is new enough, and the rest goes as
+/// without it.
 pub(super) async fn confirmed(
     http: &ReadClients,
-    depth: u64,
+    depth: Depth,
     oldest: i64,
 ) -> Result<(u64, Head, i64)> {
-    let below = |tip: u64| tip.checked_sub(depth).context("尚无确认高度");
-    let tip = http.tip().await?;
+    let below = |tip: u64| tip.checked_sub(depth.blocks).context("尚无确认高度");
+    let by_final = depth.sooner && depth.blocks > FINAL_DEPTH;
+    let (tip, last) = if by_final && depth.ask {
+        tokio::join!(http.tip(), http.finalized())
+    } else {
+        (http.tip().await, None)
+    };
+    let tip = tip?;
     let seen = now();
     let h = below(tip)?;
+    if by_final
+        && let Some(head) = sooner(http, tip, h, last).await
+        && head.time >= oldest
+    {
+        return Ok((head.height, head, seen));
+    }
     let head = http.header(h).await?;
     if head.time >= oldest {
         return Ok((h, head, seen));
@@ -366,6 +426,24 @@ fn shares_of(contract: &str, owner: &str, token_id: &str) -> Result<Question> {
 }
 
 impl Exchange {
+    /// How deep a block has to be for this wallet and its orders, as it is set now. Where a
+    /// final block counts sooner, the node is asked for it only while something waits for
+    /// the answer: the result of an `order` that is out, or the wallet after one, which
+    /// nothing is bought without. The rest of the time the wallet is read every few seconds
+    /// for nothing in particular, and a block sooner is no use. Read ahead of what waits to
+    /// be written: the point is not to wait.
+    pub(super) async fn depth(&self, net: &Network, order: bool) -> Result<Depth> {
+        let set = net.db.urgent_run(move |c| {
+            let sooner = crate::risk::Risk::final_counts_sooner(c)?;
+            Ok((sooner, sooner && (order || !db::flag(c, "funds_ready")?)))
+        });
+        let (sooner, ask) = set.await?;
+        Ok(Depth {
+            blocks: net.cfg.blocks,
+            sooner,
+            ask,
+        })
+    }
     pub(super) async fn verify_owner(&self, http: &ReadClients) -> Result<()> {
         http.check_chain().await?;
         let height = http.tip().await?;
@@ -406,7 +484,8 @@ impl Exchange {
         let http = net.http.queued(Place::First);
         let account = &self.api.signer.wallet;
         let limit = net.cfg.reconcile_ms.min(10000);
-        let (h, head, seen) = confirmed(&http, net.cfg.blocks, t - limit).await?;
+        let depth = self.depth(net, false).await?;
+        let (h, head, seen) = confirmed(&http, depth, t - limit).await?;
         ensure!(t - head.time <= limit, "执行钱包所在节点落后");
         // A node that answers late names a block made after `t`, and that says nothing. A
         // block made after a node said the chain had come that far says that this machine's
@@ -802,6 +881,16 @@ mod tests {
         behind: u64,
         /// Added to every block time.
         clock: i64,
+        /// How far below its tip the block stands that this node calls final. A node that
+        /// does not know the word says so, as such a node does.
+        final_below: Option<i64>,
+        /// How often it was asked for its final block, and for a block by its number.
+        final_asked: usize,
+        numbered: usize,
+        /// The highest block it still has nothing of, though it is below the tip.
+        missing: Option<u64>,
+        /// It answers the question for its final block with "too many requests".
+        refuses_final: bool,
     }
     /// ABI argument `i` of a call, as an address.
     fn argument(data: &str, i: usize) -> String {
@@ -834,11 +923,25 @@ mod tests {
                     "eth_chainId" => rpc(json!("0x38")),
                     "eth_blockNumber" => rpc(json!(format!("0x{:x}", 0x36 - s.behind))),
                     "eth_getBlockByNumber" => {
+                        let made = now() + s.clock - 450 * s.behind as i64;
+                        if b["params"][0] == "finalized" {
+                            s.final_asked += 1;
+                            if s.refuses_final {
+                                return (429, json!({}));
+                            }
+                            let Some(below) = s.final_below else {
+                                let unknown = json!({"code":-32602,"message":"invalid argument 0"});
+                                return (200, json!({"jsonrpc":"2.0","id":1,"error":unknown}));
+                            };
+                            let n = (0x36 - s.behind as i64 - below) as u64;
+                            return rpc(block(n, made));
+                        }
+                        s.numbered += 1;
                         let n = hex_height(&scalar(&b["params"][0]).unwrap()).unwrap();
-                        if n > 0x36 - s.behind {
+                        if n > 0x36 - s.behind || s.missing == Some(n) {
                             return rpc(Value::Null);
                         }
-                        rpc(block(n, now() + s.clock - 450 * s.behind as i64))
+                        rpc(block(n, made))
                     }
                     "eth_getCode" if s.lent => rpc(json!(format!("0xef0100{:040x}", 7702))),
                     "eth_getCode" => rpc(json!(if s.code { "0x6012" } else { "0x" })),
@@ -1117,6 +1220,238 @@ mod tests {
             amount("7.34"),
             "already-included on-chain fill must not be deducted a second time"
         );
+        Ok(())
+    }
+
+    /// With the setting on, a block that the chain has made final counts two blocks below
+    /// the tip instead of the configured three. It never counts nearer the tip than that,
+    /// whatever the node calls final, and a node that does not say leaves everything as it
+    /// was: it is asked once more, and that is all.
+    #[tokio::test]
+    async fn a_final_block_counts_sooner_and_never_nearer_the_tip_than_two() -> Result<()> {
+        let on = |blocks| Depth {
+            blocks,
+            sooner: true,
+            ask: true,
+        };
+        // Turned on, but nothing waits for the answer.
+        let unasked = Depth {
+            ask: false,
+            ..on(3)
+        };
+        // Where the node's final block stands below its tip, the depth asked for, the block
+        // that counts below the tip, and the questions for the final block and for a block
+        // by its number.
+        for (name, final_below, depth, counts_below, final_asked, numbered) in [
+            ("the usual: one below", Some(1), on(3), 2, 1, 1),
+            ("two below: it is the block itself", Some(2), on(3), 2, 1, 0),
+            ("three below: no sooner", Some(3), on(3), 3, 1, 1),
+            ("far below: no sooner", Some(40), on(3), 3, 1, 1),
+            (
+                "the tip itself: two below all the same",
+                Some(0),
+                on(3),
+                2,
+                1,
+                1,
+            ),
+            ("ahead of the tip: two below", Some(-2), on(3), 2, 1, 1),
+            ("a node that does not say", None, on(3), 3, 1, 1),
+            ("turned off", Some(1), Depth::of(3), 3, 0, 1),
+            ("nothing waits for it", Some(1), unasked, 3, 0, 1),
+            ("two blocks are asked for anyway", Some(1), on(2), 2, 0, 1),
+            ("a greater depth, final in between", Some(3), on(5), 3, 1, 0),
+            (
+                "a greater depth, final near the tip",
+                Some(1),
+                on(5),
+                2,
+                1,
+                1,
+            ),
+        ] {
+            let state = Arc::new(Mutex::new(Chain {
+                final_below,
+                ..Chain::default()
+            }));
+            let srv = server(state.clone()).await?;
+            let http = ReadClients::local(srv.url.clone(), Url::parse("ws://127.0.0.1:1/")?)?;
+            let (h, head, _) = confirmed(&http, depth, now() - 10_000).await?;
+            assert_eq!(h, 0x36 - counts_below, "{name}");
+            assert_eq!(
+                (head.height, &head.hash),
+                (h, &keccak(h.to_string())),
+                "{name}"
+            );
+            let s = state.lock().unwrap();
+            assert_eq!(
+                (s.final_asked, s.numbered),
+                (final_asked, numbered),
+                "{name}"
+            );
+        }
+        Ok(())
+    }
+
+    /// The final block is one question more, and never more than that: it is not taken
+    /// when it is too old, or when its header cannot be read, and then the block that is
+    /// deep enough is read as without the setting. While the nodes limit how often they
+    /// are asked, the question is left out. It goes to the node that is asked first alone:
+    /// one that does not answer it is no worse a node, and stays the first.
+    #[tokio::test]
+    async fn the_question_for_the_final_block_costs_nothing_else() -> Result<()> {
+        let sooner = Depth {
+            blocks: 3,
+            sooner: true,
+            ask: true,
+        };
+        let ws = || Url::parse("ws://127.0.0.1:1/");
+        let says = |final_below, clock, missing| {
+            Arc::new(Mutex::new(Chain {
+                final_below,
+                clock,
+                missing,
+                ..Chain::default()
+            }))
+        };
+        // Every block is a minute old: the sooner one is no use, and the plain one is read.
+        let old = says(Some(1), -60_000, None);
+        let srv = server(old.clone()).await?;
+        let http = ReadClients::local(srv.url.clone(), ws()?)?;
+        let (h, head, _) = confirmed(&http, sooner, now() - 10_000).await?;
+        assert_eq!((h, head.height), (0x33, 0x33));
+        assert_eq!(old.lock().unwrap().final_asked, 1);
+        // The node has nothing of the block two below its tip yet.
+        let gap = says(Some(1), 0, Some(0x34));
+        let srv = server(gap.clone()).await?;
+        let http = ReadClients::local(srv.url.clone(), ws()?)?;
+        let (h, head, _) = confirmed(&http, sooner, now() - 10_000).await?;
+        assert_eq!((h, head.height), (0x33, 0x33));
+        assert_eq!(gap.lock().unwrap().numbered, 2);
+        // The nodes have limited the requests: what can be done without is.
+        let limited = says(Some(1), 0, None);
+        let srv = server(limited.clone()).await?;
+        let http = ReadClients::local(srv.url.clone(), ws()?)?;
+        let first = http.queued(crate::net::queue::Place::First);
+        http.refused();
+        first.tip().await?;
+        assert!(!first.gap().is_zero());
+        let (h, _, _) = confirmed(&first, sooner, now() - 10_000).await?;
+        assert_eq!((h, limited.lock().unwrap().final_asked), (0x33, 0));
+        // Once they take what they are asked again, it is asked again.
+        let free = ReadClients::local(srv.url.clone(), ws()?)?;
+        let (h, _, _) = confirmed(&free, sooner, now() - 10_000).await?;
+        assert_eq!((h, limited.lock().unwrap().final_asked), (0x34, 1));
+        // A node that takes the question for one request too many. It is left alone for as
+        // long as for any other request, and the check goes on without the answer. What can
+        // be done without is then left out, the question among it.
+        let refusing = says(Some(1), 0, None);
+        refusing.lock().unwrap().refuses_final = true;
+        let srv = server(refusing.clone()).await?;
+        let http = ReadClients::local(srv.url.clone(), ws()?)?;
+        let first = http.queued(crate::net::queue::Place::First);
+        assert!(first.gap().is_zero());
+        let (h, _, _) = confirmed(&first, sooner, now() - 10_000).await?;
+        assert_eq!((h, refusing.lock().unwrap().final_asked), (0x33, 1));
+        assert!(!first.gap().is_zero());
+        let (h, _, _) = confirmed(&first, sooner, now() - 10_000).await?;
+        assert_eq!((h, refusing.lock().unwrap().final_asked), (0x33, 1));
+        // With a second node that takes everything else, the refusal still counts as one:
+        // the question is not put to that node in its place, now or at the next check.
+        let (refusing, takes) = (says(Some(1), 0, None), says(Some(1), 0, None));
+        refusing.lock().unwrap().refuses_final = true;
+        let (one, two) = (
+            server(refusing.clone()).await?,
+            server(takes.clone()).await?,
+        );
+        let http = ReadClients::local_nodes(vec![one.url.clone(), two.url.clone()], vec![ws()?])?;
+        let first = http.queued(crate::net::queue::Place::First);
+        let (h, _, _) = confirmed(&first, sooner, now() - 10_000).await?;
+        assert_eq!((h, first.leader()), (0x33, 1));
+        let (h, _, _) = confirmed(&first, sooner, now() - 10_000).await?;
+        assert_eq!(h, 0x33);
+        assert_eq!(refusing.lock().unwrap().final_asked, 1);
+        assert_eq!(takes.lock().unwrap().final_asked, 0);
+        // Two nodes. The first does not know the word, the other one does.
+        let (silent, knows) = (says(None, 0, None), says(Some(1), 0, None));
+        let (one, two) = (server(silent.clone()).await?, server(knows.clone()).await?);
+        let http = ReadClients::local_nodes(vec![one.url.clone(), two.url.clone()], vec![ws()?])?;
+        let (h, _, _) = confirmed(&http, sooner, now() - 10_000).await?;
+        assert_eq!((h, http.leader()), (0x33, 0));
+        assert_eq!(silent.lock().unwrap().final_asked, 1);
+        assert_eq!(knows.lock().unwrap().final_asked, 0);
+        // The other way round, the first one answers and the other is not asked at all.
+        let http = ReadClients::local_nodes(vec![two.url.clone(), one.url.clone()], vec![ws()?])?;
+        let (h, _, _) = confirmed(&http, sooner, now() - 10_000).await?;
+        assert_eq!((h, http.leader()), (0x34, 0));
+        assert_eq!(silent.lock().unwrap().final_asked, 1);
+        Ok(())
+    }
+
+    /// What the chain has made final stays final. A check for which the node says nothing,
+    /// or which does not ask, reads no lower than the one before it: the block that a node
+    /// named then still counts, as far as it is two below the tip. Once the chain has gone
+    /// on, the depth alone says as much again. A block that a node named above its own tip
+    /// is not one it can know of, and counts for nothing later.
+    #[tokio::test]
+    async fn a_block_once_called_final_still_counts_when_the_node_says_nothing() -> Result<()> {
+        let asked = Depth {
+            blocks: 3,
+            sooner: true,
+            ask: true,
+        };
+        let unasked = Depth {
+            ask: false,
+            ..asked
+        };
+        let ws = || Url::parse("ws://127.0.0.1:1/");
+        let at = |tip: u64, below: u64| tip - below;
+        // The node is two blocks behind what it will be: its tip is 0x34, and 0x33 is final.
+        let state = Arc::new(Mutex::new(Chain {
+            behind: 2,
+            final_below: Some(1),
+            ..Chain::default()
+        }));
+        let srv = server(state.clone()).await?;
+        let http = ReadClients::local(srv.url.clone(), ws()?)?;
+        let read = |depth: Depth| {
+            let http = http.clone();
+            async move { Ok::<_, anyhow::Error>(confirmed(&http, depth, now() - 10_000).await?.0) }
+        };
+        assert_eq!(read(asked).await?, at(0x34, 2));
+        // It no longer says, and the next check reads where the last one did, asked or not.
+        state.lock().unwrap().final_below = None;
+        assert_eq!(read(asked).await?, at(0x34, 2));
+        assert_eq!(read(unasked).await?, at(0x34, 2));
+        assert_eq!(state.lock().unwrap().final_asked, 2);
+        // A block on, the block it named is two below the tip itself.
+        state.lock().unwrap().behind = 1;
+        assert_eq!(read(unasked).await?, at(0x35, 2));
+        // Two blocks on, the depth says as much, and more from then on.
+        state.lock().unwrap().behind = 0;
+        assert_eq!(read(unasked).await?, at(0x36, 3));
+        assert_eq!(read(asked).await?, at(0x36, 3));
+        // Without the setting it never counted.
+        state.lock().unwrap().behind = 2;
+        let fresh = ReadClients::local(srv.url.clone(), ws()?)?;
+        state.lock().unwrap().final_below = Some(1);
+        confirmed(&fresh, asked, now() - 10_000).await?;
+        let (h, _, _) = confirmed(&fresh, Depth::of(3), now() - 10_000).await?;
+        assert_eq!(h, at(0x34, 3));
+        // A node that names a block far above its own tip: two below the tip now, as for
+        // any block too near it, and nothing once the chain has gone on.
+        let wild = Arc::new(Mutex::new(Chain {
+            behind: 4,
+            final_below: Some(-40),
+            ..Chain::default()
+        }));
+        let srv = server(wild.clone()).await?;
+        let http = ReadClients::local(srv.url.clone(), ws()?)?;
+        let (h, _, _) = confirmed(&http, asked, now() - 10_000).await?;
+        assert_eq!(h, at(0x32, 2));
+        *wild.lock().unwrap() = Chain::default();
+        let (h, _, _) = confirmed(&http, asked, now() - 10_000).await?;
+        assert_eq!(h, at(0x36, 3));
         Ok(())
     }
 

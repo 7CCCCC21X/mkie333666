@@ -734,6 +734,15 @@ impl Writer {
     ) -> Result<T> {
         self.run(move |c| write(c, f)).await
     }
+    /// Like `atomic`, but the reply comes before the disk has confirmed the write, as with
+    /// `urgent_unsynced`. For notes that are of no consequence to anything the bot does and
+    /// come often, so that no decision waits behind a disk that is busy with them.
+    pub async fn aside<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.run(move |c| unsynced(c, f)).await
+    }
     /// Like `atomic`, but ahead of every job waiting in the queue, behind only the one
     /// being written. For the decision on a fresh fill and the steps of a live order,
     /// which should not wait for book archives, scans and status writes.
@@ -930,12 +939,13 @@ pub fn prune(c: &mut Connection, now_ms: i64) -> Result<PruneStats> {
         for (market, obs) in &frame_keys {
             del_frame.execute(params![market, obs])?;
         }
-        // 3. Non-ledger raw chatter (`unmapped` market fills & own `signer` transfers).
-        //    Never touches `source='chain'` or `source='rest'` trade evidence.
+        // 3. Non-ledger raw chatter (`unmapped` market fills, own `signer` transfers, and what
+        //    `crate::ahead` saw pushed). Never touches `source='chain'` or `source='rest'`
+        //    trade evidence.
         let mut raw_keys = Vec::<(String, String)>::new();
         {
             let mut q = tx.prepare_cached(
-                "SELECT source,id FROM raw WHERE source IN ('unmapped','signer') AND observed_ms<?1 ORDER BY observed_ms ASC LIMIT ?2",
+                "SELECT source,id FROM raw WHERE source IN ('unmapped','signer','ahead') AND observed_ms<?1 ORDER BY observed_ms ASC LIMIT ?2",
             )?;
             for row in q.query_map(params![cutoff, PRUNE_BATCH], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))

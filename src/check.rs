@@ -716,6 +716,9 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
     if risk.final_sooner {
         s.push_str("，确认加快开（按链上最终确认）");
     }
+    if risk.ahead_watch {
+        s.push_str("，提前看开（只记录）");
+    }
     match risk.add_limit(None) {
         AddLimit::Disabled => {}
         AddLimit::Max(n) => write!(s, "，同地址最多加仓 {n} 次")?,
@@ -1950,6 +1953,12 @@ pub fn risk_page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<
             cfg.blocks
         )?;
     }
+    if risk.ahead_watch {
+        writeln!(
+            s,
+            "提前看：开（只记录节点提前推送的平台结算交易，不下单；发 /ahead 看记录，/ahead off 关掉）"
+        )?;
+    }
     let cooling: Vec<String> = streaks
         .wallet_cooldown
         .iter()
@@ -2631,6 +2640,35 @@ mod tests {
             cfg.blocks
         );
         assert!(risks.contains(&line), "{risks}");
+        Ok(())
+    }
+
+    /// That what nodes push ahead of the chain is recorded is named where it is on, and
+    /// only there.
+    #[test]
+    fn the_pages_say_when_what_is_pushed_ahead_is_recorded() -> Result<()> {
+        let (mut c, cfg, w) = ledger(true)?;
+        healthy(&c)?;
+        db::write(&mut c, |c| crate::risk::adopt(c, &cfg, T))?;
+        let (check, risks) = (text(&c, &cfg, &w, T)?, risk_page(&c, &cfg, &w, T)?);
+        assert!(!check.contains("提前看"), "{check}");
+        assert!(!risks.contains("提前看"), "{risks}");
+        db::write(&mut c, |c| {
+            let base = Risk::load(c, &cfg)?;
+            let new = Risk {
+                ahead_watch: true,
+                ..base.clone()
+            };
+            crate::risk::change(c, &cfg, &base, &new, T)
+        })?;
+        let (check, risks) = (text(&c, &cfg, &w, T)?, risk_page(&c, &cfg, &w, T)?);
+        assert!(check.contains("，提前看开（只记录）"), "{check}");
+        assert!(
+            risks.contains(
+                "\n提前看：开（只记录节点提前推送的平台结算交易，不下单；发 /ahead 看记录，/ahead off 关掉）\n"
+            ),
+            "{risks}"
+        );
         Ok(())
     }
 

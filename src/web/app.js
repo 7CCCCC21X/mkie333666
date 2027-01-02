@@ -1403,6 +1403,7 @@
     }
     if (L.ioc_buys) execParts.push('实盘买单可部分成交（IOC）');
     if (L.final_sooner) execParts.push('确认加快开（按链上最终确认）');
+    if (L.ahead_watch) execParts.push('提前看开（只记录）');
     let preRoundText;
     if (L.allow_pre_round === false) {
       preRoundText = '禁止盘前开仓（仅正式开盘后买入，不影响跟卖）';
@@ -1802,6 +1803,8 @@
     if (editBase && editBase.iocBuys) out.iocBuys = true;
     // Nor one for how the bot's own orders and wallet count as confirmed: /final sets that.
     if (editBase && editBase.finalSooner) out.finalSooner = true;
+    // Nor one for recording what the nodes push ahead of the chain: /ahead sets that.
+    if (editBase && editBase.aheadWatch) out.aheadWatch = true;
     const readPctZeroOpt = (id, label, key) => {
       const inp = $(id);
       const p = parseOptPctInput(inp.value, label, 0, 100);

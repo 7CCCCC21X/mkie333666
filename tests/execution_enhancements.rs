@@ -1739,6 +1739,45 @@ fn letting_a_final_block_count_sooner_is_a_change_to_look_at_twice() -> Result<(
     Ok(())
 }
 
+/// Recording what the nodes push ahead of the chain places no order and loosens no limit,
+/// so turning it on is not a change to be looked at twice. Without limits in the ledger it
+/// is off.
+#[test]
+fn recording_what_is_pushed_ahead_is_no_riskier_change() -> Result<()> {
+    let cfg = Config::load("config.json")?;
+    let off = Risk::of(&cfg);
+    assert!(!off.ahead_watch);
+    let mut on = off.clone();
+    on.ahead_watch = true;
+    let name = "提前看（记录节点提前推送的平台结算交易）";
+    for live in [false, true] {
+        assert!(!off.raises_with(&on, &cfg, live));
+        assert!(!on.raises_with(&off, &cfg, live));
+        assert!(!off.same_for(&on, &cfg, live));
+        assert_eq!(
+            off.changes_with(&on, &cfg, live),
+            [format!("{name}：关闭 → 开启（只记录，不下单）")]
+        );
+        assert_eq!(
+            on.changes_with(&off, &cfg, live),
+            [format!("{name}：开启（只记录，不下单） → 关闭")]
+        );
+    }
+    // Stored only when it is on: an older version still reads a ledger where it never was.
+    assert!(!serde_json::to_string(&off)?.contains("aheadWatch"));
+    assert!(serde_json::to_string(&on)?.contains("\"aheadWatch\":true"));
+    let mut c = db::memory()?;
+    assert!(!Risk::watches_ahead(&c)?);
+    db::write(&mut c, |tx| risk::adopt(tx, &cfg, 1_797_770_000_000))?;
+    assert!(!Risk::watches_ahead(&c)?);
+    let base = Risk::load(&c, &cfg)?;
+    db::write(&mut c, |tx| {
+        risk::change(tx, &cfg, &base, &on, 1_797_770_001_000)
+    })?;
+    assert!(Risk::watches_ahead(&c)?);
+    Ok(())
+}
+
 /// 8. Risk restart preservation (`risk::next_start`) keeps console execution helpers across file edits.
 #[test]
 fn risk_restart_preserves_new_console_execution_helpers() -> Result<()> {
@@ -1756,6 +1795,7 @@ fn risk_restart_preserves_new_console_execution_helpers() -> Result<()> {
     edited.limit_wait_ms = 250;
     edited.ioc_buys = true;
     edited.final_sooner = true;
+    edited.ahead_watch = true;
     db::write(&mut c, |tx| {
         risk::change(tx, &cfg, &base, &edited, t + 1_000)
     })?;
@@ -1766,7 +1806,7 @@ fn risk_restart_preserves_new_console_execution_helpers() -> Result<()> {
     let adopted = risk::next_start(&c, &cfg2)?;
     assert_eq!(adopted.max_order, a("25"));
     assert!(
-        adopted.ioc_buys && adopted.final_sooner,
+        adopted.ioc_buys && adopted.final_sooner && adopted.ahead_watch,
         "set in the chat, the file has no place for them"
     );
     assert_eq!(adopted.sizing_mode, SizingMode::Balance);

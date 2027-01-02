@@ -3847,9 +3847,10 @@ async fn net_position_web_api_version_guard_takeover_and_decisions_pagination() 
     next["catchupUseCurrentLimit"] = json!(true);
     next["autoSyncInFlight"] = json!(false);
     next["followMakerBuys"] = json!(true);
-    // The page has no field for these two and sends back what it was given.
+    // The page has no field for these three and sends back what it was given.
     next["iocBuys"] = json!(true);
     next["finalSooner"] = json!(true);
+    next["aheadWatch"] = json!(true);
     next["smallFillAccumulate"] = json!(true);
     next["allowManualTakeover"] = json!(false);
     next["netDeviationAlertBps"] = json!(500);
@@ -3883,6 +3884,8 @@ async fn net_position_web_api_version_guard_takeover_and_decisions_pagination() 
     assert_eq!(saved.body["limits"]["risk"]["iocBuys"], json!(true));
     assert_eq!(saved.body["limits"]["final_sooner"], json!(true));
     assert_eq!(saved.body["limits"]["risk"]["finalSooner"], json!(true));
+    assert_eq!(saved.body["limits"]["ahead_watch"], json!(true));
+    assert_eq!(saved.body["limits"]["risk"]["aheadWatch"], json!(true));
     assert_eq!(saved.body["limits"]["small_fill_accumulate"], json!(true));
     assert_eq!(saved.body["limits"]["allow_manual_takeover"], json!(false));
 

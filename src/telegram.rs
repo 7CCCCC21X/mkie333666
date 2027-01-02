@@ -235,7 +235,7 @@ const ONLY_CONFIRM_TAG: &str = "confirm_only";
 /// A confirmation counts only this soon after the tap that asked for it.
 const CONFIRM_MS: i64 = 60_000;
 /// The list behind Telegram's menu button. Picking one sends it at once, like typing it.
-const MENU: [(&str, &str); 53] = [
+const MENU: [(&str, &str); 54] = [
     ("status", "查看数据源、暂停状态和持仓"),
     (
         "check",
@@ -355,6 +355,10 @@ const MENU: [(&str, &str); 53] = [
         "确认加快开关：/final on|off（自己订单和钱包核对按链上最终确认算，通常早 1 个区块，默认关闭）",
     ),
     (
+        "ahead",
+        "提前看：节点提前推送的平台结算交易，只记录不下单；/ahead on|off 开关，/ahead 昨天 或日期看别的日子",
+    ),
+    (
         "instant",
         "即时跟单开关：/instant on|off（开启后一有主动买入就自动跟）",
     ),
@@ -400,6 +404,7 @@ const MENU_TEXT: &str = "按钮在输入框下方：
 全面检查：运行、版本、数据源、市场、资金、持仓、信号、延迟和提醒，有问题的排在最前
 未跟排查：快速看今天谁下单没跟上、未跟上卖出、历史补录原因和 0 跟单钱包（支持 /missed 2 翻页、/missed 昨天、/missed 余额 或 /missed 用户名）
 份额核对（/shares）：按跟单对象看对方买了多少份、我们买上多少份、其余的份额被哪条规则挡下（支持 /shares 昨天 或 /shares 2026-12-18）
+提前看（/ahead）：跟单对象的成交有多少能在上链前从节点提前看到、早多久、两个时刻的盘口差多少；只记录不下单，默认关闭，私信发 /ahead on 打开（支持 /ahead 昨天 或日期）
 最近决策：目标钱包最近 10 笔实时成交，跟了没有，没跟的原因
 订单持仓：现金、当前持仓和最近 8 笔订单的结果
 复盘（/review、/daily）：顶部问题速览 + 每一期盈亏胜率 + 未跟原因（支持 /review 昨天 或 /review 2026-12-18）
@@ -427,7 +432,7 @@ const MENU_TEXT: &str = "按钮在输入框下方：
 • 设全局跟单比例/固定金额：发 /ratio 5% 50 net（按目标实时净持仓 5%，上限 50 U）、/ratio 10% 50 或 /fixed 20。
 • 设单钱包独立比例：发 /wratio 地址或名称 10%（修改独立比例）、/wratio 地址或名称 default（仅恢复全局比例，保留其余风控）、/wratio 地址或名称（查看详情）或 /wratios（列表）。
 • 改追价：发 /chase 0.05，最多比对方均价贵 0.05（单发 /chase 看现在的），/chasepct off 关掉相对追价上限。
-• 快捷开关菜单：点“跟单开关”或发 /switches，或直接发 /catchup on 30、/catchup_price on|off、/autosync on|off、/maker on|off、/ioc on|off、/final on|off、/instant on|off、/tickfix on|off、/shrink on 40%、/wait 250、/add 2 或 /requote on|off。";
+• 快捷开关菜单：点“跟单开关”或发 /switches，或直接发 /catchup on 30、/catchup_price on|off、/autosync on|off、/maker on|off、/ioc on|off、/final on|off、/ahead on|off、/instant on|off、/tickfix on|off、/shrink on 40%、/wait 250、/add 2 或 /requote on|off。";
 
 /// The two risk-reducing actions a chat can take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -676,6 +681,10 @@ enum Ask {
     /// `/final [on|off]`: whether a block that the chain has made final counts sooner for
     /// the bot's own orders and wallet.
     Final(String),
+    /// `/ahead [day]`: what the nodes pushed ahead of the chain on a day.
+    Ahead(String),
+    /// `/ahead on|off`: whether that is recorded.
+    AheadSwitch(String),
     /// `/switches` or `跟单开关`: show switch status panel and open switch submenu keyboard.
     Switches,
     /// `返回主菜单`: return from submenu keyboard back to main persistent keyboard.
@@ -905,6 +914,13 @@ fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
         }
         if name == "/final" {
             return Some(Ask::Final(addresses(text).trim().to_owned()));
+        }
+        if name == "/ahead" {
+            let arg = addresses(text).trim().to_owned();
+            return Some(match on_or_off(&arg) {
+                Some(_) => Ask::AheadSwitch(arg),
+                None => Ask::Ahead(arg),
+            });
         }
         if name == "/gaps" {
             return Some(Ask::Gaps(addresses(text).trim().to_owned()));
@@ -1171,6 +1187,9 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
         if risk.final_sooner {
             parts.push("确认加快开（按链上最终确认）".into());
         }
+        if risk.ahead_watch {
+            parts.push("提前看开（只记录）".into());
+        }
         if risk.small_fill_accumulate {
             parts.push("小额合并开".into());
         }
@@ -1302,6 +1321,11 @@ fn switches_page(c: &Connection, cfg: &Config, private: bool) -> Result<String> 
     } else {
         format!("⚪ 已关闭（默认，固定等 {} 个确认区块）", cfg.blocks)
     };
+    let ahead_state = if risk.ahead_watch {
+        "🟢 已开启（只记录，不下单）"
+    } else {
+        "⚪ 已关闭（默认）"
+    };
     let indep_state = match risk.copy_mode {
         risk::CopyMode::Independent => "🟢 已开启（多地址独立分仓，互不占位）".to_owned(),
         risk::CopyMode::SingleLeader => "⚪ 已关闭（当前：单地址先到先跟）".to_owned(),
@@ -1331,6 +1355,8 @@ fn switches_page(c: &Connection, cfg: &Config, private: bool) -> Result<String> 
    只影响实盘买单。开启后盘口被别人抢先吃掉一部分时，买到剩下的那部分，不再整单作废；没有按钮，发 /ioc on 或 /ioc off 切换\n\n\
 7. 确认加快（/final）：{final_state}\n\
    只影响实盘。开启后自己订单的结果和执行钱包的核对按节点报告的“已最终确认”区块算，通常早 1 个区块，下一笔买单能早一点发出；没有按钮，发 /final on 或 /final off 切换\n\n\
+8. 提前看（/ahead）：{ahead_state}\n\
+   只记录，不下单。开启后记下跟单对象的成交有多少能在上链前从节点提前看到、早多久；发 /ahead 看记录，没有按钮，发 /ahead on 或 /ahead off 切换\n\n\
 {footer}"
     ))
 }
@@ -2982,6 +3008,56 @@ fn preview_final(
     };
     preview_risk_change(c, cfg, title, next, Some(note), code)
 }
+/// What `on`, `off` and the words that mean the same say. `None` for anything else.
+fn on_or_off(arg: &str) -> Option<bool> {
+    match arg.trim().to_ascii_lowercase().as_str() {
+        "on" | "1" | "true" | "open" | "开" | "开启" => Some(true),
+        "off" | "0" | "false" | "close" | "关" | "关闭" => Some(false),
+        _ => None,
+    }
+}
+/// `/ahead on|off`: whether the settlements that nodes push ahead of the chain are
+/// recorded, with what that costs written out before the button saves it.
+fn preview_ahead(
+    c: &Connection,
+    cfg: &Config,
+    arg: &str,
+    code: i64,
+) -> Result<(String, Option<(Risk, Risk)>)> {
+    let current = Risk::load(c, cfg)?;
+    let Some(target) = on_or_off(arg) else {
+        let usage = "用法：/ahead on 打开记录，/ahead off 关掉，/ahead 看今天的记录。";
+        return Ok((usage.into(), None));
+    };
+    if target == current.ahead_watch {
+        let msg = if target {
+            "提前看已经开着（只记录，不下单）。发 /ahead 看记录，/ahead off 关掉。"
+        } else {
+            "提前看已经关着（默认）。发 /ahead on 打开。"
+        };
+        return Ok((msg.into(), None));
+    }
+    let mut next = current.clone();
+    next.ahead_watch = target;
+    let days = crate::ahead::KEPT_DAYS;
+    let note = if target {
+        format!(
+            "开启后：机器人另外连一条线到每个 BSC 节点，请节点把它收到的待打包交易推过来，从里面认出平台的结算交易，记下跟单对象的每笔成交提前多久能看到、那时的盘口和机器人收到成交时差多少。发 /ahead 看结果。\n\
+不变的：只记录，不下单，不改变任何一笔跟单；跟单的判断、下单和风控和现在完全一样。记录用自己的连接，它出错只影响记录本身。\n\
+要知道的：节点推送的是全网的待打包交易，入站流量大约每秒 360 KB，一天 30 GB 左右（两个默认公开节点上量的），服务器按流量计费的话会多出这一部分。不是每个节点都推送，/ahead 里能看到每个节点的情况。记录保留 {days} 天。"
+        )
+    } else {
+        format!(
+            "关闭后：断开记录用的连接，不再接收待打包交易。已有的记录保留到满 {days} 天，发 /ahead 仍然能看。"
+        )
+    };
+    let title = if target {
+        "开启提前看（只记录，不下单）"
+    } else {
+        "关闭提前看"
+    };
+    preview_risk_change(c, cfg, title, next, Some(note), code)
+}
 /// The reply to addresses sent after /follow, /watch or /unfollow, and what its button saves:
 /// nothing when there is nothing to save or when the confirmation text would be truncated.
 /// The message has the number `code` and came at `time`. A ratio written after an address
@@ -4396,6 +4472,7 @@ impl Bot {
             Ask::ReviewDay(arg) => Some(self.review_day(db, arg)),
             Ask::MissedFor(arg) => Some(self.missed_detail(db, arg)),
             Ask::Shares(arg) => Some(self.shares_view(db, arg)),
+            Ask::Ahead(arg) => Some(self.ahead_view(db, arg)),
             Ask::Settings => Some(self.settings_view(db)),
             Ask::Switches => Some(self.switches_view(db, private)),
             Ask::WalletRatios => Some(self.wratios_view(db)),
@@ -4450,6 +4527,7 @@ impl Bot {
                 | Ask::ReviewDay(_)
                 | Ask::MissedFor(_)
                 | Ask::Shares(_)
+                | Ask::Ahead(_)
                 | Ask::Settings
                 | Ask::WalletRatios
                 | Ask::Monitor
@@ -4623,6 +4701,7 @@ impl Bot {
                 | Ask::Maker(_)
                 | Ask::Ioc(_)
                 | Ask::Final(_)
+                | Ask::AheadSwitch(_)
                 | Ask::ApplyRisk(_)
                     if !private =>
                 {
@@ -4646,6 +4725,7 @@ impl Bot {
                 | Ask::Maker(_)
                 | Ask::Ioc(_)
                 | Ask::Final(_)
+                | Ask::AheadSwitch(_)
                 | Ask::ApplyRisk(_)
                     if self.settings.is_none() =>
                 {
@@ -4668,7 +4748,8 @@ impl Bot {
                 | Ask::AutoSync(_)
                 | Ask::Maker(_)
                 | Ask::Ioc(_)
-                | Ask::Final(_) => {
+                | Ask::Final(_)
+                | Ask::AheadSwitch(_) => {
                     let (cfg, _) = self.settings.as_deref().context("缺少设置")?;
                     let (reply, plan) = match &asked {
                         Ask::Ratio(arg) => preview_ratio(c, cfg, arg, message)?,
@@ -4689,6 +4770,7 @@ impl Bot {
                         Ask::Maker(arg) => preview_maker(c, cfg, arg, message)?,
                         Ask::Ioc(arg) => preview_ioc(c, cfg, arg, message)?,
                         Ask::Final(arg) => preview_final(c, cfg, arg, message)?,
+                        Ask::AheadSwitch(arg) => preview_ahead(c, cfg, arg, message)?,
                         _ => unreachable!(),
                     };
                     if let Some((base, next)) = plan {
@@ -4965,6 +5047,19 @@ impl Bot {
         let (cfg, w) = settings.as_ref();
         crate::check::snapshot(db, |c| crate::review::shares_page(c, cfg, w, arg, now()))
             .unwrap_or_else(|e| format!("份额核对没有完成：{e:#}"))
+    }
+    /// 提前看 for `/ahead [day]`, built on one snapshot.
+    fn ahead_view(&self, db: &mut Connection, arg: &str) -> String {
+        let Some(settings) = &self.settings else {
+            return "提前看只能在常驻进程里使用".to_owned();
+        };
+        let (cfg, w) = settings.as_ref();
+        crate::check::snapshot(db, |c| {
+            let on = Risk::watches_ahead(c)?;
+            let copied = crate::follow::copied(c, cfg, w)?;
+            crate::ahead::page(c, on, &copied, arg, now())
+        })
+        .unwrap_or_else(|e| format!("提前看没有完成：{e:#}"))
     }
     /// Current copy-sizing and trigger settings for `/settings`, built on one snapshot.
     fn settings_view(&self, db: &mut Connection) -> String {
@@ -5878,6 +5973,7 @@ mod tests {
                     "maker",
                     "ioc",
                     "final",
+                    "ahead",
                     "instant",
                     "mode",
                     "tickfix",
@@ -9166,6 +9262,90 @@ mod tests {
         );
         assert!(!keys.iter().any(|b| b.contains("确认修改")), "{keys:?}");
         assert!(!Risk::load(&c, &least)?.final_sooner);
+        Ok(())
+    }
+
+    /// `/ahead on` says what it costs before anything is saved, and only the button saves
+    /// it. A group chat changes nothing but may read the page. `/ahead` alone, or with a
+    /// day, is the page and never a switch.
+    #[test]
+    fn what_is_pushed_ahead_is_recorded_only_after_a_confirmation_in_a_private_chat() -> Result<()>
+    {
+        let mut c = db::memory()?;
+        let cfg = Config::load("config.json")?;
+        let w = Watchlist::load("watchlist.json")?;
+        risk::adopt(&c, &cfg, now())?;
+        let mut bot = test_bot()?.with_settings(cfg.clone(), w);
+        bot.chats = vec![42, 7];
+        bot.users = vec![7];
+        bot.install(&c)?;
+        assert!(!Risk::watches_ahead(&c)?, "off unless asked for");
+        let (refused, _) = tap(&bot, &mut c, 1, 7, "/ahead on")?.unwrap();
+        assert!(refused.contains("私信"), "{refused}");
+        assert!(!Risk::watches_ahead(&c)?);
+        // The page can be read anywhere and changes nothing.
+        let (page, keys) = tap(&bot, &mut c, 2, 7, "/ahead")?.unwrap();
+        assert!(
+            page.contains("提前看 · 今天") && page.contains("【开关】关。发 /ahead on 打开"),
+            "{page}"
+        );
+        assert!(!keys.iter().any(|b| b.contains("确认修改")), "{keys:?}");
+        let (old, _) = dm(&bot, &mut c, 3, 7, "/ahead 昨天")?.unwrap();
+        assert!(old.contains("提前看 · 昨天"), "{old}");
+        let (unknown, keys) = dm(&bot, &mut c, 4, 7, "/ahead maybe")?.unwrap();
+        assert!(unknown.contains("看不懂这个日期"), "{unknown}");
+        assert!(!keys.iter().any(|b| b.contains("确认修改")), "{keys:?}");
+        // Nothing to change, and no button for it.
+        let (same, keys) = dm(&bot, &mut c, 5, 7, "/ahead off")?.unwrap();
+        assert!(same.contains("提前看已经关着"), "{same}");
+        assert!(!keys.iter().any(|b| b.contains("确认修改")), "{keys:?}");
+        let (panel, _) = dm(&bot, &mut c, 6, 7, "/switches")?.unwrap();
+        assert!(
+            panel.contains("8. 提前看（/ahead）：⚪ 已关闭（默认）"),
+            "{panel}"
+        );
+        let (preview, keys) = dm(&bot, &mut c, 7, 7, "/ahead on")?.unwrap();
+        for part in [
+            "开启提前看（只记录，不下单）前的核对：",
+            "提前看（记录节点提前推送的平台结算交易）：关闭 → 开启（只记录，不下单）",
+            "只记录，不下单，不改变任何一笔跟单",
+            "入站流量大约每秒 360 KB，一天 30 GB 左右",
+            "不是每个节点都推送",
+            "记录保留 7 天",
+        ] {
+            assert!(preview.contains(part), "{part}: {preview}");
+        }
+        // It loosens nothing, so it is not asked about twice.
+        assert_eq!(keys, ["确认修改风控 #7", "取消"]);
+        assert!(
+            !Risk::watches_ahead(&c)?,
+            "nothing is saved before the button"
+        );
+        dm(&bot, &mut c, 8, 7, "确认修改风控 #7")?.unwrap();
+        assert!(Risk::watches_ahead(&c)?);
+        let (panel, _) = dm(&bot, &mut c, 9, 7, "/switches")?.unwrap();
+        assert!(
+            panel.contains("8. 提前看（/ahead）：🟢 已开启（只记录，不下单）"),
+            "{panel}"
+        );
+        let (settings, _) = dm(&bot, &mut c, 10, 7, "/settings")?.unwrap();
+        assert!(settings.contains("提前看开（只记录）"), "{settings}");
+        // On, but the bot that records is not running here.
+        let (page, _) = dm(&bot, &mut c, 11, 7, "/ahead")?.unwrap();
+        assert!(page.contains("【开关】开，但记录没有在运行"), "{page}");
+        let (same, keys) = dm(&bot, &mut c, 12, 7, "/ahead on")?.unwrap();
+        assert!(same.contains("提前看已经开着"), "{same}");
+        assert!(!keys.iter().any(|b| b.contains("确认修改")), "{keys:?}");
+        let (back, keys) = dm(&bot, &mut c, 13, 7, "/ahead off")?.unwrap();
+        assert!(
+            back.contains(
+                "提前看（记录节点提前推送的平台结算交易）：开启（只记录，不下单） → 关闭"
+            ) && back.contains("已有的记录保留到满 7 天"),
+            "{back}"
+        );
+        assert_eq!(keys, ["确认修改风控 #13", "取消"]);
+        dm(&bot, &mut c, 14, 7, "确认修改风控 #13")?.unwrap();
+        assert!(!Risk::watches_ahead(&c)?);
         Ok(())
     }
 

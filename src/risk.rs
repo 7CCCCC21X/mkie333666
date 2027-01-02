@@ -383,6 +383,11 @@ pub struct Risk {
     /// keeps the configured depth either way.
     #[serde(default, skip_serializing_if = "is_false")]
     pub final_sooner: bool,
+    /// Opt-in: the nodes are asked to push the transactions they hear of before a block
+    /// holds them, and what they show of the tracked accounts is written down
+    /// (default: false). Nothing is bought or sold for it: see `crate::ahead`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ahead_watch: bool,
 }
 
 /// Optional per-wallet independent risk overrides. Unset fields inherit global limits.
@@ -1126,6 +1131,7 @@ impl Risk {
             follow_maker_buys: false,
             ioc_buys: false,
             final_sooner: false,
+            ahead_watch: false,
         }
     }
     pub fn apply(&self, cfg: &mut Config) {
@@ -1353,6 +1359,10 @@ impl Risk {
     /// configured ones never turn it on.
     pub fn final_counts_sooner(c: &Connection) -> Result<bool> {
         Ok(db::get::<Self>(c, IN_FORCE)?.is_some_and(|risk| risk.final_sooner))
+    }
+    /// Whether `ahead_watch` is turned on. The configured limits never turn it on either.
+    pub fn watches_ahead(c: &Connection) -> Result<bool> {
+        Ok(db::get::<Self>(c, IN_FORCE)?.is_some_and(|risk| risk.ahead_watch))
     }
     /// `cfg` with the limits in force, for the pages that show them.
     pub fn config(c: &Connection, cfg: &Config) -> Result<Config> {
@@ -2404,6 +2414,20 @@ impl Risk {
                 named(new.final_sooner)
             ));
         }
+        if self.ahead_watch != new.ahead_watch {
+            let named = |on: bool| {
+                if on {
+                    "开启（只记录，不下单）"
+                } else {
+                    "关闭"
+                }
+            };
+            lines.push(format!(
+                "提前看（记录节点提前推送的平台结算交易）：{} → {}",
+                named(self.ahead_watch),
+                named(new.ahead_watch)
+            ));
+        }
         if self.catchup_max_order != new.catchup_max_order {
             let fmt_co = |v: Amount| {
                 if v == ZERO {
@@ -2604,6 +2628,7 @@ pub fn next_start(c: &Connection, cfg: &Config) -> Result<Risk> {
             follow_maker_buys: current.follow_maker_buys,
             ioc_buys: current.ioc_buys,
             final_sooner: current.final_sooner,
+            ahead_watch: current.ahead_watch,
             // Preserve unchanged strategy overrides when only money limits changed.
             trigger: current.trigger,
             window_ms: current.window_ms,

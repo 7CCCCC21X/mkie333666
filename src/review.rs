@@ -723,7 +723,7 @@ pub fn parse_day(text: &str) -> Option<i64> {
     Some(beijing_day(ms.saturating_sub(28_800_000)))
 }
 /// Parses a Telegram date argument: empty/"今天", "昨天", "前天", "YYYY-MM-DD", or "MM-DD".
-fn parse_day_arg(arg: &str, today: i64) -> Option<i64> {
+pub(crate) fn parse_day_arg(arg: &str, today: i64) -> Option<i64> {
     let q = arg.trim();
     if q.is_empty() || q == "今天" || q.eq_ignore_ascii_case("today") {
         return Some(today);

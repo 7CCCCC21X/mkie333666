@@ -402,4 +402,8 @@ impl Config {
             quiet => quiet.min(self.buy_batch_ms),
         }
     }
+    /// The same for a wallet whose rule says `own`, where 0 waits for nothing.
+    pub fn buy_quiet_for(&self, own: Option<u32>) -> u64 {
+        own.map_or(self.buy_quiet(), |ms| u64::from(ms).min(self.buy_batch_ms))
+    }
 }

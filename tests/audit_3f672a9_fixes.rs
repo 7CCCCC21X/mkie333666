@@ -2255,6 +2255,7 @@ fn own_limits_that_the_global_ones_overrule_are_named() -> Result<()> {
             add_max_order: at(["19", "20", "21"]),
             max_adds: Some([1, 2, 3][n]),
             add_min_interval_ms: Some([3_001, 3_000, 0][n]),
+            buy_quiet_ms: Some([30, 80, 81][n]),
             ..Default::default()
         }
     };
@@ -2275,6 +2276,7 @@ fn own_limits_that_the_global_ones_overrule_are_named() -> Result<()> {
             "最高买价填的 0.81 高于全局的 0.8，按 0.8 生效",
             "同向加仓上限填的 3 次高于全局的 2 次，按 2 次生效",
             "加仓最小间隔填的 0 毫秒短于全局的 3000 毫秒，按 3000 毫秒生效",
+            "买入合并等待填的 81 毫秒超过一笔买入最多等的 80 毫秒，按 80 毫秒生效",
         ]
     );
     // These are what holds for the wallet.

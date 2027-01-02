@@ -1424,8 +1424,9 @@ fn db_prune_preserves_books_for_composite_open_positions() -> Result<()> {
     );
 
     // Insert old orderbook rows for both the open independent market and an unrelated closed market.
+    // That of the decision is there already.
     c.execute(
-        "INSERT INTO books(market,time_ms,observed_ms,snapshot) VALUES (?1,?2,?2,?3),(?4,?2,?2,?3)",
+        "INSERT OR IGNORE INTO books(market,time_ms,observed_ms,snapshot) VALUES (?1,?2,?2,?3),(?4,?2,?2,?3)",
         rusqlite::params!["5400099", t_old, "{}", "5400098"],
     )?;
 

@@ -481,8 +481,13 @@ fn a_card_goes_from_draft_to_receipt_in_one_save() -> Result<()> {
     let before = chat.state()?;
     let version = risk::risk_version(&chat.c)?;
     let card = chat.say(ONE_ADDRESS)?;
-    // To the other site and back, then everything the card has.
+    // To the other site and back, then everything the card has. What is there for accounts
+    // of this site alone is not offered on the other.
     chat.tap(card, "平台")?;
+    chat.tap(card, "更多单钱包风控")?;
+    assert!(chat.has(card, "漏单补齐") && !chat.has(card, "买入合并等待"));
+    assert!(!chat.text(card).contains("买入合并等待"));
+    chat.tap(card, "返回主卡片")?;
     chat.tap(card, "平台")?;
     chat.tap(card, "3%")?;
     chat.tap(card, "单笔上限")?;
@@ -507,8 +512,12 @@ fn a_card_goes_from_draft_to_receipt_in_one_save() -> Result<()> {
         chat.tap(card, label)?;
         assert!(chat.labels(card).contains(&next), "{next}");
     }
+    chat.tap(card, "买入合并等待：全局")?;
+    assert!(chat.has(card, "沿用全局（30 毫秒）"));
+    chat.tap(card, "不等")?;
+    assert!(chat.has(card, "✓ 买入合并等待：不等"));
     chat.tap(card, "返回主卡片")?;
-    assert!(chat.has(card, "更多风控（已设 4 项）"));
+    assert!(chat.has(card, "更多风控（已设 5 项）"));
     // A note, which is typed, leaves the rest of the draft alone.
     let ask = chat.tap_new(card, "改备注")?;
     assert!(chat.shown[&ask].reply_box && chat.text(ask).contains("最多 32 个字"));
@@ -523,6 +532,7 @@ fn a_card_goes_from_draft_to_receipt_in_one_save() -> Result<()> {
         "相对追价上限：全局（不限） → 10%",
         "跟随卖出：全局（开） → 关",
         "漏单补齐：全局（关） → 关",
+        "买入合并等待：全局（30 毫秒） → 不等",
     ];
     let listed = |text: &str| -> Vec<String> {
         text.lines()
@@ -542,6 +552,7 @@ fn a_card_goes_from_draft_to_receipt_in_one_save() -> Result<()> {
         max_chase_pct: Some(amount("0.1")),
         follow_sell: Some(false),
         catchup_enabled: Some(false),
+        buy_quiet_ms: Some(0),
         ..Default::default()
     };
     assert_eq!(chat.rule(ONE_ADDRESS)?, rule);
@@ -1191,6 +1202,7 @@ fn the_card_has_every_setting_of_a_wallet() -> Result<()> {
         add_min_interval_ms: Some(1),
         catchup_enabled: Some(true),
         small_fill_accumulate: Some(true),
+        buy_quiet_ms: Some(1),
     };
     assert_eq!(all, keys_of(&full));
     assert_eq!(all.len(), RULES.len());
@@ -3112,6 +3124,13 @@ fn the_control_card_tells_what_is_really_kept() -> Result<()> {
     chat.tap(card, "冷却时间")?;
     chat.tap(card, "30 分钟")?;
     assert!(chat.text(card).contains("没有待应用的改动"));
+    chat.tap(card, "返回资金与上限")?;
+    chat.tap(card, "单笔上限")?;
+    chat.tap(card, "50 U")?;
+    chat.tap(card, "确认应用")?;
+    assert!(chat.text(card).contains("1 项改动"), "{}", chat.text(card));
+    assert_eq!(chat.risk()?.wallet_cooldown_mins, 0);
+    chat.tap(card, "继续修改")?;
     chat.tap(card, "执行开关")?;
     chat.tap(card, "新号自动跟单")?;
     let (version, audits) = (risk::risk_version(&chat.c)?, chat.audits("risk")?.len());
@@ -3175,8 +3194,22 @@ fn a_note_lasts_on_an_account_of_the_file_and_on_one_with_a_long_name() -> Resul
 #[test]
 fn what_cannot_be_shown_is_said_and_the_rest_stays_as_it_was() -> Result<()> {
     let mut chat = Chat::new()?;
-    let page = chat.say(&format!("/tracking {}", "很长的筛选".repeat(12)))?;
+    let long = format!("/tracking {}", "很长的筛选".repeat(12));
+    let page = chat.say(&long)?;
     assert!(!chat.text(page).is_empty());
+    // With a row of the ledger that cannot be read, the page says so. It is tried again by
+    // a button where that can carry what was asked for.
+    let risk = db::get::<Value>(&chat.c, "risk")?;
+    db::put(&chat.c, "risk", "nothing of the kind")?;
+    for (text, again) in [("/tracking 短", true), (long.as_str(), false)] {
+        let page = chat.say(text)?;
+        assert!(chat.text(page).starts_with("这一页没有读出来"), "{text}");
+        assert_eq!(chat.has(page, "再试一次"), again, "{text}");
+    }
+    match risk {
+        Some(risk) => db::put(&chat.c, "risk", &risk)?,
+        None => drop(chat.c.execute("DELETE FROM kv WHERE key='risk'", [])?),
+    }
     let list = chat.say("/manage")?;
     for code in ["v", "v:", "v:?"] {
         chat.press(list, code)?;

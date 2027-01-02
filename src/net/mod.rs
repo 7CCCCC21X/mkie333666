@@ -457,6 +457,8 @@ struct Cache {
     tokens: BTreeMap<String, String>,
     targets: BTreeSet<String>,
     addresses: BTreeSet<String>,
+    /// See `risk::buy_waits`. Read anew with each round of the scan.
+    waits: BTreeMap<String, u32>,
     checkpoint: u64,
     /// When a round of the scan last found the record at the newest confirmed block of the
     /// node asked first, in wall-clock milliseconds. Zero before that.
@@ -750,6 +752,7 @@ impl Network {
             }
         }
         cache.wallets(&watch, &Graph::load(&conn, &watch)?);
+        cache.waits = crate::risk::buy_waits(&conn)?;
         cache.recorded_since = chain::recorded_since(&conn)?.unwrap_or(i64::MAX);
         let ws_count = http.bsc_ws.len();
         Ok(Self {

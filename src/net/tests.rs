@@ -314,6 +314,18 @@ async fn confirmed_range_finds_forwarded_funds_retries_404_and_reports_transient
     assert!(!net.sync_once(10).await?);
     // The crossing, the new account and turning automatic following on.
     assert_eq!(db::notifications(&c)?["queued"], 3);
+    // A wait of an account of its own holds from the next round on, whether or not that
+    // round finds a new block, and is over in the same way.
+    for own in [Some(10), None] {
+        let rule = own.map(|ms| crate::risk::WalletRule {
+            buy_quiet_ms: Some(ms),
+            ..Default::default()
+        });
+        crate::risk::set_wallet_rule(&c, &known, rule, now())?;
+        assert_ne!(net.cache.read().await.waits.get(&known).copied(), own);
+        assert!(!net.sync_once(10).await?);
+        assert_eq!(net.cache.read().await.waits.get(&known).copied(), own);
+    }
     // The checkpoint's block is another one now: nothing is read, and the scan says why.
     changed.store(true, SeqCst);
     let e = net.sync_once(10).await.unwrap_err().to_string();
@@ -4049,20 +4061,44 @@ fn a_buy_sweep_waits_for_its_quiet_gap_and_never_beyond_its_window() -> Result<(
     assert_eq!(cfg.buy_quiet(), 80);
     cfg.buy_quiet_ms = 0;
     assert_eq!(cfg.buy_quiet(), 80);
-    cfg.buy_batch_ms = 0;
+    // One wallet can have a time of its own, in the same window. Its 0 waits for nothing.
     cfg.buy_quiet_ms = 30;
+    let own = [None, Some(0), Some(10), Some(80), Some(250)];
+    assert_eq!(own.map(|ms| cfg.buy_quiet_for(ms)), [30, 0, 10, 80, 80]);
+    cfg.buy_batch_ms = 0;
     assert_eq!(cfg.buy_quiet(), 0);
+    assert_eq!(own.map(|ms| cfg.buy_quiet_for(ms)), [0; 5]);
     Ok(())
 }
 
 #[tokio::test]
 async fn a_buy_sweep_is_decided_after_its_quiet_gap_while_the_window_is_still_open() -> Result<()> {
+    // That another account is not waited for is nothing to this one.
+    sweep(1_000, 1, 0).await
+}
+/// For everybody the wait outlasts the test. The one account is not waited for: each of its
+/// fills is decided on as it comes.
+#[tokio::test]
+async fn an_account_that_is_not_waited_for_is_decided_on_at_once() -> Result<()> {
+    sweep(60_000, 0, 0).await
+}
+/// The same for a wait of its own that is shorter than that for everybody.
+#[tokio::test]
+async fn an_account_with_a_wait_of_its_own_is_decided_on_after_that() -> Result<()> {
+    sweep(60_000, 0, 100).await
+}
+/// A connection pushes two orders of one sweep of the first account, and a third later. The
+/// fills of everybody are waited for `quiet`, those of the account with the number `which`
+/// for `own`. Where that is nothing, the second order comes once the first is decided on.
+/// Where it is another's, the second comes after a moment.
+async fn sweep(quiet: u64, which: usize, own: u32) -> Result<()> {
     let (mut cfg, w) = settings()?;
     cfg.expiry = 30_000;
     cfg.book_age = 30_000;
     // The window outlasts the test: only the quiet gap can hand the sweep on in time.
     cfg.buy_batch_ms = 60_000;
-    cfg.buy_quiet_ms = 100;
+    cfg.buy_quiet_ms = quiet;
+    let apart = which == 0 && own == 0;
     let m = market()?;
     let t = now();
     let up = m
@@ -4102,6 +4138,12 @@ async fn a_buy_sweep_is_decided_after_its_quiet_gap_while_the_window_is_still_op
     let (listener, ws) = local_ws().await?;
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("test.sqlite");
+    let rule = crate::risk::WalletRule {
+        buy_quiet_ms: Some(own),
+        ..Default::default()
+    };
+    let whose = &w.accounts[which].address;
+    crate::risk::set_wallet_rule(&db::open(&path)?, whose, Some(rule), t)?;
     let net = Network::new(
         &path,
         cfg,
@@ -4134,6 +4176,7 @@ async fn a_buy_sweep_is_decided_after_its_quiet_gap_while_the_window_is_still_op
         );
     }
     let (release, released) = tokio::sync::oneshot::channel::<()>();
+    let (go_on, second_due) = tokio::sync::oneshot::channel::<()>();
     let srv = tokio::spawn(async move {
         let mut s = upgrade(&listener, false).await?;
         for i in 1..=5 {
@@ -4155,6 +4198,11 @@ async fn a_buy_sweep_is_decided_after_its_quiet_gap_while_the_window_is_still_op
             )
         };
         s.send(push(&first)).await?;
+        if apart {
+            let _ = second_due.await;
+        } else if which != 0 {
+            sleep(Duration::from_millis(300)).await;
+        }
         s.send(push(&second)).await?;
         // The connection stays open and silent until the test has seen the decision.
         let _ = released.await;
@@ -4171,8 +4219,12 @@ async fn a_buy_sweep_is_decided_after_its_quiet_gap_while_the_window_is_still_op
     };
     let session = net.chain_session(0);
     tokio::pin!(session);
+    let mut go_on = Some(go_on);
     let decided_in_time = async {
         for _ in 0..200 {
+            if apart && reason(1).is_ok() {
+                go_on.take().map(|go_on| go_on.send(()));
+            }
             if reason(2).is_ok() {
                 return true;
             }
@@ -4185,11 +4237,17 @@ async fn a_buy_sweep_is_decided_after_its_quiet_gap_while_the_window_is_still_op
         found = decided_in_time => found,
     };
     assert!(in_time, "the sweep waited for the end of its window");
-    // Both orders went into one decision, which takes the id of the last fill.
     assert_eq!(reason(2)?, "BUY");
-    assert!(reason(1).is_err());
     let parts = db::get::<Vec<String>>(&c, &format!("components:{}", id(2)))?;
-    assert_eq!(parts, Some(vec![id(1), id(2)]));
+    if apart {
+        // The first was not enough by itself, and counts with the second.
+        assert_eq!(reason(1)?, "未首次跨线");
+        assert_eq!(parts, None);
+    } else {
+        // Both orders went into one decision, which takes the id of the last fill.
+        assert!(reason(1).is_err());
+        assert_eq!(parts, Some(vec![id(1), id(2)]));
+    }
     // What comes after the gap is a sweep of its own, handed on when the session ends.
     release.send(()).unwrap();
     let ended = timeout(Duration::from_secs(8), &mut session).await?;

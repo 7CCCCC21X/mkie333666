@@ -320,8 +320,13 @@ fn a_side_of_a_round_has_one_chance_and_it_is_the_first() -> Result<()> {
     d.decided(&[&second, &first], "BUY", Some("x"))?;
     d.seen(&m, (A, U), &at(300, 1), "BUY")?;
     d.seen(&m, (A, D), &at(400, 4), "已暂停开仓")?;
+    // Another piece of its first buy on the other side, in the same block.
+    d.seen(&m, (A, D), &at(400, 9), "本波已触发过")?;
     let race = d.race()?;
     assert_eq!((race.chances(), race.legacy.0), (2, 2));
+    // The first was alone in its block: what came with it at once was in another.
+    assert_eq!(race.in_one, 1);
+    assert_eq!(race.json()["in_one"], json!({"n": 1, "share": "50.0"}));
     assert_eq!(race.legacy.1, a("140"));
     let got: Vec<_> = race
         .rows
@@ -475,7 +480,7 @@ fn others_are_held_against_the_same_chances() -> Result<()> {
     assert!(of_b.us.is_none() && names.is_empty(), "{names:?}");
     let page = d.page("2h")?;
     for line in [
-        "【甲】5 次机会\n本机器人：跟上 0/5（0.0%）：没买上 5 笔\n没下单的：已暂停开仓 5 次\n",
+        "【甲】5 次机会，100.0% 是一笔成交买完的\n本机器人：跟上 0/5（0.0%）：没买上 5 笔\n没下单的：已暂停开仓 5 次\n",
         "\n乙：跟上 2/5（40.0%）：同块在后 1 笔、下一区块 1 笔、晚 3 块以上 1 笔、只有挂单成交 1 笔、没买上 1 笔；中位晚 1 块，均价贵 0.003\n",
         "\n丙：跟上 0/2（0.0%）：同块在前 1 笔、晚 2 块 1 笔；中位晚 2 块，均价便宜 0.003\n",
     ] {
@@ -525,7 +530,7 @@ fn chances_on_the_newer_contract_are_told_apart() -> Result<()> {
     assert_eq!(us.dearer().as_deref(), Some("0.02"));
     assert_eq!(race.json()["v2"]["share"], "66.7");
     let page = d.page("")?;
-    let line = "【甲】3 次机会，2 次走新合约（不能提前下单）\n本机器人：跟上 3/3（100.0%）：下一区块 3 笔；中位晚 1 块，均价贵 0.02\n其中下过单的，跟上 3/3（100.0%）\n";
+    let line = "【甲】3 次机会，2 次走新合约（不能提前下单），100.0% 是一笔成交买完的\n本机器人：跟上 3/3（100.0%）：下一区块 3 笔；中位晚 1 块，均价贵 0.02\n其中下过单的，跟上 3/3（100.0%）\n";
     assert!(page.contains(line), "{page}");
     Ok(())
 }

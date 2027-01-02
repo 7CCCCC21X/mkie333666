@@ -998,20 +998,10 @@ pub fn prune(c: &mut Connection, now_ms: i64) -> Result<PruneStats> {
 }
 
 /// What takes the most room in the ledger: what it is, how many rows, and about how many
-/// bytes. The rows are counted along an index and their size is that of the newest hundred,
-/// so a ledger of gigabytes is not read for it.
+/// bytes. Rows are counted along an index, and few of them are measured, so a ledger of
+/// gigabytes is not read for it.
 pub fn weights(c: &Connection) -> Result<Vec<(&'static str, i64, i64)>> {
     let mut all = vec![];
-    let mut add = |what, rows: String, size: String| -> Result<()> {
-        let rows: i64 = c.query_row(&rows, [], |r| r.get(0))?;
-        if rows > 0 {
-            let each: f64 = c
-                .query_row(&size, [], |r| r.get::<_, Option<f64>>(0))?
-                .unwrap_or(0.0);
-            all.push((what, rows, (each * rows as f64) as i64));
-        }
-        Ok(())
-    };
     for (what, source) in [
         ("平台接口的成交记录", "rest"),
         ("按账号补账的成交记录", "signer"),
@@ -1019,44 +1009,83 @@ pub fn weights(c: &Connection) -> Result<Vec<(&'static str, i64, i64)>> {
         ("其他市场的成交", "unmapped"),
         ("提前看的记录", "ahead"),
     ] {
-        add(
-            what,
-            format!("SELECT count(*) FROM raw WHERE source='{source}' AND observed_ms>=0"),
-            format!(
-                "SELECT avg(length(CAST(payload AS BLOB))) FROM (SELECT payload FROM raw
-                 WHERE source='{source}' ORDER BY observed_ms DESC LIMIT 100)"
-            ),
-        )?;
+        let (rows, bytes) = raw_weight(c, source)?;
+        all.push((what, rows, bytes));
     }
+    // Of these, as many from either end: one end can be of an older version.
     for (what, prefix) in [
         ("决策用到的盘口（旧格式）", "book_ev"),
         ("决策明细", "diag"),
     ] {
         let of = format!("FROM kv WHERE key>'{prefix}:' AND key<'{prefix};'");
-        add(
-            what,
-            format!("SELECT count(*) {of}"),
-            format!(
-                "SELECT avg(length(CAST(value AS BLOB))) FROM (SELECT value {of} ORDER BY key DESC LIMIT 100)"
-            ),
-        )?;
+        let some = |way| format!("SELECT * FROM (SELECT value {of} ORDER BY key {way} LIMIT 50)");
+        let rows = format!("SELECT count(*) {of}");
+        let size = format!(
+            "SELECT avg(octet_length(value)) FROM ({} UNION ALL {})",
+            some("ASC"),
+            some("DESC")
+        );
+        all.push(weight(c, what, &rows, &size)?);
     }
-    add(
+    all.push(weight(
+        c,
         "盘口快照",
-        "SELECT count(*) FROM (SELECT 1 FROM books WHERE observed_ms>=0 LIMIT 1000000)".into(),
-        "SELECT avg(length(CAST(snapshot AS BLOB))) FROM (SELECT snapshot FROM books
-         ORDER BY observed_ms DESC LIMIT 100)"
-            .into(),
-    )?;
-    add(
+        "SELECT count(*) FROM (SELECT 1 FROM books WHERE observed_ms>=0 LIMIT 1000000)",
+        "SELECT avg(octet_length(snapshot)) FROM (SELECT snapshot FROM books
+         ORDER BY observed_ms DESC LIMIT 100)",
+    )?);
+    all.push(weight(
+        c,
         "市场信息",
-        "SELECT count(*) FROM market_frames".into(),
-        "SELECT avg(length(CAST(metadata AS BLOB))) FROM (SELECT metadata FROM market_frames
-         LIMIT 100)"
-            .into(),
-    )?;
+        "SELECT count(*) FROM market_frames",
+        "SELECT avg(octet_length(metadata)) FROM (SELECT metadata FROM market_frames LIMIT 100)",
+    )?);
+    all.retain(|(_, rows, _)| *rows > 0);
     all.sort_by_key(|(_, _, bytes)| std::cmp::Reverse(*bytes));
     Ok(all)
+}
+/// By the number of rows that `rows` counts and the mean size that `size` tells.
+fn weight(
+    c: &Connection,
+    what: &'static str,
+    rows: &str,
+    size: &str,
+) -> Result<(&'static str, i64, i64)> {
+    let rows: i64 = c.query_row(rows, [], |r| r.get(0))?;
+    let each: Option<f64> = c.query_row(size, [], |r| r.get(0))?;
+    Ok((what, rows, (each.unwrap_or(0.0) * rows as f64) as i64))
+}
+/// How many raw rows of this source there are, and about how many bytes. Older versions kept
+/// more of a trade than this one: so some are measured from every part of the time they are of.
+fn raw_weight(c: &Connection, source: &str) -> Result<(i64, i64)> {
+    const PARTS: i64 = 20;
+    let ends = c.query_row(
+        "SELECT (SELECT min(observed_ms) FROM raw WHERE source=?1),
+                (SELECT max(observed_ms) FROM raw WHERE source=?1)",
+        [source],
+        |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?)),
+    )?;
+    let (Some(from), Some(to)) = ends else {
+        return Ok((0, 0));
+    };
+    let step = (to - from) / PARTS + 1;
+    let mut q = c.prepare_cached(
+        "SELECT (SELECT count(*) FROM raw WHERE source=?1 AND observed_ms>=?2 AND observed_ms<?3),
+                (SELECT avg(octet_length(payload)) FROM (SELECT payload FROM raw
+                 WHERE source=?1 AND observed_ms>=?2 AND observed_ms<?3
+                 ORDER BY observed_ms LIMIT 10))",
+    )?;
+    let (mut rows, mut bytes) = (0, 0);
+    for part in 0..PARTS {
+        let from = from + part * step;
+        let (n, each): (i64, Option<f64>) = q
+            .query_row(params![source, from, from + step], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        rows += n;
+        bytes += (each.unwrap_or(0.0) * n as f64) as i64;
+    }
+    Ok((rows, bytes))
 }
 /// "1.9 GB", or "47 MB".
 pub fn size_cn(bytes: i64) -> String {
@@ -2578,16 +2607,26 @@ mod tests {
         Ok(())
     }
 
-    /// What takes the room is told by the number of rows and the size of the newest ones, the
-    /// heaviest first. What is not there is not in it.
+    /// What takes the room is told by the number of rows and the size of some of them, the
+    /// heaviest first. Rows that an older version wrote are longer than those of today, and
+    /// count with their own size. What is not there is not in it.
     #[test]
     fn the_heaviest_records_come_first() -> Result<()> {
         let c = memory()?;
         assert_eq!(weights(&c)?, []);
+        // Two thirds are of before, 9 kB each, and the last of today, 1 kB each.
         for n in 0..300 {
-            // The first ones were longer than those of today.
-            let pad = "x".repeat(if n < 200 { 9_000 } else { 980 });
-            raw(&c, "rest", &format!("{n}"), 1_000 + n, &json!({"pad": pad}))?;
+            let pad = "x".repeat(if n < 200 { 8_990 } else { 990 });
+            raw(
+                &c,
+                "rest",
+                &format!("{n}"),
+                1_000 + n * 7,
+                &json!({"p": pad}),
+            )?;
+            // Of the markets with books in the old format, the newest have none.
+            let pad = "b".repeat(if n < 200 { 3_000 } else { 100 });
+            put(&c, &format!("book_ev:{:04}", 1_000 + n), &pad)?;
         }
         raw(&c, "chain", "a", 1, &json!({"pad": "z".repeat(5_000)}))?;
         for n in 0..40 {
@@ -2598,16 +2637,22 @@ mod tests {
             )?;
         }
         let all = weights(&c)?;
-        let told: Vec<(&str, i64, i64)> = all.iter().map(|x| (x.0, x.1, x.2 / 1_000)).collect();
+        let told: Vec<(&str, i64)> = all.iter().map(|x| (x.0, x.1)).collect();
         assert_eq!(
             told,
             [
-                ("平台接口的成交记录", 300, 297),
-                ("盘口快照", 40, 160),
-                ("决策明细", 40, 80),
-                ("链上成交", 1, 5),
+                ("平台接口的成交记录", 300),
+                ("决策用到的盘口（旧格式）", 300),
+                ("盘口快照", 40),
+                ("决策明细", 40),
+                ("链上成交", 1),
             ]
         );
+        // The first is 1.9 MB, and is told within a few per cent.
+        let kb: Vec<i64> = all.iter().map(|x| x.2 / 1_000).collect();
+        assert!((1_850..1_950).contains(&kb[0]), "{kb:?}");
+        assert!((300..700).contains(&kb[1]), "{kb:?}");
+        assert_eq!(kb[2..], [160, 80, 5]);
         let sizes = [
             (47 << 20, "47 MB"),
             (1 << 30, "1.0 GB"),

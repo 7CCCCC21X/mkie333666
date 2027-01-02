@@ -83,6 +83,8 @@ const MIN_ALLOWED_FILL_RATIO: Amount = Amount(10 * ONE.0 / 100);
 pub const MOST_ADDS: u32 = 10;
 /// Maximum permitted minimum add-on interval in milliseconds (5 minutes).
 const MOST_ADD_INTERVAL_MS: u32 = 300_000;
+/// As long as the config file may have it: see `Config::buy_quiet_ms`.
+const MOST_BUY_QUIET_MS: u32 = 250;
 /// How far below the tip a block that the chain has made final has to stand at least before
 /// it counts as confirmed for the bot's own orders and wallet, where that is asked for (see
 /// `Risk::final_sooner`). By the chain's rules a block becomes final two blocks after it at
@@ -446,6 +448,12 @@ pub struct WalletRule {
     pub catchup_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub small_fill_accumulate: Option<bool>,
+    /// How long the rest of a buy of this wallet is waited for, instead of
+    /// `Config::buy_quiet_ms`. 0 waits for nothing. A matter of speed, not of risk: the
+    /// pieces of a buy are then decided on one by one, each within all limits. Without
+    /// effect on an account of Polymarket, whose buys come another way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buy_quiet_ms: Option<u32>,
 }
 impl WalletRule {
     pub fn is_empty(&self) -> bool {
@@ -469,6 +477,7 @@ impl WalletRule {
             && self.add_min_interval_ms.is_none()
             && self.catchup_enabled.is_none()
             && self.small_fill_accumulate.is_none()
+            && self.buy_quiet_ms.is_none()
     }
     pub fn problems(&self) -> Vec<String> {
         let most = Amount(MOST * ONE.0);
@@ -578,6 +587,9 @@ impl WalletRule {
                 "单钱包加仓最小间隔最多 {MOST_ADD_INTERVAL_MS} 毫秒"
             ));
         }
+        if self.buy_quiet_ms.is_some_and(|v| v > MOST_BUY_QUIET_MS) {
+            p.push(format!("单钱包买入合并等待最多 {MOST_BUY_QUIET_MS} 毫秒"));
+        }
         p
     }
     /// Like [`Self::problems`], also validating cross-field consistency with global `risk` (A13):
@@ -656,6 +668,12 @@ impl WalletRule {
             let all = risk.add_min_interval_ms;
             lines.push(format!(
                 "加仓最小间隔填的 {own} 毫秒短于全局的 {all} 毫秒，按 {all} 毫秒生效"
+            ));
+        }
+        let held = cfg.buy_quiet_for(self.buy_quiet_ms);
+        if let Some(own) = self.buy_quiet_ms.filter(|&ms| u64::from(ms) > held) {
+            lines.push(format!(
+                "买入合并等待填的 {own} 毫秒超过一笔买入最多等的 {held} 毫秒，按 {held} 毫秒生效"
             ));
         }
         lines
@@ -746,6 +764,11 @@ impl WalletRule {
                 }
                 .into(),
             );
+        }
+        match self.buy_quiet_ms {
+            Some(0) => parts.push("买入不等合并".into()),
+            Some(ms) => parts.push(format!("买入合并等待 {ms} 毫秒")),
+            None => {}
         }
         if parts.is_empty() {
             "沿用全局风控".into()
@@ -3062,6 +3085,12 @@ fn change_by(
 /// All configured per-wallet independent risk overrides.
 pub fn wallet_rules(c: &Connection) -> Result<BTreeMap<String, WalletRule>> {
     Ok(db::get(c, WALLET_RULES)?.unwrap_or_default())
+}
+
+/// How long the rest of a buy is waited for, for the wallets that have a time of their own.
+pub fn buy_waits(c: &Connection) -> Result<BTreeMap<String, u32>> {
+    let own = |(wallet, rule): (String, WalletRule)| Some((wallet, rule.buy_quiet_ms?));
+    Ok(wallet_rules(c)?.into_iter().filter_map(own).collect())
 }
 
 /// Optimistic-concurrency revision token computed directly from an already-loaded rules map.

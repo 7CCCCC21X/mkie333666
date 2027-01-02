@@ -728,7 +728,10 @@ impl AccountCard {
             crate::poly::shown(&self.address),
         );
         let mut buttons = vec![];
-        for f in RULES.iter().filter(|f| !FIRST.contains(&f.code)) {
+        let here = |f: &&Field<WalletRule>| {
+            !(FIRST.contains(&f.code) || self.poly && f.code == PREDICT_ONLY)
+        };
+        for f in RULES.iter().filter(here) {
             let own = f.get(&self.rule, cfg);
             let (shown, word) = match own {
                 Some(v) => (format!("{}（单独）", f.show(v)), f.show(v)),

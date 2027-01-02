@@ -1214,6 +1214,8 @@ pub fn watch(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
                     "add_min_interval_ms":(eff_add_min_interval_ms > 0).then_some(eff_add_min_interval_ms),
                     "catchup_enabled":crate::net_pos::effective_catchup(&risk, rule),
                     "small_fill_accumulate":crate::net_pos::effective_small_accum(&risk, rule),
+                    "buy_quiet_ms":(!crate::poly::is(a))
+                        .then(|| cfg.buy_quiet_for(rule.and_then(|r| r.buy_quiet_ms))),
                 });
                 if let Value::Object(map) = extra {
                     eo.extend(map);

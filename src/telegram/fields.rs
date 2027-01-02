@@ -203,7 +203,7 @@ fn count(v: Option<u32>) -> Option<Val> {
 
 /// What a single wallet can have of its own. Without a value of its own the one for
 /// everybody holds.
-pub(super) const RULES: [Field<WalletRule>; 20] = [
+pub(super) const RULES: [Field<WalletRule>; 21] = [
     Field {
         code: "ra",
         name: "跟单比例",
@@ -424,7 +424,19 @@ pub(super) const RULES: [Field<WalletRule>; 20] = [
         set: |r, v| r.small_fill_accumulate = v.map(Val::on),
         about: "对方的零碎买入是否攒到够一单再跟",
     },
+    Field {
+        code: PREDICT_ONLY,
+        name: "买入合并等待",
+        kind: Kind::Count("毫秒"),
+        quick: &["0", "10", "30"],
+        zero: "不等",
+        get: |r, _| count(r.buy_quiet_ms),
+        set: |r, v| r.buy_quiet_ms = v.map(Val::small),
+        about: "收到它的一笔买入后，再等多久看有没有紧跟着的下一笔，好合成一单。不等会快一点，但它分几笔买的会拆开跟。发 /race 看它有多少是一笔买完的",
+    },
 ];
+/// The setting that says nothing for an account of Polymarket.
+pub(super) const PREDICT_ONLY: &str = "bq";
 /// Those on the first page of the card of an account. The others have a page of their own.
 pub(super) const FIRST: [&str; 5] = ["ra", "fx", "md", "mo", "ch"];
 
@@ -482,6 +494,7 @@ pub(super) fn for_all(f: &Field<WalletRule>, r: &Risk, cfg: &Config) -> String {
         },
         "cu" => off(r.catchup_enabled),
         "sa" => off(r.small_fill_accumulate),
+        PREDICT_ONLY => format!("{} 毫秒", cfg.buy_quiet()),
         _ => String::new(),
     }
 }

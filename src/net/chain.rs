@@ -1043,7 +1043,7 @@ impl Network {
     /// waiting. `seen` is filled in along the way, whether or not the round goes through.
     async fn round(&self, range: u64, restart: bool, seen: &mut Found) -> Result<bool> {
         let watch = self.watch.clone();
-        let (previous, g, has_provisional) = self
+        let (previous, g, has_provisional, waits) = self
             .db
             .run(move |c| {
                 ensure!(
@@ -1056,9 +1056,14 @@ impl Network {
                     db::get::<Head>(c, "head")?,
                     Graph::load(c, &watch)?,
                     has_prov,
+                    // Only a matter of speed: what cannot be read is told where it counts.
+                    crate::risk::buy_waits(c).unwrap_or_default(),
                 ))
             })
             .await?;
+        if self.cache.read().await.waits != waits {
+            self.cache.write().await.waits = waits;
+        }
         let mut confirmed = self
             .newest()
             .await?
@@ -2580,7 +2585,13 @@ impl Network {
             heads.keep(block.clone());
             // Set again for every fill: a further fill of a buy sweep restarts its quiet gap.
             let opened = burst.first().map_or(seen, |(_, first)| first.at);
-            let quiet = buy_burst.then(|| self.cfg.buy_quiet());
+            let quiet = match log.owner() {
+                Ok(owner) if buy_burst => {
+                    let own = self.cache.read().await.waits.get(&owner).copied();
+                    Some(self.cfg.buy_quiet_for(own))
+                }
+                _ => buy_burst.then(|| self.cfg.buy_quiet()),
+            };
             let remaining =
                 (burst_due(opened, seen, batch_ms, quiet) - now()).clamp(0, batch_ms as i64) as u64;
             deadline = tokio::time::Instant::now() + Duration::from_millis(remaining);

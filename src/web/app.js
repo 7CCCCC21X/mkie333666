@@ -4224,6 +4224,9 @@
     $('wr-max-adds').value = r.maxAdds !== undefined && r.maxAdds !== null ? String(r.maxAdds) : '';
     if ($('wr-add-max-order')) $('wr-add-max-order').value = r.addMaxOrder !== undefined && r.addMaxOrder !== null ? String(r.addMaxOrder) : '';
     if ($('wr-add-min-interval')) $('wr-add-min-interval').value = r.addMinIntervalMs !== undefined && r.addMinIntervalMs !== null ? String(r.addMinIntervalMs) : '';
+    // The buys of an account on Polymarket come another way, where this says nothing.
+    $('wr-buy-quiet-row').hidden = !!polyAddress(addr);
+    $('wr-buy-quiet').value = r.buyQuietMs !== undefined && r.buyQuietMs !== null ? String(r.buyQuietMs) : '';
     ruleError('');
     $('rule-save').disabled = false;
     $('rule-clear').disabled = false;
@@ -4430,6 +4433,11 @@
           rule.addMinIntervalMs = Number(mit);
         }
       }
+    }
+    const wait = $('wr-buy-quiet').value.trim();
+    if (wait) {
+      if (!/^\d{1,3}$/.test(wait) || Number(wait) > 250) bad.push('买入合并等待（0–250 毫秒）');
+      else rule.buyQuietMs = Number(wait);
     }
     if (rule.maxAdds !== undefined && rule.maxAdds > 10) {
       bad.push('同向加仓上限（0–10）');
@@ -5700,6 +5708,7 @@
     ], runners, { empty: '还没有谁跟在它后面买过' }));
     const notes = [];
     if (r.v2.n) notes.push(num(r.v2.n, 0) + ' 次机会（' + r.v2.share + '%）走新合约，这种不能提前下单。');
+    notes.push(r.in_one.share + '% 的首笔买入是一笔成交买完的，其余在同一个区块里分成了几笔。机器人收到买入后等一小会儿，就是为了把这几笔合成一单。几乎都一笔买完的，可以在它的单钱包风控里把“买入合并等待”填 0，收到就跟。');
     if (r.us) {
       notes.push(r.ordered.all
         ? '我们下过单的 ' + num(r.ordered.all, 0) + ' 次里跟上 ' + num(r.ordered.hits, 0) + ' 次（' + r.ordered.rate + '%）。'

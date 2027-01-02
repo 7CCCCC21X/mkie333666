@@ -3083,6 +3083,25 @@ async fn the_fixed_chase_is_changed_on_the_console() -> Result<()> {
     let row = accounts.iter().find(|a| a["address"] == json!(who));
     let row = &row.context("no row")?["effective_rule"];
     assert_eq!(row["chase"], json!("0.2"));
+    // How long the rest of its buys is waited for: as for everybody, until it is set.
+    assert_eq!(row["buy_quiet_ms"], json!(30));
+    for (own, held) in [(Some(0), 0), (Some(250), 80), (None, 30)] {
+        let revision = decided_on(&s.get("/api/watch", Some(TOKEN)).await?.body);
+        let rule = own.map(|ms| json!({"buyQuietMs": ms}));
+        let saved = json!({"wallet": who, "rule": rule, "revision": revision});
+        let saved = s.post_json("/api/wallet-rule", &saved).await?;
+        assert_eq!(saved.status, 200, "{}", saved.body);
+        let rows = saved.body["accounts"].as_array().context("no accounts")?;
+        let row = rows.iter().find(|a| a["address"] == json!(who));
+        let row = row.context("no row")?;
+        assert_eq!(row["effective_rule"]["buy_quiet_ms"], json!(held));
+        assert_eq!(row["rule"]["buyQuietMs"], json!(own));
+    }
+    let revision = decided_on(&s.get("/api/watch", Some(TOKEN)).await?.body);
+    let long = json!({"wallet": who, "rule": {"buyQuietMs": 251}, "revision": revision});
+    let long = s.post_json("/api/wallet-rule", &long).await?;
+    assert_eq!(long.status, 409, "{}", long.body);
+    assert!(long.body["error"].as_str().unwrap().contains("250 毫秒"));
 
     // A percentage or cents typed by mistake is refused with the reason.
     let current = now_in_force["risk"].clone();

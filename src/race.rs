@@ -27,9 +27,6 @@ use std::{collections::BTreeMap, fmt::Write};
 /// A chance is only counted once it is this old: whoever follows needs a few blocks, and the
 /// last moments of the stretch that is looked at would count as missed otherwise.
 const GRACE_MS: i64 = 30_000;
-/// A decision is kept under the time of its last fill. One that is this much later than another
-/// can have no earlier fill: those that are bought after at once come within a moment.
-const BURST_MS: i64 = 10_000;
 /// How many accounts are looked at, those that are followed first.
 const ACCOUNTS: usize = 12;
 /// How many others are set against each of them.
@@ -69,12 +66,20 @@ struct Did {
 #[derive(Clone, Debug, Default)]
 struct Buys {
     first: Option<(Buy, Did)>,
+    /// How many fills each of the first blocks has in which it took offers.
+    blocks: BTreeMap<u64, usize>,
     /// It had offers of its own taken.
     passive: bool,
     /// A buy of it cannot be read back.
     unread: bool,
 }
 impl Buys {
+    /// Whether the first buy was all there was in its block. The bot waits a moment for the
+    /// rest of a buy, which is of use to those that come in pieces.
+    fn in_one(&self) -> bool {
+        let pieces = |(buy, _): &(Buy, Did)| self.blocks.get(&buy.place.block).copied();
+        self.first.as_ref().and_then(pieces) == Some(1)
+    }
     fn spot(&self, theirs: &Place) -> Spot {
         match &self.first {
             Some((buy, _)) => Spot::between(theirs, &buy.place),
@@ -159,15 +164,11 @@ impl Rounds {
             };
             let at: i64 = r.get(3)?;
             let key = (wallet, dir);
-            let first = found.get(&key);
-            if first.is_some_and(|first| at > first + BURST_MS) {
+            // Each has the time of the earliest fill in it: a later one has none before these.
+            if found.get(&key).is_some_and(|first| at > *first) {
                 continue;
             }
-            // A later one can only have an earlier fill in it if there are several.
             let parts = db::get::<Vec<String>>(c, &format!("components:{id}"))?;
-            if parts.is_none() && first.is_some_and(|first| at > *first) {
-                continue;
-            }
             let fills = fills(c, &parts.unwrap_or_else(|| vec![id]), m, &key.0)?;
             let of = self.buys.entry(key.0.clone()).or_default();
             let of = of.entry((m.id.clone(), dir)).or_default();
@@ -176,6 +177,9 @@ impl Rounds {
                 continue;
             };
             of.passive |= fills.iter().any(|f| !f.taker);
+            for f in fills.iter().filter(|f| f.taker) {
+                *of.blocks.entry(f.block).or_default() += 1;
+            }
             let taken = fills.iter().filter(|f| f.taker);
             let Some(f) = taken.min_by_key(|f| Place::of(f)) else {
                 continue;
@@ -366,6 +370,8 @@ pub struct Race {
     /// those of the older kind can be bought before a block holds them.
     pub legacy: (usize, Amount),
     pub v2: (usize, Amount),
+    /// How many of its chances were a single fill, with no other in the same block.
+    pub in_one: usize,
     /// The bot, over the chances that it was to follow.
     pub us: Option<Runner>,
     /// The other accounts that bought any of it, those that kept up most first.
@@ -390,6 +396,7 @@ impl Race {
             "legacy": {"n": self.legacy.0, "cash": self.legacy.1},
             "v2": {"n": self.v2.0, "cash": self.v2.1,
                 "share": percent(self.v2.0, self.chances())},
+            "in_one": {"n": self.in_one, "share": percent(self.in_one, self.chances())},
             "us": self.us.as_ref().map(Runner::json), "others": others,
             "ordered": self.ordered.json(), "skipped": self.skipped, "rows": self.rows,
         })
@@ -434,6 +441,7 @@ pub fn races(c: &Connection, cfg: &Config, w: &Watchlist, from: i64, to: i64) ->
             follow: listed.contains(wallet),
             legacy: (0, ZERO),
             v2: (0, ZERO),
+            in_one: 0,
             us: None,
             others: vec![],
             ordered: Tally::default(),
@@ -449,6 +457,7 @@ pub fn races(c: &Connection, cfg: &Config, w: &Watchlist, from: i64, to: i64) ->
                 &mut race.legacy
             };
             *kind = (kind.0 + 1, kind.1.plus(theirs.cash)?);
+            race.in_one += usize::from(all.buys[wallet][half].in_one());
             if !live || !did.followed {
                 continue;
             }
@@ -559,6 +568,9 @@ pub fn page(c: &Connection, cfg: &Config, w: &Watchlist, arg: &str, t: i64) -> R
         write!(s, "\n【{}】{} 次机会", x.name, x.chances()).ok();
         if x.v2.0 > 0 {
             write!(s, "，{} 次走新合约（不能提前下单）", x.v2.0).ok();
+        }
+        if let Some(share) = percent(x.in_one, x.chances()) {
+            write!(s, "，{share}% 是一笔成交买完的").ok();
         }
         if let Some(us) = &x.us {
             write!(s, "\n{}", us.line()).ok();

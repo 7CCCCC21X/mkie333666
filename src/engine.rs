@@ -535,55 +535,52 @@ fn risk_snapshot_hash(risk: &Risk) -> Result<String> {
     Ok(crate::protocol::keccak(serde_json::to_string(risk)?))
 }
 
-/// Records durable decision/miss orderbook evidence in `kv["book_ev:{market}"]` so
-/// compact-mode `flush_books` materializes and preserves every trade/miss snapshot without
-/// touching the `books` table on the hot decision path (B15).
+/// The times of the books that decisions on a market saw: `kv["book_ev:{market}"]`.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Pinned {
+    pinned_times: Vec<i64>,
+    updated_ms: i64,
+    /// An older version kept the books themselves in here.
+    #[serde(skip_serializing)]
+    pinned_rows: Vec<PinnedRow>,
+}
+#[derive(Deserialize)]
+struct PinnedRow {
+    time: i64,
+    observed: i64,
+    snapshot: String,
+}
+/// For how many of its books a market keeps them, the newest.
+const PINNED: usize = 16;
+/// Keeps the book that a trade or a miss was decided on. Where only the latest book of a
+/// market is stored, `flush_books` leaves those that are listed here (B15). Each is written
+/// once: this is on the way to an order, and all of them used to be read and written again
+/// with every decision.
 fn pin_book_evidence(c: &Connection, market: &str, book: &Book, observed: i64) -> Result<()> {
     let key = format!("book_ev:{market}");
-    let mut rows: Vec<(i64, i64, String)> = db::get::<serde_json::Value>(c, &key)?
-        .and_then(|v| {
-            v["pinned_rows"].as_array().map(|arr| {
-                arr.iter()
-                    .filter_map(|item| {
-                        Some((
-                            item["time"].as_i64()?,
-                            item["observed"].as_i64()?,
-                            item["snapshot"].as_str()?.to_owned(),
-                        ))
-                    })
-                    .collect()
-            })
-        })
+    // A row that reads as something else is as good as none.
+    let mut kept = db::get::<serde_json::Value>(c, &key)?
+        .and_then(|v| serde_json::from_value::<Pinned>(v).ok())
         .unwrap_or_default();
-    if !rows.iter().any(|(t, _, _)| *t == book.time) {
-        rows.push((book.time, observed, serde_json::to_string(book)?));
-        rows.sort_by_key(|(t, _, _)| *t);
-        if rows.len() > 16 {
-            let drop_n = rows.len() - 16;
-            rows.drain(0..drop_n);
-        }
+    let known = kept.pinned_times.contains(&book.time);
+    if known && kept.pinned_rows.is_empty() {
+        return Ok(());
     }
-    let times: Vec<i64> = rows.iter().map(|(t, _, _)| *t).collect();
-    let pinned_rows: Vec<serde_json::Value> = rows
-        .into_iter()
-        .map(|(t, obs, snap)| {
-            serde_json::json!({
-                "time": t,
-                "observed": obs,
-                "snapshot": snap,
-            })
-        })
-        .collect();
-    db::put(
-        c,
-        &key,
-        &serde_json::json!({
-            "pinned_times": times,
-            "pinned_rows": pinned_rows,
-            "updated_ms": observed,
-        }),
-    )?;
-    Ok(())
+    let mut store = c.prepare_cached("INSERT OR IGNORE INTO books VALUES(?,?,?,?)")?;
+    for old in std::mem::take(&mut kept.pinned_rows) {
+        store.execute(params![market, old.time, old.observed, old.snapshot])?;
+    }
+    if !known {
+        let snapshot = serde_json::to_string(book)?;
+        store.execute(params![market, book.time, observed, snapshot])?;
+        kept.pinned_times.push(book.time);
+        kept.pinned_times.sort_unstable();
+        let over = kept.pinned_times.len().saturating_sub(PINNED);
+        kept.pinned_times.drain(..over);
+    }
+    kept.updated_ms = observed;
+    db::put(c, &key, &kept)
 }
 
 fn load_pending_waits(c: &Connection) -> Result<BTreeMap<String, PendingWait>> {

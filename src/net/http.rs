@@ -53,6 +53,22 @@ impl std::fmt::Display for Limited {
     }
 }
 impl std::error::Error for Limited {}
+/// A read was answered with this HTTP status, which is no success.
+#[derive(Debug)]
+pub(crate) struct Status(u16);
+impl Status {
+    /// Whether `e` says that the request itself was not to the other side's liking.
+    pub(crate) fn bad_request(e: &anyhow::Error) -> bool {
+        e.downcast_ref::<Self>()
+            .is_some_and(|status| matches!(status.0, 400 | 422))
+    }
+}
+impl std::fmt::Display for Status {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "只读请求 HTTP {}", self.0)
+    }
+}
+impl std::error::Error for Status {}
 /// What one node made of one request.
 enum Answer {
     Data(Value),
@@ -271,11 +287,9 @@ fn limited(ms: i64) -> anyhow::Error {
     anyhow::anyhow!("节点限流中，约 {} 秒后可再请求", (ms.max(0) + 999) / 1000)
 }
 async fn payload(mut res: Response) -> Result<Value> {
-    ensure!(
-        res.status().is_success(),
-        "只读请求 HTTP {}",
-        res.status().as_u16()
-    );
+    if !res.status().is_success() {
+        return Err(Status(res.status().as_u16()).into());
+    }
     let mut body = Vec::new();
     while let Some(b) = res
         .chunk()

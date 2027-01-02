@@ -2771,6 +2771,151 @@ async fn rest_overlap_same_millisecond_late_pages_and_dynamic_market_metadata() 
     Ok(())
 }
 
+/// The first time an account is asked for, its last trade is wanted however old it is. From
+/// then on only what is newer is asked for, page by page, and a market always. Until both
+/// lists of an account have been read, nothing is left out. What comes is stored without the
+/// rest of the row. A service that does not take the filter is asked without it.
+#[tokio::test]
+async fn an_account_that_was_read_is_asked_only_for_what_is_new() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let m = market()?;
+    let who = w.accounts[0].address.clone();
+    let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let trades = Arc::new(std::sync::Mutex::new(vec![now() - 86_400_000]));
+    // Whether the newer service is down, and whether the filter is refused.
+    let (down, refuses) = (
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (heard, have, v2, strict) = (asked.clone(), trades.clone(), down.clone(), refuses.clone());
+    let signer = who.clone();
+    let mock = Mock::start(move |line, _| {
+        let path = line.split_whitespace().nth(1).unwrap_or_default().to_owned();
+        let of = |key: &str| {
+            let (_, query) = path.split_once('?')?;
+            let all = query.split('&').filter_map(|kv| kv.split_once('='));
+            all.filter(|(k, _)| *k == key).map(|(_, v)| v.to_owned()).next()
+        };
+        heard.lock().unwrap().push(path.clone());
+        if path.starts_with("/v2/") {
+            return if v2.load(SeqCst) { (500, json!({})) } else { (200, json!({"data": []})) };
+        }
+        let newer = of("executedAfter").map(|t| t.parse::<i64>().unwrap());
+        if strict.load(SeqCst) && newer.is_some() {
+            return (400, json!({"success": false}));
+        }
+        let row = |t: i64| json!({"market": {"id": 77, "description": "x".repeat(3_000)}, "executedAt": t,
+            "transactionHash": keccak(format!("tx{t}")), "amountFilled": "100", "priceExecuted": "0.5",
+            "taker": {"signer": signer, "quoteType": "Bid", "outcome": "Up", "amount": "100",
+                "hash": keccak(format!("o{t}")), "price": "0.57", "fee": "0"},
+            "makers": [{"signer": format!("0x{:040x}", 5), "pad": "y".repeat(3_000)}]});
+        // The newest first, two to a page.
+        let mut all = have.lock().unwrap().clone();
+        all.sort_by_key(|t| std::cmp::Reverse(*t));
+        all.retain(|t| newer.is_none_or(|from| *t > from));
+        let from: usize = of("after").map_or(0, |n| n.parse().unwrap());
+        let page: Vec<Value> = all.iter().skip(from).take(2).map(|t| row(*t)).collect();
+        let next = (all.len() > from + 2).then(|| (from + 2).to_string());
+        (200, json!({"data": page, "cursor": next}))
+    })
+    .await?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("state");
+    let clients = ReadClients::local(mock.url.clone(), local_ws().await?.1)?;
+    let net = Network::new(&path, cfg.clone(), w, clients, vec![m.clone()])?;
+    let c = db::open(&path)?;
+    let last = |key: &str| db::get::<i64>(&c, &format!("{key}:{who}"));
+    // The requests since the last look, and the time that each asked for something after.
+    let since = || -> Vec<(bool, Option<i64>, bool)> {
+        let all = std::mem::take(&mut *asked.lock().unwrap());
+        all.iter()
+            .map(|p| {
+                let time = p.split("executedAfter=").nth(1);
+                let time = time.map(|t| t.split('&').next().unwrap().parse().unwrap());
+                (p.starts_with("/v2/"), time, p.contains("&after="))
+            })
+            .collect()
+    };
+    let old = trades.lock().unwrap()[0];
+
+    // The other service fails: the account has not been read to the end.
+    assert!(net.scan(None, Some(&who)).await.is_err());
+    assert_eq!(since(), [(false, None, false), (true, None, false)]);
+    assert_eq!(
+        (last("last_bet_api")?, last("bet_backfilled")?),
+        (Some(old), None)
+    );
+    down.store(false, SeqCst);
+    net.scan(None, Some(&who)).await?;
+    assert_eq!(since(), [(false, None, false), (true, None, false)]);
+    assert!(last("bet_backfilled")?.is_some());
+
+    // Nothing has happened since: both are asked for what is newer than the last reading,
+    // less the time in which a trade can come late.
+    let read = now();
+    net.scan(None, Some(&who)).await?;
+    let calls = since();
+    assert_eq!(calls.iter().map(|x| x.0).collect::<Vec<_>>(), [false, true]);
+    for (_, time, _) in &calls {
+        let late = read - time.context("no filter")?;
+        assert!(
+            (cfg.overlap_ms..cfg.overlap_ms + 8_000).contains(&late),
+            "{late}"
+        );
+    }
+    assert_eq!(last("last_bet_api")?, Some(old));
+
+    // Three new trades on two pages. The filter stays on the second.
+    let t = now();
+    trades.lock().unwrap().extend([t - 3, t - 2, t - 1]);
+    net.scan(None, Some(&who)).await?;
+    let calls = since();
+    assert_eq!(
+        calls.iter().map(|x| (x.0, x.2)).collect::<Vec<_>>(),
+        [(false, false), (false, true), (true, false)]
+    );
+    assert!(calls[0].1.is_some() && calls[0].1 == calls[1].1);
+    assert_eq!(last("last_bet_api")?, Some(t - 1));
+    let (n, longest): (i64, i64) = c.query_row(
+        "SELECT count(*),max(length(payload)) FROM raw WHERE source='signer'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert!(n == 3 && longest < 700, "{n} {longest}");
+
+    // A market is asked for in that way from the first time on.
+    net.scan(Some(&m), None).await?;
+    let calls = since();
+    let from = m.start.min(read) - cfg.overlap_ms - 1;
+    assert!(
+        calls
+            .iter()
+            .all(|x| x.1.is_some_and(|t| (from..from + 8_000).contains(&t))),
+        "{calls:?}"
+    );
+    let legs = || -> Result<i64> {
+        Ok(
+            c.query_row("SELECT count(*) FROM raw WHERE source='rest'", [], |r| {
+                r.get(0)
+            })?,
+        )
+    };
+    assert_eq!(legs()?, 3);
+
+    // The filter is not taken. The list is read all the same, and nothing is stored twice.
+    refuses.store(true, SeqCst);
+    net.scan(Some(&m), None).await?;
+    let calls = since();
+    assert!(
+        calls[0].1.is_some() && calls[1..].iter().all(|x| x.1.is_none()),
+        "{calls:?}"
+    );
+    assert_eq!(calls.len(), 3);
+    assert_eq!(legs()?, 3);
+    assert!(!db::flag(&c, "lock:77")?);
+    Ok(())
+}
+
 /// How 2026-12-19 went: an address is added in Telegram while a market runs. The next REST
 /// scan of the market lists its fill from 20 s before, which the chain sync never fetched:
 /// the market stays open. A later fill that only REST shows still freezes it.
@@ -7706,6 +7851,32 @@ async fn b15_compact_trailing_edge_and_pinned_decision_book_evidence() -> Result
         asks.contains(&amount("0.05")),
         "B15: trailing-edge crash price 0.05 inside 2s throttle must not be dropped: {asks:?}"
     );
+
+    // The books of decisions are in the table by now, and only their times are listed.
+    net.db
+        .atomic(move |c| {
+            for n in 1..=3 {
+                c.execute(
+                    "INSERT INTO books VALUES('78',?1,?1,'{}')",
+                    [t0 - 10_000 * n],
+                )?;
+            }
+            let listed = json!({"pinned_times": [t0 - 30_000, t0 - 20_000], "updated_ms": t0});
+            db::put(c, "book_ev:78", &listed)
+        })
+        .await?;
+    let latest = Book {
+        time: t0,
+        bids: vec![(amount("0.48"), amount("500"))],
+        asks: vec![(amount("0.49"), amount("500"))],
+    };
+    net.snapshot_book("78", latest).await?;
+    net.flush_books_force().await?;
+    let mut q = c.prepare("SELECT time_ms FROM books WHERE market='78' ORDER BY time_ms")?;
+    let left: Vec<i64> = q
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    assert_eq!(left, [t0 - 30_000, t0 - 20_000, t0]);
     Ok(())
 }
 

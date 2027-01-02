@@ -1,7 +1,7 @@
 //! Predict's public read API. Unknown/missing wire fields never imply permission to trade.
 use super::{
     Network, backoff,
-    http::{Limited, ReadClients},
+    http::{Limited, ReadClients, Status},
     socket,
 };
 use crate::{
@@ -1440,15 +1440,27 @@ impl Network {
         } else {
             format!("cursor:{field_name}:{id}")
         };
-        let lookup = key.clone();
-        let from = self
+        let (lookup, backfilled) = (key.clone(), format!("bet_backfilled:{id}"));
+        let (since, known) = self
             .db
-            .run(move |c| db::get::<i64>(c, &lookup))
-            .await?
-            .unwrap_or_else(|| market.map_or(started, |m| m.start.min(started)))
+            .run(move |c| {
+                let known = db::get::<i64>(c, &backfilled)?.is_some();
+                Ok((db::get::<i64>(c, &lookup)?, known))
+            })
+            .await?;
+        let from = since.unwrap_or_else(|| market.map_or(started, |m| m.start.min(started)))
             - self.cfg.overlap_ms;
         let mut seen = BTreeSet::new();
         let mut query = vec![(field_name, id.clone()), ("first", "100".to_string())];
+        // Older ones are not asked for. They were read all the same, a hundred at a time and
+        // each with the whole description of its market, only to be left out below: half a
+        // megabyte for an account that has done nothing since. The first time an account is
+        // asked for, its last trade is wanted however old it is.
+        let newer = ("executedAfter", (from - 1).max(0).to_string());
+        if market.is_some() || since.is_some() && known {
+            query.push(newer);
+        }
+        let mut asked = query.len();
         loop {
             let page = if use_v2 {
                 self.http.get_v2("orders/matches", &query).await
@@ -1461,6 +1473,13 @@ impl Network {
                 && let Some(until) = page.as_ref().err().and_then(Limited::until)
             {
                 sleep(Duration::from_millis((until - now()).max(0) as u64)).await;
+                continue;
+            }
+            // Without these lists markets freeze. A service that does not take the filter is
+            // asked as before.
+            if asked == 3 && page.as_ref().is_err_and(Status::bad_request) {
+                query.remove(2);
+                asked = 2;
                 continue;
             }
             let page_opt = page?;
@@ -1564,7 +1583,7 @@ impl Network {
                             for payload in &batch {
                                 if row_matches_signer(payload, &a) {
                                     let key = keccak(format!("{a}:{payload}"));
-                                    db::raw(c, "signer", &key, stamp, payload)?;
+                                    db::raw(c, "signer", &key, stamp, &matches::kept(payload, &a))?;
                                     if let Ok(ts) =
                                         field(payload, &["executedAt", "createdAt", "timestamp"])
                                             .and_then(timestamp)
@@ -1600,7 +1619,7 @@ impl Network {
                 seen.insert(next.clone()) && seen.len() < 500,
                 "成交分页不收敛"
             );
-            query.truncate(2);
+            query.truncate(asked);
             query.push(("after", next));
         }
         self.db.atomic(move |c| db::put(c, &key, &started)).await

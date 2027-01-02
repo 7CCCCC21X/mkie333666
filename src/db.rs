@@ -997,6 +997,76 @@ pub fn prune(c: &mut Connection, now_ms: i64) -> Result<PruneStats> {
     Ok(stats)
 }
 
+/// What takes the most room in the ledger: what it is, how many rows, and about how many
+/// bytes. The rows are counted along an index and their size is that of the newest hundred,
+/// so a ledger of gigabytes is not read for it.
+pub fn weights(c: &Connection) -> Result<Vec<(&'static str, i64, i64)>> {
+    let mut all = vec![];
+    let mut add = |what, rows: String, size: String| -> Result<()> {
+        let rows: i64 = c.query_row(&rows, [], |r| r.get(0))?;
+        if rows > 0 {
+            let each: f64 = c
+                .query_row(&size, [], |r| r.get::<_, Option<f64>>(0))?
+                .unwrap_or(0.0);
+            all.push((what, rows, (each * rows as f64) as i64));
+        }
+        Ok(())
+    };
+    for (what, source) in [
+        ("平台接口的成交记录", "rest"),
+        ("按账号补账的成交记录", "signer"),
+        ("链上成交", "chain"),
+        ("其他市场的成交", "unmapped"),
+        ("提前看的记录", "ahead"),
+    ] {
+        add(
+            what,
+            format!("SELECT count(*) FROM raw WHERE source='{source}' AND observed_ms>=0"),
+            format!(
+                "SELECT avg(length(CAST(payload AS BLOB))) FROM (SELECT payload FROM raw
+                 WHERE source='{source}' ORDER BY observed_ms DESC LIMIT 100)"
+            ),
+        )?;
+    }
+    for (what, prefix) in [
+        ("决策用到的盘口（旧格式）", "book_ev"),
+        ("决策明细", "diag"),
+    ] {
+        let of = format!("FROM kv WHERE key>'{prefix}:' AND key<'{prefix};'");
+        add(
+            what,
+            format!("SELECT count(*) {of}"),
+            format!(
+                "SELECT avg(length(CAST(value AS BLOB))) FROM (SELECT value {of} ORDER BY key DESC LIMIT 100)"
+            ),
+        )?;
+    }
+    add(
+        "盘口快照",
+        "SELECT count(*) FROM (SELECT 1 FROM books WHERE observed_ms>=0 LIMIT 1000000)".into(),
+        "SELECT avg(length(CAST(snapshot AS BLOB))) FROM (SELECT snapshot FROM books
+         ORDER BY observed_ms DESC LIMIT 100)"
+            .into(),
+    )?;
+    add(
+        "市场信息",
+        "SELECT count(*) FROM market_frames".into(),
+        "SELECT avg(length(CAST(metadata AS BLOB))) FROM (SELECT metadata FROM market_frames
+         LIMIT 100)"
+            .into(),
+    )?;
+    all.sort_by_key(|(_, _, bytes)| std::cmp::Reverse(*bytes));
+    Ok(all)
+}
+/// "1.9 GB", or "47 MB".
+pub fn size_cn(bytes: i64) -> String {
+    let mb = bytes as f64 / (1024.0 * 1024.0);
+    match mb >= 1024.0 {
+        true => format!("{:.1} GB", mb / 1024.0),
+        false => format!("{mb:.0} MB"),
+    }
+}
+
 /// Bounded scan cap for `health_stats` on high-volume snapshot tables so a bloated 20 GB
 /// SQLite file never stalls the web console or evicts the SQLite page cache.
 const HEALTH_SCAN_CAP: i64 = 20_000;
@@ -1425,6 +1495,33 @@ impl Drop for CompactTempGuard {
 pub fn compact_without_books(path: &Path, keep_books_hours: u32, time: i64) -> Result<Value> {
     compact(path, keep_books_hours, time, Duration::ZERO)
 }
+/// Copies the raw rows into the compacted file, in their order. What an older version stored
+/// whole of the venue's trade list is cut down to what is kept of new rows.
+fn copy_raw(tx: &Connection) -> Result<()> {
+    let others = |of: &str| {
+        format!(
+            "INSERT INTO main.raw SELECT source,id,observed_ms,payload FROM src_compact.raw
+             WHERE source{of}'rest'"
+        )
+    };
+    tx.execute(&others("<"), [])?;
+    let mut read = tx.prepare(
+        "SELECT id,observed_ms,payload FROM src_compact.raw WHERE source='rest' ORDER BY id",
+    )?;
+    let mut store = tx.prepare("INSERT INTO main.raw VALUES('rest',?,?,?)")?;
+    let mut rows = read.query([])?;
+    while let Some(r) = rows.next()? {
+        let payload = r.get_ref(2)?.as_str()?;
+        let cut = crate::matches::cut_down(payload);
+        store.execute(params![
+            r.get_ref(0)?.as_str()?,
+            r.get::<_, i64>(1)?,
+            cut.as_deref().unwrap_or(payload)
+        ])?;
+    }
+    tx.execute(&others(">"), [])?;
+    Ok(())
+}
 /// The same, but a command that is just running gets `wait` to finish.
 pub fn compact(path: &Path, keep_books_hours: u32, time: i64, wait: Duration) -> Result<Value> {
     ensure!(path.is_file(), "数据库文件不存在：{}", path.display());
@@ -1561,6 +1658,11 @@ pub fn compact(path: &Path, keep_books_hours: u32, time: i64, wait: Duration) ->
                     }
                 }
                 if cols.is_empty() {
+                    continue;
+                }
+                let names: Vec<&str> = cols.iter().map(|(c, _, _)| c.as_str()).collect();
+                if name == "raw" && names == ["source", "id", "observed_ms", "payload"] {
+                    copy_raw(tx)?;
                     continue;
                 }
                 let col_list = cols
@@ -2413,6 +2515,105 @@ mod tests {
         let sales = "SELECT group_concat(key) FROM kv WHERE key LIKE 'poly_sold:%'";
         let sales: String = c.query_row(sales, [], |r| r.get(0))?;
         assert_eq!(sales, "poly_sold:2:poly-a:U");
+        Ok(())
+    }
+
+    /// Trades that an older version stored whole are cut down when the file is made anew. Each
+    /// is still there, and so is every other raw row, as it was.
+    #[test]
+    fn a_compaction_cuts_stored_trades_down_to_what_is_kept() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("live.sqlite");
+        let t = 1_800_000_000_000i64;
+        let who = "0x00000000000000000000000000000000000000a1";
+        let whole = |n: i64| {
+            let makers: Vec<Value> = (0..20)
+                .map(|i| json!({"signer": format!("0x{i:040x}"), "amount": "1", "pad": "y".repeat(300)}))
+                .chain([json!({"signer": who, "amount": n})])
+                .collect();
+            json!({"row": {"id": n, "market": {"id": 9, "description": "x".repeat(2_000)}, "makers": makers},
+                "target": {"wallet": who, "qty": "1"}})
+        };
+        {
+            let mut c = open(&path)?;
+            write(&mut c, |tx| {
+                for n in 0..200 {
+                    raw(tx, "rest", &format!("r{n:03}"), t + n, &whole(n))?;
+                }
+                for source in ["chain", "own", "signer", "unmapped"] {
+                    raw(tx, source, "x", t, &json!({"makers": [1, 2], "of": source}))?;
+                }
+                raw(tx, "rest", "unreadable", t, &json!({"row": 1}))
+            })?;
+        }
+        let out = compact_without_books(&path, 0, t)?;
+        assert_eq!(out["integrity_check"], "ok");
+        let (before, after) = (&out["before_bytes"], &out["after_bytes"]);
+        assert!(
+            after.as_u64().unwrap() * 5 < before.as_u64().unwrap(),
+            "{before} {after}"
+        );
+        let c = open_readonly(&path)?;
+        let mut q =
+            c.prepare("SELECT source,id,observed_ms,payload FROM raw ORDER BY source,id")?;
+        let rows: Vec<(String, String, i64, String)> = q
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert_eq!(rows.len(), 205);
+        for (source, id, at, payload) in rows {
+            let v: Value = serde_json::from_str(&payload)?;
+            let Some(n) = id.strip_prefix('r').and_then(|n| n.parse::<i64>().ok()) else {
+                let want = match id == "unreadable" {
+                    true => json!({"row": 1}),
+                    false => json!({"makers": [1, 2], "of": source}),
+                };
+                assert_eq!((v, at), (want, t), "{source}");
+                continue;
+            };
+            assert_eq!((at, &v["target"]), (t + n, &whole(n)["target"]));
+            let row = json!({"id": n, "market": {"id": 9}, "makersTotal": 21,
+                "makers": [{"signer": who, "amount": n}]});
+            assert_eq!(v["row"], row);
+        }
+        Ok(())
+    }
+
+    /// What takes the room is told by the number of rows and the size of the newest ones, the
+    /// heaviest first. What is not there is not in it.
+    #[test]
+    fn the_heaviest_records_come_first() -> Result<()> {
+        let c = memory()?;
+        assert_eq!(weights(&c)?, []);
+        for n in 0..300 {
+            // The first ones were longer than those of today.
+            let pad = "x".repeat(if n < 200 { 9_000 } else { 980 });
+            raw(&c, "rest", &format!("{n}"), 1_000 + n, &json!({"pad": pad}))?;
+        }
+        raw(&c, "chain", "a", 1, &json!({"pad": "z".repeat(5_000)}))?;
+        for n in 0..40 {
+            put(&c, &format!("diag:{n}"), &"d".repeat(2_000))?;
+            c.execute(
+                "INSERT INTO books VALUES('1',?1,?1,?2)",
+                params![n, "b".repeat(4_000)],
+            )?;
+        }
+        let all = weights(&c)?;
+        let told: Vec<(&str, i64, i64)> = all.iter().map(|x| (x.0, x.1, x.2 / 1_000)).collect();
+        assert_eq!(
+            told,
+            [
+                ("平台接口的成交记录", 300, 297),
+                ("盘口快照", 40, 160),
+                ("决策明细", 40, 80),
+                ("链上成交", 1, 5),
+            ]
+        );
+        let sizes = [
+            (47 << 20, "47 MB"),
+            (1 << 30, "1.0 GB"),
+            (2_000 << 20, "2.0 GB"),
+        ];
+        assert!(sizes.iter().all(|(bytes, text)| size_cn(*bytes) == *text));
         Ok(())
     }
 

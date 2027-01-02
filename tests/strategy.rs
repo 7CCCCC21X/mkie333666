@@ -529,6 +529,50 @@ fn the_book_a_decision_saw_is_removed_a_week_after_its_market_is_over() -> Resul
     assert!(!kept(&s)?, "the book of a market that is over was kept");
     Ok(())
 }
+/// The books that decisions saw are each written once, and the sixteen newest of a market are
+/// listed by their times. All of them used to be written again with every decision. Those
+/// that an older version kept in the list itself go to the others.
+#[test]
+fn a_book_that_a_decision_saw_is_written_once() -> Result<()> {
+    let mut s = Sim::new()?;
+    db::control(&s.c, db::Control::Pause)?;
+    let key = format!("book_ev:{}", s.m.id);
+    let first = s.t;
+    let old = serde_json::json!({
+        "pinned_times": [first - 9], "updated_ms": first - 9,
+        "pinned_rows": [{"time": first - 9, "observed": first - 8, "snapshot": "older"}],
+    });
+    db::put(&s.c, &key, &old)?;
+    let listed =
+        |s: &Sim| -> Result<serde_json::Value> { Ok(db::get(&s.c, &key)?.expect("a list")) };
+    let mut times = vec![first - 9];
+    for n in 0..20 {
+        // Each buy crosses anew, on a book of its own. The third sees that of the second.
+        s.c.execute("DELETE FROM kv WHERE key LIKE 'win:%'", [])?;
+        if n != 2 {
+            s.advance(4_000);
+        }
+        assert_eq!(s.apply(s.f(1 + n, 0, U, Buy, "1000"))?, "已暂停开仓");
+        if n != 2 {
+            times.push(s.b.time);
+        }
+        let list = listed(&s)?;
+        assert!(list.get("pinned_rows").is_none(), "{list}");
+        let newest = &times[times.len().saturating_sub(16)..];
+        assert_eq!(list["pinned_times"], serde_json::json!(newest));
+        assert_eq!(list["updated_ms"], *times.last().unwrap());
+    }
+    let mut q =
+        s.c.prepare("SELECT time_ms,snapshot FROM books ORDER BY time_ms")?;
+    let kept: Vec<(i64, String)> = q
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    assert_eq!(kept.iter().map(|x| x.0).collect::<Vec<_>>(), times);
+    assert_eq!(kept[0].1, "older");
+    let seen: Book = serde_json::from_str(&kept[20 - 1].1)?;
+    assert_eq!((seen.time, &seen.asks), (s.b.time, &s.b.asks));
+    Ok(())
+}
 /// The total loss limit's count, `None` while the limit is off.
 fn counted(s: &Sim) -> Result<Option<risk::TotalLoss>> {
     risk::TotalLoss::load(&s.c, &Risk::load(&s.c, &s.e.cfg)?)

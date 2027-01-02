@@ -1102,6 +1102,10 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
                 s,
                 "\n【数据库】占用 {mb:.2} MB（决策 {dec} / 订单 {ord} / 盘口 {bk} 行），最近清理：{prune_str}"
             )?;
+            if size_bytes >= HEAVY {
+                let free = h["free_bytes"].as_i64().unwrap_or(0);
+                writeln!(s, "{}", heavy(&db::weights(c)?, size_bytes, free))?;
+            }
         }
     }
 
@@ -1116,6 +1120,28 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
     }
     out.push_str(&s);
     Ok(out.trim_end().to_owned())
+}
+
+/// From what size on it is said what takes the room in the ledger.
+const HEAVY: i64 = 500 * 1024 * 1024;
+/// What takes the most room in a ledger of `size` bytes, of which `free` wait for new rows.
+fn heavy(all: &[(&'static str, i64, i64)], size: i64, free: i64) -> String {
+    let counts = |bytes: i64| bytes >= size / 50;
+    let most: Vec<String> = all
+        .iter()
+        .filter(|(_, _, bytes)| counts(*bytes))
+        .take(3)
+        .map(|(what, rows, bytes)| format!("{what}约 {}（{rows} 行）", db::size_cn(*bytes)))
+        .collect();
+    let mut s = match most.is_empty() {
+        true => "没有特别占地方的记录".to_owned(),
+        false => format!("最占地方：{}", most.join("、")),
+    };
+    if counts(free) {
+        let free = db::size_cn(free);
+        write!(s, "；另有 {free} 是清理后空出来的，新记录会先用它").ok();
+    }
+    s
 }
 
 /// How many decisions 最近决策 lists, and how many orders 订单持仓 lists.
@@ -2571,6 +2597,25 @@ pub(crate) fn remind_paused(c: &Connection, f: &crate::protocol::Fill, t: i64) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// In a large ledger the full check names what takes the most room, and how much of the
+    /// file is free already. Small change is left out.
+    #[test]
+    fn a_large_ledger_names_what_takes_the_room() {
+        let (gb, mb) = (1_i64 << 30, 1_i64 << 20);
+        let all = [
+            ("甲", 7_000, 2 * gb),
+            ("乙", 300, 400 * mb),
+            ("丙", 50, 100 * mb),
+            ("丁", 40, 90 * mb),
+            ("戊", 9, mb),
+        ];
+        assert_eq!(
+            heavy(&all, 3 * gb, 200 * mb),
+            "最占地方：甲约 2.0 GB（7000 行）、乙约 400 MB（300 行）、丙约 100 MB（50 行）；另有 200 MB 是清理后空出来的，新记录会先用它"
+        );
+        assert_eq!(heavy(&all[4..], 3 * gb, mb), "没有特别占地方的记录");
+    }
     use crate::{
         db::Control,
         orders::{Position, Quote, Receipt, Status},

@@ -89,6 +89,8 @@ const MOST_ADD_INTERVAL_MS: u32 = 300_000;
 pub const FINAL_DEPTH: u64 = 2;
 /// The alert kind of every change.
 pub const CHANGED: &str = "风控已修改";
+/// That of a change of nothing but the ratio of one wallet.
+pub const RATIO_CHANGED: &str = "单钱包跟单比例已修改";
 
 fn is_zero_u32(v: &u32) -> bool {
     *v == 0
@@ -2838,6 +2840,13 @@ pub fn change_from_telegram(
     user: i64,
     time: i64,
 ) -> Result<Vec<String>> {
+    // The button can be older than the process, which may have other nodes now.
+    let on = |was: bool, is: bool| is && !was;
+    if (on(base.ahead_watch, new.ahead_watch) || on(base.ahead_buys, new.ahead_buys))
+        && crate::ahead::nodes(c)?.is_empty()
+    {
+        bail!(Refused(crate::ahead::UNSET.into()));
+    }
     change_by(
         c,
         cfg,
@@ -2864,6 +2873,7 @@ pub fn stop_ahead_buys(c: &Connection, cfg: &Config, why: &str, time: i64) -> Re
     };
     let lines = current.changes_with(&new, cfg, db::flag(c, "live")?);
     db::put(c, IN_FORCE, &new)?;
+    crate::ahead::stopped(c, why, time)?;
     bump_risk_version(c)?;
     db::audit(c, "risk", json!({"by": "bot", "from": current, "to": new}))?;
     let holds = Portfolio::load(c, cfg, time).map_or(String::new(), |p| p.summary());
@@ -3647,7 +3657,7 @@ pub fn set_wallet_ratio_checked(
             "unknown_orders": preview["unknown_orders_count"],
         }),
     )?;
-    db::emit(c, &alert_id(c), "单钱包跟单比例已修改", time, &msg)?;
+    db::emit(c, &alert_id(c), RATIO_CHANGED, time, &msg)?;
     Ok((msg, preview))
 }
 
@@ -3843,6 +3853,9 @@ fn put_in_force(c: &Connection, cfg: &Config, new: &Risk, time: i64) -> Result<V
     TotalLoss::limit_changed(c, &old, new, time)?;
     db::put(c, CAPITAL, &new.capital)?;
     db::put(c, IN_FORCE, new)?;
+    if new.ahead_buys && !old.ahead_buys {
+        crate::ahead::started(c)?;
+    }
     if !lines.is_empty() {
         bump_risk_version(c)?;
     }

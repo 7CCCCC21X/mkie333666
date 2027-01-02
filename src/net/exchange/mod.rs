@@ -250,6 +250,11 @@ pub(crate) struct Exchange {
     recheck: Notify,
     /// An order was made since the order loop last looked for some, and has yet to be sent.
     to_send: AtomicBool,
+    /// Tells a check that is under way of it.
+    sends: Notify,
+    /// The venue has told of a change to this wallet since the order loop last checked its
+    /// orders. Which of them it means is not relied on.
+    news: AtomicBool,
     /// Execution lease owner ID for pre-send / pre-cancel verification (C03).
     lease_id: Option<String>,
     /// True in `--reconcile-only` mode: skips all order submission AND `cancel_owned` mutations (C03).
@@ -490,6 +495,7 @@ impl Exchange {
         };
         db::put(c, &format!("job:{}", i.hash), &job)?;
         self.to_send.store(true, Ordering::Release);
+        self.sends.notify_waiters();
         self.wake.notify_one();
         Ok(true)
     }
@@ -509,6 +515,8 @@ impl Exchange {
         );
         net.db.atomic(|c| db::put(c, "wallet_ready", &true)).await?;
         net.health("执行钱包 WS", true).await?;
+        // What happened while nobody listened is not told again.
+        self.news.store(true, Ordering::Release);
         self.wake.notify_one();
         loop {
             let remaining = s.expires - now() - 44000;
@@ -521,6 +529,7 @@ impl Exchange {
                     let event = v?;
                     if event["topic"] == topic {
                         // Wallet updates only wake the reconciler. Confirmations require canonical chain evidence.
+                        self.news.store(true, Ordering::Release);
                         self.wake.notify_one();
                     }
                 }
@@ -612,6 +621,8 @@ impl Network {
             wake: Notify::new(),
             recheck: Notify::new(),
             to_send: AtomicBool::new(false),
+            sends: Notify::new(),
+            news: AtomicBool::new(false),
             lease_id,
             reconcile_only,
         });

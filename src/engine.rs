@@ -981,6 +981,41 @@ impl Ahead<'_> {
         format!("{AHEAD_ID}{}:{}:{}", self.tx, self.wallet, self.dir)
     }
 }
+/// One fill of those that are decided on together: its transaction, the trader's order that
+/// it is a part of, and the shares that it left the trader with.
+struct Part {
+    tx: String,
+    order: String,
+    qty: Amount,
+}
+impl Part {
+    fn of(f: &Fill) -> Result<Self> {
+        Ok(Self {
+            tx: f.tx.clone(),
+            order: f.hash.clone(),
+            qty: f.net_buy_shares()?,
+        })
+    }
+}
+/// An order of ours that was made for a buy before a block held it: see
+/// `Engine::ingest_ahead`.
+struct Foreseen {
+    /// What the decision to make it goes by, which is also the order's source.
+    id: String,
+    order: Intent,
+    /// The shares of the buy now decided on that it was made for. None if it was made for
+    /// another part of the same order of the trader's.
+    qty: Option<Amount>,
+}
+impl Foreseen {
+    /// The shares that it has brought us to hold.
+    fn got(&self) -> Amount {
+        match self.order.written_off {
+            Some(_) => ZERO,
+            None => self.order.net_shares(),
+        }
+    }
+}
 /// What became of such a buy.
 #[derive(Debug)]
 pub enum Early {
@@ -996,6 +1031,34 @@ pub struct Observation<'a> {
     pub observed: i64,
     pub now: i64,
     pub history: bool,
+}
+/// Which buys that an account on Polymarket made in the same block are one bet: an order there
+/// is often filled by several transactions, and a bet made with several orders.
+pub struct OneBet {
+    /// The account is followed by share of its net position. What its bet is made up of does not
+    /// matter then. Otherwise every order counts for itself, and only its own parts are one bet.
+    by_share: bool,
+    /// Its orders that we have bought with. What is new of them is no add to our position, and
+    /// what comes of any other order is one: so the two are not put together.
+    bought_with: Vec<String>,
+}
+impl OneBet {
+    /// Whether they are of one account and block, on the same side, and made in the same way:
+    /// whether a buy that took no offer is copied is set by itself.
+    pub fn alike(a: &Fill, b: &Fill) -> bool {
+        (a.side, b.side) == (Side::Buy, Side::Buy)
+            && (&a.wallet, &a.market, a.dir) == (&b.wallet, &b.market, b.dir)
+            && (a.time, a.taker, a.fee_in_cash) == (b.time, b.taker, b.fee_in_cash)
+    }
+    /// Whether `b` belongs to the bet that `a` is a part of.
+    pub fn joins(&self, a: &Fill, b: &Fill) -> bool {
+        let known = |f: &Fill| {
+            let same = |h: &String| h.eq_ignore_ascii_case(&f.hash);
+            self.bought_with.iter().any(same)
+        };
+        let one_order = !a.hash.is_empty() && a.hash.eq_ignore_ascii_case(&b.hash);
+        Self::alike(a, b) && (one_order || self.by_share && known(a) == known(b))
+    }
 }
 /// Why a fill is not traded on although it is new.
 #[derive(Clone, Copy, Debug, Default)]
@@ -1535,30 +1598,50 @@ impl Engine {
                 if waits.len() != prev_len {
                     save_pending_waits(c, &waits)?;
                 }
-                if let Some(mut st) = crate::net_pos::NetTrackState::load(c, id, wallet, dir)?
-                    && (st.waiting_new_round
-                        || st.taken_over
-                        || st.baseline_target_qty > ZERO
-                        || st.last_target_qty >= MIN_SHARES
-                        || !st.pending_gaps.is_empty()
-                        || !st.small_accum.is_empty())
-                {
-                    let ratio = st.last_ratio;
-                    st.on_target_sell(
-                        st.last_target_qty,
-                        ZERO,
-                        MIN_SHARES,
-                        st.last_our_qty,
-                        ratio,
-                        observed,
-                    )?;
-                    st.save(c)?;
-                    crate::net_pos::clear_order_trackers(c, id, wallet, dir)?;
+                if let Some(mut st) = crate::net_pos::NetTrackState::load(c, id, wallet, dir)? {
+                    // A buy that is bought with before its block is in this state and in no
+                    // ledger of the holding. An account that the ledger has never seen hold
+                    // anything has not left the side either: nothing is over, and a new round
+                    // would make a stranger of the order that is on its way.
+                    let waits =
+                        st.waiting_new_round || st.taken_over || st.baseline_target_qty > ZERO;
+                    let held = old_qty >= MIN_SHARES
+                        && (st.last_target_qty >= MIN_SHARES
+                            || !st.pending_gaps.is_empty()
+                            || !st.small_accum.is_empty());
+                    let over = waits || held;
+                    if (over || st.last_target_qty >= MIN_SHARES)
+                        && !Self::buys_ahead(c, id, wallet, dir)?
+                    {
+                        if over {
+                            let ratio = st.last_ratio;
+                            st.on_target_sell(
+                                st.last_target_qty,
+                                ZERO,
+                                MIN_SHARES,
+                                st.last_our_qty,
+                                ratio,
+                                observed,
+                            )?;
+                            crate::net_pos::clear_order_trackers(c, id, wallet, dir)?;
+                        } else {
+                            // Our order has its result, and the buy has not come so far.
+                            st.last_target_qty = ZERO;
+                            st.last_desired_qty = ZERO;
+                            st.deviation_bps = 0;
+                            st.price_improved_overbuy = false;
+                            st.last_updated_ms = observed;
+                        }
+                        st.save(c)?;
+                    }
                 }
             } else if let Some(mut st) = crate::net_pos::NetTrackState::load(c, id, wallet, dir)? {
                 // B03: Synchronize NetTrackState on non-zero snapshot rebases too.
                 let base_before = if old_qty > ZERO {
                     old_qty
+                } else if Self::buys_ahead(c, id, wallet, dir)? {
+                    // What the state has is what the buy was expected to come to.
+                    ZERO
                 } else {
                     st.last_target_qty
                 };
@@ -1857,7 +1940,7 @@ impl Engine {
             return Ok(Decision::skip("重复"));
         }
         matches::chain(c, f, o.now + self.cfg.reconcile_ms)?;
-        self.evaluate(c, o, start, hold.into())
+        self.evaluate(c, o, start, hold.into(), &[])
     }
 
     /// Takes in a bet that an account made on Polymarket as its bet in the round `o.market`
@@ -1869,33 +1952,98 @@ impl Engine {
         o: Observation<'_>,
         hold: impl Into<Hold<'a>>,
     ) -> Result<Decision> {
-        let start = Instant::now();
-        let mut f = o.fill.clone();
-        ensure!(crate::poly::is(&f.wallet), "不是 Poly 账号的成交");
-        let known =
-            db::get::<Target>(c, &format!("target:{}:{}", f.market, f.wallet))?.unwrap_or_default();
-        let last = known.last.map_or(0, |(block, _)| block);
-        (f.block, f.index) = ((o.observed.max(0) as u64).max(last.saturating_add(1)), 0);
-        if !db::raw(c, crate::poly::SOURCE, &f.id, o.observed, &f)? {
-            return Ok(Decision::skip("重复"));
+        self.ingest_poly_bet(c, &[(o.fill.clone(), o.observed)], o, hold)
+    }
+
+    /// The same for the parts of one bet, as [`OneBet`] tells them, each with when it was seen.
+    /// `o` is the first of them. They are decided on as one, like a burst of fills here: one
+    /// after the other, the first would get our order, and the rest would wait for the result of
+    /// that. Each part has a record of its own, and the decision goes by the name of the last.
+    pub fn ingest_poly_bet<'a>(
+        &self,
+        c: &Connection,
+        parts: &[(Fill, i64)],
+        o: Observation<'_>,
+        hold: impl Into<Hold<'a>>,
+    ) -> Result<Decision> {
+        let (start, hold, first) = (Instant::now(), hold.into(), o.fill);
+        ensure!(crate::poly::is(&first.wallet), "不是 Poly 账号的成交");
+        let key = format!("target:{}:{}", first.market, first.wallet);
+        let known = db::get::<Target>(c, &key)?.unwrap_or_default();
+        let before = known.get(first.dir);
+        let mut last = known.last.map_or(0, |(block, _)| block);
+        let mut done = Decision::skip("重复");
+        let (mut bet, mut ids) = (None::<(Fill, i64)>, Vec::new());
+        for (part, seen) in parts {
+            ensure!(
+                parts.len() == 1 || OneBet::alike(first, part),
+                "不是同一笔下注的成交"
+            );
+            let mut f = part.clone();
+            last = (*seen.max(&0) as u64).max(last.saturating_add(1));
+            (f.block, f.index) = (last, 0);
+            if !db::raw(c, crate::poly::SOURCE, &f.id, *seen, &f)? {
+                continue;
+            }
+            let late = crate::poly::settle_order(c, &mut f, before)?;
+            if f.qty == ZERO {
+                continue;
+            }
+            if late {
+                let why = Hold::from(Some("晚到的买入，它后面的卖出已经先看到"));
+                let o = Observation {
+                    fill: &f,
+                    observed: *seen,
+                    history: true,
+                    ..o
+                };
+                done = self.evaluate(c, o, start, why, &[])?;
+                continue;
+            }
+            ids.push(f.id.clone());
+            bet = Some(match bet {
+                None => (f, *seen),
+                Some((sum, came)) => {
+                    let sum = Fill {
+                        hash: crate::net_pos::orders_together(&sum.hash, &f.hash),
+                        qty: sum.qty.plus(f.qty)?,
+                        cash: sum.cash.plus(f.cash)?,
+                        fee: sum.fee.plus(f.fee)?,
+                        time: sum.time.min(f.time),
+                        ..f
+                    };
+                    (sum, came.min(*seen))
+                }
+            });
         }
-        let before = known.get(f.dir);
-        let late = crate::poly::settle_order(c, &mut f, before)?;
-        if f.qty == ZERO {
-            return Ok(Decision::skip("重复"));
-        }
-        let hold = if late {
-            Hold::from(Some("晚到的买入，它后面的卖出已经先看到"))
-        } else {
-            hold.into()
+        let Some((f, observed)) = bet else {
+            return Ok(done);
         };
-        let history = o.history || late;
+        if ids.len() > 1 {
+            db::put(c, &format!("components:{}", f.id), &ids)?;
+        }
         let o = Observation {
             fill: &f,
-            history,
+            observed,
             ..o
         };
-        self.evaluate(c, o, start, hold)
+        self.evaluate(c, o, start, hold, &[])
+    }
+    /// What tells which other buys of an account on Polymarket are of one bet with `f`.
+    pub fn one_bet(&self, c: &Connection, f: &Fill, time: i64) -> Result<OneBet> {
+        let risk = Risk::load(c, &self.cfg)?;
+        let rules = crate::risk::wallet_rules(c)?;
+        let by_share = crate::net_pos::is_net_position_mode(&risk, rules.get(&f.wallet)).is_some();
+        let held = Portfolio::load(c, &self.cfg, time)?;
+        let ours = held.find_open_for(&f.market, &f.wallet);
+        let bought_with = match ours.filter(|(_, p)| by_share && p.dir == f.dir) {
+            Some((_, p)) => p.buy_order_hashes.clone(),
+            None => Vec::new(),
+        };
+        Ok(OneBet {
+            by_share,
+            bought_with,
+        })
     }
 
     /// Consume one contiguous burst of a sell order, or a single immediate buy.
@@ -1951,6 +2099,9 @@ impl Engine {
             self.cfg.sell_batch_ms as i64
         };
         let mut merged: Option<Fill> = None;
+        // Each fill by itself, for an order that was made for one of them.
+        let apart = is_buy_burst && !history && self.ahead_lately(c, time)?;
+        let mut parts = Vec::new();
         let mut mixed_buy_hashes = false;
         let mut latest_time = 0i64;
         let mut ids = Vec::new();
@@ -1997,6 +2148,9 @@ impl Engine {
             ordered &= last.is_none_or(|l| l < index);
             last = Some(index);
             ids.push(&f.id);
+            if apart {
+                parts.push(Part::of(f)?);
+            }
             first_seen.get_or_insert(*seen);
             latest_time = latest_time.max(f.time);
             if let Some(sum) = &mut merged {
@@ -2051,14 +2205,18 @@ impl Engine {
             },
             start,
             hold.into(),
+            &parts,
         )
     }
+    /// `parts` has the fills that `o` was made of, where they are several and an order was
+    /// made ahead of a buy of late.
     fn evaluate(
         &self,
         c: &Connection,
         o: Observation<'_>,
         start: Instant,
         hold: Hold<'_>,
+        parts: &[Part],
     ) -> Result<Decision> {
         let f = o.fill;
         #[cfg(feature = "exchange")]
@@ -2071,8 +2229,12 @@ impl Engine {
             "成交或市场 ID 无效"
         );
         let mut wait_sync: Option<BTreeMap<String, PendingWait>> = None;
-        let decision = self.decide(c, &o, hold, &mut wait_sync)?;
-        let decision = self.told_ahead(c, f, decision, o.now)?;
+        let early = match f.side == Side::Buy && !o.history && self.ahead_lately(c, o.now)? {
+            true => Self::foreseen(c, f, parts, o.now)?,
+            false => Vec::new(),
+        };
+        let decision = self.decide(c, &o, hold, &early, &mut wait_sync)?;
+        let decision = Self::told_ahead(f, &early, decision)?;
         if f.side == Side::Sell {
             self.target_sale_booked(f, o.now);
         }
@@ -2303,13 +2465,44 @@ impl Engine {
                 reason: why.to_owned(),
                 target_qty_at_miss: t_now,
                 signal: Some(w.signal.clone()),
-                orders: crate::net_pos::noted_order(&w.fill.hash),
+                orders: crate::net_pos::noted_orders(&w.fill.hash),
             });
             st.last_action = format!("{why}，已记入漏单待补齐");
             st.last_updated_ms = time;
             st.save(c)?;
         }
         Ok(())
+    }
+
+    /// Calls off the waits for a better price in a market that an order has just been made in
+    /// for `wallet`: its own, and the others' too where one wallet at a time has a market.
+    /// `map` has all waits, and what is left of them comes back.
+    fn end_waits(
+        &self,
+        c: &Connection,
+        risk: &Risk,
+        m: &Market,
+        wallet: &str,
+        mut map: BTreeMap<String, PendingWait>,
+        time: i64,
+    ) -> Result<BTreeMap<String, PendingWait>> {
+        let all = risk.copy_mode != crate::risk::CopyMode::Independent;
+        let over = |w: &PendingWait| w.market_id == m.id && (all || w.fill.wallet == wallet);
+        let keys = map.iter().filter(|(_, w)| over(w)).map(|(k, _)| k.clone());
+        let keys = keys.collect::<Vec<_>>();
+        if !keys.is_empty() {
+            let others = keys.iter().filter_map(|k| map.remove(k)).collect();
+            save_pending_waits(c, &map)?;
+            self.finalize_cancelled_waits(
+                c,
+                others,
+                "集群去重或反手次数已满",
+                "本市场已即时开仓，取消其余等待",
+                time,
+                true,
+            )?;
+        }
+        Ok(map)
     }
 
     fn finalize_cancelled_waits(
@@ -2823,6 +3016,11 @@ impl Engine {
         if db::pending(c, None)? {
             return Ok(Early::Left("还有订单在等结果"));
         }
+        // What the last one was made for has not been seen in a block. While that is so, no
+        // other is made: one is as many as may be for a buy that never comes.
+        if crate::ahead::unproven(c)? {
+            return Ok(Early::Left("上一笔提前下的单还没见到对方的成交上链"));
+        }
         if live && (!db::flag(c, "funds_ready")? || !db::flag(c, "wallet_ready")?) {
             return Ok(Early::Left("执行钱包还没核对好"));
         }
@@ -2832,20 +3030,24 @@ impl Engine {
         {
             return Ok(Early::Left("这一场有卖出在排队"));
         }
-        // Its logs have come already, by the feed that decisions are made on: this push
-        // is late, and the buy is in the account's holding.
+        // Its logs have come already, by the feed that decisions are made on: this push is
+        // late, and the buy is in the account's holding. Or an order was made for it before,
+        // maybe by a program that ran before this one, and nothing came of it since.
         let id = seen.id();
-        let known: bool = c
+        let (settled, made): (bool, bool) = c
             .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM raw WHERE source='chain' AND id>?1||':' AND id<?1||';')
-                     OR EXISTS(SELECT 1 FROM decisions WHERE id=?2)",
+                "SELECT EXISTS(SELECT 1 FROM raw WHERE source='chain' AND id>?1||':' AND id<?1||';'),
+                     EXISTS(SELECT 1 FROM decisions WHERE id=?2)",
             )?
             .query_row(
                 params![format!("{}{}", crate::protocol::FILL_ID, seen.tx), &id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-        if known {
+        if settled {
             return Ok(Early::Left("这笔成交已经上链"));
+        }
+        if made {
+            return Ok(Early::Left("这笔推送已经下过单"));
         }
         let target =
             db::get::<Target>(c, &format!("target:{}:{wallet}", market.id))?.unwrap_or_default();
@@ -2980,8 +3182,98 @@ impl Engine {
         // Whether a block comes to hold the transaction is looked up from here on.
         crate::ahead::ordered(c, seen.tx, time)?;
         self.emit_decision_alert(c, &fill, &decision, time, live, true)?;
+        // An earlier buy that waited for a better price waits no longer, as with any order.
+        if self.has_waits_for(&market.id) {
+            let waits = load_pending_waits(c)?;
+            let waits = self.end_waits(c, &risk, market, wallet, waits, time)?;
+            self.sync_wait_hint(&waits);
+        }
         self.ahead_bought.store(time, Ordering::Release);
         Ok(Early::Bought(Box::new(decision)))
+    }
+
+    /// Whether an order was made ahead of a buy so short a time ago that a fill may be the
+    /// one it was made for. No row is looked up where none was. After a start, the ledger
+    /// says when the last one was made whose transaction had not settled.
+    fn ahead_lately(&self, c: &Connection, time: i64) -> Result<bool> {
+        let mut since = self.ahead_bought.load(Ordering::Acquire);
+        if since < 0 {
+            since = crate::ahead::last_ordered(c)?.max(0);
+            self.ahead_bought.fetch_max(since, Ordering::AcqRel);
+        }
+        Ok(since > 0 && time - since <= AHEAD_TOLD_MS)
+    }
+
+    /// Whether an order of ours is open that was made for a buy of `wallet` on this side
+    /// before its block.
+    fn buys_ahead(c: &Connection, market: &str, wallet: &str, dir: Direction) -> Result<bool> {
+        let order = orders::open_buy(c, market, wallet, dir)?;
+        Ok(order.is_some_and(|i| i.source.starts_with(AHEAD_ID)))
+    }
+
+    /// The orders that were made for the buy `f` before its block held it. A large order is
+    /// often settled in ten transactions or more, which come as one buy here. The order of
+    /// ours was made for the one that was pushed first, whichever that was. So each of them
+    /// is asked about. Where none was ordered for, `f` may still be a part of a trader's
+    /// order that another part of was.
+    fn foreseen(c: &Connection, f: &Fill, parts: &[Part], time: i64) -> Result<Vec<Foreseen>> {
+        let single;
+        let parts = match parts {
+            [] => {
+                single = [Part::of(f)?];
+                &single[..]
+            }
+            several => several,
+        };
+        let mut by_tx = BTreeMap::<&str, Amount>::new();
+        for part in parts {
+            let sum = by_tx.entry(&part.tx).or_insert(ZERO);
+            *sum = sum.plus(part.qty)?;
+        }
+        let mut found = Vec::new();
+        for (tx, qty) in by_tx {
+            let id = format!("{AHEAD_ID}{tx}:{}:{}", f.wallet, f.dir);
+            let order: Option<String> = c
+                .prepare_cached("SELECT intent FROM decisions WHERE id=? AND intent IS NOT NULL")?
+                .query_row([&id], |r| r.get(0))
+                .optional()?;
+            let order = order.map(|order| Intent::by_hash(c, &order)).transpose()?;
+            if let Some(order) = order.flatten() {
+                let qty = Some(qty);
+                found.push(Foreseen { id, order, qty });
+            }
+        }
+        if !found.is_empty() {
+            return Ok(found);
+        }
+        let made: Vec<(String, String)> = c
+            .prepare_cached(
+                "SELECT id,intent FROM decisions WHERE id>?1 AND id<?2 AND market=?3
+                 AND wallet=?4 AND outcome=?5 AND decided_ms>=?6 AND intent IS NOT NULL",
+            )?
+            .query_map(
+                params![
+                    AHEAD_ID,
+                    "ahead;",
+                    f.market,
+                    f.wallet,
+                    f.dir.to_string(),
+                    time - AHEAD_TOLD_MS
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        for (id, order) in made {
+            let Some(order) = Intent::by_hash(c, &order)? else {
+                continue;
+            };
+            let same = |hash: &str| parts.iter().any(|p| p.order.eq_ignore_ascii_case(hash));
+            if order.source_order_hash.as_deref().is_some_and(same) {
+                let qty = None;
+                found.push(Foreseen { id, order, qty });
+            }
+        }
+        Ok(found)
     }
 
     /// The decision on a fill whose buy was bought with before its block: it says so,
@@ -2991,16 +3283,10 @@ impl Engine {
     ///
     /// Where the order made then has ended with nothing, the decision stands as it is,
     /// for it is all that was done about the buy. So does one on a fill that came too
-    /// late to be a signal, or of an account that is followed no longer.
-    fn told_ahead(
-        &self,
-        c: &Connection,
-        f: &Fill,
-        decision: Decision,
-        time: i64,
-    ) -> Result<Decision> {
-        if f.side != Side::Buy
-            || decision.intent.is_some()
+    /// late to be a signal, or of an account that is followed no longer. And so does one on
+    /// another part of the trader's order that failed for a reason of its own.
+    fn told_ahead(f: &Fill, early: &[Foreseen], decision: Decision) -> Result<Decision> {
+        if decision.intent.is_some()
             || matches!(
                 decision.reason,
                 "历史补账" | "仅观察" | "仅对账模式" | "仓位未知"
@@ -3008,39 +3294,35 @@ impl Engine {
         {
             return Ok(decision);
         }
-        // No row is looked up where no such order was made of late. After a start, the
-        // ledger says when the last one was made whose transaction had not settled.
-        let mut since = self.ahead_bought.load(Ordering::Acquire);
-        if since < 0 {
-            since = crate::ahead::last_ordered(c)?.max(0);
-            self.ahead_bought.fetch_max(since, Ordering::AcqRel);
-        }
-        if since == 0 || time - since > AHEAD_TOLD_MS {
-            return Ok(decision);
-        }
-        let id = format!("{AHEAD_ID}{}:{}:{}", f.tx, f.wallet, f.dir);
-        let order: Option<String> = c
-            .prepare_cached("SELECT intent FROM decisions WHERE id=? AND intent IS NOT NULL")?
-            .query_row([id], |r| r.get(0))
-            .optional()?;
-        let Some(order) = order else {
+        let made = |x: &&Foreseen| x.order.status.open() || x.order.filled.qty > ZERO;
+        let Some(made) = early.iter().find(made) else {
             return Ok(decision);
         };
-        let got = Intent::by_hash(c, &order)?
-            .is_some_and(|made| made.status.open() || made.filled.qty > ZERO);
-        if !got {
-            return Ok(decision);
-        }
-        let name = order.get(..10).unwrap_or(&order);
-        let note = match decision.reason {
-            "冻结" | "有未完成订单" | "已达目标净持仓比例" => {
-                format!("这笔买入上链前已经按它下过单（订单 {name}），不重复下单")
+        let hash = &made.order.hash;
+        let name = hash.get(..10).unwrap_or(hash);
+        // Nothing but that order, or what it bought, was in the way.
+        let by_it = matches!(
+            decision.reason,
+            "冻结" | "有未完成订单" | "已达目标净持仓比例"
+        );
+        let note = match made.qty {
+            None if by_it => {
+                format!("对方同一张订单的另一笔成交上链前，已经按它下过单（订单 {name}）")
+            }
+            None => return Ok(decision),
+            Some(qty) if by_it => {
+                let rest = f.net_buy_shares()?.saturating_sub(qty);
+                let rest = match rest >= MIN_SHARES {
+                    true => format!("。这批买入另外 {} 份没有单独下单", short(rest)),
+                    false => String::new(),
+                };
+                format!("这笔买入上链前已经按它下过单（订单 {name}），不重复下单{rest}")
             }
             // More of it was to be bought, or the buy was looked at anew, and that went
             // no further. Why is kept.
-            why => format!(
+            Some(_) => format!(
                 "这笔买入上链前已经按它下过单（订单 {name}）。它上链时没有再下单：{}",
-                decision.note.as_deref().unwrap_or(why)
+                decision.note.as_deref().unwrap_or(decision.reason)
             ),
         };
         Ok(Decision {
@@ -3622,7 +3904,9 @@ impl Engine {
             let taken = match portfolio.positions_in_market_with_archived(c, &m.id) {
                 // The limits refuse the buy below.
                 Err(e) if orders::unreadable(&e) => false,
-                all => all?.iter().any(|(_, p)| p.leader != f.wallet),
+                all => all?
+                    .iter()
+                    .any(|(_, p)| p.leader != f.wallet && !p.unopened()),
             };
             if taken {
                 return Ok(BuyAttempt::Done(
@@ -3643,7 +3927,9 @@ impl Engine {
         }
         let mut same_order_partial = false;
         let (pos_seq, is_add) = if let Some((pk, p)) = &own_pos {
-            if p.dir == f.dir {
+            if p.unopened() {
+                (p.seq, false)
+            } else if p.dir == f.dir {
                 if p.qty >= MIN_SHARES {
                     // B09: Never allow same-direction BUYs while an unresolved follow-sell `exit_gap`
                     // (or unclosed excess above `ideal_goal`) remains on this open position.
@@ -3665,9 +3951,7 @@ impl Engine {
                         ));
                     }
                     let is_same_hash = !f.hash.is_empty()
-                        && p.buy_order_hashes
-                            .iter()
-                            .any(|h| h.eq_ignore_ascii_case(&f.hash));
+                        && crate::net_pos::orders_in(&f.hash).all(|order| p.bought_with(order));
                     if net_ratio.is_some() {
                         // In TargetNetPosition mode, partial fills of the SAME economic target
                         // order hash are tracked incrementally via OrderFillTracker without
@@ -3975,7 +4259,7 @@ impl Engine {
                     Decision::skip_note(
                         "等待目标新轮开仓",
                         format!(
-                            "目标在开启跟踪前已有旧持仓（现持 {} 份），默认等待其清仓后从新轮开始，或在控制台确认手动接管",
+                            "目标在开启跟踪前已有旧持仓（现持 {} 份），默认等待其清仓后从新轮开始，或在 /tracking、控制台确认手动接管",
                             short(target_qty_now)
                         ),
                     )
@@ -3999,7 +4283,7 @@ impl Engine {
                     Decision::skip_note(
                         "等待目标新轮开仓",
                         format!(
-                            "目标此前已有旧持仓 {} 份（现持 {} 份），默认等待其清仓后从新轮开始，或在控制台确认手动接管",
+                            "目标此前已有旧持仓 {} 份（现持 {} 份），默认等待其清仓后从新轮开始，或在 /tracking、控制台确认手动接管",
                             short(target_qty_before),
                             short(target_qty_now)
                         ),
@@ -4394,7 +4678,7 @@ impl Engine {
                             reason: "低于起订额（不强行凑单）".to_owned(),
                             target_qty_at_miss: target_qty_now,
                             signal: Some(signal.clone()),
-                            orders: crate::net_pos::noted_order(&f.hash),
+                            orders: crate::net_pos::noted_orders(&f.hash),
                         });
                     }
                     st.last_action = "低于起订额跳过（不强行凑单）".to_owned();
@@ -4508,7 +4792,7 @@ impl Engine {
                             reason: why.to_owned(),
                             target_qty_at_miss: target_qty_now,
                             signal: Some(signal.clone()),
-                            orders: crate::net_pos::noted_order(&f.hash),
+                            orders: crate::net_pos::noted_orders(&f.hash),
                         });
                     }
                     nc.state.last_action = format!("未买上：{why}（已记入待补齐）");
@@ -5077,6 +5361,7 @@ impl Engine {
         c: &Connection,
         o: &Observation<'_>,
         hold: Hold<'_>,
+        early: &[Foreseen],
         wait_sync: &mut Option<BTreeMap<String, PendingWait>>,
     ) -> Result<Decision> {
         let cfg = &self.cfg;
@@ -5503,7 +5788,7 @@ impl Engine {
             let risk = Risk::load(c, cfg)?;
             let mut held_up = None;
             if has_pending {
-                held_up = self.held_up(c, &risk, f, "同市场有在途订单")?;
+                held_up = self.held_up(c, &risk, f, crate::net_pos::OWN_ORDER_OPEN)?;
                 if held_up.is_none() {
                     return Ok(Decision::skip("冻结"));
                 }
@@ -5732,6 +6017,21 @@ impl Engine {
                 signal.votes = confirmers.len();
                 signal.voters = confirmers.clone();
             }
+            // An order that was made for this buy before its block has noted under its own
+            // name what it did not get. From here on that is this buy's to get, or to note:
+            // on record twice, it would be asked for twice.
+            let done = |id: &str| {
+                let over = |x: &Foreseen| x.id == id && !x.order.status.open();
+                early.iter().any(over)
+            };
+            if early.iter().any(|x| done(&x.id))
+                && let Some(mut st) =
+                    crate::net_pos::NetTrackState::load(c, &m.id, &f.wallet, f.dir)?
+                && st.pending_gaps.iter().any(|lot| done(&lot.source_fill_id))
+            {
+                st.pending_gaps.retain(|lot| !done(&lot.source_fill_id));
+                st.save(c)?;
+            }
             let note_missed = |signal: &BuySignal, why: &str| -> Result<bool> {
                 let rules = crate::risk::wallet_rules(c)?;
                 let rule = rules.get(&f.wallet);
@@ -5744,7 +6044,26 @@ impl Engine {
                     return Ok(false);
                 };
                 let has = target.get(f.dir);
-                let missed = has.saturating_sub(pre_signal_target_qty).cost(ratio)?;
+                // What such an order was made for is not missed. Until it has its result, it
+                // notes itself what it does not get. After that, what it got is ours.
+                let (mut ordered, mut got) = (ZERO, ZERO);
+                for x in early {
+                    match x.qty {
+                        Some(qty) if x.order.status.open() => ordered = ordered.plus(qty)?,
+                        Some(_) => got = got.plus(x.got())?,
+                        None => {}
+                    }
+                }
+                // That it notes as held up by our own order, as this buy is.
+                if ordered > ZERO && crate::net_pos::is_in_flight_gap_reason(why) {
+                    let own = |x: &&Foreseen| x.qty.is_some() && x.order.status.open();
+                    early.iter().filter(own).for_each(|x| st.wait_for(&x.id));
+                    st.save(c)?;
+                    self.mark_in_flight_gap_market(&m.id);
+                }
+                let missed = has.saturating_sub(pre_signal_target_qty);
+                let missed = missed.saturating_sub(ordered).cost(ratio)?;
+                let missed = missed.saturating_sub(got);
                 if missed < MIN_SHARES {
                     return Ok(false);
                 }
@@ -5762,7 +6081,7 @@ impl Engine {
                     reason: why.to_owned(),
                     target_qty_at_miss: has,
                     signal: Some(signal.clone()),
-                    orders: crate::net_pos::noted_order(&f.hash),
+                    orders: crate::net_pos::noted_orders(&f.hash),
                 });
                 if crate::net_pos::is_in_flight_gap_reason(why) {
                     st.last_in_flight_vwap = vwap;
@@ -5823,37 +6142,11 @@ impl Engine {
                             mark_window_copied(c, wk, f.time)?;
                         }
                         if wait_sync.is_some() || self.has_waits_for(&m.id) {
-                            let mut map = match wait_sync.take() {
+                            let map = match wait_sync.take() {
                                 Some(existing) => existing,
                                 None => load_pending_waits(c)?,
                             };
-                            let cancel_other_wallets =
-                                risk.copy_mode != crate::risk::CopyMode::Independent;
-                            let other_keys: Vec<String> = map
-                                .iter()
-                                .filter(|(_, w)| {
-                                    w.market_id == m.id
-                                        && (cancel_other_wallets || w.fill.wallet == f.wallet)
-                                })
-                                .map(|(k, _)| k.clone())
-                                .collect();
-                            if !other_keys.is_empty() {
-                                let mut others = Vec::with_capacity(other_keys.len());
-                                for k in other_keys {
-                                    if let Some(w) = map.remove(&k) {
-                                        others.push(w);
-                                    }
-                                }
-                                save_pending_waits(c, &map)?;
-                                self.finalize_cancelled_waits(
-                                    c,
-                                    others,
-                                    "集群去重或反手次数已满",
-                                    "本市场已即时开仓，取消其余等待",
-                                    time,
-                                    true,
-                                )?;
-                            }
+                            let map = self.end_waits(c, &risk, m, &f.wallet, map, time)?;
                             *wait_sync = Some(map);
                         }
                     }

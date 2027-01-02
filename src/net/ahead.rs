@@ -1,7 +1,12 @@
-//! Has the nodes push the transactions they hear of, for `crate::ahead` to look at.
+//! Has nodes push the transactions they hear of, for `crate::ahead` to look at.
 //!
 //! All of it is beside the program's work. It has connections of its own, nothing waits
 //! for it, and whatever fails here is tried again later and stops nothing else.
+//!
+//! What is subscribed to is every transaction of the chain and every fill of the venue:
+//! millions of messages a day, where the program's own subscriptions come to some thousand.
+//! So it has nodes of its own as well, `AHEAD_WSS`. Without them it listens to none, and
+//! never to those of `BSC_WSS`, which may bill by the message.
 use super::chain::Behind;
 use super::socket::Next;
 use super::*;
@@ -16,7 +21,7 @@ use crate::{
 use futures_util::future::join_all;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, AtomicU64};
-use tokio::time::Instant;
+use tokio::{sync::mpsc, time::Instant};
 
 /// How the watch paces itself.
 pub(super) struct Pace {
@@ -46,6 +51,11 @@ pub(super) const PACE: Pace = Pace {
 };
 /// A connection that held this long was no failure.
 const HELD: Duration = Duration::from_secs(30);
+/// Pushed transactions whose buys may wait for the ledger.
+const BIDS: usize = 64;
+/// A followed account whose sale was pushed this short a time ago is not bought with on
+/// that side: it is on its way out.
+const SOLD_MS: i64 = 3_000;
 
 /// What a node does, for the page. One that pushes no transactions still says which of
 /// them settled.
@@ -67,6 +77,9 @@ struct Desk {
     acts: AtomicBool,
     /// What was done about those buys since it was last written up.
     buys: Mutex<Buys>,
+    /// Those that are to be looked at, for `ahead_buyer`. No connection waits for that.
+    bids: mpsc::Sender<Bid>,
+    sales: Arc<Mutex<Sales>>,
     /// Whether the ledger may name transactions that an order was made for and that are
     /// not known to have settled: see `ahead::unsettled`.
     waits: AtomicBool,
@@ -80,6 +93,27 @@ impl Desk {
     }
     fn watch(&self) -> std::sync::MutexGuard<'_, Watch> {
         self.watch.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Counts one more buy: an order was made for it, or none was, for `why`.
+    fn note(&self, why: Option<&str>) {
+        let mut buys = self.buys.lock().unwrap_or_else(PoisonError::into_inner);
+        buys.note(why);
+    }
+}
+/// When a followed account's last sale on a side of a market was pushed, by a sender that
+/// is known. Only kept for `SOLD_MS`, and only to keep from buying ahead: what the account
+/// holds is what the chain shows.
+#[derive(Default)]
+struct Sales(BTreeMap<(String, String, Direction), i64>);
+impl Sales {
+    fn add(&mut self, wallet: &str, market: &str, dir: Direction, at: i64) {
+        self.0.retain(|_, sold| at - *sold <= SOLD_MS);
+        self.0
+            .insert((wallet.to_owned(), market.to_owned(), dir), at);
+    }
+    fn lately(&self, wallet: &str, market: &str, dir: Direction, t: i64) -> bool {
+        let sold = self.0.get(&(wallet.to_owned(), market.to_owned(), dir));
+        sold.is_some_and(|sold| t - sold <= SOLD_MS)
     }
 }
 
@@ -102,20 +136,21 @@ impl Network {
         // program was started again.
         let mut waits = true;
         loop {
-            if !self.ahead_wanted().await {
+            let nodes = self.http.ahead_ws.len();
+            let wanted = self.ahead_wanted().await;
+            if !wanted || nodes == 0 {
                 if waits {
                     waits = self.ahead_settle().await;
+                }
+                if wanted {
+                    self.ahead_unset().await;
                 }
                 sleep(pace.check).await;
                 continue;
             }
             waits = true;
             let known = self.db.run(|c| ahead::Known::load(c)).await;
-            let nodes = self.http.bsc_ws.len();
-            if nodes == 0 {
-                sleep(pace.check).await;
-                continue;
-            }
+            let (bids, queue) = mpsc::channel(BIDS);
             let desk = Desk {
                 watch: Mutex::new(
                     Watch::with(known.unwrap_or_default())
@@ -125,13 +160,28 @@ impl Network {
                 since: now(),
                 acts: AtomicBool::new(self.ahead_acts().await),
                 buys: Mutex::default(),
+                bids,
+                sales: Arc::default(),
                 waits: AtomicBool::new(true),
             };
             tokio::select! {
                 _ = join_all((0..nodes).map(|node| self.ahead_node(node, &desk, pace))) => {}
                 _ = self.ahead_keep(&desk, pace) => {}
+                _ = self.ahead_buyer(&desk, queue) => {}
+                _ = self.ahead_confirm(&desk, pace) => {}
                 _ = self.ahead_unwanted(pace) => {}
             }
+        }
+    }
+    /// Has the page say that the watch is turned on and has no node to listen to.
+    async fn ahead_unset(&self) {
+        let state = State {
+            at: now(),
+            ..State::default()
+        };
+        let told = self.db.aside(move |c| db::put(c, ahead::STATE, &state));
+        if let Err(e) = told.await {
+            eprintln!("提前看：没能写下状态，继续：{e:#}");
         }
     }
     /// Whether the watch is turned on. A ledger that cannot be read leaves it off.
@@ -165,9 +215,9 @@ impl Network {
     }
     /// Writes up now and then what is finished and what the nodes are doing.
     ///
-    /// The ledger has one writer, which the decisions share. So this comes seldom, all of
-    /// it at once, and without waiting for the disk: what is lost of it with a power cut
-    /// is only what was seen.
+    /// The ledger has one writer, which the decisions share. So this comes seldom, in parts
+    /// that do not hold it up for long, and without waiting for the disk: what is lost of it
+    /// with a power cut is only what was seen.
     async fn ahead_keep(&self, desk: &Desk, pace: &Pace) {
         let mut told: Option<Instant> = None;
         let mut done = ahead::Done::default();
@@ -190,7 +240,7 @@ impl Network {
                 }
                 desk.acts.store(self.ahead_acts().await, Ordering::Relaxed);
             }
-            let lines = desk.lines.iter().zip(self.http.bsc_ws.iter());
+            let lines = desk.lines.iter().zip(self.http.ahead_ws.iter());
             let lines = lines.map(|((state, pushes), url)| Line {
                 host: http::host(url),
                 state: state.lock().unwrap_or_else(PoisonError::into_inner).clone(),
@@ -201,14 +251,43 @@ impl Network {
                 at: now(),
                 lines: lines.collect(),
             };
-            let (cfg, done) = (self.cfg.clone(), std::mem::take(&mut done));
+            let mut parts = std::mem::take(&mut done).parts();
+            let last = parts.pop().unwrap_or_default();
+            for part in parts {
+                let cfg = self.cfg.clone();
+                let stored = self.db.aside(move |c| ahead::store(c, &cfg, &part, now()));
+                if let Err(e) = stored.await {
+                    eprintln!("提前看：没能写下看到的交易，继续：{e:#}");
+                }
+            }
+            let cfg = self.cfg.clone();
             let stored = self.db.aside(move |c| {
-                ahead::store(c, &cfg, &done, now())?;
+                ahead::store(c, &cfg, &last, now())?;
                 db::put(c, ahead::STATE, &state)
             });
             if let Err(e) = stored.await {
                 eprintln!("提前看：没能写下看到的交易，继续：{e:#}");
             }
+        }
+    }
+    /// Has the nodes that the bot works with confirm what the watch's say of a sender that
+    /// is new: see `ahead::Claim`. One after another, and behind all else they are asked.
+    /// That is one question for each address that the venue settles with, and then none.
+    async fn ahead_confirm(&self, desk: &Desk, pace: &Pace) {
+        loop {
+            let claim = desk.watch().claim(now());
+            if let Some(claim) = claim {
+                let ask = json!([claim.tx]);
+                let receipt = self.later.rpc_opt("eth_getTransactionReceipt", ask).await;
+                // Without an answer nothing is learned. The sender's next settlement asks
+                // again.
+                if let Ok(Some(receipt)) = receipt
+                    && claim.holds(&receipt)
+                {
+                    desk.watch().confirmed(&claim);
+                }
+            }
+            sleep(pace.sweep).await;
         }
     }
     /// Keeps one node connected.
@@ -231,7 +310,7 @@ impl Network {
     /// One connection, until it fails or it is time to ask the node again for what it
     /// did not push.
     async fn ahead_session(&self, node: usize, desk: &Desk, pace: &Pace) -> Result<()> {
-        let mut ws = socket::connect(self.http.bsc_ws[node].clone(), false, None).await?;
+        let mut ws = socket::connect(self.http.ahead_ws[node].clone(), false, None).await?;
         let ask = |id: u64, method: &str, params: Value| json!({"id":id,"method":method,"params":params,"jsonrpc":"2.0"});
         socket::send(&mut ws, ask(1, "eth_chainId", json!([]))).await?;
         socket::send(
@@ -346,12 +425,16 @@ impl Network {
                     continue;
                 };
                 let mine = names.mentioned(heard.input);
-                if !mine && !desk.watch().knows(&heard.route()) {
-                    continue;
+                {
+                    let watch = desk.watch();
+                    if watch.has(&heard.tx) || (!mine && !watch.knows(&heard.route())) {
+                        continue;
+                    }
                 }
                 let Some(legs) = ahead::legs(heard.input) else {
                     continue;
                 };
+                let heard = heard.prove(&legs);
                 let mut placed = vec![];
                 if mine {
                     let cache = self.cache.read().await;
@@ -382,9 +465,8 @@ impl Network {
                     }
                 }
                 let fresh = desk.watch().pushed(&heard, placed, at, node);
-                if fresh && mine && desk.acts.load(Ordering::Relaxed) {
-                    self.ahead_buy(desk, result, &heard, &legs, &names, at)
-                        .await;
+                if fresh && mine {
+                    self.ahead_sort(desk, &heard, &legs, &names, at).await;
                 }
             } else if sub == logs {
                 // A node that drops a subscription pushes an empty result.
@@ -403,6 +485,7 @@ impl Network {
                     stamp: stamp
                         .and_then(|time| hex_height(time).ok())
                         .map(|seconds| seconds as i64 * 1000),
+                    exchange: &log.address,
                 };
                 let tx = log.transaction_hash.to_ascii_lowercase();
                 let owner = log.owner().ok().filter(|o| names.accounts.contains(o));
@@ -437,6 +520,16 @@ impl Network {
     }
 }
 
+/// The buys of followed accounts in one pushed transaction.
+struct Bid {
+    tx: String,
+    /// When the node pushed it, when it had been read and its signature checked, and when
+    /// the first of its orders runs out.
+    at: i64,
+    read: i64,
+    ends: i64,
+    wanted: Vec<Wanted>,
+}
 /// The buys of one followed account on one side of a market, in one pushed transaction.
 struct Wanted {
     wallet: String,
@@ -449,26 +542,24 @@ struct Wanted {
     orders: Vec<String>,
 }
 impl Network {
-    /// Has the engine buy with the followed accounts whose buys the transaction `pushed`
-    /// holds, which the watch has just taken as new and as one of the venue's: see
-    /// `Engine::ingest_ahead`. Nothing waits for this but the connection it came over.
-    async fn ahead_buy(
+    /// Takes the followed accounts' part out of a settlement that the watch has just taken
+    /// as new and as one of the venue's. Their sales are kept in mind for a moment. Their
+    /// buys go to `ahead_buyer`, if they are to be bought with and go one way.
+    async fn ahead_sort(
         &self,
         desk: &Desk,
-        pushed: &Value,
         heard: &Heard<'_>,
         legs: &[Leg],
         names: &Names,
         at: i64,
     ) {
-        let note = |why: Option<&str>| {
-            let mut buys = desk.buys.lock().unwrap_or_else(PoisonError::into_inner);
-            buys.note(why);
-        };
+        let acts = desk.acts.load(Ordering::Relaxed);
         let mut wanted = BTreeMap::<(String, String, Direction), Wanted>::new();
         let mut sold = BTreeSet::<(String, String)>::new();
+        let recorded;
         {
             let cache = self.cache.read().await;
+            recorded = cache.recorded_since;
             for leg in legs.iter().filter(|leg| names.accounts.contains(&leg.who)) {
                 let market = cache.tokens.get(&leg.token);
                 let Some(m) = market.and_then(|id| cache.markets.get(id)) else {
@@ -478,12 +569,14 @@ impl Network {
                     continue;
                 };
                 if leg.side == Side::Sell {
+                    let mut sales = desk.sales.lock().unwrap_or_else(PoisonError::into_inner);
+                    sales.add(&leg.who, &m.id, dir, at);
                     sold.insert((leg.who.clone(), m.id.clone()));
                     continue;
                 }
                 // Only the older kind of exchange gives an order this name, and only
                 // its settlements are laid out as `ahead::legs` reads them.
-                if m.protocol != Protocol::Legacy {
+                if !acts || m.protocol != Protocol::Legacy {
                     continue;
                 }
                 let key = (leg.who.clone(), m.id.clone(), dir);
@@ -507,35 +600,76 @@ impl Network {
                 }
             }
         }
-        // An account that buys and sells in one settlement is not going one way.
-        wanted.retain(|(wallet, market, _), _| {
-            let both = sold.contains(&(wallet.clone(), market.clone()));
-            if both {
-                note(Some("同一笔交易里对方也在卖"));
-            }
-            !both
-        });
         if wanted.is_empty() {
             return;
         }
-        // Anyone can have a node push a transaction that names one of the venue's
-        // addresses as its sender. Only who holds that address's key can sign it. The
-        // simulated ledger, which risks nothing, takes the node's word.
-        #[cfg(feature = "exchange")]
-        if ahead::signer(pushed).as_deref() != Some(heard.from.as_str()) {
-            for _ in 0..wanted.len() {
-                note(Some("交易的签名和发送地址对不上"));
-            }
+        // An account that buys and sells in one settlement is not going one way, and nor is
+        // one that buys both sides: that makes a pair of shares out of a dollar. To buy one
+        // side with it would be a bet that it does not make.
+        let sides = wanted.keys().cloned().collect::<BTreeSet<_>>();
+        let (route, watch) = (heard.route(), desk.watch());
+        wanted.retain(|(wallet, market, dir), w| {
+            let other = (wallet.clone(), market.clone(), dir.opposite());
+            let why = if sold.contains(&(wallet.clone(), market.clone())) {
+                "同一笔交易里对方也在卖"
+            } else if sides.contains(&other) {
+                "同一笔交易里对方涨跌都买"
+            } else if !watch.settles(&route, &w.market.exchange) {
+                // Its settlements were seen to fill orders of another exchange only.
+                "结算合约和这一场的交易所对不上"
+            } else if w.market.start <= recorded {
+                // As on the chain's feed: what the account bought before is not known.
+                "这一场开始时还没有链上记录"
+            } else {
+                return true;
+            };
+            desk.note(Some(why));
+            false
+        });
+        drop(watch);
+        let bid = Bid {
+            tx: heard.tx.clone(),
+            at,
+            read: now(),
+            ends: ahead::ends(legs),
+            wanted: wanted.into_values().collect(),
+        };
+        if bid.wanted.is_empty() {
             return;
         }
-        #[cfg(not(feature = "exchange"))]
-        let _ = pushed;
-        let (engine, tx) = (self.engine.clone(), heard.tx.clone());
+        if let Err(full) = desk.bids.try_send(bid) {
+            for _ in &full.into_inner().wanted {
+                desk.note(Some("前面排队的推送太多"));
+            }
+        }
+    }
+    /// Looks at the pushed buys, one transaction after another, for as long as the watch
+    /// runs.
+    async fn ahead_buyer(&self, desk: &Desk, mut bids: mpsc::Receiver<Bid>) {
+        while let Some(bid) = bids.recv().await {
+            self.ahead_buy(desk, bid).await;
+        }
+    }
+    /// Has the engine buy with the accounts of `bid`: see `Engine::ingest_ahead`.
+    async fn ahead_buy(&self, desk: &Desk, bid: Bid) {
+        let (engine, sales) = (self.engine.clone(), desk.sales.clone());
         let can_trade = self.http.has_api();
         let job = move |c: &Connection| {
-            let mut all = Vec::with_capacity(wanted.len());
-            for w in wanted.values() {
+            let mut all = Vec::with_capacity(bid.wanted.len());
+            for w in &bid.wanted {
                 let t = now();
+                if bid.ends <= t + ahead::SOON_MS {
+                    all.push(Early::Left("里面有订单已经过期，或马上过期"));
+                    continue;
+                }
+                let sold = {
+                    let sales = sales.lock().unwrap_or_else(PoisonError::into_inner);
+                    sales.lately(&w.wallet, &w.market.id, w.dir, t)
+                };
+                if sold {
+                    all.push(Early::Left("对方刚推送过这一边的卖出"));
+                    continue;
+                }
                 // What the ledger holds of the account is behind: the order would be
                 // sized on a holding that is not the account's.
                 if Behind::now(c, &engine.cfg, &w.market.id, &w.wallet, can_trade, t)?.any() {
@@ -543,7 +677,7 @@ impl Network {
                     continue;
                 }
                 let seen = Ahead {
-                    tx: &tx,
+                    tx: &bid.tx,
                     wallet: &w.wallet,
                     dir: w.dir,
                     taker: w.taker,
@@ -551,7 +685,13 @@ impl Network {
                     cash: w.cash,
                     orders: &w.orders,
                 };
-                all.push(engine.ingest_ahead(c, &seen, &w.market, w.book.as_ref(), at, t)?);
+                let book = w.book.as_ref();
+                let early = engine.ingest_ahead(c, &seen, &w.market, book, bid.at, t)?;
+                if let Early::Bought(_) = early {
+                    c.prepare_cached("INSERT OR IGNORE INTO timings VALUES(?,?,?,?)")?
+                        .execute(rusqlite::params![seen.id(), bid.at, bid.read, t])?;
+                }
+                all.push(early);
             }
             Ok(all)
         };
@@ -564,9 +704,9 @@ impl Network {
                     match early {
                         Early::Bought(_) => {
                             made = true;
-                            note(None);
+                            desk.note(None);
                         }
-                        Early::Left(why) => note(Some(why)),
+                        Early::Left(why) => desk.note(Some(why)),
                     }
                 }
                 if made {

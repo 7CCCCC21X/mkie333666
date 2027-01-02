@@ -46,10 +46,12 @@ pub const MAX_ORDER_TRACKERS: usize = 64;
 /// Maximum basis points for deviation alert threshold (100%).
 pub const MAX_DEVIATION_ALERT_BPS: u32 = 10_000;
 
+/// Why a buy was missed that came while an order of ours in its market had no result yet.
+pub const OWN_ORDER_OPEN: &str = "同市场有在途订单";
 /// True when a `GapLot` was created solely because our own order was in flight waiting for
 /// exchange/BSC confirmation (not due to price/risk/book rejection).
 pub fn is_in_flight_gap_reason(reason: &str) -> bool {
-    matches!(reason, "同市场有在途订单" | "有未完成订单")
+    matches!(reason, OWN_ORDER_OPEN | "有未完成订单")
 }
 
 /// What a buy of the trader was like when it came, so that the entry rules can be asked again
@@ -115,7 +117,7 @@ pub struct GapLot {
     /// None in lots of older versions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal: Option<BuySignal>,
-    /// The trader's orders whose parts this lot holds, see `noted_order`. Empty where they
+    /// The trader's orders whose parts this lot holds, see `noted_orders`. Empty where they
     /// are not all known: in lots of older versions, and once a buy of an unknown order has
     /// been added to the lot.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -123,12 +125,36 @@ pub struct GapLot {
 }
 /// How many orders of the trader's a lot names. One with parts of more names none.
 const MOST_LOT_ORDERS: usize = 8;
-/// The trader's order a fill is a part of, as a missed buy notes it: none for a fill that
-/// stands for several orders or was made up by the engine.
-pub fn noted_order(hash: &str) -> Vec<String> {
-    match hash.is_empty() || hash.starts_with("burst:") || hash.starts_with("sync:") {
+/// The trader's orders that a fill has parts of, by its `hash`: one, or those that
+/// `orders_together` has put there.
+pub fn orders_in(hash: &str) -> impl Iterator<Item = &str> {
+    hash.split(',').filter(|order| !order.is_empty())
+}
+/// The `hash` of a fill put together from two with these. Empty, as where it is not known, once
+/// it is not known of both.
+pub fn orders_together(a: &str, b: &str) -> String {
+    if a.is_empty() || b.is_empty() {
+        return String::new();
+    }
+    let mut all = a.to_owned();
+    for order in orders_in(b) {
+        if !orders_in(&all).any(|o| o.eq_ignore_ascii_case(order)) {
+            all.push(',');
+            all.push_str(order);
+        }
+    }
+    all
+}
+/// The trader's orders that a fill has parts of, as a missed buy notes them: none for a fill
+/// whose orders are not known, or too many, or that was made up by the engine.
+pub fn noted_orders(hash: &str) -> Vec<String> {
+    if hash.starts_with("burst:") || hash.starts_with("sync:") {
+        return Vec::new();
+    }
+    let all = orders_in(hash).map(str::to_owned).collect::<Vec<_>>();
+    match all.len() > MOST_LOT_ORDERS {
         true => Vec::new(),
-        false => vec![hash.to_owned()],
+        false => all,
     }
 }
 impl GapLot {
@@ -234,6 +260,11 @@ pub struct NetTrackState {
     /// Target VWAP of the most recent in-flight blocked BUY fill for accurate sync alert display.
     #[serde(default)]
     pub last_in_flight_vwap: Amount,
+    /// The open orders, by `Intent::source`, that were made for a buy before its block, and
+    /// whose buy came while they were on their way. Such an order alone held the buy up. So
+    /// what it does not get is made up for like any buy that an order on its way held up.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waits_for: Vec<String>,
     /// Opt-in small-fill accumulator (`small_fill_accumulate`).
     #[serde(default)]
     pub small_accum: SmallAccum,
@@ -288,6 +319,7 @@ impl NetTrackState {
             pending_gaps: Vec::new(),
             drained_in_flight_ids: Vec::new(),
             last_in_flight_vwap: ZERO,
+            waits_for: Vec::new(),
             small_accum: SmallAccum::default(),
             last_target_qty: ZERO,
             last_our_qty: ZERO,
@@ -335,6 +367,18 @@ impl NetTrackState {
             let drop_n = self.drained_in_flight_ids.len() - 64;
             self.drained_in_flight_ids.drain(0..drop_n);
         }
+    }
+    /// The buy that the open order of `source` was made for came while it was on its way.
+    pub fn wait_for(&mut self, source: &str) {
+        if !self.waits_for.iter().any(|id| id == source) {
+            self.waits_for.push(source.to_owned());
+        }
+    }
+    /// The order of `source` has its result. Says whether its buy waited for it.
+    pub fn waited_for(&mut self, source: &str) -> bool {
+        let waiting = self.waits_for.len();
+        self.waits_for.retain(|id| id != source);
+        self.waits_for.len() < waiting
     }
     /// Removes expired or wrong-round gap lots and returns how many lots were pruned.
     pub fn prune_gaps(&mut self, now_ms: i64, max_age_ms: u32) -> usize {
@@ -531,6 +575,7 @@ impl NetTrackState {
             self.pending_gaps.clear();
             self.drained_in_flight_ids.clear();
             self.last_in_flight_vwap = ZERO;
+            self.waits_for.clear();
             self.small_accum.clear();
             self.price_improved_overbuy = false;
             self.last_desired_qty = ZERO;
@@ -1475,6 +1520,8 @@ pub fn on_market_settled(c: &Connection, market: &str, time: i64) -> Result<usiz
     Ok(updated.len())
 }
 
+/// The alert kind of a holding that somebody took over.
+pub const TAKEN_OVER: &str = "手动接管已有持仓";
 /// Maximum validity window (60 seconds) for a manual-takeover preview snapshot (A07).
 pub const TAKEOVER_TTL_MS: i64 = 60_000;
 
@@ -1801,7 +1848,7 @@ pub fn manual_takeover_checked(
     db::emit(
         c,
         &format!("takeover:{market}:{wallet_norm}:{dir}:{time}"),
-        "手动接管已有持仓",
+        TAKEN_OVER,
         time,
         &format!(
             "市场 {market} · {who}（{}）\n模式：{mode_cn}\n当前目标净持仓 {} 份，我方策略持仓 {} 份，比例 {}\n注意：不会立即发单，也不会认领手工持仓；将于下次目标合格主动买入时按风控执行。",
@@ -1814,7 +1861,7 @@ pub fn manual_takeover_checked(
     Ok(preview)
 }
 
-fn parse_filter_and_page(raw: &str) -> (String, usize) {
+pub(crate) fn parse_filter_and_page(raw: &str) -> (String, usize) {
     let mut parts: Vec<&str> = raw.split_whitespace().collect();
     let mut page = 1usize;
     if let Some(&last) = parts.last() {
@@ -1840,6 +1887,14 @@ fn parse_filter_and_page(raw: &str) -> (String, usize) {
     (parts.join(" ").to_ascii_lowercase(), page)
 }
 
+/// One page of a list as a chat shows it, with where it stands among the others.
+pub struct ListPage {
+    pub text: String,
+    pub page: usize,
+    pub pages: usize,
+    /// What is on it, for a list of what is tracked.
+    pub shown: Vec<NetTrackState>,
+}
 /// Formats a compact Chinese status summary of active `NetTrackState` rows for Telegram `/tracking`.
 /// Supports optional wallet/market filter and pagination (`/tracking [筛选] [页码或 p2]`, `C04`).
 pub fn format_tracking_page(
@@ -1848,6 +1903,17 @@ pub fn format_tracking_page(
     filter: &str,
     time: i64,
 ) -> Result<String> {
+    Ok(tracking_page(c, cfg, filter, true, time)?.text)
+}
+/// The same with what a message needs that has buttons to turn its pages. Without those,
+/// `typed` says what to send for the next one.
+pub fn tracking_page(
+    c: &Connection,
+    cfg: &Config,
+    filter: &str,
+    typed: bool,
+    time: i64,
+) -> Result<ListPage> {
     const PAGE_SIZE: usize = 15;
     let risk = Risk::load(c, cfg)?;
     let rules = crate::risk::wallet_rules(c)?;
@@ -1948,11 +2014,19 @@ pub fn format_tracking_page(
             }
         )
     };
+    let listed = |text: String| ListPage {
+        text,
+        page,
+        pages: total_pages,
+        shown: slice.iter().map(|(st, ..)| st.clone()).collect(),
+    };
     if lines.is_empty() {
-        return Ok(format!("{header}\n\n当前没有进行中的净持仓跟踪记录。"));
+        return Ok(listed(format!(
+            "{header}\n\n当前没有进行中的净持仓跟踪记录。"
+        )));
     }
     let mut page_bar = format!("第 {page}/{total_pages} 页 · 共 {total} 条");
-    if page < total_pages {
+    if typed && page < total_pages {
         if filter_lc.is_empty() {
             page_bar.push_str(&format!("（发 /tracking p{} 看下一页）", page + 1));
         } else {
@@ -1962,7 +2036,10 @@ pub fn format_tracking_page(
             ));
         }
     }
-    Ok(format!("{header}\n{page_bar}\n\n{}", lines.join("\n\n")))
+    Ok(listed(format!(
+        "{header}\n{page_bar}\n\n{}",
+        lines.join("\n\n")
+    )))
 }
 
 /// Formats active missed-fill `GapLot` records for Telegram `/gaps [页码或 p2]` (`C04`).
@@ -1972,6 +2049,16 @@ pub fn format_gaps_page_paged(
     arg: &str,
     time: i64,
 ) -> Result<String> {
+    Ok(gaps_page(c, cfg, arg, true, time)?.text)
+}
+/// The same for a message that has buttons to turn its pages, see `tracking_page`.
+pub fn gaps_page(
+    c: &Connection,
+    cfg: &Config,
+    arg: &str,
+    typed: bool,
+    time: i64,
+) -> Result<ListPage> {
     const PAGE_SIZE: usize = 20;
     let risk = Risk::load(c, cfg)?;
     let max_age_ms = i64::from(effective_catchup_age_ms(&risk));
@@ -2024,11 +2111,17 @@ pub fn format_gaps_page_paged(
         "漏单补齐队列（补齐：已关闭，仅记录诊断；发 /catchup on 可开启）".to_owned()
     };
     let total = items.len();
-    if total == 0 {
-        return Ok(format!("{mode_line}\n\n当前没有待补齐的漏单记录。"));
-    }
     let total_pages = total.div_ceil(PAGE_SIZE).max(1);
     let page = req_page.clamp(1, total_pages);
+    let listed = |text: String| ListPage {
+        text,
+        page,
+        pages: total_pages,
+        shown: vec![],
+    };
+    if total == 0 {
+        return Ok(listed(format!("{mode_line}\n\n当前没有待补齐的漏单记录。")));
+    }
     let start = (page - 1) * PAGE_SIZE;
     let rows: Vec<&str> = items[start.min(total)..(start + PAGE_SIZE).min(total)]
         .iter()
@@ -2037,10 +2130,13 @@ pub fn format_gaps_page_paged(
     let mut page_bar = format!(
         "第 {page}/{total_pages} 页 · 共 {total} 条（有效 {valid_total} / 已过期 {expired_total}）"
     );
-    if page < total_pages {
+    if typed && page < total_pages {
         page_bar.push_str(&format!("（发 /gaps p{} 看下一页）", page + 1));
     }
-    Ok(format!("{mode_line}\n{page_bar}\n\n{}", rows.join("\n")))
+    Ok(listed(format!(
+        "{mode_line}\n{page_bar}\n\n{}",
+        rows.join("\n")
+    )))
 }
 
 /// Formats active missed-fill `GapLot` records (page 1) for Telegram `/gaps`.

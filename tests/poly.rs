@@ -129,6 +129,43 @@ impl Sim {
             self.e.ingest_poly(c, o, hold).map(Some)
         })
     }
+    /// What the ledger does not have of these, each of the order named.
+    fn news(&self, parts: &[(Bet, &str)]) -> Result<Vec<(Fill, i64)>> {
+        parts
+            .iter()
+            .map(|(bet, order)| {
+                let mut total = Total::default();
+                total.add(&bet.0)?;
+                let fill = poly::fresh(&self.c, &bet.0, total, &self.m)?.context("nothing new")?;
+                let hash = (*order).to_owned();
+                Ok((Fill { hash, ..fill }, self.t))
+            })
+            .collect()
+    }
+    /// What becomes of the parts of a bet that come together.
+    fn give_together(&mut self, parts: &[(Fill, i64)]) -> Result<Decision> {
+        db::write(&mut self.c, |c| {
+            let o = Observation {
+                fill: &parts[0].0,
+                market: &self.m,
+                book: Some(&self.b),
+                observed: self.t,
+                now: self.t,
+                history: false,
+            };
+            self.e.ingest_poly_bet(c, parts, o, None)
+        })
+    }
+    /// Our position after the account.
+    fn ours(&self) -> Result<orders::Position> {
+        let p = Portfolio::load(&self.c, &self.e.cfg, self.t)?;
+        let ours = p.find_open_for(&self.m.id, &poly::id(FIRST));
+        Ok(ours.context("nothing is held")?.1.clone())
+    }
+    fn count(&self, table: &str) -> Result<i64> {
+        let sql = format!("SELECT count(*) FROM {table}");
+        Ok(self.c.query_row(&sql, [], |r| r.get(0))?)
+    }
     /// Money limits other than those of the settings that come with the bot.
     fn risk(&self, set: impl FnOnce(&mut Risk)) -> Result<()> {
         let mut r = Risk::of(&self.e.cfg);
@@ -797,6 +834,238 @@ fn we_hold_the_set_share_of_what_the_account_holds_there() -> Result<()> {
     let bet = s.trade(Buy, U, "1000", "0.5", 2000);
     assert_eq!(s.reason(&bet)?, "BUY");
     near(&s, "10")?;
+    Ok(())
+}
+
+/// Following an account by share of its net position, 1 % of it.
+fn by_share(r: &mut Risk) {
+    (r.sizing_mode, r.ratio) = (SizingMode::TargetNetPosition, a("0.01"));
+    (r.max_order, r.max_market) = (a("120"), a("600"));
+    (r.capital, r.loss, r.instant_follow) = (a("2000"), a("2000"), true);
+}
+
+/// An order on Polymarket is often filled by several transactions of one block, and a bet
+/// made with several orders. Decided on one after the other, the first part would get our
+/// order, and the rest would wait for what becomes of that.
+#[test]
+fn the_parts_of_a_bet_that_come_together_get_one_order() -> Result<()> {
+    let mut s = Sim::copying()?;
+    s.risk(by_share)?;
+    let parts = [
+        (s.trade(Buy, U, "1000", "0.5", 3000), "0xa1"),
+        (s.trade(Buy, U, "500", "0.52", 3000), "0xA1"),
+        (s.trade(Buy, U, "1500", "0.5", 3000), "0xb2"),
+    ];
+    let mut news = s.news(&parts)?;
+    // Each was seen at a time of its own, and the bet when the first of them was.
+    for ((_, seen), ago) in news.iter_mut().zip([10, 30, 20]) {
+        *seen -= ago;
+    }
+    let d = s.give_together(&news)?;
+    assert_eq!(d.reason, "BUY");
+    assert_eq!((s.count("decisions")?, s.count("intents")?), (1, 1));
+    let sql = "SELECT (SELECT observed_ms FROM decisions),observed_ms FROM raw WHERE id=?";
+    for (part, seen) in &news {
+        let row =
+            s.c.query_row(sql, [&part.id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        assert_eq!(row, (s.t - 30, *seen));
+    }
+    assert_eq!(s.target(U)?, a("3000"));
+    let held = s.held()?;
+    assert!(held > a("29.9") && held <= a("30"), "{held}");
+    // By the price that all of it has cost the account.
+    let order = s.last_order()?;
+    let (cost, all) = (a("1510"), a("3000"));
+    assert_eq!(order.vwap, cost.ratio(a("1"), all)?);
+    // The decision goes by the last part, and says which the others are.
+    let ids = news.iter().map(|(f, _)| f.id.clone()).collect::<Vec<_>>();
+    assert_eq!(order.source, ids[2]);
+    let said = db::get::<Vec<String>>(&s.c, &format!("components:{}", ids[2]))?;
+    assert_eq!(said, Some(ids));
+    assert_eq!(s.count("raw WHERE source='poly'")?, 3);
+    let ours = s.ours()?;
+    assert_eq!(
+        (&ours.buy_order_hashes[..], ours.adds),
+        (&["0xa1", "0xb2"].map(String::from)[..], 0)
+    );
+    // None of it is news any more.
+    for (bet, _) in &parts {
+        assert!(s.give(bet, false)?.is_none());
+    }
+
+    // What comes later of these orders is no bet of its own, one at a time or together.
+    s.advance(3000);
+    let late = [
+        (s.trade(Buy, U, "1000", "0.5", 2000), "0xB2"),
+        (s.trade(Buy, U, "1000", "0.5", 2000), "0xa1"),
+    ];
+    let news = s.news(&late)?;
+    assert_eq!(s.give_together(&news)?.reason, "BUY");
+    assert_eq!(s.ours()?.adds, 0);
+    // That of any other is.
+    s.advance(3000);
+    let other = [
+        (s.trade(Buy, U, "1000", "0.5", 2000), "0xc3"),
+        (s.trade(Buy, U, "1000", "0.5", 2000), "0xd4"),
+    ];
+    let news = s.news(&other)?;
+    assert_eq!(s.give_together(&news)?.reason, "BUY");
+    let ours = s.ours()?;
+    assert_eq!((ours.adds, ours.buy_order_hashes.len()), (1, 4));
+    assert!(ours.qty > a("69.7") && ours.qty <= a("70"), "{}", ours.qty);
+    // So is one that is made of both.
+    s.advance(3000);
+    let both = [
+        (s.trade(Buy, U, "1000", "0.5", 2000), "0xa1"),
+        (s.trade(Buy, U, "1000", "0.5", 2000), "0xe5"),
+    ];
+    let news = s.news(&both)?;
+    assert_eq!(s.give_together(&news)?.reason, "BUY");
+    let ours = s.ours()?;
+    assert_eq!((ours.adds, ours.buy_order_hashes.len()), (2, 5));
+    assert!(!s.paused()? && !s.locked()?);
+    Ok(())
+}
+
+/// A part that the ledger has already counts once, and a bet is of one side of one round.
+#[test]
+fn a_part_of_a_bet_counts_once_and_nothing_else_is_put_with_it() -> Result<()> {
+    let mut s = Sim::copying()?;
+    s.risk(by_share)?;
+    let parts = [
+        (s.trade(Buy, U, "1000", "0.5", 3000), "0xa1"),
+        (s.trade(Buy, U, "2000", "0.5", 3000), "0xa1"),
+    ];
+    let news = s.news(&parts)?;
+    assert_eq!(s.give_together(&news[..1])?.reason, "BUY");
+    assert_eq!(s.give_together(&news[..1])?.reason, "重复");
+    assert_eq!((s.target(U)?, s.count("decisions")?), (a("1000"), 1));
+    assert_eq!(s.give_together(&news)?.reason, "BUY");
+    assert_eq!((s.target(U)?, s.count("decisions")?), (a("3000"), 2));
+    // One new part is a fill like any other.
+    assert_eq!(s.count("kv WHERE key LIKE 'components:%'")?, 0);
+
+    let (first, t) = (news[0].clone(), s.t);
+    let other = |change: fn(&mut Fill)| {
+        let mut f = first.0.clone();
+        f.id += "x";
+        change(&mut f);
+        (f, t)
+    };
+    for other in [
+        other(|f| f.dir = D),
+        other(|f| f.side = Sell),
+        other(|f| f.time += 1000),
+        other(|f| f.taker = false),
+        other(|f| f.market += "0"),
+        other(|f| f.wallet = poly::id(SECOND)),
+    ] {
+        let e = s.give_together(&[news[0].clone(), other]).unwrap_err();
+        assert!(e.to_string().contains("不是同一笔下注"), "{e:#}");
+    }
+    assert_eq!((s.target(U)?, s.count("decisions")?), (a("3000"), 2));
+    Ok(())
+}
+
+#[test]
+fn which_buys_are_of_one_bet_depends_on_how_the_account_is_followed() -> Result<()> {
+    let mut s = Sim::copying()?;
+    let parts = [
+        (s.trade(Buy, U, "1000", "0.5", 3000), "0xa1"),
+        (s.trade(Buy, U, "1000", "0.5", 3000), "0xA1"),
+        (s.trade(Buy, U, "1000", "0.5", 3000), "0xb2"),
+        (s.trade(Buy, U, "1000", "0.5", 3000), ""),
+        (s.trade(Buy, U, "1000", "0.5", 3000), ""),
+    ];
+    let f = s.news(&parts)?.into_iter().map(|x| x.0).collect::<Vec<_>>();
+    // By what an order cost the account, every one counts for itself.
+    let rule = s.e.one_bet(&s.c, &f[0], s.t)?;
+    assert!(rule.joins(&f[0], &f[1]));
+    for (x, y) in [(0, 2), (0, 3), (3, 4)] {
+        assert!(!rule.joins(&f[x], &f[y]), "{x} {y}");
+    }
+    // By share of what it holds, whatever it does on one side is one bet.
+    s.risk(by_share)?;
+    let rule = s.e.one_bet(&s.c, &f[0], s.t)?;
+    for (x, y) in [(0, 1), (0, 2), (0, 3), (3, 4)] {
+        assert!(rule.joins(&f[x], &f[y]), "{x} {y}");
+    }
+    // That is set for an account by itself as well.
+    s.risk(|r| r.sizing_mode = SizingMode::TargetCash)?;
+    assert!(!s.e.one_bet(&s.c, &f[0], s.t)?.joins(&f[0], &f[2]));
+    let rules = BTreeMap::from([(
+        poly::id(FIRST),
+        WalletRule {
+            sizing_mode: Some(SizingMode::TargetNetPosition),
+            ratio: Some(a("0.01")),
+            ..Default::default()
+        },
+    )]);
+    db::put(&s.c, "wallet_rules", &rules)?;
+    assert!(s.e.one_bet(&s.c, &f[0], s.t)?.joins(&f[0], &f[2]));
+    s.c.execute("DELETE FROM kv WHERE key='wallet_rules'", [])?;
+    // A bet that took an offer and one that waited for somebody are two: whether the second
+    // kind is copied is set by itself. So are those of two blocks, or of two accounts.
+    s.risk(by_share)?;
+    let rule = s.e.one_bet(&s.c, &f[0], s.t)?;
+    let but = |change: fn(&mut Fill)| {
+        let mut f = f[1].clone();
+        change(&mut f);
+        f
+    };
+    for other in [
+        but(|f| f.taker = false),
+        but(|f| f.time += 1000),
+        but(|f| f.dir = D),
+        but(|f| f.side = Sell),
+        but(|f| f.market += "0"),
+        but(|f| f.wallet = poly::id(SECOND)),
+    ] {
+        assert!(!rule.joins(&f[0], &other), "{other:?}");
+    }
+    // What is new of an order we have bought with is no bet of its own, that of any other is
+    // one. So they stay apart, or the first would take one of the adds that are left.
+    let news = s.news(&parts[..1])?;
+    assert_eq!(s.give_together(&news)?.reason, "BUY");
+    let rule = s.e.one_bet(&s.c, &f[1], s.t)?;
+    assert!(!rule.joins(&f[1], &f[2]) && !rule.joins(&f[2], &f[1]));
+    assert!(rule.joins(&f[0], &f[1]) && rule.joins(&f[2], &f[3]));
+    Ok(())
+}
+
+/// Parts that come when a later sale is known already are only taken in, as they are one by
+/// one.
+#[test]
+fn a_bet_that_comes_after_a_later_sale_is_taken_in_part_by_part() -> Result<()> {
+    let after = |together: bool| -> Result<_> {
+        let mut s = Sim::copying()?;
+        s.risk(by_share)?;
+        let bet = s.trade(Buy, U, "1000", "0.5", 9000);
+        assert_eq!(s.reason(&bet)?, "BUY");
+        let sale = s.trade(Sell, U, "1200", "0.5", 3000);
+        s.reason(&sale)?;
+        let parts = [
+            (s.trade(Buy, U, "150", "0.5", 5000), ""),
+            (s.trade(Buy, U, "300", "0.5", 5000), ""),
+            (s.trade(Buy, U, "100", "0.5", 5000), ""),
+        ];
+        if together {
+            let news = s.news(&parts)?;
+            s.give_together(&news)?;
+        } else {
+            for (bet, _) in &parts {
+                s.reason(bet)?;
+            }
+        }
+        let sql = "SELECT group_concat(reason||history,';') FROM decisions";
+        let reasons = s.c.query_row(sql, [], |r| r.get::<_, String>(0))?;
+        assert!(!s.paused()? && !s.locked()?);
+        Ok((reasons, s.target(U)?, s.held()?, s.count("intents")?))
+    };
+    let (one, all) = (after(false)?, after(true)?);
+    assert_eq!(one, all);
+    // Of the 550 shares the sale had used up 200.
+    assert_eq!(all.1, a("350"));
     Ok(())
 }
 

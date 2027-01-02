@@ -1549,11 +1549,21 @@ fn a_shared_note_names_the_orders_of_all_its_buys() -> Result<()> {
     let read: GapLot = serde_json::from_str(old)?;
     assert!(read.orders.is_empty());
     assert_eq!(serde_json::to_string(&read)?, old);
-    // A fill that stands for several orders, or that the engine made up, names none.
-    use predict_cluster::net_pos::noted_order;
-    assert_eq!(noted_order("0xA1"), ["0xA1"]);
-    for none in ["", "burst:56:0x1:2", "sync:56:0x1:2"] {
-        assert!(noted_order(none).is_empty(), "{none}");
+    // A fill of several orders names them unless they are too many for a note. One whose
+    // orders are not known, or that the engine made up, names none.
+    use predict_cluster::net_pos::{noted_orders, orders_together};
+    assert_eq!(noted_orders("0xA1"), ["0xA1"]);
+    let two = orders_together(&orders_together("0xA1", "0xB2"), "0xa1");
+    assert_eq!(noted_orders(&two), ["0xA1", "0xB2"]);
+    let some = |n: u32| {
+        (1..n).fold("0x0".to_owned(), |all, n| {
+            orders_together(&all, &format!("0x{n}"))
+        })
+    };
+    assert_eq!(noted_orders(&some(8)).len(), 8);
+    let (many, unknown) = (some(9), orders_together("0xA1", ""));
+    for none in ["", "burst:56:0x1:2", "sync:56:0x1:2", &many, &unknown] {
+        assert!(noted_orders(none).is_empty(), "{none}");
     }
     Ok(())
 }

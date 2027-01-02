@@ -317,7 +317,7 @@ pub fn linked(text: &str) -> Option<String> {
         .flatten()
 }
 /// The address in a bare address, an id of ours or a link to an account's page.
-fn extract(word: &str) -> Option<String> {
+pub(crate) fn extract(word: &str) -> Option<String> {
     let word = word.trim_matches(|ch: char| "<>()[]（）\"'`".contains(ch));
     let lower = word.to_ascii_lowercase();
     if let Some(a) = lower.strip_prefix(PREFIX) {

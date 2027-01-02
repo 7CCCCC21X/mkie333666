@@ -27,14 +27,15 @@ use super::{
     chain::Behind,
     http::{ReadClients, host},
     many::{balance_answers, balance_calls},
+    record_health,
     socket::{self, Socket},
 };
 use crate::{
     config::{Config, MULTICALL},
-    engine::{Hold, Observation},
+    engine::{Hold, Observation, OneBet},
     follow,
     poly::{self, Piece, Total, Trade},
-    protocol::{Book, Direction, Market, Side},
+    protocol::{Book, Direction, Fill, Market, Side},
     units::{Amount, ZERO, address, now},
 };
 use anyhow::{Context, Result, ensure};
@@ -43,7 +44,7 @@ use line::{News, Wanted};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     time::Duration,
 };
 use tokio::{
@@ -155,7 +156,8 @@ struct Order {
     /// same ones. The service does not have the hashes.
     told: Total,
     pieces: BTreeSet<String>,
-    /// When the last new piece came, and whether a line read that one from past blocks.
+    /// When the last new piece came, and whether a break had held it up until then: see
+    /// `Journal::steady`. A line marks what it read from past blocks.
     came: i64,
     reread: bool,
     /// When its block was made, as the lines know it.
@@ -195,6 +197,14 @@ impl Order {
     }
 }
 
+/// What only the lists show of an account: when it last traded in a market that the ledger
+/// gets nothing of, and the name it goes by.
+#[derive(Clone, Debug, PartialEq)]
+struct Note {
+    account: String,
+    elsewhere: i64,
+    name: String,
+}
 /// What is known of one account since the program began to watch it.
 struct Journal {
     note: String,
@@ -266,6 +276,13 @@ impl Journal {
     fn reaches(&self, at: Option<Instant>, past: Duration) -> bool {
         at.is_some_and(|at| self.covered.is_none_or(|(since, _)| at + past >= since))
     }
+    /// Since when it is followed without a break: since the program watches it, or a line is
+    /// back. When something from before that came says how long the break was, and not how
+    /// fast a trade is seen.
+    fn steady(&self) -> i64 {
+        let back = self.covered.map(|(_, since)| since);
+        back.map_or(self.since, |back| back.max(self.since))
+    }
     /// Since when a line has told of it, once the service has been asked for what was before
     /// that, be it in vain.
     fn watched(&self, past: Duration) -> Option<i64> {
@@ -324,7 +341,7 @@ struct Item {
     market: Market,
     /// Why it is only taken in: it was made before anybody could have copied it.
     before: Option<&'static str>,
-    /// A line read it from past blocks after it had been away.
+    /// A break had held it up. When it came says nothing of how fast a trade is seen.
     reread: bool,
 }
 
@@ -589,6 +606,8 @@ impl Desk {
             return Ok(());
         };
         let covered = journal.covered;
+        // What a reading brings after others had failed waited for the service to be back.
+        let (broken, steady) = (journal.fault.is_some(), journal.steady());
         journal.reading = false;
         journal.fault = None;
         journal.whole = journal.whole.max(Some(reading.began));
@@ -613,7 +632,7 @@ impl Desk {
                 if total.qty > order.told.qty {
                     // The newest of it came with this reading, not with a line.
                     order.came = came;
-                    order.reread = false;
+                    order.reread = broken || order.made.unwrap_or(first.time) < steady;
                 }
                 order.read = total;
             }
@@ -734,6 +753,26 @@ impl Desk {
                 .and_then(|orders| orders.get_mut(&i.key))
             {
                 order.given = order.given.max(i.total.qty);
+            }
+        }
+    }
+    /// What of the accounts is still to be saved for the lists.
+    fn notes(&self) -> Vec<Note> {
+        let new = self.accounts.iter();
+        new.filter(|(_, j)| j.elsewhere.1 || j.name.1)
+            .map(|(account, j)| Note {
+                account: account.clone(),
+                elsewhere: j.elsewhere.0,
+                name: j.name.0.clone(),
+            })
+            .collect()
+    }
+    /// They have been saved. What is newer by now has not.
+    fn noted(&mut self, notes: Vec<Note>) {
+        for note in notes {
+            if let Some(j) = self.accounts.get_mut(&note.account) {
+                j.elsewhere.1 = j.elsewhere.0 != note.elsewhere;
+                j.name.1 = j.name.0 != note.name;
             }
         }
     }
@@ -872,9 +911,46 @@ impl ReadClients {
 /// The sources as they were last reported.
 type Shown = BTreeMap<&'static str, std::result::Result<(), String>>;
 
+/// The buy `f` of `i`, and with it those of `left` that are of the same bet. They come out of
+/// there. `rule` has what tells them, and is asked for once there is another that may be one.
+fn whole_bet<'a>(
+    left: &mut VecDeque<(&'a Item, Option<Fill>)>,
+    i: &'a Item,
+    f: Fill,
+    rule: impl Fn(&Fill) -> Result<OneBet>,
+) -> Result<Vec<(&'a Item, Fill)>> {
+    let mut bet = vec![(i, f)];
+    let (mut known, mut n) = (None, 0);
+    while let Some((j, new)) = left.get(n) {
+        let first = &bet[0].1;
+        let here = (&j.trade.account, j.start) == (&i.trade.account, i.start);
+        let Some(next) = new.as_ref().filter(|_| here) else {
+            n += 1;
+            continue;
+        };
+        // Anything else that it did in the round, or at another time, comes after the bet.
+        let on = (next.side, next.dir, next.time) == (Side::Buy, first.dir, first.time);
+        if first.side != Side::Buy || !on || i.before.is_some() {
+            break;
+        }
+        let known = match &mut known {
+            Some(known) => known,
+            none => none.insert(rule(first)?),
+        };
+        if j.before.is_none() && known.joins(first, next) {
+            let part = left.remove(n).and_then(|(j, new)| Some((j, new?)));
+            bet.extend(part);
+        } else {
+            n += 1;
+        }
+    }
+    Ok(bet)
+}
+
 /// Hands on what the lines tell while it keeps coming: `hear` takes each piece and says
 /// whether it was a trade that nobody knew. It ends once no such trade has followed for
-/// `quiet`, or `gather` after the first piece.
+/// `quiet`, or `gather` after the first piece. After a piece that was none there is nothing
+/// to wait for.
 ///
 /// Every line tells of the same fill. What a second line says once more is not a log that
 /// follows, and must not hold back what is already there.
@@ -884,7 +960,9 @@ async fn gathered(
     pace: Pace,
     mut hear: impl FnMut(News) -> bool,
 ) {
-    hear(first);
+    if !hear(first) {
+        return;
+    }
     let until = Instant::now() + pace.gather;
     let mut still = Instant::now() + pace.quiet;
     while let Ok(Some(more)) = timeout_at(until.min(still), news.recv()).await {
@@ -935,11 +1013,12 @@ impl Network {
         let mut desk = Desk::new(series, self.cfg.seconds, pace);
         let mut readings = FuturesUnordered::new();
         let mut looks = FuturesUnordered::new();
+        let mut notes = FuturesUnordered::new();
         let mut tick = interval(pace.tick);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut listed: Option<Instant> = None;
         let mut shown = Shown::new();
-        let mut again = Instant::now();
+        let (mut again, mut note) = (Instant::now(), Instant::now());
         loop {
             tokio::select! {
                 Some(first) = news.recv() => {
@@ -952,10 +1031,18 @@ impl Network {
                 Some(reading) = readings.next(), if !readings.is_empty() => {
                     self.poly_take(&mut desk, reading).await?;
                 }
+                Some((saved, done)) = notes.next(), if !notes.is_empty() => match done {
+                    Ok(()) => desk.noted(saved),
+                    Err(e) => {
+                        eprintln!("Poly 账号的名字和在其他市场的成交时间没有存上，稍后再存：{e:#}");
+                        note = Instant::now() + pace.list;
+                    }
+                },
                 _ = tick.tick() => {
                     if listed.is_none_or(|at| at.elapsed() >= pace.list) {
                         listed = Some(Instant::now());
-                        let list = self.db.run(|c| poly::accounts(c)).await?;
+                        // Behind nothing but the job being written, as the next bet would be.
+                        let list = self.db.urgent_run(|c| poly::accounts(c)).await?;
                         desk.list(&list, now());
                     }
                     if desk.accounts.is_empty() {
@@ -997,6 +1084,13 @@ impl Network {
             {
                 readings.push(self.poly_read(series, question));
             }
+            // No bet waits for what only the lists show.
+            if notes.is_empty() && Instant::now() >= note {
+                let new = desk.notes();
+                if !new.is_empty() {
+                    notes.push(self.poly_note(new));
+                }
+            }
             if looks.is_empty() {
                 let starts = desk.unnamed(now());
                 if !starts.is_empty() {
@@ -1024,7 +1118,11 @@ impl Network {
     ) -> Result<()> {
         if shown.get(source) != Some(&state) {
             shown.insert(source, state.clone());
-            self.health_of(source, state).await?;
+            let grace = self.cfg.health_alert_ms;
+            // Ahead of what is waiting, as the next bet does not wait for that either.
+            self.db
+                .urgent(move |c| record_health(c, source, state, grace, now()))
+                .await?;
         }
         Ok(())
     }
@@ -1069,7 +1167,7 @@ impl Network {
         {
             let (account, added) = (reading.account.clone(), journal.added);
             self.db
-                .atomic(move |c| poly::never_traded(c, &account, added, now()))
+                .urgent(move |c| poly::never_traded(c, &account, added, now()))
                 .await?;
         }
         let account = reading.account.clone();
@@ -1119,30 +1217,30 @@ impl Network {
             never,
         }
     }
-    /// Gives the ledger what is new, and saves the names and the bets in other markets.
+    /// Gives the ledger what is new.
     async fn poly_hand_on(&self, desk: &mut Desk) -> Result<()> {
         for items in desk.ready(&self.cfg).chunks(STEP) {
             self.poly_give(items.to_vec()).await?;
             desk.given(items);
         }
-        for (account, journal) in &mut desk.accounts {
-            let (other, name) = (&mut journal.elsewhere, &mut journal.name);
-            if !(other.1 || name.1) {
-                continue;
-            }
-            let (account, time, called) = (account.clone(), other.0, name.0.clone());
-            self.db
-                .atomic(move |c| {
-                    if time > 0 {
-                        let key = format!("last_bet_other:{}", poly::id(&account));
-                        follow::record_activity_ts(c, &key, time, now())?;
-                    }
-                    poly::learn_name(c, &account, &called)
-                })
-                .await?;
-            (other.1, name.1) = (false, false);
-        }
         Ok(())
+    }
+    /// Saves them, behind everything else that goes into the ledger. Gives them back with how
+    /// that went.
+    async fn poly_note(&self, notes: Vec<Note>) -> (Vec<Note>, Result<()>) {
+        let all = notes.clone();
+        let job = move |c: &Connection| {
+            let list = poly::accounts(c)?;
+            for note in all.iter().filter(|n| list.contains_key(&n.account)) {
+                if note.elsewhere > 0 {
+                    let key = format!("last_bet_other:{}", poly::id(&note.account));
+                    follow::record_activity_ts(c, &key, note.elsewhere, now())?;
+                }
+                poly::learn_name(c, &note.account, &note.name)?;
+            }
+            Ok(())
+        };
+        (notes, self.db.aside(job).await)
     }
     async fn poly_give(&self, items: Vec<Item>) -> Result<()> {
         let books = {
@@ -1163,12 +1261,18 @@ impl Network {
             // The user may have taken an account off the list a moment ago.
             let list = poly::accounts(c)?;
             let mut timing = c.prepare_cached("INSERT OR IGNORE INTO timings VALUES(?,?,?,?)")?;
-            for i in &items {
-                let m = &i.market;
-                if !list.contains_key(&i.trade.account) {
-                    continue;
+            // Each with what the ledger does not have of it.
+            let mut left = VecDeque::with_capacity(items.len());
+            for i in items.iter().filter(|i| list.contains_key(&i.trade.account)) {
+                let mut new = poly::fresh(c, &i.trade, i.total, &i.market)?;
+                if let Some(f) = &mut new {
+                    f.hash.clone_from(&i.order);
                 }
-                let Some(mut f) = poly::fresh(c, &i.trade, i.total, m)? else {
+                left.push_back((i, new));
+            }
+            while let Some((i, new)) = left.pop_front() {
+                let m = &i.market;
+                let Some(f) = new else {
                     // A sale that is no news after all: see `poly_new`.
                     if let (Side::Sell, Some(dir)) = (i.trade.side, i.trade.outcome) {
                         let (wallet, place) = (poly::id(&i.trade.account), (i.came as u64, 0));
@@ -1176,28 +1280,36 @@ impl Network {
                     }
                     continue;
                 };
-                f.hash.clone_from(&i.order);
                 let t = now();
-                let behind = Behind::now(c, &engine.cfg, &m.id, &f.wallet, can_trade, t)?;
+                let bet = whole_bet(&mut left, i, f, |f| engine.one_bet(c, f, t))?;
+                let wallet = &bet[0].1.wallet;
+                let behind = Behind::now(c, &engine.cfg, &m.id, wallet, can_trade, t)?;
                 let (history, hold) = match i.before {
                     Some(_) => (true, Hold::from(i.before)),
                     None => (behind.any(), behind.hold()),
                 };
+                let made = bet.iter().map(|(i, _)| i.made).min().unwrap_or(i.made);
+                let came = bet.iter().map(|(i, _)| i.came).min().unwrap_or(i.came);
+                let reread = bet.iter().any(|(i, _)| i.reread);
+                let parts = bet.into_iter().map(|(i, f)| (f, i.came));
+                let parts = parts.collect::<Vec<_>>();
                 // Its block needs no check of its own: it counts as looked at when it came. A bet
                 // from before Predict opened the round waited for that, for up to a day. One
-                // that a line read again after a break came when the line was back.
-                if !history && !i.reread && f.time >= m.trade_open() {
-                    timing.execute(rusqlite::params![&f.id, i.made, i.came, flushed])?;
+                // that a break had held up came when that was over. The decision on several
+                // parts goes by the last of them.
+                let (first, last) = (&parts[0].0, &parts[parts.len() - 1].0);
+                if !history && !reread && first.time >= m.trade_open() {
+                    timing.execute(rusqlite::params![&last.id, made, came, flushed])?;
                 }
                 let seen = Observation {
-                    fill: &f,
+                    fill: first,
                     market: m,
                     book: books.get(&m.id),
-                    observed: i.came,
+                    observed: came,
                     now: t,
                     history,
                 };
-                engine.ingest_poly(c, seen, hold)?;
+                engine.ingest_poly_bet(c, &parts, seen, hold)?;
             }
             Ok(())
         };

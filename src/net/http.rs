@@ -24,8 +24,10 @@ use tokio::{
 };
 use url::Url;
 
-/// At most this many nodes in `BSC_RPC` or in `BSC_WSS`.
+/// At most this many nodes in each of the settings that name some.
 pub const MAX_NODES: usize = 4;
+/// The setting that names the nodes of the watch for transactions no block holds yet.
+pub(crate) const AHEAD_WSS: &str = "AHEAD_WSS";
 /// When no node can answer at once, or the Predict API has us pause, the longest a request
 /// waits for a rate limit to end. A longer limit fails the request at once: its caller
 /// retries later and reports the outage, rather than stalling without a word.
@@ -93,13 +95,19 @@ pub struct ReadClients {
     api_v2: Url,
     /// Tried in turn: a WebSocket session that fails moves on to the next node.
     pub(crate) bsc_ws: Arc<[Url]>,
+    /// The nodes that `net::ahead` has push the transactions no block holds yet, and every
+    /// fill of the venue: `AHEAD_WSS`, and none without it. That is millions of messages a
+    /// day, which a node that counts them bills. So it never falls back on `bsc_ws`.
+    pub(crate) ahead_ws: Arc<[Url]>,
     pub(crate) predict_ws: Url,
     key: Option<HeaderValue>,
     next_rest: Arc<AtomicI64>,
-    /// Polymarket: the service that has the trades of every account, the one that lists the
-    /// markets, and nodes of Polygon, where it settles. None of them wants a login.
+    /// Polymarket: the service that has the trades of every account, and the one that lists
+    /// the markets. Neither wants a login.
     poly_trades: Public,
     poly_markets: Public,
+    /// Nodes of Polygon, where it settles: `POLY_RPC` for the cash of the accounts, and
+    /// `POLY_WSS`, each of which is listened to all the time. Public ones without them.
     polygon: Arc<[Url]>,
     pub(crate) polygon_ws: Arc<[Url]>,
 }
@@ -181,6 +189,13 @@ pub fn venue_client() -> Result<Client> {
 fn endpoints(key: &str, scheme: &str) -> Result<Vec<Url>> {
     let text = secret(key)?.with_context(|| format!("请配置 {key}"))?;
     parse_endpoints(key, scheme, &text)
+}
+/// The same for nodes that the program does without: none where nothing is set.
+fn optional_endpoints(key: &str, scheme: &str) -> Result<Vec<Url>> {
+    match secret(key)? {
+        Some(text) => parse_endpoints(key, scheme, &text),
+        None => Ok(vec![]),
+    }
 }
 pub(crate) fn parse_endpoints(key: &str, scheme: &str, text: &str) -> Result<Vec<Url>> {
     let mut urls = vec![];
@@ -289,6 +304,11 @@ impl ReadClients {
         if let Some(k) = &mut clients.key {
             k.set_sensitive(true)
         }
+        clients.ahead_ws = optional_endpoints(AHEAD_WSS, "wss")?.into();
+        clients.use_polygon(
+            optional_endpoints("POLY_RPC", "https")?,
+            optional_endpoints("POLY_WSS", "wss")?,
+        );
         Ok(clients)
     }
     fn new(rpc: Vec<Url>, bsc_ws: Vec<Url>, key: Option<HeaderValue>) -> Result<Self> {
@@ -314,6 +334,7 @@ impl ReadClients {
             api: "https://api.predict.fun/v1/".parse()?,
             api_v2: "https://api.predict.fun/v2/".parse()?,
             bsc_ws: bsc_ws.into(),
+            ahead_ws: [].into(),
             predict_ws: "wss://ws.predict.fun/ws".parse()?,
             key,
             next_rest: Arc::new(AtomicI64::new(0)),
@@ -330,6 +351,15 @@ impl ReadClients {
             ]
             .into(),
         })
+    }
+    /// Has these nodes of Polygon asked instead of the public ones, and listened to. Where
+    /// none is given the public ones stay.
+    fn use_polygon(&mut self, rpc: Vec<Url>, ws: Vec<Url>) {
+        for (nodes, named) in [(&mut self.polygon, rpc), (&mut self.polygon_ws, ws)] {
+            if !named.is_empty() {
+                *nodes = named.into();
+            }
+        }
     }
     #[cfg(test)]
     pub(crate) fn local(url: Url, ws: Url) -> Result<Self> {
@@ -356,13 +386,13 @@ impl ReadClients {
             anyhow::Ok(service)
         };
         let (trades, markets) = (poly("poly/")?, poly("gamma/")?);
-        let (polygon, polygon_ws) = (rpc[0].join("polygon/")?, ws.clone());
+        let (polygon, polygon_ws) = (vec![rpc[0].join("polygon/")?], ws.clone());
         let mut c = Self::new(rpc, ws, Some(HeaderValue::from_static("local-only")))?;
         c.api = api;
         c.api_v2 = api_v2;
         c.predict_ws = predict_ws;
         (c.poly_trades, c.poly_markets) = (trades, markets);
-        (c.polygon, c.polygon_ws) = ([polygon].into(), polygon_ws.into());
+        c.use_polygon(polygon, polygon_ws);
         Ok(c)
     }
     pub fn has_api(&self) -> bool {
@@ -378,6 +408,10 @@ impl ReadClients {
         let rpc = self.rpc.iter().map(|n| host(&n.url)).collect::<Vec<_>>();
         let wss = self.bsc_ws.iter().map(host).collect::<Vec<_>>();
         json!({"rpc":rpc.join("、"),"wss":wss.join("、"),"api":host(&self.api)})
+    }
+    /// The hosts of the nodes that `net::ahead` has, and no more of their addresses either.
+    pub fn ahead_hosts(&self) -> Vec<String> {
+        self.ahead_ws.iter().map(host).collect()
     }
     /// Waits for a pause of the Predict API to end, but not for a long one.
     async fn throttle(&self) -> std::result::Result<(), Limited> {
@@ -472,6 +506,7 @@ impl ReadClients {
                     | "eth_call"
                     | "eth_getCode"
                     | "eth_getTransactionCount"
+                    | "eth_getTransactionReceipt"
             ),
             "不支持的 RPC 方法"
         );
@@ -564,7 +599,9 @@ impl ReadClients {
         let first = self.leader();
         let told = self.limits_told();
         let answer = self.answer(first, first, method, &body).await;
-        if self.limits_told() != told {
+        // What the queue is for goes on at another node. Only when none can take a request
+        // now do those that wait have to slow down.
+        if self.limits_told() != told && !self.one_ready() {
             self.queue.refused(self.pauses());
         }
         match answer {
@@ -666,6 +703,14 @@ impl ReadClients {
     pub(crate) fn limits_told(&self) -> u64 {
         let told = |node: &Node| node.told.load(Ordering::Relaxed);
         self.rpc.iter().map(told).sum()
+    }
+    /// Whether some node of the right chain is not waiting out a limit.
+    #[cfg(feature = "exchange")]
+    fn one_ready(&self) -> bool {
+        let t = now();
+        self.rpc.iter().any(|node| {
+            node.chain.load(Ordering::Relaxed) != 2 && node.next.load(Ordering::Relaxed) <= t
+        })
     }
     /// How many limits the nodes have told of, in whatever way.
     fn pauses(&self) -> u64 {
@@ -876,7 +921,7 @@ impl ReadClients {
             .map_err(|_| anyhow::anyhow!("接口没有及时回答"))?
     }
     /// What the contract `to` on Polygon answers to `data`, as of the newest block of the
-    /// first public node that answers.
+    /// first node that answers.
     pub(crate) async fn polygon_call(&self, to: &str, data: &str) -> Result<String> {
         let params = json!([{"to": to, "data": data}, "latest"]);
         let body = json!({"jsonrpc":"2.0","id":1,"method":"eth_call","params":params});
@@ -894,5 +939,30 @@ impl ReadClients {
             }
         }
         Err(why)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A node of Polygon that is named comes in place of the public ones, of its kind only.
+    #[test]
+    fn the_public_nodes_of_polygon_are_asked_unless_others_are_named() -> Result<()> {
+        let nodes = |url: &str| anyhow::Ok(vec![url.parse::<Url>()?]);
+        let (https, wss) = (nodes("https://127.0.0.1:1/")?, nodes("wss://127.0.0.1:1/")?);
+        let mut c = ReadClients::new(https.clone(), wss.clone(), None)?;
+        let (asked, heard) = (c.polygon.clone(), c.polygon_ws.clone());
+        let public = |all: &[Url], scheme: &str| {
+            all.len() == 2 && all.iter().all(|url| url.scheme() == scheme)
+        };
+        assert!(public(&asked, "https") && public(&heard, "wss"));
+        c.use_polygon(vec![], vec![]);
+        assert_eq!((&c.polygon, &c.polygon_ws), (&asked, &heard));
+        c.use_polygon(vec![], wss.clone());
+        assert_eq!((&c.polygon[..], &c.polygon_ws[..]), (&asked[..], &wss[..]));
+        c.use_polygon(https.clone(), vec![]);
+        assert_eq!((&c.polygon[..], &c.polygon_ws[..]), (&https[..], &wss[..]));
+        Ok(())
     }
 }

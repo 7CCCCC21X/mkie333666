@@ -16,7 +16,7 @@
 //!   explicit fee-rebate provenance check, reporting/pagination/daily-review/baselines, legacy
 //!   JSON backward compatibility, and zero-float 18-decimal precision extremes.
 //! - Group E (E81–E83): Study/Backtest Matrix groups O–R & 1%/2%/3%/5%/10% net-position ratio
-//!   sweep (E84–E89 live in `src/web/tests.rs`; E90–E95 live in `src/telegram.rs`).
+//!   sweep (E84–E89 live in `src/web/tests.rs`; E90–E95 live in `src/telegram/tests.rs`).
 //! - Real Historical Cases (R1–R4): Markets `5364604`, `5366161`, `10000 U` daily-cap warning,
 //!   and the canonical `2000 -> 1000` missed-fill + 50% proportional sell + catch-up lifecycle.
 //! - Group G (96–108): Per-wallet custom copy ratios (`WalletRule.ratio`) + global default,

@@ -1199,8 +1199,14 @@ async fn the_share_check_is_worked_out_once_a_minute() -> Result<()> {
         let second = shown().await?;
         set("2").await?;
         let after = shown().await?;
-        // It is as if that had been a minute ago.
+        // One that another process makes, as the bot does for Telegram, shows at once too.
         late(3)?;
+        let mut risk = Risk::load(&c, &cfg)?;
+        risk.fixed = "3".parse()?;
+        db::put(&c, "risk", &risk)?;
+        let elsewhere = shown().await?;
+        // It is as if that had been a minute ago.
+        late(4)?;
         s.app
             .shares_cache
             .lock()
@@ -1211,8 +1217,13 @@ async fn the_share_check_is_worked_out_once_a_minute() -> Result<()> {
         let next = shown().await?;
         if minute() == began {
             assert_eq!((&first["late"], &first), (&json!(1), &second));
-            assert_eq!((&after["late"], &next["late"]), (&json!(2), &json!(3)));
-            for (v, size) in [(&first, "每单固定 1 U，"), (&after, "每单固定 2 U，")] {
+            assert_eq!((&after["late"], &elsewhere["late"]), (&json!(2), &json!(3)));
+            assert_eq!(next["late"], 4);
+            for (v, size) in [
+                (&first, "每单固定 1 U，"),
+                (&after, "每单固定 2 U，"),
+                (&elsewhere, "每单固定 3 U，"),
+            ] {
                 assert!(v["sizing"].as_str().unwrap().starts_with(size), "{v}");
             }
             break;
@@ -1358,6 +1369,141 @@ async fn latency_view_splits_each_signal_into_stages_and_lists_saved_tests() -> 
         (&buy["order"], &buy["total"]),
         (&json!(196.96), &json!(430.0))
     );
+    Ok(())
+}
+
+/// An order that was made before a block held the buy is timed as well, apart from the rest:
+/// from the push to the send, and how long that was before the block. The orders' own times
+/// and how far behind theirs ours landed are told for the live ledger alone.
+#[test]
+fn orders_made_ahead_have_times_of_their_own() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let c = db::open(dir.path().join("ledger.sqlite"))?;
+    let w = Watchlist::load("watchlist.json")?;
+    let leader = &w.accounts[0].address;
+    let (tx, other) = ("0xaa", "0xbb");
+    // Pushed at 1000, its signature checked by 1004, handed over at 1010, decided on from
+    // there in 2 ms and reserved in 3 ms. The second is a second later, and bought nothing.
+    for (n, (at, tx, hash)) in [(1000, tx, Some("h1")), (2000, other, None)]
+        .into_iter()
+        .enumerate()
+    {
+        let id = format!("{}{tx}:{leader}:U", crate::engine::AHEAD_ID);
+        c.execute(
+            "INSERT INTO decisions VALUES(?1,'7',?2,'BUY','U',?3,?3,?4,0,?5,2000,3000,5,?6)",
+            rusqlite::params![
+                id,
+                leader,
+                at,
+                at + 10,
+                if n == 0 { "BUY" } else { "超限价" },
+                hash
+            ],
+        )?;
+        c.execute(
+            "INSERT INTO timings VALUES(?1,?2,?3,?4)",
+            rusqlite::params![id, at, at + 4, at + 10],
+        )?;
+    }
+    // The chain shows the first one later: in a block of the time 1500, seen at 1620.
+    c.execute(
+        "INSERT INTO decisions VALUES(?1,'7',?2,'BUY','U',1500,1620,1630,0,'已提前下单',40,NULL,NULL,NULL)",
+        [&format!("{}{tx}:3", crate::protocol::FILL_ID), leader],
+    )?;
+    c.execute(
+        "INSERT INTO timings VALUES(?1,1500,1622,1625)",
+        [&format!("{}{tx}:3", crate::protocol::FILL_ID)],
+    )?;
+    let paper = report::latency(&c, &w, 10, 10)?;
+    let stages = &paper["ahead"]["stages"];
+    let mid = |k: &str| (stages[k]["n"].clone(), stages[k]["p50"].clone());
+    for (stage, n, p50) in [
+        ("header", 2, 4.0),
+        ("wait", 2, 6.0),
+        ("decision", 2, 2.0),
+        ("order", 1, 3.0),
+        // The first one is through at 1015, 485 ms before the time of the block.
+        ("lead", 1, 485.0),
+    ] {
+        assert_eq!(mid(stage), (json!(n), json!(p50)), "{stage}: {stages}");
+    }
+    // No block held them, so there is no time from one to the push.
+    assert!(
+        stages["push"].is_null() && stages["queue"].is_null(),
+        "{stages}"
+    );
+    assert_eq!(paper["ahead"]["orders"]["p50"], 15.0);
+    let recent = &paper["ahead"]["recent"];
+    assert_eq!(recent.as_array().map(Vec::len), Some(2));
+    assert_eq!(
+        (&recent[0]["ahead"], &recent[0]["lead"]),
+        (&json!(true), &Value::Null)
+    );
+    assert_eq!(
+        (&recent[1]["lead"], &recent[1]["total"]),
+        (&json!(485.0), &json!(15.0))
+    );
+    // The other figures are without them.
+    assert_eq!(paper["signals"]["stages"]["total"]["n"], 1);
+    assert_eq!(paper["signals"]["recent"][0]["reason"], "已提前下单");
+    assert_eq!(paper["signals"]["recent"][0]["ahead"], false);
+    assert!(paper["poly"]["stages"]["total"].is_null());
+    let nothing = &json!({});
+    assert_eq!(&paper["execution"], nothing);
+    assert_eq!(paper["landing"]["ahead"]["unfilled"], 0);
+
+    // In the live ledger the request counts: gone at 1030, answered 180 ms later.
+    db::put(&c, "live", &true)?;
+    db::put(&c, "transmit:h1", &1030_i64)?;
+    c.execute(
+        "UPDATE decisions SET submit_us=180000 WHERE intent='h1'",
+        [],
+    )?;
+    let id = format!("{}{tx}:{leader}:U", crate::engine::AHEAD_ID);
+    let order = json!({
+        "id": "i", "hash": "h1", "market": "7", "source": id, "leader": leader,
+        "dir": "U", "side": "BUY", "seq": 1, "target_qty": "0", "requested": "5",
+        "limit": "0.53", "vwap": "0.5", "slippage": "", "status": "CANCELLED",
+        "expected": {"qty": "0", "cash": "0", "fee": "0", "fee_in_received_asset": "0",
+            "avg": "0", "worst": "0", "impact": "", "full": true},
+        "filled": {"cash": "0", "qty": "0", "fee_asset": "0"},
+        "exec_timing": {"reserved_ms": 1015, "submit_ms": 180, "venue_terminal_ms": 900, "confirm_ms": 2100},
+    });
+    c.execute(
+        "INSERT INTO intents VALUES('i','h1','7','CANCELLED',?1,?2)",
+        [&id, &order.to_string()],
+    )?;
+    let live = report::latency(&c, &w, 10, 10)?;
+    assert_eq!(live["ahead"]["recent"][1]["lead"], 470.0);
+    assert_eq!(live["ahead"]["recent"][1]["total"], 210.0);
+    for (stage, ms) in [
+        ("prepare", 15.0),
+        ("submit", 180.0),
+        ("venue", 900.0),
+        ("confirm", 2100.0),
+    ] {
+        let of = &live["execution"][stage];
+        assert_eq!((&of["n"], &of["p50"]), (&json!(1), &json!(ms)), "{stage}");
+    }
+    assert_eq!(live["landing"]["ahead"]["unfilled"], 1);
+    assert_eq!(live["landing"]["followed"]["unfilled"], 0);
+    // The speed page says the same in words.
+    let page = crate::check::latency_page(&c, &w, 10_000)?;
+    for line in [
+        "\n上链前下的单：2 笔（单位：ms，从节点推送算起）\n",
+        "\n发出时离对方成交的区块出块还有 470 ms（中位数）\n",
+        "\n订单自己的耗时，最近 1 笔（单位：ms，后三行从发出算起）\n",
+        "\n到平台给出结果：P50 900｜",
+        "\n买单成交比对方晚几个区块：还没有样本\n",
+        "\n上链前下的单另算，1 笔：同一区块 0 笔、下一区块 0 笔、晚 2 块 0 笔、晚 3 块以上 0 笔，没买上 1 笔\n",
+    ] {
+        assert!(page.contains(line), "{line}: {page}");
+    }
+    // One that left after the block is told as that.
+    db::put(&c, "transmit:h1", &1530_i64)?;
+    let page = crate::check::latency_page(&c, &w, 10_000)?;
+    let late = "\n发出时对方成交的区块已经出块 30 ms（中位数）\n";
+    assert!(page.contains(late), "{page}");
     Ok(())
 }
 
@@ -3277,6 +3423,8 @@ async fn web_api_roundtrips_addons_requote_shrink_40pct_and_missed_by_market() -
         pre_buy_shares: crate::units::ZERO,
         is_add: false,
         requote_attempt: 0,
+        part_by_design: false,
+        written_off: None,
         terminal_reason: Some("EXPIRED".into()),
         submit_book: Some(crate::orders::SubmitBook {
             best_price: "0.52".parse()?,

@@ -20,6 +20,7 @@
 #   web-token  换一个新的控制台令牌，旧令牌马上失效（令牌泄露或截过图时用）
 #   latency    测速约 1 分钟：出块到下单各阶段耗时，结果存入实盘账本供控制台复盘
 #   nodes      BSC 节点改用两个公开节点，一个出错时自动改用另一个
+#   ahead-nodes 设置提前看、提前下单专用的节点（AHEAD_WSS）：只用免费的或包月不限量的
 #   update     拉取新代码并重新编译镜像
 #   build      只用现有代码重新编译镜像并写入版本号，update 会自动执行这一步
 #   compact    安全压缩实盘数据库：清空历史 books 盘口快照并回收磁盘，完整保留所有订单/决策/复盘
@@ -34,6 +35,8 @@ ENV_FILE=.env
 # PublicNode first, 48 Club when it fails. The bot takes up to four of each, comma separated.
 PUBLIC_RPC=https://bsc-rpc.publicnode.com,https://rpc-bsc.48.club
 PUBLIC_WSS=wss://bsc-rpc.publicnode.com,wss://rpc-bsc.48.club/ws/
+# For the watch of transactions that no block holds yet: 48 Club pushes none of them.
+PUBLIC_AHEAD=wss://bsc-rpc.publicnode.com
 
 say() { printf '%s\n' "$*"; }
 die() {
@@ -364,6 +367,50 @@ nodes() {
   say "先用第一个，出错时自动改用下一个。执行 sudo bash live.sh start 生效（会先预检）。"
 }
 
+# The watch has its nodes push every transaction that waits for a block, and every fill of
+# the venue. A node that bills by the message must never get that by default, so it has a
+# setting of its own and never falls back on BSC_WSS.
+ahead_nodes() {
+  ensure_env
+  local list='' part host n=0 IFS
+  say "提前看和提前下单（Telegram 里的 /ahead、/aheadbuy）专用的节点。现在：$(hosts "$(env_get AHEAD_WSS)")"
+  say "它要节点推送全网的待打包交易和平台所有人的成交日志，每个节点一天一千多万条、约 30 GB 入站流量。"
+  say "⚠️ 节点按量计费的话，几小时到一天就可能用完一个月的额度。只填免费的，或包月不限量的。"
+  say "没有设置时这两项打不开，也不会改用 BSC_WSS 里的节点。"
+  ask_secret "直接按回车用公开节点 $(hosts "$PUBLIC_AHEAD")；要用别的就粘贴 1 至 4 个 wss 地址，逗号分隔（输入时不显示）；输入 off 清空：" list
+  case $list in
+  '') list=$PUBLIC_AHEAD ;;
+  off | OFF) list='' ;;
+  esac
+  list=${list//，/,}
+  IFS=,
+  for part in $list; do
+    [ -n "$part" ] || continue
+    n=$((n + 1))
+    case $part in
+    wss://?*) ;;
+    *) die "第 $n 个地址不是 wss:// 开头，没有改动" ;;
+    esac
+    host=$(hosts "$part")
+    case ",$(env_get BSC_WSS)," in
+    *"://$host"*)
+      case ",$PUBLIC_WSS," in
+      *"://$host"*) ;;
+      *) say "⚠️ $host 也在 BSC_WSS 里。如果它按量计费，不要用在这里，重新执行一次换掉。" ;;
+      esac
+      ;;
+    esac
+  done
+  unset IFS
+  [ "$n" -le 4 ] || die "最多 4 个地址，没有改动"
+  env_set AHEAD_WSS "$list"
+  say "现在的节点：$(hosts "$list")"
+  say "执行 sudo bash live.sh start 生效（会先预检）。"
+  if [ -n "$list" ]; then
+    say "之后在 Telegram 私信机器人：/ahead on 只记录，/aheadbuy on 提前下单。两项默认都是关的。"
+  fi
+}
+
 compact() {
   local was_live=0 was_web=0 rc=0
   running live && was_live=1
@@ -413,11 +460,12 @@ web-stop) compose stop live-web ;;
 web-token) web_token ;;
 latency) latency ;;
 nodes) nodes ;;
+ahead-nodes) ahead_nodes ;;
 update) update ;;
 build) build ;;
 compact) shift; compact "$@" ;;
 *)
-  sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
   exit 1
   ;;
 esac

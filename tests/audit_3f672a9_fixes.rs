@@ -2200,7 +2200,7 @@ fn bug18_25_26_27_30_web_css_and_telegram_contracts() -> Result<()> {
     let css = std::fs::read_to_string("src/web/app.css")?;
     let js = std::fs::read_to_string("src/web/app.js")?;
     let html = std::fs::read_to_string("src/web/index.html")?;
-    let tg = std::fs::read_to_string("src/telegram.rs")?;
+    let tg = std::fs::read_to_string("src/telegram/previews.rs")?;
 
     // BUG 18: FOK budget price-improvement caveat documented in both Web HTML and Telegram `/ratio`.
     assert!(html.contains("实盘 FOK 成交价更优时可能成交更多份额"));

@@ -648,6 +648,7 @@ fn limits(c: &Connection, cfg: &Config) -> Result<Value> {
         map.insert("final_sooner".into(), json!(risk.final_sooner));
         map.insert("ahead_watch".into(), json!(risk.ahead_watch));
         map.insert("ahead_buys".into(), json!(risk.ahead_buys));
+        map.insert("ahead_nodes".into(), json!(crate::ahead::nodes(c)?.len()));
         map.insert("total_loss".into(), json!(total_loss(c, &risk)?));
     }
     Ok(obj)
@@ -772,6 +773,8 @@ pub fn positions(c: &Connection, cfg: &Config, w: &Watchlist) -> Result<Value> {
                 intent.status,
                 intent.side == crate::protocol::Side::Buy
             ));
+            order["ioc"] = json!(intent.ioc);
+            order["part_by_design"] = json!(intent.part_by_design);
             order["submitted_to_venue"] = json!(crate::orders::intent_submitted_to_venue(&intent));
             order["unsettled"] = json!(crate::orders::unsettled(c, &intent)?);
         }
@@ -936,6 +939,8 @@ pub fn decisions_page(
                 "net_catchup_shares":parsed.as_ref().map(|i| i.net_catchup_shares).filter(|&v| v > ZERO),
                 "net_limit_reason":parsed.as_ref().and_then(|i| i.net_limit_reason.as_deref()),
                 "is_add":parsed.as_ref().is_some_and(|i| i.is_add),
+                "ioc":parsed.as_ref().is_some_and(|i| i.ioc),
+                "part_by_design":parsed.as_ref().is_some_and(|i| i.part_by_design),
                 "requote_attempt":parsed.as_ref().map_or(0, |i| i.requote_attempt),
                 "submit_book":parsed.as_ref().and_then(|i| i.submit_book.as_ref()),
                 "exec_timing":parsed.as_ref().and_then(|i| i.exec_timing.as_ref()),
@@ -1374,9 +1379,24 @@ pub fn spread(mut v: Vec<f64>) -> Value {
     json!({"n":v.len(),"p50":at(50),"p90":at(90),"p95":at(95),"p99":at(99),"max":round(v[v.len() - 1])})
 }
 
+/// Where a signal came from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Site {
+    /// The fills that the chain showed.
+    Chain,
+    /// Bets on Polymarket.
+    Poly,
+    /// Buys that a node pushed before a block held them: see `Engine::ingest_ahead`.
+    Ahead,
+}
+/// Of how many of the newest orders it is counted where they landed and how long they took.
+pub(crate) const ORDERS: usize = 300;
+
 /// Saved latency tests, newest first, and how long recent realtime signals spent in
 /// each stage, from the block time to our order. Those from Polymarket come by another chain
-/// and other nodes, and so they have figures of their own.
+/// and other nodes, and those that a node pushed early have no block yet, and so both have
+/// figures of their own. Also how long our own orders took once they were made, and how many
+/// blocks after the fill that they followed they landed.
 pub fn latency(c: &Connection, w: &Watchlist, runs: usize, recent: usize) -> Result<Value> {
     let mut q = c.prepare("SELECT id,report FROM latency_runs ORDER BY id DESC LIMIT ?")?;
     let mut rows = q.query([runs as i64])?;
@@ -1389,23 +1409,68 @@ pub fn latency(c: &Connection, w: &Watchlist, runs: usize, recent: usize) -> Res
     let live = db::flag(c, "live")?;
     let g = Graph::load(c, w)?;
     let names = names(&g);
-    let signals = |poly| signals(c, &names, live, poly, recent);
-    Ok(json!({"runs":saved,"live":live,"signals":signals(false)?,"poly":signals(true)?}))
+    let signals = |site| signals(c, &names, live, site, recent);
+    Ok(json!({
+        "runs":saved,"live":live,
+        "signals":signals(Site::Chain)?,"poly":signals(Site::Poly)?,"ahead":signals(Site::Ahead)?,
+        "execution":execution(c, live)?,
+        "landing":crate::landing::landings(c, 0, i64::MAX, ORDERS)?,
+    }))
+}
+/// How long the newest live orders took, from the decision to the send (which has the last
+/// checks and the signature in it) and from there to the venue's answer, to its word on what
+/// became of the order, and to the record of the chain. Each figure is from the send on.
+fn execution(c: &Connection, live: bool) -> Result<Value> {
+    let mut all: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
+    if live {
+        let mut q = c.prepare_cached(
+            "SELECT i.data,k.value FROM intents i JOIN kv k ON k.key='transmit:'||i.hash
+             ORDER BY i.rowid DESC LIMIT ?",
+        )?;
+        let mut rows = q.query([ORDERS as i64])?;
+        while let Some(r) = rows.next()? {
+            let order = serde_json::from_str::<crate::orders::Intent>(r.get_ref(0)?.as_str()?).ok();
+            let sent = serde_json::from_str::<i64>(r.get_ref(1)?.as_str()?).ok();
+            let Some(times) = order.and_then(|i| i.exec_timing) else {
+                continue;
+            };
+            let before = sent.zip(times.reserved_ms).map(|(sent, made)| sent - made);
+            for (stage, ms) in [
+                ("prepare", before),
+                ("submit", times.submit_ms),
+                ("venue", times.venue_terminal_ms),
+                ("confirm", times.confirm_ms),
+            ] {
+                all.entry(stage).or_default().extend(ms.map(|ms| ms as f64));
+            }
+        }
+    }
+    let all = all
+        .into_iter()
+        .map(|(stage, v)| (stage.to_owned(), spread(v)));
+    Ok(Value::Object(all.collect()))
 }
 /// How long the newest realtime signals of one site spent in each stage.
 fn signals(
     c: &Connection,
     names: &BTreeMap<&str, String>,
     live: bool,
-    poly: bool,
+    site: Site,
     recent: usize,
 ) -> Result<Value> {
-    // There can be few bets from Polymarket among many fills, so those are looked up by id.
-    let of = if poly {
-        "timings t JOIN decisions d ON d.id=t.id WHERE t.id>'poly:' AND t.id<'poly;'"
-    } else {
-        "decisions d JOIN timings t ON t.id=d.id WHERE NOT (d.id>'poly:' AND d.id<'poly;')"
+    // There can be few bets from Polymarket among many fills, and fewer orders that were made
+    // early, so those are looked up by id.
+    let of = match site {
+        Site::Chain => {
+            "decisions d JOIN timings t ON t.id=d.id WHERE NOT (d.id>'poly:' AND d.id<'poly;')
+             AND NOT (d.id>'ahead:' AND d.id<'ahead;')"
+        }
+        Site::Poly => "timings t JOIN decisions d ON d.id=t.id WHERE t.id>'poly:' AND t.id<'poly;'",
+        Site::Ahead => {
+            "timings t JOIN decisions d ON d.id=t.id WHERE t.id>'ahead:' AND t.id<'ahead;'"
+        }
     };
+    let early = site == Site::Ahead;
     let mut q = c.prepare_cached(&format!(
         "SELECT d.id,d.market,d.wallet,d.side,d.outcome,d.reason,d.observed_ms,d.decided_ms,d.decision_us,
            d.submit_us,d.intent,t.block_ms,t.header_ms,t.flush_ms
@@ -1414,7 +1479,7 @@ fn signals(
     let mut rows = q.query([])?;
     let mut list = vec![];
     let keys = [
-        "push", "header", "wait", "queue", "decision", "order", "total",
+        "push", "header", "wait", "queue", "decision", "order", "total", "lead",
     ];
     let mut all: BTreeMap<&str, Vec<f64>> = keys.iter().map(|k| (*k, vec![])).collect();
     let mut placed = vec![];
@@ -1432,15 +1497,31 @@ fn signals(
                 .map(|sent| sent as f64 + us as f64 / 1000.0 - done),
             _ => None,
         };
+        // How long before the time of the block that came to hold the fill the order left.
+        let mut lead = None;
+        if early && let Some(hash) = &intent {
+            let sent = match live {
+                true => db::get::<i64>(c, &format!("transmit:{hash}"))?.map(|sent| sent as f64),
+                false => Some(done + order.unwrap_or(0.0)),
+            };
+            let held = held_ms(c, r.get_ref(0)?.as_str()?)?;
+            lead = held.zip(sent).map(|(held, sent)| held as f64 - sent);
+        }
         let stages = [
-            ("push", Some((observed - block) as f64)),
-            // There is none to wait for on Polygon.
-            ("header", (!poly).then_some((header - observed) as f64)),
+            // No block held it when it was pushed, and the count begins there.
+            ("push", (!early).then_some((observed - block) as f64)),
+            // There is none to wait for on Polygon. Where it was pushed early, this is the
+            // check of its signature.
+            (
+                "header",
+                (site != Site::Poly).then_some((header - observed) as f64),
+            ),
             ("wait", Some((flushed - header) as f64)),
-            ("queue", Some((decided - flushed) as f64)),
+            ("queue", (!early).then_some((decided - flushed) as f64)),
             ("decision", Some(decision)),
             ("order", order),
             ("total", Some(done + order.unwrap_or(0.0) - block as f64)),
+            ("lead", lead),
         ];
         for (k, v) in stages {
             if let Some(v) = v {
@@ -1456,6 +1537,7 @@ fn signals(
                 "id":r.get::<_,String>(0)?,"market":r.get::<_,String>(1)?,"name":names.get(wallet.as_str()),
                 "wallet":wallet,"side":r.get::<_,String>(3)?,"dir":r.get::<_,String>(4)?,
                 "reason":r.get::<_,String>(5)?,"block_ms":block,"observed_ms":observed,"ordered":intent.is_some(),
+                "ahead":early,
             });
             for (k, v) in stages {
                 row[k] = json!(v.map(|v| (v * 100.0).round() / 100.0));
@@ -1468,4 +1550,13 @@ fn signals(
         stages.insert(k.to_owned(), spread(v));
     }
     Ok(json!({"stages":stages,"orders":spread(placed),"recent":list}))
+}
+/// The time of the block that came to hold the fill for which the order of the decision `id`
+/// was made early, if the bot had that fill as it happened.
+fn held_ms(c: &Connection, id: &str) -> Result<Option<i64>> {
+    let tx = id.split(':').nth(1).unwrap_or_default();
+    Ok(
+        c.prepare_cached("SELECT min(block_ms) FROM timings WHERE id>?1||':' AND id<?1||';'")?
+            .query_row([format!("{}{tx}", crate::protocol::FILL_ID)], |r| r.get(0))?,
+    )
 }

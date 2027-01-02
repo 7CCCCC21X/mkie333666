@@ -134,6 +134,8 @@ fn mk_intent(
         net_catchup_lots: Vec::new(),
         chase_refs: Vec::new(),
         ioc: false,
+        written_off: None,
+        part_by_design: false,
         net_clears_small_accum: false,
         global_ratio: None,
         wallet_ratio: None,

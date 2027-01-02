@@ -38,7 +38,7 @@ cargo build --locked --offline --release --features exchange --target-dir target
 1. 在独立受控主机和数据目录中使用单独编译的 `target/exchange/release/predict-cluster`。跟随名单只允许初始 12 个策略账号中的明确子集，有两种写法，只能选一种：在单独维护的本地名单里填写 `live_allowlist` 并通过 `--watchlist` 传入；或者设置 `LIVE_ALLOWLIST`，取值 `all` 表示全部 12 个信号账号，也可以填用逗号分隔的地址。这只是第一次启动时的跟单名单，之后可以在网页控制台的“集群”页增减，重启时配置没改就沿用控制台的名单（见 README 网页控制台的“跟单名单”）。自动发现的账号默认只观察；在控制台打开“新关联账号自动跟单”后，机器人核实的新关联账号会自动加入跟单，每加入一个都发提醒（见 README 网页控制台的“新关联账号自动跟单”）。下单前再按账本里的当前名单核对一次，名单缺失时不发送开仓订单。
 2. 使用受限的本地环境文件设置 `EXECUTION_ADDRESS`、`EXECUTION_KIND`（eoa 或 predict）和 `EXECUTION_KEY_FILE`。最后一项只接受本机受保护的文件路径，文件须为普通文件且仅所有人可读写。执行钱包不能是目标、资金路径或公共合约地址。Predict Account 会核对 ECDSA 验证器中的实际所有者。
 3. 将 `LIVE_RISK_FILE` 设为独立的风控 JSON 文件路径，全部字段必须提供，不能直接使用模拟配置。以下表格列出单位。实盘启用前应单独评估本金、费用、最坏亏损与可承受风险。
-4. 必须配置 HTTPS 的 `BSC_RPC`、WSS 的 `BSC_WSS`、`PREDICT_API_KEY` 或相应的 `_FILE` 路径。最后由本人明确选择 `FEED=network`、`MODE=live`，并将 `LIVE_CONFIRM` 设置为 `I_ACCEPT_REAL_ORDERS_FOR_` 后拼接完整小写执行地址。任何缺项都会拒绝初始化或阻断发送。
+4. 必须配置 HTTPS 的 `BSC_RPC`、WSS 的 `BSC_WSS`、`PREDICT_API_KEY` 或相应的 `_FILE` 路径。`AHEAD_WSS` 可以不配：它只给“提前看”和“提前下单”用，不配时这两项打不开，也不会改用 `BSC_WSS`。`POLY_WSS`、`POLY_RPC` 也可以不配：不配时跟 Polymarket 账号用两个公共 Polygon 节点。最后由本人明确选择 `FEED=network`、`MODE=live`，并将 `LIVE_CONFIRM` 设置为 `I_ACCEPT_REAL_ORDERS_FOR_` 后拼接完整小写执行地址。任何缺项都会拒绝初始化或阻断发送。
 5. 先运行 `live-check` 做只读预检。它核对私钥文件、钱包类型和签名人、USDT 余额、当前场次所用交易合约的额度与份额授权、交易所登录和未成交挂单，不签链上交易，不下单。全部通过才返回成功。输出的 `markets` 列出找到的当前和下一期场次及下单延迟 `order_delay_ms`。找不到当前场次只写进 `notes`，不算失败。
 6. 由本人自行选择启动 `run`。查看 `status`、`pause`、`emergency`、`resume` 时使用相同模式、配置、名单和数据目录。实盘独立使用 `predict-rust-live.sqlite`，绑定执行地址，不复用模拟账本。
 

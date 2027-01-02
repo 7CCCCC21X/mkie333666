@@ -820,7 +820,12 @@ fn emptying_the_list_names_who_goes_who_stays_and_what_is_saved() -> Result<()> 
         (e.off.len(), e.save.len(), e.count),
         (before.len() - 1, before.len() - 1, 1)
     );
-    assert_eq!(e.kept_address.as_deref(), Some(kept.as_str()));
+    // It keeps the name that it has, whatever is written after the address.
+    let own = w.accounts.iter().find(|a| a.address == kept).unwrap();
+    let own = Some((kept.clone(), own.name.clone()));
+    assert_eq!(e.kept_address, own);
+    let renamed = preview_emptied(&c, &cfg, &w, Some(&item(&kept, true, "另一个")))?;
+    assert_eq!(renamed.kept_address, own);
     assert!(
         e.kept
             .as_deref()
@@ -840,6 +845,7 @@ fn emptying_the_list_names_who_goes_who_stays_and_what_is_saved() -> Result<()> 
         e.kept.as_deref(),
         Some(format!("新增并加入跟单：带单 {new}").as_str())
     );
+    assert_eq!(e.kept_address, Some((new.clone(), "带单".to_owned())));
     assert_eq!(e.save.iter().filter(|i| i.follow).count(), 1);
     change_checked(&c, &cfg, &w, &e.save, By::Telegram(7), T, &e.revision)?;
     assert_eq!(
@@ -863,7 +869,7 @@ fn emptying_the_list_names_who_goes_who_stays_and_what_is_saved() -> Result<()> 
     // What a change can save is what it does not refuse.
     let asked = [item(&new, true, ""), item(&addr(0xabc3), true, "")];
     let able = savable(&c, &cfg, &w, &asked)?;
-    assert_eq!(able.into_iter().collect::<Vec<_>>(), [addr(0xabc3)]);
+    assert_eq!(able, [(addr(0xabc3), String::new())].into());
     Ok(())
 }
 
@@ -881,7 +887,7 @@ fn the_switch_says_who_turned_it_off_and_that_the_list_was_emptied() -> Result<(
         told.last().unwrap().lines().skip(1).collect::<Vec<_>>(),
         [
             "来自 Telegram 私信：新关联账号自动跟单已关闭",
-            "清空跟单名单或只留一个账号时一并关闭，新发现的账号只观察。要重新打开，在网页控制台“集群”页操作"
+            "清空跟单名单或只留一个账号时一并关闭，新发现的账号只观察。要重新打开，用总控台（/switches）或网页控制台“集群”页"
         ]
     );
     let audit: String = c.query_row(
@@ -905,5 +911,65 @@ fn the_switch_says_who_turned_it_off_and_that_the_list_was_emptied() -> Result<(
             "新发现的账号只观察。已经自动加入的账号继续跟单"
         ]
     );
+    Ok(())
+}
+
+/// A note given by hand lasts: over a restart, in alerts, and when the account is deleted and
+/// brought back. An account that is added anew under another name starts over.
+#[test]
+fn a_note_given_by_hand_lasts_and_is_saved_to_the_list_it_was_written_for() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let c = db::memory()?;
+    adopt(&c, &cfg, &w, &configured(&cfg, &w, true), T)?;
+    let a = addr(0x77);
+    change(&c, &cfg, &w, &[item(&a, false, "甲")], By::Web, 2)?;
+    let by = || By::Telegram(7);
+    let named =
+        |c: &Connection| Ok::<_, anyhow::Error>(Graph::load(c, &w)?.accounts[&a].name.clone());
+    // Another change of the list came first.
+    let old = revision(&c, &cfg, &w)?;
+    change(&c, &cfg, &w, &[item(&addr(0x78), true, "")], By::Web, 3)?;
+    let refused = rename_checked(&c, &cfg, &w, &a, "乙", by(), 4, &old).unwrap_err();
+    assert!(refused.to_string().contains("其他窗口或设备修改"));
+    assert_eq!(named(&c)?, "甲");
+    for (who, note) in [(a.as_str(), " "), (a.as_str(), "甲"), (&addr(0x79), "乙")] {
+        let now = revision(&c, &cfg, &w)?;
+        assert!(rename_checked(&c, &cfg, &w, who, note, by(), 4, &now).is_err());
+    }
+    let now = revision(&c, &cfg, &w)?;
+    assert_eq!(
+        rename_checked(&c, &cfg, &w, &a, " 乙 ", by(), 5, &now)?,
+        "改备注：甲 → 乙"
+    );
+    assert_eq!(named(&c)?, "乙");
+    // One of the file, whose name comes from there with every start.
+    let of_file = w.accounts[0].address.clone();
+    let now = revision(&c, &cfg, &w)?;
+    rename_checked(&c, &cfg, &w, &of_file, "丙", by(), 6, &now)?;
+    assert_eq!(Graph::load(&c, &w)?.accounts[&of_file].name, "丙");
+    // Deleted and brought back, both still have it.
+    for (who, note) in [(&a, "乙"), (&of_file, "丙")] {
+        if list(&c, &cfg, &w)?.contains(who) {
+            change(&c, &cfg, &w, &[item(who, false, "")], By::Web, 7)?;
+        }
+        let one = [who.clone()];
+        let now = revision(&c, &cfg, &w)?;
+        delete_accounts_checked(&c, &cfg, &w, &one, By::Web, 8, &now)?;
+        let now = revision(&c, &cfg, &w)?;
+        assert_eq!(
+            restore_deleted_checked(&c, &cfg, &w, &one, By::Web, 9, &now)?,
+            [format!("已恢复为仅观察：{note} ({who})")]
+        );
+    }
+    let g = Graph::load(&c, &w)?;
+    assert_eq!(
+        (&g.accounts[&a].name, &g.accounts[&of_file].name),
+        (&"乙".into(), &"丙".into())
+    );
+    // Added anew under another name, it is called by that.
+    let now = revision(&c, &cfg, &w)?;
+    delete_accounts_checked(&c, &cfg, &w, std::slice::from_ref(&a), By::Web, 10, &now)?;
+    change(&c, &cfg, &w, &[item(&a, false, "丁")], By::Web, 11)?;
+    assert_eq!(named(&c)?, "丁");
     Ok(())
 }

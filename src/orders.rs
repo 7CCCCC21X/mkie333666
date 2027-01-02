@@ -229,6 +229,18 @@ pub struct Position {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub buy_order_hashes: Vec<String>,
 }
+impl Position {
+    /// Whether nothing has ever been opened here. Such a row only keeps what was spent on
+    /// buys that got too little to hold: see `write_off_trifle`.
+    pub fn unopened(&self) -> bool {
+        self.opens == 0 && self.qty < MIN_SHARES
+    }
+    /// Whether a part of this order of the trader's has been copied here already.
+    pub fn bought_with(&self, order: &str) -> bool {
+        let same = |h: &String| h.eq_ignore_ascii_case(order);
+        self.buy_order_hashes.iter().any(same)
+    }
+}
 fn is_zero_amount(a: &Amount) -> bool {
     *a == ZERO
 }
@@ -1110,18 +1122,27 @@ pub fn pending_buy_breakdown(c: &Connection) -> Result<(Amount, Amount)> {
     Ok((principal, fee_hold))
 }
 
-/// Whether a buy that follows `leader` on this side is still open.
-pub fn buying(c: &Connection, market: &str, leader: &str, dir: Direction) -> Result<bool> {
+/// The buy that follows `leader` on this side and is still open.
+pub fn open_buy(
+    c: &Connection,
+    market: &str,
+    leader: &str,
+    dir: Direction,
+) -> Result<Option<Intent>> {
     let mut q = c.prepare_cached(
         "SELECT data FROM intents WHERE market=? AND status IN ('UNKNOWN','PENDING')",
     )?;
     for row in q.query_map([market], |r| r.get::<_, String>(0))? {
         let i: Intent = serde_json::from_str(&row?)?;
         if i.side == Side::Buy && i.leader == leader && i.dir == dir {
-            return Ok(true);
+            return Ok(Some(i));
         }
     }
-    Ok(false)
+    Ok(None)
+}
+/// Whether there is one.
+pub fn buying(c: &Connection, market: &str, leader: &str, dir: Direction) -> Result<bool> {
+    Ok(open_buy(c, market, leader, dir)?.is_some())
 }
 
 /// Composite position key for a `(market, leader)` slot:
@@ -1962,8 +1983,23 @@ pub struct Intent {
     /// reason to stop opening.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ioc: bool,
+    /// What a buy has cost that got fewer shares than can ever be sold. It opened nothing,
+    /// and this is booked as lost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written_off: Option<Amount>,
+    /// It filled in part and that is its regular end: an IOC buy takes what the book has, and
+    /// the venue drops the rest by itself. Nothing is to be looked into, and opening goes on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub part_by_design: bool,
 }
 impl Intent {
+    /// The shares that a buy has brought, after a fee that is taken in shares.
+    pub fn net_shares(&self) -> Amount {
+        match self.fee_in_cash {
+            true => self.filled.qty,
+            false => self.filled.qty.saturating_sub(self.filled.fee_asset),
+        }
+    }
     pub fn plan(
         f: &Fill,
         seq: u32,
@@ -2029,6 +2065,8 @@ impl Intent {
             signal: None,
             chase_refs: Vec::new(),
             ioc: false,
+            written_off: None,
+            part_by_design: false,
         }
     }
     /// Atomically updates non-accounting telemetry/terminal metadata on an existing intent row.
@@ -2186,6 +2224,29 @@ pub fn reconcile(
     status: Status,
     r: Receipt,
     time: i64,
+) -> Result<Amount> {
+    reconcile_end(c, cfg, hash, status, r, time, End::Usual)
+}
+/// What brought an order to its end. It matters for a buy sent as IOC that got a part of
+/// what it asked for. That is what such an order is for, if it was the venue that let go of
+/// the rest as it does with each of them. Cut short in any other way, it is one to look at,
+/// like a part of any other order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    Usual,
+    /// The venue called the order invalid, someone cancelled it, or nobody said what it
+    /// came to and the chain's record had to do.
+    Odd,
+}
+/// Like [`reconcile`], for an order whose `end` is known.
+pub fn reconcile_end(
+    c: &Connection,
+    cfg: &Config,
+    hash: &str,
+    status: Status,
+    r: Receipt,
+    time: i64,
+    end: End,
 ) -> Result<Amount> {
     let mut intent = Intent::by_hash(c, hash)?.context("不属于本策略的订单")?;
     if !intent.status.open() {
@@ -2420,15 +2481,11 @@ pub fn reconcile(
                 p.spent = p.spent.plus(total_cash)?;
                 p.leg_cost = p.leg_cost.plus(total_cash)?;
                 p.last_buy_ms = p.last_buy_ms.max(time);
-                if let Some(ref sh) = intent.source_order_hash
-                    && !sh.is_empty()
-                    && !p
-                        .buy_order_hashes
-                        .iter()
-                        .any(|h| h.eq_ignore_ascii_case(sh))
-                    && p.buy_order_hashes.len() < 64
-                {
-                    p.buy_order_hashes.push(sh.clone());
+                let followed = intent.source_order_hash.as_deref().unwrap_or_default();
+                for order in crate::net_pos::orders_in(followed) {
+                    if !p.bought_with(order) && p.buy_order_hashes.len() < 64 {
+                        p.buy_order_hashes.push(order.to_owned());
+                    }
                 }
                 if !intent.fee_in_cash && fee > ZERO {
                     p.buy_fee_shares = p.buy_fee_shares.plus(fee)?;
@@ -2605,8 +2662,16 @@ pub fn reconcile(
             )?;
         }
     }
+    let bought = matches!(status, Status::Filled | Status::PartialCancelled);
+    if let Some(ref pk) = active_pk
+        && intent.side == Side::Buy
+        && bought
+    {
+        intent.written_off = write_off_trifle(c, cfg, &mut portfolio, pk, &intent, time)?;
+    }
     if intent.side == Side::Buy
         && delta > ZERO
+        && intent.written_off.is_none()
         && let Some(ref pk) = active_pk
     {
         let qty = portfolio.positions[pk].qty;
@@ -2636,7 +2701,8 @@ pub fn reconcile(
             };
             db::put(c, &format!("goal:{pk}:{}", intent.dir), &scaled_goal)?;
             db::put(c, &format!("ideal_goal:{pk}:{}", intent.dir), &scaled_goal)?;
-            if qty > scaled_goal {
+            // Less than this can never be sold, so there is no exit to look after.
+            if qty.saturating_sub(scaled_goal) >= MIN_SHARES {
                 let (exit, then) =
                     if crate::engine::exit_waits(c, &intent.market, &intent.leader, intent.dir)? {
                         ("等待退出队列平仓", "已排队退出并暂停新开仓")
@@ -2676,14 +2742,15 @@ pub fn reconcile(
                     ),
                 )?;
             }
-            if matches!(status, Status::Filled | Status::PartialCancelled) {
-                c.execute("DELETE FROM kv WHERE key=?", [if_key])?;
-            }
         }
-    } else if intent.side == Side::Buy && matches!(status, Status::Cancelled | Status::Failed) {
-        // Zero-fill terminal BUY clears any in-flight sell marker for this `(market, leader, dir)`.
+    }
+    if intent.side == Side::Buy && !status.open() {
+        // The mark is of a sale while this buy was open, and it is open no longer. Left here
+        // after a result whose fills had all been booked before, it kept every later buy of
+        // this side from being sent.
         let if_key = in_flight_buy_sell_key(&intent.market, &intent.leader, intent.dir);
-        let _ = c.execute("DELETE FROM kv WHERE key=?", [if_key]);
+        c.prepare_cached("DELETE FROM kv WHERE key=?")?
+            .execute([if_key])?;
     }
     portfolio.save(c)?;
     // Update TargetNetPosition state on terminal BUY transitions (paper & live identical).
@@ -2721,6 +2788,16 @@ pub fn reconcile(
         // push/consume gaps, clear `small_accum`, or mutate `takeover_mode` in the new round!
         let stale_round =
             intent.net_round_id.is_some_and(|rid| rid != st.round_id) || st.waiting_new_round;
+        // Made ahead of a buy that has come since and that this order alone held up: what it
+        // did not get is made up for like any buy that an order on its way held up. One that
+        // filled whole is short of nothing but its fee, as any other order is.
+        let held_up = st.waited_for(&intent.source) && status != Status::Filled;
+        let noted = if held_up {
+            let order = intent.source_order_hash.as_deref().unwrap_or_default();
+            crate::net_pos::noted_orders(order)
+        } else {
+            Vec::new()
+        };
         if stale_round {
             st.last_our_qty = our_qty;
             st.last_updated_ms = time;
@@ -2808,15 +2885,20 @@ pub fn reconcile(
                         max_price: intent.limit,
                         remaining_shares: shortfall,
                         round_id: st.round_id,
-                        reason: if status == Status::PartialCancelled {
+                        reason: if held_up {
+                            crate::net_pos::OWN_ORDER_OPEN.to_owned()
+                        } else if status == Status::PartialCancelled {
                             "部分成交余量未满".to_owned()
                         } else {
                             "买单成交份额低于计划".to_owned()
                         },
                         target_qty_at_miss: st.last_target_qty,
                         signal: intent.signal.clone(),
-                        orders: Vec::new(),
+                        orders: noted,
                     });
+                    if held_up {
+                        st.last_in_flight_vwap = intent.vwap;
+                    }
                 }
                 st.last_action = if st.price_improved_overbuy {
                     "成交（价格改善略超目标比例，不补买也不强卖）".to_owned()
@@ -2844,11 +2926,18 @@ pub fn reconcile(
                         max_price: intent.limit,
                         remaining_shares: normal_for_gap,
                         round_id: st.round_id,
-                        reason: "下单后零成交作废".to_owned(),
+                        reason: if held_up {
+                            crate::net_pos::OWN_ORDER_OPEN.to_owned()
+                        } else {
+                            "下单后零成交作废".to_owned()
+                        },
                         target_qty_at_miss: st.last_target_qty,
                         signal: intent.signal.clone(),
-                        orders: Vec::new(),
+                        orders: noted,
                     });
+                    if held_up {
+                        st.last_in_flight_vwap = intent.vwap;
+                    }
                 }
                 st.last_action = "下单后零成交作废（已记入待补齐）".to_owned();
             }
@@ -2877,6 +2966,14 @@ pub fn reconcile(
     }
     intent.status = status;
     intent.filled = r;
+    // A buy sent as IOC was to take what the book had. A part of it is its regular result:
+    // the position has it, and in net position mode the rest is noted as missed, which
+    // catch-up makes up for where that is turned on.
+    intent.part_by_design = intent.side == Side::Buy
+        && intent.ioc
+        && status == Status::PartialCancelled
+        && end == End::Usual;
+    let by_design = intent.part_by_design;
     c.prepare_cached("UPDATE intents SET status=?,data=? WHERE hash=?")?
         .execute(params![
             status.name(),
@@ -2913,10 +3010,6 @@ pub fn reconcile(
             .and_then(|pk| portfolio.positions.get(pk))
             .is_some_and(|p| p.qty == ZERO)
             || crate::engine::trifle(c, &intent.market, rest));
-    // A buy sent as IOC was to take what the book had. A part of it is its regular result:
-    // the position has it, and in net position mode the rest is noted as missed, which
-    // catch-up makes up for where that is turned on.
-    let by_design = intent.side == Side::Buy && intent.ioc && status == Status::PartialCancelled;
     if matches!(
         status,
         Status::Unknown | Status::Failed | Status::PartialCancelled
@@ -2931,7 +3024,7 @@ pub fn reconcile(
                 "之前几笔订单的结果也确认得太慢，这次不会自动恢复。请检查网络、节点和 Predict 接口，核对持仓后人工解除"
             } else if intent.ioc && intent.side == Side::Buy {
                 // A part of such a buy is a regular result as well.
-                "结果确认后，如果是全部成交、部分成交（这是 IOC 买单，能成交多少算多少）或没有成交，又没有别的暂停原因，会自动恢复开仓。否则核对剩余持仓后人工解除"
+                "结果确认后，如果是全部成交、部分成交（这是 IOC 买单，其余由平台正常取消）或没有成交，又没有别的暂停原因，会自动恢复开仓。否则核对剩余持仓后人工解除"
             } else {
                 "结果确认后，如果是全部成交或没有成交，又没有别的暂停原因，会自动恢复开仓。否则核对剩余持仓后人工解除"
             };
@@ -2960,7 +3053,7 @@ pub fn reconcile(
         c.prepare_cached("DELETE FROM kv WHERE key=?")?
             .execute([unsettled_key(hash)])?;
     }
-    if intent.side == Side::Sell {
+    if intent.side == Side::Sell || intent.written_off.is_some() {
         TotalLoss::check(c)?;
     }
     Ok(delta)
@@ -3167,6 +3260,88 @@ pub fn reconcile_fee_rebate(
 ) -> Result<Amount> {
     let mut p = Portfolio::load(c, cfg, time)?;
     reconcile_fee_rebate_in(c, &mut p, market, dir, actual, snapshot_height, time)
+}
+
+/// A buy that is over and leaves its position with fewer shares than can ever be sold has
+/// opened nothing. Kept as a position, it would bar its market until the end: to more of
+/// the same side, to the other side and, where one wallet at a time has a market, to all
+/// other wallets. So what it cost is booked as lost and the market is as it was before. What
+/// was spent there stays spent, for the limits. Returns the cost, or `None` if the position
+/// is one to hold.
+fn write_off_trifle(
+    c: &Connection,
+    cfg: &Config,
+    portfolio: &mut Portfolio,
+    pk: &str,
+    buy: &Intent,
+    time: i64,
+) -> Result<Option<Amount>> {
+    let Some(p) = portfolio.positions.get_mut(pk) else {
+        return Ok(None);
+    };
+    if p.qty == ZERO || p.qty >= MIN_SHARES {
+        return Ok(None);
+    }
+    let cost = p.basis;
+    *p = Position {
+        leader: p.leader.clone(),
+        dir: p.dir,
+        qty: ZERO,
+        basis: ZERO,
+        spent: p.spent,
+        // It was this buy that had opened the position: one that was there is added to.
+        opens: p.opens.saturating_sub(1),
+        sold: true,
+        seq: p.seq,
+        leg_cost: ZERO,
+        leg_proceeds: ZERO,
+        buy_fee_shares: ZERO,
+        rebate_shares: ZERO,
+        buy_proof_height: 0,
+        rebate_checked_height: 0,
+        pre_buy_shares: ZERO,
+        adds: 0,
+        last_buy_ms: 0,
+        buy_order_hashes: Vec::new(),
+    };
+    if p.opens > 0 {
+        // What was held here before may have been of the other side.
+        let mut q =
+            c.prepare_cached("SELECT data FROM intents WHERE market=? ORDER BY rowid DESC")?;
+        for row in q.query_map([&buy.market], |r| r.get::<_, String>(0))? {
+            let i: Intent = serde_json::from_str(&row?)?;
+            if i.side == Side::Buy
+                && i.leader == buy.leader
+                && i.hash != buy.hash
+                && i.written_off.is_none()
+                && i.filled.qty > ZERO
+            {
+                p.dir = i.dir;
+                break;
+            }
+        }
+    }
+    for key in [
+        format!("goal:{pk}:{}", buy.dir),
+        format!("ideal_goal:{pk}:{}", buy.dir),
+        format!("exit_gap:{pk}"),
+    ] {
+        c.prepare_cached("DELETE FROM kv WHERE key=?")?
+            .execute([key])?;
+    }
+    realize_global_day_loss(c, portfolio, cost, ZERO, false)?;
+    // A loss of the wallet's day, but no round that it lost.
+    crate::risk::record_wallet_round_result_with_day(
+        c,
+        cfg,
+        &buy.leader,
+        ZERO,
+        ZERO,
+        cost,
+        ZERO,
+        time,
+    )?;
+    Ok(Some(cost))
 }
 
 pub fn settle(

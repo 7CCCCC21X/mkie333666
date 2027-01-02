@@ -1,7 +1,7 @@
 //! Durable dispatch and hash-based reconciliation. A successful POST is never a fill.
 use super::{
     Exchange, Plan, State, Submission,
-    preflight::confirmed,
+    preflight::{FINAL_DEPTH, confirmed},
     signing::size_step,
     venue::{CancelOutcome, NotSent, VenueHttpError},
 };
@@ -24,7 +24,7 @@ use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, btree_map::Entry},
+    collections::{BTreeMap, HashMap, btree_map::Entry},
     sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
@@ -52,6 +52,27 @@ fn rests(sent: i64, locked_until: Option<i64>, t: i64) -> bool {
         .unwrap_or(sent)
         .clamp(sent, sent.saturating_add(HOLD_MAX_MS));
     t >= reached.saturating_add(OPEN_GRACE_MS)
+}
+
+/// Names the record of an order whose result counted as soon as the chain had made its block
+/// final, before that was `blocks` deep: the market, and the block. See `look_again`.
+const SOONER: &str = "sooner:";
+/// Why a market is locked when that block is gone.
+const BLOCK_GONE: &str = "订单按链上已最终确认的区块入账，那个区块后来却被替换了，账本和钱包的份额可能对不上，请到平台核对";
+/// Keeps the block that the fills of an order were counted by, to look at it once more.
+fn keep_sooner(c: &Connection, cfg: &Config, i: &Intent, proof: &Evidence) -> Result<()> {
+    if let Some(block) = &proof.checkpoint
+        && proof.receipt.qty > ZERO
+        && cfg.blocks > FINAL_DEPTH
+        && Risk::final_counts_sooner(c)?
+    {
+        db::put(
+            c,
+            &format!("{SOONER}{}", i.hash),
+            &(&i.market, block, false),
+        )?;
+    }
+    Ok(())
 }
 
 /// The fills of one order found on chain, in all blocks up to `checkpoint`.
@@ -121,6 +142,7 @@ enum Stop {
 /// The code of an order that ended with [`Stop::Overtaken`].
 const OVERTAKEN: &str = "OVERTAKEN";
 const SELLS_ALREADY: &str = "对方已经开始卖出，本单没有发送";
+const AHEAD_OFF: &str = "提前下单已经关掉，本单没有发送";
 /// Another process holds the ledger's execution lease now, or this one's ran out.
 const LEASE_LOST: &str = "本进程已不是当前的下单进程";
 
@@ -509,6 +531,12 @@ fn check_unsent(
                 found => found,
             };
             let Some(which) = found else {
+                // A person has turned this off since, or the bot has, after too many of
+                // them came to nothing. Either means the ones that wait as well.
+                let early = i.source.starts_with(crate::engine::AHEAD_ID);
+                if sub.plan.buy && early && !Risk::buys_ahead(c)? {
+                    return Ok(Some(Stop::Overtaken(AHEAD_OFF.to_owned())));
+                }
                 return Ok(over_limit(c, cfg, i, sub, t)?.map(Stop::Overtaken));
             };
             tell(&which)
@@ -974,6 +1002,7 @@ fn claim_all_and_voided(
                 && sub.market.exchange == sub.plan.exchange
                 && sub.market.tokens.get(&sub.plan.token) == Some(&intent.dir)
                 && sub.plan.buy == (intent.side == Side::Buy)
+                && sub.plan.ioc == intent.ioc
                 && sub.plan.amount == intent.expected.qty
                 && sub.plan.maker <= intent.requested
                 && sub.plan.fee_rate_bps == sub.market.fee_rate_bps
@@ -1042,6 +1071,10 @@ fn gives_up(job: &Job, time: i64, reconcile_ms: i64) -> bool {
 fn verify_lookup(status: &Value, job: &Job) -> Result<(String, Amount)> {
     let p = &job.submission.plan;
     let max_qty = p.max_shares(job.submission.market.tick());
+    // The order type is no part of what is signed. The venue says it back for Predict v2, and
+    // where it does for the older exchange too, it has to be the one that was asked for.
+    let told = [&status["isFillOrKill"], &status["order"]["isFillOrKill"]];
+    let whole_ok = told.iter().all(|x| x.is_null() || **x == !p.ioc);
     match p.protocol {
         Protocol::Legacy => {
             let d = &status["order"];
@@ -1054,7 +1087,8 @@ fn verify_lookup(status: &Value, job: &Job) -> Result<(String, Amount)> {
                     && scalar(&d["makerAmount"])? == p.maker.0.to_string()
                     && scalar(&d["takerAmount"])? == p.taker.0.to_string()
                     && d["side"] == u8::from(!p.buy)
-                    && status["strategy"] == "MARKET",
+                    && status["strategy"] == "MARKET"
+                    && whole_ok,
                 "订单查询与签名意图不符"
             );
         }
@@ -1064,7 +1098,7 @@ fn verify_lookup(status: &Value, job: &Job) -> Result<(String, Amount)> {
                 Some("ASK") => !p.buy,
                 _ => false,
             };
-            let tif_ok = matches!(status["timeInForce"].as_str(), Some("FOK" | "IOC"));
+            let tif_ok = status["timeInForce"] == if p.ioc { "IOC" } else { "FOK" };
             ensure!(
                 scalar(&status["hash"])?.eq_ignore_ascii_case(&job.hash)
                     && scalar(&status["positionId"])? == p.token
@@ -1204,7 +1238,8 @@ fn close(
     } else {
         Status::PartialCancelled
     };
-    orders::reconcile(c, cfg, hash, status, r.clone(), t)?;
+    // The chain tells what was filled. What became of the rest, nobody has said.
+    orders::reconcile_end(c, cfg, hash, status, r.clone(), t, orders::End::Odd)?;
     if r.qty == ZERO {
         Intent::update_meta(c, hash, Some(code.to_owned()), None, None, None)?;
         let source = if code == BY_HAND {
@@ -1231,8 +1266,9 @@ fn close(
     if buy && r.qty > ZERO {
         crate::engine::maybe_emit_hedge_alert(c, cfg, &i.market, t)?;
     }
+    let trifle = Intent::by_hash(c, hash)?.map_or(String::new(), |i| trifle_line(&i));
     let body = format!(
-        "市场 {} · 跟随 {} · {}{} · {}\n{why}\n订单 {hash}\n累计 {} 份，{} U，费用 {} {}\n{}",
+        "市场 {} · 跟随 {} · {}{} · {}\n{why}\n订单 {hash}\n累计 {} 份，{} U，费用 {} {}{trifle}\n{}",
         i.market,
         crate::monitor::display_name(c, &i.leader)?,
         i.side.cn(),
@@ -1264,6 +1300,17 @@ fn close(
         }
     }
     Ok(())
+}
+/// A line for the result of a buy that was written off, or nothing.
+fn trifle_line(i: &Intent) -> String {
+    i.written_off.map_or(String::new(), |cost| {
+        format!(
+            "\n⚠️ 只买到 {} 份，不到 {} 份以后卖不出去：按亏损记 {} U，不算持仓，这一场还能继续跟",
+            i.net_shares(),
+            MIN_SHARES,
+            price(cost)
+        )
+    })
 }
 /// The signature record of an order, if it is there and can be read.
 fn job_of(c: &Connection, hash: &str) -> Option<Submission> {
@@ -1426,13 +1473,24 @@ fn just_sent(job: &Job, time: i64) -> bool {
                 .attempted
                 .is_some_and(|sent| time - sent <= JUST_SENT_MS))
 }
-/// How long the order loop rests after a round over `jobs` unless something wakes it.
-fn rest_ms(jobs: &[Job], time: i64, poll_ms: u64) -> u64 {
-    if jobs.iter().any(|job| just_sent(job, time)) {
+/// How long after its last check an order is checked again: soon if it was just sent, while
+/// one that has waited longer keeps to the usual pace beside it. Until `held` the venue takes
+/// no request, so that only the chain could tell of the order. That takes half a dozen
+/// requests to a node each time, and seldom has the whole of it so early.
+fn pause_ms(job: &Job, time: i64, poll_ms: u64, held: i64) -> u64 {
+    if just_sent(job, time) && held <= time {
         poll_ms.min(SOON_MS)
     } else {
         poll_ms
     }
+}
+/// How long it is until `job` is due, which was `checked` last at that time. One that was not
+/// checked yet is due now.
+fn due_in(job: &Job, checked: Option<i64>, time: i64, poll_ms: u64, held: i64) -> u64 {
+    checked.map_or(0, |at| {
+        let pause = pause_ms(job, time, poll_ms, held);
+        pause.saturating_sub(time.saturating_sub(at).max(0) as u64)
+    })
 }
 /// A check gave way to an order that has yet to be sent. It says nothing of its own order.
 #[derive(Debug)]
@@ -1505,8 +1563,13 @@ async fn own_logs(net: &Network, job: &Job, from: u64, end: u64) -> Result<Vec<L
 impl Exchange {
     /// Comes back once an order has been made that is still to be sent.
     async fn order_to_send(&self) {
-        while !self.to_send.load(Ordering::Acquire) {
-            sleep(Duration::from_millis(50)).await;
+        loop {
+            // Made before the look, this hears of an order that is made right after it.
+            let told = self.sends.notified();
+            if self.to_send.load(Ordering::Acquire) {
+                return;
+            }
+            told.await;
         }
     }
     /// The block up to which an order is checked: as a rule the newest of the confirmed scan,
@@ -2115,6 +2178,7 @@ impl Exchange {
                     return Ok(Some(why));
                 }
                 close(c, &cfg, &hash, r, code, &note, t)?;
+                keep_sooner(c, &cfg, &current, &proof)?;
                 let sent = sub.attempted.unwrap_or(sub.created);
                 Intent::update_meta(c, &hash, None, None, None, Some((t - sent).max(0)))?;
                 Ok(None)
@@ -2310,6 +2374,14 @@ impl Exchange {
                 "CANCELLED" => book_empty || by_owner == Some(false),
                 _ => false,
             };
+        // How the venue ends an order that took what it could: by itself. Not so if it calls
+        // the order invalid, if the owner or the chain cancelled it, or if the bot had to ask
+        // for its removal and the book may have held it.
+        let asked = cancel_requested_now || removal_unclear;
+        let end = match state != "INVALIDATED" && by_owner != Some(true) && (!asked || unrested) {
+            true => orders::End::Usual,
+            false => orders::End::Odd,
+        };
         let terminal_code: Option<String> = if matches!(
             result,
             Status::Cancelled | Status::Failed | Status::PartialCancelled
@@ -2373,8 +2445,9 @@ impl Exchange {
             )?.is_some() {
                 return Ok((false, false));
             }
-            let delta=orders::reconcile(c,&cfg,&hash,status,r.clone(),t)?;
+            let delta=orders::reconcile_end(c,&cfg,&hash,status,r.clone(),t,end)?;
             if !matches!(status,Status::Pending|Status::Unknown){
+                keep_sooner(c, &cfg, &current, &proof)?;
                 let sent = db::get::<i64>(c, &format!("transmit:{hash}"))?.unwrap_or(attempted);
                 let total_ms = (t-sent).max(0);
                 let venue_ms = first_terminal_ms.map(|ft| (ft - sent).max(0));
@@ -2470,7 +2543,9 @@ impl Exchange {
                     }
                 })
                 .unwrap_or_default();
-            let detail_line = if expected.buy && r.qty > ZERO {
+            let detail_line = if updated_meta.written_off.is_some() {
+                format!("{}{timing_line}", trifle_line(&updated_meta))
+            } else if expected.buy && r.qty > ZERO {
                 let our_avg = r.cash.ratio(ONE, r.qty).unwrap_or(expected.price);
                 let tm = round_milli(current.vwap);
                 let om = round_milli(our_avg);
@@ -2609,7 +2684,9 @@ impl Exchange {
                 Status::Filled => Some(("全部成交", "全部成交")),
                 Status::Cancelled => Some(("没有成交", "没有成交，是平台自己取消的")),
                 // What an IOC buy is for: the part the book had, and the rest cancelled.
-                Status::PartialCancelled if current.ioc && current.side == Side::Buy => {
+                Status::PartialCancelled
+                    if current.ioc && current.side == Side::Buy && end == orders::End::Usual =>
+                {
                     Some(("部分成交", "部分成交，其余按 IOC 取消"))
                 }
                 _ => None,
@@ -2645,6 +2722,65 @@ impl Exchange {
             self.try_drain_exits(net, &job.submission.market.id).await;
         } else if let Some(e) = cancel_err {
             return Err(e);
+        }
+        Ok(())
+    }
+    /// Looks once more at the blocks that orders got their result by before those were
+    /// `blocks` deep, at each that is by now. The chain does not take back what it has made
+    /// final, but what that is a node says, and a node can be wrong. A sale that is gone
+    /// again leaves shares in the wallet that the ledger has sold, which nothing else would
+    /// tell of.
+    ///
+    /// `at` is the block the wallet was just read at, so the tip is `FINAL_DEPTH` above it
+    /// or further.
+    pub(super) async fn look_again(&self, net: &Network, at: u64) -> Result<()> {
+        type Kept = (String, Head, bool);
+        let kept = net
+            .db
+            .run(|c| {
+                let mut q = c.prepare_cached(
+                    "SELECT substr(key,8),value FROM kv WHERE key>'sooner:' AND key<'sooner;'",
+                )?;
+                let rows =
+                    q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                rows.map(|row| {
+                    let (hash, kept) = row?;
+                    Ok((hash, serde_json::from_str::<Kept>(&kept)?))
+                })
+                .collect::<Result<Vec<_>>>()
+            })
+            .await?;
+        for (hash, (market, block, missed)) in kept {
+            if at + FINAL_DEPTH < block.height + net.cfg.blocks {
+                continue;
+            }
+            let stands = net.http.stands(&block).await?;
+            net.db
+                .atomic(move |c| {
+                    let key = format!("{SOONER}{hash}");
+                    if !stands && !missed {
+                        // Nodes can disagree for a moment. The next check asks again.
+                        return db::put(c, &key, &(&market, &block, true));
+                    }
+                    c.execute("DELETE FROM kv WHERE key=?", [&key])?;
+                    if stands {
+                        return Ok(());
+                    }
+                    let i = Intent::by_hash(c, &hash)?.context("订单丢失")?;
+                    db::audit(
+                        c,
+                        "block_gone",
+                        serde_json::json!({"hash": hash, "block": block}),
+                    )?;
+                    let what = format!(
+                        "订单 {hash}：{}{} {} 份",
+                        i.side.cn(),
+                        i.dir.cn(),
+                        short(i.filled.qty)
+                    );
+                    db::lock_with(c, &market, BLOCK_GONE, &what)
+                })
+                .await?;
         }
         Ok(())
     }
@@ -2708,10 +2844,14 @@ impl Exchange {
         }
     }
     pub(super) async fn orders(&self, net: &Network) -> Result<()> {
+        // When each order without a result was last checked, and what went wrong then.
+        let mut checked = HashMap::<String, (i64, Option<String>)>::new();
+        let poll_ms = net.cfg.poll_ms;
         loop {
             let cfg = Arc::clone(&net.cfg);
             // Whatever has been made up to here is found below.
             self.to_send.store(false, Ordering::Release);
+            let news = self.news.swap(false, Ordering::AcqRel);
             // Most 2s ticks find nothing open. Check the partial index read-only before taking
             // an IMMEDIATE write lock on the priority lane.
             let (jobs, voided) = net
@@ -2736,8 +2876,17 @@ impl Exchange {
                 }
             }
             if !jobs.is_empty() {
-                let (mut failed, mut order_first) = (None, false);
+                let due = |j: &Job, checked: &HashMap<String, (i64, Option<String>)>| {
+                    let last = checked.get(&j.hash).map(|(at, _)| *at);
+                    due_in(j, last, now(), poll_ms, self.api.wait_until())
+                };
+                checked.retain(|hash, _| jobs.iter().any(|j| j.hash == *hash));
+                let mut order_first = false;
                 for j in &jobs {
+                    if !j.send && !news && due(j, &checked) > 0 {
+                        continue;
+                    }
+                    let mut failed = None;
                     let result = if j.send {
                         self.dispatch(net, j).await
                     } else {
@@ -2755,15 +2904,23 @@ impl Exchange {
                         }
                         failed = Some(why);
                     }
+                    checked.insert(j.hash.clone(), (now(), failed));
                 }
                 if order_first {
+                    if news {
+                        self.news.store(true, Ordering::Release);
+                    }
                     continue;
                 }
+                // An order that is not due yet still counts with what its last check said.
+                let failed = jobs.iter().find_map(|j| checked.get(&j.hash)?.1.clone());
                 net.health_of("本人订单检查", failed.map_or(Ok(()), Err))
                     .await?;
-                let rest = Duration::from_millis(rest_ms(&jobs, now(), net.cfg.poll_ms));
+                let next = jobs.iter().map(|j| due(j, &checked)).min();
+                let rest = Duration::from_millis(next.unwrap_or(poll_ms));
                 tokio::select! {_=self.wake.notified()=>{},_=sleep(rest)=>{}}
             } else {
+                checked.clear();
                 tokio::select! {_=self.wake.notified()=>{},_=sleep(Duration::from_secs(2))=>{}}
             }
         }

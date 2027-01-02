@@ -43,6 +43,13 @@ impl Bot {
         let (cfg, w) = patient()?;
         Self::with(nodes, cfg, w).await
     }
+    /// One that decides on every buy by itself. Two buys of a wallet that a busy machine reads
+    /// at the same moment would be one to it otherwise, however far apart they were sent.
+    async fn of_single_buys(nodes: usize) -> Result<Self> {
+        let (mut cfg, w) = patient()?;
+        cfg.buy_batch_ms = 0;
+        Self::with(nodes, cfg, w).await
+    }
     async fn with(nodes: usize, mut cfg: Config, w: Watchlist) -> Result<Self> {
         cfg.blocks = 0;
         let (m, t) = (market()?, now());
@@ -202,7 +209,7 @@ impl Line {
 /// decided first, and the scan froze the round with the dropped one.
 #[tokio::test]
 async fn fills_ahead_of_the_scan_are_held_and_then_followed_in_their_order() -> Result<()> {
-    let bot = Bot::new(1).await?;
+    let bot = Bot::of_single_buys(1).await?;
     bot.tip.store(12, SeqCst);
     let session = bot.session(0);
     let mut line = Line::open(&bot, 0, None).await?;
@@ -239,7 +246,7 @@ async fn fills_ahead_of_the_scan_are_held_and_then_followed_in_their_order() -> 
 /// still held, whenever it came first: they were history then, and not followed.
 #[tokio::test]
 async fn the_scan_goes_on_once_what_was_held_is_handed_on() -> Result<()> {
-    let bot = Bot::new(1).await?;
+    let bot = Bot::of_single_buys(1).await?;
     let hub = &bot.net.ws_hub;
     bot.tip.store(12, SeqCst);
     let session = bot.session(0);

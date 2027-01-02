@@ -16,6 +16,8 @@
   let sharesBusy = false;
   let sharesDay = null;
   let sharesLastAt = 0;
+  // Goes up with each saved change: an answer that was asked for before it is out of date.
+  let sharesAsk = 0;
   let sharesData = null;
   let live = false;
   let sessionGen = 0;
@@ -738,7 +740,10 @@
       if (!res.ok) throw new ApiError((data && data.error) || '请求失败（' + res.status + '）');
       // A saved change (ratio, limits, the list) is part of what 份额核对 says. The server
       // works it out anew after one, so the page asks again and does not wait out its minute.
-      if (method === 'POST') sharesLastAt = 0;
+      if (method === 'POST') {
+        sharesLastAt = 0;
+        sharesAsk += 1;
+      }
       if (method === 'GET' && res.headers && typeof res.headers.get === 'function') {
         const etag = res.headers.get('ETag');
         if (etag) {
@@ -1403,8 +1408,10 @@
     }
     if (L.ioc_buys) execParts.push('实盘买单可部分成交（IOC）');
     if (L.final_sooner) execParts.push('确认加快开（按链上最终确认）');
-    if (L.ahead_buys) execParts.push('提前下单开（买入没上链就跟）');
-    else if (L.ahead_watch) execParts.push('提前看开（只记录）');
+    // Without nodes of its own it listens to none.
+    const aheadLacks = L.ahead_nodes === 0 ? '，但没配置 AHEAD_WSS，没有在运行' : '';
+    if (L.ahead_buys) execParts.push('提前下单开（买入没上链就跟）' + aheadLacks);
+    else if (L.ahead_watch) execParts.push('提前看开（只记录）' + aheadLacks);
     let preRoundText;
     if (L.allow_pre_round === false) {
       preRoundText = '禁止盘前开仓（仅正式开盘后买入，不影响跟卖）';
@@ -1450,7 +1457,7 @@
     kv('limits', pairs);
     const restart = o.live ? '改风控文件后执行 sudo bash live.sh start' : '改 config.json 后重启模拟盘';
     $('limits-note').textContent = L.editable
-      ? '跟单模式、按目标实时净持仓比例、漏单补齐、补齐按当前价、确认后自动补单、跟被动挂单、小额合并、金额风控、比例模式、余额占比上限、最高买价、固定追价、相对追价上限、单笔精确跳档还原、动态缩单（10%–100%）、限价短等、零成交影子重报实验、同向加仓护栏、盘前开仓开关、即时跟单和连亏保护均可在线调整（也支持 Telegram 私信点“跟单开关”或发 /switches、/catchup、/catchup_price、/autosync、/maker、/mode、/ratio 5% 50 net、/tracking、/gaps、/fixed、/chase、/instant），保存后从下一笔决策起生效。其余几项' + restart + '。在服务器上改了' + file + '里这些项中的任何一项再重启，全部以文件为准。'
+      ? '跟单模式、按目标实时净持仓比例、漏单补齐、补齐按当前价、确认后自动补单、跟被动挂单、小额合并、金额风控、比例模式、余额占比上限、最高买价、固定追价、相对追价上限、单笔精确跳档还原、动态缩单（10%–100%）、限价短等、零成交影子重报实验、同向加仓护栏、盘前开仓开关、即时跟单和连亏保护均可在线调整（也支持 Telegram 私信点“跟单开关”或发 /switches、/catchup、/catchup_price、/autosync、/maker、/mode、/ratio 5% 50 net、/tracking、/gaps、/fixed、/chase、/instant），保存后从下一笔决策起生效。另有四个开关只能私信 Telegram 机器人改：/ioc 买单类型、/final 提早确认、/ahead 提前看、/aheadbuy 提前下单，当前状态见上面的“盘口执行保护”，没写就是关着（默认）。其余几项' + restart + '。在服务器上改了' + file + '里这些项中的任何一项再重启，全部以文件为准。'
       : '机器人换上新版本后，才能在这里在线调整风控参数（' + (o.live ? '实盘：sudo bash live.sh start' : '重启模拟盘') + '）。';
     const editing = !$('limits-form').hidden;
     $('limits-edit').hidden = !L.editable || editing;
@@ -2112,7 +2119,7 @@
     ];
     if (d.detail) basePairs.push(['详细说明', d.detail]);
     if (d.intent_status) {
-      basePairs.push(['订单终态', orderChip(d.intent_status, d.terminal_reason_cn)]);
+      basePairs.push(['订单终态', orderChip(d.intent_status, d.terminal_reason_cn, d.part_by_design)]);
       if (d.unsettled) basePairs.push(['没有结果的原因', d.unsettled]);
       if (heldBack(d)) {
         basePairs.push(['没有发出的原因', heldBack(d)]);
@@ -2352,7 +2359,7 @@
     }
   }
   if ($('d-load-more')) $('d-load-more').addEventListener('click', loadMoreDecisions);
-  const ROUTINE_BUY_SKIP = new Set(['未首次跨线', '本波已触发过', '被动买入', '仅观察', '等待同向确认', '历史补账', '重复', '空批次']);
+  const ROUTINE_BUY_SKIP = new Set(['未首次跨线', '本波已触发过', '被动买入', '仅观察', '等待同向确认', '历史补账', '重复', '空批次', '已提前下单', '小额暂存待合并', '已达目标净持仓比例']);
   function formatExecHint(book, timing, side) {
     const parts = [];
     if (book && typeof book === 'object') {
@@ -2368,7 +2375,9 @@
     }
     return parts.join(' · ');
   }
-  function orderChip(status, reasonCn) {
+  // An IOC buy takes what the book has, so a part of it is its regular end (`byDesign`).
+  function orderChip(status, reasonCn, byDesign) {
+    if (byDesign && status === 'PARTIAL_CANCELLED') return chip('good', '部分成交（IOC，其余没有买）');
     const label = reasonCn || (ORDER[status] ? ORDER[status][1] : (status === 'CANCELLED' ? '已撤销' : String(status || '—')));
     const kind = ORDER[status] ? ORDER[status][0] : (status === 'CANCELLED' ? 'serious' : 'neutral');
     return chip(kind, label);
@@ -2427,7 +2436,7 @@
           if (d.is_add) nodes.push(' ', chip('neutral', '加仓'));
           if (Number(d.requote_attempt || 0) > 0) nodes.push(' ', chip('warning', '重报#' + d.requote_attempt));
           if (d.intent_status) {
-            const st = orderChip(d.intent_status, d.terminal_reason_cn);
+            const st = orderChip(d.intent_status, d.terminal_reason_cn, d.part_by_design);
             const tip = formatExecHint(d.submit_book, d.exec_timing, d.side);
             if (tip) st.title = tip;
             nodes.push(' ', st);
@@ -2474,8 +2483,8 @@
     FILLED: ['good', '已成交'], PENDING: ['warning', '待成交'], UNKNOWN: ['critical', '状态未知'],
     PARTIAL_CANCELLED: ['serious', '部分成交后撤销'], FAILED: ['critical', '失败'],
   };
-  function orderState(s, reasonCn) {
-    if (reasonCn) return orderChip(s, reasonCn);
+  function orderState(s, reasonCn, byDesign) {
+    if (reasonCn || byDesign) return orderChip(s, reasonCn, byDesign);
     if (ORDER[s]) return chip(ORDER[s][0], ORDER[s][1]);
     return s === 'CANCELLED' ? '已撤销' : String(s);
   }
@@ -2660,6 +2669,7 @@
           const idEl = h('span', { class: 'mono', title: o.hash || '', text: o.id });
           const tags = [];
           if (o.is_add) tags.push(' ', chip('neutral', '加仓'));
+          if (o.ioc) tags.push(' ', chip('neutral', 'IOC'));
           if (Number(o.requote_attempt || 0) > 0) tags.push(' ', chip('warning', '重报#' + o.requote_attempt));
           return tags.length ? h('span', null, idEl, ...tags) : idEl;
         },
@@ -2671,7 +2681,7 @@
         label: '状态',
         wrap: true,
         cell: (o) => {
-          const el = orderState(o.status, o.terminal_reason_cn);
+          const el = orderState(o.status, o.terminal_reason_cn, o.part_by_design);
           const extra = [];
           if (o.unsettled) extra.push('没有结果的原因：' + o.unsettled);
           if (heldBack(o)) {
@@ -5525,11 +5535,13 @@
       notes.push('实盘两行用接口往返估算，测速不会真的下单。');
       put('l-notes', ...notes.map((t) => h('li', { text: t })));
     }
-    // Real signals, those of Poly accounts in a table of their own
-    const sites = [v.signals || {}, v.poly || {}];
-    const [n, m] = sites.map((sig) => ((sig.stages || {}).push || {}).n || 0);
-    $('s-sub').textContent = m ? '最近 Predict ' + num(n, 0) + ' 次、Poly ' + num(m, 0) + ' 次实时决策，单位：毫秒'
-      : n ? '最近 ' + num(n, 0) + ' 次实时决策，单位：毫秒' : '';
+    // Real signals. Those of Poly accounts are in a table of their own, and so are the buys
+    // that were made before a block held what they followed: their count starts elsewhere.
+    const sites = [v.signals || {}, v.poly || {}, v.ahead || {}];
+    const [n, m, early] = sites.map((sig) => ((sig.stages || {}).total || {}).n || 0);
+    const counted = [[m || early ? 'Predict ' : '', n], ['Poly ', m], ['提前下单 ', early]].filter((x) => x[1]);
+    $('s-sub').textContent = counted.length
+      ? '最近 ' + counted.map((x) => x[0] + num(x[1], 0) + ' 次').join('、') + '实时决策，单位：毫秒' : '';
     const stagesOf = (sig, name, wait) => {
       const st = sig.stages || {};
       return table(spreadCols(name, [samples]), [
@@ -5546,9 +5558,11 @@
     put('s-stages',
       n ? stagesOf(sites[0], m ? 'Predict 账号' : '阶段', '合并等待：卖出等同一订单，主动买入等同一钱包') : null,
       m ? stagesOf(sites[1], 'Poly 账号', '合并等待：同一个区块里的其余成交') : null,
-      n || m ? null : h('p', { class: 'empty', text: '还没有实时信号。常驻进程以 FEED=network 运行并收到跟踪账号的成交后，这里会按阶段列出耗时。' }));
+      early ? earlyStages(sites[2].stages, v.live) : null,
+      n || m || early ? null : h('p', { class: 'empty', text: '还没有实时信号。常驻进程以 FEED=network 运行并收到跟踪账号的成交后，这里会按阶段列出耗时。' }));
     signalRows = sites.flatMap((sig) => sig.recent || []).sort((a, b) => b.observed_ms - a.observed_ms).slice(0, 200);
     drawSignals();
+    drawLanding(v);
     // History
     $('r-sub').textContent = runs.length ? '最近 ' + runs.length + ' 次，单位：毫秒' : '';
     const p = (x, key = 'p50') => ms(x && x[key]);
@@ -5566,6 +5580,48 @@
       { label: '未核对区块', num: true, cell: (x) => num((x.counts || {}).header_late, 0) },
     ], runs, { empty: '暂无' }));
   }
+  // From the push of a node on, as no block held the fill then.
+  function earlyStages(st, live) {
+    return table(spreadCols('上链前下的单', [samples]), [
+      ['收到节点推送 → 验完签名', st.header],
+      ['等待写入线程', st.wait],
+      ['决策', st.decision],
+      [live ? '下单：决策后到接口回复' : '模拟下单：预留并记账', st.order],
+      ['收到节点推送 → 下单完成', st.total],
+      ['发出时离出块还有多久，负数是已出块', st.lead],
+    ]);
+  }
+  // The newest live orders: how long each step took, and how many blocks after the fill
+  // they landed.
+  function drawLanding(v) {
+    $('o-card').hidden = !v.live;
+    if (!v.live) return;
+    const own = v.execution || {};
+    const sent = (own.submit || {}).n || 0;
+    $('o-sub').textContent = sent ? '最近 ' + num(sent, 0) + ' 笔，单位：毫秒' : '';
+    put('o-stages', sent ? table(spreadCols('阶段', [samples]), [
+      ['决策 → 发出，含复核和签名', own.prepare],
+      ['发出 → 接口回复', own.submit],
+      ['发出 → 平台给出结果', own.venue],
+      ['发出 → 链上核对完', own.confirm],
+    ]) : h('p', { class: 'empty', text: '还没有发出过订单' }));
+    const landed = v.landing || {};
+    const kinds = [['成交上链后跟的买单', landed.followed], ['上链前下的买单', landed.ahead]];
+    const all = (x) => ['before', 'same', 'next', 'two', 'more', 'unfilled', 'unknown'].reduce((s, k) => s + Number(x[k] || 0), 0);
+    const rows = kinds.filter((x) => x[1] && all(x[1]));
+    const count = (label, key) => ({ label, num: true, cell: (x) => num(x[1][key], 0) });
+    put('o-blocks', rows.length ? table([
+      { label: '买单', cell: (x) => x[0] },
+      { label: '合计', num: true, cell: (x) => num(all(x[1]), 0) },
+      count('早于对方', 'before'),
+      count('同一区块', 'same'),
+      count('下一区块', 'next'),
+      count('晚 2 块', 'two'),
+      count('晚 3 块以上', 'more'),
+      count('没买上', 'unfilled'),
+      count('查不到区块', 'unknown'),
+    ], rows) : h('p', { class: 'empty', text: '还没有有结果的跟单买单' }));
+  }
   function drawSignals() {
     const only = $('s-orders').checked;
     const rows = signalRows.filter((d) => !only || d.ordered);
@@ -5576,7 +5632,13 @@
       { label: '账号', cell: (d) => who(d.wallet, d.name) },
       { label: '市场', cell: (d) => d.market },
       { label: '买卖', cell: (d) => (SIDE[d.side] || d.side) + (DIR[d.dir] || d.dir) },
-      { label: '结果', cell: (d) => (d.ordered ? h('strong', { text: reasonLabel(d.reason) }) : reasonLabel(d.reason)) },
+      {
+        label: '结果',
+        cell: (d) => {
+          const said = d.ordered ? h('strong', { text: reasonLabel(d.reason) }) : reasonLabel(d.reason);
+          return d.ahead ? h('span', null, said, ' ', chip('neutral', '上链前')) : said;
+        },
+      },
       { label: '出块→收到', num: true, cell: (d) => ms(d.push) },
       { label: '区块头', num: true, cell: (d) => ms(d.header) },
       { label: '合并等待', num: true, cell: (d) => ms(d.wait) },
@@ -5761,9 +5823,12 @@
     sharesBusy = true;
     sharesDay = day;
     const sGen = sessionGen;
+    const asked = sharesAsk;
     try {
       const v = await api('/api/shares?day=' + encodeURIComponent(day), 'GET', {}, 30000);
       if (sGen !== sessionGen) return;
+      // The next round asks again, and until then the page keeps what it shows.
+      if (asked !== sharesAsk) return;
       sharesLastAt = Date.now();
       // Another day may have been picked meanwhile: the next round asks for that one.
       if (tab === 'review' && v && v.day === reviewData?.day && changed('shares', v)) renderShares(v);

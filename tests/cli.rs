@@ -407,22 +407,27 @@ fn latency_test_needs_both_nodes_and_never_prints_their_addresses() -> Result<()
     assert!(!out.status.success());
     assert!(String::from_utf8(out.stderr)?.contains("请配置 BSC_RPC"));
     let secret = "node-key-for-redaction-test";
-    for (rpc, wss, error) in [
+    let (https, wss) = ("https://127.0.0.1:9/", "wss://127.0.0.1:9/");
+    // The nodes of Polygon may be left out, but one that is named has to be of use.
+    for (nodes, error) in [
+        (&[("BSC_RPC", https)][..], "请配置 BSC_WSS"),
         (
-            format!("https://127.0.0.1:9/{secret}"),
-            None,
-            "请配置 BSC_WSS",
+            &[("BSC_RPC", "http://127.0.0.1:9/"), ("BSC_WSS", wss)],
+            "BSC_RPC 须使用 https",
         ),
         (
-            format!("http://127.0.0.1:9/{secret}"),
-            Some(format!("wss://127.0.0.1:9/{secret}")),
-            "须使用 https",
+            &[("BSC_RPC", https), ("BSC_WSS", wss), ("POLY_RPC", wss)],
+            "POLY_RPC 须使用 https",
+        ),
+        (
+            &[("BSC_RPC", https), ("BSC_WSS", wss), ("POLY_WSS", https)],
+            "POLY_WSS 须使用 wss",
         ),
     ] {
         let mut cmd = bot(dir.path());
-        cmd.env("BSC_RPC", rpc).arg("latency");
-        if let Some(wss) = wss {
-            cmd.env("BSC_WSS", wss);
+        cmd.arg("latency");
+        for (key, node) in nodes {
+            cmd.env(key, format!("{node}{secret}"));
         }
         let out = cmd.output()?;
         assert!(!out.status.success());

@@ -103,20 +103,26 @@ fn fills_of(
     market: Option<&Market>,
     wallet: &str,
 ) -> Result<Option<Vec<Fill>>> {
+    let parts =
+        db::get::<Vec<String>>(c, &format!("components:{id}"))?.unwrap_or_else(|| vec![id.into()]);
     if crate::poly::is(wallet) {
         let mut read = c.prepare_cached("SELECT payload FROM raw WHERE source='poly' AND id=?")?;
-        let mut rows = read.query([id])?;
-        let Some(row) = rows.next()? else {
-            return Ok(None);
-        };
-        let fill = serde_json::from_str::<Fill>(row.get_ref(0)?.as_str()?);
-        return Ok(fill.ok().filter(|f| f.wallet == wallet).map(|f| vec![f]));
+        let mut out = Vec::with_capacity(parts.len());
+        for part in parts {
+            let mut rows = read.query([&part])?;
+            let Some(row) = rows.next()? else {
+                return Ok(None);
+            };
+            match serde_json::from_str::<Fill>(row.get_ref(0)?.as_str()?) {
+                Ok(f) if f.wallet == wallet => out.push(f),
+                _ => return Ok(None),
+            }
+        }
+        return Ok(Some(out));
     }
     let Some(m) = market else {
         return Ok(None);
     };
-    let parts =
-        db::get::<Vec<String>>(c, &format!("components:{id}"))?.unwrap_or_else(|| vec![id.into()]);
     let mut read = c.prepare_cached("SELECT payload FROM raw WHERE source='chain' AND id=?")?;
     let mut out = Vec::with_capacity(parts.len());
     for part in parts {
@@ -187,6 +193,8 @@ pub(super) fn shares(
     // Our orders, by the fill each followed. The few orders are read first and the
     // decision of each is looked up, not the other way round.
     let mut ours: HashMap<String, Ours> = HashMap::new();
+    // Those made before the block of the buy they followed, by the trader's order.
+    let mut foreseen: HashMap<[String; 4], String> = HashMap::new();
     {
         let mut q = c.prepare_cached(
             "SELECT i.source,i.status,i.data FROM intents i CROSS JOIN decisions d
@@ -199,6 +207,12 @@ pub(super) fn shares(
                 continue;
             }
             let status = r.get_ref(1)?.as_str()?;
+            if i.source.starts_with(crate::engine::AHEAD_ID)
+                && let Some(order) = &i.source_order_hash
+            {
+                let order = part_of(&i.leader, &i.market, i.dir, order);
+                foreseen.insert(order, i.source.clone());
+            }
             let o = ours.entry(r.get(0)?).or_default();
             let open = matches!(status, "PENDING" | "UNKNOWN");
             o.open |= open;
@@ -266,12 +280,22 @@ pub(super) fn shares(
         x.qty = x.qty.plus(qty)?;
         // An order says more than the reason does: a buy that waited for the price to
         // come back is followed by the order made then.
-        // A buy that was bought with before its block is followed by the order made then.
-        let early = (reason == crate::engine::AHEAD_BOUGHT)
-            .then(|| fills.first())
-            .flatten()
-            .map(|f| format!("{}{}:{wallet}:{}", crate::engine::AHEAD_ID, f.tx, f.dir));
-        let way = match ours.get(&id).or_else(|| ours.get(early.as_deref()?)) {
+        // A buy that was bought with before its block is followed by the order made then. One
+        // decision is on all the settlements of a large order that came together, and ours
+        // was made for the one that a node pushed first, or for an earlier part still.
+        let early = || {
+            let by_tx = |f: &Fill| {
+                let head = crate::engine::AHEAD_ID;
+                ours.get(&format!("{head}{}:{wallet}:{}", f.tx, f.dir))
+            };
+            let by_order =
+                |f: &Fill| ours.get(foreseen.get(&part_of(&wallet, &market, f.dir, &f.hash))?);
+            let told = reason == crate::engine::AHEAD_BOUGHT;
+            let fills = fills.iter().filter(|_| told);
+            let found = fills.clone().find_map(by_tx);
+            found.or_else(|| fills.clone().find_map(by_order))
+        };
+        let way = match ours.get(&id).or_else(early) {
             Some(o) if o.qty > ZERO => FOLLOWED.to_owned(),
             Some(o) if o.open => WAITING.to_owned(),
             Some(_) => UNFILLED.to_owned(),
@@ -299,6 +323,11 @@ pub(super) fn shares(
     }
     out.sort_by(|a, b| (b.ours(), b.qty, &a.wallet).cmp(&(a.ours(), a.qty, &b.wallet)));
     Ok(out)
+}
+
+/// What an order of a trader's goes by, however many settlements it takes.
+fn part_of(wallet: &str, market: &str, dir: Direction, order: &str) -> [String; 4] {
+    [wallet, market, &dir.to_string(), order].map(str::to_owned)
 }
 
 /// The most shares first, and the same order every time for equal ones.

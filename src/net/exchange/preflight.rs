@@ -470,16 +470,18 @@ impl Exchange {
     }
     #[cfg(test)]
     pub(super) async fn snapshot(&self, net: &Network, ms: Vec<Market>) -> Result<()> {
-        self.snapshot_turn(net, ms, 0).await
+        self.snapshot_turn(net, ms, 0).await.map(drop)
     }
     /// One wallet check. `turn` counts the caller's checks: with many payout lots pending,
-    /// each check looks at the next few of them.
+    /// each check looks at the next few of them. Says whether the wallet was read before a
+    /// fill of ours that the ledger has. Nothing may be bought on that, and the next check
+    /// is due as soon as there can be a later block.
     pub(super) async fn snapshot_turn(
         &self,
         net: &Network,
         ms: Vec<Market>,
         turn: usize,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let t = now();
         let http = net.http.queued(Place::First);
         let account = &self.api.signer.wallet;
@@ -616,7 +618,8 @@ impl Exchange {
         );
         let refreshed_ids: Vec<String> = states.iter().map(|(id, _)| id.clone()).collect();
         let cfg = net.cfg.clone();
-        net.db
+        let behind = net
+            .db
             .atomic(move |c| {
                 store_snapshot_checked(
                     c,
@@ -635,10 +638,16 @@ impl Exchange {
         for mid in &refreshed_ids {
             self.try_drain_exits(net, mid).await;
         }
-        for mid in &refreshed_ids {
-            self.try_drain_in_flight_buys(net, mid).await;
+        if !behind {
+            for mid in &refreshed_ids {
+                self.try_drain_in_flight_buys(net, mid).await;
+            }
         }
-        Ok(())
+        // That a node does not answer this says nothing of the wallet. The next check asks again.
+        if let Err(e) = self.look_again(net, h).await {
+            eprintln!("再次核对已入账订单所在的区块没有完成，下次再查：{e:#}");
+        }
+        Ok(behind)
     }
     pub(super) async fn balances(&self, net: &Network) -> Result<()> {
         let mut checks = 0usize;
@@ -658,18 +667,25 @@ impl Exchange {
                 .await
                 .map_err(|e| format!("{e:#}"));
             checks = checks.wrapping_add(1);
-            let ok = state.is_ok();
+            let (ok, behind) = (state.is_ok(), state == Ok(true));
             if !ok {
                 net.db.atomic(|c| db::put(c, "funds_ready", &false)).await?
             }
-            net.health_of("执行钱包核对", state).await?;
+            net.health_of("执行钱包核对", state.map(drop)).await?;
             if ok {
                 for id in &market_ids {
                     self.try_drain_exits(net, id).await;
                 }
+            }
+            if ok && !behind {
                 for id in &market_ids {
                     self.try_drain_in_flight_buys(net, id).await;
                 }
+            }
+            if behind {
+                // Opening waits for this alone, and the next block may be all it takes.
+                sleep(Duration::from_millis(net.cfg.review_ms.min(BEHIND_MS))).await;
+                continue;
             }
             let wait = Duration::from_millis(net.cfg.review_ms.min(3000));
             tokio::select! {_=self.recheck.notified()=>{},_=sleep(wait)=>{}}
@@ -700,11 +716,18 @@ fn store_snapshot(
         &BTreeSet::new(),
         0,
     )
+    .map(drop)
 }
+
+/// How soon the wallet is read again after a check that was behind a fill of ours: about
+/// one block.
+const BEHIND_MS: u64 = 450;
 
 /// Stores one wallet check. A position the wallet's shares do not cover locks its market,
 /// unless the ledger already holds a fill of ours confirmed after the block the shares
-/// were read at. Opening then waits for the next check, which reads a later block.
+/// were read at. Opening then waits for the next check, which reads a later block. So it
+/// does after any check that was behind a fill of ours, a sale or a market that is over
+/// included: what it read of the wallet is not kept, and it says so.
 #[allow(clippy::too_many_arguments)]
 fn store_snapshot_checked(
     c: &rusqlite::Connection,
@@ -717,10 +740,14 @@ fn store_snapshot_checked(
     unburned_markets: &BTreeSet<String>,
     burned: &BTreeSet<(String, String)>,
     external_inflow_wei: i128,
-) -> Result<()> {
+) -> Result<bool> {
     ensure!(!db::flag(c, "reorg")?, "链重组停机中");
     let mut p = crate::orders::Portfolio::load(c, cfg, t)?;
-    let mut ok = orders_clear;
+    let newer_fill: bool = c.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM kv WHERE key>'proof_height:' AND key<'proof_height;' AND CAST(value AS INTEGER)>?)",
+    )?
+    .query_row([height as i64], |r| r.get(0))?;
+    let mut ok = orders_clear && !newer_fill;
     for (id, s) in states {
         let mut need_lock = false;
         let mut check_rebates: Vec<(crate::protocol::Direction, Amount)> = Vec::new();
@@ -761,12 +788,10 @@ fn store_snapshot_checked(
                 c, &mut p, &id, dir, actual, s.height, t, has_proof,
             )?;
         }
-        db::put(c, &format!("funds:{id}"), &s)?;
+        if !newer_fill {
+            db::put(c, &format!("funds:{id}"), &s)?;
+        }
     }
-    let newer_fill: bool = c.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM kv WHERE key>'proof_height:' AND key<'proof_height;' AND CAST(value AS INTEGER)>?)",
-    )?
-    .query_row([height as i64], |r| r.get(0))?;
     let pending = db::pending(c, None)?;
     db::put(c, "funds_ready", &ok)?;
     // Never overwrite `execution_cash` while an order is pending or a newer confirmed fill
@@ -795,7 +820,7 @@ fn store_snapshot_checked(
             p.save(c)?;
         }
     }
-    Ok(())
+    Ok(newer_fill)
 }
 
 #[cfg(test)]
@@ -1064,6 +1089,115 @@ mod tests {
         // Shares missing at a block after every fill of ours lock the market.
         check(54, "5")?;
         assert!(!db::flag(&c, "funds_ready")? && db::flag(&c, "lock:77")?);
+        Ok(())
+    }
+
+    /// Where a node is a block behind, a wallet check can read a block from before a fill of
+    /// ours that the ledger has. What it read is of no use then, whatever it concerns: a
+    /// sale, after which the wallet seems to hold more than the ledger and nothing is
+    /// short; a market that is over and is not looked at any more; or a buy whose shares a
+    /// person had there before. None of it is kept, opening waits, and the check says that
+    /// it was behind, so that the next one comes soon. It used to be stored in all three
+    /// cases, and opening went on with the cash and the shares from before the fill.
+    #[test]
+    fn a_wallet_check_from_before_a_fill_of_ours_is_not_kept() -> Result<()> {
+        let (cfg, _) = settings()?;
+        for case in [
+            "a sale",
+            "a market that is over",
+            "shares of a person's own",
+        ] {
+            let c = db::memory()?;
+            db::put(&c, "live", &true)?;
+            let t = now();
+            let mut p = crate::orders::Portfolio::load(&c, &cfg, t)?;
+            let (held, seen) = match case {
+                // All sold since, and the old block still shows them.
+                "a sale" => ("0", "9.97"),
+                // Nothing is asked about that market: see `balances`.
+                "a market that is over" => ("9.97", ""),
+                // 30 of them, before the buy and with it not in them.
+                _ => ("9.97", "30"),
+            };
+            p.positions.insert(
+                "77".into(),
+                crate::orders::Position {
+                    leader: "0x0000000000000000000000000000000000000001".into(),
+                    dir: crate::protocol::Direction::U,
+                    qty: amount(held),
+                    basis: amount(if held == "0" { "0" } else { "5" }),
+                    spent: amount("5"),
+                    opens: 1,
+                    adds: 0,
+                    last_buy_ms: 0,
+                    buy_order_hashes: Vec::new(),
+                    sold: held == "0",
+                    seq: 1,
+                    leg_cost: amount("5"),
+                    leg_proceeds: ZERO,
+                    buy_fee_shares: ZERO,
+                    rebate_shares: ZERO,
+                    buy_proof_height: 0,
+                    rebate_checked_height: 0,
+                    pre_buy_shares: ZERO,
+                },
+            );
+            p.cash = amount("45");
+            p.save(&c)?;
+            // What is known of the wallet, from a block with the fill in it.
+            let state = |height: u64, cash: &str, up: &str| State {
+                time: t,
+                height,
+                cash: amount(cash),
+                allowance: amount("100"),
+                can_sell: true,
+                up: amount(up),
+                down: ZERO,
+                nonce: "0".into(),
+                orders_clear: true,
+            };
+            let known = state(52, "45", "0.5");
+            db::put(&c, "funds:77", &known)?;
+            db::put(&c, "execution_cash", &known.cash)?;
+            db::put(&c, "execution_cash_height", &52u64)?;
+            db::put(&c, "cash_dirty", &true)?;
+            db::put(&c, "funds_ready", &false)?;
+            db::put(&c, "proof_height:77", &52u64)?;
+            let check = |height: u64, cash: &str, up: &str| {
+                let states = match up {
+                    "" => vec![],
+                    _ => vec![("77".to_owned(), state(height, cash, up))],
+                };
+                let none = (BTreeSet::new(), BTreeSet::new());
+                let cash = amount(cash);
+                store_snapshot_checked(&c, &cfg, t, height, cash, true, states, &none.0, &none.1, 0)
+            };
+            let kept = || db::get::<State>(&c, "funds:77").map(|s| s.map(|s| (s.height, s.up)));
+            assert!(
+                check(51, "50", seen)?,
+                "{case}: it was behind and said nothing"
+            );
+            assert!(!db::flag(&c, "funds_ready")?, "{case}: opening went on");
+            assert_eq!(kept()?, Some((52, amount("0.5"))), "{case}");
+            let cash = db::get::<Amount>(&c, "execution_cash")?;
+            assert_eq!(cash, Some(amount("45")), "{case}");
+            assert!(db::flag(&c, "cash_dirty")?, "{case}");
+            assert!(!db::flag(&c, "lock:77")?, "{case}");
+            // A block with the fill in it counts, and opening goes on.
+            let now_there = match case {
+                "a sale" => "0",
+                "a market that is over" => "",
+                _ => "39.97",
+            };
+            assert!(!check(52, "45.5", now_there)?, "{case}");
+            assert!(db::flag(&c, "funds_ready")?, "{case}");
+            let cash = db::get::<Amount>(&c, "execution_cash")?;
+            assert_eq!(cash, Some(amount("45.5")), "{case}");
+            assert!(!db::flag(&c, "cash_dirty")?, "{case}");
+            if !now_there.is_empty() {
+                assert_eq!(kept()?, Some((52, amount(now_there))), "{case}");
+            }
+        }
         Ok(())
     }
 
@@ -1356,8 +1490,9 @@ mod tests {
         assert!(!first.gap().is_zero());
         let (h, _, _) = confirmed(&first, sooner, now() - 10_000).await?;
         assert_eq!((h, refusing.lock().unwrap().final_asked), (0x33, 1));
-        // With a second node that takes everything else, the refusal still counts as one:
-        // the question is not put to that node in its place, now or at the next check.
+        // With a second node that takes everything, nothing else has to wait, and what can
+        // be done without is not left out either: the next check goes to that node, which
+        // is the first to be asked by then, with this question as with the others.
         let (refusing, takes) = (says(Some(1), 0, None), says(Some(1), 0, None));
         refusing.lock().unwrap().refuses_final = true;
         let (one, two) = (
@@ -1368,10 +1503,12 @@ mod tests {
         let first = http.queued(crate::net::queue::Place::First);
         let (h, _, _) = confirmed(&first, sooner, now() - 10_000).await?;
         assert_eq!((h, first.leader()), (0x33, 1));
-        let (h, _, _) = confirmed(&first, sooner, now() - 10_000).await?;
-        assert_eq!(h, 0x33);
-        assert_eq!(refusing.lock().unwrap().final_asked, 1);
+        assert!(first.gap().is_zero(), "{:?}", first.gap());
         assert_eq!(takes.lock().unwrap().final_asked, 0);
+        let (h, _, _) = confirmed(&first, sooner, now() - 10_000).await?;
+        assert_eq!((h, first.leader()), (0x34, 1));
+        assert_eq!(refusing.lock().unwrap().final_asked, 1);
+        assert_eq!(takes.lock().unwrap().final_asked, 1);
         // Two nodes. The first does not know the word, the other one does.
         let (silent, knows) = (says(None, 0, None), says(Some(1), 0, None));
         let (one, two) = (server(silent.clone()).await?, server(knows.clone()).await?);

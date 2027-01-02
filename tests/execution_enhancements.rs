@@ -1778,6 +1778,68 @@ fn recording_what_is_pushed_ahead_is_no_riskier_change() -> Result<()> {
     Ok(())
 }
 
+/// Buying with what is pushed ahead of the chain makes orders for what no block holds yet:
+/// turning it on is a change to be looked at twice, turning it off is not. Without limits
+/// in the ledger it is off. On, it has the nodes push although the record was not asked for.
+#[test]
+fn buying_with_what_is_pushed_ahead_is_a_riskier_change() -> Result<()> {
+    let cfg = Config::load("config.json")?;
+    let off = Risk::of(&cfg);
+    assert!(!off.ahead_buys);
+    let mut on = off.clone();
+    on.ahead_buys = true;
+    let name = "提前下单（按节点提前推送的平台结算交易）";
+    let (no, yes) = (
+        "关闭（等成交上链再下单）",
+        "开启（对方的买入还没上链就跟着下单）",
+    );
+    for live in [false, true] {
+        assert!(off.raises_with(&on, &cfg, live));
+        assert!(!on.raises_with(&off, &cfg, live));
+        assert!(!off.same_for(&on, &cfg, live));
+        assert_eq!(
+            off.changes_with(&on, &cfg, live),
+            [format!("{name}：{no} → {yes}")]
+        );
+        assert_eq!(
+            on.changes_with(&off, &cfg, live),
+            [format!("{name}：{yes} → {no}")]
+        );
+    }
+    // Stored only when it is on: an older version still reads a ledger where it never was.
+    assert!(!serde_json::to_string(&off)?.contains("aheadBuys"));
+    assert!(serde_json::to_string(&on)?.contains("\"aheadBuys\":true"));
+    let mut c = db::memory()?;
+    assert!(!Risk::buys_ahead(&c)? && !Risk::watches_ahead(&c)?);
+    db::write(&mut c, |tx| risk::adopt(tx, &cfg, 1_797_770_000_000))?;
+    assert!(!Risk::buys_ahead(&c)? && !Risk::watches_ahead(&c)?);
+    let base = Risk::load(&c, &cfg)?;
+    db::write(&mut c, |tx| {
+        risk::change(tx, &cfg, &base, &on, 1_797_770_001_000)
+    })?;
+    assert!(Risk::buys_ahead(&c)?);
+    assert!(!Risk::load(&c, &cfg)?.ahead_watch);
+    assert!(
+        Risk::watches_ahead(&c)?,
+        "what it buys with has to be pushed"
+    );
+    // The bot may turn it off on its own account, and says whether it did.
+    assert!(risk::stop_ahead_buys(
+        &c,
+        &cfg,
+        "made up",
+        1_797_770_002_000
+    )?);
+    assert!(!Risk::buys_ahead(&c)? && !Risk::watches_ahead(&c)?);
+    assert!(!risk::stop_ahead_buys(
+        &c,
+        &cfg,
+        "made up",
+        1_797_770_003_000
+    )?);
+    Ok(())
+}
+
 /// 8. Risk restart preservation (`risk::next_start`) keeps console execution helpers across file edits.
 #[test]
 fn risk_restart_preserves_new_console_execution_helpers() -> Result<()> {
@@ -1796,6 +1858,7 @@ fn risk_restart_preserves_new_console_execution_helpers() -> Result<()> {
     edited.ioc_buys = true;
     edited.final_sooner = true;
     edited.ahead_watch = true;
+    edited.ahead_buys = true;
     db::write(&mut c, |tx| {
         risk::change(tx, &cfg, &base, &edited, t + 1_000)
     })?;
@@ -1806,7 +1869,7 @@ fn risk_restart_preserves_new_console_execution_helpers() -> Result<()> {
     let adopted = risk::next_start(&c, &cfg2)?;
     assert_eq!(adopted.max_order, a("25"));
     assert!(
-        adopted.ioc_buys && adopted.final_sooner && adopted.ahead_watch,
+        adopted.ioc_buys && adopted.final_sooner && adopted.ahead_watch && adopted.ahead_buys,
         "set in the chat, the file has no place for them"
     );
     assert_eq!(adopted.sizing_mode, SizingMode::Balance);

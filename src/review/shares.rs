@@ -266,7 +266,12 @@ pub(super) fn shares(
         x.qty = x.qty.plus(qty)?;
         // An order says more than the reason does: a buy that waited for the price to
         // come back is followed by the order made then.
-        let way = match ours.get(&id) {
+        // A buy that was bought with before its block is followed by the order made then.
+        let early = (reason == crate::engine::AHEAD_BOUGHT)
+            .then(|| fills.first())
+            .flatten()
+            .map(|f| format!("{}{}:{wallet}:{}", crate::engine::AHEAD_ID, f.tx, f.dir));
+        let way = match ours.get(&id).or_else(|| ours.get(early.as_deref()?)) {
             Some(o) if o.qty > ZERO => FOLLOWED.to_owned(),
             Some(o) if o.open => WAITING.to_owned(),
             Some(_) => UNFILLED.to_owned(),

@@ -72,6 +72,9 @@ pub struct Round {
     pub fee_cash: Amount,
     /// Verifiable legacy taker fee-rebate shares credited on-chain for this round.
     pub rebate: Amount,
+    /// The first entry was made for a buy that no block held yet: `Engine::ingest_ahead`.
+    /// Such an entry has no time from block to order.
+    pub ahead: bool,
 }
 impl Round {
     /// What the round made, in wei of USDT, negative for a loss. Once its payout is known.
@@ -112,7 +115,8 @@ impl Round {
             "rebate": short(self.rebate),
             "pnl": self.pnl().filter(|_| !self.open).map(money),
             "price": self.price.map(price), "leader_price": price(self.leader_price),
-            "delay_ms": self.delay_ms, "open": self.open, "state": self.state(),
+            "delay_ms": self.delay_ms, "ahead": self.ahead, "open": self.open,
+            "state": self.state(),
         })
     }
 }
@@ -249,6 +253,7 @@ pub fn rounds(c: &Connection, market: Option<&str>) -> Result<Vec<Round>> {
                         fee: ZERO,
                         fee_cash: ZERO,
                         rebate: ZERO,
+                        ahead: i.source.starts_with(crate::engine::AHEAD_ID),
                     },
                     bought_net: [ZERO; 2],
                     sold_dir: [ZERO; 2],
@@ -483,6 +488,9 @@ pub fn text(x: &Round, name: &str) -> String {
             crate::units::format_milli(ours_m)
         )
         .ok();
+    }
+    if x.ahead {
+        s.push_str("，上链前下单");
     }
     if let Some(ms) = x.delay_ms {
         write!(s, "，出块到下单 {ms} 毫秒").ok();
@@ -835,6 +843,9 @@ fn is_routine_buy_skip(reason: &str) -> bool {
             | "空批次"
             | "小额暂存待合并"
             | "已达目标净持仓比例"
+            // The buy was bought with before its block. What that order got is told
+            // with the order.
+            | crate::engine::AHEAD_BOUGHT
     )
 }
 fn is_routine_sell_skip(reason: &str) -> bool {
@@ -914,6 +925,7 @@ fn short_skip_reason(raw: &str, cfg: &Config) -> String {
         "等待期间目标已减仓" => "等待回落期间目标已卖出".into(),
         "集群去重或反手次数已满" => "本场已有仓或反手已满".into(),
         "小额暂存待合并" => "小额暂存（不到起订额，等合并）".into(),
+        crate::engine::AHEAD_BOUGHT => "上链前已下过单".into(),
         "临近收盘" => format!("离收盘不到 {} 秒", cfg.cutoff / 1000),
         "买入信号过期" => "买入信号过期".into(),
         crate::engine::POLY_LATE => crate::engine::POLY_LATE.into(),

@@ -134,6 +134,7 @@ struct Scene {
     _dir: tempfile::TempDir,
     listeners: Vec<TcpListener>,
     owner: String,
+    market: Market,
     /// The contract of the market.
     exchange: String,
     tx: String,
@@ -142,7 +143,14 @@ struct Scene {
     log: Value,
 }
 async fn scene() -> Result<Scene> {
-    let (cfg, w) = settings()?;
+    scene_with(0).await
+}
+/// The same, with a book that counts as fresh for `book_age` ms if that is not zero.
+async fn scene_with(book_age: i64) -> Result<Scene> {
+    let (mut cfg, w) = settings()?;
+    if book_age > 0 {
+        cfg.book_age = book_age;
+    }
     let m = market()?;
     let owner = w.accounts[0].address.clone();
     let token = |dir: Direction| {
@@ -183,7 +191,7 @@ async fn scene() -> Result<Scene> {
     let path = dir.path().join("ahead.sqlite");
     let rpc = Url::parse("http://127.0.0.1:9/")?;
     let clients = ReadClients::local_nodes(vec![rpc], vec![first_url, second_url])?;
-    let net = Arc::new(Network::new(&path, cfg, w, clients, vec![m])?);
+    let net = Arc::new(Network::new(&path, cfg, w, clients, vec![m.clone()])?);
     net.cache.write().await.book(
         "77",
         Book {
@@ -198,6 +206,7 @@ async fn scene() -> Result<Scene> {
         _dir: dir,
         listeners: vec![first, second],
         owner,
+        market: m,
         exchange,
         tx,
         pushed,
@@ -471,5 +480,266 @@ async fn a_settlement_without_a_log_in_time_counts_as_not_settled() -> Result<()
     watch.abort();
     a.abort();
     b.abort();
+    Ok(())
+}
+
+/// After the first log of a settlement, its other logs are given `ahead::SETTLE_MS` to
+/// come. Then it is compared with its call, and bears out where it came from.
+const BORNE_OUT: u64 = ahead::SETTLE_MS as u64 + 500;
+
+/// A settlement with the call `input` as a node pushes it, the hash it goes by, and who
+/// sent it. The simulated ledger takes the node's word for that. Where real orders are
+/// made the signature is looked at, so there it is signed: by the made-up key `key`, and
+/// said to be from the made-up key `says`.
+#[cfg(not(feature = "exchange"))]
+fn settlement(input: &str, n: u64, _key: u8, says: u8) -> (String, String, Value) {
+    let (tx, from) = (keccak(format!("settlement {n}")), format!("0x{says:040x}"));
+    let pushed = json!({"hash":tx,"from":from,"to":VENUE,"input":input,"type":"0x2"});
+    (tx, from, pushed)
+}
+#[cfg(feature = "exchange")]
+fn settlement(input: &str, n: u64, key: u8, says: u8) -> (String, String, Value) {
+    use crate::ahead::tests::{account_of, signed};
+    let of = |key: u8| k256::ecdsa::SigningKey::from_slice(&[key; 32]).unwrap();
+    let from = account_of(&of(says));
+    let pushed = signed(&of(key), 56, n, input, &from);
+    (pushed["hash"].as_str().unwrap().to_owned(), from, pushed)
+}
+impl Scene {
+    /// The call of a settlement in which the first account of the list buys 50 shares of
+    /// "up" for 26 from MAKER, or from itself if `sells` as well.
+    fn input(&self, sells: bool) -> String {
+        let m = &self.market;
+        let token = |dir: Direction| {
+            let of = m.tokens.iter().find(|(_, d)| **d == dir);
+            of.unwrap().0.parse::<U256>().unwrap()
+        };
+        let made = |who: &str, buy: bool, give: &str, want: &str| Made {
+            who: who.into(),
+            token: token(Direction::U),
+            buy,
+            give: amount(give),
+            want: amount(want),
+        };
+        let maker = if sells { self.owner.as_str() } else { MAKER };
+        call(
+            &made(&self.owner, true, "52", "100"),
+            "26",
+            "50",
+            &[(made(maker, false, "100", "52"), "50")],
+        )
+    }
+    /// The log of that buy in the transaction `tx`.
+    fn log_of(&self, tx: &str, index: u64) -> Value {
+        let m = &self.market;
+        let up = m.tokens.iter().find(|(_, d)| **d == Direction::U).unwrap();
+        let up = up.0.parse::<U256>().unwrap();
+        json!({"blockNumber":"0xb","logIndex":format!("0x{index:x}"),"address":m.exchange,
+            "blockHash":keccak("11"),"blockTimestamp":format!("0x{:x}",now()/1000),
+            "transactionHash":tx,
+            "topics":[*FILLED,keccak("order"),topic_address(&self.owner),topic_address(&m.exchange)],
+            "data":format!("0x{:064x}{:064x}{:064x}{:064x}{:064x}",
+                0,up,amount("26").0,amount("50").0,0)})
+    }
+    /// A tenth of what the account holds is bought, each of its buys at once, and what
+    /// the ledger has of the account is up to date.
+    fn follows_by_share(&self, buys_ahead: bool) -> Result<()> {
+        let mut risk = Risk::load(&self.c, &self.net.cfg)?;
+        risk.sizing_mode = crate::risk::SizingMode::TargetNetPosition;
+        risk.ratio = amount("0.1");
+        risk.instant_follow = true;
+        risk.net_continuous_add = true;
+        risk.ahead_watch = true;
+        risk.ahead_buys = buys_ahead;
+        db::put(&self.c, "risk", &risk)?;
+        for key in [
+            format!("verified:77:{}", self.owner),
+            "cursor:marketId:77".to_owned(),
+        ] {
+            db::put(&self.c, &key, &now())?;
+        }
+        db::put(&self.c, "health:BSC RPC", &true)
+    }
+    /// The orders made for pushed buys: the transaction, and the shares that it left us
+    /// with once its fee was taken from them.
+    fn early(&self) -> Result<Vec<(String, Amount)>> {
+        let mut q = self.c.prepare(
+            "SELECT d.id,i.data FROM decisions d JOIN intents i ON i.hash=d.intent
+             WHERE d.id LIKE 'ahead:%' ORDER BY d.rowid",
+        )?;
+        let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        rows.map(|row| {
+            let (id, data) = row?;
+            let made: crate::orders::Intent = serde_json::from_str(&data)?;
+            let tx = id.split(':').nth(1).unwrap_or_default().to_owned();
+            let filled = made.filled;
+            Ok((tx, filled.qty.saturating_sub(filled.fee_asset)))
+        })
+        .collect()
+    }
+    fn buys(&self) -> Result<ahead::Buys> {
+        ahead::buys(&self.c, crate::units::beijing_day(now()))
+    }
+    fn waiting(&self) -> Result<Vec<String>> {
+        let kept = db::get::<BTreeMap<String, i64>>(&self.c, "ahead:waiting")?;
+        Ok(kept.unwrap_or_default().into_keys().collect())
+    }
+}
+
+/// With the buying turned on, a followed account's pushed buy is bought with at once: if
+/// it comes from where settlements were seen to come before, and only then. Whether its
+/// transaction settles is looked up from then on. With the buying off, the same pushes
+/// are only written up. So are they, and counted, while the ledger's record of the account
+/// is behind: the order would be sized on a holding that is not the account's.
+#[tokio::test]
+async fn a_pushed_buy_is_bought_with_only_when_told_to_and_from_a_known_sender() -> Result<()> {
+    for (on, behind) in [(false, false), (true, true), (true, false)] {
+        let mut scene = scene_with(15_000).await?;
+        scene.follows_by_share(on)?;
+        if behind {
+            let checked = format!("verified:77:{}", scene.owner);
+            scene.c.execute("DELETE FROM kv WHERE key=?", [checked])?;
+        }
+        let input = scene.input(false);
+        let (first, _, first_push) = settlement(&input, 1, 7, 7);
+        let (second, _, second_push) = settlement(&input, 2, 7, 7);
+        // The first settlement bears out where the venue's come from. Nothing had: its
+        // buy is not bought with. The second comes the same way, once the logs of the
+        // first have had their time to come, and no block holds it.
+        let (_, a) = scene.node(
+            Pending::Whole,
+            vec![
+                (0, told(PUSHES, first_push)),
+                (100, told(LOGS, scene.log_of(&first, 4))),
+                (BORNE_OUT, told(PUSHES, second_push.clone())),
+                // Pushed once more, as a node does that hears of it again.
+                (50, told(PUSHES, second_push)),
+            ],
+        );
+        let (_, b) = scene.node(Pending::Unknown, vec![]);
+        let watch = scene.watch(pace(60_000, 60_000));
+        until(|| Ok(!scene.sights()?.is_empty())).await?;
+        if !on || behind {
+            // All three pushes have come, and an order has had its time to be made.
+            until(|| Ok(scene.lines()?.first().is_some_and(|node| node.1 >= 3))).await?;
+            sleep(Duration::from_millis(400)).await;
+            assert_eq!(scene.early()?, []);
+            let left: Vec<(&str, u64)> = match behind {
+                true => vec![("这个账号的链上记录还没追上", 1)],
+                false => vec![],
+            };
+            let left = left.into_iter().map(|(why, n)| (why.to_owned(), n));
+            assert_eq!(
+                scene.buys()?,
+                ahead::Buys {
+                    left: left.collect(),
+                    ..Default::default()
+                }
+            );
+            assert_eq!(scene.waiting()?, Vec::<String>::new());
+        } else {
+            until(|| Ok(!scene.early()?.is_empty())).await?;
+            until(|| Ok(scene.buys()?.made == 1)).await?;
+            // A tenth of the 50 shares, at the 0.51 they are offered for.
+            assert_eq!(scene.early()?, [(second.clone(), amount("5"))]);
+            assert_eq!(
+                scene.buys()?,
+                ahead::Buys {
+                    made: 1,
+                    ..Default::default()
+                }
+            );
+            assert_eq!(scene.waiting()?, std::slice::from_ref(&second));
+            // The account's holding is as the chain has shown it: nothing of this buy.
+            let target = format!("target:77:{}", scene.owner);
+            assert_eq!(db::get::<Value>(&scene.c, &target)?, None);
+            // A block comes to hold the transaction, which the bot's own feed writes
+            // down. The watch looks that up and stops waiting for it.
+            let fill = format!("56:{second}:9");
+            db::raw(&scene.c, "chain", &fill, now(), &json!({}))?;
+            until(|| Ok(scene.waiting()?.is_empty())).await?;
+            assert_eq!(scene.early()?.len(), 1);
+            assert_eq!(scene.buys()?.unsettled, 0);
+            assert!(Risk::load(&scene.c, &scene.net.cfg)?.ahead_buys);
+        }
+        for task in [a, b, watch] {
+            task.abort();
+        }
+    }
+    Ok(())
+}
+
+/// The buying can be turned on while the watch runs. The pushed buys that come after that
+/// are bought with: nothing has to be started anew for it.
+#[tokio::test]
+async fn buying_that_is_turned_on_while_the_watch_runs_is_taken_up() -> Result<()> {
+    let mut scene = scene_with(15_000).await?;
+    scene.follows_by_share(false)?;
+    let input = scene.input(false);
+    let (first, _, first_push) = settlement(&input, 1, 7, 7);
+    let (second, _, second_push) = settlement(&input, 2, 7, 7);
+    let (_, a) = scene.node(
+        Pending::Whole,
+        vec![
+            (0, told(PUSHES, first_push)),
+            (100, told(LOGS, scene.log_of(&first, 4))),
+            (BORNE_OUT, told(PUSHES, second_push)),
+        ],
+    );
+    let (_, b) = scene.node(Pending::Unknown, vec![]);
+    let watch = scene.watch(pace(60_000, 60_000));
+    // The watch runs, with the buying off, and has taken the first push. The second one
+    // is still a good two seconds away.
+    until(|| Ok(scene.lines()?.first().is_some_and(|node| node.1 >= 1))).await?;
+    assert_eq!(scene.early()?, []);
+    scene.follows_by_share(true)?;
+    until(|| Ok(!scene.early()?.is_empty())).await?;
+    assert_eq!(scene.early()?, [(second, amount("5"))]);
+    for task in [a, b, watch] {
+        task.abort();
+    }
+    Ok(())
+}
+
+/// What is not bought with although the buying is on, and is counted by its reason: a
+/// settlement in which the account sells as well, and, where real orders are made, one
+/// that names a sender of the venue's and is signed by somebody else.
+#[tokio::test]
+async fn a_pushed_buy_that_is_not_to_be_trusted_is_counted_and_not_bought_with() -> Result<()> {
+    let mut scene = scene_with(15_000).await?;
+    scene.follows_by_share(true)?;
+    let (input, both) = (scene.input(false), scene.input(true));
+    let (first, _, first_push) = settlement(&input, 1, 7, 7);
+    let (_, _, wash) = settlement(&both, 2, 7, 7);
+    // Signed by the key 9 and said to be from the key 7, whose settlements were seen.
+    let (forged, _, forged_push) = settlement(&input, 3, 9, 7);
+    let (_, a) = scene.node(
+        Pending::Whole,
+        vec![
+            (0, told(PUSHES, first_push)),
+            (100, told(LOGS, scene.log_of(&first, 4))),
+            (BORNE_OUT, told(PUSHES, wash)),
+            (50, told(PUSHES, forged_push)),
+        ],
+    );
+    let (_, b) = scene.node(Pending::Unknown, vec![]);
+    let watch = scene.watch(pace(60_000, 60_000));
+    let sells = "同一笔交易里对方也在卖";
+    until(|| Ok(scene.buys()?.left.contains_key(sells))).await?;
+    sleep(Duration::from_millis(500)).await;
+    let buys = scene.buys()?;
+    assert_eq!(buys.left.get(sells), Some(&1), "{buys:?}");
+    // The simulated ledger risks nothing and takes the node's word for the sender.
+    let forgery = buys.left.get("交易的签名和发送地址对不上");
+    if cfg!(feature = "exchange") {
+        assert_eq!((forgery, buys.made), (Some(&1), 0), "{buys:?}");
+        assert_eq!(scene.early()?, []);
+    } else {
+        assert_eq!((forgery, buys.made), (None, 1), "{buys:?}");
+        assert_eq!(scene.early()?, [(forged, amount("5"))]);
+    }
+    for task in [a, b, watch] {
+        task.abort();
+    }
     Ok(())
 }

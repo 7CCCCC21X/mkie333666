@@ -388,6 +388,12 @@ pub struct Risk {
     /// (default: false). Nothing is bought or sold for it: see `crate::ahead`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub ahead_watch: bool,
+    /// Opt-in: a buy of a followed account that such a transaction shows is bought with
+    /// before a block holds it (default: false). Only for accounts followed by share of
+    /// their net position, and only where a single buy is followed at once: see
+    /// `Engine::ingest_ahead`. The transaction may never settle.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ahead_buys: bool,
 }
 
 /// Optional per-wallet independent risk overrides. Unset fields inherit global limits.
@@ -1132,6 +1138,7 @@ impl Risk {
             ioc_buys: false,
             final_sooner: false,
             ahead_watch: false,
+            ahead_buys: false,
         }
     }
     pub fn apply(&self, cfg: &mut Config) {
@@ -1360,9 +1367,14 @@ impl Risk {
     pub fn final_counts_sooner(c: &Connection) -> Result<bool> {
         Ok(db::get::<Self>(c, IN_FORCE)?.is_some_and(|risk| risk.final_sooner))
     }
-    /// Whether `ahead_watch` is turned on. The configured limits never turn it on either.
+    /// Whether the nodes are to push what they hear of: `ahead_watch` is turned on, or
+    /// `ahead_buys`, which needs the same. The configured limits never turn it on either.
     pub fn watches_ahead(c: &Connection) -> Result<bool> {
-        Ok(db::get::<Self>(c, IN_FORCE)?.is_some_and(|risk| risk.ahead_watch))
+        Ok(db::get::<Self>(c, IN_FORCE)?.is_some_and(|risk| risk.ahead_watch || risk.ahead_buys))
+    }
+    /// Whether `ahead_buys` is turned on. The configured limits never turn it on.
+    pub fn buys_ahead(c: &Connection) -> Result<bool> {
+        Ok(db::get::<Self>(c, IN_FORCE)?.is_some_and(|risk| risk.ahead_buys))
     }
     /// `cfg` with the limits in force, for the pages that show them.
     pub fn config(c: &Connection, cfg: &Config) -> Result<Config> {
@@ -1886,6 +1898,7 @@ impl Risk {
             || (!self.follow_maker_buys && new.follow_maker_buys)
             || (!self.ioc_buys && new.ioc_buys)
             || (!self.final_sooner && new.final_sooner)
+            || (!self.ahead_buys && new.ahead_buys)
             || eff_catchup_age(new) > eff_catchup_age(self)
             || weaker_cap(self.catchup_max_order, new.catchup_max_order)
             || (!self.net_continuous_add && new.net_continuous_add)
@@ -2428,6 +2441,20 @@ impl Risk {
                 named(new.ahead_watch)
             ));
         }
+        if self.ahead_buys != new.ahead_buys {
+            let named = |on: bool| {
+                if on {
+                    "开启（对方的买入还没上链就跟着下单）"
+                } else {
+                    "关闭（等成交上链再下单）"
+                }
+            };
+            lines.push(format!(
+                "提前下单（按节点提前推送的平台结算交易）：{} → {}",
+                named(self.ahead_buys),
+                named(new.ahead_buys)
+            ));
+        }
         if self.catchup_max_order != new.catchup_max_order {
             let fmt_co = |v: Amount| {
                 if v == ZERO {
@@ -2629,6 +2656,7 @@ pub fn next_start(c: &Connection, cfg: &Config) -> Result<Risk> {
             ioc_buys: current.ioc_buys,
             final_sooner: current.final_sooner,
             ahead_watch: current.ahead_watch,
+            ahead_buys: current.ahead_buys,
             // Preserve unchanged strategy overrides when only money limits changed.
             trigger: current.trigger,
             window_ms: current.window_ms,
@@ -2819,6 +2847,33 @@ pub fn change_from_telegram(
         &format!("来自 Telegram（用户 {user}）"),
         time,
     )
+}
+
+/// Turns `ahead_buys` off on the bot's own account, because its use went wrong: `why` says
+/// so at the head of the alert. Audited and told like a person's change. It is never
+/// refused as one of theirs can be: nothing else of the limits is looked at or touched, and
+/// what cannot be read for the alert is left out of it. Says whether the switch was on.
+pub fn stop_ahead_buys(c: &Connection, cfg: &Config, why: &str, time: i64) -> Result<bool> {
+    let current = Risk::load(c, cfg)?;
+    if !current.ahead_buys {
+        return Ok(false);
+    }
+    let new = Risk {
+        ahead_buys: false,
+        ..current.clone()
+    };
+    let lines = current.changes_with(&new, cfg, db::flag(c, "live")?);
+    db::put(c, IN_FORCE, &new)?;
+    bump_risk_version(c)?;
+    db::audit(c, "risk", json!({"by": "bot", "from": current, "to": new}))?;
+    let holds = Portfolio::load(c, cfg, time).map_or(String::new(), |p| p.summary());
+    let body = format!(
+        "{why}，下一笔决策起生效\n{}\n{holds}{}",
+        lines.join("\n"),
+        TotalLoss::below(c)
+    );
+    db::emit(c, &alert_id(c), CHANGED, time, body.trim_end())?;
+    Ok(true)
 }
 
 fn change_by(

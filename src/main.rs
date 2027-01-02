@@ -84,7 +84,7 @@ enum Command {
         /// 哪一天：昨天、前天或 2026-12-18 这样的日期，省略是今天
         day: Option<String>,
     },
-    /// 提前看：节点提前推送的平台结算交易里，跟单对象的成交能早多久看到，与 Telegram /ahead 相同。开关在 Telegram 私信里
+    /// 提前看：节点提前推送的平台结算交易里，跟单对象的成交能早多久看到、按它提前下了几单，与 Telegram /ahead 相同。开关在 Telegram 私信里（/ahead、/aheadbuy）
     Ahead {
         /// 哪一天：昨天、前天或 2026-12-18 这样的日期，省略是今天
         day: Option<String>,

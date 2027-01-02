@@ -2,18 +2,20 @@
 //!
 //! All of it is beside the program's work. It has connections of its own, nothing waits
 //! for it, and whatever fails here is tried again later and stops nothing else.
+use super::chain::Behind;
 use super::socket::Next;
 use super::*;
 use crate::{
-    ahead::{self, Line, Names, Origin, Placed, Spot, State, Watch},
+    ahead::{self, Buys, Heard, Leg, Line, Names, Origin, Placed, Spot, State, Watch},
     config::EXCHANGES,
-    protocol::{FILLED, Log, Side, scalar},
+    engine::{Ahead, Early},
+    protocol::{Direction, FILLED, Log, Market, Protocol, Side, scalar},
     risk::Risk,
-    units::hex_height,
+    units::{Amount, hex_height},
 };
 use futures_util::future::join_all;
 use serde_json::{Value, json};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use tokio::time::Instant;
 
 /// How the watch paces itself.
@@ -60,6 +62,14 @@ struct Desk {
     /// What each node is doing, and how many transactions it has pushed.
     lines: Vec<(Mutex<String>, AtomicU64)>,
     since: i64,
+    /// Whether a pushed buy of a followed account is bought with: `Risk::ahead_buys`, as
+    /// it was when last looked at. Whoever buys asks the ledger again.
+    acts: AtomicBool,
+    /// What was done about those buys since it was last written up.
+    buys: Mutex<Buys>,
+    /// Whether the ledger may name transactions that an order was made for and that are
+    /// not known to have settled: see `ahead::unsettled`.
+    waits: AtomicBool,
 }
 impl Desk {
     fn say(&self, node: usize, state: impl Into<String>) {
@@ -88,11 +98,18 @@ impl Network {
         self.ahead_with(&PACE).await
     }
     pub(super) async fn ahead_with(&self, pace: &Pace) -> Result<()> {
+        // An order may have been made before the watch was turned off, or before the
+        // program was started again.
+        let mut waits = true;
         loop {
             if !self.ahead_wanted().await {
+                if waits {
+                    waits = self.ahead_settle().await;
+                }
                 sleep(pace.check).await;
                 continue;
             }
+            waits = true;
             let known = self.db.run(|c| ahead::Known::load(c)).await;
             let nodes = self.http.bsc_ws.len();
             if nodes == 0 {
@@ -106,6 +123,9 @@ impl Network {
                 ),
                 lines: (0..nodes).map(|_| Default::default()).collect(),
                 since: now(),
+                acts: AtomicBool::new(self.ahead_acts().await),
+                buys: Mutex::default(),
+                waits: AtomicBool::new(true),
             };
             tokio::select! {
                 _ = join_all((0..nodes).map(|node| self.ahead_node(node, &desk, pace))) => {}
@@ -118,6 +138,21 @@ impl Network {
     async fn ahead_wanted(&self) -> bool {
         let wanted = self.db.run(|c| Risk::watches_ahead(c)).await;
         wanted.unwrap_or(false)
+    }
+    /// Looks up whether the transactions that orders were made for have settled. That
+    /// waits for the disk: it can turn the buying off. Says whether to look again.
+    async fn ahead_settle(&self) -> bool {
+        let cfg = self.cfg.clone();
+        let left = self.db.atomic(move |c| ahead::unsettled(c, &cfg, now()));
+        left.await.unwrap_or_else(|e| {
+            eprintln!("提前下单：没能核对依据的交易有没有上链，稍后再查：{e:#}");
+            true
+        })
+    }
+    /// Whether pushed buys are bought with. A ledger that cannot be read leaves that off.
+    async fn ahead_acts(&self) -> bool {
+        let acts = self.db.run(|c| Risk::buys_ahead(c)).await;
+        acts.unwrap_or(false)
     }
     /// Ends once the watch is turned off.
     async fn ahead_unwanted(&self, pace: &Pace) {
@@ -143,6 +178,18 @@ impl Network {
                 continue;
             }
             told = Some(Instant::now());
+            desk.acts.store(self.ahead_acts().await, Ordering::Relaxed);
+            // Taken in one statement: the lock is not held while anything is waited for.
+            done.buys =
+                std::mem::take(&mut *desk.buys.lock().unwrap_or_else(PoisonError::into_inner));
+            if desk.waits.load(Ordering::Relaxed) {
+                // An order that is made while this runs sets it again.
+                desk.waits.store(false, Ordering::Relaxed);
+                if self.ahead_settle().await {
+                    desk.waits.store(true, Ordering::Relaxed);
+                }
+                desk.acts.store(self.ahead_acts().await, Ordering::Relaxed);
+            }
             let lines = desk.lines.iter().zip(self.http.bsc_ws.iter());
             let lines = lines.map(|((state, pushes), url)| Line {
                 host: http::host(url),
@@ -334,7 +381,11 @@ impl Network {
                         });
                     }
                 }
-                desk.watch().pushed(&heard, placed, at, node);
+                let fresh = desk.watch().pushed(&heard, placed, at, node);
+                if fresh && mine && desk.acts.load(Ordering::Relaxed) {
+                    self.ahead_buy(desk, result, &heard, &legs, &names, at)
+                        .await;
+                }
             } else if sub == logs {
                 // A node that drops a subscription pushes an empty result.
                 let Ok(log) = serde_json::from_value::<Log>(result.clone()) else {
@@ -381,6 +432,151 @@ impl Network {
                     }
                 }
                 desk.watch().logged(&tx, fill, at, from);
+            }
+        }
+    }
+}
+
+/// The buys of one followed account on one side of a market, in one pushed transaction.
+struct Wanted {
+    wallet: String,
+    market: Market,
+    book: Option<Book>,
+    dir: Direction,
+    taker: bool,
+    qty: Amount,
+    cash: Amount,
+    orders: Vec<String>,
+}
+impl Network {
+    /// Has the engine buy with the followed accounts whose buys the transaction `pushed`
+    /// holds, which the watch has just taken as new and as one of the venue's: see
+    /// `Engine::ingest_ahead`. Nothing waits for this but the connection it came over.
+    async fn ahead_buy(
+        &self,
+        desk: &Desk,
+        pushed: &Value,
+        heard: &Heard<'_>,
+        legs: &[Leg],
+        names: &Names,
+        at: i64,
+    ) {
+        let note = |why: Option<&str>| {
+            let mut buys = desk.buys.lock().unwrap_or_else(PoisonError::into_inner);
+            buys.note(why);
+        };
+        let mut wanted = BTreeMap::<(String, String, Direction), Wanted>::new();
+        let mut sold = BTreeSet::<(String, String)>::new();
+        {
+            let cache = self.cache.read().await;
+            for leg in legs.iter().filter(|leg| names.accounts.contains(&leg.who)) {
+                let market = cache.tokens.get(&leg.token);
+                let Some(m) = market.and_then(|id| cache.markets.get(id)) else {
+                    continue;
+                };
+                let Some(&dir) = m.tokens.get(&leg.token) else {
+                    continue;
+                };
+                if leg.side == Side::Sell {
+                    sold.insert((leg.who.clone(), m.id.clone()));
+                    continue;
+                }
+                // Only the older kind of exchange gives an order this name, and only
+                // its settlements are laid out as `ahead::legs` reads them.
+                if m.protocol != Protocol::Legacy {
+                    continue;
+                }
+                let key = (leg.who.clone(), m.id.clone(), dir);
+                let w = wanted.entry(key).or_insert_with(|| Wanted {
+                    wallet: leg.who.clone(),
+                    market: m.clone(),
+                    book: cache.books.get(&m.id).cloned(),
+                    dir,
+                    taker: false,
+                    qty: Amount(0),
+                    cash: Amount(0),
+                    orders: vec![],
+                });
+                w.taker |= leg.taker;
+                w.qty = Amount(w.qty.0.saturating_add(leg.qty.0));
+                w.cash = Amount(w.cash.0.saturating_add(leg.cash.0));
+                if let Some(name) = ahead::order_name(&leg.order, &m.exchange)
+                    && !w.orders.contains(&name)
+                {
+                    w.orders.push(name);
+                }
+            }
+        }
+        // An account that buys and sells in one settlement is not going one way.
+        wanted.retain(|(wallet, market, _), _| {
+            let both = sold.contains(&(wallet.clone(), market.clone()));
+            if both {
+                note(Some("同一笔交易里对方也在卖"));
+            }
+            !both
+        });
+        if wanted.is_empty() {
+            return;
+        }
+        // Anyone can have a node push a transaction that names one of the venue's
+        // addresses as its sender. Only who holds that address's key can sign it. The
+        // simulated ledger, which risks nothing, takes the node's word.
+        #[cfg(feature = "exchange")]
+        if ahead::signer(pushed).as_deref() != Some(heard.from.as_str()) {
+            for _ in 0..wanted.len() {
+                note(Some("交易的签名和发送地址对不上"));
+            }
+            return;
+        }
+        #[cfg(not(feature = "exchange"))]
+        let _ = pushed;
+        let (engine, tx) = (self.engine.clone(), heard.tx.clone());
+        let can_trade = self.http.has_api();
+        let job = move |c: &Connection| {
+            let mut all = Vec::with_capacity(wanted.len());
+            for w in wanted.values() {
+                let t = now();
+                // What the ledger holds of the account is behind: the order would be
+                // sized on a holding that is not the account's.
+                if Behind::now(c, &engine.cfg, &w.market.id, &w.wallet, can_trade, t)?.any() {
+                    all.push(Early::Left("这个账号的链上记录还没追上"));
+                    continue;
+                }
+                let seen = Ahead {
+                    tx: &tx,
+                    wallet: &w.wallet,
+                    dir: w.dir,
+                    taker: w.taker,
+                    qty: w.qty,
+                    cash: w.cash,
+                    orders: &w.orders,
+                };
+                all.push(engine.ingest_ahead(c, &seen, &w.market, w.book.as_ref(), at, t)?);
+            }
+            Ok(all)
+        };
+        // Like a fill that can be traded on: before everything that waits for the ledger.
+        // An order it makes waits for the disk with its send marker, and so does this.
+        match self.db.urgent_unsynced(job).await {
+            Ok(all) => {
+                let mut made = false;
+                for early in all {
+                    match early {
+                        Early::Bought(_) => {
+                            made = true;
+                            note(None);
+                        }
+                        Early::Left(why) => note(Some(why)),
+                    }
+                }
+                if made {
+                    desk.waits.store(true, Ordering::Relaxed);
+                }
+            }
+            Err(e) => {
+                // The engine may have noted a waiting exit that was then rolled back.
+                self.engine.mark_exits_dirty();
+                eprintln!("提前下单：没能处理这笔推送，继续：{e:#}");
             }
         }
     }

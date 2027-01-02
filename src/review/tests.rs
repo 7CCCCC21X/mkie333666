@@ -1512,6 +1512,88 @@ fn the_share_check_does_not_call_an_open_order_a_miss() -> Result<()> {
     Ok(())
 }
 
+/// A buy that was bought with before its block has two rows: the order's, made when a node
+/// pushed the settlement, and the fill's, which says that it was bought with already. The
+/// share check sets the fill's shares against that order, whatever became of it. The
+/// missed buys hold the order that got nothing, once, and never the fill.
+#[test]
+fn a_buy_that_was_bought_with_ahead_is_told_by_the_order_made_then() -> Result<()> {
+    let (c, cfg, w) = ledger()?;
+    let m = chain_market(&c, "9", 60_000)?;
+    let at = T - 200_000;
+    // What they bought, and what the order made ahead came to. The last order was made
+    // on another day, as far as this one's rows go.
+    let cases = [
+        (("100", "50"), Some(("FILLED", ("5", "10")))),
+        (("50", "30"), Some(("CANCELLED", ("0", "0")))),
+        (("20", "10"), Some(("PENDING", ("0", "0")))),
+        (("30", "15"), None),
+    ];
+    for (n, (size, order)) in (1u32..).zip(cases) {
+        let when = at + 1000 * i64::from(n);
+        let how = (Side::Buy, U, true);
+        let f = chain_fill(&c, &m, n.into(), LEADER, how, size, when)?;
+        let said = (false, crate::engine::AHEAD_BOUGHT);
+        decided(&c, &m, &[f], LEADER, "BUY", said, when)?;
+        let Some((status, got)) = order else {
+            continue;
+        };
+        let tx = crate::protocol::keccak(format!("tx:{}:{n}", m.id));
+        let early = format!("{}{tx}:{LEADER}:U", crate::engine::AHEAD_ID);
+        // Pushed half a second before its block.
+        let pushed = std::slice::from_ref(&early);
+        decided(&c, &m, pushed, LEADER, "BUY", (false, "BUY"), when - 500)?;
+        ours(&c, &m, n, &early, status, got)?;
+        c.execute(
+            "UPDATE decisions SET intent=?1 WHERE id=?2",
+            params![format!("hash:{}:{n}", m.id), early],
+        )?;
+    }
+    let list = crate::follow::list(&c, &cfg, &w)?;
+    let rows = shares::shares(&c, &cfg, &list, day_start(beijing_day(T)), T + 1)?;
+    let went = |list: &[(&str, &str, usize)]| -> Vec<(String, Amount, usize)> {
+        list.iter().map(|x| (x.0.to_owned(), a(x.1), x.2)).collect()
+    };
+    assert_eq!(
+        rows,
+        [shares::Shares {
+            wallet: LEADER.into(),
+            follow: true,
+            // The orders' own rows are no buys of theirs.
+            buys: 4,
+            qty: a("200"),
+            cash: a("105"),
+            sold: ZERO,
+            orders: 1,
+            our_qty: a("10"),
+            our_cash: a("5"),
+            waiting: 1,
+            went: went(&[
+                ("已跟单成交", "100", 1),
+                ("下了单没成交", "50", 1),
+                ("上链前已下过单", "30", 1),
+                ("已下单，还没有结果", "20", 1),
+            ]),
+            unread: 0,
+            late: 0,
+            gaps: Default::default(),
+        }]
+    );
+    let page = missed_page(&c, &cfg, &w, "", T)?;
+    for part in [
+        "下单零成交 1 笔",
+        // The order that was filled and the one that got nothing, each once.
+        "：已成交 1 笔，未买上 1 次（已下单但未成交，已作废 1）\n",
+        "\n【已下单未成交 / 跨线被拦截（共 1 处，新的在上）】\n",
+    ] {
+        assert!(page.contains(part), "{part}: {page}");
+    }
+    for never in [crate::engine::AHEAD_BOUGHT, "上链前已下过单"] {
+        assert!(!page.contains(never), "{never}: {page}");
+    }
+    Ok(())
+}
+
 /// The cases at the edges of 份额核对: a buy that the bot meant to follow and has no order
 /// for, a fill that is kept for another account or for a market the ledger does not know,
 /// an order of ours on a day without a buy of theirs, and a fee paid in USDT.

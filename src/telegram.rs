@@ -235,7 +235,7 @@ const ONLY_CONFIRM_TAG: &str = "confirm_only";
 /// A confirmation counts only this soon after the tap that asked for it.
 const CONFIRM_MS: i64 = 60_000;
 /// The list behind Telegram's menu button. Picking one sends it at once, like typing it.
-const MENU: [(&str, &str); 54] = [
+const MENU: [(&str, &str); 55] = [
     ("status", "查看数据源、暂停状态和持仓"),
     (
         "check",
@@ -359,6 +359,10 @@ const MENU: [(&str, &str); 54] = [
         "提前看：节点提前推送的平台结算交易，只记录不下单；/ahead on|off 开关，/ahead 昨天 或日期看别的日子",
     ),
     (
+        "aheadbuy",
+        "提前下单开关：/aheadbuy on|off（对方的买入还没上链就跟着下单，那笔交易可能不上链，默认关闭）",
+    ),
+    (
         "instant",
         "即时跟单开关：/instant on|off（开启后一有主动买入就自动跟）",
     ),
@@ -405,6 +409,7 @@ const MENU_TEXT: &str = "按钮在输入框下方：
 未跟排查：快速看今天谁下单没跟上、未跟上卖出、历史补录原因和 0 跟单钱包（支持 /missed 2 翻页、/missed 昨天、/missed 余额 或 /missed 用户名）
 份额核对（/shares）：按跟单对象看对方买了多少份、我们买上多少份、其余的份额被哪条规则挡下（支持 /shares 昨天 或 /shares 2026-12-18）
 提前看（/ahead）：跟单对象的成交有多少能在上链前从节点提前看到、早多久、两个时刻的盘口差多少；只记录不下单，默认关闭，私信发 /ahead on 打开（支持 /ahead 昨天 或日期）
+提前下单（/aheadbuy）：节点提前推送了跟单对象的买入，就不等它上链直接下单；那笔交易可能不上链，默认关闭，私信发 /aheadbuy on 打开，下了几笔、没下的原因在 /ahead 里看
 最近决策：目标钱包最近 10 笔实时成交，跟了没有，没跟的原因
 订单持仓：现金、当前持仓和最近 8 笔订单的结果
 复盘（/review、/daily）：顶部问题速览 + 每一期盈亏胜率 + 未跟原因（支持 /review 昨天 或 /review 2026-12-18）
@@ -685,6 +690,8 @@ enum Ask {
     Ahead(String),
     /// `/ahead on|off`: whether that is recorded.
     AheadSwitch(String),
+    /// `/aheadbuy [on|off]`: whether a buy that is pushed ahead of the chain is bought with.
+    AheadBuy(String),
     /// `/switches` or `跟单开关`: show switch status panel and open switch submenu keyboard.
     Switches,
     /// `返回主菜单`: return from submenu keyboard back to main persistent keyboard.
@@ -921,6 +928,9 @@ fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
                 Some(_) => Ask::AheadSwitch(arg),
                 None => Ask::Ahead(arg),
             });
+        }
+        if name == "/aheadbuy" {
+            return Some(Ask::AheadBuy(addresses(text).trim().to_owned()));
         }
         if name == "/gaps" {
             return Some(Ask::Gaps(addresses(text).trim().to_owned()));
@@ -1187,7 +1197,9 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
         if risk.final_sooner {
             parts.push("确认加快开（按链上最终确认）".into());
         }
-        if risk.ahead_watch {
+        if risk.ahead_buys {
+            parts.push("提前下单开（买入没上链就跟）".into());
+        } else if risk.ahead_watch {
             parts.push("提前看开（只记录）".into());
         }
         if risk.small_fill_accumulate {
@@ -1321,10 +1333,17 @@ fn switches_page(c: &Connection, cfg: &Config, private: bool) -> Result<String> 
     } else {
         format!("⚪ 已关闭（默认，固定等 {} 个确认区块）", cfg.blocks)
     };
-    let ahead_state = if risk.ahead_watch {
+    let ahead_state = if risk.ahead_buys {
+        "🟢 已开启（记录照常；下不下单看第 9 项）"
+    } else if risk.ahead_watch {
         "🟢 已开启（只记录，不下单）"
     } else {
         "⚪ 已关闭（默认）"
+    };
+    let aheadbuy_state = if risk.ahead_buys {
+        "🟢 已开启（对方的买入没上链就下单）"
+    } else {
+        "⚪ 已关闭（默认，等成交上链再下单）"
     };
     let indep_state = match risk.copy_mode {
         risk::CopyMode::Independent => "🟢 已开启（多地址独立分仓，互不占位）".to_owned(),
@@ -1356,7 +1375,9 @@ fn switches_page(c: &Connection, cfg: &Config, private: bool) -> Result<String> 
 7. 确认加快（/final）：{final_state}\n\
    只影响实盘。开启后自己订单的结果和执行钱包的核对按节点报告的“已最终确认”区块算，通常早 1 个区块，下一笔买单能早一点发出；没有按钮，发 /final on 或 /final off 切换\n\n\
 8. 提前看（/ahead）：{ahead_state}\n\
-   只记录，不下单。开启后记下跟单对象的成交有多少能在上链前从节点提前看到、早多久；发 /ahead 看记录，没有按钮，发 /ahead on 或 /ahead off 切换\n\n\
+   它自己只记录，不下单。开启后记下跟单对象的成交有多少能在上链前从节点提前看到、早多久；发 /ahead 看记录，没有按钮，发 /ahead on 或 /ahead off 切换（/ahead off 会连第 9 项一起关掉）\n\n\
+9. 提前下单（/aheadbuy）：{aheadbuy_state}\n\
+   开启后节点提前推送了跟单对象的买入，就不等它上链直接下单，能早零点几秒；那笔交易可能不上链。只对按净持仓比例跟、开着即时跟单的账号生效；没有按钮，发 /aheadbuy on 或 /aheadbuy off 切换\n\n\
 {footer}"
     ))
 }
@@ -3029,9 +3050,11 @@ fn preview_ahead(
         let usage = "用法：/ahead on 打开记录，/ahead off 关掉，/ahead 看今天的记录。";
         return Ok((usage.into(), None));
     };
-    if target == current.ahead_watch {
+    // The buying needs the watch: turning the watch off turns both off.
+    let on = current.ahead_watch || current.ahead_buys;
+    if target == on && (target || !current.ahead_watch) {
         let msg = if target {
-            "提前看已经开着（只记录，不下单）。发 /ahead 看记录，/ahead off 关掉。"
+            "提前看已经开着。发 /ahead 看记录，/ahead off 关掉。"
         } else {
             "提前看已经关着（默认）。发 /ahead on 打开。"
         };
@@ -3039,6 +3062,9 @@ fn preview_ahead(
     }
     let mut next = current.clone();
     next.ahead_watch = target;
+    if !target {
+        next.ahead_buys = false;
+    }
     let days = crate::ahead::KEPT_DAYS;
     let note = if target {
         format!(
@@ -3051,10 +3077,82 @@ fn preview_ahead(
             "关闭后：断开记录用的连接，不再接收待打包交易。已有的记录保留到满 {days} 天，发 /ahead 仍然能看。"
         )
     };
-    let title = if target {
-        "开启提前看（只记录，不下单）"
+    let title = match (target, current.ahead_buys) {
+        (true, _) => "开启提前看（只记录，不下单）",
+        (false, true) => "关闭提前看和提前下单",
+        (false, false) => "关闭提前看",
+    };
+    preview_risk_change(c, cfg, title, next, Some(note), code)
+}
+/// `/aheadbuy on|off`: whether a buy of a followed account that a node pushes ahead of the
+/// chain is bought with at once, with what that risks written out before the button saves it.
+fn preview_aheadbuy(
+    c: &Connection,
+    cfg: &Config,
+    arg: &str,
+    code: i64,
+) -> Result<(String, Option<(Risk, Risk)>)> {
+    let current = Risk::load(c, cfg)?;
+    let target = match arg.trim() {
+        "" => !current.ahead_buys,
+        arg => match on_or_off(arg) {
+            Some(target) => target,
+            None => {
+                let usage = "用法：/aheadbuy on 打开提前下单，/aheadbuy off 关掉；下了几笔、没下的原因发 /ahead 看。";
+                return Ok((usage.into(), None));
+            }
+        },
+    };
+    if target == current.ahead_buys {
+        let msg = if target {
+            "提前下单已经开着。发 /ahead 看下了几笔，/aheadbuy off 关掉。"
+        } else {
+            "提前下单已经关着（默认）。发 /aheadbuy on 打开。"
+        };
+        return Ok((msg.into(), None));
+    }
+    let mut next = current.clone();
+    next.ahead_buys = target;
+    let note = if target {
+        // The buying needs the watch, and the record is where its results are read.
+        next.ahead_watch = true;
+        let rules = risk::wallet_rules(c)?;
+        let by_share = crate::net_pos::is_net_position_mode(&current, None).is_some()
+            || rules
+                .values()
+                .any(|rule| crate::net_pos::is_net_position_mode(&current, Some(rule)).is_some());
+        let mut lacks = vec![];
+        if !current.instant_follow {
+            lacks.push("即时跟单没开（发 /instant on）");
+        }
+        if current.effective_confirmations(cfg) > 1 {
+            lacks.push("现在要多个账号同向确认才跟");
+        }
+        if !by_share {
+            lacks.push("没有按净持仓比例跟的账号（发 /ratio 5% 这样设置）");
+        }
+        let now = match lacks.is_empty() {
+            true => "现在的设置满足这些条件。".to_owned(),
+            false => format!(
+                "现在的设置下它不会下单：{}。可以先打开，条件满足后自动生效。",
+                lacks.join("；")
+            ),
+        };
+        let most = crate::ahead::UNSETTLED_MOST;
+        format!(
+            "开启后：节点提前推送了平台的结算交易、里面有跟单对象的买入时，不等这笔成交上链就按它下单，用的规则和限额与正常跟单完全一样（比例、单笔上限、每场上限、追价、最高买价、临近收盘等）。在我的抓包里，推送比成交日志早约 0.4 秒（中位数），你的服务器上早多少发 /ahead 看。\n\
+只在这些条件下才下单：这个账号按净持仓比例跟；开着即时跟单；不需要多个账号同向确认；是平台的老合约市场；当时没有别的订单在等结果。{now}\n\
+不变的：卖出仍然等成交上链才跟；等这笔成交真的上链时不会再买一次，只按比例补还差的份额；其他风控都不变。同时会打开“提前看”（只记录那部分，入站流量每天约 30 GB）。\n\
+要知道的风险：依据的是还没上链的交易，它可能最后没有上链，那时我们已经买了而对方并没有买，已买的不会自动卖出。跟单对象也可以故意让这类交易失败来诱导跟单。机器人只认平台自己的发送地址并在本地验证交易签名（实盘），当天有 {most} 笔这样没上链的就自动关掉这个开关并提醒你。提前下的单占着“在途订单”的位置，它没成交的话，真正上链的那笔只能之后补。这个功能没有在真实平台上试过。"
+        )
     } else {
-        "关闭提前看"
+        "关闭后：恢复等成交上链再下单。“提前看”的记录不受影响，要一起关掉请发 /ahead off。"
+            .to_owned()
+    };
+    let title = if target {
+        "开启提前下单（对方的买入没上链就跟）"
+    } else {
+        "关闭提前下单"
     };
     preview_risk_change(c, cfg, title, next, Some(note), code)
 }
@@ -4702,6 +4800,7 @@ impl Bot {
                 | Ask::Ioc(_)
                 | Ask::Final(_)
                 | Ask::AheadSwitch(_)
+                | Ask::AheadBuy(_)
                 | Ask::ApplyRisk(_)
                     if !private =>
                 {
@@ -4726,6 +4825,7 @@ impl Bot {
                 | Ask::Ioc(_)
                 | Ask::Final(_)
                 | Ask::AheadSwitch(_)
+                | Ask::AheadBuy(_)
                 | Ask::ApplyRisk(_)
                     if self.settings.is_none() =>
                 {
@@ -4749,7 +4849,8 @@ impl Bot {
                 | Ask::Maker(_)
                 | Ask::Ioc(_)
                 | Ask::Final(_)
-                | Ask::AheadSwitch(_) => {
+                | Ask::AheadSwitch(_)
+                | Ask::AheadBuy(_) => {
                     let (cfg, _) = self.settings.as_deref().context("缺少设置")?;
                     let (reply, plan) = match &asked {
                         Ask::Ratio(arg) => preview_ratio(c, cfg, arg, message)?,
@@ -4771,6 +4872,7 @@ impl Bot {
                         Ask::Ioc(arg) => preview_ioc(c, cfg, arg, message)?,
                         Ask::Final(arg) => preview_final(c, cfg, arg, message)?,
                         Ask::AheadSwitch(arg) => preview_ahead(c, cfg, arg, message)?,
+                        Ask::AheadBuy(arg) => preview_aheadbuy(c, cfg, arg, message)?,
                         _ => unreachable!(),
                     };
                     if let Some((base, next)) = plan {
@@ -5974,6 +6076,7 @@ mod tests {
                     "ioc",
                     "final",
                     "ahead",
+                    "aheadbuy",
                     "instant",
                     "mode",
                     "tickfix",
@@ -9346,6 +9449,161 @@ mod tests {
         assert_eq!(keys, ["确认修改风控 #13", "取消"]);
         dm(&bot, &mut c, 14, 7, "确认修改风控 #13")?.unwrap();
         assert!(!Risk::watches_ahead(&c)?);
+        Ok(())
+    }
+
+    /// `/aheadbuy on` says what it risks before anything is saved, and only the button saves
+    /// it. It turns the record on with it, which its results are read from. `/aheadbuy off`
+    /// turns the buying off and leaves the record, `/ahead off` turns both off.
+    #[test]
+    fn buying_ahead_is_turned_on_only_after_a_confirmation_in_a_private_chat() -> Result<()> {
+        let mut c = db::memory()?;
+        let cfg = Config::load("config.json")?;
+        let w = Watchlist::load("watchlist.json")?;
+        risk::adopt(&c, &cfg, now())?;
+        let mut bot = test_bot()?.with_settings(cfg.clone(), w);
+        bot.chats = vec![42, 7];
+        bot.users = vec![7];
+        bot.install(&c)?;
+        let state = |c: &Connection| -> Result<(bool, bool)> {
+            let risk = Risk::load(c, &cfg)?;
+            assert_eq!(Risk::buys_ahead(c)?, risk.ahead_buys);
+            assert_eq!(Risk::watches_ahead(c)?, risk.ahead_watch || risk.ahead_buys);
+            Ok((risk.ahead_watch, risk.ahead_buys))
+        };
+        let (watch, buy) = (
+            "提前看（记录节点提前推送的平台结算交易）：",
+            "提前下单（按节点提前推送的平台结算交易）：",
+        );
+        assert_eq!(state(&c)?, (false, false), "off unless asked for");
+        let (refused, _) = tap(&bot, &mut c, 1, 7, "/aheadbuy on")?.unwrap();
+        assert!(refused.contains("私信"), "{refused}");
+        assert_eq!(state(&c)?, (false, false));
+        // Nothing to change, and no button for it. Nor for a word it does not know.
+        let (same, keys) = dm(&bot, &mut c, 2, 7, "/aheadbuy off")?.unwrap();
+        assert!(same.contains("提前下单已经关着（默认）"), "{same}");
+        assert!(!keys.iter().any(|b| b.contains("确认修改")), "{keys:?}");
+        let (unknown, keys) = dm(&bot, &mut c, 3, 7, "/aheadbuy maybe")?.unwrap();
+        assert!(
+            unknown.contains("用法：/aheadbuy on 打开提前下单"),
+            "{unknown}"
+        );
+        assert!(!keys.iter().any(|b| b.contains("确认修改")), "{keys:?}");
+        let (panel, _) = dm(&bot, &mut c, 4, 7, "/switches")?.unwrap();
+        assert!(
+            panel.contains("9. 提前下单（/aheadbuy）：⚪ 已关闭（默认，等成交上链再下单）"),
+            "{panel}"
+        );
+        let (preview, keys) = dm(&bot, &mut c, 5, 7, "/aheadbuy on")?.unwrap();
+        let (watch_on, buy_on) = (
+            format!("{watch}关闭 → 开启（只记录，不下单）"),
+            format!("{buy}关闭（等成交上链再下单） → 开启（对方的买入还没上链就跟着下单）"),
+        );
+        for part in [
+            "开启提前下单（对方的买入没上链就跟）前的核对：",
+            watch_on.as_str(),
+            buy_on.as_str(),
+            "不等这笔成交上链就按它下单，用的规则和限额与正常跟单完全一样",
+            "这个账号按净持仓比例跟；开着即时跟单；不需要多个账号同向确认；是平台的老合约市场；当时没有别的订单在等结果",
+            // As the file has it, nothing is followed by its share and at once.
+            "现在的设置下它不会下单：即时跟单没开（发 /instant on）；没有按净持仓比例跟的账号（发 /ratio 5% 这样设置）。可以先打开，条件满足后自动生效。",
+            "卖出仍然等成交上链才跟",
+            "等这笔成交真的上链时不会再买一次",
+            "同时会打开“提前看”",
+            "它可能最后没有上链，那时我们已经买了而对方并没有买，已买的不会自动卖出",
+            "跟单对象也可以故意让这类交易失败来诱导跟单",
+            "当天有 2 笔这样没上链的就自动关掉这个开关并提醒你",
+            "它没成交的话，真正上链的那笔只能之后补",
+            "这个功能没有在真实平台上试过",
+        ] {
+            assert!(preview.contains(part), "{part}: {preview}");
+        }
+        assert!(!preview.contains("实盘提醒"), "{preview}");
+        assert_eq!(keys, ["确认修改风控 #5", "取消"]);
+        assert_eq!(
+            state(&c)?,
+            (false, false),
+            "nothing is saved before the button"
+        );
+        dm(&bot, &mut c, 6, 7, "确认修改风控 #5")?.unwrap();
+        assert_eq!(state(&c)?, (true, true));
+        let (panel, _) = dm(&bot, &mut c, 7, 7, "/switches")?.unwrap();
+        assert!(
+            panel.contains("8. 提前看（/ahead）：🟢 已开启（记录照常；下不下单看第 9 项）")
+                && !panel.contains("已开启（只记录，不下单）")
+                && panel.contains("9. 提前下单（/aheadbuy）：🟢 已开启（对方的买入没上链就下单）"),
+            "{panel}"
+        );
+        let (settings, _) = dm(&bot, &mut c, 8, 7, "/settings")?.unwrap();
+        assert!(
+            settings.contains("提前下单开（买入没上链就跟）") && !settings.contains("提前看开"),
+            "{settings}"
+        );
+        for (id, ask, said) in [
+            (9, "/aheadbuy on", "提前下单已经开着"),
+            (10, "/ahead on", "提前看已经开着"),
+        ] {
+            let (same, keys) = dm(&bot, &mut c, id, 7, ask)?.unwrap();
+            assert!(same.contains(said), "{same}");
+            assert!(!keys.iter().any(|b| b.contains("确认修改")), "{keys:?}");
+        }
+        // Off, and the record stays.
+        let buy_off =
+            format!("{buy}开启（对方的买入还没上链就跟着下单） → 关闭（等成交上链再下单）");
+        let (off, keys) = dm(&bot, &mut c, 11, 7, "/aheadbuy off")?.unwrap();
+        assert!(
+            off.contains("关闭提前下单前的核对：")
+                && off.contains(&buy_off)
+                && off.contains("“提前看”的记录不受影响，要一起关掉请发 /ahead off")
+                && !off.contains(watch),
+            "{off}"
+        );
+        assert_eq!(keys, ["确认修改风控 #11", "取消"]);
+        dm(&bot, &mut c, 12, 7, "确认修改风控 #11")?.unwrap();
+        assert_eq!(state(&c)?, (true, false));
+        let (settings, _) = dm(&bot, &mut c, 13, 7, "/settings")?.unwrap();
+        assert!(settings.contains("提前看开（只记录）"), "{settings}");
+        // Alone it turns to the other way: on again, and the record is on already.
+        let (on, keys) = dm(&bot, &mut c, 14, 7, "/aheadbuy")?.unwrap();
+        assert!(on.contains(&buy_on) && !on.contains(watch), "{on}");
+        assert_eq!(keys, ["确认修改风控 #14", "取消"]);
+        dm(&bot, &mut c, 15, 7, "确认修改风控 #14")?.unwrap();
+        assert_eq!(state(&c)?, (true, true));
+        // The buying needs the record: turning the record off turns both off.
+        let (both, keys) = dm(&bot, &mut c, 16, 7, "/ahead off")?.unwrap();
+        assert!(
+            both.contains("关闭提前看和提前下单前的核对：")
+                && both.contains(&format!("{watch}开启（只记录，不下单） → 关闭"))
+                && both.contains(&buy_off),
+            "{both}"
+        );
+        assert_eq!(keys, ["确认修改风控 #16", "取消"]);
+        dm(&bot, &mut c, 17, 7, "确认修改风控 #16")?.unwrap();
+        assert_eq!(state(&c)?, (false, false));
+        // Where the settings let it buy, that is said. Real money is warned of once more.
+        let mut by_share = Risk::load(&c, &cfg)?;
+        by_share.sizing_mode = risk::SizingMode::TargetNetPosition;
+        by_share.ratio = "0.02".parse()?;
+        by_share.instant_follow = true;
+        db::put(&c, "risk", &by_share)?;
+        db::put(&c, "live", &true)?;
+        let (preview, keys) = dm(&bot, &mut c, 18, 7, "/aheadbuy on")?.unwrap();
+        assert!(
+            preview.contains("当时没有别的订单在等结果。现在的设置满足这些条件。")
+                && !preview.contains("现在的设置下它不会下单")
+                && preview.contains("⚠️ 实盘提醒"),
+            "{preview}"
+        );
+        assert_eq!(keys, ["确认修改风控 #18", "取消"]);
+        // Several accounts have to agree: then one account's buy is not bought with.
+        by_share.copy_mode = risk::CopyMode::Quorum;
+        db::put(&c, "risk", &by_share)?;
+        let (preview, _) = dm(&bot, &mut c, 19, 7, "/aheadbuy on")?.unwrap();
+        assert!(
+            preview.contains("现在的设置下它不会下单：现在要多个账号同向确认才跟。"),
+            "{preview}"
+        );
+        assert_eq!(state(&c)?, (false, false));
         Ok(())
     }
 

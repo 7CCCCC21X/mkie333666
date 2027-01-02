@@ -21,7 +21,9 @@ use ethnum::U256;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha3::{Digest, Keccak256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::LazyLock;
 
 /// The rows of `raw` that hold what was seen.
 pub const SOURCE: &str = "ahead";
@@ -29,6 +31,18 @@ pub const SOURCE: &str = "ahead";
 pub const KEPT_DAYS: i64 = crate::db::PRUNE_RETENTION_MS / 86_400_000;
 const KNOWN: &str = "ahead:known";
 const TALLY: &str = "ahead:tally";
+/// The days' counts of what was done about the pushed buys: see [`Buys`].
+const BUYS: &str = "ahead:buys";
+/// The transactions that an order was made for and that the ledger holds no fill of yet,
+/// with when the order was made.
+const WAITING: &str = "ahead:waiting";
+/// How long the ledger's record of the chain may take to show whether such a transaction
+/// settled, before that is told as not found out.
+pub const UNSURE_MS: i64 = 600_000;
+/// What the alert for an order whose transaction no block held goes by.
+pub const UNSETTLED: &str = "提前下单未兑现";
+/// With this many such orders in a day no more are made: `Risk::ahead_buys` is turned off.
+pub const UNSETTLED_MOST: u64 = 2;
 /// What the nodes are doing, for the page.
 pub const STATE: &str = "ahead:state";
 /// How long a transaction that was pushed may stay out of the blocks before it is
@@ -78,6 +92,133 @@ pub struct Leg {
     pub taker: bool,
     pub qty: Amount,
     pub cash: Amount,
+    /// The order's twelve words under the name of their kind. An exchange gives the
+    /// order its name from this: see [`order_name`].
+    pub order: [u8; 32],
+}
+
+/// What an exchange of the older kind calls an order, and itself, where it signs for one.
+/// `net::exchange::signing` signs our own orders under the same names.
+const ORDER: &str = "Order(uint256 salt,address maker,address signer,address taker,uint256 tokenId,uint256 makerAmount,uint256 takerAmount,uint256 expiration,uint256 nonce,uint256 feeRateBps,uint8 side,uint8 signatureType)";
+const DOMAIN: &str =
+    "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)";
+static ORDER_KIND: LazyLock<[u8; 32]> = LazyLock::new(|| Keccak256::digest(ORDER).into());
+/// All of an exchange's own name but its address.
+static DOMAIN_HEAD: LazyLock<[u8; 128]> = LazyLock::new(|| {
+    let mut head = [0u8; 128];
+    head[..32].copy_from_slice(&Keccak256::digest(DOMAIN));
+    head[32..64].copy_from_slice(&Keccak256::digest("predict.fun CTF Exchange"));
+    head[64..96].copy_from_slice(&Keccak256::digest("1"));
+    head[127] = 56;
+    head
+});
+
+/// The bytes that `text` spells in hex, without a prefix.
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    let digit = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    let pairs = text.as_bytes().chunks_exact(2);
+    (text.len().is_multiple_of(2)).then_some(())?;
+    pairs
+        .map(|p| Some(digit(p[0])? << 4 | digit(p[1])?))
+        .collect()
+}
+/// The name that the exchange at `exchange` gives the order with the words `order`: the
+/// hash that is signed for it, under which its fills are logged.
+pub fn order_name(order: &[u8; 32], exchange: &str) -> Option<String> {
+    let at = unhex(exchange.strip_prefix("0x")?).filter(|a| a.len() == 20)?;
+    let mut domain = Keccak256::new();
+    domain.update(*DOMAIN_HEAD);
+    domain.update([0u8; 12]);
+    domain.update(at);
+    let mut named = Keccak256::new();
+    named.update([0x19, 0x01]);
+    named.update(domain.finalize());
+    named.update(order);
+    Some(format!("0x{:x}", named.finalize()))
+}
+
+/// How a length is written in front of what it measures: see the Ethereum Yellow Paper,
+/// appendix B.
+#[cfg(feature = "exchange")]
+fn rlp_length(length: usize, short: u8) -> Vec<u8> {
+    if length < 56 {
+        return vec![short + length as u8];
+    }
+    let bytes = length.to_be_bytes();
+    let bytes = &bytes[bytes.iter().take_while(|b| **b == 0).count()..];
+    [&[short + 55 + bytes.len() as u8], bytes].concat()
+}
+#[cfg(feature = "exchange")]
+fn rlp_text(bytes: &[u8]) -> Vec<u8> {
+    match bytes {
+        [one] if *one < 0x80 => vec![*one],
+        _ => [&rlp_length(bytes.len(), 0x80), bytes].concat(),
+    }
+}
+/// Who signed the transaction that a node pushed, and only if the hash it goes by is
+/// the hash of what was signed. A node says who sent a transaction. An order is not
+/// made on its word: the sender is worked out here from the signature.
+///
+/// Only the kind of transaction that the venue sends is read (EIP-1559, with nothing
+/// listed as accessed).
+#[cfg(feature = "exchange")]
+pub fn signer(tx: &Value) -> Option<String> {
+    use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
+    let field = |key: &str| tx[key].as_str()?.strip_prefix("0x");
+    (field("type")? == "2" && tx["accessList"].as_array()?.is_empty()).then_some(())?;
+    // A number is written with no zero in front, and zero as nothing.
+    let number = |key: &str| {
+        let digits = field(key)?.trim_start_matches('0');
+        let odd = if digits.len().is_multiple_of(2) {
+            ""
+        } else {
+            "0"
+        };
+        unhex(&format!("{odd}{digits}")).filter(|n| n.len() <= 32)
+    };
+    (number("chainId")? == [56]).then_some(())?;
+    let mut body = vec![];
+    for key in [
+        "chainId",
+        "nonce",
+        "maxPriorityFeePerGas",
+        "maxFeePerGas",
+        "gas",
+    ] {
+        body.extend(rlp_text(&number(key)?));
+    }
+    body.extend(rlp_text(&unhex(field("to")?).filter(|to| to.len() == 20)?));
+    body.extend(rlp_text(&number("value")?));
+    body.extend(rlp_text(&unhex(field("input")?)?));
+    // The empty list of what is accessed.
+    body.push(0xc0);
+    let whole = |body: &[u8]| [&[2u8][..], &rlp_length(body.len(), 0xc0), body].concat();
+    let signed_for = Keccak256::digest(whole(&body));
+    let (parity, r, s) = (number("yParity")?, number("r")?, number("s")?);
+    for part in [&parity, &r, &s] {
+        body.extend(rlp_text(part));
+    }
+    let hash = format!("0x{:x}", Keccak256::digest(whole(&body)));
+    tx["hash"]
+        .as_str()?
+        .eq_ignore_ascii_case(&hash)
+        .then_some(())?;
+    let mut both = [0u8; 64];
+    both[32 - r.len()..32].copy_from_slice(&r);
+    both[64 - s.len()..].copy_from_slice(&s);
+    let parity = match parity[..] {
+        [] => 0,
+        [1] => 1,
+        _ => return None,
+    };
+    let key = VerifyingKey::recover_from_prehash(
+        &signed_for,
+        &Signature::from_slice(&both).ok()?,
+        RecoveryId::from_byte(parity)?,
+    );
+    let point = key.ok()?.to_sec1_point(false);
+    let account = Keccak256::digest(&point.as_bytes()[1..]);
+    Some(format!("0x{}", hex::encode(&account[12..])))
 }
 
 /// A 32-byte word of a call's arguments, by its number.
@@ -106,6 +247,7 @@ struct Order {
     give: Amount,
     want: Amount,
     side: Side,
+    name: [u8; 32],
 }
 /// The order whose twelve fixed words start at word `at`. Its signature, the one part of
 /// varying length, lies right behind them.
@@ -125,12 +267,17 @@ fn order(args: &str, at: usize) -> Option<Order> {
     // The kind of signature, and where it starts.
     small(word(args, at + 11)?).filter(|kind| *kind < 8)?;
     small(word(args, at + 12)?).filter(|start| *start == 13 * 32)?;
+    let words = unhex(args.get(at.checked_mul(64)?..(at + 12).checked_mul(64)?)?)?;
+    let mut name = Keccak256::new();
+    name.update(*ORDER_KIND);
+    name.update(words);
     (token != U256::ZERO && give > ZERO && want > ZERO).then(|| Order {
         who,
         token: token.to_string(),
         give,
         want,
         side,
+        name: name.finalize().into(),
     })
 }
 /// A price above one, or nothing on one side, is not a fill.
@@ -142,6 +289,7 @@ fn leg(o: Order, taker: bool, qty: Amount, cash: Amount) -> Option<Leg> {
         taker,
         qty,
         cash,
+        order: o.name,
     })
 }
 /// The fills that a settlement call would make, or `None` if `input` is not laid out as
@@ -408,6 +556,38 @@ impl Tally {
     }
 }
 
+/// A day's count of what was done about the pushed buys of followed accounts while
+/// `Risk::ahead_buys` was on.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Buys {
+    /// Orders that were made.
+    pub made: u64,
+    /// Buys that no order was made for, by the reason.
+    pub left: BTreeMap<String, u64>,
+    /// Orders whose transaction no block held.
+    pub unsettled: u64,
+}
+impl Buys {
+    pub fn is_empty(&self) -> bool {
+        self.made == 0 && self.left.is_empty() && self.unsettled == 0
+    }
+    /// One more buy: an order was made for it, or none was, for `why`.
+    pub fn note(&mut self, why: Option<&str>) {
+        match why {
+            None => self.made += 1,
+            Some(why) => *self.left.entry(why.to_owned()).or_default() += 1,
+        }
+    }
+    fn add(&mut self, more: &Self) {
+        self.made += more.made;
+        self.unsettled += more.unsettled;
+        for (why, times) in &more.left {
+            *self.left.entry(why.clone()).or_default() += times;
+        }
+    }
+}
+
 /// One side of one transaction, ready to be written up.
 #[derive(Clone, Debug)]
 pub struct Draft {
@@ -425,16 +605,23 @@ pub struct Done {
     pub tally: Tally,
     /// Only when it has changed.
     pub known: Option<Known>,
+    /// What was done about the pushed buys. The watch does not know: whoever had the
+    /// orders made puts it in.
+    pub buys: Buys,
 }
 impl Done {
     pub fn is_empty(&self) -> bool {
-        self.drafts.is_empty() && self.tally == Tally::default() && self.known.is_none()
+        self.drafts.is_empty()
+            && self.tally == Tally::default()
+            && self.known.is_none()
+            && self.buys.is_empty()
     }
     /// Takes `later` in, which a sweep after this one found.
     pub fn add(&mut self, later: Self) {
         self.drafts.extend(later.drafts);
         self.tally.add(&later.tally);
         self.known = later.known.or(self.known.take());
+        self.buys.add(&later.buys);
     }
 }
 
@@ -489,19 +676,22 @@ impl Watch {
     }
     /// A call that a node pushed at `at`, with its fills of tracked accounts. One that
     /// was pushed before, by this node or another, is not looked at again.
-    pub fn pushed(&mut self, heard: &Heard, placed: Vec<Placed>, at: i64, node: usize) {
+    ///
+    /// Says whether it is one to act on: nothing of it was here before, neither a push nor
+    /// a log, and both its sender and its route had been borne out.
+    pub fn pushed(&mut self, heard: &Heard, placed: Vec<Placed>, at: i64, node: usize) -> bool {
         let route = heard.route();
         if (placed.is_empty() && !self.knows(&route)) || self.recent.contains_key(&heard.tx) {
-            return;
+            return false;
         }
         if !self.open.contains_key(&heard.tx) && self.open.len() >= OPEN {
             self.tally.dropped += 1;
-            return;
+            return false;
         }
         let known = self.trusts(&heard.from, &route);
         let open = self.open.entry(heard.tx.clone()).or_default();
         if open.call.is_some() {
-            return;
+            return false;
         }
         self.tally.pushed += 1;
         for p in placed {
@@ -520,7 +710,9 @@ impl Watch {
         // Its logs were here first: the transaction has settled.
         if let Some(logged) = open.logged {
             self.settled(&heard.tx, logged);
+            return false;
         }
+        known
     }
     /// A fill log of the exchanges under the hash `tx` came at `at`: with `fill` if it is
     /// one of a tracked account in a tracked market.
@@ -828,7 +1020,146 @@ pub fn store(c: &Connection, cfg: &Config, done: &Done, t: i64) -> Result<()> {
     if let Some(known) = &done.known {
         db::put(c, KNOWN, known)?;
     }
+    if !done.buys.is_empty() {
+        count(c, &done.buys, t)?;
+    }
     Ok(())
+}
+/// Adds `more` to the count of the day of `t`.
+fn count(c: &Connection, more: &Buys, t: i64) -> Result<Buys> {
+    let mut days = db::get::<BTreeMap<i64, Buys>>(c, BUYS)?.unwrap_or_default();
+    let today = beijing_day(t);
+    let day = days.entry(today).or_default();
+    day.add(more);
+    let day = day.clone();
+    days.retain(|day, _| *day > today - DAYS);
+    db::put(c, BUYS, &days)?;
+    Ok(day)
+}
+
+/// An order was made at `t` for a buy that the pushed transaction `tx` holds. Whether a
+/// block came to hold the transaction is looked up later: see [`unsettled`].
+pub fn ordered(c: &Connection, tx: &str, t: i64) -> Result<()> {
+    let mut waiting = db::get::<BTreeMap<String, i64>>(c, WAITING)?.unwrap_or_default();
+    waiting.entry(tx.to_owned()).or_insert(t);
+    db::put(c, WAITING, &waiting)
+}
+/// When the newest order was made whose transaction is not known to have settled. Zero if
+/// none waits.
+pub fn last_ordered(c: &Connection) -> Result<i64> {
+    let waiting = db::get::<BTreeMap<String, i64>>(c, WAITING)?.unwrap_or_default();
+    Ok(waiting.into_values().max().unwrap_or(0))
+}
+/// Tells of the orders that were made for `tx`, which did not settle: as far as the
+/// ledger's record of the chain goes if `read`, and else as what could not be found out.
+/// Returns how many it told of.
+fn tell(c: &Connection, tx: &str, read: bool, t: i64) -> Result<u64> {
+    let head = format!("{}{tx}", crate::engine::AHEAD_ID);
+    let mut q = c.prepare_cached(
+        "SELECT id,intent FROM decisions WHERE id>?1||':' AND id<?1||';' AND intent IS NOT NULL",
+    )?;
+    let rows = q.query_map([&head], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    let mut told = 0;
+    for row in rows.collect::<rusqlite::Result<Vec<_>>>()? {
+        let (id, hash) = row;
+        let Some(order) = crate::orders::Intent::by_hash(c, &hash)? else {
+            continue;
+        };
+        let name = crate::monitor::display_name(c, &order.leader)?;
+        let got = match order.filled.qty > ZERO {
+            true => format!(
+                "已成交 {} 份，花了 {} U",
+                crate::units::short(order.filled.qty),
+                crate::units::short(order.filled.cash)
+            ),
+            false => "没有成交".to_owned(),
+        };
+        let what = match read {
+            true => format!(
+                "但那笔交易之后 {} 秒内没有上链，对方这笔买入没有发生",
+                LOST_MS / 1000
+            ),
+            false => format!(
+                "那笔交易有没有上链一直查不出来：机器人自己的链上记录 {} 分钟都没有读到那里",
+                UNSURE_MS / 60_000
+            ),
+        };
+        let body = format!(
+            "按 {name} 一笔还没上链的买入提前下了单，{what}。\n\
+             市场 {} · 买{}，我们的订单 {}…：{got}\n\
+             已买到的不会自动卖出，之后按这一场的正常规则处理。",
+            order.market,
+            order.dir.cn(),
+            hash.get(..10).unwrap_or(&hash),
+        );
+        if db::emit(c, &format!("unsettled:{id}"), UNSETTLED, t, &body)? {
+            told += 1;
+        }
+    }
+    Ok(told)
+}
+/// Looks up, by the ledger's own record of the chain, whether the transactions that orders
+/// were made for have settled. Tells of each that has not, and with [`UNSETTLED_MOST`]
+/// such orders in a day turns `Risk::ahead_buys` off. Says whether some are still to be
+/// looked up.
+///
+/// A transaction has settled once the ledger holds a fill of it. It has not once the
+/// confirmed record has read every block of the [`LOST_MS`] after the order and holds
+/// none. While that record is behind, nothing can be said of it; after [`UNSURE_MS`] of
+/// that it is told as not found out, and counted all the same.
+///
+/// An order stands for itself once it is made: nothing is sold for this. Whoever is
+/// followed could have such a transaction fail on purpose, at the cost of its fee, to
+/// have the bot buy what they sell. So it must not go on.
+pub fn unsettled(c: &Connection, cfg: &Config, t: i64) -> Result<bool> {
+    let waiting = db::get::<BTreeMap<String, i64>>(c, WAITING)?.unwrap_or_default();
+    if waiting.is_empty() {
+        return Ok(false);
+    }
+    let (before, mut left) = (waiting.len(), BTreeMap::new());
+    let mut days = BTreeMap::<i64, u64>::new();
+    for (tx, made) in waiting {
+        // A fill of a followed account is kept under one of these two, whether it came
+        // as it happened or with the confirmed record, and whether or not its market
+        // was one the bot knew.
+        let landed: bool = c
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM raw WHERE source IN ('chain','unmapped')
+                 AND id>?1||':' AND id<?1||';')",
+            )?
+            .query_row([format!("{FILL_ID}{tx}")], |r| r.get(0))?;
+        if landed {
+            continue;
+        }
+        // A block's time is in whole seconds and our clock is not the chain's, so the
+        // block that held it may be dated a little before the order.
+        let read = crate::net::chain::recorded(c, made - MARGIN_MS, made + LOST_MS)?;
+        if !read && t - made < LOST_MS + UNSURE_MS {
+            left.insert(tx, made);
+            continue;
+        }
+        *days.entry(made).or_default() += tell(c, &tx, read, t)?;
+    }
+    if left.len() != before {
+        db::put(c, WAITING, &left)?;
+    }
+    for (made, told) in days.into_iter().filter(|(_, told)| *told > 0) {
+        let more = Buys {
+            unsettled: told,
+            ..Buys::default()
+        };
+        let day = count(c, &more, made)?;
+        if day.unsettled >= UNSETTLED_MOST {
+            let why = format!(
+                "已有 {} 笔提前下的单，依据的交易没有上链，机器人已自动关闭提前下单",
+                day.unsettled
+            );
+            risk::stop_ahead_buys(c, cfg, &why, t)?;
+        }
+    }
+    Ok(!left.is_empty())
 }
 
 /// What one node is doing, in plain words, and how many transactions it has pushed since
@@ -1007,9 +1338,55 @@ fn around(c: &Connection, day: i64, t: i64) -> Result<(Tally, Option<State>, Kno
     let state = db::get::<State>(c, STATE)?.filter(|s| t - s.at <= STATE_MS);
     Ok((tally, state, Known::load(c)?))
 }
+/// What was done about the pushed buys on `day`.
+pub fn buys(c: &Connection, day: i64) -> Result<Buys> {
+    let days = db::get::<BTreeMap<i64, Buys>>(c, BUYS)?;
+    Ok(days
+        .and_then(|mut days| days.remove(&day))
+        .unwrap_or_default())
+}
 
 /// How many accounts the page lists.
 const SHOWN: usize = 8;
+/// How many reasons for making no order it lists.
+const REASONS: usize = 6;
+
+/// The lines on the orders made for pushed buys, and on the pushed buys that none was
+/// made for. Nothing while this is off and the day has none of either.
+fn bought(day: &Buys, on: bool) -> String {
+    if !on && day.is_empty() {
+        return String::new();
+    }
+    let mut text = match on {
+        true => "【提前下单】开。发 /aheadbuy off 关掉\n".to_owned(),
+        false => "【提前下单】关。发 /aheadbuy on 打开\n".to_owned(),
+    };
+    let left: u64 = day.left.values().sum();
+    text += &format!(
+        "推送里跟单对象的买入：下了单 {} 笔，没下单 {left} 笔",
+        day.made
+    );
+    if left > 0 {
+        let mut why = day.left.iter().collect::<Vec<_>>();
+        why.sort_by_key(|(why, n)| (std::cmp::Reverse(**n), *why));
+        let shown = why.iter().take(REASONS);
+        let listed = shown.map(|(why, n)| format!("{why} {n} 笔"));
+        text += &format!("（{}", listed.collect::<Vec<_>>().join("、"));
+        if why.len() > REASONS {
+            let rest: u64 = why.iter().skip(REASONS).map(|(_, n)| **n).sum();
+            text += &format!("、其他原因 {rest} 笔");
+        }
+        text += "）";
+    }
+    text += "\n";
+    if day.unsettled > 0 {
+        text += &format!(
+            "下了单、但依据的交易没有上链（或一直查不出来）：{} 笔。一天满 {UNSETTLED_MOST} 笔自动关闭提前下单\n",
+            day.unsettled
+        );
+    }
+    text
+}
 
 /// The page of `/ahead`: what the watch saw on the day that `arg` names. `copied` are the
 /// accounts that are followed now.
@@ -1024,8 +1401,13 @@ pub fn page(
         return Ok("看不懂这个日期。用法：/ahead、/ahead 昨天 或 /ahead 2027-01-02".into());
     };
     let all = sights(c, day)?;
+    let buying = Risk::buys_ahead(c)?;
     let mut text = format!("提前看 · {title}\n");
-    text += "只记录，不下单。平台把成交发上链之前，节点有时会先把那笔交易推过来。\
+    text += match buying {
+        false => "只记录，不下单。",
+        true => "提前下单开着：推送里有跟单对象的买入时，不等它上链就下单。",
+    };
+    text += "平台把成交发上链之前，节点有时会先把那笔交易推过来。\
         这里记的是：跟单对象的成交有多少能提前看到、早多久、两个时刻的盘口差多少。\n\n";
     let (tally, state, known) = around(c, day, t)?;
     text += &match (on, &state) {
@@ -1056,6 +1438,7 @@ pub fn page(
         }
         text += &format!("；已认出平台的发送地址 {} 个\n", known.senders.len());
     }
+    text += &bought(&buys(c, day)?, buying);
     if all.is_empty() {
         text += "\n这一天没有记到跟单对象的成交。";
         if on {

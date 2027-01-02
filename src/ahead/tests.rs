@@ -122,12 +122,19 @@ fn leg(who: &str, token: u64, side: Side, taker: bool, qty: &str, cash: &str) ->
         taker,
         qty: a(qty),
         cash: a(cash),
+        order: [0; 32],
     }
+}
+
+/// `all` without the names of the orders: see `an_order_goes_by_the_name_its_exchange_gives_it`.
+fn unnamed(mut all: Vec<Leg>) -> Vec<Leg> {
+    all.iter_mut().for_each(|leg| leg.order = [0; 32]);
+    all
 }
 
 #[test]
 fn a_settlement_call_is_read_fill_by_fill() {
-    let legs = legs(&alice_buys()).unwrap();
+    let legs = unnamed(legs(&alice_buys()).unwrap());
     assert_eq!(
         legs,
         [
@@ -139,7 +146,7 @@ fn a_settlement_call_is_read_fill_by_fill() {
     );
     // The venue's calls end in a tag that fills no word. It changes nothing.
     let tagged = format!("{}{}", alice_buys(), "7b".repeat(31));
-    assert_eq!(super::legs(&tagged).unwrap(), legs);
+    assert_eq!(unnamed(super::legs(&tagged).unwrap()), legs);
     // A sale that takes one bid.
     let sale = call(
         &sells(ALICE, 7, "40", "16"),
@@ -148,7 +155,7 @@ fn a_settlement_call_is_read_fill_by_fill() {
         &[(buys(BOB, 7, "45", "100"), "18")],
     );
     assert_eq!(
-        super::legs(&sale).unwrap(),
+        unnamed(super::legs(&sale).unwrap()),
         [
             leg(ALICE, 7, Side::Sell, true, "40", "18"),
             leg(BOB, 7, Side::Buy, false, "40", "18"),
@@ -1050,6 +1057,9 @@ fn a_push_that_came_after_its_blocks_own_time_is_said_so() -> Result<()> {
 fn the_count_of_the_venues_settlements_is_kept_by_day_for_some_days() -> Result<()> {
     let c = db::memory()?;
     let cfg = Config::load("config.json")?;
+    let mut buys = Buys::default();
+    buys.note(None);
+    buys.note(Some("盘口过期"));
     let one = Done {
         tally: Tally {
             pushed: 3,
@@ -1057,6 +1067,7 @@ fn the_count_of_the_venues_settlements_is_kept_by_day_for_some_days() -> Result<
             lost: 1,
             ..Tally::default()
         },
+        buys: buys.clone(),
         ..Done::default()
     };
     for day in 0..DAYS + 2 {
@@ -1068,6 +1079,17 @@ fn the_count_of_the_venues_settlements_is_kept_by_day_for_some_days() -> Result<
     let kept = days.keys().copied().collect::<Vec<_>>();
     assert_eq!(kept, (last - DAYS + 1..=last).collect::<Vec<_>>());
     assert!(days.values().all(|day| day.pushed == 6 && day.lost == 2));
+    // What was done about the pushed buys is counted by day and kept as long.
+    let done = db::get::<BTreeMap<i64, Buys>>(&c, BUYS)?.unwrap();
+    assert_eq!(done.keys().copied().collect::<Vec<_>>(), kept);
+    let twice = Buys {
+        made: 2,
+        left: BTreeMap::from([("盘口过期".to_owned(), 2)]),
+        unsettled: 0,
+    };
+    assert!(done.values().all(|day| *day == twice), "{done:?}");
+    assert_eq!(super::buys(&c, last)?, twice);
+    assert_eq!(super::buys(&c, last - DAYS)?, Buys::default());
     // Nothing to write leaves the ledger alone.
     assert!(Done::default().is_empty() && !one.is_empty());
     store(&c, &cfg, &Done::default(), T)?;
@@ -1098,4 +1120,450 @@ fn records_go_with_the_ledgers_tidying_after_the_days_that_are_named() -> Result
     db::prune(&mut c, T + day + kept_ms + 60_000)?;
     assert_eq!(left(&c)?, 0);
     Ok(())
+}
+
+/// `bytes` in hex.
+fn spelled(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The fills of an order are logged under the name that its exchange signs for it. An
+/// order that was made ahead of a buy is told from a second one by that name, so it has
+/// to be the exchange's to the last bit.
+///
+/// What is expected here was worked out apart from this program, with another
+/// implementation of the hash. `docs/validation.md` says how the names were compared
+/// with those in the venue's own logs.
+#[test]
+fn an_order_goes_by_the_name_its_exchange_gives_it() {
+    const HERE: &str = "0x00000000000000000000000000000000000e8c4a";
+    const THERE: &str = "0x00000000000000000000000000000000000e8c4b";
+    let input = alice_buys();
+    let all = legs(&input).unwrap();
+    let (hers, his) = (all[0].order, all[1].order);
+    assert_eq!(
+        spelled(&hers),
+        "697a24325b168a9775aaab0cd050084a1201651441eda20ada591035bfd4ad2c"
+    );
+    assert_eq!(
+        spelled(&his),
+        "88b8cff4ca41241a76e22004c9a888131448ae1a8ddcd7e30e6b8a1f11ada5dc"
+    );
+    let named = |order: &[u8; 32], exchange: &str| order_name(order, exchange).unwrap();
+    assert_eq!(
+        named(&hers, HERE),
+        "0xbdb44003eeb38fe988e684754dbb71820eae5c3b5103e6749f788f93c6ed4c6b"
+    );
+    assert_eq!(
+        named(&his, HERE),
+        "0xd4c4a127c83473081d65b763147e60131a44466d165c02a57cd3a13e05f5e781"
+    );
+    // The same orders at another exchange are other orders.
+    assert_eq!(
+        named(&hers, THERE),
+        "0x1bd8752e2fdbea082de989bb9a44d54538515b776b3333e5e95d9ce8b69b6704"
+    );
+    assert_eq!(
+        named(&his, THERE),
+        "0xa637c260239972aa1353c179a24d6308f35384d202663aa728e99987779466b0"
+    );
+    // However the exchange's address is spelled.
+    let loud = HERE.to_uppercase().replace("0X", "0x");
+    assert_eq!(named(&hers, &loud), named(&hers, HERE));
+    // What is no address names nothing.
+    let long = format!("{HERE}00");
+    let odd = HERE.replace('e', "g");
+    for no_address in ["", "0x", &HERE[2..], &HERE[..41], &HERE[..40], &long, &odd] {
+        assert_eq!(order_name(&hers, no_address), None, "{no_address:?}");
+    }
+
+    // Each of an order's twelve words is part of its name. The taker's order starts at
+    // word 5 of the call's arguments.
+    let name = |input: &str| order(&input[10..], 5).map(|o| o.name);
+    assert_eq!(name(&input), Some(hers));
+    let bob = &BOB[2..];
+    let wei = |text: &str| format!("{:x}", a(text).0);
+    let other: [(usize, String); 12] = [
+        (5, "4e".into()),
+        (6, bob.into()),
+        (7, bob.into()),
+        (8, bob.into()),
+        (9, "8".into()),
+        (10, wei("53")),
+        (11, wei("101")),
+        (12, "1".into()),
+        (13, "1".into()),
+        (14, "1".into()),
+        (15, "1".into()),
+        (16, "1".into()),
+    ];
+    let mut names = BTreeSet::from([hers]);
+    for (n, word) in &other {
+        let changed = name(&with_word(&input, *n, word));
+        names.insert(changed.unwrap_or_else(|| panic!("word {n} is not read")));
+    }
+    assert_eq!(names.len(), 13);
+    // Its signature is not: how long it is and what it says changes nothing.
+    for (n, word) in [(18, "56"), (19, "11"), (20, "22"), (21, "33")] {
+        assert_eq!(name(&with_word(&input, n, word)), Some(hers), "word {n}");
+    }
+}
+
+/// Only a push of a sender that was seen to settle along a route that was seen to carry
+/// settlements is one to act on, and only the first time it is heard of.
+#[test]
+fn a_push_is_one_to_act_on_only_from_where_settlements_were_seen_to_come() -> Result<()> {
+    let c = db::memory()?;
+    let mut watch = Watch::default();
+    let route = format!("{VENUE}:0x{SELECTOR}");
+    let buy = || vec![alice("50", "26", &[("0.52", "40")])];
+    let push = |watch: &mut Watch, tx: &Value, at: i64, node: usize| {
+        watch.pushed(&heard(tx).unwrap(), buy(), at, node)
+    };
+    // Nobody is known at first: the call is watched, and no more.
+    assert!(!push(&mut watch, &heard_from(1, SENDER), T, 0));
+    watch.logged(&hash(1), Some(buy().remove(0)), T + 300, log(1, T + 300));
+    write(&c, &mut watch, T + 300 + SETTLE_MS)?;
+    assert!(watch.trusts(SENDER, &route));
+
+    // The next call of that sender is one to act on. Once: another node repeats it.
+    let next = heard_from(2, SENDER);
+    assert!(push(&mut watch, &next, T + 5_000, 0));
+    assert!(!push(&mut watch, &next, T + 5_001, 1));
+    // A call laid out alike, to the same contract, by a sender nobody saw settle.
+    assert!(!push(&mut watch, &heard_from(3, COPYCAT), T + 5_002, 0));
+    // The sender that is known, calling another contract.
+    let mut elsewhere = heard_from(4, SENDER);
+    elsewhere["to"] = json!(OTHER);
+    assert!(!push(&mut watch, &elsewhere, T + 5_003, 0));
+    // A call whose log was here first has settled: there is nothing to be ahead of.
+    watch.logged(
+        &hash(5),
+        Some(buy().remove(0)),
+        T + 6_000,
+        log(1, T + 6_000),
+    );
+    assert!(!push(&mut watch, &heard_from(5, SENDER), T + 6_001, 0));
+    // Nor is there once it was done with: pushed, logged and written up.
+    watch.logged(
+        &hash(2),
+        Some(buy().remove(0)),
+        T + 5_300,
+        log(2, T + 5_300),
+    );
+    write(&c, &mut watch, T + 6_000 + LATE_MS)?;
+    assert!(!push(&mut watch, &next, T + 6_000 + LATE_MS + 1, 0));
+    // A call that names no tracked account is as much the venue's. Whether anything in
+    // a call is to be bought is for whoever asks to find out.
+    let none = |watch: &mut Watch, tx: u64, at: i64| {
+        watch.pushed(&heard(&heard_from(tx, SENDER)).unwrap(), vec![], at, 0)
+    };
+    assert!(none(&mut watch, 6, T + 30_000));
+    Ok(())
+}
+
+/// The transactions that orders were made for are kept by the time of the first order,
+/// and the newest of those times is what a start asks for.
+#[test]
+fn what_an_order_was_made_for_is_kept_by_when_it_was_first_made() -> Result<()> {
+    let c = db::memory()?;
+    assert_eq!(last_ordered(&c)?, 0);
+    ordered(&c, &hash(1), T)?;
+    ordered(&c, &hash(2), T + 500)?;
+    // Another account's buy in the same transaction: the first order's time stays.
+    ordered(&c, &hash(2), T + 900)?;
+    assert_eq!(last_ordered(&c)?, T + 500);
+    let kept = db::get::<BTreeMap<String, i64>>(&c, WAITING)?.unwrap();
+    assert_eq!(kept, [(hash(1), T), (hash(2), T + 500)].into());
+    Ok(())
+}
+
+/// A byte string the way RLP writes it, form by form, and not by the code that is tested.
+#[cfg(feature = "exchange")]
+fn text(bytes: &[u8]) -> Vec<u8> {
+    let mut out = match bytes.len() {
+        1 if bytes[0] < 0x80 => vec![],
+        n @ 0..=55 => vec![0x80 + n as u8],
+        n @ 56..=255 => vec![0xb8, n as u8],
+        n => vec![0xb9, (n >> 8) as u8, n as u8],
+    };
+    out.extend(bytes);
+    out
+}
+/// A list of what is written already.
+#[cfg(feature = "exchange")]
+fn list(items: &[Vec<u8>]) -> Vec<u8> {
+    let body = items.concat();
+    let mut out = match body.len() {
+        n @ 0..=55 => vec![0xc0 + n as u8],
+        n @ 56..=255 => vec![0xf8, n as u8],
+        n => vec![0xf9, (n >> 8) as u8, n as u8],
+    };
+    out.extend(body);
+    out
+}
+/// A number in as few bytes as it takes, and zero in none.
+#[cfg(feature = "exchange")]
+fn least(bytes: &[u8]) -> Vec<u8> {
+    bytes[bytes.iter().take_while(|b| **b == 0).count()..].to_vec()
+}
+/// The account that signs with `key`.
+#[cfg(feature = "exchange")]
+pub(crate) fn account_of(key: &k256::ecdsa::SigningKey) -> String {
+    let point = key.verifying_key().to_sec1_point(false);
+    let hashed = Keccak256::digest(&point.as_bytes()[1..]);
+    format!("0x{}", hex::encode(&hashed[12..]))
+}
+/// A transaction of the kind the venue sends, signed with `key` for the chain `chain`, as
+/// a node pushes it. `from` is what the node says of it.
+#[cfg(feature = "exchange")]
+pub(crate) fn signed(
+    key: &k256::ecdsa::SigningKey,
+    chain: u64,
+    nonce: u64,
+    input: &str,
+    from: &str,
+) -> Value {
+    let number = |n: u64| least(&n.to_be_bytes());
+    let quantity = |bytes: &[u8]| match hex::encode(bytes).trim_start_matches('0') {
+        "" => "0x0".to_owned(),
+        digits => format!("0x{digits}"),
+    };
+    let (tip, most, gas) = (1_000_000u64, 50_000_000u64, 800_000u64);
+    let mut items = vec![
+        text(&number(chain)),
+        text(&number(nonce)),
+        text(&number(tip)),
+        text(&number(most)),
+        text(&number(gas)),
+        text(&hex::decode(&VENUE[2..]).unwrap()),
+        text(&[]),
+        text(&hex::decode(&input[2..]).unwrap()),
+        list(&[]),
+    ];
+    let signed_for: [u8; 32] = Keccak256::digest([&[2u8][..], &list(&items)].concat()).into();
+    let (signature, parity) = key.sign_prehash_recoverable(&signed_for);
+    let both = signature.to_bytes();
+    let (r, s) = (least(&both[..32]), least(&both[32..]));
+    let parity = number(u64::from(parity.to_byte()));
+    items.extend([text(&parity), text(&r), text(&s)]);
+    let named = Keccak256::digest([&[2u8][..], &list(&items)].concat());
+    json!({
+        "type": "0x2", "chainId": quantity(&number(chain)), "nonce": quantity(&number(nonce)),
+        "maxPriorityFeePerGas": quantity(&number(tip)), "maxFeePerGas": quantity(&number(most)),
+        "gas": quantity(&number(gas)), "to": VENUE, "value": "0x0", "input": input,
+        "accessList": [], "yParity": quantity(&parity), "r": quantity(&r), "s": quantity(&s),
+        "hash": format!("0x{}", hex::encode(named)), "from": from,
+    })
+}
+
+/// The hash that a transaction with the fields of `tx` goes by, whoever signed it.
+#[cfg(feature = "exchange")]
+fn named(tx: &Value) -> String {
+    let bytes = |key: &str| {
+        let digits = tx[key].as_str().unwrap()[2..].trim_start_matches('0');
+        hex::decode(format!("{}{digits}", ["", "0"][digits.len() % 2])).unwrap()
+    };
+    let whole = |key: &str| hex::decode(&tx[key].as_str().unwrap()[2..]).unwrap();
+    let mut items: Vec<Vec<u8>> = [
+        "chainId",
+        "nonce",
+        "maxPriorityFeePerGas",
+        "maxFeePerGas",
+        "gas",
+    ]
+    .iter()
+    .map(|key| text(&bytes(key)))
+    .collect();
+    items.extend([
+        text(&whole("to")),
+        text(&bytes("value")),
+        text(&whole("input")),
+        list(&[]),
+    ]);
+    items.extend(["yParity", "r", "s"].iter().map(|key| text(&bytes(key))));
+    format!(
+        "0x{}",
+        hex::encode(Keccak256::digest([&[2u8][..], &list(&items)].concat()))
+    )
+}
+
+#[cfg(feature = "exchange")]
+#[test]
+fn lengths_are_written_the_way_the_chain_writes_them() {
+    // The examples of the Ethereum wiki's page on RLP.
+    assert_eq!(rlp_text(b"dog"), [0x83, b'd', b'o', b'g']);
+    assert_eq!(rlp_text(b""), [0x80]);
+    assert_eq!(rlp_text(&[0x0f]), [0x0f]);
+    assert_eq!(rlp_text(&[0x04, 0x00]), [0x82, 0x04, 0x00]);
+    let lorem = b"Lorem ipsum dolor sit amet, consectetur adipisicing elit";
+    assert_eq!(lorem.len(), 56);
+    assert_eq!(rlp_text(lorem), [&[0xb8, 0x38][..], lorem].concat());
+    // A single byte stands for itself only below 0x80.
+    assert_eq!(rlp_text(&[0x7f]), [0x7f]);
+    assert_eq!(rlp_text(&[0x80]), [0x81, 0x80]);
+    assert_eq!(rlp_text(&[0x00]), [0x00]);
+    // Up to 55 bytes the length is in the first byte, and from 56 on in bytes of its own.
+    for n in [
+        2usize, 20, 32, 55, 56, 255, 256, 1_024, 1_988, 65_535, 65_536,
+    ] {
+        let bytes = vec![0xabu8; n];
+        let head = match n {
+            0..=55 => vec![0x80 + n as u8],
+            56..=255 => vec![0xb8, n as u8],
+            256..=65_535 => vec![0xb9, (n >> 8) as u8, n as u8],
+            _ => vec![0xba, (n >> 16) as u8, (n >> 8) as u8, n as u8],
+        };
+        assert_eq!(rlp_text(&bytes), [&head[..], &bytes].concat(), "{n} bytes");
+        // The encoder of these tests writes the same, as far as it goes.
+        if n <= 65_535 {
+            assert_eq!(text(&bytes), rlp_text(&bytes), "{n} bytes");
+        }
+    }
+    // The same for what a list holds.
+    assert_eq!(rlp_length(0, 0xc0), [0xc0]);
+    assert_eq!(rlp_length(8, 0xc0), [0xc8]);
+    assert_eq!(rlp_length(55, 0xc0), [0xf7]);
+    assert_eq!(rlp_length(56, 0xc0), [0xf8, 0x38]);
+    assert_eq!(rlp_length(1_024, 0xc0), [0xf9, 0x04, 0x00]);
+    assert_eq!(
+        rlp_length(2_100, 0xc0),
+        list(&[vec![0u8; 2_100]])[..3].to_vec()
+    );
+}
+
+#[cfg(feature = "exchange")]
+#[test]
+fn who_sent_a_transaction_is_worked_out_from_its_signature_and_not_taken_on_word() {
+    use k256::ecdsa::SigningKey;
+    // The account of the key that is the number one is known to everybody.
+    let mut one = [0u8; 32];
+    one[31] = 1;
+    let one = SigningKey::from_slice(&one).unwrap();
+    assert_eq!(
+        account_of(&one),
+        "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf"
+    );
+    let key = SigningKey::from_slice(&[7u8; 32]).unwrap();
+    let (sender, input) = (account_of(&key), alice_buys());
+    assert_ne!(sender, account_of(&one));
+    // The settlement call takes the longer form of a length: more than 255 bytes.
+    assert_eq!(input.len(), 2 + 2 * (4 + 62 * 32));
+
+    // Whoever the node says it is from: the signature says who sent it.
+    for (signs, from) in [(&key, COPYCAT), (&key, sender.as_str()), (&one, SENDER)] {
+        for nonce in [0, 1, 127, 128, 255, 256, 70_000] {
+            let tx = signed(signs, 56, nonce, &input, from);
+            assert_eq!(signer(&tx), Some(account_of(signs)), "nonce {nonce}");
+        }
+    }
+    let tx = signed(&key, 56, 9, &input, COPYCAT);
+    assert_eq!(signer(&tx), Some(sender.clone()));
+    // The hash it goes by is spelled either way.
+    let mut shouted = tx.clone();
+    shouted["hash"] = json!(format!(
+        "0x{}",
+        tx["hash"].as_str().unwrap()[2..].to_uppercase()
+    ));
+    assert_eq!(signer(&shouted), Some(sender.clone()));
+
+    // A signature whose halves begin with a zero byte is written shorter by the node.
+    let (mut short_r, mut short_s) = (false, false);
+    for nonce in 0..20_000 {
+        let tx = signed(&key, 56, nonce, &input, COPYCAT);
+        let (r, s) = (
+            tx["r"].as_str().unwrap().len(),
+            tx["s"].as_str().unwrap().len(),
+        );
+        if r < 65 || s < 65 {
+            assert_eq!(signer(&tx), Some(sender.clone()), "nonce {nonce}");
+            short_r |= r < 65;
+            short_s |= s < 65;
+        }
+        if short_r && short_s {
+            break;
+        }
+    }
+    assert!(short_r && short_s, "no such signature among 20,000");
+
+    // Another call under the hash of this one: the hash is not that of what was signed.
+    let other = with_word(&input, 10, &format!("{:064x}", a("90").0));
+    let mut swapped = tx.clone();
+    swapped["input"] = json!(other);
+    assert_eq!(signer(&swapped), None);
+    // With the hash worked out anew it is a transaction that somebody signed, and that
+    // is not the sender: the signature was made for the other call.
+    let anew = signed(&key, 56, 9, &other, COPYCAT);
+    swapped["hash"] = anew["hash"].clone();
+    assert_eq!(signer(&swapped), None, "the hash covers the signature too");
+    let mut forged = anew.clone();
+    for part in ["yParity", "r", "s"] {
+        forged[part] = tx[part].clone();
+    }
+    assert_eq!(signer(&forged), None);
+    assert_eq!(signer(&anew), Some(sender.clone()));
+    // The sender's signature of one call, put on another and named rightly: it is a
+    // transaction that some key signed, and that key is not the sender's.
+    assert_eq!(named(&tx), tx["hash"].as_str().unwrap());
+    forged["hash"] = json!(named(&forged));
+    let whose = signer(&forged);
+    assert_ne!(whose, Some(sender.clone()));
+    assert_ne!(whose, None, "a signature always has a signer");
+
+    // Any field that is changed, left out or not of the kind that is read.
+    let changed = |key: &str, to: Value| {
+        let mut tx = tx.clone();
+        tx[key] = to;
+        signer(&tx)
+    };
+    assert_eq!(changed("nonce", json!("0xa")), None);
+    assert_eq!(changed("gas", json!("0xc3501")), None);
+    assert_eq!(changed("maxFeePerGas", json!("0x2faf081")), None);
+    assert_eq!(changed("maxPriorityFeePerGas", json!("0xf4241")), None);
+    assert_eq!(changed("value", json!("0x1")), None);
+    assert_eq!(changed("to", json!(SENDER)), None);
+    assert_eq!(changed("to", json!(&VENUE[..40])), None);
+    assert_eq!(changed("chainId", json!("0x1")), None);
+    assert_eq!(changed("yParity", json!("0x2")), None);
+    assert_eq!(changed("r", json!("0x1")), None);
+    assert_eq!(changed("s", json!("0x1")), None);
+    assert_eq!(changed("input", json!("0x")), None);
+    assert_eq!(changed("input", json!(input[2..])), None);
+    for key in [
+        "type",
+        "chainId",
+        "nonce",
+        "maxPriorityFeePerGas",
+        "maxFeePerGas",
+        "gas",
+        "to",
+        "value",
+        "input",
+        "accessList",
+        "yParity",
+        "r",
+        "s",
+        "hash",
+    ] {
+        assert_eq!(changed(key, Value::Null), None, "{key} left out");
+    }
+    // The other half of the signature's two answers is another account, and the hash
+    // says it was not this transaction.
+    let flipped = match tx["yParity"].as_str().unwrap() {
+        "0x0" => "0x1",
+        _ => "0x0",
+    };
+    assert_eq!(changed("yParity", json!(flipped)), None);
+
+    // Only what is read is believed. Each of these is signed and named rightly for what
+    // it says, but for a kind of transaction, a list of what it accesses or a chain that
+    // is not looked at: were the check left out, it would be read as the venue's kind.
+    assert_eq!(changed("type", json!("0x0")), None);
+    assert_eq!(changed("type", json!("0x4")), None);
+    let listed = json!([{"address": VENUE, "storageKeys": []}]);
+    assert_eq!(changed("accessList", listed), None);
+    let elsewhere = signed(&key, 1, 9, &input, COPYCAT);
+    assert_eq!(signer(&elsewhere), None);
+    assert_eq!(signer(&json!({})), None);
+    assert_eq!(signer(&json!("0x2")), None);
 }

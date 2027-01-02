@@ -1403,7 +1403,8 @@
     }
     if (L.ioc_buys) execParts.push('实盘买单可部分成交（IOC）');
     if (L.final_sooner) execParts.push('确认加快开（按链上最终确认）');
-    if (L.ahead_watch) execParts.push('提前看开（只记录）');
+    if (L.ahead_buys) execParts.push('提前下单开（买入没上链就跟）');
+    else if (L.ahead_watch) execParts.push('提前看开（只记录）');
     let preRoundText;
     if (L.allow_pre_round === false) {
       preRoundText = '禁止盘前开仓（仅正式开盘后买入，不影响跟卖）';
@@ -1805,6 +1806,8 @@
     if (editBase && editBase.finalSooner) out.finalSooner = true;
     // Nor one for recording what the nodes push ahead of the chain: /ahead sets that.
     if (editBase && editBase.aheadWatch) out.aheadWatch = true;
+    // Nor one for buying with a buy that is pushed ahead of the chain: /aheadbuy sets that.
+    if (editBase && editBase.aheadBuys) out.aheadBuys = true;
     const readPctZeroOpt = (id, label, key) => {
       const inp = $(id);
       const p = parseOptPctInput(inp.value, label, 0, 100);
@@ -2960,7 +2963,8 @@
       { label: '胜方', cell: (x) => (x.winner ? DIR[x.winner] || x.winner : '—') },
       { label: '对方均价', num: true, cell: (x) => x.leader_price },
       { label: '我们均价', num: true, cell: (x) => x.price || '—' },
-      { label: '出块到下单', num: true, cell: (x) => (x.delay_ms === null || x.delay_ms === undefined ? '—' : ms(x.delay_ms) + ' 毫秒') },
+      // A round opened by an order made before the buy was in a block has no such time.
+      { label: '出块到下单', num: true, cell: (x) => (x.delay_ms === null || x.delay_ms === undefined ? (x.ahead ? '上链前下单' : '—') : ms(x.delay_ms) + ' 毫秒') },
       { label: '买入花费', num: true, cell: (x) => usd(x.cost) },
       { label: '卖出所得', num: true, cell: (x) => (x.sells ? usd(x.proceeds) : '—') },
       { label: '结算可兑付', num: true, cell: (x) => (x.winner && x.payout !== null ? usd(x.payout) : '—') },
@@ -3014,10 +3018,10 @@
     数据源状态: 'neutral', 复核队列已满: 'warning', 未买上: 'warning', 未卖出: 'warning', 钱包风控冷却: 'warning',
     反向持仓提醒: 'warning', 链上记录: 'warning',
     退出队列已满: 'serious', 异常手续费告警: 'warning', 持仓比例偏离提醒: 'warning',
-    监控覆盖异常: 'warning', 持续查询失败: 'warning', 数据恢复: 'good',
+    监控覆盖异常: 'warning', 持续查询失败: 'warning', 数据恢复: 'good', 提前下单未兑现: 'warning',
   };
   const ALERT_GROUPS = {
-    risk: new Set(['紧急停止', '暂停新开仓', '自动恢复开仓', '开仓仍在暂停', '市场已冻结', '链上记录', '数据源状态', '复核队列已满', '本地恢复', '机器人状态', '机器人启动', '每日巡检', '钱包风控冷却', '反向持仓提醒', '退出队列已满', '异常手续费告警', '持仓比例偏离提醒', '监控覆盖异常', '持续查询失败', '数据恢复']),
+    risk: new Set(['紧急停止', '暂停新开仓', '自动恢复开仓', '开仓仍在暂停', '市场已冻结', '提前下单未兑现', '链上记录', '数据源状态', '复核队列已满', '本地恢复', '机器人状态', '机器人启动', '每日巡检', '钱包风控冷却', '反向持仓提醒', '退出队列已满', '异常手续费告警', '持仓比例偏离提醒', '监控覆盖异常', '持续查询失败', '数据恢复']),
     missed: new Set(['未买上', '未卖出']),
     trade: new Set(['实盘意图', '模拟跟单', '本人订单核对', '本期复盘', '首笔观察', '跳过', '手动接管已有持仓']),
     follow: new Set(['跟单名单已修改', '观察账号已添加', '屏蔽名单已修改', '自动跟单已开启', '自动跟单已关闭', '新关联账号', '余额超线', '风控已修改', '关联路径待复核', '资金钱包动向', '资金钱包已修改', 'Poly 名单已修改', 'Poly 地址待核对', '单钱包跟单比例已修改', '观察账号已删除', '观察账号已恢复', '自动唤醒']),

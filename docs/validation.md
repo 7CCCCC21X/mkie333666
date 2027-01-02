@@ -3150,3 +3150,89 @@ Poly 还有一个免登录的实时推送（`ws-live-data`），第一版用的�
 - 没有在服务器上运行，没有真实下单。实盘这一段只在本机的假交易所上测过。
 - `POLY_WSS`、`POLY_RPC` 没有用付费节点试过，只核对了地址格式和不填时的默认。
 - 省下的时间要看对方怎么下单：只有一笔成交的注和以前一样快。
+
+# 2027-01-02 Telegram 卡片：私信里点按钮完成日常设置
+
+基于开发分支 `9d360d8`。分两步提交：先把 `src/telegram.rs` 拆成 `src/telegram/` 下的模块，行为不变；再加卡片。
+
+## 改了什么
+
+- **收发**。`getUpdates` 多订阅 `callback_query`。点按钮先应答，再原地改那条消息，都由轮询这一侧直接发出，不进提醒队列。普通指令的回复入队后马上叫醒发送循环，不再等它 250 毫秒后自己来看。Telegram 回 400 `message is not modified` 当作成功。
+- **卡片会话**。草稿存在账本 `kv` 的 `tg_card:<8 位编号>`，按钮里只有 `c:<编号>:<动作>`。一张卡片认定聊天、人和消息三项，任何一项不对都拒绝。最后一次操作后 5 分钟过期，过期 1 小时的会话自动删掉。提醒下面的按钮自带地址，不依赖会话，隔多久点都能打开。
+- **保存**。点按钮只改草稿。确认按钮带着那一版卡片的序号，只有那一版画出来的确认才算数。保存在一个事务里完成，用的是原有的检查和审计；有一样存不了，就全部撤销。打开期间名单或风控在别处改过，先拦下，把草稿接到最新的情况上，请人再核对一次。
+- **卡片**：单个账号（平台、动作、比例、固定金额、下单方式、全部 20 项单钱包风控、备注、屏蔽、删除）；批量；恢复已删除账号；手动接管；总控台三页（执行开关、资金与上限、抢跑与监控分层）一起确认。
+- **页面**：`/manage`、`/deleted` 是新的；`/list`、`/poly`、`/wratios`、`/wallet`、`/tracking`、`/positions`、`/gaps`、`/monitor`、`/risk` 带翻页和按钮。
+- **提醒下面的按钮**：只在私信里有，只打开卡片或页面。
+- **`/poly 地址 备注 5%`** 行内比例生效，文字指令和卡片都支持。
+- **改备注**是新的后台功能，控制台原来也没有。备注另存一份（`account_notes`），因为名单文件里的账号每次启动都会按文件重新命名；删除再恢复也还在。
+
+## 和指令写法不同的地方
+
+- 指令里的 `Risk::save_checked` 不存在，用的是 `/ratio`、`/chase` 等指令一直在用的 `risk::change_from_telegram`，同样有版本检查和审计。自动跟单用 `follow::set_auto_by`，这样审计里记得下是谁改的。
+- 5 分钟从最后一次操作算起，不是从打开算起。
+- 比例按钮排成两行，动作是三或四个并排的按钮，手机上一行放不下。
+- 资金页多一个“更多参数”，把控制台有、指令没点名的全局参数也放进来，其中有“允许手动接管”，不打开它就不能接管。
+- 键盘上的“跟单名单”换成了“钱包管理”，是同一页；发“跟单名单”四个字仍然有效。
+- 私信里 `/switches`、`/settings` 打开卡片，不再弹出原来的开关键盘；那些按钮的文字仍然有效。群里照旧是文字。
+- 在卡片上改的东西，卡片所在的聊天只看回执，不再重复收一条“已修改”提醒。其他聊天照常收到。
+
+## 量了什么
+
+发布版，本机，账本里有 1.2 万条判断记录、600 张订单、2 万个键：
+
+| 动作 | 中位 | 最慢 |
+| --- | ---: | ---: |
+| 在卡片上点一下 | 0.3 毫秒 | 0.5 毫秒 |
+| 打开一张账号卡片 | 3.2 毫秒 | 4.8 毫秒 |
+| 点“确认保存” | 3.7 毫秒 | 5.2 毫秒 |
+| 名单翻页 | 2.5 毫秒 | 2.9 毫秒 |
+| 单钱包详情 | 11.5 毫秒 | 12.8 毫秒 |
+| 50 个地址各带比例，一次保存 | 23 毫秒（只跑一次） | |
+
+点按钮时先在只读快照上算好，只有写入那一步占用账本。上面的保存时间就是成交最多要等的时间。
+
+从接口把一次点击交给机器人，到应答和改好的卡片发回去：中位 13.6 毫秒，最慢 18.6 毫秒（本机假接口，账本在磁盘上，60 次一轮，4 轮）。其中大部分是两次写盘。
+
+## 每一项的测试和改坏结果
+
+| 项 | 新增的测试 | 撤掉哪一处，测试都失败 |
+| --- | --- | --- |
+| 粘贴、指令、按钮打开卡片 | `a_pasted_account_opens_a_card_that_knows_its_site_note_and_ratio`、`the_buttons_and_commands_that_ask_for_addresses_lead_to_the_card`、`the_words_for_a_poly_account_save_the_ratio_after_it` | 不认主页链接；不读行末比例；Poly 的比例记到 Predict 名下；带别的话的消息也弹卡片 |
+| 单个账号：草稿、保存、回执 | `a_card_goes_from_draft_to_receipt_in_one_save`、`a_followed_account_is_changed_watched_or_dropped_on_its_card`、`an_account_on_polymarket_has_the_same_card`、`only_it_takes_everybody_else_off_the_list` | 单独设置没写进去；没有审计；换平台丢掉备注；已在名单里的还能换平台；没有改动也能确认 |
+| 自定义数值 | `a_value_that_cannot_be_read_is_asked_for_again_and_the_draft_stays`、`a_limit_looser_than_the_one_for_everybody_is_marked_at_once` | 填错不再问；回复框开着时指令被当成数值；比全局松的没标出来或写成“单独” |
+| 全部设置都在卡片上 | `the_card_has_every_setting_of_a_wallet`、`the_control_card_has_every_setting_for_everybody` | 按钮写到另一项；关不掉；设了比例还留着固定金额；关了提前看还留着提前下单 |
+| 批量 | `several_accounts_are_saved_together_or_not_at_all`、`a_batch_on_polymarket_keeps_to_the_room_of_its_list`、`a_list_too_long_for_one_message_is_never_confirmed` | 只存名单不存比例；只观察也设比例；超过名单上限；超长也能确认 |
+| 存到一半出错 | `a_save_that_breaks_half_way_leaves_nothing_behind` | 出错后一直重试 |
+| 屏蔽、删除、恢复、改备注 | `an_account_is_muted_heard_again_deleted_and_brought_back`、`a_note_given_by_hand_lasts_and_is_saved_to_the_list_it_was_written_for` | 屏蔽中还能选跟单；删除不带风控版本；备注没留住，或盖掉别人刚写的 |
+| 名单、详情 | `lists_turn_their_pages_and_lead_to_the_card_of_an_account`、`the_page_of_one_account_leads_to_its_card_and_can_wake_it` | 翻页停在第一页；排序反了；返回不到原来那一页 |
+| 手动接管 | `what_waits_for_a_new_round_is_taken_over_only_as_it_was_shown` | 不带预览也能接管；换了方式还用旧预览；没打开开关也能确认 |
+| 总控台 | `the_control_card_saves_all_three_pages_at_once`、`a_draft_of_the_settings_can_be_taken_back_and_never_breaks_a_rule` | 三部分里任何一部分没存；风险没写出来；没配节点也能打开提前看；重置只清一半 |
+| 别处同时改过 | `a_change_made_elsewhere_is_never_saved_over`、`a_draft_goes_on_top_of_what_somebody_else_has_saved` | 名单、风控、自动跟单、监控分层，任何一样不核对 |
+| 提醒下面的按钮 | `alerts_carry_buttons_only_where_they_lead_somewhere`、`a_button_under_an_old_alert_opens_a_card_and_saves_nothing_itself`、`a_receipt_takes_the_place_of_the_alerts_in_its_own_chat` | 群里也有按钮；成交提醒也有按钮；Poly 账号能屏蔽；同一改动又提醒一遍 |
+| 谁能点、什么时候有效 | `in_a_group_everything_can_be_read_and_nothing_changed`、`a_stranger_gets_nothing_and_another_user_no_card_of_somebody_else`、`a_card_runs_out_after_five_minutes_without_a_tap`、`a_confirmation_counts_once_and_only_for_the_picture_it_is_on`、`no_button_and_no_code_makes_a_stopped_bot_go_on`、`old_cards_are_found_and_swept` | 不核对聊天、人、消息三项中的任何一项；过期还能存；同一次点击算两次；旧画面上的确认也算；用完的会话不删 |
+| 收发 | `a_card_is_worked_on_in_place_while_the_bot_polls`、`a_tap_that_turns_a_page_is_answered_once`、`a_call_that_does_not_get_through_is_tried_again_and_then_told`、`an_alert_goes_out_with_its_buttons_in_a_private_chat_only`、`a_prompt_that_a_button_opened_is_known_when_it_is_replied_to`、`a_reply_wakes_the_sender` | 没订阅按钮；`not modified` 当成出错；限流不等就重试；一条都没送到也不说；新卡片没记住消息编号 |
+
+## 已执行的检查
+
+| 检查 | 结果 |
+| --- | --- |
+| `verify.sh` 的全部步骤 | 全部通过：格式、两种构建的 Clippy 零警告、默认构建 827 项测试、含 exchange 的构建 993 项测试、发布构建、回放、Telegram 预览。`node --check` 通过 |
+| 故意改坏 134 处 | 133 处被测试发现。剩下 1 处是“同一次点击重复送达时不再保存”：撤掉它结果也不变，因为卡片存过以后本来就拒绝再存，留着当第二道保护。第一轮 132 处漏掉 19 处：1 处就是这处；1 处有两道保护，要一起撤才看得出；17 处补了或加严了测试，补的时候又发现下面第 3、4 条。什么都不改坏时，同一份程序的相关测试全部通过 |
+| 新增 39 项测试：卡片 38 项，名单 1 项 | 见上表。原有测试只改了期望值：键盘上的按钮、指令的顺序、订阅的内容，和几句提示的说法（原来只提控制台，现在也提 `/switches`、`/tracking`、`/settings`）；没有删掉或放宽任何一项 |
+| 卡片测试在满负荷的机器上跑 24 遍 | 全部通过 |
+| 一项旧测试偶尔失败 | 两种构建的测试同时跑时，`the_scan_goes_on_once_what_was_held_is_handed_on` 失败过 1 次。原因是机器太忙，隔 300 毫秒发出的两笔买入被同时读到，程序按规则合并成一单，测试没有料到。人为让两笔紧挨着到，每次都能重现。它和另一项同样写法的测试改为不合并买入，断言一条没动；撤掉它们要防的逻辑，失败的还是原来那几项 |
+| 按钮编码 | 测试里每一个按钮都检查长度：卡片的不超过 32 字节，其余不超过 64 字节；每条消息不超过 4096 个 UTF-16 单位，每次点击恰好应答一次 |
+| 每个设置都在卡片上 | 两项测试逐个列出 `Risk`、`WalletRule`、`TierConfig` 的全部字段，核对每个按钮只改它写的那一项。以后新增字段而忘了放上卡片，编译或测试就会失败 |
+
+## 自己查出并修好的
+
+- 名单太长、没有画出确认按钮的批量卡片，用编造的确认码仍能保存。现在只认画出来的确认。
+- 账本出错时的重试没有区分“过一会儿会好”和“不会好”，后一种会让整个服务退出。现在前一种才重试，后一种只回一句“出错了，没有保存任何改动”。
+- 两个人同时改同一个账号的备注，后保存的会盖掉先保存的。现在会提示备注已在别处改过。
+- 账号已经在别处恢复，旧的恢复卡片会一直停在“请再核对一遍”。现在直接关掉并说明。
+
+## 未验证
+
+- 没有连接真实 Telegram，也没有在手机上看过。按钮的样子只按接口文档核对，收发用本机的假接口测过。
+- 从点下去到卡片变化，还要加上到 Telegram 的两次网络往返，服务器上的实际时间没有量。
+- 没有在服务器上运行，没有真实下单。

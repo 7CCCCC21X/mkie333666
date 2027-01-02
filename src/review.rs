@@ -2222,6 +2222,15 @@ fn find_wallets(g: &Graph, names: &Names, all: &[Round], query: &str) -> Vec<Str
     if !exact.is_empty() { exact } else { partial }
 }
 
+/// The accounts that a query names, by id, as the page of one wallet finds them.
+pub(crate) fn wallets_named(c: &Connection, w: &Watchlist, query: &str) -> Result<Vec<String>> {
+    if query.trim().is_empty() {
+        return Ok(vec![]);
+    }
+    let g = Graph::load(c, w)?;
+    Ok(find_wallets(&g, &Names::new(&g), &rounds(c, None)?, query))
+}
+
 /// Asks which of the accounts a query found was meant, with what to send for each.
 fn choices(g: &Graph, names: &Names, all: &[Round], found: &[String]) -> String {
     let taken = |a: &str| g.accounts.contains_key(a) || all.iter().any(|x| x.leader == a);
@@ -5424,4 +5433,4 @@ mod shares;
 pub use shares::{shares_page, shares_view};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

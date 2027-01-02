@@ -4259,7 +4259,7 @@ impl Engine {
                     Decision::skip_note(
                         "等待目标新轮开仓",
                         format!(
-                            "目标在开启跟踪前已有旧持仓（现持 {} 份），默认等待其清仓后从新轮开始，或在控制台确认手动接管",
+                            "目标在开启跟踪前已有旧持仓（现持 {} 份），默认等待其清仓后从新轮开始，或在 /tracking、控制台确认手动接管",
                             short(target_qty_now)
                         ),
                     )
@@ -4283,7 +4283,7 @@ impl Engine {
                     Decision::skip_note(
                         "等待目标新轮开仓",
                         format!(
-                            "目标此前已有旧持仓 {} 份（现持 {} 份），默认等待其清仓后从新轮开始，或在控制台确认手动接管",
+                            "目标此前已有旧持仓 {} 份（现持 {} 份），默认等待其清仓后从新轮开始，或在 /tracking、控制台确认手动接管",
                             short(target_qty_before),
                             short(target_qty_now)
                         ),

@@ -931,7 +931,7 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
         writeln!(s, "{line}")?;
     }
     if follow::auto(c)? {
-        s.push_str("新关联账号自动跟单：已打开，可在网页控制台“集群”页关闭\n");
+        s.push_str("新关联账号自动跟单：已打开，可在总控台（/switches）或网页控制台“集群”页关闭\n");
     }
     let mon = crate::tier::evaluate_all(c, cfg, w, t)?;
     let has_mon_rows = !crate::tier::WalletMonitor::load_all(c)?.is_empty();
@@ -1222,7 +1222,7 @@ pub(crate) fn explain(reason: &str, cfg: &Config) -> String {
         "历史补账" => "补账：不是实时收到的成交，只记账不跟单",
         "仓位未知" => "目标仓位或成交顺序对不上，市场已冻结待核对",
         "等待目标新轮开仓" => {
-            "没跟：目标此前已有旧持仓，默认等待其清仓后从新轮开始（可在控制台确认手动接管）"
+            "没跟：目标此前已有旧持仓，默认等待其清仓后从新轮开始（可在 /tracking 或控制台确认手动接管）"
         }
         "已达目标净持仓比例" => {
             "没跟：我方策略净持仓已达到或超过目标比例（不会自动反向卖出）"
@@ -1774,7 +1774,7 @@ pub fn risk_page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<
     )?;
     match TotalLoss::load(c, &risk)? {
         Some(t) => writeln!(s, "{}", t.line(&risk))?,
-        None => writeln!(s, "累计亏损上限：未设置（在网页控制台设置）")?,
+        None => writeln!(s, "累计亏损上限：未设置（发 /settings 或在网页控制台设置）")?,
     }
     if risk.max_balance_pct > ZERO {
         writeln!(
@@ -2851,7 +2851,7 @@ mod tests {
         assert!(!check.contains("累计亏损"), "{check}");
         assert!(!balance.contains("累计亏损"), "{balance}");
         assert!(
-            risks.contains("\n累计亏损上限：未设置（在网页控制台设置）\n"),
+            risks.contains("\n累计亏损上限：未设置（发 /settings 或在网页控制台设置）\n"),
             "{risks}"
         );
         db::write(&mut c, |c| {
@@ -3185,7 +3185,7 @@ mod tests {
         let signals = format!("跟随 {} 个钱包；", w.signals().len());
         assert!(report.contains(&signals), "{report}");
         // Automatic following is named only while it is on.
-        let auto = "新关联账号自动跟单：已打开，可在网页控制台“集群”页关闭";
+        let auto = "新关联账号自动跟单：已打开，可在总控台（/switches）或网页控制台“集群”页关闭";
         assert!(!report.contains("自动跟单"), "{report}");
         db::put(&c, "follow_auto", &true)?;
         let on = text(&c, &cfg, &w, T)?;

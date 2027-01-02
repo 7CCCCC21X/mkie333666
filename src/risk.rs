@@ -89,6 +89,8 @@ const MOST_ADD_INTERVAL_MS: u32 = 300_000;
 pub const FINAL_DEPTH: u64 = 2;
 /// The alert kind of every change.
 pub const CHANGED: &str = "风控已修改";
+/// That of a change of nothing but the ratio of one wallet.
+pub const RATIO_CHANGED: &str = "单钱包跟单比例已修改";
 
 fn is_zero_u32(v: &u32) -> bool {
     *v == 0
@@ -3655,7 +3657,7 @@ pub fn set_wallet_ratio_checked(
             "unknown_orders": preview["unknown_orders_count"],
         }),
     )?;
-    db::emit(c, &alert_id(c), "单钱包跟单比例已修改", time, &msg)?;
+    db::emit(c, &alert_id(c), RATIO_CHANGED, time, &msg)?;
     Ok((msg, preview))
 }
 

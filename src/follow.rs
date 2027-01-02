@@ -39,6 +39,9 @@ pub const MUTED: &str = "muted_accounts";
 /// monitored/followed and are not silently resurrected on restart or auto-discovery unless
 /// explicitly restored or re-imported.
 pub const DELETED: &str = "deleted_accounts";
+/// The notes that people gave accounts in the place of the names these came with, by address.
+/// The watchlist puts its own names back whenever it is read, so these go on top of them.
+const NOTES: &str = "account_notes";
 /// The configured list at the last start.
 const CONFIGURED: &str = "follow_config";
 /// Whether new associated accounts are followed once confirmed.
@@ -147,6 +150,65 @@ pub fn is_deleted(c: &Connection, a: &str) -> Result<bool> {
     Ok(deleted(c)?.contains_key(a))
 }
 /// Cached Predict existence checks (`predict_exists:{wallet}` -> `true`/`false`).
+pub(crate) fn notes(c: &Connection) -> Result<BTreeMap<String, String>> {
+    Ok(db::get(c, NOTES)?.unwrap_or_default())
+}
+/// Gives a watched account another note, by which lists, pages and alerts call it from then
+/// on. Takes the revision of the list like every other change of it.
+#[allow(clippy::too_many_arguments)]
+pub fn rename_checked(
+    c: &Connection,
+    cfg: &Config,
+    w: &Watchlist,
+    who: &str,
+    note: &str,
+    by: By,
+    time: i64,
+    expected_revision: &str,
+) -> Result<String> {
+    if !editable(c)? {
+        bail!(Refused(OLD.into()));
+    }
+    let mut g = Graph::load(c, w)?;
+    if expected_revision != fingerprint(&list(c, cfg, w)?, &muted(c)?, &g) {
+        bail!(Refused(
+            "跟单名单刚才已在其他窗口或设备修改，请刷新核对后再改备注".into()
+        ));
+    }
+    let a = address(who.trim())?;
+    let new = clip(note.trim(), NAME);
+    let Some(account) = g.accounts.get_mut(&a) else {
+        bail!(Refused(format!("不在观察账号列表中：{a}")));
+    };
+    let old = clip(&account.name, NAME);
+    if new.is_empty() || new == old {
+        bail!(Refused(
+            if new.is_empty() {
+                "备注不能是空的"
+            } else {
+                "没有改动"
+            }
+            .into()
+        ));
+    }
+    account.name = new.clone();
+    let mut all = notes(c)?;
+    all.insert(a.clone(), new.clone());
+    db::put(c, NOTES, &all)?;
+    // Alerts call the account by what is saved with the graph.
+    g.save(c)?;
+    let mut audit = json!({"by": "web", "address": a, "from": old, "to": new});
+    if let By::Telegram(user) = by {
+        audit["by"] = json!("telegram");
+        audit["user"] = json!(user);
+    }
+    db::audit(c, "rename", audit)?;
+    let old = if old.is_empty() { "没有" } else { &old };
+    let line = format!("改备注：{old} → {new}");
+    let text = format!("{}\n{line}\n{a}", by.text());
+    db::emit(c, &alert_id(c), CHANGED, time, &text)?;
+    Ok(line)
+}
 pub(crate) fn predict_statuses(c: &Connection) -> Result<BTreeMap<String, bool>> {
     let mut out = BTreeMap::new();
     let mut q = c.prepare_cached(
@@ -204,11 +266,11 @@ pub fn set_auto_by(c: &Connection, on: bool, by: By, emptied: bool, time: i64) -
             ""
         };
         format!(
-            "{from}：新关联账号自动跟单已打开\n机器人核实的新关联账号会自动加入跟单{money}。每加入一个都会提醒，可在控制台“集群”页取消"
+            "{from}：新关联账号自动跟单已打开\n机器人核实的新关联账号会自动加入跟单{money}。每加入一个都会提醒，可在 /manage 或控制台“集群”页取消"
         )
     } else if emptied {
         format!(
-            "{from}：新关联账号自动跟单已关闭\n清空跟单名单或只留一个账号时一并关闭，新发现的账号只观察。要重新打开，在网页控制台“集群”页操作"
+            "{from}：新关联账号自动跟单已关闭\n清空跟单名单或只留一个账号时一并关闭，新发现的账号只观察。要重新打开，用总控台（/switches）或网页控制台“集群”页"
         )
     } else {
         format!("{from}：新关联账号自动跟单已关闭\n新发现的账号只观察。已经自动加入的账号继续跟单")
@@ -282,7 +344,7 @@ pub fn discovered(
                 Err(e) => return Err(e),
             }
             trial = format!(
-                "。它只有 Gas 关联，先按单笔上限 {} U 试跟，可在控制台“集群”页的单钱包风控里改",
+                "。它只有 Gas 关联，先按单笔上限 {} U 试跟，可在 /manage 或控制台“集群”页的单钱包风控里改",
                 short(GAS_TRIAL)
             );
         }
@@ -296,7 +358,7 @@ pub fn discovered(
         json!({"by": "auto", "address": a, "from": before, "to": list, "by_gas": by_gas}),
     )?;
     Ok(Some(format!(
-        "已按控制台的设置自动加入跟单，现在跟单 {} 个账号{trial}。不想跟可在控制台“集群”页取消",
+        "已按控制台的设置自动加入跟单，现在跟单 {} 个账号{trial}。不想跟可在 /manage 或控制台“集群”页取消",
         list.len()
     )))
 }
@@ -666,7 +728,7 @@ fn plan(c: &Connection, cfg: &Config, w: &Watchlist, items: &[Item]) -> Result<P
         let refused = if !seen.insert(a.clone()) {
             Some("这个地址在列表里重复了")
         } else if item.follow && muted_set.contains(&a) {
-            Some("该地址已屏蔽，请先在控制台取消屏蔽后再加入跟单")
+            Some("该地址已屏蔽，请先取消屏蔽再加入跟单")
         } else if executor.as_ref() == Some(&a)
             || signer_owner.as_ref() == Some(&a)
             || cfg.own.contains(&a)
@@ -859,6 +921,20 @@ fn apply_change(
             db::put(c, DELETED, &del_map)?;
         }
     }
+    // An account that comes back with another name does not keep the note of its first time.
+    let mut named = notes(c)?;
+    let mut renamed = false;
+    for r in changed.iter().filter(|r| r.state != State::Account) {
+        if let Some(note) = named.get_mut(&r.address)
+            && *note != r.name
+        {
+            note.clone_from(&r.name);
+            renamed = true;
+        }
+    }
+    if renamed {
+        db::put(c, NOTES, &named)?;
+    }
     crate::risk::bump_risk_version(c)?;
     p.graph.save(c)?;
     let (mut begun, mut ended) = (vec![], vec![]);
@@ -1021,10 +1097,10 @@ pub fn set_muted_checked(
             ));
         }
         text.push_str(
-            "\n已屏蔽账号默认隐藏且不发余额/观察提醒；自动关联地址仍正常查询，随时可在控制台取消屏蔽",
+            "\n已屏蔽账号默认隐藏且不发余额/观察提醒；自动关联地址仍正常查询，随时可在 /manage 或控制台取消屏蔽",
         );
     } else {
-        text.push_str("\n取消屏蔽后默认恢复为“仅观察”，如需跟单请在控制台手动开启");
+        text.push_str("\n取消屏蔽后默认恢复为“仅观察”，如需跟单请在 /manage 或控制台手动开启");
     }
     db::emit(c, &alert_id(c), MUTED_ALERT, time, &text)?;
     Ok(lines)
@@ -1246,7 +1322,7 @@ pub fn delete_accounts_checked_with_rules(
             wiped_rules.len()
         ));
     }
-    text.push_str("\n历史订单、复盘与盈亏记录均保留不受影响；如需重新跟踪，可在控制台“已删除”列表一键恢复或重新导入地址");
+    text.push_str("\n历史订单、复盘与盈亏记录均保留不受影响；如需重新跟踪，可在 /deleted 或控制台“已删除”列表一键恢复，或重新导入地址");
     db::emit(c, &alert_id(c), DELETED_ALERT, time, &text)?;
     Ok(removed_lines)
 }
@@ -1300,11 +1376,12 @@ pub fn restore_deleted_checked(
             normalized.push(a);
         }
     }
+    let named = notes(c)?;
     let mut lines = Vec::with_capacity(normalized.len());
     for a in &normalized {
         let meta = del_map.remove(a).expect("checked above");
         g.deleted_names.remove(a);
-        let restored = w
+        let mut restored = w
             .accounts
             .iter()
             .find(|x| x.address == *a)
@@ -1319,6 +1396,9 @@ pub fn restore_deleted_checked(
                 },
                 paper_signal: false,
             });
+        if let Some(note) = named.get(a) {
+            restored.name.clone_from(note);
+        }
         let who = if restored.name.trim().is_empty() {
             a.clone()
         } else {
@@ -1345,7 +1425,7 @@ pub fn restore_deleted_checked(
     }
     db::audit(c, "restore_account", audit)?;
     let text = format!(
-        "{}，立即生效\n{}\n恢复后默认为“仅观察”，不会自动开启跟单；如需跟单请在控制台手动开启",
+        "{}，立即生效\n{}\n恢复后默认为“仅观察”，不会自动开启跟单；如需跟单请在 /manage 或控制台手动开启",
         by.text(),
         lines.join("\n")
     );
@@ -1911,7 +1991,7 @@ fn text_at(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<String
         .count();
     if muted_in_graph > 0 {
         s.push_str(&format!(
-            "已屏蔽：{muted_in_graph} 个地址（不影响自动关联查询，可在控制台“集群”页取消屏蔽）\n"
+            "已屏蔽：{muted_in_graph} 个地址（不影响自动关联查询，可在 /manage 或控制台“集群”页取消屏蔽）\n"
         ));
     }
     if !g.poly.is_empty() {

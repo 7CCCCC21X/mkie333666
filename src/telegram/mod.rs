@@ -1,5 +1,6 @@
 //! Telegram outbox, read-only and risk-reducing control commands, and changes of the follow
-//! list from a private chat, each saved only once confirmed.
+//! list, of single wallets and of the settings from a private chat, each saved only once
+//! confirmed. A live bot can be stopped here, and never made to go on.
 //! The Bot API puts credentials in the URL. Never propagate request errors or response bodies.
 use crate::{
     config::{Config, Watchlist},
@@ -20,13 +21,31 @@ use std::{
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
-use tokio::time::sleep;
+use tokio::{
+    sync::{Notify, mpsc},
+    time::sleep,
+};
 
+mod accounts;
+mod alerts;
+mod batch;
+mod callbacks;
+mod cards;
 mod commands;
+mod control;
+mod fields;
+mod manage;
 mod previews;
 mod text;
 mod views;
+use accounts::*;
+use batch::*;
+use callbacks::*;
+use cards::*;
 use commands::*;
+use control::*;
+use fields::*;
+use manage::*;
 use previews::*;
 use text::*;
 use views::*;
@@ -101,6 +120,9 @@ pub struct Bot {
     /// The settings a change of the follow list is checked against. Only the resident
     /// process has them.
     settings: Option<Arc<(Config, Watchlist)>>,
+    /// Told when a reply has been put in the queue, which then need not wait for the next
+    /// look at it.
+    wake: Arc<Notify>,
 }
 #[derive(Debug)]
 pub struct Delivery {
@@ -169,6 +191,8 @@ fn secret_file(path: &Path, key: &str) -> Result<String> {
     Ok(text)
 }
 
+/// How often the cards nobody uses any more are looked for. Opening one does it as well.
+const SWEEP_EVERY: Duration = Duration::from_secs(600);
 /// Commands already handled, kept to skip a repeat delivery after a restart.
 const SEEN_COMMANDS: usize = 1000;
 /// Shown with the other sources: false while another program takes this bot's commands.
@@ -272,6 +296,7 @@ impl Bot {
             name: OnceLock::new(),
             pages: None,
             settings: None,
+            wake: Arc::new(Notify::new()),
             retry_seconds: cfg.telegram_retry_seconds,
             max_attempts: cfg.telegram_max_attempts,
             client: Client::builder()
@@ -354,6 +379,15 @@ impl Bot {
             .as_u64()
             .and_then(|n| u16::try_from(n).ok())
             .unwrap_or(status);
+        // The message already shows what it was to show. That is no error.
+        if code == 400
+            && method.starts_with("editMessage")
+            && data["description"]
+                .as_str()
+                .is_some_and(|why| why.contains("message is not modified"))
+        {
+            return Ok(Value::Null);
+        }
         Err(
             if code == 429 || code == 408 || !(300..500).contains(&code) {
                 SendResult::Retry(
@@ -446,7 +480,7 @@ impl Bot {
                     Page::Review.title(),
                 ],
                 &[
-                    Page::List.title(),
+                    MANAGE_BUTTON,
                     Page::Rank.title(),
                     ADD_BUTTON,
                     CLEAR_BUTTON,
@@ -497,7 +531,9 @@ impl Bot {
             ));
         }
         let quiet_msg = quiet(&job.kind, &job.text);
-        let keyboard = self.keyboard(&job.id);
+        let keyboard = self
+            .keyboard(&job.id)
+            .or_else(|| self.alert_buttons(job).map(|screen| screen.keyboard()));
         let total = pages.len();
         let mut sent_ids = vec![];
         let mut next_cursor = start_page.min(total);
@@ -660,6 +696,13 @@ impl Bot {
         .context("Telegram 发送落库任务异常退出")??;
         Ok(true)
     }
+    /// Between two looks at an empty queue. A reply that somebody waits for ends it at once.
+    async fn idle(&self) {
+        tokio::select! {
+            () = sleep(Duration::from_millis(250)) => {}
+            () = self.wake.notified() => {}
+        }
+    }
     pub async fn run_sender(&self, path: &Path) -> Result<()> {
         let db = Arc::new(std::sync::Mutex::new(db::open(path)?));
         let mut retry = db::Retry::new("Telegram 发送队列");
@@ -667,70 +710,34 @@ impl Bot {
             let pause = match retry.step(self.deliver_offloaded(&db).await)? {
                 Some(true) if self.enabled() => 1100,
                 Some(true) => 5,
-                Some(false) => 250,
+                Some(false) => {
+                    self.idle().await;
+                    continue;
+                }
                 None => 1000,
             };
             sleep(Duration::from_millis(pause)).await
         }
     }
     pub fn handle(&self, db: &mut Connection, update: &Value) -> Result<bool> {
-        let m = &update["message"];
-        let (Some(chat), Some(message), Some(user), Some(text)) = (
-            m["chat"]["id"].as_i64(),
-            m["message_id"].as_i64(),
-            m["from"]["id"].as_i64(),
-            m["text"].as_str(),
-        ) else {
+        let Some(m) = self.heard(update) else {
             return Ok(false);
         };
-        if !self.poll
-            || !self.chats.contains(&chat)
-            || !self.users.contains(&user)
-            || m["from"]["is_bot"] == true
-            || m.get("sender_chat").is_some()
-            || m.get("forward_origin").is_some()
-        {
-            return Ok(false);
-        }
-        // A reply to this bot's prompt for addresses carries the change the prompt asked for.
-        // Match by recorded prompt message_id first (works for every page of a paginated prompt
-        // such as a long /unfollow list), then fall back to the prompt text.
         let me = self.name.get().map(String::as_str);
-        let to = &m["reply_to_message"];
-        let from_me = to["from"]["is_bot"] == true
-            && me.is_none_or(|me| {
-                to["from"]["username"]
-                    .as_str()
-                    .is_some_and(|name| name.eq_ignore_ascii_case(me))
-            });
-        let replied = if from_me {
-            let by_id = to["message_id"].as_i64().and_then(|reply_id| {
-                let key = format!("{}:prompts:{chat}", self.scope);
-                db::get::<Vec<(i64, String)>>(db, &key)
-                    .ok()
-                    .flatten()
-                    .and_then(|list| {
-                        list.into_iter().rev().find_map(|(id, tag)| {
-                            (id == reply_id)
-                                .then(|| Mode::ALL.into_iter().find(|m| m.ask_tag() == tag))
-                                .flatten()
-                        })
-                    })
-            });
-            by_id.or_else(|| {
-                to["text"]
-                    .as_str()
-                    .and_then(|t| Mode::ALL.into_iter().find(|mode| t.contains(mode.prompt())))
-            })
-        } else {
-            None
-        };
-        let Some(asked) = ask(text, me, replied) else {
+        // A reply to this bot's prompt for addresses carries the change the prompt asked for.
+        let Some(asked) = ask(m.text, me, self.replied(db, &m)) else {
             return Ok(false);
         };
-        // The follow list changes only in a private chat, which Telegram gives the id of the
-        // person in it. An address pasted in a group is talk, not a request.
-        let private = m["chat"]["type"] == "private" && chat == user;
+        let Heard {
+            chat,
+            message,
+            user,
+            text,
+            private,
+            ..
+        } = m;
+        // The follow list changes only in a private chat. An address pasted in a group is
+        // talk, not a request.
         if matches!(asked, Ask::Paste(_) | Ask::Reply(_)) && !private {
             return Ok(false);
         }
@@ -761,17 +768,10 @@ impl Bot {
             _ => None,
         };
         db::write(db, |c| {
-            // A repeat delivery is recognised by the message, whose id never repeats
-            // within a chat. Update ids may restart lower after a quiet week.
-            let seen_key = format!("{}:seen", self.scope);
-            let mut seen = db::get::<Vec<(i64, i64)>>(c, &seen_key)?.unwrap_or_default();
-            if seen.contains(&(chat, message)) {
+            // Update ids may restart lower after a quiet week, so the message counts.
+            if !self.first_time(c, chat, message)? {
                 return Ok(false);
             }
-            seen.push((chat, message));
-            let extra = seen.len().saturating_sub(SEEN_COMMANDS);
-            seen.drain(..extra);
-            db::put(c, &seen_key, &seen)?;
             let time = now();
             // A button that asks for a confirmation waits here, for this person in this
             // chat only. The next command or button they send ends the wait, so only
@@ -927,6 +927,10 @@ impl Bot {
                     }
                 }
                 Ask::Menu => MENU_TEXT.to_owned(),
+                // Pages with buttons, which the resident process answers itself.
+                Ask::Manage | Ask::Deleted => {
+                    "钱包管理只能在常驻进程里使用，请在运行机器人的服务器上操作。".to_owned()
+                }
                 Ask::Switches => {
                     if private && self.settings.is_some() {
                         key = format!("{key}:{SWITCHES_MENU_TAG}");
@@ -1219,17 +1223,10 @@ impl Bot {
                                     })
                                 })
                             } else if mode.polymarket() {
-                                let remove = mode.removes();
-                                crate::poly::change(c, cfg, &items, remove, by, time, &revision)
-                                    .map(|_| {
-                                        crate::poly::accounts(c).map(|list| {
-                                            let copied = list.values().filter(|x| x.follow).count();
-                                            format!(
-                                                "已保存。现在跟单 {copied} 个 Poly 账号，只观察 {} 个。",
-                                                list.len() - copied
-                                            )
-                                        })
-                                    })
+                                all_or_nothing(c, || {
+                                    poly_saved(c, cfg, &plan, mode.removes(), (user, time))
+                                })
+                                .map(Ok)
                             } else {
                                 // With the ratios written after the addresses, or neither.
                                 all_or_nothing(c, || {
@@ -1302,6 +1299,9 @@ impl Bot {
         // Apart from the polling loop, which must not wait for it.
         let menu = self.clone();
         tokio::spawn(async move { menu.publish_menu().await });
+        // What answers a tap or opens a card goes out at once, in order, and apart too.
+        let (outbox, inbox) = mpsc::unbounded_channel();
+        tokio::spawn(self.clone().run_calls(inbox, db.clone()));
         // An offset confirms every update below it, and Telegram then deletes them. Kept
         // between batches, it would also delete an update whose id restarted below it.
         // So it is sent once, to confirm the batch just handled, and then dropped.
@@ -1310,8 +1310,25 @@ impl Bot {
         let mut fail_streak: u32 = 0;
         let mut retry = db::Retry::new("Telegram 指令");
         let mut named: Option<Instant> = None;
+        let mut swept = Instant::now();
         let poll_why = "why:Telegram 指令";
         loop {
+            if swept.elapsed() >= SWEEP_EVERY {
+                swept = Instant::now();
+                let db = db.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    let mut c = db
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("Telegram 指令数据库连接锁异常"))?;
+                    match dusty(&c, now())? {
+                        true => db::write(&mut c, |c| sweep(c, now())),
+                        false => Ok(0),
+                    }
+                })
+                .await
+                .context("Telegram 卡片清理任务异常")?;
+                retry.step(res)?;
+            }
             if self.name.get().is_none()
                 && named.is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
             {
@@ -1322,7 +1339,7 @@ impl Bot {
                     let _ = self.name.set(name.to_owned());
                 }
             }
-            let mut ask = json!({"timeout":8,"allowed_updates":["message"]});
+            let mut ask = json!({"timeout":8,"allowed_updates":["message","callback_query"]});
             if let Some(offset) = confirm {
                 ask["offset"] = json!(offset);
             }
@@ -1351,19 +1368,31 @@ impl Bot {
                     }
                     let mut handled = true;
                     for update in &items {
+                        if let Some(call) = self.quick(update) {
+                            self.answer_now(call);
+                        }
                         let (bot, db, upd) = (self.clone(), db.clone(), update.clone());
                         let res = tokio::task::spawn_blocking(move || {
                             let mut c = db
                                 .lock()
                                 .map_err(|_| anyhow::anyhow!("Telegram 指令数据库连接锁异常"))?;
-                            bot.handle(&mut c, &upd)
+                            bot.react(&mut c, &upd)
                         })
                         .await
                         .context("Telegram 指令处理任务异常")?;
-                        if retry.step(res)?.is_none() {
+                        let Some(calls) = retry.step(res)? else {
                             handled = false;
                             break;
+                        };
+                        // A reply may be in the queue, and the alerts of a change.
+                        self.wake.notify_one();
+                        let (now, later): (Vec<Call>, Vec<Call>) =
+                            calls.into_iter().partition(Call::answers);
+                        for call in now {
+                            self.answer_now(call);
                         }
+                        // It fails only when the other end is gone, and the process with it.
+                        outbox.send(later).ok();
                     }
                     // Confirm a batch only once all of it was handled. Otherwise Telegram
                     // sends it again, and `handle` knows the commands it already ran.
@@ -1373,6 +1402,10 @@ impl Bot {
                             .filter_map(|u| u["update_id"].as_i64())
                             .max()
                             .map(|id| id.saturating_add(1));
+                        // Somebody is at it: the next tap may already be waiting.
+                        if !items.is_empty() {
+                            continue;
+                        }
                     } else {
                         sleep(Duration::from_secs(1)).await
                     }
@@ -1461,5 +1494,7 @@ impl Bot {
     }
 }
 
+#[cfg(test)]
+mod card_tests;
 #[cfg(test)]
 mod tests;

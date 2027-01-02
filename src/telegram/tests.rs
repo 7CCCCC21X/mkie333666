@@ -64,7 +64,7 @@ fn risk_and_deposit_alerts_preempt_split_fill_backlog() -> Result<()> {
     }
     Ok(())
 }
-fn test_bot() -> Result<Bot> {
+pub(super) fn test_bot() -> Result<Bot> {
     let mut bot = Bot::preview(&Config::load("config.json")?)?;
     bot.users = vec![7];
     bot.chats = vec![-17, 42];
@@ -92,7 +92,7 @@ async fn server(
 /// A request for a method whose queue has run out waits unanswered, so calls made
 /// side by side may arrive in any order. Any other method fails the test. Returns
 /// the answered requests, as (method, body) in arrival order, once all are answered.
-async fn api_server(
+pub(super) async fn api_server(
     responses: Vec<(&'static str, u16, Value)>,
 ) -> Result<(String, tokio::task::JoinHandle<Vec<(String, Value)>>)> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
@@ -109,46 +109,54 @@ async fn api_server(
         let mut unanswered = Vec::new();
         while queues.values().any(|queue| !queue.is_empty()) {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut data = vec![];
-            let (method, body) = loop {
-                let mut buf = [0; 2048];
-                let len = stream.read(&mut buf).await.unwrap();
-                assert!(len > 0);
-                data.extend_from_slice(&buf[..len]);
-                let Some(end) = data.windows(4).position(|x| x == b"\r\n\r\n") else {
-                    continue;
-                };
-                let headers = std::str::from_utf8(&data[..end])
-                    .unwrap()
-                    .to_ascii_lowercase();
-                let n: usize = headers
-                    .lines()
-                    .find_map(|h| h.strip_prefix("content-length: "))
-                    .unwrap()
-                    .parse()
-                    .unwrap();
-                if data.len() >= end + 4 + n {
-                    let method = headers
-                        .strip_prefix("post /local/")
-                        .and_then(|rest| rest.split_once(' '))
-                        .unwrap()
-                        .0
-                        .to_owned();
-                    break (method, serde_json::from_slice(&data[end + 4..]).unwrap());
-                }
-            };
+            let (method, body) = asked(&mut stream).await;
             let queue = queues.get_mut(&method).expect("unexpected Bot API method");
             let Some((code, answer)) = queue.pop_front() else {
                 unanswered.push(stream);
                 continue;
             };
             requests.push((method, body));
-            let answer = answer.to_string();
-            stream.write_all(format!("HTTP/1.1 {code} test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",answer.len()).as_bytes()).await.unwrap();
+            answered(&mut stream, code, &answer).await;
         }
         requests
     });
     Ok((url, task))
+}
+/// One request to the stand-in: the method, in lower case, and its body.
+pub(super) async fn asked(stream: &mut tokio::net::TcpStream) -> (String, Value) {
+    let mut data = vec![];
+    loop {
+        let mut buf = [0; 2048];
+        let len = stream.read(&mut buf).await.unwrap();
+        assert!(len > 0);
+        data.extend_from_slice(&buf[..len]);
+        let Some(end) = data.windows(4).position(|x| x == b"\r\n\r\n") else {
+            continue;
+        };
+        let headers = std::str::from_utf8(&data[..end])
+            .unwrap()
+            .to_ascii_lowercase();
+        let n: usize = headers
+            .lines()
+            .find_map(|h| h.strip_prefix("content-length: "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        if data.len() >= end + 4 + n {
+            let method = headers
+                .strip_prefix("post /local/")
+                .and_then(|rest| rest.split_once(' '))
+                .unwrap()
+                .0
+                .to_owned();
+            return (method, serde_json::from_slice(&data[end + 4..]).unwrap());
+        }
+    }
+}
+/// And its answer.
+pub(super) async fn answered(stream: &mut tokio::net::TcpStream, code: u16, answer: &Value) {
+    let answer = answer.to_string();
+    stream.write_all(format!("HTTP/1.1 {code} test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",answer.len()).as_bytes()).await.unwrap();
 }
 #[tokio::test]
 async fn bot_api_retries_only_undelivered_recipient_after_restart() -> Result<()> {
@@ -315,7 +323,7 @@ fn menu_buttons_ask_once_more_before_stopping() -> Result<()> {
         "最近决策",
         "订单持仓",
         "复盘",
-        "跟单名单",
+        "钱包管理",
         "钱包排行",
         "添加跟单",
         "清空跟单",
@@ -456,7 +464,7 @@ async fn only_replies_to_commands_carry_buttons() -> Result<()> {
         json!([
             [{"text":"状态"},{"text":"全面检查"},{"text":"未跟排查"}],
             [{"text":"最近决策"},{"text":"订单持仓"},{"text":"复盘"}],
-            [{"text":"跟单名单"},{"text":"钱包排行"},{"text":"添加跟单"},{"text":"清空跟单"}],
+            [{"text":"钱包管理"},{"text":"钱包排行"},{"text":"添加跟单"},{"text":"清空跟单"}],
             [{"text":"跟单设置"},{"text":"即时跟单"},{"text":"跟单开关"}],
             [{"text":"暂停开仓"},{"text":"紧急停止"}]
         ])
@@ -556,58 +564,60 @@ async fn polling_confirms_each_batch_once_and_then_drops_the_offset() -> Result<
             [
                 "status",
                 "check",
-                "decisions",
-                "orders",
-                "review",
+                "manage",
+                "switches",
                 "missed",
+                "review",
+                "positions",
+                "balance",
+                "orders",
+                "decisions",
                 "shares",
-                "rank",
-                "quality",
+                "pnl",
+                "follow",
+                "poly",
                 "wallet",
                 "list",
-                "balance",
-                "positions",
-                "pnl",
-                "risk",
-                "latency",
-                "daily",
-                "monitor",
-                "active",
-                "sleeping",
-                "wake",
-                "refresh",
-                "settings",
-                "switches",
-                "ratio",
-                "wratios",
-                "wratio",
-                "fixed",
-                "chase",
                 "tracking",
                 "gaps",
-                "catchup",
-                "catchup_price",
-                "autosync",
-                "maker",
-                "ioc",
-                "final",
-                "ahead",
-                "aheadbuy",
-                "instant",
-                "mode",
-                "tickfix",
-                "follow",
+                "rank",
+                "quality",
+                "risk",
+                "settings",
+                "monitor",
+                "latency",
+                "deleted",
+                "pause",
+                "emergency",
                 "unfollow",
                 "clear",
                 "only",
                 "watch",
-                "fund",
-                "unfund",
-                "poly",
                 "polywatch",
                 "unpoly",
-                "pause",
-                "emergency",
+                "fund",
+                "unfund",
+                "wratios",
+                "wratio",
+                "ratio",
+                "fixed",
+                "chase",
+                "mode",
+                "instant",
+                "maker",
+                "catchup",
+                "catchup_price",
+                "autosync",
+                "ioc",
+                "final",
+                "ahead",
+                "aheadbuy",
+                "tickfix",
+                "active",
+                "sleeping",
+                "wake",
+                "refresh",
+                "daily",
                 "menu"
             ]
         );
@@ -627,7 +637,7 @@ async fn polling_confirms_each_batch_once_and_then_drops_the_offset() -> Result<
     assert!(
         asked
             .iter()
-            .all(|a| a["allowed_updates"] == json!(["message"]))
+            .all(|a| a["allowed_updates"] == json!(["message", "callback_query"]))
     );
     let c = db::open(tmp.path().join("commands.sqlite"))?;
     assert!(db::flag(&c, "pause")?);
@@ -635,7 +645,7 @@ async fn polling_confirms_each_batch_once_and_then_drops_the_offset() -> Result<
     assert_eq!(db::notifications(&c)?, json!({"queued":3}));
     Ok(())
 }
-fn me() -> (&'static str, u16, Value) {
+pub(super) fn me() -> (&'static str, u16, Value) {
     let bot = json!({"id":1,"is_bot":true,"first_name":"Predict","username":"Predict_Bot"});
     ("getme", 200, json!({"ok":true,"result":bot}))
 }
@@ -728,7 +738,7 @@ fn pages_answer_even_when_they_cannot_finish() -> Result<()> {
         "最近决策",
         "订单持仓",
         "复盘",
-        "跟单名单",
+        "钱包管理",
         "钱包排行",
         "添加跟单",
         "清空跟单",
@@ -807,7 +817,7 @@ fn pages_answer_even_when_they_cannot_finish() -> Result<()> {
 /// Sends `text` from `user` in their private chat with the bot, as message `id`.
 /// Returns the reply and its buttons, or None when the bot ignores the message.
 /// A reply that opens the reply box has one label: “回复：” and its placeholder.
-fn dm(
+pub(super) fn dm(
     bot: &Bot,
     c: &mut Connection,
     id: i64,
@@ -860,7 +870,7 @@ fn dm_reply(
     Ok(Some((body, labels)))
 }
 /// A bot with the public settings, a list in force, and person 7 allowed in a private chat.
-fn follow_bot(c: &Connection) -> Result<(Bot, Config, Watchlist)> {
+pub(super) fn follow_bot(c: &Connection) -> Result<(Bot, Config, Watchlist)> {
     let cfg = Config::load("config.json")?;
     let w = Watchlist::load("watchlist.json")?;
     let configured = follow::configured(&cfg, &w, false);
@@ -4238,7 +4248,7 @@ fn by_share(c: &Connection, cfg: &Config) -> Result<()> {
     r.max_market = "200".parse()?;
     db::put(c, "risk", &r)
 }
-fn own_ratio(c: &Connection, wallet: &str) -> Result<Option<Amount>> {
+pub(super) fn own_ratio(c: &Connection, wallet: &str) -> Result<Option<Amount>> {
     Ok(risk::wallet_rules(c)?
         .get(wallet)
         .and_then(|rule| rule.ratio))
@@ -4542,7 +4552,7 @@ fn emptying_the_list_stops_the_other_ways_it_would_fill() -> Result<()> {
     );
     assert!(
         reply.contains(
-            "\n新关联账号自动跟单现在开着，保存后一并关闭，不然新发现的账号会自己加进名单。要重新打开，在网页控制台“集群”页操作。\n保存后跟单 0 个账号。"
+            "\n新关联账号自动跟单现在开着，保存后一并关闭，不然新发现的账号会自己加进名单。要重新打开，用总控台（/switches）或网页控制台“集群”页。\n保存后跟单 0 个账号。"
         ),
         "{reply}"
     );
@@ -4562,7 +4572,7 @@ fn emptying_the_list_stops_the_other_ways_it_would_fill() -> Result<()> {
     let alert = changes(&c)?;
     assert!(
         alert.iter().any(|body| body.contains(
-            "来自 Telegram 私信：新关联账号自动跟单已关闭\n清空跟单名单或只留一个账号时一并关闭，新发现的账号只观察。要重新打开，在网页控制台“集群”页操作"
+            "来自 Telegram 私信：新关联账号自动跟单已关闭\n清空跟单名单或只留一个账号时一并关闭，新发现的账号只观察。要重新打开，用总控台（/switches）或网页控制台“集群”页"
         )),
         "{alert:?}"
     );

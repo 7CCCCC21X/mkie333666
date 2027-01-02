@@ -52,6 +52,8 @@ pub(super) const ADD_BUTTON: &str = "添加跟单";
 pub(super) const SETTINGS_BUTTON: &str = "跟单设置";
 /// One-tap toggle check for instant-follow mode (copy on any active buy without 3s/500U threshold).
 pub(super) const INSTANT_BUTTON: &str = "即时跟单";
+/// Opens the list of accounts, each with a button for its card, like /manage.
+pub(super) const MANAGE_BUTTON: &str = "钱包管理";
 /// Opens the interactive copy-trading switch panel (catchup, catchup price, auto-sync, maker buys).
 pub(super) const SWITCHES_BUTTON: &str = "跟单开关";
 pub(super) const SWITCHES_MENU_TAG: &str = "switches_menu";
@@ -76,91 +78,118 @@ pub(super) const ONLY_CONFIRM_BUTTON: &str = "确认只跟这一个";
 pub(super) const ONLY_CONFIRM_TAG: &str = "confirm_only";
 /// A confirmation counts only this soon after the tap that asked for it.
 pub(super) const CONFIRM_MS: i64 = 60_000;
-/// The list behind Telegram's menu button. Picking one sends it at once, like typing it.
-pub(super) const MENU: [(&str, &str); 55] = [
+/// The list behind Telegram's menu button, the ones used most first. Picking one sends it at
+/// once, like typing it.
+pub(super) const MENU: [(&str, &str); 57] = [
     ("status", "查看数据源、暂停状态和持仓"),
     (
         "check",
         "全面检查：运行、数据源、市场、资金、持仓、信号、延迟和提醒",
     ),
-    ("decisions", "最近决策：目标的每笔成交跟了没有，没跟的原因"),
-    ("orders", "订单持仓：现金、当前持仓和最近订单的结果"),
     (
-        "review",
-        "复盘：问题速览、盈亏胜率与未跟原因，支持 /review 昨天 或日期",
+        "manage",
+        "钱包管理：全部账号的状态、比例和盈亏，点一个就能改（群里只读）",
+    ),
+    (
+        "switches",
+        "总控台：跟单开关、资金与上限、抢跑与监控，改好一次确认",
     ),
     (
         "missed",
         "未跟排查：支持日期、用户名、原因筛选与翻页（如 /missed 2、/missed 余额）",
     ),
     (
-        "shares",
-        "份额核对：对方买入的份额和我们买上的份额，支持 /shares 昨天 或日期",
-    ),
-    ("rank", "钱包排行：我跟各地址在 24h、7 天和全部的胜率与盈亏"),
-    (
-        "quality",
-        "跟单质量：目标原始 vs 我方盈亏、滑点、手续费及亏钱归因",
-    ),
-    (
-        "wallet",
-        "单钱包详情：/wallet 用户名或地址，查看我的跟单盈亏胜率和最近投注",
-    ),
-    ("list", "跟单名单：当前跟单地址、我的盈亏胜率和最近投注时间"),
-    (
-        "balance",
-        "资金余额：确认余额、在途预占、真实可用、持仓成本与风险提醒",
+        "review",
+        "复盘：问题速览、盈亏胜率与未跟原因，支持 /review 昨天 或日期",
     ),
     (
         "positions",
         "当前持仓：按买一估算浮盈、双边反向持仓与未决订单",
     ),
     (
+        "balance",
+        "资金余额：确认余额、在途预占、真实可用、持仓成本与风险提醒",
+    ),
+    ("orders", "订单持仓：现金、当前持仓和最近订单的结果"),
+    ("decisions", "最近决策：目标的每笔成交跟了没有，没跟的原因"),
+    (
+        "shares",
+        "份额核对：对方买入的份额和我们买上的份额，支持 /shares 昨天 或日期",
+    ),
+    (
         "pnl",
         "收益胜率：今日/累计盈亏、胜率、盈亏比、最大回撤与钱包排行",
     ),
-    ("risk", "风控开关：查看全部资金限额、执行实验开关与连亏冷却"),
     (
-        "latency",
-        "延迟诊断：出块、推送、决策与下单 P50/P95/P99/最大耗时",
+        "follow",
+        "加入跟单：发地址弹出配置卡片，地址后可写备注和比例，如 5%",
     ),
     (
-        "daily",
-        "每日复盘：等同 /review，支持 /daily 昨天 或 YYYY-MM-DD",
+        "poly",
+        "Poly 账号：看名单，或发地址弹出配置卡片，地址后可写备注和比例",
+    ),
+    (
+        "wallet",
+        "单钱包详情：/wallet 用户名或地址，看盈亏和最近投注，可直接调比例、停跟",
+    ),
+    ("list", "跟单名单：按最近投注排的账号，点一个就能改"),
+    (
+        "tracking",
+        "净持仓跟踪：目标和我方的净持仓、偏离，等待新轮的可以手动接管",
+    ),
+    ("gaps", "漏单待补队列：查看历史漏买记录、限价与剩余有效期"),
+    ("rank", "钱包排行：我跟各地址在 24h、7 天和全部的胜率与盈亏"),
+    (
+        "quality",
+        "跟单质量：目标原始 vs 我方盈亏、滑点、手续费及亏钱归因",
+    ),
+    ("risk", "风控开关：查看全部资金限额、执行实验开关与连亏冷却"),
+    (
+        "settings",
+        "总控台的资金与上限：比例、单笔、单场、亏损上限等",
     ),
     (
         "monitor",
         "监控资源与四级分层统计（重点/正常/低频/休眠与唤醒）",
     ),
-    ("active", "活跃钱包：查看当前重点与正常监控的账号"),
-    ("sleeping", "休眠钱包：查看当前低频监控与长期休眠的账号"),
     (
-        "wake",
-        "手动唤醒：/wake 地址或名称，立即恢复优先核验（私信）",
+        "latency",
+        "延迟诊断：出块、推送、决策与下单 P50/P95/P99/最大耗时",
+    ),
+    ("deleted", "已删除的账号：查看，私信里可以恢复为只观察"),
+    ("pause", "暂停开仓，仍会跟随减仓（立即执行）"),
+    ("emergency", "紧急停止全部自动交易，包括减仓（立即执行）"),
+    ("unfollow", "取消跟单：发送后直接回复地址，核对后确认才保存"),
+    (
+        "clear",
+        "清空跟单名单：全部账号改为只观察，核对后确认才保存（私信）",
     ),
     (
-        "refresh",
-        "立即核验：/refresh 地址或名称，立即排入优先刷新（私信）",
+        "only",
+        "只跟一个：/only 地址 5%，其余全部取消跟单并设它的比例（私信）",
+    ),
+    ("watch", "只观察：发送后直接回复地址，核对后确认才保存"),
+    ("polywatch", "只观察 Poly 账号"),
+    ("unpoly", "移除 Poly 账号"),
+    (
+        "fund",
+        "资金钱包：盯它转出的 Gas 和 USDT，发送后直接回复地址，核对后确认才保存",
     ),
     (
-        "settings",
-        "跟单设置：查看当前下单比例/固定金额与即时跟单开关",
-    ),
-    (
-        "switches",
-        "跟单开关面板：一键切换漏单补齐、补齐按当前价、确认后自动补单、跟被动挂单、多地址独立跟单",
-    ),
-    (
-        "ratio",
-        "设置全局跟单比例：如 /ratio 5% 50 net（按目标实时净持仓 5%，上限 50 U；也支持 cash|shares|balance）",
+        "unfund",
+        "移除资金钱包：发送后直接回复地址，核对后确认才保存",
     ),
     (
         "wratios",
-        "单钱包比例列表：查看全部跟单及自定义比例钱包与生效来源",
+        "有独立规则的账号：各自的比例和风控，点一个就能改",
     ),
     (
         "wratio",
         "单钱包比例：/wratio 地址或名称 [5%|default]（查或私信修改）",
+    ),
+    (
+        "ratio",
+        "设置全局跟单比例：如 /ratio 5% 50 net（按目标实时净持仓 5%，上限 50 U；也支持 cash|shares|balance）",
     ),
     ("fixed", "设置每单固定金额：如 /fixed 20（或 /fixed 20 50）"),
     (
@@ -168,10 +197,17 @@ pub(super) const MENU: [(&str, &str); 55] = [
         "固定追价：如 /chase 0.05（最多比对方均价贵 0.05；单发看现在的）",
     ),
     (
-        "tracking",
-        "净持仓跟踪：查看目标净持仓、我方持仓、偏离与等待新轮状态（/tracking [钱包]）",
+        "mode",
+        "跟单模式：/mode single|independent|quorum [N]（单地址/多地址独立/同向确认）",
     ),
-    ("gaps", "漏单待补队列：查看历史漏买记录、限价与剩余有效期"),
+    (
+        "instant",
+        "即时跟单开关：/instant on|off（开启后一有主动买入就自动跟）",
+    ),
+    (
+        "maker",
+        "跟被动挂单开关：/maker on|off（是否跟随目标挂单被吃的被动买入，默认关闭）",
+    ),
     (
         "catchup",
         "漏单补齐开关：/catchup on|off [秒数] [上限U]（默认关闭，仅在下次合格买入时触发）",
@@ -183,10 +219,6 @@ pub(super) const MENU: [(&str, &str); 55] = [
     (
         "autosync",
         "确认后自动补单开关：/autosync on|off（前笔确认后自动补齐在途期间净持仓差额）",
-    ),
-    (
-        "maker",
-        "跟被动挂单开关：/maker on|off（是否跟随目标挂单被吃的被动买入，默认关闭）",
     ),
     (
         "ioc",
@@ -205,44 +237,23 @@ pub(super) const MENU: [(&str, &str); 55] = [
         "提前下单开关：/aheadbuy on|off（对方的买入还没上链就跟着下单，那笔交易可能不上链，默认关闭）",
     ),
     (
-        "instant",
-        "即时跟单开关：/instant on|off（开启后一有主动买入就自动跟）",
-    ),
-    (
-        "mode",
-        "跟单模式：/mode single|independent|quorum [N]（单地址/多地址独立/同向确认）",
-    ),
-    (
         "tickfix",
         "精确跳档还原开关：/tickfix on|off（仅还原可证明的单笔 1-wei 截断，默认关闭）",
     ),
+    ("active", "活跃钱包：查看当前重点与正常监控的账号"),
+    ("sleeping", "休眠钱包：查看当前低频监控与长期休眠的账号"),
     (
-        "follow",
-        "加入跟单：发送后直接回复地址，核对后确认才保存（地址后可写比例，如 5%）",
-    ),
-    ("unfollow", "取消跟单：发送后直接回复地址，核对后确认才保存"),
-    (
-        "clear",
-        "清空跟单名单：全部账号改为只观察，核对后确认才保存（私信）",
+        "wake",
+        "手动唤醒：/wake 地址或名称，立即恢复优先核验（私信）",
     ),
     (
-        "only",
-        "只跟一个：/only 地址 5%，其余全部取消跟单并设它的比例（私信）",
-    ),
-    ("watch", "只观察：发送后直接回复地址，核对后确认才保存"),
-    (
-        "fund",
-        "资金钱包：盯它转出的 Gas 和 USDT，发送后直接回复地址，核对后确认才保存",
+        "refresh",
+        "立即核验：/refresh 地址或名称，立即排入优先刷新（私信）",
     ),
     (
-        "unfund",
-        "移除资金钱包：发送后直接回复地址，核对后确认才保存",
+        "daily",
+        "每日复盘：等同 /review，支持 /daily 昨天 或 YYYY-MM-DD",
     ),
-    ("poly", "跟单 Poly 账号，单发看名单"),
-    ("polywatch", "只观察 Poly 账号"),
-    ("unpoly", "移除 Poly 账号"),
-    ("pause", "暂停开仓，仍会跟随减仓（立即执行）"),
-    ("emergency", "紧急停止全部自动交易，包括减仓（立即执行）"),
     ("menu", "显示按钮"),
 ];
 pub(super) const MENU_TEXT: &str = "按钮在输入框下方：
@@ -258,28 +269,30 @@ pub(super) const MENU_TEXT: &str = "按钮在输入框下方：
 资金与快捷查询：/balance（资金余额明细）、/positions（当前持仓与浮盈）、/tracking（净持仓比例跟踪）、/gaps（漏单待补队列）、/wratios（单钱包跟单比例列表）、/pnl（收益与盈亏比）、/risk（风控开关与冷却）、/latency（延迟分布）
 钱包排行：按近 24 小时、7 天、全部统计我跟各钱包的胜率、ROI 与净盈亏（/wallet 用户名或地址 看单钱包详情）
 跟单质量（/quality）：对比目标原始盈亏与我方实盘盈亏、滑点、手续费及“目标赢但我方亏”归因
-跟单名单：现在跟单的账号、我的跟单盈亏胜率、最近投注时间和修改方法
+钱包管理（/manage）：全部账号的状态、比例、盈亏和最近投注，可换名单、排序、翻页；私信里点一个账号就能改它（/list、/poly、/wratios 也在这一页）
+已删除的账号（/deleted）：私信里点一个可以恢复为只观察
 监控分层（/monitor、/active、/sleeping）：查看四级监控统计、活跃/低频/休眠钱包与今日唤醒
-添加跟单：弹出回复框，直接回复要跟单的地址
+添加跟单：弹出回复框，回复地址后弹出配置卡片，点“确认保存”才生效
 清空跟单：一次取消全部跟单，账号改为只观察（先核对，再点确认）
-跟单设置：查看当前的跟单模式、下单方式（固定金额/按比例/按目标净持仓）、单笔上限和即时跟单开关
+跟单设置（/settings）：私信里打开总控台的“资金与上限”，比例、单笔、单场、追价、亏损上限等都在这里改
 即时跟单：一键核对并切换“一有主动买入就自动跟”（开启后不再要求 3 秒内买满 500 U）
-跟单开关（/switches）：打开快捷开关菜单，一键切换「漏单补齐」「补齐按当前价」「确认后自动补单」「跟被动挂单」「多地址独立跟单」
+跟单开关（/switches）：私信里打开总控台的“执行开关”。三页的改动攒在一起，点“确认应用”一次生效
 暂停开仓：不再开新仓，仍会跟随减仓
 紧急停止：冻结全部自动交易，包括减仓
 暂停开仓和紧急停止要在 60 秒内再点一次确认。解除只能在服务器上操作。
 输入框旁的“菜单”里也有这些指令，选中后立即执行，不再确认。
 私信机器人：
-• 改跟单名单：点“添加跟单”或发 /follow、/watch、/unfollow，核对后 60 秒内点确认保存。地址后面可以写比例，如 /follow 地址 备注 5%，同时设它的单独比例。
+• 最快的办法：直接粘贴地址，或 predict.fun、polymarket.com 的主页链接，后面可以写备注和比例，如 0x地址 鲸鱼 3%。弹出的卡片上可以改平台、比例、单笔上限、追价和其他单钱包风控，也能屏蔽、删除。一次发多行就是批量。
+• 改跟单名单：点“添加跟单”或发 /follow 打开卡片；/watch、/unfollow 核对后 60 秒内点确认保存。
 • 清空与只跟一个：点“清空跟单”或发 /clear，取消全部跟单（账号改为只观察，自动跟单一并关闭）。发 /only 地址 5% 只跟这一个，其余全部取消。
 • 盯资金钱包：发 /fund 地址 备注 添加，/unfund 地址 移除，单发 /fund 看现在盯的。它给新地址转 Gas 或 USDT 会提醒，并继续盯收款地址转出的 USDT。
-• Poly 账号：发 /poly 地址 备注 跟单，/polywatch 只观察，/unpoly 移除，单发 /poly 看名单。它们在 Polymarket 的 BTC 涨跌场下注后，满足跟单条件就在 Predict 同一场买同方向。
+• Poly 账号：发 /poly 地址 备注 5% 打开卡片，/polywatch 只观察，/unpoly 移除，单发 /poly 看名单。它们在 Polymarket 的 BTC 涨跌场下注后，满足跟单条件就在 Predict 同一场买同方向。
 • 唤醒与刷新：发 /wake 地址或名称 手动唤醒，/refresh 地址或名称 立即核验（不改跟单授权）。
 • 切跟单模式：发 /mode independent（多地址独立跟单）、/mode single（单地址先到先跟）或 /mode quorum 2（多钱包同向确认）。
 • 设全局跟单比例/固定金额：发 /ratio 5% 50 net（按目标实时净持仓 5%，上限 50 U）、/ratio 10% 50 或 /fixed 20。
 • 设单钱包独立比例：发 /wratio 地址或名称 10%（修改独立比例）、/wratio 地址或名称 default（仅恢复全局比例，保留其余风控）、/wratio 地址或名称（查看详情）或 /wratios（列表）。
 • 改追价：发 /chase 0.05，最多比对方均价贵 0.05（单发 /chase 看现在的），/chasepct off 关掉相对追价上限。
-• 快捷开关菜单：点“跟单开关”或发 /switches，或直接发 /catchup on 30、/catchup_price on|off、/autosync on|off、/maker on|off、/ioc on|off、/final on|off、/ahead on|off、/aheadbuy on|off、/instant on|off、/tickfix on|off、/shrink on 40%、/wait 250、/add 2 或 /requote on|off。";
+• 单个开关也可以直接发指令：/catchup on 30、/catchup_price on|off、/autosync on|off、/maker on|off、/ioc on|off、/final on|off、/ahead on|off、/aheadbuy on|off、/instant on|off、/tickfix on|off、/shrink on 40%、/wait 250、/add 2 或 /requote on|off。";
 
 /// The two risk-reducing actions a chat can take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -543,6 +556,10 @@ pub(super) enum Ask {
     /// Confirmation button for a checked per-wallet ratio change.
     ApplyWalletRatio(Option<i64>),
     Menu,
+    /// `/manage` or `钱包管理`: the accounts with a button for the card of each.
+    Manage,
+    /// `/deleted`: the deleted accounts, each with a way back.
+    Deleted,
     /// A typed command, or one picked from the menu list: runs at once.
     Now(Act),
     /// A keyboard button: a stray tap must not stop trading, so it asks first.
@@ -800,6 +817,8 @@ pub(super) fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option
         Some("/settings" | "/config") => Ask::Settings,
         Some("/switches") => Ask::Switches,
         Some("/wratios") => Ask::WalletRatios,
+        Some("/manage") => Ask::Manage,
+        Some("/deleted") => Ask::Deleted,
         Some("/monitor") => Ask::Monitor,
         Some("/active") => Ask::Active,
         Some("/sleeping") => Ask::Sleeping,
@@ -820,6 +839,7 @@ pub(super) fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option
             SETTINGS_BUTTON => Ask::Settings,
             INSTANT_BUTTON => Ask::Instant(String::new()),
             SWITCHES_BUTTON => Ask::Switches,
+            MANAGE_BUTTON => Ask::Manage,
             SW_CATCHUP_BUTTON => Ask::Catchup("toggle".to_owned()),
             SW_CATCHUP_PRICE_BUTTON => Ask::CatchupPrice(String::new()),
             SW_AUTOSYNC_BUTTON => Ask::AutoSync(String::new()),

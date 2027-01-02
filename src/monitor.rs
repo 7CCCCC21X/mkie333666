@@ -130,6 +130,11 @@ impl Graph {
             graph.candidates.remove(a);
             graph.balances.remove(a);
         }
+        for (a, note) in follow::notes(db)? {
+            if let Some(x) = graph.accounts.get_mut(&a) {
+                x.name = note;
+            }
+        }
         graph.funders = db::get(db, FUNDERS)?.unwrap_or_default();
         graph.poly = crate::poly::accounts(db)?;
         graph.poly_labels = crate::poly::labels(db)?;

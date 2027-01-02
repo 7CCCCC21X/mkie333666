@@ -31,7 +31,7 @@ fn market(c: &Connection, id: &str, ago: i64) -> Result<()> {
 }
 /// An order of ours and the fill it followed, decided at `decided`.
 #[allow(clippy::too_many_arguments)]
-fn order(
+pub(crate) fn order(
     c: &Connection,
     market: &str,
     seq: u32,

@@ -1613,8 +1613,8 @@ pub(super) fn checked(
     (code, time): (i64, i64),
 ) -> Result<(String, Option<Value>)> {
     // Only following takes a ratio: an account that is only watched buys nothing.
-    let (body, ratios) = if mode == Mode::Follow {
-        match split_ratios(addresses(text)) {
+    let (body, ratios) = if matches!(mode, Mode::Follow | Mode::Poly) {
+        match split_ratios_by(addresses(text), address_on(mode.polymarket())) {
             Ok(split) => split,
             Err(why) => return Ok((format!("{why}\n没有保存任何改动。"), None)),
         }
@@ -1652,17 +1652,22 @@ pub(super) fn checked(
     let (mut own, mut ratio_revision) = (vec![], String::new());
     let mut problems = p.problems.clone();
     if !ratios.is_empty() {
-        let able = follow::savable(c, cfg, w, &items)?;
-        for (wallet, ratio) in &ratios {
-            let Some(name) = able.get(wallet) else {
+        let able = match mode.polymarket() {
+            true => poly_savable(c, &p.save)?,
+            false => follow::savable(c, cfg, w, &items)?,
+        };
+        for (address, ratio) in &ratios {
+            let Some(name) = able.get(address) else {
                 continue;
             };
-            match ratio_line(c, cfg, wallet, *ratio, name, time)? {
+            // An account on Polymarket has its settings under an id of its own.
+            let wallet = wallet_id(mode.polymarket(), address);
+            match ratio_line(c, cfg, &wallet, *ratio, name, time)? {
                 Ok((line, revision)) => {
                     reply.push('\n');
                     reply.push_str(&line);
                     if let Some(revision) = revision {
-                        own.push((wallet.clone(), *ratio));
+                        own.push((wallet, *ratio));
                         ratio_revision = revision;
                     }
                 }
@@ -1670,7 +1675,7 @@ pub(super) fn checked(
             }
         }
     }
-    if mode == Mode::Follow {
+    if matches!(mode, Mode::Follow | Mode::Poly) {
         let unasked = |item: &&Item| !ratios.iter().any(|(wallet, _)| *wallet == item.address);
         for hint in items.iter().filter(unasked).filter_map(number_note_hint) {
             reply.push('\n');
@@ -1749,11 +1754,40 @@ pub(super) fn checked(
     });
     Ok((reply, Some(plan)))
 }
+/// How an address is read out of a word, which depends on the site it is on.
+pub(super) fn address_on(poly: bool) -> fn(&str) -> Option<String> {
+    match poly {
+        true => crate::poly::extract,
+        false => crate::units::extract_wallet_address,
+    }
+}
+/// The accounts on Polymarket that can have a ratio once `save` is saved, each with the name
+/// it has then: what is saved, and what was on the list before.
+pub(super) fn poly_savable(
+    c: &Connection,
+    save: &[Item],
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let mut all = crate::poly::called(c)?;
+    for item in save {
+        let name = all.entry(item.address.clone()).or_default();
+        if !item.name.trim().is_empty() {
+            *name = item.name.trim().to_owned();
+        }
+    }
+    Ok(all)
+}
 /// The ratios written after addresses in a request to follow, as in `0x… 备注 5%`, taken out
 /// of its text: the text without them, and the ratio asked for each address. A ratio belongs
 /// to the one address on its line.
 pub(super) fn split_ratios(
     text: &str,
+) -> std::result::Result<(String, Vec<(String, Amount)>), String> {
+    split_ratios_by(text, crate::units::extract_wallet_address)
+}
+/// The same with `address_in` to read the address of a word.
+pub(super) fn split_ratios_by(
+    text: &str,
+    address_in: fn(&str) -> Option<String>,
 ) -> std::result::Result<(String, Vec<(String, Amount)>), String> {
     let number = |n: &str| {
         n.chars().any(|ch| ch.is_ascii_digit())
@@ -1812,10 +1846,7 @@ pub(super) fn split_ratios(
         if ratio == ZERO {
             return Err("跟单比例不能为 0。不想跟它，就不要加入跟单，或发 /watch 只观察。".into());
         }
-        let found: Vec<String> = words
-            .iter()
-            .filter_map(|word| crate::units::extract_wallet_address(word))
-            .collect();
+        let found: Vec<String> = words.iter().filter_map(|word| address_in(word)).collect();
         let [address] = found.as_slice() else {
             return Err(if found.is_empty() {
                 format!("比例要和地址写在同一行，这一行没有完整的地址：{shown}")
@@ -1940,17 +1971,8 @@ pub(super) fn list_saved(
 ) -> Result<String> {
     let items: Vec<Item> = serde_json::from_value(plan["items"].clone())?;
     let revision = plan["revision"].as_str().unwrap_or_default();
-    let ratios: Vec<(String, Amount)> = match &plan["ratios"] {
-        Value::Null => vec![],
-        listed => serde_json::from_value(listed.clone())?,
-    };
     let by = By::Telegram(user);
-    // The ratios were worked out against these settings: checked before anything is saved.
-    if !ratios.is_empty()
-        && plan["ratio_revision"].as_str() != Some(risk::wallet_ratio_revision(c, cfg)?.as_str())
-    {
-        bail!(Refused("跟单比例或风控设置刚被改过，请重新发送".into()));
-    }
+    let ratios = ratios_planned(c, cfg, plan)?;
     if !items.is_empty() {
         follow::change_checked(c, cfg, w, &items, by, time, revision)?;
     } else if follow::revision(c, cfg, w)? != revision {
@@ -1985,8 +2007,40 @@ pub(super) fn list_saved(
     }
     let count = follow::list(c, cfg, w)?.len();
     let mut reply = format!("已保存，下一笔决策起生效。现在跟单 {count} 个账号。");
-    for (wallet, ratio) in &ratios {
-        // Each save moves the revision. The one the person saw was checked above.
+    reply.push_str(&ratios_saved(c, cfg, &ratios, (user, time))?);
+    for line in told {
+        reply.push('\n');
+        reply.push_str(&line);
+    }
+    if emptied && count == 0 {
+        reply.push_str("\n要重新跟单：点“添加跟单”，或发 /follow 地址 5%。");
+    }
+    Ok(reply)
+}
+/// The ratios a checked change gives its accounts. They were worked out against the settings
+/// it names: a change of those since is refused before anything is saved.
+fn ratios_planned(c: &Connection, cfg: &Config, plan: &Value) -> Result<Vec<(String, Amount)>> {
+    let ratios: Vec<(String, Amount)> = match &plan["ratios"] {
+        Value::Null => vec![],
+        listed => serde_json::from_value(listed.clone())?,
+    };
+    if !ratios.is_empty()
+        && plan["ratio_revision"].as_str() != Some(risk::wallet_ratio_revision(c, cfg)?.as_str())
+    {
+        bail!(Refused("跟单比例或风控设置刚被改过，请重新发送".into()));
+    }
+    Ok(ratios)
+}
+/// Saves them, and says what each account has now.
+fn ratios_saved(
+    c: &Connection,
+    cfg: &Config,
+    ratios: &[(String, Amount)],
+    (user, time): (i64, i64),
+) -> Result<String> {
+    let mut said = String::new();
+    for (wallet, ratio) in ratios {
+        // Each save moves the revision. The one the person saw was checked before.
         let now = risk::wallet_ratio_revision(c, cfg)?;
         let by = format!("Telegram 用户 {user}");
         let (_, pv) = risk::set_wallet_ratio_checked(
@@ -2000,21 +2054,86 @@ pub(super) fn list_saved(
             time,
         )?;
         let text = |key: &str| pv[key].as_str().unwrap_or("—");
-        reply.push_str(&format!(
+        said.push_str(&format!(
             "\n跟单比例（{}）：{}，{}",
             text("name"),
             text("new_ratio_cn"),
             text("sizing_mode_cn")
         ));
     }
-    for line in told {
-        reply.push('\n');
-        reply.push_str(&line);
+    Ok(said)
+}
+/// Saves a change of the list of accounts on Polymarket as it was checked, with the ratios
+/// written after its addresses, and says what is on it now. Run inside `all_or_nothing`.
+pub(super) fn poly_saved(
+    c: &Connection,
+    cfg: &Config,
+    plan: &Value,
+    remove: bool,
+    (user, time): (i64, i64),
+) -> Result<String> {
+    let items: Vec<Item> = serde_json::from_value(plan["items"].clone())?;
+    let revision = plan["revision"].as_str().unwrap_or_default();
+    let ratios = ratios_planned(c, cfg, plan)?;
+    if !items.is_empty() {
+        let by = By::Telegram(user);
+        crate::poly::change(c, cfg, &items, remove, by, time, revision)?;
+    } else if crate::poly::revision(&crate::poly::accounts(c)?)? != revision {
+        bail!(Refused("Poly 名单刚被改过，请重新发送".into()));
     }
-    if emptied && count == 0 {
-        reply.push_str("\n要重新跟单：点“添加跟单”，或发 /follow 地址 5%。");
+    let list = crate::poly::accounts(c)?;
+    let copied = list.values().filter(|x| x.follow).count();
+    Ok(format!(
+        "已保存。现在跟单 {copied} 个 Poly 账号，只观察 {} 个。{}",
+        list.len() - copied,
+        ratios_saved(c, cfg, &ratios, (user, time))?
+    ))
+}
+/// What else goes when the follow list is emptied: the accounts followed on Polymarket,
+/// which make the bot buy here as well, and automatic following, which would fill the list
+/// again by itself.
+pub(super) struct Along {
+    pub(super) lines: Vec<String>,
+    /// The accounts on Polymarket that are only watched from then on.
+    pub(super) poly: Vec<Item>,
+    pub(super) revision: String,
+    pub(super) auto: bool,
+}
+pub(super) fn along(c: &Connection, cfg: &Config, time: i64) -> Result<Along> {
+    let listed = crate::poly::accounts(c)?;
+    let mut all = Along {
+        lines: vec![],
+        poly: vec![],
+        revision: crate::poly::revision(&listed)?,
+        auto: follow::auto(c)?,
+    };
+    let copied = listed
+        .iter()
+        .filter(|(_, account)| account.follow)
+        .map(|(address, _)| Item {
+            address: address.clone(),
+            follow: false,
+            name: String::new(),
+        })
+        .collect::<Vec<_>>();
+    if !copied.is_empty() {
+        let p = crate::poly::preview(c, cfg, &copied, false, time)?;
+        if p.problems.is_empty() {
+            all.lines.push("Poly 名单里跟单的账号：".into());
+            all.lines.extend(p.lines);
+            all.poly = p.save;
+        } else {
+            all.lines
+                .push(format!("Poly 名单没有改动：{}", p.problems.join("；")));
+        }
     }
-    Ok(reply)
+    if all.auto {
+        all.lines.push(
+            "新关联账号自动跟单现在开着，保存后一并关闭，不然新发现的账号会自己加进名单。要重新打开，用总控台（/switches）或网页控制台“集群”页。"
+                .into(),
+        );
+    }
+    Ok(all)
 }
 pub(super) const ONLY_USAGE: &str = "用法：/only 地址 备注 5%（备注和比例可以不写）。
 只能写一个地址：保存后只跟它，其余账号全部取消跟单，改为只观察。写了比例就同时设成它的单独比例。
@@ -2106,37 +2225,15 @@ pub(super) fn clear_checked(
     for line in &e.stay {
         reply.push_str(&format!("\n不能取消跟单：{line}"));
     }
-    // An account followed on Polymarket makes the bot buy here as well.
-    let listed = crate::poly::accounts(c)?;
-    let poly_revision = crate::poly::revision(&listed)?;
-    let copied = listed
-        .iter()
-        .filter(|(_, account)| account.follow)
-        .map(|(address, _)| Item {
-            address: address.clone(),
-            follow: false,
-            name: String::new(),
-        })
-        .collect::<Vec<_>>();
-    let mut poly = vec![];
-    if !copied.is_empty() {
-        let p = crate::poly::preview(c, cfg, &copied, false, time)?;
-        if p.problems.is_empty() {
-            reply.push_str("\nPoly 名单里跟单的账号：");
-            for line in &p.lines {
-                reply.push('\n');
-                reply.push_str(line);
-            }
-            poly = p.save;
-        } else {
-            reply.push_str(&format!("\nPoly 名单没有改动：{}", p.problems.join("；")));
-        }
-    }
-    let auto = follow::auto(c)?;
-    if auto {
-        reply.push_str(
-            "\n新关联账号自动跟单现在开着，保存后一并关闭，不然新发现的账号会自己加进名单。要重新打开，在网页控制台“集群”页操作。",
-        );
+    let Along {
+        lines,
+        poly,
+        revision: poly_revision,
+        auto,
+    } = along(c, cfg, time)?;
+    for line in &lines {
+        reply.push('\n');
+        reply.push_str(line);
     }
     if !problems.is_empty() {
         reply.push_str(&format!("\n不能保存：{}", problems.join("；")));

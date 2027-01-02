@@ -997,10 +997,34 @@ pub fn prune(c: &mut Connection, now_ms: i64) -> Result<PruneStats> {
     Ok(stats)
 }
 
+/// How much of a page a row of `bytes` takes in a table. What is too long for the tree goes
+/// into pages of its own, and a table without a rowid keeps little in the tree: the numbers
+/// are those of SQLite's file format, for pages of 4096 bytes.
+fn on_disk(bytes: i64, rowid: bool) -> i64 {
+    const PAGE: i64 = 4096;
+    const LEAST: i64 = (PAGE - 12) * 32 / 255 - 23;
+    let most = match rowid {
+        true => PAGE - 35,
+        false => (PAGE - 12) * 64 / 255 - 23,
+    };
+    if bytes <= most {
+        return bytes;
+    }
+    let even = LEAST + (bytes - LEAST) % (PAGE - 4);
+    let kept = if even <= most { even } else { LEAST };
+    kept + (bytes - kept + PAGE - 5) / (PAGE - 4) * PAGE
+}
 /// What takes the most room in the ledger: what it is, how many rows, and about how many
 /// bytes. Rows are counted along an index, and few of them are measured, so a ledger of
 /// gigabytes is not read for it.
 pub fn weights(c: &Connection) -> Result<Vec<(&'static str, i64, i64)>> {
+    let mut forms =
+        c.prepare_cached("SELECT sql FROM sqlite_master WHERE type='table' AND name=?")?;
+    let mut rowid = |table: &str| -> Result<bool> {
+        let made: String = forms.query_row([table], |r| r.get(0))?;
+        Ok(!made.to_ascii_uppercase().contains("WITHOUT ROWID"))
+    };
+    let (raw, kv, frames) = (rowid("raw")?, rowid("kv")?, rowid("market_frames")?);
     let mut all = vec![];
     for (what, source) in [
         ("平台接口的成交记录", "rest"),
@@ -1009,55 +1033,57 @@ pub fn weights(c: &Connection) -> Result<Vec<(&'static str, i64, i64)>> {
         ("其他市场的成交", "unmapped"),
         ("提前看的记录", "ahead"),
     ] {
-        let (rows, bytes) = raw_weight(c, source)?;
+        let (rows, bytes) = raw_weight(c, source, raw)?;
         all.push((what, rows, bytes));
     }
+    let mut add = |what, rows: &str, sizes: &str, rowid| -> Result<()> {
+        let rows: i64 = c.query_row(rows, [], |r| r.get(0))?;
+        let each = mean(&mut c.prepare(sizes)?, [], rowid)?;
+        all.push((what, rows, each * rows));
+        Ok(())
+    };
     // Of these, as many from either end: one end can be of an older version.
     for (what, prefix) in [
         ("决策用到的盘口（旧格式）", "book_ev"),
         ("决策明细", "diag"),
     ] {
         let of = format!("FROM kv WHERE key>'{prefix}:' AND key<'{prefix};'");
-        let some = |way| format!("SELECT * FROM (SELECT value {of} ORDER BY key {way} LIMIT 50)");
-        let rows = format!("SELECT count(*) {of}");
-        let size = format!(
-            "SELECT avg(octet_length(value)) FROM ({} UNION ALL {})",
-            some("ASC"),
-            some("DESC")
-        );
-        all.push(weight(c, what, &rows, &size)?);
+        let some = |way| {
+            format!(
+                "SELECT * FROM (SELECT length(key)+octet_length(value) {of} ORDER BY key {way} LIMIT 50)"
+            )
+        };
+        let sizes = format!("{} UNION ALL {}", some("ASC"), some("DESC"));
+        add(what, &format!("SELECT count(*) {of}"), &sizes, kv)?;
     }
-    all.push(weight(
-        c,
+    add(
         "盘口快照",
         "SELECT count(*) FROM (SELECT 1 FROM books WHERE observed_ms>=0 LIMIT 1000000)",
-        "SELECT avg(octet_length(snapshot)) FROM (SELECT snapshot FROM books
-         ORDER BY observed_ms DESC LIMIT 100)",
-    )?);
-    all.push(weight(
-        c,
+        "SELECT length(market)+octet_length(snapshot)+12 FROM books ORDER BY observed_ms DESC LIMIT 100",
+        true,
+    )?;
+    add(
         "市场信息",
         "SELECT count(*) FROM market_frames",
-        "SELECT avg(octet_length(metadata)) FROM (SELECT metadata FROM market_frames LIMIT 100)",
-    )?);
+        "SELECT length(market)+octet_length(metadata)+18 FROM market_frames LIMIT 100",
+        frames,
+    )?;
     all.retain(|(_, rows, _)| *rows > 0);
     all.sort_by_key(|(_, _, bytes)| std::cmp::Reverse(*bytes));
     Ok(all)
 }
-/// By the number of rows that `rows` counts and the mean size that `size` tells.
-fn weight(
-    c: &Connection,
-    what: &'static str,
-    rows: &str,
-    size: &str,
-) -> Result<(&'static str, i64, i64)> {
-    let rows: i64 = c.query_row(rows, [], |r| r.get(0))?;
-    let each: Option<f64> = c.query_row(size, [], |r| r.get(0))?;
-    Ok((what, rows, (each.unwrap_or(0.0) * rows as f64) as i64))
+/// The mean room that rows of these lengths take. The head of a row and its place in the page
+/// are a few bytes more.
+fn mean(q: &mut rusqlite::Statement, of: impl rusqlite::Params, rowid: bool) -> Result<i64> {
+    let sizes: Vec<i64> = q
+        .query_map(of, |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let sum: i64 = sizes.iter().map(|n| on_disk(n + 10, rowid)).sum();
+    Ok(sum / (sizes.len() as i64).max(1))
 }
 /// How many raw rows of this source there are, and about how many bytes. Older versions kept
 /// more of a trade than this one: so some are measured from every part of the time they are of.
-fn raw_weight(c: &Connection, source: &str) -> Result<(i64, i64)> {
+fn raw_weight(c: &Connection, source: &str, rowid: bool) -> Result<(i64, i64)> {
     const PARTS: i64 = 20;
     let ends = c.query_row(
         "SELECT (SELECT min(observed_ms) FROM raw WHERE source=?1),
@@ -1069,21 +1095,19 @@ fn raw_weight(c: &Connection, source: &str) -> Result<(i64, i64)> {
         return Ok((0, 0));
     };
     let step = (to - from) / PARTS + 1;
-    let mut q = c.prepare_cached(
-        "SELECT (SELECT count(*) FROM raw WHERE source=?1 AND observed_ms>=?2 AND observed_ms<?3),
-                (SELECT avg(octet_length(payload)) FROM (SELECT payload FROM raw
-                 WHERE source=?1 AND observed_ms>=?2 AND observed_ms<?3
-                 ORDER BY observed_ms LIMIT 10))",
+    let mut count = c.prepare_cached(
+        "SELECT count(*) FROM raw WHERE source=? AND observed_ms>=? AND observed_ms<?",
+    )?;
+    let mut sizes = c.prepare_cached(
+        "SELECT length(source)+length(id)+octet_length(payload)+6 FROM raw
+         WHERE source=? AND observed_ms>=? AND observed_ms<? ORDER BY observed_ms LIMIT 10",
     )?;
     let (mut rows, mut bytes) = (0, 0);
     for part in 0..PARTS {
-        let from = from + part * step;
-        let (n, each): (i64, Option<f64>) = q
-            .query_row(params![source, from, from + step], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?;
+        let of = params![source, from + part * step, from + (part + 1) * step];
+        let n: i64 = count.query_row(of, |r| r.get(0))?;
         rows += n;
-        bytes += (each.unwrap_or(0.0) * n as f64) as i64;
+        bytes += n * mean(&mut sizes, of, rowid)?;
     }
     Ok((rows, bytes))
 }
@@ -1527,28 +1551,23 @@ pub fn compact_without_books(path: &Path, keep_books_hours: u32, time: i64) -> R
 /// Copies the raw rows into the compacted file, in their order. What an older version stored
 /// whole of the venue's trade list is cut down to what is kept of new rows.
 fn copy_raw(tx: &Connection) -> Result<()> {
-    let others = |of: &str| {
-        format!(
-            "INSERT INTO main.raw SELECT source,id,observed_ms,payload FROM src_compact.raw
-             WHERE source{of}'rest'"
-        )
-    };
-    tx.execute(&others("<"), [])?;
-    let mut read = tx.prepare(
-        "SELECT id,observed_ms,payload FROM src_compact.raw WHERE source='rest' ORDER BY id",
-    )?;
-    let mut store = tx.prepare("INSERT INTO main.raw VALUES('rest',?,?,?)")?;
+    let mut store = tx.prepare("INSERT INTO main.raw VALUES(?,?,?,?)")?;
+    let mut read =
+        tx.prepare("SELECT source,id,observed_ms,payload FROM src_compact.raw ORDER BY source,id")?;
     let mut rows = read.query([])?;
     while let Some(r) = rows.next()? {
-        let payload = r.get_ref(2)?.as_str()?;
-        let cut = crate::matches::cut_down(payload);
+        let (source, payload) = (r.get_ref(0)?.as_str()?, r.get_ref(3)?.as_str()?);
+        let cut = match source {
+            "rest" | "signer" => crate::matches::cut_down(payload),
+            _ => None,
+        };
         store.execute(params![
-            r.get_ref(0)?.as_str()?,
-            r.get::<_, i64>(1)?,
+            source,
+            r.get_ref(1)?.as_str()?,
+            r.get::<_, i64>(2)?,
             cut.as_deref().unwrap_or(payload)
         ])?;
     }
-    tx.execute(&others(">"), [])?;
     Ok(())
 }
 /// The same, but a command that is just running gets `wait` to finish.
@@ -2547,62 +2566,149 @@ mod tests {
         Ok(())
     }
 
+    /// The two tables as they were made before.
+    const OLD_FORM: &str =
+        "CREATE TABLE kv(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+        CREATE TABLE raw(source TEXT NOT NULL, id TEXT NOT NULL, observed_ms INTEGER NOT NULL,
+            payload TEXT NOT NULL, PRIMARY KEY(source, id)) WITHOUT ROWID;";
+    fn without_rowid(c: &Connection, table: &str) -> Result<bool> {
+        let made: String =
+            c.query_row("SELECT sql FROM sqlite_master WHERE name=?", [table], |r| {
+                r.get(0)
+            })?;
+        Ok(made.contains("WITHOUT ROWID"))
+    }
+
     /// Trades that an older version stored whole are cut down when the file is made anew. Each
-    /// is still there, and so is every other raw row, as it was.
+    /// is still there, and so is every other row, as it was. The tables get the form of a new
+    /// ledger, in which a row takes no more than its own length. Done once more, nothing
+    /// changes, and the ledger goes on as before.
     #[test]
     fn a_compaction_cuts_stored_trades_down_to_what_is_kept() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("live.sqlite");
         let t = 1_800_000_000_000i64;
         let who = "0x00000000000000000000000000000000000000a1";
-        let whole = |n: i64| {
-            let makers: Vec<Value> = (0..20)
-                .map(|i| json!({"signer": format!("0x{i:040x}"), "amount": "1", "pad": "y".repeat(300)}))
-                .chain([json!({"signer": who, "amount": n})])
-                .collect();
-            json!({"row": {"id": n, "market": {"id": 9, "description": "x".repeat(2_000)}, "makers": makers},
-                "target": {"wallet": who, "qty": "1"}})
+        let row = |n: i64| {
+            let leg = |who: String| json!({"signer": who, "amount": n, "pad": "y".repeat(300)});
+            let makers: Vec<Value> = (0..n % 9).map(|i| leg(format!("0x{i:040x}"))).collect();
+            json!({"id": n, "market": {"id": 9, "description": "x".repeat(2_000)},
+                "taker": leg(who.into()), "makers": makers})
         };
+        let kept = |n: i64| json!({"id": n, "market": {"id": 9}, "makersTotal": n % 9});
         {
+            let c = Connection::open(&path)?;
+            c.execute_batch(OLD_FORM)?;
+        }
+        {
+            // A ledger from before keeps its tables, and works with them.
             let mut c = open(&path)?;
+            assert!(without_rowid(&c, "raw")? && without_rowid(&c, "kv")?);
             write(&mut c, |tx| {
                 for n in 0..200 {
-                    raw(tx, "rest", &format!("r{n:03}"), t + n, &whole(n))?;
+                    let leg = json!({"row": row(n), "target": {"wallet": who, "qty": n}});
+                    assert!(raw(tx, "rest", &format!("r{n:03}"), t + n, &leg)?);
+                    assert!(!raw(tx, "rest", &format!("r{n:03}"), t, &json!({}))?);
+                    raw(tx, "signer", &format!("s{n:03}"), t + n, &row(n))?;
+                    raw(
+                        tx,
+                        "chain",
+                        &format!("c{n:03}"),
+                        t + n,
+                        &json!({"log": "z".repeat(1_000)}),
+                    )?;
+                    for value in ["first", "last"] {
+                        put(
+                            tx,
+                            &format!("diag:{n:03}"),
+                            &format!("{value} {}", "d".repeat(1_200)),
+                        )?;
+                    }
                 }
-                for source in ["chain", "own", "signer", "unmapped"] {
-                    raw(tx, source, "x", t, &json!({"makers": [1, 2], "of": source}))?;
-                }
-                raw(tx, "rest", "unreadable", t, &json!({"row": 1}))
+                raw(tx, "rest", "unreadable", t, &json!({"row": 1}))?;
+                raw(tx, "own", "x", t, &json!({"makers": [1, 2]}))
             })?;
         }
-        let out = compact_without_books(&path, 0, t)?;
-        assert_eq!(out["integrity_check"], "ok");
-        let (before, after) = (&out["before_bytes"], &out["after_bytes"]);
+        let first = compact_without_books(&path, 0, t)?;
+        assert_eq!(first["integrity_check"], "ok");
+        let size = |out: &Value, when: &str| out[when].as_u64().unwrap();
+        let (before, after) = (size(&first, "before_bytes"), size(&first, "after_bytes"));
+        assert!(after * 4 < before, "{before} {after}");
+        let second = compact_without_books(&path, 0, t)?;
         assert!(
-            after.as_u64().unwrap() * 5 < before.as_u64().unwrap(),
-            "{before} {after}"
+            size(&second, "after_bytes").abs_diff(after) < 40_000,
+            "{second}"
         );
-        let c = open_readonly(&path)?;
-        let mut q =
-            c.prepare("SELECT source,id,observed_ms,payload FROM raw ORDER BY source,id")?;
-        let rows: Vec<(String, String, i64, String)> = q
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        assert_eq!(rows.len(), 205);
-        for (source, id, at, payload) in rows {
-            let v: Value = serde_json::from_str(&payload)?;
-            let Some(n) = id.strip_prefix('r').and_then(|n| n.parse::<i64>().ok()) else {
-                let want = match id == "unreadable" {
-                    true => json!({"row": 1}),
-                    false => json!({"makers": [1, 2], "of": source}),
-                };
-                assert_eq!((v, at), (want, t), "{source}");
-                continue;
-            };
-            assert_eq!((at, &v["target"]), (t + n, &whole(n)["target"]));
-            let row = json!({"id": n, "market": {"id": 9}, "makersTotal": 21,
-                "makers": [{"signer": who, "amount": n}]});
-            assert_eq!(v["row"], row);
+
+        let mut c = open(&path)?;
+        assert!(!without_rowid(&c, "raw")? && !without_rowid(&c, "kv")?);
+        let read = |c: &Connection, id: &str| -> Result<(i64, Value)> {
+            let sql = "SELECT observed_ms,payload FROM raw WHERE id=?";
+            let (at, payload): (i64, String) =
+                c.query_row(sql, [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok((at, serde_json::from_str(&payload)?))
+        };
+        for n in 0..200 {
+            let leg = json!({"row": kept(n), "target": {"wallet": who, "qty": n}});
+            assert_eq!(read(&c, &format!("r{n:03}"))?, (t + n, leg));
+            assert_eq!(read(&c, &format!("s{n:03}"))?, (t + n, kept(n)));
+            let log = json!({"log": "z".repeat(1_000)});
+            assert_eq!(read(&c, &format!("c{n:03}"))?, (t + n, log));
+            let value: Option<String> = get(&c, &format!("diag:{n:03}"))?;
+            assert!(value.is_some_and(|v| v.starts_with("last ") && v.len() == 1_205));
+        }
+        assert_eq!(read(&c, "unreadable")?, (t, json!({"row": 1})));
+        assert_eq!(read(&c, "x")?, (t, json!({"makers": [1, 2]})));
+        let rows: i64 = c.query_row("SELECT count(*) FROM raw", [], |r| r.get(0))?;
+        assert_eq!(rows, 602);
+        // What is there is not added again, and a value takes the place of the one before.
+        write(&mut c, |tx| {
+            assert!(!raw(tx, "rest", "r001", t, &json!({}))?);
+            assert!(raw(tx, "rest", "r999", t, &json!({}))?);
+            put(tx, "diag:001", "new")
+        })?;
+        assert_eq!(get::<String>(&c, "diag:001")?.as_deref(), Some("new"));
+        Ok(())
+    }
+
+    /// The room that a row takes is told as the file has it, in both forms of a table. What is
+    /// too long for the tree gets pages of its own, and there are more of those without a rowid.
+    #[test]
+    fn the_room_of_a_row_is_that_of_the_file() -> Result<()> {
+        for (bytes, ordinary, without) in [
+            (1_002, 1_002, 1_002),
+            (1_003, 1_003, 4_585),
+            (4_061, 4_061, 4_585),
+            (4_062, 4_585, 4_585),
+            (5_200, 5_204, 8_681),
+        ] {
+            assert_eq!(on_disk(bytes, true), ordinary, "{bytes}");
+            assert_eq!(on_disk(bytes, false), without, "{bytes}");
+        }
+        // Against files: 400 rows of one length, and the room that is told for them.
+        for old in [false, true] {
+            for payload in [500, 1_300, 5_000, 12_000] {
+                let dir = tempfile::tempdir()?;
+                let path = dir.path().join("x.sqlite");
+                if old {
+                    Connection::open(&path)?.execute_batch(OLD_FORM)?;
+                }
+                let mut c = open(&path)?;
+                c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+                let before = std::fs::metadata(&path)?.len();
+                write(&mut c, |tx| {
+                    (0..400).try_for_each(|n| {
+                        let id = crate::protocol::keccak(format!("{n}"));
+                        raw(tx, "rest", &id, 1_000 + n, &"x".repeat(payload - 2)).map(drop)
+                    })
+                })?;
+                let told = weights(&c)?;
+                c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+                let grown = (std::fs::metadata(&path)?.len() - before) as f64;
+                // The tree is not full, and there are the indexes.
+                let share = told[0].2 as f64 / grown;
+                assert!((0.55..1.0).contains(&share), "{old} {payload}: {share}");
+            }
         }
         Ok(())
     }
@@ -2653,6 +2759,14 @@ mod tests {
         assert!((1_850..1_950).contains(&kb[0]), "{kb:?}");
         assert!((300..700).contains(&kb[1]), "{kb:?}");
         assert_eq!(kb[2..], [160, 80, 5]);
+        // In a table of the old form, those of 1 kB take a page of their own as well.
+        c.execute_batch("ALTER TABLE raw RENAME TO was; DROP INDEX raw_source_observed;")?;
+        c.execute_batch(OLD_FORM.split_once(';').unwrap().1)?;
+        c.execute_batch(
+            "INSERT INTO raw SELECT * FROM was;
+             CREATE INDEX raw_source_observed ON raw(source, observed_ms);",
+        )?;
+        assert!((2_200..2_350).contains(&(weights(&c)?[0].2 / 1_000)));
         let sizes = [
             (47 << 20, "47 MB"),
             (1 << 30, "1.0 GB"),

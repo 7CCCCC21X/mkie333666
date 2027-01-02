@@ -3,11 +3,15 @@ PRAGMA journal_mode=WAL;
 PRAGMA synchronous=FULL;
 BEGIN IMMEDIATE;
 CREATE TABLE IF NOT EXISTS provisional(id TEXT PRIMARY KEY,block INTEGER NOT NULL,block_hash TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+-- These two were made WITHOUT ROWID before. Such a table keeps no more than a quarter of a
+-- page of a row in the tree, and the rest in pages of its own: a row of 1.1 kB took 4.6 kB,
+-- and most rows here are of that size. A ledger from before keeps its form until it is
+-- compacted. Both forms are read and written in the same way, also by older versions.
+CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS raw(
   source TEXT NOT NULL, id TEXT NOT NULL, observed_ms INTEGER NOT NULL, payload TEXT NOT NULL,
   PRIMARY KEY(source, id)
-) WITHOUT ROWID;
+);
 CREATE TABLE IF NOT EXISTS alerts(
   id TEXT PRIMARY KEY, kind TEXT NOT NULL, created_ms INTEGER NOT NULL, body TEXT NOT NULL
 );

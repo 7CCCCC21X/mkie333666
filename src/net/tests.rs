@@ -2801,6 +2801,7 @@ async fn an_account_that_was_read_is_asked_only_for_what_is_new() -> Result<()> 
     );
     let (heard, have, v2, strict) = (asked.clone(), trades.clone(), down.clone(), refuses.clone());
     let signer = who.clone();
+    let quotes = AtomicU64::new(0);
     let mock = Mock::start(move |line, _| {
         let path = line.split_whitespace().nth(1).unwrap_or_default().to_owned();
         let of = |key: &str| {
@@ -2816,9 +2817,12 @@ async fn an_account_that_was_read_is_asked_only_for_what_is_new() -> Result<()> 
         if strict.load(SeqCst) && newer.is_some() {
             return (400, json!({"success": false}));
         }
+        // A row has the best offers of the moment, so that no two readings of it are the same.
+        let best = json!({"price": "0.5", "size": quotes.fetch_add(1, SeqCst)});
+        let outcome = json!({"name": "Up", "indexSet": 1, "bestBid": best});
         let row = |t: i64| json!({"market": {"id": 77, "description": "x".repeat(3_000)}, "executedAt": t,
             "transactionHash": keccak(format!("tx{t}")), "amountFilled": "100", "priceExecuted": "0.5",
-            "taker": {"signer": signer, "quoteType": "Bid", "outcome": "Up", "amount": "100",
+            "taker": {"signer": signer, "quoteType": "Bid", "outcome": outcome, "amount": "100",
                 "hash": keccak(format!("o{t}")), "price": "0.57", "fee": "0"},
             "makers": [{"signer": format!("0x{:040x}", 5), "pad": "y".repeat(3_000)}]});
         // The newest first, two to a page.
@@ -2888,12 +2892,17 @@ async fn an_account_that_was_read_is_asked_only_for_what_is_new() -> Result<()> 
     );
     assert!(calls[0].1.is_some() && calls[0].1 == calls[1].1);
     assert_eq!(last("last_bet_api")?, Some(t - 1));
-    let (n, longest): (i64, i64) = c.query_row(
-        "SELECT count(*),max(length(payload)) FROM raw WHERE source='signer'",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    assert!(n == 3 && longest < 700, "{n} {longest}");
+    // Each is stored once, however often it is read within the overlap, and is short.
+    for _ in 0..2 {
+        let (n, longest): (i64, i64) = c.query_row(
+            "SELECT count(*),max(length(payload)) FROM raw WHERE source='signer'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert!(n == 3 && longest < 700, "{n} {longest}");
+        net.scan(None, Some(&who)).await?;
+        assert_eq!(since().len(), 3);
+    }
 
     // A market is asked for in that way from the first time on.
     net.scan(Some(&m), None).await?;

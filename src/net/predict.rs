@@ -1582,8 +1582,12 @@ impl Network {
                             let mut latest = latest_api_ms;
                             for payload in &batch {
                                 if row_matches_signer(payload, &a) {
-                                    let key = keccak(format!("{a}:{payload}"));
-                                    db::raw(c, "signer", &key, stamp, &matches::kept(payload, &a))?;
+                                    // By what is kept, which never changes. A row also has the
+                                    // best offers of the moment: read again within the overlap,
+                                    // the same trade was another row, and was stored each time.
+                                    let kept = matches::kept(payload, Some(&a));
+                                    let key = keccak(format!("{a}:{kept}"));
+                                    db::raw(c, "signer", &key, stamp, &kept)?;
                                     if let Ok(ts) =
                                         field(payload, &["executedAt", "createdAt", "timestamp"])
                                             .and_then(timestamp)

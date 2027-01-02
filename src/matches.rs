@@ -193,40 +193,74 @@ fn named<'a>(leg: &'a Value, who: &str) -> Option<&'a str> {
         .into_iter()
         .find(|a| a.eq_ignore_ascii_case(who))
 }
-/// What is kept of a row that the venue's interface listed, for the account `who`. Each row
+/// What is kept of a row that the venue's interface listed: what names the trade and says how
+/// much it was, the id of its market, how many offers it took, and the legs of `who`. Each row
 /// repeats all there is to say of its market, which is the larger half of a short one, and has
-/// everybody in it whose offers were taken, with the outcome spelled out for each. Stored
-/// whole and once per account, such rows were most of what a ledger grew by. Of the market
-/// the id is kept, and of the offers those of `who` and how many there were.
-pub fn kept(row: &Value, who: &str) -> Value {
+/// everybody in it, with the outcome spelled out for each. Stored whole, and once more for
+/// each account, such rows were most of what a ledger grew by. Short ones also matter for the
+/// form of the table: see `migration.sql`.
+pub fn kept(row: &Value, who: Option<&str>) -> Value {
     let Some(all) = row.as_object() else {
         return row.clone();
     };
     let mut out = serde_json::Map::new();
+    let mut legs = vec![];
     for (key, value) in all {
-        let value = match (key.as_str(), value) {
-            ("market", Value::Object(_)) => serde_json::json!({"id": value["id"]}),
+        match (key.as_str(), value) {
+            ("market", Value::Object(_)) => {
+                out.insert(key.clone(), serde_json::json!({"id": value["id"]}));
+            }
             ("makers", Value::Array(makers)) => {
                 out.insert("makersTotal".into(), makers.len().into());
-                let own = makers.iter().filter(|leg| named(leg, who).is_some());
-                own.cloned().collect()
+                legs.extend(makers.iter().map(|leg| (key, leg)));
             }
-            _ => value.clone(),
-        };
-        out.insert(key.clone(), value);
+            ("taker", Value::Object(_)) => legs.push((key, value)),
+            (_, Value::Object(_) | Value::Array(_) | Value::Null) => {}
+            _ => {
+                out.insert(key.clone(), value.clone());
+            }
+        }
     }
+    let Some(who) = who else {
+        return Value::Object(out);
+    };
+    let own = legs
+        .into_iter()
+        .filter(|(_, leg)| named(leg, who).is_some())
+        .map(|(role, leg)| {
+            let plain = |(_, v): &(&String, &Value)| !(v.is_object() || v.is_array());
+            let fields = leg.as_object().into_iter().flatten().filter(plain);
+            let mut own: serde_json::Map<_, _> =
+                fields.map(|(k, v)| (k.clone(), v.clone())).collect();
+            own.insert("role".into(), role.as_str().into());
+            for (of, name) in [
+                ("outcome", "name"),
+                ("outcome", "indexSet"),
+                ("fee", "amount"),
+                ("fee", "type"),
+            ] {
+                if leg[of][name] != Value::Null {
+                    own.insert(format!("{of}.{name}"), leg[of][name].clone());
+                }
+            }
+            Value::Object(own)
+        });
+    out.insert("own".into(), own.collect());
     Value::Object(out)
 }
-/// The same for a stored leg that an older version kept with the whole row. None if there is
-/// nothing to cut, or it cannot be read.
+/// The same for a row that an older version stored whole: a leg with its row, or the row by
+/// itself. None if there is nothing to cut, or it cannot be read.
 pub fn cut_down(stored: &str) -> Option<String> {
-    let mut leg = serde_json::from_str::<Value>(stored).ok()?;
-    let who = leg["target"]["wallet"].as_str()?.to_owned();
-    if !leg["row"]["makers"].is_array() || leg["row"].get("makersTotal").is_some() {
+    let mut all = serde_json::from_str::<Value>(stored).ok()?;
+    let row = match all.get("target") {
+        Some(_) => all.get_mut("row")?,
+        None => &mut all,
+    };
+    if !row["makers"].is_array() {
         return None;
     }
-    leg["row"] = kept(&leg["row"], &who);
-    Some(leg.to_string())
+    *row = kept(row, None);
+    Some(all.to_string())
 }
 /// Key prefix: a REST leg of a wallet from before the chain side fetched that wallet's fills.
 const UNTRACKED: &str = "untracked:";
@@ -329,7 +363,8 @@ pub fn record(
             continue;
         }
         let id = keccak(format!("{key}:{event}:{occurrence}"));
-        let payload = serde_json::json!({"row":kept(row, &leg.wallet),"target":leg});
+        // The leg itself has what the row says of the account.
+        let payload = serde_json::json!({"row":kept(row, None),"target":leg});
         if !db::raw(c, "rest", &id, observed, &payload)? {
             let prev: String = c
                 .prepare_cached("SELECT payload FROM raw WHERE source='rest' AND id=?")?
@@ -478,31 +513,38 @@ mod tests {
         Ok(m)
     }
 
-    /// A trade is stored with what is known of it and of the account, and without the other
-    /// makers and the description of its market. Listed again, it is the same trade: nothing
-    /// is added. With another amount it still stops the market, also where an older version
+    /// A trade is stored by what names it and the leg of the account, without the others in it
+    /// and the description of its market. Listed again, it is the same trade: nothing is
+    /// added. With another amount it still stops the market, also where an older version
     /// stored the whole row.
     #[test]
     fn a_listed_trade_is_stored_without_its_market_and_the_others_in_it() -> Result<()> {
         let whole = row("10");
-        let cut = kept(&whole, WHO);
-        assert_eq!(cut["market"], json!({"id": 77}));
-        assert_eq!(cut["makersTotal"], 3);
-        assert_eq!(cut["makers"], json!([whole["makers"][1]]));
-        for key in [
-            "taker",
-            "amountFilled",
-            "priceExecuted",
-            "settlementId",
-            "transactionHash",
-            "executedAt",
-        ] {
-            assert_eq!(cut[key], whole[key], "{key}");
-        }
-        // The taker is always in it, and a row that says nothing of these is left as it is.
-        assert_eq!(kept(&whole, "0x0")["makers"], json!([]));
-        assert_eq!(kept(&json!({"a": 1}), WHO), json!({"a": 1}));
-        assert_eq!(kept(&json!([1]), WHO), json!([1]));
+        let trade = json!({
+            "market": {"id": 77}, "makersTotal": 3, "amountFilled": "30",
+            "priceExecuted": "0.5", "settlementId": "s1", "transactionHash": keccak("tx"),
+            "executedAt": "2027-01-02T15:53:04.000Z",
+        });
+        assert_eq!(kept(&whole, None), trade);
+        // For an account, also what it did itself.
+        let of = |who: &str| kept(&whole, Some(who));
+        let own = json!([{
+            "role": "makers", "signer": whole["makers"][1]["signer"], "hash": keccak("his"),
+            "quoteType": "Ask", "amount": "10", "price": "0.5", "outcome.name": "Up",
+            "outcome.indexSet": 1, "fee.amount": "1", "fee.type": "SHARES",
+        }]);
+        let mut with = trade.clone();
+        with["own"] = own;
+        assert_eq!(of(WHO), with);
+        let taker = of(whole["taker"]["signer"].as_str().unwrap());
+        assert_eq!(taker["own"][0]["role"], "taker");
+        assert_eq!(taker["own"][0]["hash"], keccak("t"));
+        assert_eq!(of("0x0")["own"], json!([]));
+        // What is no row of the kind is left as it is.
+        assert_eq!(kept(&json!({"a": 1}), None), json!({"a": 1}));
+        assert_eq!(kept(&json!([1]), Some(WHO)), json!([1]));
+        // Each fits into a quarter of a page, with the longest numbers.
+        assert!(of(WHO).to_string().len() < 800, "{}", of(WHO));
 
         let m = market()?;
         let targets = BTreeSet::from([WHO.to_owned()]);
@@ -520,8 +562,8 @@ mod tests {
                 )
             };
             let leg: Value = serde_json::from_str(&stored()?)?;
-            assert_eq!(leg["row"], cut);
-            assert!(stored()?.len() < whole.to_string().len() / 2);
+            assert_eq!(leg["row"], trade);
+            assert!(stored()?.len() < 800, "{leg}");
             if older {
                 let whole = json!({"row": whole, "target": leg["target"]}).to_string();
                 c.execute("UPDATE raw SET payload=? WHERE source='rest'", [&whole])?;
@@ -537,8 +579,12 @@ mod tests {
             assert_eq!(read(&c, &row("11"))?, 0);
             assert!(db::flag(&c, "lock:77")?, "older {older}");
         }
-        for unreadable in ["", "{}", "[1]", r#"{"row":{},"target":{"wallet":"0x1"}}"#] {
-            assert_eq!(cut_down(unreadable), None, "{unreadable}");
+        // A row that was stored by itself, for an account.
+        let by_itself = cut_down(&whole.to_string()).context("nothing was cut")?;
+        assert_eq!(serde_json::from_str::<Value>(&by_itself)?, trade);
+        assert_eq!(cut_down(&by_itself), None);
+        for other in ["", "{}", "[1]", r#"{"row":{},"target":{"wallet":"0x1"}}"#] {
+            assert_eq!(cut_down(other), None, "{other}");
         }
         Ok(())
     }

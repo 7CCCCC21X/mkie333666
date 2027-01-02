@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use predict_cluster::{
-    check,
+    ahead, check,
     config::{Config, Watchlist, read_json},
     db::{self, Control},
     follow,
@@ -81,6 +81,11 @@ enum Command {
     Review,
     /// 份额核对：按跟单对象列出对方买入的份额、我们买上的份额和其余份额没跟的原因，与 Telegram /shares 相同
     Shares {
+        /// 哪一天：昨天、前天或 2026-12-18 这样的日期，省略是今天
+        day: Option<String>,
+    },
+    /// 提前看：节点提前推送的平台结算交易里，跟单对象的成交能早多久看到、按它提前下了几单，与 Telegram /ahead 相同。开关在 Telegram 私信里（/ahead、/aheadbuy）
+    Ahead {
         /// 哪一天：昨天、前天或 2026-12-18 这样的日期，省略是今天
         day: Option<String>,
     },
@@ -799,6 +804,7 @@ async fn main() -> Result<()> {
         | Command::Orders
         | Command::Review
         | Command::Shares { .. }
+        | Command::Ahead { .. }
         | Command::Quality => {
             // One snapshot, while the service keeps writing.
             let tx = c.transaction()?;
@@ -808,6 +814,11 @@ async fn main() -> Result<()> {
                 Command::Review => review::page(&tx, &cfg, &w, now())?,
                 Command::Shares { day } => {
                     review::shares_page(&tx, &cfg, &w, day.as_deref().unwrap_or(""), now())?
+                }
+                Command::Ahead { day } => {
+                    let on = predict_cluster::risk::Risk::watches_ahead(&tx)?;
+                    let copied = follow::copied(&tx, &cfg, &w)?;
+                    ahead::page(&tx, on, &copied, day.as_deref().unwrap_or(""), now())?
                 }
                 Command::Quality => review::quality_page(&tx, &cfg, &w, now())?,
                 _ => check::text(&tx, &cfg, &w, now())?,

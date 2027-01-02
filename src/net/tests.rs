@@ -6508,7 +6508,10 @@ async fn latency_test_times_each_block_alone_and_saves_hosts_only() -> Result<()
         (s["order"]["n"].clone(), s["order"]["p50"].clone()),
         (json!(2), json!(0.01))
     );
-    assert_eq!(s["commit"]["n"], 40);
+    assert_eq!(
+        (&s["commit"]["n"], &s["commit_soft"]["n"]),
+        (&json!(40), &json!(40))
+    );
     assert_eq!(
         (s["api"]["n"].clone(), s["api_status"].clone()),
         (json!(10), json!(200))
@@ -6516,7 +6519,9 @@ async fn latency_test_times_each_block_alone_and_saves_hosts_only() -> Result<()
     assert!(s["api_first"].as_f64().is_some());
     let e = &report["estimates"];
     let p50 = |v: &Value| v["p50"].as_f64().unwrap();
-    let local = p50(&s["decision"]) + p50(&s["order"]) + p50(&s["commit"]);
+    // The decision is written without waiting for the disk, and the marker of an order that
+    // is about to be sent waits for it: once on the way to a live order, not twice.
+    let local = p50(&s["decision"]) + p50(&s["order"]) + p50(&s["commit_soft"]);
     // A taker buy is decided once its sweep has been silent for 30 ms. Every header
     // here came sooner, so each block's buy counts from arrival plus the gap.
     assert_eq!(report["settings"]["buy_quiet_ms"], 30);
@@ -6524,6 +6529,7 @@ async fn latency_test_times_each_block_alone_and_saves_hosts_only() -> Result<()
     assert!((p50(&e["paper_buy"]) - p50(&s["push"]) - 30.0 - local).abs() < 0.02);
     assert!(p50(&e["paper_buy"]) > p50(&s["ready"]) + local + 10.0);
     assert!(p50(&e["paper_sell"]) >= p50(&e["paper_buy"]));
+    assert!((p50(&e["live_sent"]) - p50(&e["paper_buy"]) - p50(&s["commit"])).abs() < 0.02);
     assert!(p50(&e["live_ack"]) > p50(&e["live_sent"]));
     // Saved for review, with host names and nothing of the paths or queries.
     let (id, stored): (i64, String) =
@@ -6555,6 +6561,17 @@ async fn latency_test_times_each_block_alone_and_saves_hosts_only() -> Result<()
     ] {
         assert!(text.contains(part), "{part}\n{text}");
     }
+    // One node here, so nothing is said of others. With several, only the first was measured
+    // while the bot listens to all of them.
+    assert_eq!(report["nodes"]["wss_nodes"], 1);
+    assert!(!text.contains("只测了第一个"), "{text}");
+    let mut several = report.clone();
+    several["nodes"]["wss_nodes"] = json!(3);
+    let text = latency::text(&several);
+    assert!(
+        text.contains("配置了 3 个 BSC WSS 节点，本次只测了第一个"),
+        "{text}"
+    );
     // A run saved before buys waited prints as it did.
     let mut old = report.clone();
     let settings = old["settings"].as_object_mut().unwrap();

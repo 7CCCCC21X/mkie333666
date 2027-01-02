@@ -340,10 +340,15 @@
     if (last < raw.length) p.append(document.createTextNode(raw.slice(last)));
     return p;
   }
+  // Throws when nothing was copied, so that the caller can say so.
   async function copyText(text) {
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      await navigator.clipboard.writeText(text);
-      return;
+      try {
+        await navigator.clipboard.writeText(text);
+        return;
+      } catch {
+        // Refused, as in a preview frame without the permission. The older way may work.
+      }
     }
     const ta = document.createElement('textarea');
     ta.value = text;
@@ -351,9 +356,14 @@
     ta.style.position = 'fixed';
     ta.style.opacity = '0';
     document.body.append(ta);
-    ta.select();
-    document.execCommand('copy');
-    ta.remove();
+    let copied = false;
+    try {
+      ta.select();
+      copied = document.execCommand('copy');
+    } finally {
+      ta.remove();
+    }
+    if (!copied) throw new Error('copy refused');
   }
 
   // ---------- DOM ----------
@@ -726,6 +736,9 @@
         data = null;
       }
       if (!res.ok) throw new ApiError((data && data.error) || '请求失败（' + res.status + '）');
+      // A saved change (ratio, limits, the list) is part of what 份额核对 says. The server
+      // works it out anew after one, so the page asks again and does not wait out its minute.
+      if (method === 'POST') sharesLastAt = 0;
       if (method === 'GET' && res.headers && typeof res.headers.get === 'function') {
         const etag = res.headers.get('ETag');
         if (etag) {
@@ -1388,6 +1401,10 @@
     } else {
       execParts.push('仅跟主动买入');
     }
+    if (L.ioc_buys) execParts.push('实盘买单可部分成交（IOC）');
+    if (L.final_sooner) execParts.push('确认加快开（按链上最终确认）');
+    if (L.ahead_buys) execParts.push('提前下单开（买入没上链就跟）');
+    else if (L.ahead_watch) execParts.push('提前看开（只记录）');
     let preRoundText;
     if (L.allow_pre_round === false) {
       preRoundText = '禁止盘前开仓（仅正式开盘后买入，不影响跟卖）';
@@ -1782,6 +1799,15 @@
     if ($('f-follow-maker-buys') && $('f-follow-maker-buys').value === 'on') {
       out.followMakerBuys = true;
     }
+    // The form has no input for the order type of a live buy: Telegram's /ioc sets it, and a
+    // save here keeps it as it is.
+    if (editBase && editBase.iocBuys) out.iocBuys = true;
+    // Nor one for how the bot's own orders and wallet count as confirmed: /final sets that.
+    if (editBase && editBase.finalSooner) out.finalSooner = true;
+    // Nor one for recording what the nodes push ahead of the chain: /ahead sets that.
+    if (editBase && editBase.aheadWatch) out.aheadWatch = true;
+    // Nor one for buying with a buy that is pushed ahead of the chain: /aheadbuy sets that.
+    if (editBase && editBase.aheadBuys) out.aheadBuys = true;
     const readPctZeroOpt = (id, label, key) => {
       const inp = $(id);
       const p = parseOptPctInput(inp.value, label, 0, 100);
@@ -2937,7 +2963,8 @@
       { label: '胜方', cell: (x) => (x.winner ? DIR[x.winner] || x.winner : '—') },
       { label: '对方均价', num: true, cell: (x) => x.leader_price },
       { label: '我们均价', num: true, cell: (x) => x.price || '—' },
-      { label: '出块到下单', num: true, cell: (x) => (x.delay_ms === null || x.delay_ms === undefined ? '—' : ms(x.delay_ms) + ' 毫秒') },
+      // A round opened by an order made before the buy was in a block has no such time.
+      { label: '出块到下单', num: true, cell: (x) => (x.delay_ms === null || x.delay_ms === undefined ? (x.ahead ? '上链前下单' : '—') : ms(x.delay_ms) + ' 毫秒') },
       { label: '买入花费', num: true, cell: (x) => usd(x.cost) },
       { label: '卖出所得', num: true, cell: (x) => (x.sells ? usd(x.proceeds) : '—') },
       { label: '结算可兑付', num: true, cell: (x) => (x.winner && x.payout !== null ? usd(x.payout) : '—') },
@@ -2991,10 +3018,10 @@
     数据源状态: 'neutral', 复核队列已满: 'warning', 未买上: 'warning', 未卖出: 'warning', 钱包风控冷却: 'warning',
     反向持仓提醒: 'warning', 链上记录: 'warning',
     退出队列已满: 'serious', 异常手续费告警: 'warning', 持仓比例偏离提醒: 'warning',
-    监控覆盖异常: 'warning', 持续查询失败: 'warning', 数据恢复: 'good',
+    监控覆盖异常: 'warning', 持续查询失败: 'warning', 数据恢复: 'good', 提前下单未兑现: 'warning',
   };
   const ALERT_GROUPS = {
-    risk: new Set(['紧急停止', '暂停新开仓', '自动恢复开仓', '开仓仍在暂停', '市场已冻结', '链上记录', '数据源状态', '复核队列已满', '本地恢复', '机器人状态', '机器人启动', '每日巡检', '钱包风控冷却', '反向持仓提醒', '退出队列已满', '异常手续费告警', '持仓比例偏离提醒', '监控覆盖异常', '持续查询失败', '数据恢复']),
+    risk: new Set(['紧急停止', '暂停新开仓', '自动恢复开仓', '开仓仍在暂停', '市场已冻结', '提前下单未兑现', '链上记录', '数据源状态', '复核队列已满', '本地恢复', '机器人状态', '机器人启动', '每日巡检', '钱包风控冷却', '反向持仓提醒', '退出队列已满', '异常手续费告警', '持仓比例偏离提醒', '监控覆盖异常', '持续查询失败', '数据恢复']),
     missed: new Set(['未买上', '未卖出']),
     trade: new Set(['实盘意图', '模拟跟单', '本人订单核对', '本期复盘', '首笔观察', '跳过', '手动接管已有持仓']),
     follow: new Set(['跟单名单已修改', '观察账号已添加', '屏蔽名单已修改', '自动跟单已开启', '自动跟单已关闭', '新关联账号', '余额超线', '风控已修改', '关联路径待复核', '资金钱包动向', '资金钱包已修改', 'Poly 名单已修改', 'Poly 地址待核对', '单钱包跟单比例已修改', '观察账号已删除', '观察账号已恢复', '自动唤醒']),
@@ -5473,8 +5500,10 @@
         ['决策，本账本最近的实时决策', s.decision],
         ['模拟下单：预留并记账', s.order],
         ['落盘一次，数据目录所在磁盘', s.commit],
-        ['Predict 接口往返', s.api],
       ];
+      // Runs from before the decision stopped waiting for the disk have no such row.
+      if (s.commit_soft !== undefined) stages.push(['记账一次，不等磁盘确认', s.commit_soft]);
+      stages.push(['Predict 接口往返', s.api]);
       // Runs from before pushed headers checked every header over HTTPS and have no comparison.
       if (s.header_https !== undefined) stages.push(['对照：收到推送 → HTTPS 节点答复区块头', s.header_https]);
       put('l-stages', table(spreadCols('阶段', [samples]), stages));
@@ -5490,6 +5519,7 @@
         notes.push('区块头用 WSS 节点推送的：' + num(k.header_pushed_first, 0) + ' 个区块在第一条成交日志之前就推送到了，' + num(k.header_pushed_after, 0) + ' 个在之后由推送补上，' + num(k.header_https_first, 0) + ' 个由 HTTPS 节点先答。');
         notes.push('推送和 HTTPS 等满 ' + wait + ' 毫秒都没拿到区块头的 ' + num(k.header_late, 0) + ' 个，常驻进程遇到这种区块会断开重连，其中的成交来不及跟单；HTTPS 节点先答了另一个区块 ' + num(k.hash_mismatch, 0) + ' 次，常驻进程遇到会停下等复核；WebSocket 重连 ' + num(k.reconnects, 0) + ' 次。');
       }
+      if (n.wss_nodes > 1) notes.push('配置了 ' + num(n.wss_nodes, 0) + ' 个 BSC WSS 节点，这次只测了第一个。常驻进程同时连着全部节点，每笔成交取最先推送的那个，实际收到推送只会和这里一样快或更快。');
       if (!s.decision) notes.push('该账本当时还没有实时决策，决策和模拟下单按 0 计，平时只有几十微秒。');
       if (r.api_key !== true) notes.push('当时未配置 PREDICT_API_KEY，接口回复 HTTP ' + (s.api_status ?? '—') + '，只测了网络往返。');
       notes.push('实盘两行用接口往返估算，测速不会真的下单。');

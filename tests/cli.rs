@@ -247,6 +247,30 @@ fn stops_says_nothing_while_trading_and_names_each_stop_with_the_way_out() -> Re
 }
 /// 份额核对 takes its day as a plain word, the way every action of live.sh takes what it
 /// needs: the person at the server cannot type an option with dashes.
+/// `ahead` is the page of Telegram's `/ahead`, for a day named by a plain word. It reads
+/// only: the switch is in the chat.
+#[test]
+fn what_was_pushed_ahead_is_shown_for_a_day_named_by_a_plain_word() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let run = |args: &[&str]| -> Result<(bool, String)> {
+        let out = bot(dir.path()).args(args).output()?;
+        Ok((out.status.success(), String::from_utf8(out.stdout)?))
+    };
+    let (ok, said) = run(&["ahead"])?;
+    assert!(ok && said.starts_with("提前看 · 今天 "), "{said}");
+    assert!(said.contains("\n【开关】关。发 /ahead on 打开\n"), "{said}");
+    let (ok, said) = run(&["ahead", "2026-12-01"])?;
+    assert!(ok && said.starts_with("提前看 · 2026-12-01\n"), "{said}");
+    let (ok, said) = run(&["ahead", "昨天"])?;
+    assert!(ok && said.starts_with("提前看 · 昨天 "), "{said}");
+    let (ok, said) = run(&["ahead", "x"])?;
+    assert!(ok && said.starts_with("看不懂这个日期"), "{said}");
+    // It is no switch.
+    let (ok, said) = run(&["ahead", "on"])?;
+    assert!(ok && said.starts_with("看不懂这个日期"), "{said}");
+    Ok(())
+}
+
 #[test]
 fn the_share_check_takes_its_day_as_a_plain_word() -> Result<()> {
     let dir = tempfile::tempdir()?;

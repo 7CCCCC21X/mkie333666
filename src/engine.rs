@@ -17,13 +17,13 @@ use crate::{
     units::*,
 };
 use anyhow::{Result, ensure};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     },
     time::Instant,
 };
@@ -917,6 +917,9 @@ pub struct Engine {
     in_flight_gap_hint: Mutex<BTreeSet<String>>,
     /// Notifies the background expiry task whenever a new wait/shadow is registered or dirty-flagged.
     wait_wake: Arc<tokio::sync::Notify>,
+    /// When the last order was made for a buy that no block held yet. 0: none that still
+    /// matters. Below zero: not asked yet since the start, the ledger knows.
+    ahead_bought: AtomicI64,
 }
 /// A market, a wallet, and a side of the market.
 type SaleSide = (String, String, Direction);
@@ -947,6 +950,44 @@ impl SalesSeen {
             self.at
         }
     }
+}
+/// The head of the id that the decision on a buy goes by where no block held the buy yet:
+/// then the transaction, the wallet and the side of the market, with colons between.
+pub const AHEAD_ID: &str = "ahead:";
+/// Why a fill is not bought with once its log comes: an order was made for it before.
+pub const AHEAD_BOUGHT: &str = "已提前下单";
+/// A trader who sold a side this short a time ago is going in and out of it. Its next buy
+/// is decided on when its log has come.
+const AHEAD_SOLD_MS: i64 = 3_000;
+/// For how long after such an order a fill is asked whether the order was made for it. A
+/// settlement that no block holds by then is given up: `ahead::LOST_MS`.
+const AHEAD_TOLD_MS: i64 = 120_000;
+/// A buy of a followed account in a transaction that a node has pushed and no block holds.
+#[derive(Clone, Copy, Debug)]
+pub struct Ahead<'a> {
+    pub tx: &'a str,
+    pub wallet: &'a str,
+    pub dir: Direction,
+    /// Whether the account's order is the one that the others were matched against.
+    pub taker: bool,
+    /// The shares it gets and what it pays, fees aside, over all of its orders in there.
+    pub qty: Amount,
+    pub cash: Amount,
+    /// The names that the exchange gives those orders.
+    pub orders: &'a [String],
+}
+impl Ahead<'_> {
+    pub fn id(&self) -> String {
+        format!("{AHEAD_ID}{}:{}:{}", self.tx, self.wallet, self.dir)
+    }
+}
+/// What became of such a buy.
+#[derive(Debug)]
+pub enum Early {
+    /// An order was made for it.
+    Bought(Box<Decision>),
+    /// None was, and nothing was written. Why, in a few words.
+    Left(&'static str),
 }
 pub struct Observation<'a> {
     pub fill: &'a Fill,
@@ -1075,6 +1116,7 @@ impl Engine {
             shadow_hint: Mutex::new(WaitHint::default()),
             in_flight_gap_hint: Mutex::new(BTreeSet::new()),
             wait_wake: Arc::new(tokio::sync::Notify::new()),
+            ahead_bought: AtomicI64::new(-1),
         }
     }
     #[cfg(feature = "exchange")]
@@ -1098,6 +1140,7 @@ impl Engine {
             shadow_hint: Mutex::new(WaitHint::default()),
             in_flight_gap_hint: Mutex::new(BTreeSet::new()),
             wait_wake: Arc::new(tokio::sync::Notify::new()),
+            ahead_bought: AtomicI64::new(-1),
         }
     }
     /// Bumps the network epoch on WS disconnect/reconnect so pre-disconnect limit waits cancel (BUG 05).
@@ -2029,6 +2072,7 @@ impl Engine {
         );
         let mut wait_sync: Option<BTreeMap<String, PendingWait>> = None;
         let decision = self.decide(c, &o, hold, &mut wait_sync)?;
+        let decision = self.told_ahead(c, f, decision, o.now)?;
         if f.side == Side::Sell {
             self.target_sale_booked(f, o.now);
         }
@@ -2205,9 +2249,15 @@ impl Engine {
             format!("\n{tx_url}")
         };
         let target_avg = f.cash.ratio(ONE, f.qty).ok().map(price);
+        // A buy that no block held yet when the order was made for it.
+        let ahead = if f.id.starts_with(AHEAD_ID) {
+            "，还没上链"
+        } else {
+            ""
+        };
         let target_line = match target_avg {
             Some(avg) => format!(
-                "市场 {} · 目标{}{}，{} U / {} 份（均价 {avg}）",
+                "市场 {} · 目标{}{}，{} U / {} 份（均价 {avg}）{ahead}",
                 f.market,
                 f.side.cn(),
                 f.dir.cn(),
@@ -2686,6 +2736,318 @@ impl Engine {
             self.clear_in_flight_gap_market(&market.id);
         }
         Ok(None)
+    }
+
+    /// Buys with a followed account whose buy a node has pushed and that no block holds
+    /// yet: see `crate::ahead` for what is pushed and whose word is taken for it.
+    ///
+    /// What the ledger knows of the account's holding is left as the chain has shown it.
+    /// The order is sized as if the buy had come, by the rules and limits of a buy that
+    /// did, and it is all that is kept: where none is made, nothing is written, and the
+    /// fill is decided on as always once its log comes. That decision then finds our order
+    /// on its way or our share bought, and buys no second time: the share of a net position
+    /// is counted from what we hold.
+    ///
+    /// Only for an account that is followed by share of its net position, and only where
+    /// a single buy is followed at once. The buy may never settle. Then the order stands
+    /// for itself, within the limits of one order.
+    pub fn ingest_ahead(
+        &self,
+        c: &Connection,
+        seen: &Ahead<'_>,
+        market: &Market,
+        book: Option<&Book>,
+        observed: i64,
+        time: i64,
+    ) -> Result<Early> {
+        let started = Instant::now();
+        #[cfg(feature = "exchange")]
+        let live = self.exchange.is_some();
+        #[cfg(not(feature = "exchange"))]
+        let live = false;
+        ensure!(live == db::flag(c, "live")?, "执行器与账本命名空间不符");
+        let (cfg, wallet, dir) = (&self.cfg, seen.wallet, seen.dir);
+        let risk = Risk::load(c, cfg)?;
+        if !risk.ahead_buys {
+            return Ok(Early::Left("开关已关"));
+        }
+        if seen.qty < MIN_SHARES || seen.cash == ZERO || seen.cash > seen.qty {
+            return Ok(Early::Left("这笔买入的数量或价格不对"));
+        }
+        // The layout of a settlement is only known for exchanges of the older kind.
+        if market.protocol != crate::protocol::Protocol::Legacy
+            || market.asset != cfg.asset
+            || market.seconds != cfg.seconds
+            || market.end.checked_sub(market.start) != Some(cfg.seconds * 1000)
+            || time < market.trade_open()
+            || time >= market.end
+            || market.valid_until < time
+            || db::get::<Direction>(c, &format!("winner:{}", market.id))?.is_some()
+        {
+            return Ok(Early::Left("这一场不在可跟的范围内"));
+        }
+        if market.end - time < cfg.cutoff {
+            return Ok(Early::Left("离收盘太近"));
+        }
+        if db::flag(c, "emergency")?
+            || db::flag(c, "reorg")?
+            || db::flag(c, "reconcile_only")?
+            || db::flag(c, &format!("lock:{}", market.id))?
+        {
+            return Ok(Early::Left("已紧急停止或这一场已冻结"));
+        }
+        if db::flag(c, "pause")? {
+            return Ok(Early::Left("已暂停开仓"));
+        }
+        let listed = match follow::has(c, wallet)? {
+            Some(listed) => listed,
+            None => self.configured.contains(wallet),
+        } && !follow::is_muted(c, wallet)?
+            && !cfg.own.iter().any(|own| own == wallet)
+            && !cfg.blocked.iter().any(|blocked| blocked == wallet);
+        if !listed {
+            return Ok(Early::Left("这个账号只观察、不跟单"));
+        }
+        let rules = crate::risk::wallet_rules(c)?;
+        if crate::net_pos::is_net_position_mode(&risk, rules.get(wallet)).is_none() {
+            return Ok(Early::Left("这个账号不是按净持仓比例跟"));
+        }
+        // A buy that has to cross a line first, or that others have to agree with, is
+        // decided on with what the ledger holds of it. Nothing of this one is in there.
+        if !risk.instant_follow || risk.effective_confirmations(cfg) > 1 {
+            return Ok(Early::Left("没开即时跟单，或要多个账号同向确认"));
+        }
+        if !seen.taker && !risk.follow_maker_buys {
+            return Ok(Early::Left("对方是挂单成交，没开跟挂单"));
+        }
+        if db::pending(c, None)? {
+            return Ok(Early::Left("还有订单在等结果"));
+        }
+        if live && (!db::flag(c, "funds_ready")? || !db::flag(c, "wallet_ready")?) {
+            return Ok(Early::Left("执行钱包还没核对好"));
+        }
+        if load_pending_exits(c)?
+            .iter()
+            .any(|x| x.market_id == market.id)
+        {
+            return Ok(Early::Left("这一场有卖出在排队"));
+        }
+        // Its logs have come already, by the feed that decisions are made on: this push
+        // is late, and the buy is in the account's holding.
+        let id = seen.id();
+        let known: bool = c
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM raw WHERE source='chain' AND id>?1||':' AND id<?1||';')
+                     OR EXISTS(SELECT 1 FROM decisions WHERE id=?2)",
+            )?
+            .query_row(
+                params![format!("{}{}", crate::protocol::FILL_ID, seen.tx), &id],
+                |r| r.get(0),
+            )?;
+        if known {
+            return Ok(Early::Left("这笔成交已经上链"));
+        }
+        let target =
+            db::get::<Target>(c, &format!("target:{}:{wallet}", market.id))?.unwrap_or_default();
+        if target.get(dir.opposite()) >= market.leftover() {
+            return Ok(Early::Left("对方同时持有另一边"));
+        }
+        if crate::risk::StreakState::load(c, time)?
+            .wallet_cooldown
+            .get(wallet)
+            .is_some_and(|until| *until > time)
+        {
+            return Ok(Early::Left("这个账号在连亏冷却中"));
+        }
+        if self.has_recent_target_sell(&market.id, wallet, dir, time - AHEAD_SOLD_MS, time) {
+            return Ok(Early::Left("对方刚卖过这一边"));
+        }
+        let Some(book) =
+            book.filter(|b| b.time <= time + CLOCK_SKEW_MS && time - b.time <= cfg.book_age)
+        else {
+            return Ok(Early::Left("盘口过期"));
+        };
+        let before = target.get(dir);
+        // The fee that a buy pays in shares is not known before its log. The account is
+        // taken to get all of them, which is a hundredth or so too many.
+        let after = before.plus(seen.qty)?;
+        let fill = Fill {
+            id,
+            block: 0,
+            index: 0,
+            tx: seen.tx.to_owned(),
+            time,
+            market: market.id.clone(),
+            wallet: wallet.to_owned(),
+            // One order goes by its name, so that its fills count as one buy when they
+            // come. Several go by a name of their own, as a merged burst does.
+            hash: match seen.orders {
+                [order] => order.clone(),
+                _ => format!("{AHEAD_ID}{}", seen.tx),
+            },
+            dir,
+            side: Side::Buy,
+            taker: seen.taker,
+            cash: seen.cash,
+            qty: seen.qty,
+            fee: ZERO,
+            fee_in_cash: false,
+        };
+        let (raw_vwap, recovered_vwap) =
+            check_exact_tick_recovery(fill.cash, fill.qty, market.tick(), 1)?;
+        let vwap = match risk.exact_tick_recovery {
+            true => recovered_vwap.unwrap_or(raw_vwap),
+            false => raw_vwap,
+        };
+        let signal = BuySignal {
+            vwap,
+            cash: fill.cash,
+            votes: 1,
+            passive: !fill.taker,
+            ..Default::default()
+        };
+        // Whatever an attempt writes that makes no order is taken back: a note of a buy
+        // that was missed would be made up for later, and the buy has not come.
+        c.execute_batch("SAVEPOINT ahead")?;
+        let mut no_wait = None;
+        let outcome = self.try_buy_from_book(
+            c,
+            &fill,
+            market,
+            book,
+            fill.cash,
+            fill.qty,
+            &signal,
+            raw_vwap,
+            recovered_vwap,
+            observed,
+            time,
+            None,
+            0,
+            false,
+            before,
+            after,
+            &[],
+            None,
+            &mut no_wait,
+            false,
+        );
+        let mut decision = match outcome {
+            Ok(BuyAttempt::Done(decision)) if decision.intent.is_some() => decision,
+            other => {
+                c.execute_batch("ROLLBACK TO ahead; RELEASE ahead")?;
+                return Ok(Early::Left(match other? {
+                    BuyAttempt::Done(decision) => decision.reason,
+                    BuyAttempt::BookMiss(_) => "深度、限价或起订量",
+                }));
+            }
+        };
+        c.execute_batch("RELEASE ahead")?;
+        let note = format!(
+            "按节点提前推送的平台结算交易下单：对方这笔买入 {} 份（均价 {}）当时还没上链",
+            short(fill.qty),
+            price(raw_vwap)
+        );
+        decision.note = Some(note.clone());
+        let elapsed = started.elapsed().as_micros() as i64;
+        let decision_us = (elapsed
+            - decision.submit_us.unwrap_or_default()
+            - decision.fill_us.unwrap_or_default())
+        .max(0);
+        c.prepare_cached("INSERT INTO decisions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)")?
+            .execute(params![
+                fill.id,
+                fill.market,
+                fill.wallet,
+                fill.side.to_string(),
+                fill.dir.to_string(),
+                time,
+                observed,
+                time,
+                false,
+                decision.reason,
+                decision_us,
+                decision.submit_us,
+                decision.fill_us,
+                decision.intent,
+            ])?;
+        c.prepare_cached("INSERT OR REPLACE INTO decision_notes VALUES(?,?)")?
+            .execute(params![fill.id, note])?;
+        if let Some(ref diag) = decision.diag {
+            db::put(c, &format!("diag:{}", fill.id), diag)?;
+        }
+        pin_book_evidence(c, &market.id, book, observed)?;
+        // Whether a block comes to hold the transaction is looked up from here on.
+        crate::ahead::ordered(c, seen.tx, time)?;
+        self.emit_decision_alert(c, &fill, &decision, time, live, true)?;
+        self.ahead_bought.store(time, Ordering::Release);
+        Ok(Early::Bought(Box::new(decision)))
+    }
+
+    /// The decision on a fill whose buy was bought with before its block: it says so,
+    /// whatever kept this decision from buying. An order on its way, our share bought
+    /// already, a book that is too old by now: none of them is a buy that was missed.
+    /// What is done about the fill stays as decided.
+    ///
+    /// Where the order made then has ended with nothing, the decision stands as it is,
+    /// for it is all that was done about the buy. So does one on a fill that came too
+    /// late to be a signal, or of an account that is followed no longer.
+    fn told_ahead(
+        &self,
+        c: &Connection,
+        f: &Fill,
+        decision: Decision,
+        time: i64,
+    ) -> Result<Decision> {
+        if f.side != Side::Buy
+            || decision.intent.is_some()
+            || matches!(
+                decision.reason,
+                "历史补账" | "仅观察" | "仅对账模式" | "仓位未知"
+            )
+        {
+            return Ok(decision);
+        }
+        // No row is looked up where no such order was made of late. After a start, the
+        // ledger says when the last one was made whose transaction had not settled.
+        let mut since = self.ahead_bought.load(Ordering::Acquire);
+        if since < 0 {
+            since = crate::ahead::last_ordered(c)?.max(0);
+            self.ahead_bought.fetch_max(since, Ordering::AcqRel);
+        }
+        if since == 0 || time - since > AHEAD_TOLD_MS {
+            return Ok(decision);
+        }
+        let id = format!("{AHEAD_ID}{}:{}:{}", f.tx, f.wallet, f.dir);
+        let order: Option<String> = c
+            .prepare_cached("SELECT intent FROM decisions WHERE id=? AND intent IS NOT NULL")?
+            .query_row([id], |r| r.get(0))
+            .optional()?;
+        let Some(order) = order else {
+            return Ok(decision);
+        };
+        let got = Intent::by_hash(c, &order)?
+            .is_some_and(|made| made.status.open() || made.filled.qty > ZERO);
+        if !got {
+            return Ok(decision);
+        }
+        let name = order.get(..10).unwrap_or(&order);
+        let note = match decision.reason {
+            "冻结" | "有未完成订单" | "已达目标净持仓比例" => {
+                format!("这笔买入上链前已经按它下过单（订单 {name}），不重复下单")
+            }
+            // More of it was to be bought, or the buy was looked at anew, and that went
+            // no further. Why is kept.
+            why => format!(
+                "这笔买入上链前已经按它下过单（订单 {name}）。它上链时没有再下单：{}",
+                decision.note.as_deref().unwrap_or(why)
+            ),
+        };
+        Ok(Decision {
+            reason: AHEAD_BOUGHT,
+            note: Some(note),
+            ..decision
+        })
     }
 
     /// Called immediately when a fresh orderbook update arrives for `market`.

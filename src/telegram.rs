@@ -225,10 +225,17 @@ const RISK_CONFIRM_TAG: &str = "confirm_risk";
 /// Confirmation button prefix for per-wallet ratio changes in private chat.
 const WALLET_RATIO_CONFIRM_BUTTON: &str = "确认修改单钱包比例";
 const WALLET_RATIO_CONFIRM_TAG: &str = "confirm_wratio";
+/// Takes every account off the follow list at once, like /clear. It asks first.
+const CLEAR_BUTTON: &str = "清空跟单";
+const CLEAR_CONFIRM_BUTTON: &str = "确认清空跟单";
+const CLEAR_CONFIRM_TAG: &str = "confirm_clear";
+/// Confirms /only: one account followed alone, everybody else off the list.
+const ONLY_CONFIRM_BUTTON: &str = "确认只跟这一个";
+const ONLY_CONFIRM_TAG: &str = "confirm_only";
 /// A confirmation counts only this soon after the tap that asked for it.
 const CONFIRM_MS: i64 = 60_000;
 /// The list behind Telegram's menu button. Picking one sends it at once, like typing it.
-const MENU: [(&str, &str); 49] = [
+const MENU: [(&str, &str); 55] = [
     ("status", "查看数据源、暂停状态和持仓"),
     (
         "check",
@@ -340,6 +347,22 @@ const MENU: [(&str, &str); 49] = [
         "跟被动挂单开关：/maker on|off（是否跟随目标挂单被吃的被动买入，默认关闭）",
     ),
     (
+        "ioc",
+        "买单部分成交开关：/ioc on|off（实盘买单能成交多少算多少，其余取消，默认关闭）",
+    ),
+    (
+        "final",
+        "确认加快开关：/final on|off（自己订单和钱包核对按链上最终确认算，通常早 1 个区块，默认关闭）",
+    ),
+    (
+        "ahead",
+        "提前看：节点提前推送的平台结算交易，只记录不下单；/ahead on|off 开关，/ahead 昨天 或日期看别的日子",
+    ),
+    (
+        "aheadbuy",
+        "提前下单开关：/aheadbuy on|off（对方的买入还没上链就跟着下单，那笔交易可能不上链，默认关闭）",
+    ),
+    (
         "instant",
         "即时跟单开关：/instant on|off（开启后一有主动买入就自动跟）",
     ),
@@ -351,8 +374,19 @@ const MENU: [(&str, &str); 49] = [
         "tickfix",
         "精确跳档还原开关：/tickfix on|off（仅还原可证明的单笔 1-wei 截断，默认关闭）",
     ),
-    ("follow", "加入跟单：发送后直接回复地址，核对后确认才保存"),
+    (
+        "follow",
+        "加入跟单：发送后直接回复地址，核对后确认才保存（地址后可写比例，如 5%）",
+    ),
     ("unfollow", "取消跟单：发送后直接回复地址，核对后确认才保存"),
+    (
+        "clear",
+        "清空跟单名单：全部账号改为只观察，核对后确认才保存（私信）",
+    ),
+    (
+        "only",
+        "只跟一个：/only 地址 5%，其余全部取消跟单并设它的比例（私信）",
+    ),
     ("watch", "只观察：发送后直接回复地址，核对后确认才保存"),
     (
         "fund",
@@ -374,6 +408,8 @@ const MENU_TEXT: &str = "按钮在输入框下方：
 全面检查：运行、版本、数据源、市场、资金、持仓、信号、延迟和提醒，有问题的排在最前
 未跟排查：快速看今天谁下单没跟上、未跟上卖出、历史补录原因和 0 跟单钱包（支持 /missed 2 翻页、/missed 昨天、/missed 余额 或 /missed 用户名）
 份额核对（/shares）：按跟单对象看对方买了多少份、我们买上多少份、其余的份额被哪条规则挡下（支持 /shares 昨天 或 /shares 2026-12-18）
+提前看（/ahead）：跟单对象的成交有多少能在上链前从节点提前看到、早多久、两个时刻的盘口差多少；只记录不下单，默认关闭，私信发 /ahead on 打开（支持 /ahead 昨天 或日期）
+提前下单（/aheadbuy）：节点提前推送了跟单对象的买入，就不等它上链直接下单；那笔交易可能不上链，默认关闭，私信发 /aheadbuy on 打开，下了几笔、没下的原因在 /ahead 里看
 最近决策：目标钱包最近 10 笔实时成交，跟了没有，没跟的原因
 订单持仓：现金、当前持仓和最近 8 笔订单的结果
 复盘（/review、/daily）：顶部问题速览 + 每一期盈亏胜率 + 未跟原因（支持 /review 昨天 或 /review 2026-12-18）
@@ -383,6 +419,7 @@ const MENU_TEXT: &str = "按钮在输入框下方：
 跟单名单：现在跟单的账号、我的跟单盈亏胜率、最近投注时间和修改方法
 监控分层（/monitor、/active、/sleeping）：查看四级监控统计、活跃/低频/休眠钱包与今日唤醒
 添加跟单：弹出回复框，直接回复要跟单的地址
+清空跟单：一次取消全部跟单，账号改为只观察（先核对，再点确认）
 跟单设置：查看当前的跟单模式、下单方式（固定金额/按比例/按目标净持仓）、单笔上限和即时跟单开关
 即时跟单：一键核对并切换“一有主动买入就自动跟”（开启后不再要求 3 秒内买满 500 U）
 跟单开关（/switches）：打开快捷开关菜单，一键切换「漏单补齐」「补齐按当前价」「确认后自动补单」「跟被动挂单」「多地址独立跟单」
@@ -391,7 +428,8 @@ const MENU_TEXT: &str = "按钮在输入框下方：
 暂停开仓和紧急停止要在 60 秒内再点一次确认。解除只能在服务器上操作。
 输入框旁的“菜单”里也有这些指令，选中后立即执行，不再确认。
 私信机器人：
-• 改跟单名单：点“添加跟单”或发 /follow、/watch、/unfollow，核对后 60 秒内点确认保存。
+• 改跟单名单：点“添加跟单”或发 /follow、/watch、/unfollow，核对后 60 秒内点确认保存。地址后面可以写比例，如 /follow 地址 备注 5%，同时设它的单独比例。
+• 清空与只跟一个：点“清空跟单”或发 /clear，取消全部跟单（账号改为只观察，自动跟单一并关闭）。发 /only 地址 5% 只跟这一个，其余全部取消。
 • 盯资金钱包：发 /fund 地址 备注 添加，/unfund 地址 移除，单发 /fund 看现在盯的。它给新地址转 Gas 或 USDT 会提醒，并继续盯收款地址转出的 USDT。
 • Poly 账号：发 /poly 地址 备注 跟单，/polywatch 只观察，/unpoly 移除，单发 /poly 看名单。它们在 Polymarket 的 BTC 涨跌场下注后，满足跟单条件就在 Predict 同一场买同方向。
 • 唤醒与刷新：发 /wake 地址或名称 手动唤醒，/refresh 地址或名称 立即核验（不改跟单授权）。
@@ -399,7 +437,7 @@ const MENU_TEXT: &str = "按钮在输入框下方：
 • 设全局跟单比例/固定金额：发 /ratio 5% 50 net（按目标实时净持仓 5%，上限 50 U）、/ratio 10% 50 或 /fixed 20。
 • 设单钱包独立比例：发 /wratio 地址或名称 10%（修改独立比例）、/wratio 地址或名称 default（仅恢复全局比例，保留其余风控）、/wratio 地址或名称（查看详情）或 /wratios（列表）。
 • 改追价：发 /chase 0.05，最多比对方均价贵 0.05（单发 /chase 看现在的），/chasepct off 关掉相对追价上限。
-• 快捷开关菜单：点“跟单开关”或发 /switches，或直接发 /catchup on 30、/catchup_price on|off、/autosync on|off、/maker on|off、/instant on|off、/tickfix on|off、/shrink on 40%、/wait 250、/add 2 或 /requote on|off。";
+• 快捷开关菜单：点“跟单开关”或发 /switches，或直接发 /catchup on 30、/catchup_price on|off、/autosync on|off、/maker on|off、/ioc on|off、/final on|off、/ahead on|off、/instant on|off、/tickfix on|off、/shrink on 40%、/wait 250、/add 2 或 /requote on|off。";
 
 /// The two risk-reducing actions a chat can take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -643,6 +681,17 @@ enum Ask {
     AutoSync(String),
     /// `/maker [on|off]` or `开关：跟被动挂单`: toggle following passive maker BUY fills.
     Maker(String),
+    /// `/ioc [on|off]`: whether a live buy goes out as IOC and may fill in part.
+    Ioc(String),
+    /// `/final [on|off]`: whether a block that the chain has made final counts sooner for
+    /// the bot's own orders and wallet.
+    Final(String),
+    /// `/ahead [day]`: what the nodes pushed ahead of the chain on a day.
+    Ahead(String),
+    /// `/ahead on|off`: whether that is recorded.
+    AheadSwitch(String),
+    /// `/aheadbuy [on|off]`: whether a buy that is pushed ahead of the chain is bought with.
+    AheadBuy(String),
     /// `/switches` or `跟单开关`: show switch status panel and open switch submenu keyboard.
     Switches,
     /// `返回主菜单`: return from submenu keyboard back to main persistent keyboard.
@@ -670,6 +719,13 @@ enum Ask {
     Reply(Mode),
     /// The button that saves a checked change, carrying its unique confirmation code.
     Apply(Mode, Option<i64>),
+    /// `/clear`, `/unfollow all` or the 清空跟单 button: everybody off the follow list, once
+    /// confirmed. The text after the command is kept to tell a mistyped one.
+    Clear(String),
+    /// `/only <address> [note] [5%]`: that account followed alone, with its own ratio.
+    Only(String),
+    /// The button that saves a checked `Clear`, or a checked `Only` when true.
+    ApplyClear(bool, Option<i64>),
     /// Tiered wallet monitoring resource & counts summary (`/monitor`).
     Monitor,
     /// Active (Priority + Normal) watched wallets (`/active`).
@@ -739,6 +795,32 @@ fn parse_apply_wallet_ratio(text: &str) -> Option<Option<i64>> {
         return Some(Some(id));
     }
     None
+}
+/// The code of a confirmation button `label #code`, or none for the bare label.
+fn parse_confirm(text: &str, label: &str) -> Option<Option<i64>> {
+    if text == label {
+        return Some(None);
+    }
+    let code = text
+        .strip_prefix(label)?
+        .trim()
+        .strip_prefix('#')?
+        .parse::<i64>()
+        .ok()?;
+    (code > 0).then_some(Some(code))
+}
+/// The button of a checked 清空跟单, or of a checked /only when true.
+fn parse_apply_clear(text: &str) -> Option<(bool, Option<i64>)> {
+    parse_confirm(text, CLEAR_CONFIRM_BUTTON)
+        .map(|code| (false, code))
+        .or_else(|| parse_confirm(text, ONLY_CONFIRM_BUTTON).map(|code| (true, code)))
+}
+/// Whether the text after a command asks for every account rather than naming some.
+fn everybody(arg: &str) -> bool {
+    matches!(
+        arg.trim().to_ascii_lowercase().as_str(),
+        "all" | "全部" | "所有" | "全部账号"
+    )
 }
 /// The text after a change command, or all of it without one.
 fn addresses(text: &str) -> &str {
@@ -834,8 +916,34 @@ fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
         if name == "/maker" {
             return Some(Ask::Maker(addresses(text).trim().to_owned()));
         }
+        if name == "/ioc" {
+            return Some(Ask::Ioc(addresses(text).trim().to_owned()));
+        }
+        if name == "/final" {
+            return Some(Ask::Final(addresses(text).trim().to_owned()));
+        }
+        if name == "/ahead" {
+            let arg = addresses(text).trim().to_owned();
+            return Some(match on_or_off(&arg) {
+                Some(_) => Ask::AheadSwitch(arg),
+                None => Ask::Ahead(arg),
+            });
+        }
+        if name == "/aheadbuy" {
+            return Some(Ask::AheadBuy(addresses(text).trim().to_owned()));
+        }
         if name == "/gaps" {
             return Some(Ask::Gaps(addresses(text).trim().to_owned()));
+        }
+        if name == "/only" {
+            return Some(Ask::Only(addresses(text).trim().to_owned()));
+        }
+        if name == "/clear" {
+            return Some(Ask::Clear(addresses(text).trim().to_owned()));
+        }
+        // Everybody at once is not an address of /unfollow.
+        if name == "/unfollow" && everybody(addresses(text)) {
+            return Some(Ask::Clear(String::new()));
         }
         if let Some(mode) = Mode::ALL.into_iter().find(|m| m.command() == name) {
             return Some(if addresses(text).trim().is_empty() {
@@ -866,6 +974,7 @@ fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
             STATUS_BUTTON => Ask::Status,
             CANCEL_BUTTON => Ask::Cancel,
             ADD_BUTTON => Ask::Prompt(Mode::Follow),
+            CLEAR_BUTTON => Ask::Clear(String::new()),
             SETTINGS_BUTTON => Ask::Settings,
             INSTANT_BUTTON => Ask::Instant(String::new()),
             SWITCHES_BUTTON => Ask::Switches,
@@ -893,6 +1002,7 @@ fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
                 .or_else(|| parse_apply(text).map(|(m, code)| Ask::Apply(m, code)))
                 .or_else(|| parse_apply_risk(text).map(Ask::ApplyRisk))
                 .or_else(|| parse_apply_wallet_ratio(text).map(Ask::ApplyWalletRatio))
+                .or_else(|| parse_apply_clear(text).map(|(only, code)| Ask::ApplyClear(only, code)))
                 // Buttons keep their meaning while the reply box is open.
                 .or_else(|| replied.map(Ask::Reply))
                 .or_else(|| {
@@ -1081,6 +1191,17 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
         } else {
             parts.push("仅跟主动买入".into());
         }
+        if risk.ioc_buys {
+            parts.push("买单可部分成交（IOC）".into());
+        }
+        if risk.final_sooner {
+            parts.push("确认加快开（按链上最终确认）".into());
+        }
+        if risk.ahead_buys {
+            parts.push("提前下单开（买入没上链就跟）".into());
+        } else if risk.ahead_watch {
+            parts.push("提前看开（只记录）".into());
+        }
         if risk.small_fill_accumulate {
             parts.push("小额合并开".into());
         }
@@ -1143,6 +1264,8 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
 • /catchup_price on|off — 补齐是否按当前波次追价上限（不被旧碎片历史限价卡死）\n\
 • /autosync on|off — 前笔买单确认完成后是否自动补齐在途期间差额\n\
 • /maker on|off — 是否跟随目标被动挂单（maker）买入\n\
+• /ioc on|off — 实盘买单是否用 IOC：能成交多少算多少，其余取消（默认关，整单成交或整单取消）\n\
+• /final on|off — 自己订单的结果和执行钱包核对是否按链上最终确认算：通常早 1 个区块（默认关，按固定的确认区块数）\n\
 • /fixed 20 — 切回每单固定 20 U（也可 /fixed 20 50 同时设单笔上限）\n\
 • /cap 10% — 单笔不超过可用余额 10%（/cap off 关闭）\n\
 • /tickfix on — 开启单笔精确 1-wei 跳档还原（默认关闭，仅还原可证明的取整截断）\n\
@@ -1197,6 +1320,31 @@ fn switches_page(c: &Connection, cfg: &Config, private: bool) -> Result<String> 
     } else {
         "⚪ 已关闭（默认，仅跟主动买入）"
     };
+    let ioc_state = if risk.ioc_buys {
+        "🟢 已开启（IOC：能成交多少算多少）"
+    } else {
+        "⚪ 已关闭（默认，FOK：整单成交或整单取消）"
+    };
+    let final_state = if risk.final_sooner {
+        format!(
+            "🟢 已开启（按链上最终确认，至少低于最新区块 {} 个）",
+            risk::FINAL_DEPTH
+        )
+    } else {
+        format!("⚪ 已关闭（默认，固定等 {} 个确认区块）", cfg.blocks)
+    };
+    let ahead_state = if risk.ahead_buys {
+        "🟢 已开启（记录照常；下不下单看第 9 项）"
+    } else if risk.ahead_watch {
+        "🟢 已开启（只记录，不下单）"
+    } else {
+        "⚪ 已关闭（默认）"
+    };
+    let aheadbuy_state = if risk.ahead_buys {
+        "🟢 已开启（对方的买入没上链就下单）"
+    } else {
+        "⚪ 已关闭（默认，等成交上链再下单）"
+    };
     let indep_state = match risk.copy_mode {
         risk::CopyMode::Independent => "🟢 已开启（多地址独立分仓，互不占位）".to_owned(),
         risk::CopyMode::SingleLeader => "⚪ 已关闭（当前：单地址先到先跟）".to_owned(),
@@ -1222,6 +1370,14 @@ fn switches_page(c: &Connection, cfg: &Config, private: bool) -> Result<String> 
    开启后目标挂出的限价单被别人砸成交（maker）也会触发跟单买入\n\n\
 5. 多地址独立跟单（/mode）：{indep_state}\n\
    开启后同一场内多个跟单钱包各自独立开仓、加仓与跟卖，不再互相抢占名额\n\n\
+6. 买单部分成交（/ioc）：{ioc_state}\n\
+   只影响实盘买单。开启后盘口被别人抢先吃掉一部分时，买到剩下的那部分，不再整单作废；没有按钮，发 /ioc on 或 /ioc off 切换\n\n\
+7. 确认加快（/final）：{final_state}\n\
+   只影响实盘。开启后自己订单的结果和执行钱包的核对按节点报告的“已最终确认”区块算，通常早 1 个区块，下一笔买单能早一点发出；没有按钮，发 /final on 或 /final off 切换\n\n\
+8. 提前看（/ahead）：{ahead_state}\n\
+   它自己只记录，不下单。开启后记下跟单对象的成交有多少能在上链前从节点提前看到、早多久；发 /ahead 看记录，没有按钮，发 /ahead on 或 /ahead off 切换（/ahead off 会连第 9 项一起关掉）\n\n\
+9. 提前下单（/aheadbuy）：{aheadbuy_state}\n\
+   开启后节点提前推送了跟单对象的买入，就不等它上链直接下单，能早零点几秒；那笔交易可能不上链。只对按净持仓比例跟、开着即时跟单的账号生效；没有按钮，发 /aheadbuy on 或 /aheadbuy off 切换\n\n\
 {footer}"
     ))
 }
@@ -2768,9 +2924,242 @@ fn preview_maker(
     };
     preview_risk_change(c, cfg, title, next, Some(note), code)
 }
+/// `/ioc [on|off]`: the order type of a live buy, with what changes written out before the
+/// button saves it.
+fn preview_ioc(
+    c: &Connection,
+    cfg: &Config,
+    arg: &str,
+    code: i64,
+) -> Result<(String, Option<(Risk, Risk)>)> {
+    let current = Risk::load(c, cfg)?;
+    let target = match arg.trim().to_ascii_lowercase().as_str() {
+        "" => !current.ioc_buys,
+        "on" | "1" | "true" | "open" | "开" | "开启" => true,
+        "off" | "0" | "false" | "close" | "关" | "关闭" => false,
+        other => {
+            return Ok((
+                format!(
+                    "无法识别：{other}\n用法：/ioc on（实盘买单能成交多少算多少）或 /ioc off（整单成交或整单取消），直接发 /ioc 可一键切换。"
+                ),
+                None,
+            ));
+        }
+    };
+    if target == current.ioc_buys {
+        let msg = if current.ioc_buys {
+            "实盘买单已经是 IOC（能成交多少算多少，剩下的取消）。要改回整单成交或整单取消，请发 /ioc off。"
+        } else {
+            "实盘买单已经是 FOK（不能全部成交就整单取消，默认）。要改成能成交多少算多少，请发 /ioc on。"
+        };
+        return Ok((msg.into(), None));
+    }
+    let mut next = current.clone();
+    next.ioc_buys = target;
+    let note = if target {
+        "开启后：实盘买单发出去时，限价以内的卖盘已经被别人吃掉一部分，就买到剩下的那部分，其余取消；现在是整单作废、一份也买不到。\n\
+不变的：每一份的成交价仍不超过这一单签名的限价，花的钱不超过这一单的金额；卖单仍是整单成交或整单取消。\n\
+要知道的：会出现比计划小的仓位，小到卖不掉的会一直持有到结算。没买到的部分不会自己补上，只有在“按目标实时净持仓比例”模式下开着漏单补齐（/catchup）时，才在有效期内按原限价随对方下一笔买入补。买到一部分后，同一场之后的买入算同向加仓，受加仓设置限制。部分成交是正常结果，不再因此暂停开仓。只影响之后新下的买单，模拟盘不受影响。"
+            .to_owned()
+    } else {
+        "关闭后：实盘买单恢复默认的 FOK，不能全部成交就整单取消；已经发出的订单不受影响。部分成交重新按异常处理，会暂停开仓等人核对。"
+            .to_owned()
+    };
+    let title = if target {
+        "实盘买单改用 IOC（可部分成交）"
+    } else {
+        "实盘买单改回 FOK（整单成交或取消）"
+    };
+    preview_risk_change(c, cfg, title, next, Some(note), code)
+}
+/// `/final [on|off]`: whether a block that the chain has made final counts sooner for the
+/// bot's own orders and wallet, with what changes written out before the button saves it.
+fn preview_final(
+    c: &Connection,
+    cfg: &Config,
+    arg: &str,
+    code: i64,
+) -> Result<(String, Option<(Risk, Risk)>)> {
+    let current = Risk::load(c, cfg)?;
+    let target = match arg.trim().to_ascii_lowercase().as_str() {
+        "" => !current.final_sooner,
+        "on" | "1" | "true" | "open" | "开" | "开启" => true,
+        "off" | "0" | "false" | "close" | "关" | "关闭" => false,
+        other => {
+            return Ok((
+                format!(
+                    "无法识别：{other}\n用法：/final on（自己订单和钱包核对按链上最终确认算）或 /final off（按固定的确认区块数），直接发 /final 可一键切换。"
+                ),
+                None,
+            ));
+        }
+    };
+    let (blocks, least) = (cfg.blocks, risk::FINAL_DEPTH);
+    if target == current.final_sooner {
+        let msg = if current.final_sooner {
+            "自己订单和执行钱包的核对已经按链上最终确认算。要改回固定的确认区块数，请发 /final off。"
+        } else {
+            "自己订单和执行钱包的核对已经按固定的确认区块数算（默认）。要改成按链上最终确认算，请发 /final on。"
+        };
+        return Ok((msg.into(), None));
+    }
+    if target && blocks <= least {
+        let msg = format!(
+            "现在的确认区块数已经是 {blocks} 个，按链上最终确认也不会更早（最少也要低于最新区块 {least} 个），不用打开。"
+        );
+        return Ok((msg, None));
+    }
+    let mut next = current.clone();
+    next.final_sooner = target;
+    let note = if target {
+        format!(
+            "开启后：自己订单的结果和执行钱包的核对，改按节点报告的“已最终确认”区块算，并且至少低于最新区块 {least} 个；现在是固定等 {blocks} 个区块。通常早 1 个区块知道上一笔买单的结果，下一笔买单也就能早这么多发出。\n\
+不变的：跟单对象的成交记录、余额与资金监控、启动前检查仍按固定的 {blocks} 个确认区块。节点不报告最终确认、报告的区块不够新，或者节点正在限流时，照旧按 {blocks} 个区块算。\n\
+要知道的：只在订单刚发出、或成交后等钱包核对的时候，每次核对多问节点 1 次，平时不多问，节点限流期间也不问。最坏的情况是节点把还没有最终确认的区块报成已最终确认，这时相当于只等 {least} 个区块，也就是实盘本来允许的最低确认数。模拟盘不受影响。"
+        )
+    } else {
+        format!(
+            "关闭后：自己订单的结果和执行钱包的核对恢复按固定的 {blocks} 个确认区块算，不再多问节点；已经确认的结果不受影响。"
+        )
+    };
+    let title = if target {
+        "开启确认加快（按链上最终确认）"
+    } else {
+        "关闭确认加快（按固定确认区块数）"
+    };
+    preview_risk_change(c, cfg, title, next, Some(note), code)
+}
+/// What `on`, `off` and the words that mean the same say. `None` for anything else.
+fn on_or_off(arg: &str) -> Option<bool> {
+    match arg.trim().to_ascii_lowercase().as_str() {
+        "on" | "1" | "true" | "open" | "开" | "开启" => Some(true),
+        "off" | "0" | "false" | "close" | "关" | "关闭" => Some(false),
+        _ => None,
+    }
+}
+/// `/ahead on|off`: whether the settlements that nodes push ahead of the chain are
+/// recorded, with what that costs written out before the button saves it.
+fn preview_ahead(
+    c: &Connection,
+    cfg: &Config,
+    arg: &str,
+    code: i64,
+) -> Result<(String, Option<(Risk, Risk)>)> {
+    let current = Risk::load(c, cfg)?;
+    let Some(target) = on_or_off(arg) else {
+        let usage = "用法：/ahead on 打开记录，/ahead off 关掉，/ahead 看今天的记录。";
+        return Ok((usage.into(), None));
+    };
+    // The buying needs the watch: turning the watch off turns both off.
+    let on = current.ahead_watch || current.ahead_buys;
+    if target == on && (target || !current.ahead_watch) {
+        let msg = if target {
+            "提前看已经开着。发 /ahead 看记录，/ahead off 关掉。"
+        } else {
+            "提前看已经关着（默认）。发 /ahead on 打开。"
+        };
+        return Ok((msg.into(), None));
+    }
+    let mut next = current.clone();
+    next.ahead_watch = target;
+    if !target {
+        next.ahead_buys = false;
+    }
+    let days = crate::ahead::KEPT_DAYS;
+    let note = if target {
+        format!(
+            "开启后：机器人另外连一条线到每个 BSC 节点，请节点把它收到的待打包交易推过来，从里面认出平台的结算交易，记下跟单对象的每笔成交提前多久能看到、那时的盘口和机器人收到成交时差多少。发 /ahead 看结果。\n\
+不变的：只记录，不下单，不改变任何一笔跟单；跟单的判断、下单和风控和现在完全一样。记录用自己的连接，它出错只影响记录本身。\n\
+要知道的：节点推送的是全网的待打包交易，入站流量大约每秒 360 KB，一天 30 GB 左右（两个默认公开节点上量的），服务器按流量计费的话会多出这一部分。不是每个节点都推送，/ahead 里能看到每个节点的情况。记录保留 {days} 天。"
+        )
+    } else {
+        format!(
+            "关闭后：断开记录用的连接，不再接收待打包交易。已有的记录保留到满 {days} 天，发 /ahead 仍然能看。"
+        )
+    };
+    let title = match (target, current.ahead_buys) {
+        (true, _) => "开启提前看（只记录，不下单）",
+        (false, true) => "关闭提前看和提前下单",
+        (false, false) => "关闭提前看",
+    };
+    preview_risk_change(c, cfg, title, next, Some(note), code)
+}
+/// `/aheadbuy on|off`: whether a buy of a followed account that a node pushes ahead of the
+/// chain is bought with at once, with what that risks written out before the button saves it.
+fn preview_aheadbuy(
+    c: &Connection,
+    cfg: &Config,
+    arg: &str,
+    code: i64,
+) -> Result<(String, Option<(Risk, Risk)>)> {
+    let current = Risk::load(c, cfg)?;
+    let target = match arg.trim() {
+        "" => !current.ahead_buys,
+        arg => match on_or_off(arg) {
+            Some(target) => target,
+            None => {
+                let usage = "用法：/aheadbuy on 打开提前下单，/aheadbuy off 关掉；下了几笔、没下的原因发 /ahead 看。";
+                return Ok((usage.into(), None));
+            }
+        },
+    };
+    if target == current.ahead_buys {
+        let msg = if target {
+            "提前下单已经开着。发 /ahead 看下了几笔，/aheadbuy off 关掉。"
+        } else {
+            "提前下单已经关着（默认）。发 /aheadbuy on 打开。"
+        };
+        return Ok((msg.into(), None));
+    }
+    let mut next = current.clone();
+    next.ahead_buys = target;
+    let note = if target {
+        // The buying needs the watch, and the record is where its results are read.
+        next.ahead_watch = true;
+        let rules = risk::wallet_rules(c)?;
+        let by_share = crate::net_pos::is_net_position_mode(&current, None).is_some()
+            || rules
+                .values()
+                .any(|rule| crate::net_pos::is_net_position_mode(&current, Some(rule)).is_some());
+        let mut lacks = vec![];
+        if !current.instant_follow {
+            lacks.push("即时跟单没开（发 /instant on）");
+        }
+        if current.effective_confirmations(cfg) > 1 {
+            lacks.push("现在要多个账号同向确认才跟");
+        }
+        if !by_share {
+            lacks.push("没有按净持仓比例跟的账号（发 /ratio 5% 这样设置）");
+        }
+        let now = match lacks.is_empty() {
+            true => "现在的设置满足这些条件。".to_owned(),
+            false => format!(
+                "现在的设置下它不会下单：{}。可以先打开，条件满足后自动生效。",
+                lacks.join("；")
+            ),
+        };
+        let most = crate::ahead::UNSETTLED_MOST;
+        format!(
+            "开启后：节点提前推送了平台的结算交易、里面有跟单对象的买入时，不等这笔成交上链就按它下单，用的规则和限额与正常跟单完全一样（比例、单笔上限、每场上限、追价、最高买价、临近收盘等）。在我的抓包里，推送比成交日志早约 0.4 秒（中位数），你的服务器上早多少发 /ahead 看。\n\
+只在这些条件下才下单：这个账号按净持仓比例跟；开着即时跟单；不需要多个账号同向确认；是平台的老合约市场；当时没有别的订单在等结果。{now}\n\
+不变的：卖出仍然等成交上链才跟；等这笔成交真的上链时不会再买一次，只按比例补还差的份额；其他风控都不变。同时会打开“提前看”（只记录那部分，入站流量每天约 30 GB）。\n\
+要知道的风险：依据的是还没上链的交易，它可能最后没有上链，那时我们已经买了而对方并没有买，已买的不会自动卖出。跟单对象也可以故意让这类交易失败来诱导跟单。机器人只认平台自己的发送地址并在本地验证交易签名（实盘），当天有 {most} 笔这样没上链的就自动关掉这个开关并提醒你。提前下的单占着“在途订单”的位置，它没成交的话，真正上链的那笔只能之后补。这个功能没有在真实平台上试过。"
+        )
+    } else {
+        "关闭后：恢复等成交上链再下单。“提前看”的记录不受影响，要一起关掉请发 /ahead off。"
+            .to_owned()
+    };
+    let title = if target {
+        "开启提前下单（对方的买入没上链就跟）"
+    } else {
+        "关闭提前下单"
+    };
+    preview_risk_change(c, cfg, title, next, Some(note), code)
+}
 /// The reply to addresses sent after /follow, /watch or /unfollow, and what its button saves:
 /// nothing when there is nothing to save or when the confirmation text would be truncated.
-/// The message has the number `code` and came at `time`.
+/// The message has the number `code` and came at `time`. A ratio written after an address
+/// to follow, as in `地址 备注 5%`, is saved with the list as that wallet's own.
 fn checked(
     c: &Connection,
     cfg: &Config,
@@ -2778,11 +3167,20 @@ fn checked(
     mode: Mode,
     text: &str,
     (code, time): (i64, i64),
-) -> Result<(String, Vec<Item>, String)> {
-    let (items, bad) = if mode.polymarket() {
-        crate::poly::parse(addresses(text), mode == Mode::Poly)
+) -> Result<(String, Option<Value>)> {
+    // Only following takes a ratio: an account that is only watched buys nothing.
+    let (body, ratios) = if mode == Mode::Follow {
+        match split_ratios(addresses(text)) {
+            Ok(split) => split,
+            Err(why) => return Ok((format!("{why}\n没有保存任何改动。"), None)),
+        }
     } else {
-        follow::parse(addresses(text), mode == Mode::Follow)
+        (addresses(text).to_owned(), vec![])
+    };
+    let (items, bad) = if mode.polymarket() {
+        crate::poly::parse(&body, mode == Mode::Poly)
+    } else {
+        follow::parse(&body, mode == Mode::Follow)
     };
     if items.len() > mode.most() {
         return Ok((
@@ -2791,8 +3189,7 @@ fn checked(
                 mode.most(),
                 items.len()
             ),
-            vec![],
-            String::new(),
+            None,
         ));
     }
     let p = if mode.funding() {
@@ -2807,19 +3204,49 @@ fn checked(
         reply.push('\n');
         reply.push_str(line);
     }
+    // The ratios of the addresses that can be saved, each told with what it does.
+    let (mut own, mut ratio_revision) = (vec![], String::new());
+    let mut problems = p.problems.clone();
+    if !ratios.is_empty() {
+        let able = follow::savable(c, cfg, w, &items)?;
+        for (wallet, ratio) in ratios.iter().filter(|(wallet, _)| able.contains(wallet)) {
+            let note = items
+                .iter()
+                .find(|item| item.address == *wallet)
+                .map_or("", |item| item.name.as_str());
+            match ratio_line(c, cfg, wallet, *ratio, note, time)? {
+                Ok((line, revision)) => {
+                    reply.push('\n');
+                    reply.push_str(&line);
+                    if let Some(revision) = revision {
+                        own.push((wallet.clone(), *ratio));
+                        ratio_revision = revision;
+                    }
+                }
+                Err(why) => problems.push(why),
+            }
+        }
+    }
+    if mode == Mode::Follow {
+        let unasked = |item: &&Item| !ratios.iter().any(|(wallet, _)| *wallet == item.address);
+        for hint in items.iter().filter(unasked).filter_map(number_note_hint) {
+            reply.push('\n');
+            reply.push_str(&hint);
+        }
+    }
     if !bad.is_empty() {
         reply.push_str(&format!("\n不是完整的地址，已跳过：{}", bad.join("、")));
     }
     if !mode.polymarket() && crate::poly::has_link(text) {
         reply.push_str("\nPolymarket 的账号用 /poly 跟单，用 /polywatch 只观察。");
     }
-    if !p.problems.is_empty() {
-        reply.push_str(&format!("\n不能保存：{}", p.problems.join("；")));
-        return Ok((reply, vec![], String::new()));
+    if !problems.is_empty() {
+        reply.push_str(&format!("\n不能保存：{}", problems.join("；")));
+        return Ok((reply, None));
     }
-    if p.save.is_empty() {
+    if p.save.is_empty() && own.is_empty() {
         reply.push_str("\n没有需要保存的改动。");
-        return Ok((reply, vec![], String::new()));
+        return Ok((reply, None));
     }
     if mode.funding() {
         reply.push_str(&format!("\n保存后盯 {} 个你添加的资金钱包", p.count));
@@ -2868,11 +3295,430 @@ fn checked(
                 "这次待核对的 {} 个地址清单超过 Telegram 单条消息上限，无法完整显示全部内容，因此没有进入确认，也没有保存任何改动。请分批发送（建议每次 20 个以内）。",
                 p.save.len()
             ),
-            vec![],
-            String::new(),
+            None,
         ));
     }
-    Ok((reply, p.save, p.revision))
+    let plan = json!({
+        "items": p.save,
+        "revision": p.revision,
+        "ratios": own,
+        "ratio_revision": ratio_revision,
+    });
+    Ok((reply, Some(plan)))
+}
+/// The ratios written after addresses in a request to follow, as in `0x… 备注 5%`, taken out
+/// of its text: the text without them, and the ratio asked for each address. A ratio belongs
+/// to the one address on its line.
+fn split_ratios(text: &str) -> std::result::Result<(String, Vec<(String, Amount)>), String> {
+    let number = |n: &str| {
+        n.chars().any(|ch| ch.is_ascii_digit())
+            && n.chars().all(|ch| ch.is_ascii_digit() || ch == '.')
+    };
+    let is_ratio = |word: &str| {
+        word.strip_suffix('%')
+            .or_else(|| word.strip_suffix('％'))
+            .is_some_and(number)
+    };
+    let mut kept = String::new();
+    let mut ratios: Vec<(String, Amount)> = vec![];
+    for line in text.lines() {
+        // The words as a change of the list reads them, with `5 %` read as `5%`.
+        let mut words: Vec<String> = vec![];
+        for word in line
+            .split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | '，' | ';' | '；'))
+            .filter(|word| !word.is_empty())
+        {
+            match words.last_mut() {
+                Some(last) if matches!(word, "%" | "％") && number(last.as_str()) => {
+                    last.push('%');
+                }
+                _ => words.push(word.to_owned()),
+            }
+        }
+        let asked: Vec<&String> = words.iter().filter(|word| is_ratio(word)).collect();
+        if asked.is_empty() {
+            kept.push_str(line);
+            kept.push('\n');
+            continue;
+        }
+        let shown = crate::units::clip(line.trim(), 64);
+        if asked.len() > 1 {
+            return Err(format!(
+                "一行只能写一个比例，这一行写了 {} 个：{shown}",
+                asked.len()
+            ));
+        }
+        let ratio = parse_ratio(asked[0])?;
+        if ratio == ZERO {
+            return Err("跟单比例不能为 0。不想跟它，就不要加入跟单，或发 /watch 只观察。".into());
+        }
+        let found: Vec<String> = words
+            .iter()
+            .filter_map(|word| crate::units::extract_wallet_address(word))
+            .collect();
+        let [address] = found.as_slice() else {
+            return Err(if found.is_empty() {
+                format!("比例要和地址写在同一行，这一行没有完整的地址：{shown}")
+            } else {
+                format!(
+                    "带比例的一行只能写一个地址，这一行有 {} 个。请一行一个地址，各写各的比例。",
+                    found.len()
+                )
+            });
+        };
+        match ratios.iter().find(|(known, _)| known == address) {
+            Some((_, other)) if *other != ratio => {
+                return Err(format!("{address} 写了两个不同的比例，请只留一个。"));
+            }
+            Some(_) => {}
+            None => ratios.push((address.clone(), ratio)),
+        }
+        let rest: Vec<&str> = words
+            .iter()
+            .filter(|word| !is_ratio(word))
+            .map(String::as_str)
+            .collect();
+        kept.push_str(&rest.join(" "));
+        kept.push('\n');
+    }
+    Ok((kept, ratios))
+}
+/// A note that is only a number, where a ratio may have been meant: `/follow 0x… 5` keeps
+/// "5" as the note of the account, as it always did. The line says how a ratio is written.
+fn number_note_hint(item: &Item) -> Option<String> {
+    let note = item.name.trim();
+    parse_ratio(&format!("{note}%"))
+        .ok()
+        .filter(|r| *r > ZERO)?;
+    Some(format!(
+        "注意：{} 后面的“{note}”被当作备注，不是跟单比例。要把它的比例设成 {note}%，请写成 {note}%。",
+        item.address
+    ))
+}
+/// What giving `wallet` its own ratio would do, for the check before a save: the line that
+/// says it, and the revision it was worked out against where there is something to save.
+/// A refusal comes back as its reason. `note` is the name written after the address in the
+/// same request: an account that is new has no other name yet.
+fn ratio_line(
+    c: &Connection,
+    cfg: &Config,
+    wallet: &str,
+    ratio: Amount,
+    note: &str,
+    time: i64,
+) -> Result<std::result::Result<(String, Option<String>), String>> {
+    let pv =
+        match risk::preview_wallet_ratio_change(c, cfg, wallet, Some(ratio), "next_trade", time) {
+            Ok(pv) => pv,
+            Err(e) => match e.downcast_ref::<Refused>() {
+                Some(why) => return Ok(Err(format!("{wallet} 的比例不能设：{}", why.0))),
+                None => return Err(e),
+            },
+        };
+    let text = |key: &str| pv[key].as_str().unwrap_or("—").to_owned();
+    let who = if note.is_empty() {
+        text("name")
+    } else {
+        note.to_owned()
+    };
+    if pv["unchanged"].as_bool() == Some(true) {
+        return Ok(Ok((
+            format!("跟单比例（{who}）：已是 {}，没有改动", text("old_ratio_cn")),
+            None,
+        )));
+    }
+    let most = |key: &str| {
+        serde_json::from_value::<Amount>(pv[key].clone()).map_or_else(|_| "—".to_owned(), short)
+    };
+    let mut line = format!(
+        "跟单比例（{who}）：{} → {}，{}，单笔最多 {} U，单场最多 {} U",
+        text("old_ratio_cn"),
+        text("new_ratio_cn"),
+        text("sizing_mode_cn"),
+        most("max_order"),
+        most("max_market"),
+    );
+    if pv["raised"].as_bool() == Some(true) {
+        line.push_str("。比原来高，之后每笔买得更多");
+    }
+    if pv["has_unresolved_orders"].as_bool() == Some(true) {
+        line.push_str("。已经发出的订单不会撤改");
+    }
+    if pv["positions"]
+        .as_array()
+        .is_some_and(|rows| !rows.is_empty())
+    {
+        line.push_str("。已有持仓不会因此自动买卖，下一笔合格交易起按新比例");
+    }
+    Ok(Ok((line, Some(text("revision")))))
+}
+/// Runs a save made of several parts so that a refusal part-way leaves none of them saved.
+/// Each part checks again that nothing changed since the person was shown the change.
+fn all_or_nothing<T>(c: &Connection, save: impl FnOnce() -> Result<T>) -> Result<T> {
+    c.execute_batch("SAVEPOINT chat_change")?;
+    match save() {
+        Ok(saved) => {
+            c.execute_batch("RELEASE chat_change")?;
+            Ok(saved)
+        }
+        Err(e) => {
+            c.execute_batch("ROLLBACK TO chat_change; RELEASE chat_change")?;
+            Err(e)
+        }
+    }
+}
+/// Saves a change of the follow list as it was checked, with the ratios written after its
+/// addresses, and says what is followed now. `emptied` is 清空跟单 and /only, which also
+/// take the accounts on Polymarket off the list and switch automatic following off. Run
+/// inside `all_or_nothing`: it saves in parts.
+fn list_saved(
+    c: &Connection,
+    cfg: &Config,
+    w: &Watchlist,
+    plan: &Value,
+    emptied: bool,
+    (user, time): (i64, i64),
+) -> Result<String> {
+    let items: Vec<Item> = serde_json::from_value(plan["items"].clone())?;
+    let revision = plan["revision"].as_str().unwrap_or_default();
+    let ratios: Vec<(String, Amount)> = match &plan["ratios"] {
+        Value::Null => vec![],
+        listed => serde_json::from_value(listed.clone())?,
+    };
+    let by = By::Telegram(user);
+    // The ratios were worked out against these settings: checked before anything is saved.
+    if !ratios.is_empty()
+        && plan["ratio_revision"].as_str() != Some(risk::wallet_ratio_revision(c, cfg)?.as_str())
+    {
+        bail!(Refused("跟单比例或风控设置刚被改过，请重新发送".into()));
+    }
+    if !items.is_empty() {
+        follow::change_checked(c, cfg, w, &items, by, time, revision)?;
+    } else if follow::revision(c, cfg, w)? != revision {
+        bail!(Refused(
+            "跟单名单刚才已在其他窗口或设备修改，请重新发送".into()
+        ));
+    }
+    let mut told = vec![];
+    if emptied {
+        let poly: Vec<Item> = serde_json::from_value(plan["poly"].clone())?;
+        let poly_revision = plan["poly_revision"].as_str().unwrap_or_default();
+        if !poly.is_empty() {
+            crate::poly::change(c, cfg, &poly, false, by, time, poly_revision)?;
+            told.push(format!(
+                "Poly 名单里跟单的 {} 个账号已改为只观察。",
+                poly.len()
+            ));
+        } else if crate::poly::revision(&crate::poly::accounts(c)?)? != poly_revision {
+            bail!(Refused("Poly 名单刚被改过，请重新发送".into()));
+        }
+        // Left on, the list would fill again by itself. The check said which it was.
+        let auto = follow::auto(c)?;
+        if plan["auto"].as_bool() != Some(auto) {
+            bail!(Refused(
+                "自动跟单的开关刚被改过，核对时说的已经不对，请重新发送".into()
+            ));
+        }
+        if auto {
+            follow::set_auto_by(c, false, by, true, time)?;
+            told.push("新关联账号自动跟单已一并关闭。".to_owned());
+        }
+    }
+    let count = follow::list(c, cfg, w)?.len();
+    let mut reply = format!("已保存，下一笔决策起生效。现在跟单 {count} 个账号。");
+    for (wallet, ratio) in &ratios {
+        // Each save moves the revision. The one the person saw was checked above.
+        let now = risk::wallet_ratio_revision(c, cfg)?;
+        let by = format!("Telegram 用户 {user}");
+        let (_, pv) = risk::set_wallet_ratio_checked(
+            c,
+            cfg,
+            wallet,
+            Some(*ratio),
+            "next_trade",
+            &now,
+            &by,
+            time,
+        )?;
+        let text = |key: &str| pv[key].as_str().unwrap_or("—");
+        reply.push_str(&format!(
+            "\n跟单比例（{}）：{}，{}",
+            text("name"),
+            text("new_ratio_cn"),
+            text("sizing_mode_cn")
+        ));
+    }
+    for line in told {
+        reply.push('\n');
+        reply.push_str(&line);
+    }
+    if emptied && count == 0 {
+        reply.push_str("\n要重新跟单：点“添加跟单”，或发 /follow 地址 5%。");
+    }
+    Ok(reply)
+}
+const ONLY_USAGE: &str = "用法：/only 地址 备注 5%（备注和比例可以不写）。
+只能写一个地址：保存后只跟它，其余账号全部取消跟单，改为只观察。写了比例就同时设成它的单独比例。
+要清空整个名单，发 /clear。";
+/// The reply to 清空跟单, /clear or /only, and what its button saves: nothing where there
+/// is nothing to save. `only` is what was sent after /only: one address, with a note and a
+/// ratio if wanted, which is then followed alone. Emptying the list also takes the accounts
+/// on Polymarket off it and switches automatic following off, or it would fill again by
+/// itself. The accounts stay watched, each with its own ratio and limits, as after /unfollow.
+fn clear_checked(
+    c: &Connection,
+    cfg: &Config,
+    w: &Watchlist,
+    only: Option<&str>,
+    (code, time): (i64, i64),
+) -> Result<(String, Option<Value>)> {
+    let mut keep: Option<(Item, Option<Amount>)> = None;
+    if let Some(text) = only {
+        if crate::poly::has_link(text) {
+            return Ok((
+                "/only 只管 Predict 的账号，Polymarket 的账号用 /poly 跟单。没有保存任何改动。"
+                    .into(),
+                None,
+            ));
+        }
+        let (body, ratios) = match split_ratios(text) {
+            Ok(split) => split,
+            Err(why) => return Ok((format!("{why}\n没有保存任何改动。"), None)),
+        };
+        let (mut items, bad) = follow::parse(&body, true);
+        if items.len() != 1 || !bad.is_empty() {
+            return Ok((ONLY_USAGE.into(), None));
+        }
+        keep = Some((items.remove(0), ratios.first().map(|(_, ratio)| *ratio)));
+    }
+    let e = follow::preview_emptied(c, cfg, w, keep.as_ref().map(|(item, _)| item))?;
+    let mut reply = String::from(if keep.is_some() {
+        "只跟一个账号前的核对："
+    } else {
+        "清空跟单名单前的核对："
+    });
+    let mut problems = e.problems.clone();
+    if let Some(line) = &e.kept {
+        reply.push('\n');
+        reply.push_str(line);
+    }
+    // The ratio of the one that is kept: the one written after it, or the one in force.
+    let (mut own, mut ratio_revision) = (vec![], String::new());
+    if let (Some(wallet), Some((item, ratio))) = (&e.kept_address, &keep) {
+        match ratio {
+            Some(ratio) => match ratio_line(c, cfg, wallet, *ratio, &item.name, time)? {
+                Ok((line, revision)) => {
+                    reply.push('\n');
+                    reply.push_str(&line);
+                    if let Some(revision) = revision {
+                        own.push((wallet.clone(), *ratio));
+                        ratio_revision = revision;
+                    }
+                }
+                Err(why) => problems.push(why),
+            },
+            None => {
+                let rules = risk::wallet_rules(c)?;
+                let info = Risk::load(c, cfg)?.effective_ratio_info(rules.get(wallet.as_str()));
+                reply.push_str(&format!(
+                    "\n它的跟单比例：{}。要单独设，在地址后面写上，如 /only 地址 5%",
+                    info.with_basis_cn()
+                ));
+                if let Some(hint) = number_note_hint(item) {
+                    reply.push('\n');
+                    reply.push_str(&hint);
+                }
+            }
+        }
+    }
+    if !e.off.is_empty() {
+        reply.push_str(&if keep.is_some() {
+            format!("\n其余 {} 个账号取消跟单，继续观察：", e.off.len())
+        } else {
+            format!("\n这 {} 个账号全部取消跟单，继续观察：", e.off.len())
+        });
+        for who in &e.off {
+            reply.push('\n');
+            reply.push_str(who);
+        }
+    } else if keep.is_none() {
+        reply.push_str("\n跟单名单现在是空的。");
+    }
+    for line in &e.stay {
+        reply.push_str(&format!("\n不能取消跟单：{line}"));
+    }
+    // An account followed on Polymarket makes the bot buy here as well.
+    let listed = crate::poly::accounts(c)?;
+    let poly_revision = crate::poly::revision(&listed)?;
+    let copied = listed
+        .iter()
+        .filter(|(_, account)| account.follow)
+        .map(|(address, _)| Item {
+            address: address.clone(),
+            follow: false,
+            name: String::new(),
+        })
+        .collect::<Vec<_>>();
+    let mut poly = vec![];
+    if !copied.is_empty() {
+        let p = crate::poly::preview(c, cfg, &copied, false, time)?;
+        if p.problems.is_empty() {
+            reply.push_str("\nPoly 名单里跟单的账号：");
+            for line in &p.lines {
+                reply.push('\n');
+                reply.push_str(line);
+            }
+            poly = p.save;
+        } else {
+            reply.push_str(&format!("\nPoly 名单没有改动：{}", p.problems.join("；")));
+        }
+    }
+    let auto = follow::auto(c)?;
+    if auto {
+        reply.push_str(
+            "\n新关联账号自动跟单现在开着，保存后一并关闭，不然新发现的账号会自己加进名单。要重新打开，在网页控制台“集群”页操作。",
+        );
+    }
+    if !problems.is_empty() {
+        reply.push_str(&format!("\n不能保存：{}", problems.join("；")));
+        return Ok((reply, None));
+    }
+    if e.save.is_empty() && poly.is_empty() && own.is_empty() && !auto {
+        reply.push_str(if keep.is_some() {
+            "\n没有需要保存的改动：现在已经只跟它一个。"
+        } else {
+            "\n没有需要保存的改动：现在没有在跟单的账号。"
+        });
+        return Ok((reply, None));
+    }
+    reply.push_str(&format!("\n保存后跟单 {} 个账号", e.count));
+    reply.push_str(match (keep.is_some(), db::flag(c, "live")?) {
+        (true, true) => {
+            "，满足跟单条件时用执行钱包的真钱下单。取消跟单的账号不再开新仓，已有持仓仍跟随它减仓。"
+        }
+        (true, false) => "。取消跟单的账号不再开新仓，已有持仓仍跟随它减仓。",
+        (false, _) => {
+            "。取消跟单的账号不再开新仓，已有持仓仍跟随它减仓。它们继续观察，各自的比例和风控设置保留，重新跟单时照旧生效。"
+        }
+    });
+    let button = if keep.is_some() {
+        ONLY_CONFIRM_BUTTON
+    } else {
+        CLEAR_CONFIRM_BUTTON
+    };
+    reply.push_str(&format!(
+        "\n60 秒内点“{button} #{code}”保存，点“取消”放弃。"
+    ));
+    let plan = json!({
+        "items": e.save,
+        "revision": e.revision,
+        "ratios": own,
+        "ratio_revision": ratio_revision,
+        "poly": poly,
+        "poly_revision": poly_revision,
+        "auto": auto,
+    });
+    Ok((reply, Some(plan)))
 }
 /// The prompt for addresses. Telegram opens its reply box on it, so the addresses can
 /// simply be sent. Leaving the list asks which accounts, so it shows them.
@@ -2887,9 +3733,12 @@ fn prompt(c: &Connection, cfg: &Config, w: &Watchlist, mode: Mode, time: i64) ->
         mode.confirm_button()
     ));
     match mode {
-        Mode::Follow => {}
+        Mode::Follow => s.push_str(
+            "\n想单独设某个账号的跟单比例，在它那一行最后写上，如：0x地址 备注 5%。不写就按全局比例。",
+        ),
         Mode::Watch => s.push_str("\n只观察的账号不跟单，只提醒资金往来和余额。"),
         Mode::Unfollow => {
+            s.push_str("\n要全部取消，点“清空跟单”或发 /clear。");
             let followed = follow::lines(c, cfg, w)?;
             s.push_str(&format!("\n现在跟单 {} 个账号：", followed.len()));
             for line in followed {
@@ -3383,6 +4232,12 @@ impl Bot {
                     if tag == WALLET_RATIO_CONFIRM_TAG {
                         return Some(format!("{WALLET_RATIO_CONFIRM_BUTTON} #{code}"));
                     }
+                    if tag == CLEAR_CONFIRM_TAG {
+                        return Some(format!("{CLEAR_CONFIRM_BUTTON} #{code}"));
+                    }
+                    if tag == ONLY_CONFIRM_TAG {
+                        return Some(format!("{ONLY_CONFIRM_BUTTON} #{code}"));
+                    }
                     if let Some(mode) = Mode::ALL.into_iter().find(|m| m.tag() == tag) {
                         return Some(format!("{} #{code}", mode.confirm_button()));
                     }
@@ -3419,7 +4274,12 @@ impl Bot {
                     Page::Orders.title(),
                     Page::Review.title(),
                 ],
-                &[Page::List.title(), Page::Rank.title(), ADD_BUTTON],
+                &[
+                    Page::List.title(),
+                    Page::Rank.title(),
+                    ADD_BUTTON,
+                    CLEAR_BUTTON,
+                ],
                 &[SETTINGS_BUTTON, INSTANT_BUTTON, SWITCHES_BUTTON],
                 &[Act::Pause.button(), Act::Emergency.button()],
             ]),
@@ -3710,6 +4570,7 @@ impl Bot {
             Ask::ReviewDay(arg) => Some(self.review_day(db, arg)),
             Ask::MissedFor(arg) => Some(self.missed_detail(db, arg)),
             Ask::Shares(arg) => Some(self.shares_view(db, arg)),
+            Ask::Ahead(arg) => Some(self.ahead_view(db, arg)),
             Ask::Settings => Some(self.settings_view(db)),
             Ask::Switches => Some(self.switches_view(db, private)),
             Ask::WalletRatios => Some(self.wratios_view(db)),
@@ -3764,6 +4625,7 @@ impl Bot {
                 | Ask::ReviewDay(_)
                 | Ask::MissedFor(_)
                 | Ask::Shares(_)
+                | Ask::Ahead(_)
                 | Ask::Settings
                 | Ask::WalletRatios
                 | Ask::Monitor
@@ -3935,6 +4797,10 @@ impl Bot {
                 | Ask::CatchupPrice(_)
                 | Ask::AutoSync(_)
                 | Ask::Maker(_)
+                | Ask::Ioc(_)
+                | Ask::Final(_)
+                | Ask::AheadSwitch(_)
+                | Ask::AheadBuy(_)
                 | Ask::ApplyRisk(_)
                     if !private =>
                 {
@@ -3956,6 +4822,10 @@ impl Bot {
                 | Ask::CatchupPrice(_)
                 | Ask::AutoSync(_)
                 | Ask::Maker(_)
+                | Ask::Ioc(_)
+                | Ask::Final(_)
+                | Ask::AheadSwitch(_)
+                | Ask::AheadBuy(_)
                 | Ask::ApplyRisk(_)
                     if self.settings.is_none() =>
                 {
@@ -3976,7 +4846,11 @@ impl Bot {
                 | Ask::Catchup(_)
                 | Ask::CatchupPrice(_)
                 | Ask::AutoSync(_)
-                | Ask::Maker(_) => {
+                | Ask::Maker(_)
+                | Ask::Ioc(_)
+                | Ask::Final(_)
+                | Ask::AheadSwitch(_)
+                | Ask::AheadBuy(_) => {
                     let (cfg, _) = self.settings.as_deref().context("缺少设置")?;
                     let (reply, plan) = match &asked {
                         Ask::Ratio(arg) => preview_ratio(c, cfg, arg, message)?,
@@ -3995,6 +4869,10 @@ impl Bot {
                         Ask::CatchupPrice(arg) => preview_catchup_price(c, cfg, arg, message)?,
                         Ask::AutoSync(arg) => preview_autosync(c, cfg, arg, message)?,
                         Ask::Maker(arg) => preview_maker(c, cfg, arg, message)?,
+                        Ask::Ioc(arg) => preview_ioc(c, cfg, arg, message)?,
+                        Ask::Final(arg) => preview_final(c, cfg, arg, message)?,
+                        Ask::AheadSwitch(arg) => preview_ahead(c, cfg, arg, message)?,
+                        Ask::AheadBuy(arg) => preview_aheadbuy(c, cfg, arg, message)?,
                         _ => unreachable!(),
                     };
                     if let Some((base, next)) = plan {
@@ -4037,6 +4915,63 @@ impl Bot {
                         ),
                     }
                 }
+                Ask::Clear(_) | Ask::Only(_) | Ask::ApplyClear(..) if !private => {
+                    "跟单名单只能在和机器人的私信里修改，请私信机器人。".to_owned()
+                }
+                Ask::Clear(_) | Ask::Only(_) | Ask::ApplyClear(..) if self.settings.is_none() => {
+                    "跟单名单只能由常驻进程修改，请在运行机器人的服务器上操作。".to_owned()
+                }
+                Ask::Clear(arg) if !arg.is_empty() && !everybody(&arg) => {
+                    "清空整个跟单名单发 /clear，后面不用写地址。\n只取消某几个：/unfollow 地址。只跟一个、其余全部取消：/only 地址 5%。没有保存任何改动。"
+                        .to_owned()
+                }
+                asked @ (Ask::Clear(_) | Ask::Only(_)) => {
+                    let (cfg, w) = self.settings.as_deref().context("缺少设置")?;
+                    let (only, tag) = match &asked {
+                        Ask::Only(arg) => (Some(arg.as_str()), ONLY_CONFIRM_TAG),
+                        _ => (None, CLEAR_CONFIRM_TAG),
+                    };
+                    let (reply, plan) = clear_checked(c, cfg, w, only, (message, time))?;
+                    if let Some(plan) = plan {
+                        let tag = format!("{tag}:{message}");
+                        db::put(c, &waiting_key, &(tag.as_str(), time))?;
+                        db::put(c, &plan_key, &plan)?;
+                        key = format!("{key}:{tag}");
+                    }
+                    reply
+                }
+                Ask::ApplyClear(only, code) => {
+                    let (tag, button, first) = if only {
+                        (ONLY_CONFIRM_TAG, ONLY_CONFIRM_BUTTON, "发送 /only 和地址")
+                    } else {
+                        (
+                            CLEAR_CONFIRM_TAG,
+                            CLEAR_CONFIRM_BUTTON,
+                            "点“清空跟单”或发送 /clear",
+                        )
+                    };
+                    let matched = code.is_some_and(|id| asked_for(&format!("{tag}:{id}")));
+                    match planned.filter(|_| matched) {
+                        Some(plan) => {
+                            let (cfg, w) = self.settings.as_deref().context("缺少设置")?;
+                            let saved = all_or_nothing(c, || {
+                                list_saved(c, cfg, w, &plan, true, (user, time))
+                            });
+                            match saved {
+                                Ok(told) => told,
+                                // Checked again in this transaction: the lists or the
+                                // settings can have changed since.
+                                Err(e) => match e.downcast_ref::<Refused>() {
+                                    Some(why) => format!("没有保存：{}", why.0),
+                                    None => return Err(e),
+                                },
+                            }
+                        }
+                        None => format!(
+                            "没有保存：要先{first}，再在 60 秒内点最新核对消息里的“{button}”按钮。需要的话请重新发送。"
+                        ),
+                    }
+                }
                 Ask::Change(mode) | Ask::Apply(mode, _) | Ask::Prompt(mode) | Ask::Reply(mode)
                     if !private =>
                 {
@@ -4069,11 +5004,11 @@ impl Bot {
                 }
                 Ask::Change(mode) | Ask::Reply(mode) | Ask::Paste(mode) => {
                     let (cfg, w) = self.settings.as_deref().context("缺少设置")?;
-                    let (reply, save, revision) = checked(c, cfg, w, mode, text, (message, time))?;
-                    if !save.is_empty() {
+                    let (reply, plan) = checked(c, cfg, w, mode, text, (message, time))?;
+                    if let Some(plan) = plan {
                         let tag = format!("{}:{message}", mode.tag());
                         db::put(c, &waiting_key, &(tag.as_str(), time))?;
-                        db::put(c, &plan_key, &json!({"items": save, "revision": revision}))?;
+                        db::put(c, &plan_key, &plan)?;
                         key = format!("{key}:{tag}");
                     }
                     reply
@@ -4089,13 +5024,13 @@ impl Bot {
                                 serde_json::from_value(v["items"].clone()).ok()?;
                             let revision =
                                 v["revision"].as_str().filter(|s| !s.is_empty())?.to_owned();
-                            Some((items, revision))
+                            Some((items, revision, v))
                         })
                     } else {
                         None
                     };
                     match parsed {
-                        Some((items, revision)) => {
+                        Some((items, revision, plan)) => {
                             let (cfg, w) = self.settings.as_deref().context("缺少设置")?;
                             let by = By::Telegram(user);
                             let saved = if mode.funding() {
@@ -4125,16 +5060,11 @@ impl Bot {
                                         })
                                     })
                             } else {
-                                follow::change_checked(c, cfg, w, &items, by, time, &revision).map(
-                                    |_| {
-                                        follow::list(c, cfg, w).map(|list| {
-                                            format!(
-                                                "已保存，下一笔决策起生效。现在跟单 {} 个账号。",
-                                                list.len()
-                                            )
-                                        })
-                                    },
-                                )
+                                // With the ratios written after the addresses, or neither.
+                                all_or_nothing(c, || {
+                                    list_saved(c, cfg, w, &plan, false, (user, time))
+                                })
+                                .map(Ok)
                             };
                             match saved {
                                 Ok(told) => told?,
@@ -4219,6 +5149,19 @@ impl Bot {
         let (cfg, w) = settings.as_ref();
         crate::check::snapshot(db, |c| crate::review::shares_page(c, cfg, w, arg, now()))
             .unwrap_or_else(|e| format!("份额核对没有完成：{e:#}"))
+    }
+    /// 提前看 for `/ahead [day]`, built on one snapshot.
+    fn ahead_view(&self, db: &mut Connection, arg: &str) -> String {
+        let Some(settings) = &self.settings else {
+            return "提前看只能在常驻进程里使用".to_owned();
+        };
+        let (cfg, w) = settings.as_ref();
+        crate::check::snapshot(db, |c| {
+            let on = Risk::watches_ahead(c)?;
+            let copied = crate::follow::copied(c, cfg, w)?;
+            crate::ahead::page(c, on, &copied, arg, now())
+        })
+        .unwrap_or_else(|e| format!("提前看没有完成：{e:#}"))
     }
     /// Current copy-sizing and trigger settings for `/settings`, built on one snapshot.
     fn settings_view(&self, db: &mut Connection) -> String {
@@ -4859,6 +5802,7 @@ mod tests {
             "跟单名单",
             "钱包排行",
             "添加跟单",
+            "清空跟单",
             "跟单设置",
             "即时跟单",
             "跟单开关",
@@ -4996,7 +5940,7 @@ mod tests {
             json!([
                 [{"text":"状态"},{"text":"全面检查"},{"text":"未跟排查"}],
                 [{"text":"最近决策"},{"text":"订单持仓"},{"text":"复盘"}],
-                [{"text":"跟单名单"},{"text":"钱包排行"},{"text":"添加跟单"}],
+                [{"text":"跟单名单"},{"text":"钱包排行"},{"text":"添加跟单"},{"text":"清空跟单"}],
                 [{"text":"跟单设置"},{"text":"即时跟单"},{"text":"跟单开关"}],
                 [{"text":"暂停开仓"},{"text":"紧急停止"}]
             ])
@@ -5129,11 +6073,17 @@ mod tests {
                     "catchup_price",
                     "autosync",
                     "maker",
+                    "ioc",
+                    "final",
+                    "ahead",
+                    "aheadbuy",
                     "instant",
                     "mode",
                     "tickfix",
                     "follow",
                     "unfollow",
+                    "clear",
+                    "only",
                     "watch",
                     "fund",
                     "unfund",
@@ -5265,6 +6215,7 @@ mod tests {
             "跟单名单",
             "钱包排行",
             "添加跟单",
+            "清空跟单",
             "跟单设置",
             "即时跟单",
             "跟单开关",
@@ -8243,6 +9194,1361 @@ mod tests {
         assert!(!r_end.catchup_use_current_limit);
         assert!(r_end.auto_sync_in_flight);
         assert!(!r_end.follow_maker_buys);
+        Ok(())
+    }
+
+    /// `/ioc on` writes out what changes and what does not before anything is saved, and
+    /// only the button saves it. A group chat changes nothing, like every other setting.
+    #[test]
+    fn ioc_buys_are_turned_on_and_off_in_a_private_chat_after_a_confirmation() -> Result<()> {
+        let mut c = db::memory()?;
+        let cfg = Config::load("config.json")?;
+        let w = Watchlist::load("watchlist.json")?;
+        risk::adopt(&c, &cfg, now())?;
+        let mut bot = test_bot()?.with_settings(cfg.clone(), w);
+        bot.chats = vec![42, 7];
+        bot.users = vec![7];
+        bot.install(&c)?;
+        assert!(
+            !Risk::load(&c, &cfg)?.ioc_buys,
+            "all or nothing unless asked for"
+        );
+        let (refused, _) = tap(&bot, &mut c, 1, 7, "/ioc on")?.unwrap();
+        assert!(refused.contains("私信"), "{refused}");
+        assert!(!Risk::load(&c, &cfg)?.ioc_buys);
+        // Nothing to change, and no button for it. Nor for a word it does not know.
+        let (same, keys) = dm(&bot, &mut c, 2, 7, "/ioc off")?.unwrap();
+        assert!(same.contains("已经是 FOK"), "{same}");
+        assert!(!keys.iter().any(|b| b.contains("确认")), "{keys:?}");
+        let (unknown, keys) = dm(&bot, &mut c, 3, 7, "/ioc maybe")?.unwrap();
+        assert!(unknown.contains("无法识别：maybe"), "{unknown}");
+        assert!(!keys.iter().any(|b| b.contains("确认")), "{keys:?}");
+        let (panel, _) = dm(&bot, &mut c, 4, 7, "/switches")?.unwrap();
+        assert!(
+            panel.contains("买单部分成交（/ioc）：⚪ 已关闭（默认，FOK：整单成交或整单取消）"),
+            "{panel}"
+        );
+        let (preview, keys) = dm(&bot, &mut c, 5, 7, "/ioc on")?.unwrap();
+        for part in [
+            "实盘买单改用 IOC（可部分成交）前的核对：",
+            "实盘买单的订单类型：FOK（不能全部成交就整单取消） → IOC（能成交多少算多少，剩下的取消）",
+            "每一份的成交价仍不超过这一单签名的限价",
+            "卖单仍是整单成交或整单取消",
+            "没买到的部分不会自己补上",
+            "开着漏单补齐（/catchup）时",
+            "同一场之后的买入算同向加仓",
+            "部分成交是正常结果，不再因此暂停开仓",
+            "模拟盘不受影响",
+        ] {
+            assert!(preview.contains(part), "{part}: {preview}");
+        }
+        assert_eq!(keys, ["确认修改风控 #5", "取消"]);
+        assert!(
+            !Risk::load(&c, &cfg)?.ioc_buys,
+            "nothing is saved before the button"
+        );
+        dm(&bot, &mut c, 6, 7, "确认修改风控 #5")?.unwrap();
+        assert!(Risk::load(&c, &cfg)?.ioc_buys);
+        let (panel, _) = dm(&bot, &mut c, 7, 7, "/switches")?.unwrap();
+        assert!(
+            panel.contains("买单部分成交（/ioc）：🟢 已开启（IOC：能成交多少算多少）"),
+            "{panel}"
+        );
+        let (same, keys) = dm(&bot, &mut c, 8, 7, "/ioc on")?.unwrap();
+        assert!(same.contains("已经是 IOC"), "{same}");
+        assert!(!keys.iter().any(|b| b.contains("确认")), "{keys:?}");
+        // Alone it turns to the other type, here back to the default.
+        let (back, keys) = dm(&bot, &mut c, 9, 7, "/ioc")?.unwrap();
+        assert!(
+            back.contains(
+                "实盘买单的订单类型：IOC（能成交多少算多少，剩下的取消） → FOK（不能全部成交就整单取消）"
+            ) && back.contains("部分成交重新按异常处理"),
+            "{back}"
+        );
+        assert_eq!(keys, ["确认修改风控 #9", "取消"]);
+        dm(&bot, &mut c, 10, 7, "确认修改风控 #9")?.unwrap();
+        assert!(!Risk::load(&c, &cfg)?.ioc_buys);
+        Ok(())
+    }
+
+    /// `/final on` writes out what changes, what stays and what the worst case is before
+    /// anything is saved, and only the button saves it. A group chat changes nothing. Where
+    /// the configured depth is the least there is already, there is nothing to turn on.
+    #[test]
+    fn a_final_block_counts_sooner_only_after_a_confirmation_in_a_private_chat() -> Result<()> {
+        let mut c = db::memory()?;
+        let cfg = Config::load("config.json")?;
+        assert_eq!(cfg.blocks, 3);
+        let w = Watchlist::load("watchlist.json")?;
+        risk::adopt(&c, &cfg, now())?;
+        let mut bot = test_bot()?.with_settings(cfg.clone(), w.clone());
+        bot.chats = vec![42, 7];
+        bot.users = vec![7];
+        bot.install(&c)?;
+        assert!(!Risk::load(&c, &cfg)?.final_sooner, "off unless asked for");
+        let (refused, _) = tap(&bot, &mut c, 1, 7, "/final on")?.unwrap();
+        assert!(refused.contains("私信"), "{refused}");
+        assert!(!Risk::load(&c, &cfg)?.final_sooner);
+        // Nothing to change, and no button for it. Nor for a word it does not know.
+        let (same, keys) = dm(&bot, &mut c, 2, 7, "/final off")?.unwrap();
+        assert!(same.contains("已经按固定的确认区块数算"), "{same}");
+        assert!(!keys.iter().any(|b| b.contains("确认修改")), "{keys:?}");
+        let (unknown, keys) = dm(&bot, &mut c, 3, 7, "/final maybe")?.unwrap();
+        assert!(unknown.contains("无法识别：maybe"), "{unknown}");
+        assert!(!keys.iter().any(|b| b.contains("确认修改")), "{keys:?}");
+        let (panel, _) = dm(&bot, &mut c, 4, 7, "/switches")?.unwrap();
+        assert!(
+            panel.contains("确认加快（/final）：⚪ 已关闭（默认，固定等 3 个确认区块）"),
+            "{panel}"
+        );
+        let (preview, keys) = dm(&bot, &mut c, 5, 7, "/final on")?.unwrap();
+        for part in [
+            "开启确认加快（按链上最终确认）前的核对：",
+            "自己订单和执行钱包的确认方式：按固定的确认区块数 → 按链上最终确认（至少低于最新区块 2 个）",
+            "并且至少低于最新区块 2 个；现在是固定等 3 个区块",
+            "通常早 1 个区块",
+            "跟单对象的成交记录、余额与资金监控、启动前检查仍按固定的 3 个确认区块",
+            "节点正在限流时，照旧按 3 个区块算",
+            "只在订单刚发出、或成交后等钱包核对的时候，每次核对多问节点 1 次，平时不多问",
+            "相当于只等 2 个区块，也就是实盘本来允许的最低确认数",
+            "模拟盘不受影响",
+        ] {
+            assert!(preview.contains(part), "{part}: {preview}");
+        }
+        assert_eq!(keys, ["确认修改风控 #5", "取消"]);
+        assert!(
+            !Risk::load(&c, &cfg)?.final_sooner,
+            "nothing is saved before the button"
+        );
+        dm(&bot, &mut c, 6, 7, "确认修改风控 #5")?.unwrap();
+        assert!(Risk::load(&c, &cfg)?.final_sooner);
+        assert!(Risk::final_counts_sooner(&c)?);
+        let (panel, _) = dm(&bot, &mut c, 7, 7, "/switches")?.unwrap();
+        assert!(
+            panel
+                .contains("确认加快（/final）：🟢 已开启（按链上最终确认，至少低于最新区块 2 个）"),
+            "{panel}"
+        );
+        let (settings, _) = dm(&bot, &mut c, 8, 7, "/settings")?.unwrap();
+        assert!(
+            settings.contains("确认加快开（按链上最终确认）"),
+            "{settings}"
+        );
+        let (same, keys) = dm(&bot, &mut c, 9, 7, "/final on")?.unwrap();
+        assert!(same.contains("已经按链上最终确认算"), "{same}");
+        assert!(!keys.iter().any(|b| b.contains("确认修改")), "{keys:?}");
+        // Alone it turns to the other way, here back to the default.
+        let (back, keys) = dm(&bot, &mut c, 10, 7, "/final")?.unwrap();
+        assert!(
+            back.contains(
+                "自己订单和执行钱包的确认方式：按链上最终确认（至少低于最新区块 2 个） → 按固定的确认区块数"
+            ) && back.contains("恢复按固定的 3 个确认区块算，不再多问节点"),
+            "{back}"
+        );
+        assert_eq!(keys, ["确认修改风控 #10", "取消"]);
+        dm(&bot, &mut c, 11, 7, "确认修改风控 #10")?.unwrap();
+        assert!(!Risk::load(&c, &cfg)?.final_sooner);
+        assert!(!Risk::final_counts_sooner(&c)?);
+        // Two blocks are the least a block may stand below the tip either way.
+        let mut least = cfg.clone();
+        least.blocks = 2;
+        let mut c = db::memory()?;
+        risk::adopt(&c, &least, now())?;
+        let mut bot = test_bot()?.with_settings(least.clone(), w);
+        bot.chats = vec![7];
+        bot.users = vec![7];
+        bot.install(&c)?;
+        let (no_use, keys) = dm(&bot, &mut c, 1, 7, "/final on")?.unwrap();
+        assert!(
+            no_use.contains("现在的确认区块数已经是 2 个") && no_use.contains("不用打开"),
+            "{no_use}"
+        );
+        assert!(!keys.iter().any(|b| b.contains("确认修改")), "{keys:?}");
+        assert!(!Risk::load(&c, &least)?.final_sooner);
+        Ok(())
+    }
+
+    /// `/ahead on` says what it costs before anything is saved, and only the button saves
+    /// it. A group chat changes nothing but may read the page. `/ahead` alone, or with a
+    /// day, is the page and never a switch.
+    #[test]
+    fn what_is_pushed_ahead_is_recorded_only_after_a_confirmation_in_a_private_chat() -> Result<()>
+    {
+        let mut c = db::memory()?;
+        let cfg = Config::load("config.json")?;
+        let w = Watchlist::load("watchlist.json")?;
+        risk::adopt(&c, &cfg, now())?;
+        let mut bot = test_bot()?.with_settings(cfg.clone(), w);
+        bot.chats = vec![42, 7];
+        bot.users = vec![7];
+        bot.install(&c)?;
+        assert!(!Risk::watches_ahead(&c)?, "off unless asked for");
+        let (refused, _) = tap(&bot, &mut c, 1, 7, "/ahead on")?.unwrap();
+        assert!(refused.contains("私信"), "{refused}");
+        assert!(!Risk::watches_ahead(&c)?);
+        // The page can be read anywhere and changes nothing.
+        let (page, keys) = tap(&bot, &mut c, 2, 7, "/ahead")?.unwrap();
+        assert!(
+            page.contains("提前看 · 今天") && page.contains("【开关】关。发 /ahead on 打开"),
+            "{page}"
+        );
+        assert!(!keys.iter().any(|b| b.contains("确认修改")), "{keys:?}");
+        let (old, _) = dm(&bot, &mut c, 3, 7, "/ahead 昨天")?.unwrap();
+        assert!(old.contains("提前看 · 昨天"), "{old}");
+        let (unknown, keys) = dm(&bot, &mut c, 4, 7, "/ahead maybe")?.unwrap();
+        assert!(unknown.contains("看不懂这个日期"), "{unknown}");
+        assert!(!keys.iter().any(|b| b.contains("确认修改")), "{keys:?}");
+        // Nothing to change, and no button for it.
+        let (same, keys) = dm(&bot, &mut c, 5, 7, "/ahead off")?.unwrap();
+        assert!(same.contains("提前看已经关着"), "{same}");
+        assert!(!keys.iter().any(|b| b.contains("确认修改")), "{keys:?}");
+        let (panel, _) = dm(&bot, &mut c, 6, 7, "/switches")?.unwrap();
+        assert!(
+            panel.contains("8. 提前看（/ahead）：⚪ 已关闭（默认）"),
+            "{panel}"
+        );
+        let (preview, keys) = dm(&bot, &mut c, 7, 7, "/ahead on")?.unwrap();
+        for part in [
+            "开启提前看（只记录，不下单）前的核对：",
+            "提前看（记录节点提前推送的平台结算交易）：关闭 → 开启（只记录，不下单）",
+            "只记录，不下单，不改变任何一笔跟单",
+            "入站流量大约每秒 360 KB，一天 30 GB 左右",
+            "不是每个节点都推送",
+            "记录保留 7 天",
+        ] {
+            assert!(preview.contains(part), "{part}: {preview}");
+        }
+        // It loosens nothing, so it is not asked about twice.
+        assert_eq!(keys, ["确认修改风控 #7", "取消"]);
+        assert!(
+            !Risk::watches_ahead(&c)?,
+            "nothing is saved before the button"
+        );
+        dm(&bot, &mut c, 8, 7, "确认修改风控 #7")?.unwrap();
+        assert!(Risk::watches_ahead(&c)?);
+        let (panel, _) = dm(&bot, &mut c, 9, 7, "/switches")?.unwrap();
+        assert!(
+            panel.contains("8. 提前看（/ahead）：🟢 已开启（只记录，不下单）"),
+            "{panel}"
+        );
+        let (settings, _) = dm(&bot, &mut c, 10, 7, "/settings")?.unwrap();
+        assert!(settings.contains("提前看开（只记录）"), "{settings}");
+        // On, but the bot that records is not running here.
+        let (page, _) = dm(&bot, &mut c, 11, 7, "/ahead")?.unwrap();
+        assert!(page.contains("【开关】开，但记录没有在运行"), "{page}");
+        let (same, keys) = dm(&bot, &mut c, 12, 7, "/ahead on")?.unwrap();
+        assert!(same.contains("提前看已经开着"), "{same}");
+        assert!(!keys.iter().any(|b| b.contains("确认修改")), "{keys:?}");
+        let (back, keys) = dm(&bot, &mut c, 13, 7, "/ahead off")?.unwrap();
+        assert!(
+            back.contains(
+                "提前看（记录节点提前推送的平台结算交易）：开启（只记录，不下单） → 关闭"
+            ) && back.contains("已有的记录保留到满 7 天"),
+            "{back}"
+        );
+        assert_eq!(keys, ["确认修改风控 #13", "取消"]);
+        dm(&bot, &mut c, 14, 7, "确认修改风控 #13")?.unwrap();
+        assert!(!Risk::watches_ahead(&c)?);
+        Ok(())
+    }
+
+    /// `/aheadbuy on` says what it risks before anything is saved, and only the button saves
+    /// it. It turns the record on with it, which its results are read from. `/aheadbuy off`
+    /// turns the buying off and leaves the record, `/ahead off` turns both off.
+    #[test]
+    fn buying_ahead_is_turned_on_only_after_a_confirmation_in_a_private_chat() -> Result<()> {
+        let mut c = db::memory()?;
+        let cfg = Config::load("config.json")?;
+        let w = Watchlist::load("watchlist.json")?;
+        risk::adopt(&c, &cfg, now())?;
+        let mut bot = test_bot()?.with_settings(cfg.clone(), w);
+        bot.chats = vec![42, 7];
+        bot.users = vec![7];
+        bot.install(&c)?;
+        let state = |c: &Connection| -> Result<(bool, bool)> {
+            let risk = Risk::load(c, &cfg)?;
+            assert_eq!(Risk::buys_ahead(c)?, risk.ahead_buys);
+            assert_eq!(Risk::watches_ahead(c)?, risk.ahead_watch || risk.ahead_buys);
+            Ok((risk.ahead_watch, risk.ahead_buys))
+        };
+        let (watch, buy) = (
+            "提前看（记录节点提前推送的平台结算交易）：",
+            "提前下单（按节点提前推送的平台结算交易）：",
+        );
+        assert_eq!(state(&c)?, (false, false), "off unless asked for");
+        let (refused, _) = tap(&bot, &mut c, 1, 7, "/aheadbuy on")?.unwrap();
+        assert!(refused.contains("私信"), "{refused}");
+        assert_eq!(state(&c)?, (false, false));
+        // Nothing to change, and no button for it. Nor for a word it does not know.
+        let (same, keys) = dm(&bot, &mut c, 2, 7, "/aheadbuy off")?.unwrap();
+        assert!(same.contains("提前下单已经关着（默认）"), "{same}");
+        assert!(!keys.iter().any(|b| b.contains("确认修改")), "{keys:?}");
+        let (unknown, keys) = dm(&bot, &mut c, 3, 7, "/aheadbuy maybe")?.unwrap();
+        assert!(
+            unknown.contains("用法：/aheadbuy on 打开提前下单"),
+            "{unknown}"
+        );
+        assert!(!keys.iter().any(|b| b.contains("确认修改")), "{keys:?}");
+        let (panel, _) = dm(&bot, &mut c, 4, 7, "/switches")?.unwrap();
+        assert!(
+            panel.contains("9. 提前下单（/aheadbuy）：⚪ 已关闭（默认，等成交上链再下单）"),
+            "{panel}"
+        );
+        let (preview, keys) = dm(&bot, &mut c, 5, 7, "/aheadbuy on")?.unwrap();
+        let (watch_on, buy_on) = (
+            format!("{watch}关闭 → 开启（只记录，不下单）"),
+            format!("{buy}关闭（等成交上链再下单） → 开启（对方的买入还没上链就跟着下单）"),
+        );
+        for part in [
+            "开启提前下单（对方的买入没上链就跟）前的核对：",
+            watch_on.as_str(),
+            buy_on.as_str(),
+            "不等这笔成交上链就按它下单，用的规则和限额与正常跟单完全一样",
+            "这个账号按净持仓比例跟；开着即时跟单；不需要多个账号同向确认；是平台的老合约市场；当时没有别的订单在等结果",
+            // As the file has it, nothing is followed by its share and at once.
+            "现在的设置下它不会下单：即时跟单没开（发 /instant on）；没有按净持仓比例跟的账号（发 /ratio 5% 这样设置）。可以先打开，条件满足后自动生效。",
+            "卖出仍然等成交上链才跟",
+            "等这笔成交真的上链时不会再买一次",
+            "同时会打开“提前看”",
+            "它可能最后没有上链，那时我们已经买了而对方并没有买，已买的不会自动卖出",
+            "跟单对象也可以故意让这类交易失败来诱导跟单",
+            "当天有 2 笔这样没上链的就自动关掉这个开关并提醒你",
+            "它没成交的话，真正上链的那笔只能之后补",
+            "这个功能没有在真实平台上试过",
+        ] {
+            assert!(preview.contains(part), "{part}: {preview}");
+        }
+        assert!(!preview.contains("实盘提醒"), "{preview}");
+        assert_eq!(keys, ["确认修改风控 #5", "取消"]);
+        assert_eq!(
+            state(&c)?,
+            (false, false),
+            "nothing is saved before the button"
+        );
+        dm(&bot, &mut c, 6, 7, "确认修改风控 #5")?.unwrap();
+        assert_eq!(state(&c)?, (true, true));
+        let (panel, _) = dm(&bot, &mut c, 7, 7, "/switches")?.unwrap();
+        assert!(
+            panel.contains("8. 提前看（/ahead）：🟢 已开启（记录照常；下不下单看第 9 项）")
+                && !panel.contains("已开启（只记录，不下单）")
+                && panel.contains("9. 提前下单（/aheadbuy）：🟢 已开启（对方的买入没上链就下单）"),
+            "{panel}"
+        );
+        let (settings, _) = dm(&bot, &mut c, 8, 7, "/settings")?.unwrap();
+        assert!(
+            settings.contains("提前下单开（买入没上链就跟）") && !settings.contains("提前看开"),
+            "{settings}"
+        );
+        for (id, ask, said) in [
+            (9, "/aheadbuy on", "提前下单已经开着"),
+            (10, "/ahead on", "提前看已经开着"),
+        ] {
+            let (same, keys) = dm(&bot, &mut c, id, 7, ask)?.unwrap();
+            assert!(same.contains(said), "{same}");
+            assert!(!keys.iter().any(|b| b.contains("确认修改")), "{keys:?}");
+        }
+        // Off, and the record stays.
+        let buy_off =
+            format!("{buy}开启（对方的买入还没上链就跟着下单） → 关闭（等成交上链再下单）");
+        let (off, keys) = dm(&bot, &mut c, 11, 7, "/aheadbuy off")?.unwrap();
+        assert!(
+            off.contains("关闭提前下单前的核对：")
+                && off.contains(&buy_off)
+                && off.contains("“提前看”的记录不受影响，要一起关掉请发 /ahead off")
+                && !off.contains(watch),
+            "{off}"
+        );
+        assert_eq!(keys, ["确认修改风控 #11", "取消"]);
+        dm(&bot, &mut c, 12, 7, "确认修改风控 #11")?.unwrap();
+        assert_eq!(state(&c)?, (true, false));
+        let (settings, _) = dm(&bot, &mut c, 13, 7, "/settings")?.unwrap();
+        assert!(settings.contains("提前看开（只记录）"), "{settings}");
+        // Alone it turns to the other way: on again, and the record is on already.
+        let (on, keys) = dm(&bot, &mut c, 14, 7, "/aheadbuy")?.unwrap();
+        assert!(on.contains(&buy_on) && !on.contains(watch), "{on}");
+        assert_eq!(keys, ["确认修改风控 #14", "取消"]);
+        dm(&bot, &mut c, 15, 7, "确认修改风控 #14")?.unwrap();
+        assert_eq!(state(&c)?, (true, true));
+        // The buying needs the record: turning the record off turns both off.
+        let (both, keys) = dm(&bot, &mut c, 16, 7, "/ahead off")?.unwrap();
+        assert!(
+            both.contains("关闭提前看和提前下单前的核对：")
+                && both.contains(&format!("{watch}开启（只记录，不下单） → 关闭"))
+                && both.contains(&buy_off),
+            "{both}"
+        );
+        assert_eq!(keys, ["确认修改风控 #16", "取消"]);
+        dm(&bot, &mut c, 17, 7, "确认修改风控 #16")?.unwrap();
+        assert_eq!(state(&c)?, (false, false));
+        // Where the settings let it buy, that is said. Real money is warned of once more.
+        let mut by_share = Risk::load(&c, &cfg)?;
+        by_share.sizing_mode = risk::SizingMode::TargetNetPosition;
+        by_share.ratio = "0.02".parse()?;
+        by_share.instant_follow = true;
+        db::put(&c, "risk", &by_share)?;
+        db::put(&c, "live", &true)?;
+        let (preview, keys) = dm(&bot, &mut c, 18, 7, "/aheadbuy on")?.unwrap();
+        assert!(
+            preview.contains("当时没有别的订单在等结果。现在的设置满足这些条件。")
+                && !preview.contains("现在的设置下它不会下单")
+                && preview.contains("⚠️ 实盘提醒"),
+            "{preview}"
+        );
+        assert_eq!(keys, ["确认修改风控 #18", "取消"]);
+        // Several accounts have to agree: then one account's buy is not bought with.
+        by_share.copy_mode = risk::CopyMode::Quorum;
+        db::put(&c, "risk", &by_share)?;
+        let (preview, _) = dm(&bot, &mut c, 19, 7, "/aheadbuy on")?.unwrap();
+        assert!(
+            preview.contains("现在的设置下它不会下单：现在要多个账号同向确认才跟。"),
+            "{preview}"
+        );
+        assert_eq!(state(&c)?, (false, false));
+        Ok(())
+    }
+
+    /// Sizes by a share of the leader's position, which is what a wallet's own ratio is of.
+    fn by_share(c: &Connection, cfg: &Config) -> Result<()> {
+        let mut r = Risk::of(cfg);
+        r.ratio = "0.02".parse()?;
+        r.sizing_mode = risk::SizingMode::TargetNetPosition;
+        r.max_order = "50".parse()?;
+        r.max_market = "200".parse()?;
+        db::put(c, "risk", &r)
+    }
+    fn own_ratio(c: &Connection, wallet: &str) -> Result<Option<Amount>> {
+        Ok(risk::wallet_rules(c)?
+            .get(wallet)
+            .and_then(|rule| rule.ratio))
+    }
+    fn unconfirmed(keys: &[String]) -> bool {
+        !keys.iter().any(|key| key.starts_with("确认"))
+    }
+    fn one(address: &str, follow: bool) -> Item {
+        Item {
+            address: address.into(),
+            follow,
+            name: String::new(),
+        }
+    }
+    use crate::poly;
+
+    #[test]
+    fn the_clear_button_checks_then_empties_the_follow_list() -> Result<()> {
+        let mut c = db::memory()?;
+        let (bot, cfg, w) = follow_bot(&c)?;
+        let before = follow::list(&c, &cfg, &w)?;
+        assert!(before.len() > 1);
+        // Checked first: everybody is named, nothing is saved.
+        let (reply, keys) = dm(&bot, &mut c, 1, 7, "清空跟单")?.unwrap();
+        assert!(
+            reply.contains(&format!(
+                "\n清空跟单名单前的核对：\n这 {} 个账号全部取消跟单，继续观察：\n",
+                before.len()
+            )),
+            "{reply}"
+        );
+        for a in &before {
+            assert!(reply.contains(a.as_str()), "{a} {reply}");
+        }
+        assert!(
+            reply.ends_with(
+                "\n保存后跟单 0 个账号。取消跟单的账号不再开新仓，已有持仓仍跟随它减仓。它们继续观察，各自的比例和风控设置保留，重新跟单时照旧生效。\n60 秒内点“确认清空跟单 #1”保存，点“取消”放弃。"
+            ),
+            "{reply}"
+        );
+        assert_eq!(keys, ["确认清空跟单 #1", "取消"]);
+        assert_eq!(follow::list(&c, &cfg, &w)?, before);
+        assert!(changes(&c)?.is_empty());
+        // Its button saves it. The accounts stay in the graph, watched.
+        let (reply, _) = dm(&bot, &mut c, 2, 7, &keys[0])?.unwrap();
+        assert!(
+            reply.ends_with(
+                "已保存，下一笔决策起生效。现在跟单 0 个账号。\n要重新跟单：点“添加跟单”，或发 /follow 地址 5%。"
+            ),
+            "{reply}"
+        );
+        assert!(follow::list(&c, &cfg, &w)?.is_empty());
+        let g = crate::monitor::Graph::load(&c, &w)?;
+        for a in &before {
+            assert!(g.accounts.contains_key(a), "{a}");
+            assert_eq!(follow::has(&c, a)?, Some(false));
+        }
+        let alert = changes(&c)?;
+        assert_eq!(alert.len(), 1);
+        assert!(
+            alert[0].contains("\n来自 Telegram 私信，下一笔决策起生效")
+                && alert[0].contains("取消跟单的账号不再开新仓，已有持仓仍跟随它减仓"),
+            "{}",
+            alert[0]
+        );
+        for a in &before {
+            assert!(alert[0].contains(a.as_str()), "{a} {}", alert[0]);
+        }
+        // The button again has nothing waiting, and there is nothing left to empty.
+        let (reply, _) = dm(&bot, &mut c, 3, 7, &keys[0])?.unwrap();
+        assert!(
+            reply.ends_with(
+                "没有保存：要先点“清空跟单”或发送 /clear，再在 60 秒内点最新核对消息里的“确认清空跟单”按钮。需要的话请重新发送。"
+            ),
+            "{reply}"
+        );
+        let (reply, keys) = dm(&bot, &mut c, 4, 7, "/clear")?.unwrap();
+        assert!(
+            reply.ends_with(
+                "\n清空跟单名单前的核对：\n跟单名单现在是空的。\n没有需要保存的改动：现在没有在跟单的账号。"
+            ),
+            "{reply}"
+        );
+        assert!(unconfirmed(&keys), "{keys:?}");
+        // The next start keeps it empty: the configuration did not change.
+        let configured = follow::configured(&cfg, &w, false);
+        follow::adopt(&c, &cfg, &w, &configured, now())?;
+        assert!(follow::list(&c, &cfg, &w)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn an_account_that_cannot_be_taken_off_stays_and_is_named() -> Result<()> {
+        let mut c = db::memory()?;
+        let (bot, cfg, w) = follow_bot(&c)?;
+        let before = follow::list(&c, &cfg, &w)?;
+        let stuck = before.iter().next().unwrap().clone();
+        // The list was made before this address became the bot's own wallet.
+        db::put(&c, "executor", &stuck)?;
+        let (reply, keys) = dm(&bot, &mut c, 1, 7, "/clear")?.unwrap();
+        assert!(
+            reply.contains(&format!(
+                "\n这 {} 个账号全部取消跟单，继续观察：\n",
+                before.len() - 1
+            )),
+            "{reply}"
+        );
+        assert!(
+            reply.contains("\n不能取消跟单：")
+                && reply.contains(&format!(
+                    "{stuck}，这是本机器人自己的钱包\n保存后跟单 1 个账号。"
+                )),
+            "{reply}"
+        );
+        let (reply, _) = dm(&bot, &mut c, 2, 7, &keys[0])?.unwrap();
+        assert!(
+            reply.ends_with("已保存，下一笔决策起生效。现在跟单 1 个账号。"),
+            "{reply}"
+        );
+        let list = follow::list(&c, &cfg, &w)?;
+        assert_eq!(list.iter().collect::<Vec<_>>(), [&stuck]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_list_is_named_whole_and_emptied_in_one_change() -> Result<()> {
+        let mut c = db::memory()?;
+        let (bot, cfg, w) = follow_bot(&c)?;
+        let room = follow::MOST - follow::list(&c, &cfg, &w)?.len();
+        let more = (0..room)
+            .map(|n| Item {
+                address: format!("0x{:040x}", 0xa000 + n),
+                follow: true,
+                name: format!("账号名字写得比较长的第{n:03}个"),
+            })
+            .collect::<Vec<_>>();
+        let revision = follow::revision(&c, &cfg, &w)?;
+        follow::change_checked(&c, &cfg, &w, &more, By::Web, now(), &revision)?;
+        let before = follow::list(&c, &cfg, &w)?;
+        assert_eq!(before.len(), follow::MOST);
+        // More than one message holds: it is sent in pages, with nobody left out.
+        let (reply, keys) = dm(&bot, &mut c, 1, 7, "清空跟单")?.unwrap();
+        assert!(reply.encode_utf16().count() > MESSAGE_UNITS);
+        let pages = split_pages(&reply);
+        assert!(
+            pages.len() > 1 && pages.len() < MAX_PAGES,
+            "{}",
+            pages.len()
+        );
+        for a in &before {
+            assert_eq!(
+                pages
+                    .iter()
+                    .filter(|page| page.contains(a.as_str()))
+                    .count(),
+                1
+            );
+        }
+        assert!(
+            pages
+                .last()
+                .unwrap()
+                .contains("\n60 秒内点“确认清空跟单 #1”保存，点“取消”放弃。"),
+            "{}",
+            pages.last().unwrap()
+        );
+        assert_eq!(keys, ["确认清空跟单 #1", "取消"]);
+        let (reply, _) = dm(&bot, &mut c, 2, 7, &keys[0])?.unwrap();
+        assert!(
+            reply.contains("已保存，下一笔决策起生效。现在跟单 0 个账号。"),
+            "{reply}"
+        );
+        assert!(follow::list(&c, &cfg, &w)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn emptying_the_list_takes_its_own_fresh_check_in_a_private_chat() -> Result<()> {
+        let mut c = db::memory()?;
+        let (bot, cfg, w) = follow_bot(&c)?;
+        let before = follow::list(&c, &cfg, &w)?;
+        let _ = bot.name.set("Predict_Bot".into());
+        let new = "0x00000000000000000000000000000000000000ab";
+        // In the group nothing of it works, not even the check.
+        for (id, text) in [
+            (1, "/clear".to_owned()),
+            (2, "清空跟单".to_owned()),
+            (3, format!("/only {new} 5%")),
+            (4, "确认清空跟单 #1".to_owned()),
+            (5, "确认只跟这一个 #3".to_owned()),
+            (6, "/unfollow all".to_owned()),
+        ] {
+            let (reply, _) = tap(&bot, &mut c, id, 7, &text)?.unwrap();
+            assert!(
+                reply.ends_with("跟单名单只能在和机器人的私信里修改，请私信机器人。"),
+                "{text} {reply}"
+            );
+        }
+        // Each of these asks for the whole list.
+        for (id, text) in [
+            (11, "/clear"),
+            (12, "/clear all"),
+            (13, "/unfollow all"),
+            (14, "/unfollow 全部"),
+            (15, "/clear@Predict_Bot"),
+            (16, " 清空跟单 "),
+        ] {
+            let (reply, keys) = dm(&bot, &mut c, id, 7, text)?.unwrap();
+            assert!(
+                reply.contains("\n清空跟单名单前的核对：\n"),
+                "{text} {reply}"
+            );
+            assert_eq!(keys, [format!("确认清空跟单 #{id}"), "取消".to_owned()]);
+        }
+        // An address after /clear is not a request to empty the list, and ends the wait.
+        let (reply, keys) = dm(&bot, &mut c, 17, 7, &format!("/clear {new}"))?.unwrap();
+        assert!(
+            reply.contains("清空整个跟单名单发 /clear，后面不用写地址。")
+                && reply.ends_with("没有保存任何改动。"),
+            "{reply}"
+        );
+        assert!(unconfirmed(&keys), "{keys:?}");
+        let refused = |reply: &str| {
+            assert!(
+                reply.ends_with(
+                    "没有保存：要先点“清空跟单”或发送 /clear，再在 60 秒内点最新核对消息里的“确认清空跟单”按钮。需要的话请重新发送。"
+                ),
+                "{reply}"
+            );
+        };
+        let (reply, _) = dm(&bot, &mut c, 18, 7, "确认清空跟单 #16")?.unwrap();
+        refused(&reply);
+        // Only the newest check's button saves.
+        dm(&bot, &mut c, 21, 7, "/clear")?.unwrap();
+        dm(&bot, &mut c, 22, 7, "/clear")?.unwrap();
+        let (reply, _) = dm(&bot, &mut c, 23, 7, "确认清空跟单 #21")?.unwrap();
+        refused(&reply);
+        // A wait older than a minute is over.
+        let (_, keys) = dm(&bot, &mut c, 24, 7, "/clear")?.unwrap();
+        let key = format!("{}:confirm:7:7", bot.scope);
+        let (tag, at) = db::get::<(String, i64)>(&c, &key)?.unwrap();
+        assert_eq!(tag, "confirm_clear:24");
+        db::put(&c, &key, &(tag, at - CONFIRM_MS - 1))?;
+        let (reply, _) = dm(&bot, &mut c, 25, 7, &keys[0])?.unwrap();
+        refused(&reply);
+        // The button of another change does not save this one, nor the bare words.
+        dm(&bot, &mut c, 26, 7, "/clear")?.unwrap();
+        let (reply, _) = dm(&bot, &mut c, 27, 7, "确认只跟这一个 #26")?.unwrap();
+        assert!(reply.contains("没有保存：要先发送 /only 和地址"), "{reply}");
+        dm(&bot, &mut c, 28, 7, "/clear")?.unwrap();
+        let (reply, _) = dm(&bot, &mut c, 29, 7, "确认跟单 #28")?.unwrap();
+        assert!(reply.contains("没有保存"), "{reply}");
+        dm(&bot, &mut c, 30, 7, "/clear")?.unwrap();
+        let (reply, _) = dm(&bot, &mut c, 31, 7, "确认清空跟单")?.unwrap();
+        refused(&reply);
+        // Cancelled, its button is worth nothing.
+        dm(&bot, &mut c, 32, 7, "/clear")?.unwrap();
+        dm(&bot, &mut c, 33, 7, "取消")?.unwrap();
+        let (reply, _) = dm(&bot, &mut c, 34, 7, "确认清空跟单 #32")?.unwrap();
+        refused(&reply);
+        // Another person's check is not this person's to confirm.
+        let mut shared = test_bot()?.with_settings(cfg.clone(), w.clone());
+        shared.users.push(8);
+        shared.chats.extend([7, 8]);
+        shared.install(&c)?;
+        dm(&shared, &mut c, 35, 7, "/clear")?.unwrap();
+        let (reply, _) = dm(&shared, &mut c, 36, 8, "确认清空跟单 #35")?.unwrap();
+        refused(&reply);
+        assert_eq!(follow::list(&c, &cfg, &w)?, before);
+        assert!(changes(&c)?.is_empty());
+        // A process without the settings cannot change the list.
+        let mut bare = test_bot()?;
+        bare.chats.push(7);
+        bare.install(&c)?;
+        let (reply, _) = dm(&bare, &mut c, 41, 7, "/clear")?.unwrap();
+        assert!(
+            reply.ends_with("跟单名单只能由常驻进程修改，请在运行机器人的服务器上操作。"),
+            "{reply}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn emptying_the_list_stops_the_other_ways_it_would_fill() -> Result<()> {
+        let mut c = db::memory()?;
+        let (bot, cfg, w) = follow_bot(&c)?;
+        let time = now();
+        let (copied, seen) = (
+            "0x00000000000000000000000000000000000b0b01",
+            "0x00000000000000000000000000000000000b0b02",
+        );
+        let items = [one(copied, true), one(seen, false)];
+        let p = poly::preview(&c, &cfg, &items, false, time)?;
+        poly::change(&c, &cfg, &items, false, By::Web, time, &p.revision)?;
+        assert_eq!(poly::followed(&c)?.len(), 1);
+        follow::set_auto(&c, true, time)?;
+        let (reply, keys) = dm(&bot, &mut c, 1, 7, "/clear")?.unwrap();
+        assert!(
+            reply.contains("\nPoly 名单里跟单的账号：\n改为只观察："),
+            "{reply}"
+        );
+        assert!(
+            reply.contains(
+                "\n新关联账号自动跟单现在开着，保存后一并关闭，不然新发现的账号会自己加进名单。要重新打开，在网页控制台“集群”页操作。\n保存后跟单 0 个账号。"
+            ),
+            "{reply}"
+        );
+        let (reply, _) = dm(&bot, &mut c, 2, 7, &keys[0])?.unwrap();
+        assert!(
+            reply.ends_with(
+                "已保存，下一笔决策起生效。现在跟单 0 个账号。\nPoly 名单里跟单的 1 个账号已改为只观察。\n新关联账号自动跟单已一并关闭。\n要重新跟单：点“添加跟单”，或发 /follow 地址 5%。"
+            ),
+            "{reply}"
+        );
+        assert!(follow::list(&c, &cfg, &w)?.is_empty());
+        // Both accounts on Polymarket are still listed, watched.
+        assert!(poly::followed(&c)?.is_empty());
+        assert_eq!(poly::accounts(&c)?.len(), 2);
+        assert!(!follow::auto(&c)?);
+        // The switch is alerted with who turned it off and why, and audited.
+        let alert = changes(&c)?;
+        assert!(
+            alert.iter().any(|body| body.contains(
+                "来自 Telegram 私信：新关联账号自动跟单已关闭\n清空跟单名单或只留一个账号时一并关闭，新发现的账号只观察。要重新打开，在网页控制台“集群”页操作"
+            )),
+            "{alert:?}"
+        );
+        let audit: String = c.query_row(
+            "SELECT data FROM audit WHERE kind='follow_auto' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let audit: Value = serde_json::from_str(&audit)?;
+        assert_eq!(
+            (
+                audit["by"].as_str(),
+                audit["user"].as_i64(),
+                audit["on"].as_bool()
+            ),
+            (Some("telegram"), Some(7), Some(false))
+        );
+        // With only the switch back on there is that to save, and nothing else.
+        follow::set_auto(&c, true, now())?;
+        let (reply, keys) = dm(&bot, &mut c, 3, 7, "清空跟单")?.unwrap();
+        assert!(
+            reply.contains("\n跟单名单现在是空的。\n新关联账号自动跟单现在开着"),
+            "{reply}"
+        );
+        assert!(!reply.contains("Poly"), "{reply}");
+        assert_eq!(keys, ["确认清空跟单 #3", "取消"]);
+        let (reply, _) = dm(&bot, &mut c, 4, 7, &keys[0])?.unwrap();
+        assert!(
+            reply.ends_with(
+                "已保存，下一笔决策起生效。现在跟单 0 个账号。\n新关联账号自动跟单已一并关闭。\n要重新跟单：点“添加跟单”，或发 /follow 地址 5%。"
+            ),
+            "{reply}"
+        );
+        assert!(!follow::auto(&c)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_checked_change_of_several_parts_is_saved_whole_or_not_at_all() -> Result<()> {
+        let mut c = db::memory()?;
+        let (bot, cfg, w) = follow_bot(&c)?;
+        by_share(&c, &cfg)?;
+        let time = now();
+        let copied = "0x00000000000000000000000000000000000b0b01";
+        let p = poly::preview(&c, &cfg, &[one(copied, true)], false, time)?;
+        poly::change(
+            &c,
+            &cfg,
+            &[one(copied, true)],
+            false,
+            By::Web,
+            time,
+            &p.revision,
+        )?;
+        follow::set_auto(&c, true, time)?;
+        let before = follow::list(&c, &cfg, &w)?;
+        let told = changes(&c)?.len();
+        let by_chat = |c: &Connection| -> Result<i64> {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM audit WHERE data LIKE '%telegram%'",
+                [],
+                |r| r.get(0),
+            )?)
+        };
+        // The Poly list changes after the check. The follow list is saved first, and is
+        // put back: nothing of the change stays, not its alert either.
+        let (_, keys) = dm(&bot, &mut c, 1, 7, "/clear")?.unwrap();
+        let other = "0x00000000000000000000000000000000000b0b02";
+        let p = poly::preview(&c, &cfg, &[one(other, false)], false, now())?;
+        poly::change(
+            &c,
+            &cfg,
+            &[one(other, false)],
+            false,
+            By::Web,
+            now(),
+            &p.revision,
+        )?;
+        let (reply, _) = dm(&bot, &mut c, 2, 7, &keys[0])?.unwrap();
+        assert!(
+            reply.ends_with("没有保存：Poly 名单刚被改过，请重新发送"),
+            "{reply}"
+        );
+        assert_eq!(follow::list(&c, &cfg, &w)?, before);
+        assert_eq!(poly::followed(&c)?.len(), 1);
+        assert!(follow::auto(&c)?);
+        assert_eq!(changes(&c)?.len(), told);
+        assert_eq!(by_chat(&c)?, 0);
+        // The switch of automatic following changes after the check said how it was.
+        let (_, keys) = dm(&bot, &mut c, 41, 7, "/clear")?.unwrap();
+        follow::set_auto(&c, false, now())?;
+        let (reply, _) = dm(&bot, &mut c, 42, 7, &keys[0])?.unwrap();
+        assert!(
+            reply.ends_with("没有保存：自动跟单的开关刚被改过，核对时说的已经不对，请重新发送"),
+            "{reply}"
+        );
+        assert_eq!(follow::list(&c, &cfg, &w)?, before);
+        assert_eq!(poly::followed(&c)?.len(), 1);
+        assert_eq!(by_chat(&c)?, 0);
+        follow::set_auto(&c, true, now())?;
+        // The follow list changes on another device after the check.
+        let new = "0x00000000000000000000000000000000000000ab";
+        let (_, keys) = dm(&bot, &mut c, 3, 7, "/clear")?.unwrap();
+        let revision = follow::revision(&c, &cfg, &w)?;
+        follow::change_checked(&c, &cfg, &w, &[one(new, true)], By::Web, now(), &revision)?;
+        let (reply, _) = dm(&bot, &mut c, 4, 7, &keys[0])?.unwrap();
+        assert!(reply.contains("没有保存：跟单名单"), "{reply}");
+        assert_eq!(follow::list(&c, &cfg, &w)?.len(), before.len() + 1);
+        assert_eq!(poly::followed(&c)?.len(), 1);
+        assert!(follow::auto(&c)?);
+        // The sizing changes after a ratio was checked against it: the list stays as well.
+        let before = follow::list(&c, &cfg, &w)?;
+        let kept = "0x00000000000000000000000000000000000000cd";
+        let (_, keys) = dm(&bot, &mut c, 5, 7, &format!("/only {kept} 5%"))?.unwrap();
+        assert_eq!(keys, ["确认只跟这一个 #5", "取消"]);
+        let mut r = Risk::load(&c, &cfg)?;
+        r.max_order = "40".parse()?;
+        db::put(&c, "risk", &r)?;
+        let (reply, _) = dm(&bot, &mut c, 6, 7, &keys[0])?.unwrap();
+        assert!(
+            reply.ends_with("没有保存：跟单比例或风控设置刚被改过，请重新发送"),
+            "{reply}"
+        );
+        assert_eq!(follow::list(&c, &cfg, &w)?, before);
+        assert_eq!(own_ratio(&c, kept)?, None);
+        // The same for a ratio written after an address to follow.
+        let (_, keys) = dm(&bot, &mut c, 7, 7, &format!("/follow {kept} 5%"))?.unwrap();
+        assert_eq!(keys, ["确认跟单 #7", "取消"]);
+        r.max_order = "30".parse()?;
+        db::put(&c, "risk", &r)?;
+        let (reply, _) = dm(&bot, &mut c, 8, 7, &keys[0])?.unwrap();
+        assert!(
+            reply.ends_with("没有保存：跟单比例或风控设置刚被改过，请重新发送"),
+            "{reply}"
+        );
+        assert_eq!(follow::list(&c, &cfg, &w)?, before);
+        assert_eq!(own_ratio(&c, kept)?, None);
+        // A ratio alone still counts on the list as it was checked.
+        let (_, keys) = dm(&bot, &mut c, 9, 7, &format!("/follow {new} 5%"))?.unwrap();
+        assert_eq!(keys, ["确认跟单 #9", "取消"]);
+        let revision = follow::revision(&c, &cfg, &w)?;
+        follow::change_checked(&c, &cfg, &w, &[one(new, false)], By::Web, now(), &revision)?;
+        let (reply, _) = dm(&bot, &mut c, 10, 7, &keys[0])?.unwrap();
+        assert!(
+            reply.ends_with("没有保存：跟单名单刚才已在其他窗口或设备修改，请重新发送"),
+            "{reply}"
+        );
+        assert_eq!(own_ratio(&c, new)?, None);
+        assert_eq!(by_chat(&c)?, 0);
+        // Checked again with nothing changed in between, it is saved.
+        let (_, keys) = dm(&bot, &mut c, 11, 7, "/clear")?.unwrap();
+        let (reply, _) = dm(&bot, &mut c, 12, 7, &keys[0])?.unwrap();
+        assert!(
+            reply.contains("已保存，下一笔决策起生效。现在跟单 0 个账号。"),
+            "{reply}"
+        );
+        assert!(follow::list(&c, &cfg, &w)?.is_empty());
+        assert!(poly::followed(&c)?.is_empty());
+        assert!(!follow::auto(&c)?);
+        // An account on Polymarket is followed after a check that found none to take off.
+        let revision = follow::revision(&c, &cfg, &w)?;
+        follow::change_checked(&c, &cfg, &w, &[one(new, true)], By::Web, now(), &revision)?;
+        let (reply, keys) = dm(&bot, &mut c, 13, 7, "/clear")?.unwrap();
+        assert!(!reply.contains("Poly"), "{reply}");
+        let p = poly::preview(&c, &cfg, &[one(copied, true)], false, now())?;
+        poly::change(
+            &c,
+            &cfg,
+            &[one(copied, true)],
+            false,
+            By::Web,
+            now(),
+            &p.revision,
+        )?;
+        let (reply, _) = dm(&bot, &mut c, 14, 7, &keys[0])?.unwrap();
+        assert!(
+            reply.ends_with("没有保存：Poly 名单刚被改过，请重新发送"),
+            "{reply}"
+        );
+        assert_eq!(follow::list(&c, &cfg, &w)?.len(), 1);
+        assert_eq!(poly::followed(&c)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn only_follows_one_account_and_sets_its_ratio_in_one_message() -> Result<()> {
+        let mut c = db::memory()?;
+        let (bot, cfg, w) = follow_bot(&c)?;
+        by_share(&c, &cfg)?;
+        let before = follow::list(&c, &cfg, &w)?;
+        let new = "0x00000000000000000000000000000000000000Cd";
+        let lower = new.to_ascii_lowercase();
+        let (reply, keys) = dm(&bot, &mut c, 1, 7, &format!("/only {new} 带单 5%"))?.unwrap();
+        assert!(
+            reply.contains(&format!(
+                "\n只跟一个账号前的核对：\n新增并加入跟单：带单 {lower}\n跟单比例（带单）：2%（全局） → 5%（独立），按目标实时净持仓比例，单笔最多 50 U，单场最多 200 U。比原来高，之后每笔买得更多\n其余 {} 个账号取消跟单，继续观察：\n",
+                before.len()
+            )),
+            "{reply}"
+        );
+        for a in &before {
+            assert!(reply.contains(a.as_str()), "{a} {reply}");
+        }
+        assert!(
+            reply.ends_with(
+                "\n保存后跟单 1 个账号。取消跟单的账号不再开新仓，已有持仓仍跟随它减仓。\n60 秒内点“确认只跟这一个 #1”保存，点“取消”放弃。"
+            ),
+            "{reply}"
+        );
+        assert_eq!(keys, ["确认只跟这一个 #1", "取消"]);
+        assert_eq!(follow::list(&c, &cfg, &w)?, before);
+        assert_eq!(own_ratio(&c, &lower)?, None);
+        // One button saves the list and the ratio.
+        let (reply, _) = dm(&bot, &mut c, 2, 7, &keys[0])?.unwrap();
+        assert!(
+            reply.ends_with(
+                "已保存，下一笔决策起生效。现在跟单 1 个账号。\n跟单比例（带单）：5%（独立），按目标实时净持仓比例"
+            ),
+            "{reply}"
+        );
+        let list = follow::list(&c, &cfg, &w)?;
+        assert_eq!(list.iter().collect::<Vec<_>>(), [&lower]);
+        assert_eq!(own_ratio(&c, &lower)?, Some("0.05".parse()?));
+        let g = crate::monitor::Graph::load(&c, &w)?;
+        for a in &before {
+            assert!(g.accounts.contains_key(a), "{a}");
+        }
+        let audit: String = c.query_row(
+            "SELECT data FROM audit WHERE kind='wallet_ratio' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )?;
+        assert!(audit.contains("Telegram 用户 7"), "{audit}");
+        // Asked again, there is nothing to save.
+        let (reply, keys) = dm(&bot, &mut c, 3, 7, &format!("/only {new} 5%"))?.unwrap();
+        assert!(
+            reply.ends_with(&format!(
+                "\n只跟一个账号前的核对：\n已在跟单，没有改动：带单 {lower}\n跟单比例（带单）：已是 5%（独立），没有改动\n没有需要保存的改动：现在已经只跟它一个。"
+            )),
+            "{reply}"
+        );
+        assert!(unconfirmed(&keys), "{keys:?}");
+        // Without a ratio the one in force is told.
+        let (reply, keys) = dm(&bot, &mut c, 4, 7, &format!("/only {new}"))?.unwrap();
+        assert!(
+            reply.contains(
+                "\n它的跟单比例：5%（独立）（按目标实时净持仓比例）。要单独设，在地址后面写上，如 /only 地址 5%\n"
+            ),
+            "{reply}"
+        );
+        assert!(unconfirmed(&keys), "{keys:?}");
+        // Another ratio alone is a change, lower or higher.
+        let (reply, keys) = dm(&bot, &mut c, 5, 7, &format!("/only {new} 3 %"))?.unwrap();
+        assert!(
+            reply.contains(
+                "\n跟单比例（带单）：5%（独立） → 3%（独立），按目标实时净持仓比例，单笔最多 50 U，单场最多 200 U\n保存后跟单 1 个账号。"
+            ),
+            "{reply}"
+        );
+        let (reply, _) = dm(&bot, &mut c, 6, 7, &keys[0])?.unwrap();
+        assert!(
+            reply.ends_with(
+                "已保存，下一笔决策起生效。现在跟单 1 个账号。\n跟单比例（带单）：3%（独立），按目标实时净持仓比例"
+            ),
+            "{reply}"
+        );
+        assert_eq!(own_ratio(&c, &lower)?, Some("0.03".parse()?));
+        // The link of an account's page names it, and the one followed before goes.
+        let other = "0x00000000000000000000000000000000000000ef";
+        let link = format!("https://predict.fun/zh-cn/portfolio/{other}");
+        db::put(&c, "live", &true)?;
+        let (reply, keys) = dm(&bot, &mut c, 7, 7, &format!("/only {link}"))?.unwrap();
+        assert!(
+            reply.contains(&format!(
+                "\n只跟一个账号前的核对：\n新增并加入跟单：{other}\n它的跟单比例：2%（全局）（按目标实时净持仓比例）。要单独设，在地址后面写上，如 /only 地址 5%\n其余 1 个账号取消跟单，继续观察：\n带单 {lower}\n保存后跟单 1 个账号，满足跟单条件时用执行钱包的真钱下单。取消跟单的账号不再开新仓，已有持仓仍跟随它减仓。\n"
+            )),
+            "{reply}"
+        );
+        let (reply, _) = dm(&bot, &mut c, 8, 7, &keys[0])?.unwrap();
+        assert!(
+            reply.ends_with("已保存，下一笔决策起生效。现在跟单 1 个账号。"),
+            "{reply}"
+        );
+        let list = follow::list(&c, &cfg, &w)?;
+        assert_eq!(list.iter().collect::<Vec<_>>(), [other]);
+        // The one taken off keeps its own ratio for when it is followed again.
+        assert_eq!(own_ratio(&c, &lower)?, Some("0.03".parse()?));
+        assert_eq!(own_ratio(&c, other)?, None);
+        // The link with a ratio after it, in one message.
+        let (reply, keys) = dm(&bot, &mut c, 9, 7, &format!("/only {link} 5%"))?.unwrap();
+        assert!(
+            reply.contains(&format!(
+                "\n只跟一个账号前的核对：\n已在跟单，没有改动：{other}\n跟单比例（0x00000000…）：2%（全局） → 5%（独立），"
+            )),
+            "{reply}"
+        );
+        assert_eq!(keys, ["确认只跟这一个 #9", "取消"]);
+        dm(&bot, &mut c, 10, 7, &keys[0])?.unwrap();
+        assert_eq!(own_ratio(&c, other)?, Some("0.05".parse()?));
+        assert_eq!(follow::list(&c, &cfg, &w)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn only_takes_one_address_that_can_be_followed() -> Result<()> {
+        let mut c = db::memory()?;
+        let (bot, cfg, w) = follow_bot(&c)?;
+        by_share(&c, &cfg)?;
+        let before = follow::list(&c, &cfg, &w)?;
+        let (a, b) = (
+            "0x00000000000000000000000000000000000000ab",
+            "0x00000000000000000000000000000000000000ac",
+        );
+        let own = "0x00000000000000000000000000000000000000aa";
+        for (id, text, told) in [
+            (1, "/only".to_owned(), ONLY_USAGE.to_owned()),
+            (2, format!("/only {a} {b}"), ONLY_USAGE.to_owned()),
+            (3, "/only 鲸鱼".to_owned(), ONLY_USAGE.to_owned()),
+            (4, format!("/only {a}\n{b} 5%"), ONLY_USAGE.to_owned()),
+            (5, format!("/only {a} 鲸鱼 0x12345"), ONLY_USAGE.to_owned()),
+            (
+                6,
+                format!("/only {a} 0%"),
+                "跟单比例不能为 0。不想跟它，就不要加入跟单，或发 /watch 只观察。\n没有保存任何改动。"
+                    .to_owned(),
+            ),
+            (
+                7,
+                format!("/only {a} 150%"),
+                "比例最多 100%（即目标买入额的 1 倍）\n没有保存任何改动。".to_owned(),
+            ),
+            (
+                8,
+                format!("/only {a} 5% 8%"),
+                format!("一行只能写一个比例，这一行写了 2 个：{a} 5% 8%\n没有保存任何改动。"),
+            ),
+            (
+                9,
+                "/only 5%".to_owned(),
+                "比例要和地址写在同一行，这一行没有完整的地址：5%\n没有保存任何改动。".to_owned(),
+            ),
+            (
+                10,
+                format!("/only https://polymarket.com/profile/{a} 5%"),
+                "/only 只管 Predict 的账号，Polymarket 的账号用 /poly 跟单。没有保存任何改动。"
+                    .to_owned(),
+            ),
+        ] {
+            let (reply, keys) = dm(&bot, &mut c, id, 7, &text)?.unwrap();
+            assert!(reply.ends_with(&told), "{text} {reply}");
+            assert!(unconfirmed(&keys), "{text} {keys:?}");
+        }
+        // The bot's own wallet cannot be followed, so the others are not taken off for it.
+        db::put(&c, "executor", &own)?;
+        let (reply, keys) = dm(&bot, &mut c, 11, 7, &format!("/only {own} 5%"))?.unwrap();
+        assert!(
+            reply.contains(&format!("\n不能加入：{own}，这是本机器人自己的钱包\n")),
+            "{reply}"
+        );
+        assert!(
+            reply.ends_with("\n不能保存：要留下的地址不能加入跟单"),
+            "{reply}"
+        );
+        assert!(!reply.contains("跟单比例（"), "{reply}");
+        assert!(unconfirmed(&keys), "{keys:?}");
+        let (reply, _) = dm(&bot, &mut c, 12, 7, "确认只跟这一个 #11")?.unwrap();
+        assert!(
+            reply.ends_with(
+                "没有保存：要先发送 /only 和地址，再在 60 秒内点最新核对消息里的“确认只跟这一个”按钮。需要的话请重新发送。"
+            ),
+            "{reply}"
+        );
+        assert_eq!(follow::list(&c, &cfg, &w)?, before);
+        assert!(changes(&c)?.is_empty());
+        assert!(risk::wallet_rules(&c)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_ratio_written_after_an_address_is_saved_with_the_follow() -> Result<()> {
+        let mut c = db::memory()?;
+        let (bot, cfg, w) = follow_bot(&c)?;
+        by_share(&c, &cfg)?;
+        let before = follow::list(&c, &cfg, &w)?.len();
+        let (first, second, third) = (
+            "0x00000000000000000000000000000000000000a1",
+            "0x00000000000000000000000000000000000000a2",
+            "0x00000000000000000000000000000000000000a3",
+        );
+        // One message: two with a ratio of their own, one without.
+        let text = format!("/follow {first} 鲸鱼甲 5%\n{second} 0.5 ％\n{third} 鲸鱼丙");
+        let (reply, keys) = dm(&bot, &mut c, 1, 7, &text)?.unwrap();
+        assert!(
+            reply.contains(&format!(
+                "\n加入跟单前的核对：\n新增并加入跟单：鲸鱼甲 {first}\n新增并加入跟单：{second}\n新增并加入跟单：鲸鱼丙 {third}\n跟单比例（鲸鱼甲）：2%（全局） → 5%（独立），按目标实时净持仓比例，单笔最多 50 U，单场最多 200 U。比原来高，之后每笔买得更多\n跟单比例（0x00000000…）：2%（全局） → 0.5%（独立），按目标实时净持仓比例，单笔最多 50 U，单场最多 200 U\n保存后跟单 {} 个账号。\n60 秒内点“确认跟单 #1”保存",
+                before + 3
+            )),
+            "{reply}"
+        );
+        assert_eq!(keys, ["确认跟单 #1", "取消"]);
+        assert!(risk::wallet_rules(&c)?.is_empty());
+        assert_eq!(follow::has(&c, first)?, Some(false));
+        let (reply, _) = dm(&bot, &mut c, 2, 7, &keys[0])?.unwrap();
+        assert!(
+            reply.ends_with(&format!(
+                "已保存，下一笔决策起生效。现在跟单 {} 个账号。\n跟单比例（鲸鱼甲）：5%（独立），按目标实时净持仓比例\n跟单比例（0x00000000…）：0.5%（独立），按目标实时净持仓比例",
+                before + 3
+            )),
+            "{reply}"
+        );
+        for a in [first, second, third] {
+            assert_eq!(follow::has(&c, a)?, Some(true));
+        }
+        assert_eq!(own_ratio(&c, first)?, Some("0.05".parse()?));
+        assert_eq!(own_ratio(&c, second)?, Some("0.005".parse()?));
+        assert_eq!(own_ratio(&c, third)?, None);
+        // The reply box says how, and takes a ratio the same way.
+        let fourth = "0x00000000000000000000000000000000000000a4";
+        let (prompt, _) = dm(&bot, &mut c, 3, 7, "添加跟单")?.unwrap();
+        assert!(
+            prompt.contains(
+                "\n想单独设某个账号的跟单比例，在它那一行最后写上，如：0x地址 备注 5%。不写就按全局比例。"
+            ),
+            "{prompt}"
+        );
+        let (reply, keys) = dm_reply(
+            &bot,
+            &mut c,
+            4,
+            7,
+            &format!("{fourth} 鲸鱼丁 3%"),
+            Some(&prompt),
+        )?
+        .unwrap();
+        assert!(
+            reply.contains(&format!(
+                "\n新增并加入跟单：鲸鱼丁 {fourth}\n跟单比例（鲸鱼丁）：2%（全局） → 3%（独立），"
+            )),
+            "{reply}"
+        );
+        dm(&bot, &mut c, 5, 7, &keys[0])?.unwrap();
+        assert_eq!(own_ratio(&c, fourth)?, Some("0.03".parse()?));
+        // So does an address pasted alone.
+        let fifth = "0x00000000000000000000000000000000000000a5";
+        let (reply, keys) = dm(&bot, &mut c, 6, 7, &format!("{fifth} 4%"))?.unwrap();
+        assert!(
+            reply.contains(&format!(
+                "\n新增并加入跟单：{fifth}\n跟单比例（0x00000000…）：2%（全局） → 4%（独立），"
+            )),
+            "{reply}"
+        );
+        dm(&bot, &mut c, 7, 7, &keys[0])?.unwrap();
+        assert_eq!(own_ratio(&c, fifth)?, Some("0.04".parse()?));
+        // A ratio alone changes an account that is followed already.
+        let (reply, keys) = dm(&bot, &mut c, 8, 7, &format!("/follow {first} 8%"))?.unwrap();
+        assert!(
+            reply.contains(&format!(
+                "\n已在跟单，没有改动：鲸鱼甲 {first}\n跟单比例（鲸鱼甲）：5%（独立） → 8%（独立），按目标实时净持仓比例，单笔最多 50 U，单场最多 200 U。比原来高，之后每笔买得更多\n保存后跟单 {} 个账号。",
+                before + 5
+            )),
+            "{reply}"
+        );
+        assert_eq!(keys, ["确认跟单 #8", "取消"]);
+        let (reply, _) = dm(&bot, &mut c, 9, 7, &keys[0])?.unwrap();
+        assert!(
+            reply.ends_with(&format!(
+                "已保存，下一笔决策起生效。现在跟单 {} 个账号。\n跟单比例（鲸鱼甲）：8%（独立），按目标实时净持仓比例",
+                before + 5
+            )),
+            "{reply}"
+        );
+        assert_eq!(own_ratio(&c, first)?, Some("0.08".parse()?));
+        // The list itself was not saved again.
+        assert_eq!(changes(&c)?.len(), 3);
+        // The same once more is nothing to save.
+        let (reply, keys) = dm(&bot, &mut c, 10, 7, &format!("/follow {first} 8%"))?.unwrap();
+        assert!(
+            reply.ends_with(&format!(
+                "\n已在跟单，没有改动：鲸鱼甲 {first}\n跟单比例（鲸鱼甲）：已是 8%（独立），没有改动\n没有需要保存的改动。"
+            )),
+            "{reply}"
+        );
+        assert!(unconfirmed(&keys), "{keys:?}");
+        // Watching takes no ratio: there the word is the account's note, as before.
+        let sixth = "0x00000000000000000000000000000000000000a6";
+        let (reply, _) = dm(&bot, &mut c, 11, 7, &format!("/watch {sixth} 5%"))?.unwrap();
+        assert!(reply.contains(&format!("5% {sixth}")), "{reply}");
+        assert!(!reply.contains("跟单比例（"), "{reply}");
+        // The link of an account's page, as copied from the site, takes a ratio as well.
+        let seventh = "0x00000000000000000000000000000000000000B7";
+        let lower = seventh.to_ascii_lowercase();
+        let link = format!("https://predict.fun/zh-cn/portfolio/{seventh}");
+        let (reply, keys) = dm(&bot, &mut c, 12, 7, &format!("/follow {link} 6%"))?.unwrap();
+        assert!(
+            reply.contains(&format!(
+                "\n新增并加入跟单：{lower}\n跟单比例（0x00000000…）：2%（全局） → 6%（独立），"
+            )),
+            "{reply}"
+        );
+        dm(&bot, &mut c, 13, 7, &keys[0])?.unwrap();
+        assert_eq!(follow::has(&c, &lower)?, Some(true));
+        assert_eq!(own_ratio(&c, &lower)?, Some("0.06".parse()?));
+        Ok(())
+    }
+
+    #[test]
+    fn a_ratio_that_cannot_be_used_saves_nothing() -> Result<()> {
+        let mut c = db::memory()?;
+        let (bot, cfg, w) = follow_bot(&c)?;
+        by_share(&c, &cfg)?;
+        let before = follow::list(&c, &cfg, &w)?;
+        let (a, b) = (
+            "0x00000000000000000000000000000000000000ab",
+            "0x00000000000000000000000000000000000000ac",
+        );
+        for (id, text, told) in [
+            (
+                1,
+                format!("/follow {a} 0%"),
+                "跟单比例不能为 0。不想跟它，就不要加入跟单，或发 /watch 只观察。".to_owned(),
+            ),
+            (
+                2,
+                format!("/follow {a} 150%"),
+                "比例最多 100%（即目标买入额的 1 倍）".to_owned(),
+            ),
+            (
+                3,
+                format!("/follow {a} 5% 8%"),
+                format!("一行只能写一个比例，这一行写了 2 个：{a} 5% 8%"),
+            ),
+            (
+                4,
+                format!("/follow {a} {b} 5%"),
+                "带比例的一行只能写一个地址，这一行有 2 个。请一行一个地址，各写各的比例。"
+                    .to_owned(),
+            ),
+            (
+                5,
+                format!("/follow {a}\n5%"),
+                "比例要和地址写在同一行，这一行没有完整的地址：5%".to_owned(),
+            ),
+            (
+                6,
+                format!("/follow {a} 5%\n{a} 8%"),
+                format!("{a} 写了两个不同的比例，请只留一个。"),
+            ),
+        ] {
+            let (reply, keys) = dm(&bot, &mut c, id, 7, &text)?.unwrap();
+            assert!(
+                reply.ends_with(&format!("{told}\n没有保存任何改动。")),
+                "{text} {reply}"
+            );
+            assert!(unconfirmed(&keys), "{text} {keys:?}");
+        }
+        // A ratio for an address that cannot be followed is not saved alone.
+        let own = "0x00000000000000000000000000000000000000aa";
+        db::put(&c, "executor", &own)?;
+        let (reply, keys) = dm(&bot, &mut c, 11, 7, &format!("/follow {own} 5%"))?.unwrap();
+        assert!(
+            reply.ends_with(&format!(
+                "\n不能加入：{own}，这是本机器人自己的钱包\n没有需要保存的改动。"
+            )),
+            "{reply}"
+        );
+        assert!(unconfirmed(&keys), "{keys:?}");
+        // A note that merely ends in a percent sign stays a note.
+        let (reply, keys) = dm(&bot, &mut c, 12, 7, &format!("/follow {a} 稳50%"))?.unwrap();
+        assert!(
+            reply.contains(&format!("\n新增并加入跟单：稳50% {a}\n保存后跟单")),
+            "{reply}"
+        );
+        assert_eq!(keys, ["确认跟单 #12", "取消"]);
+        // A number without the percent sign is the note, as before. The check says so.
+        let hint = format!(
+            "\n注意：{a} 后面的“5”被当作备注，不是跟单比例。要把它的比例设成 5%，请写成 5%。\n"
+        );
+        let (reply, keys) = dm(&bot, &mut c, 14, 7, &format!("/follow {a} 5"))?.unwrap();
+        assert!(
+            reply.contains(&format!("\n新增并加入跟单：5 {a}{hint}保存后跟单")),
+            "{reply}"
+        );
+        assert!(!reply.contains("跟单比例（"), "{reply}");
+        assert_eq!(keys, ["确认跟单 #14", "取消"]);
+        let (reply, _) = dm(&bot, &mut c, 15, 7, &format!("/only {a} 5"))?.unwrap();
+        assert!(reply.contains(&hint), "{reply}");
+        assert!(reply.contains("\n它的跟单比例：2%（全局）"), "{reply}");
+        // Not where the number cannot be a ratio, where one is written, or for watching.
+        for (id, text) in [
+            (16, format!("/follow {a} 888")),
+            (17, format!("/follow {a} 0")),
+            (18, format!("/follow {a} 鲸鱼5")),
+            (19, format!("/follow {a} 8 5%")),
+            (20, format!("/watch {a} 5")),
+            (21, format!("/only {a} 8 5%")),
+        ] {
+            let (reply, _) = dm(&bot, &mut c, id, 7, &text)?.unwrap();
+            assert!(!reply.contains("被当作备注"), "{text} {reply}");
+        }
+        // Sized by a fixed amount, a ratio of its own still makes that wallet sized by
+        // ratio: the check says from what to what.
+        db::put(&c, "risk", &Risk::of(&cfg))?;
+        let (reply, keys) = dm(&bot, &mut c, 13, 7, &format!("/follow {a} 5%"))?.unwrap();
+        assert!(reply.contains("\n跟单比例（0x00000000…）："), "{reply}");
+        assert!(reply.contains(" → 5%（独立）"), "{reply}");
+        assert_eq!(keys, ["确认跟单 #13", "取消"]);
+        assert_eq!(follow::list(&c, &cfg, &w)?, before);
+        assert!(risk::wallet_rules(&c)?.is_empty());
         Ok(())
     }
 }

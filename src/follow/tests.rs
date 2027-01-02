@@ -790,3 +790,120 @@ fn the_newest_bet_per_wallet_matches_a_read_of_every_decision() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn emptying_the_list_names_who_goes_who_stays_and_what_is_saved() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let c = db::memory()?;
+    let configured = configured(&cfg, &w, false);
+    adopt(&c, &cfg, &w, &configured, T)?;
+    let before = list(&c, &cfg, &w)?;
+    assert!(before.len() > 2);
+    // Everybody goes: one change with each of them, and nobody left.
+    let e = preview_emptied(&c, &cfg, &w, None)?;
+    assert_eq!(
+        (e.off.len(), e.save.len(), e.count),
+        (before.len(), before.len(), 0)
+    );
+    assert!(e.kept.is_none() && e.kept_address.is_none());
+    assert!(e.stay.is_empty() && e.problems.is_empty());
+    assert!(
+        e.save
+            .iter()
+            .all(|i| !i.follow && before.contains(&i.address))
+    );
+    assert_eq!(e.revision, revision(&c, &cfg, &w)?);
+    // One that is followed stays: the rest go, and it is not saved again.
+    let kept = before.iter().next().unwrap().clone();
+    let e = preview_emptied(&c, &cfg, &w, Some(&item(&kept, true, "")))?;
+    assert_eq!(
+        (e.off.len(), e.save.len(), e.count),
+        (before.len() - 1, before.len() - 1, 1)
+    );
+    assert_eq!(e.kept_address.as_deref(), Some(kept.as_str()));
+    assert!(
+        e.kept
+            .as_deref()
+            .unwrap()
+            .starts_with("已在跟单，没有改动：")
+    );
+    assert!(e.save.iter().all(|i| !i.follow && i.address != kept));
+    assert!(!e.off.iter().any(|who| who.contains(&kept)));
+    // A new one stays: it is saved as followed along with the rest going.
+    let new = addr(0xabc1);
+    let e = preview_emptied(&c, &cfg, &w, Some(&item(&new, true, "带单")))?;
+    assert_eq!(
+        (e.off.len(), e.save.len(), e.count),
+        (before.len(), before.len() + 1, 1)
+    );
+    assert_eq!(
+        e.kept.as_deref(),
+        Some(format!("新增并加入跟单：带单 {new}").as_str())
+    );
+    assert_eq!(e.save.iter().filter(|i| i.follow).count(), 1);
+    change_checked(&c, &cfg, &w, &e.save, By::Telegram(7), T, &e.revision)?;
+    assert_eq!(
+        list(&c, &cfg, &w)?.into_iter().collect::<Vec<_>>(),
+        [new.as_str()]
+    );
+    // One that cannot be followed is told, and then nothing may be saved.
+    db::put(&c, "executor", &addr(0xabc2))?;
+    let e = preview_emptied(&c, &cfg, &w, Some(&item(&addr(0xabc2), true, "")))?;
+    assert_eq!(e.kept_address, None);
+    assert_eq!(
+        e.kept.as_deref(),
+        Some(format!("不能加入：{}，这是本机器人自己的钱包", addr(0xabc2)).as_str())
+    );
+    assert_eq!(e.problems, ["要留下的地址不能加入跟单"]);
+    // One that cannot be taken off stays, is told, and is left out of the change.
+    db::put(&c, "executor", &new)?;
+    let e = preview_emptied(&c, &cfg, &w, None)?;
+    assert_eq!((e.off.len(), e.save.len(), e.count), (0, 0, 1));
+    assert_eq!(e.stay, [format!("带单 {new}，这是本机器人自己的钱包")]);
+    // What a change can save is what it does not refuse.
+    let asked = [item(&new, true, ""), item(&addr(0xabc3), true, "")];
+    let able = savable(&c, &cfg, &w, &asked)?;
+    assert_eq!(able.into_iter().collect::<Vec<_>>(), [addr(0xabc3)]);
+    Ok(())
+}
+
+#[test]
+fn the_switch_says_who_turned_it_off_and_that_the_list_was_emptied() -> Result<()> {
+    let (cfg, w) = settings()?;
+    let c = db::memory()?;
+    let configured = configured(&cfg, &w, false);
+    adopt(&c, &cfg, &w, &configured, T)?;
+    set_auto(&c, true, T)?;
+    set_auto_by(&c, false, By::Telegram(7), true, T + 1)?;
+    assert!(!auto(&c)?);
+    let told = alerts(&c, CHANGED)?;
+    assert_eq!(
+        told.last().unwrap().lines().skip(1).collect::<Vec<_>>(),
+        [
+            "来自 Telegram 私信：新关联账号自动跟单已关闭",
+            "清空跟单名单或只留一个账号时一并关闭，新发现的账号只观察。要重新打开，在网页控制台“集群”页操作"
+        ]
+    );
+    let audit: String = c.query_row(
+        "SELECT data FROM audit WHERE kind='follow_auto' ORDER BY id DESC LIMIT 1",
+        [],
+        |r| r.get(0),
+    )?;
+    let audit: serde_json::Value = serde_json::from_str(&audit)?;
+    assert_eq!(audit, json!({"by": "telegram", "user": 7, "on": false}));
+    // Turned off already, there is nothing to turn off.
+    let again = set_auto_by(&c, false, By::Telegram(7), true, T + 2).unwrap_err();
+    assert!(again.downcast_ref::<Refused>().is_some(), "{again}");
+    // From the console it reads as before.
+    set_auto(&c, true, T + 3)?;
+    set_auto(&c, false, T + 4)?;
+    let told = alerts(&c, CHANGED)?;
+    assert_eq!(
+        told.last().unwrap().lines().skip(1).collect::<Vec<_>>(),
+        [
+            "来自网页控制台：新关联账号自动跟单已关闭",
+            "新发现的账号只观察。已经自动加入的账号继续跟单"
+        ]
+    );
+    Ok(())
+}

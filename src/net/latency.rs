@@ -94,7 +94,8 @@ async fn listen(
 /// The bot's own steps: connect, check the chain, subscribe, and check the header of each
 /// new block before anything can be decided.
 async fn session(http: &ReadClients, s: &mut Chain, lookups: &mut JoinSet<Lookup>) -> Result<()> {
-    // The node the bot prefers. Others in the list take over only after a failure.
+    // The first node of the list. The bot itself listens to all of them at once and takes each
+    // fill from the one that pushes it first: see `text`.
     let mut ws = socket::connect(http.bsc_ws[0].clone(), false, None).await?;
     socket::send(
         &mut ws,
@@ -161,25 +162,31 @@ async fn session(http: &ReadClients, s: &mut Chain, lookups: &mut JoinSet<Lookup
     }
 }
 
-/// Times commits in a scratch database next to the ledger, synced as the ledger is.
-fn commits(dir: &Path) -> Result<Vec<f64>> {
+/// Times commits in a scratch database next to the ledger: those that wait for the disk, as
+/// the marker of an order about to be sent does, and those that do not, as the decision on a
+/// fresh fill does.
+fn commits(dir: &Path) -> Result<(Vec<f64>, Vec<f64>)> {
     let path = dir.join(format!(".latency-test-{}.sqlite", std::process::id()));
     let _scratch = Scratch(path.clone());
     let c = Connection::open(&path)?;
     c.execute_batch(
-        "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+        "PRAGMA journal_mode=WAL;
          CREATE TABLE t(k INTEGER PRIMARY KEY, v BLOB NOT NULL);",
     )?;
     let row = vec![0u8; 1024];
-    (0..COMMITS)
-        .map(|i| {
-            let started = Instant::now();
-            c.execute_batch("BEGIN IMMEDIATE")?;
-            c.execute("INSERT INTO t VALUES(?,?)", params![i as i64, row])?;
-            c.execute_batch("COMMIT")?;
-            Ok(started.elapsed().as_secs_f64() * 1000.0)
-        })
-        .collect()
+    let timed = |level: &str, from: usize| -> Result<Vec<f64>> {
+        c.pragma_update(None, "synchronous", level)?;
+        (from..from + COMMITS)
+            .map(|i| {
+                let started = Instant::now();
+                c.execute_batch("BEGIN IMMEDIATE")?;
+                c.execute("INSERT INTO t VALUES(?,?)", params![i as i64, row])?;
+                c.execute_batch("COMMIT")?;
+                Ok(started.elapsed().as_secs_f64() * 1000.0)
+            })
+            .collect()
+    };
+    Ok((timed("FULL", 0)?, timed("NORMAL", COMMITS)?))
 }
 struct Scratch(PathBuf);
 impl Drop for Scratch {
@@ -316,14 +323,18 @@ pub async fn run(
         }
         sleep(API_GAP).await;
     }
-    let commit = stats(commits(dir)?);
+    let (waits, goes_on) = commits(dir)?;
+    let (commit, commit_soft) = (stats(waits), stats(goes_on));
     let (decided, ordered) = decisions(c)?;
     let (decision, order, api) = (stats(decided), stats(ordered), stats(api));
     // Each block's own path, plus the median of the steps that take microseconds to milliseconds.
     let write = p50(&commit).context("落盘测试没有结果")?;
-    let local = p50(&decision).unwrap_or(0.0) + p50(&order).unwrap_or(0.0) + write;
+    // The decision on a fresh fill is written without waiting for the disk.
+    let soft = p50(&commit_soft).context("落盘测试没有结果")?;
+    let local = p50(&decision).unwrap_or(0.0) + p50(&order).unwrap_or(0.0) + soft;
     let shift = |v: &[f64], by: f64| stats(v.iter().map(|x| x + by).collect());
     // A live order commits its send marker, with the last checks, before the request leaves.
+    // That one waits for the disk, and with it the decision does.
     let sent = local + write;
     let estimates = json!({
         "paper_buy":shift(&buy_ready,local),
@@ -331,9 +342,11 @@ pub async fn run(
         "live_sent":shift(&buy_ready,sent),
         "live_ack":p50(&api).map(|rtt|shift(&buy_ready,sent+rtt)),
     });
-    // Only the first WebSocket node is measured. The others take over after a failure.
+    // Only the first WebSocket node is measured. How many there are is kept, for the note
+    // that the bot listens to all of them.
     let mut nodes = http.hosts();
     nodes["wss"] = json!(host(&http.bsc_ws[0]));
+    nodes["wss_nodes"] = json!(http.bsc_ws.len());
     let mut report = json!({
         "version":3,"started_ms":started,"seconds":seconds,"nodes":nodes,
         "api_key":http.has_api(),
@@ -344,7 +357,8 @@ pub async fn run(
             "header_pushed_first":pushed_first,"header_pushed_after":pushed_after,"header_https_first":https_first,
             "heads":chain.pushed.len()},
         "stages":{"push":stats(push),"header":stats(header),"header_https":stats(https),"ready":stats(ready),"later":stats(later),
-            "decision":decision,"order":order,"commit":commit,"api":api,"api_first":api_first,"api_status":api_status},
+            "decision":decision,"order":order,"commit":commit,"commit_soft":commit_soft,
+            "api":api,"api_first":api_first,"api_status":api_status},
         "estimates":estimates,
     });
     let id = db::write(c, |c| {
@@ -420,6 +434,10 @@ pub fn text(r: &Value) -> String {
     line(&mut out, &s["decision"], "决策，本账本最近的实时决策");
     line(&mut out, &s["order"], "模拟下单：预留并记账");
     line(&mut out, &s["commit"], "落盘一次，数据目录所在磁盘");
+    // Runs from before the decision stopped waiting for the disk have no such line.
+    if !s["commit_soft"].is_null() {
+        line(&mut out, &s["commit_soft"], "记账一次，不等磁盘确认");
+    }
     line(&mut out, &s["api"], "Predict 接口往返");
     line(
         &mut out,
@@ -453,6 +471,11 @@ pub fn text(r: &Value) -> String {
     } else {
         notes.push(format!(
             "卖出的 {batch} 毫秒合并等待从收到推送时开始计，与等区块头同时进行。"
+        ));
+    }
+    if let Some(all) = n["wss_nodes"].as_u64().filter(|all| *all > 1) {
+        notes.push(format!(
+            "配置了 {all} 个 BSC WSS 节点，本次只测了第一个。常驻进程同时连着全部节点，每笔成交取最先推送的那个，实际收到推送只会和这里一样快或更快。"
         ));
     }
     if s["decision"].is_null() {

@@ -81,6 +81,12 @@ const MIN_ALLOWED_FILL_RATIO: Amount = Amount(10 * ONE.0 / 100);
 pub const MOST_ADDS: u32 = 10;
 /// Maximum permitted minimum add-on interval in milliseconds (5 minutes).
 const MOST_ADD_INTERVAL_MS: u32 = 300_000;
+/// How far below the tip a block that the chain has made final has to stand at least before
+/// it counts as confirmed for the bot's own orders and wallet, where that is asked for (see
+/// `Risk::final_sooner`). By the chain's rules a block becomes final two blocks after it at
+/// the soonest, so a node that names a shallower one is taken at its word no further than
+/// this. It is also the least depth a live process may be given at all.
+pub const FINAL_DEPTH: u64 = 2;
 /// The alert kind of every change.
 pub const CHANGED: &str = "风控已修改";
 
@@ -365,6 +371,29 @@ pub struct Risk {
     /// default: false — only active taker buys are copied).
     #[serde(default, skip_serializing_if = "is_false")]
     pub follow_maker_buys: bool,
+    /// Opt-in: a live buy goes out as IOC, which takes what the book has within the signed
+    /// price and cancels the rest, where FOK is cancelled whole unless all of it fills
+    /// (default: false). A sell is always FOK. Paper orders fill against the book they were
+    /// decided on and are the same either way.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ioc_buys: bool,
+    /// Opt-in: for the bot's own wallet and orders, a block that the chain has made final
+    /// counts as confirmed once it is two below the newest, and not only after the
+    /// configured number of blocks (default: false). The record of the watched wallets
+    /// keeps the configured depth either way.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub final_sooner: bool,
+    /// Opt-in: the nodes are asked to push the transactions they hear of before a block
+    /// holds them, and what they show of the tracked accounts is written down
+    /// (default: false). Nothing is bought or sold for it: see `crate::ahead`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ahead_watch: bool,
+    /// Opt-in: a buy of a followed account that such a transaction shows is bought with
+    /// before a block holds it (default: false). Only for accounts followed by share of
+    /// their net position, and only where a single buy is followed at once: see
+    /// `Engine::ingest_ahead`. The transaction may never settle.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ahead_buys: bool,
 }
 
 /// Optional per-wallet independent risk overrides. Unset fields inherit global limits.
@@ -1106,6 +1135,10 @@ impl Risk {
             catchup_use_current_limit: false,
             auto_sync_in_flight: true,
             follow_maker_buys: false,
+            ioc_buys: false,
+            final_sooner: false,
+            ahead_watch: false,
+            ahead_buys: false,
         }
     }
     pub fn apply(&self, cfg: &mut Config) {
@@ -1328,6 +1361,20 @@ impl Risk {
     /// The limits in force: those in the ledger, else the configured ones.
     pub fn load(c: &Connection, cfg: &Config) -> Result<Self> {
         Ok(db::get(c, IN_FORCE)?.unwrap_or_else(|| Self::of(cfg)))
+    }
+    /// Whether `final_sooner` is turned on. Without limits in the ledger it is not: the
+    /// configured ones never turn it on.
+    pub fn final_counts_sooner(c: &Connection) -> Result<bool> {
+        Ok(db::get::<Self>(c, IN_FORCE)?.is_some_and(|risk| risk.final_sooner))
+    }
+    /// Whether the nodes are to push what they hear of: `ahead_watch` is turned on, or
+    /// `ahead_buys`, which needs the same. The configured limits never turn it on either.
+    pub fn watches_ahead(c: &Connection) -> Result<bool> {
+        Ok(db::get::<Self>(c, IN_FORCE)?.is_some_and(|risk| risk.ahead_watch || risk.ahead_buys))
+    }
+    /// Whether `ahead_buys` is turned on. The configured limits never turn it on.
+    pub fn buys_ahead(c: &Connection) -> Result<bool> {
+        Ok(db::get::<Self>(c, IN_FORCE)?.is_some_and(|risk| risk.ahead_buys))
     }
     /// `cfg` with the limits in force, for the pages that show them.
     pub fn config(c: &Connection, cfg: &Config) -> Result<Config> {
@@ -1849,6 +1896,9 @@ impl Risk {
             || (!self.catchup_use_current_limit && new.catchup_use_current_limit)
             || (!self.auto_sync_in_flight && new.auto_sync_in_flight)
             || (!self.follow_maker_buys && new.follow_maker_buys)
+            || (!self.ioc_buys && new.ioc_buys)
+            || (!self.final_sooner && new.final_sooner)
+            || (!self.ahead_buys && new.ahead_buys)
             || eff_catchup_age(new) > eff_catchup_age(self)
             || weaker_cap(self.catchup_max_order, new.catchup_max_order)
             || (!self.net_continuous_add && new.net_continuous_add)
@@ -2349,6 +2399,62 @@ impl Risk {
                 },
             ));
         }
+        if self.ioc_buys != new.ioc_buys {
+            let named = |on: bool| {
+                if on {
+                    "IOC（能成交多少算多少，剩下的取消）"
+                } else {
+                    "FOK（不能全部成交就整单取消）"
+                }
+            };
+            lines.push(format!(
+                "实盘买单的订单类型：{} → {}",
+                named(self.ioc_buys),
+                named(new.ioc_buys)
+            ));
+        }
+        if self.final_sooner != new.final_sooner {
+            let named = |on: bool| {
+                if on {
+                    format!("按链上最终确认（至少低于最新区块 {FINAL_DEPTH} 个）")
+                } else {
+                    "按固定的确认区块数".to_owned()
+                }
+            };
+            lines.push(format!(
+                "自己订单和执行钱包的确认方式：{} → {}",
+                named(self.final_sooner),
+                named(new.final_sooner)
+            ));
+        }
+        if self.ahead_watch != new.ahead_watch {
+            let named = |on: bool| {
+                if on {
+                    "开启（只记录，不下单）"
+                } else {
+                    "关闭"
+                }
+            };
+            lines.push(format!(
+                "提前看（记录节点提前推送的平台结算交易）：{} → {}",
+                named(self.ahead_watch),
+                named(new.ahead_watch)
+            ));
+        }
+        if self.ahead_buys != new.ahead_buys {
+            let named = |on: bool| {
+                if on {
+                    "开启（对方的买入还没上链就跟着下单）"
+                } else {
+                    "关闭（等成交上链再下单）"
+                }
+            };
+            lines.push(format!(
+                "提前下单（按节点提前推送的平台结算交易）：{} → {}",
+                named(self.ahead_buys),
+                named(new.ahead_buys)
+            ));
+        }
         if self.catchup_max_order != new.catchup_max_order {
             let fmt_co = |v: Amount| {
                 if v == ZERO {
@@ -2547,6 +2653,10 @@ pub fn next_start(c: &Connection, cfg: &Config) -> Result<Risk> {
             catchup_use_current_limit: current.catchup_use_current_limit,
             auto_sync_in_flight: current.auto_sync_in_flight,
             follow_maker_buys: current.follow_maker_buys,
+            ioc_buys: current.ioc_buys,
+            final_sooner: current.final_sooner,
+            ahead_watch: current.ahead_watch,
+            ahead_buys: current.ahead_buys,
             // Preserve unchanged strategy overrides when only money limits changed.
             trigger: current.trigger,
             window_ms: current.window_ms,
@@ -2670,26 +2780,36 @@ pub fn chase_notes(c: &Connection, cfg: &Config, old: &Risk, new: &Risk) -> Resu
             price(chase)
         ));
     }
-    let mut tighter = vec![];
+    // Who has a smaller chase or highest price of their own stays below the new limit. Some
+    // of them were held by the old one and not by their own: those move, up to what is theirs.
+    let (mut same, mut moved) = (vec![], vec![]);
     for (wallet, rule) in wallet_rules(c)? {
         let own = new.most_for(cfg, seen, Some(&rule))?;
         if own < most && crate::follow::has(c, &wallet)? != Some(false) {
-            tighter.push((wallet, own));
+            let was = old.most_for(cfg, seen, Some(&rule))?;
+            let name = crate::monitor::display_name(c, &wallet)?;
+            if was == own {
+                same.push(format!("{name}（0.5 → {}）", price(own)));
+            } else {
+                moved.push(format!(
+                    "{name}（0.5 → 原来 {}，现在 {}）",
+                    price(was),
+                    price(own)
+                ));
+            }
         }
     }
-    if !tighter.is_empty() {
-        let mut shown = vec![];
-        for (wallet, own) in tighter.iter().take(SHOWN_TIGHTER) {
-            let name = crate::monitor::display_name(c, wallet)?;
-            shown.push(format!("{name}（0.5 → {}）", price(*own)));
+    for (what, named) in [("不受影响", same), ("只变到自己的设置为止", moved)] {
+        if named.is_empty() {
+            continue;
         }
-        let more = match tighter.len() {
+        let more = match named.len() {
             n if n > SHOWN_TIGHTER => format!("等 {n} 个"),
             _ => String::new(),
         };
         notes.push(format!(
-            "自己设了更低追价或最高买价的账号不受影响：{}{more}",
-            shown.join("、")
+            "自己设了更低追价或最高买价的账号{what}：{}{more}",
+            named[..named.len().min(SHOWN_TIGHTER)].join("、")
         ));
     }
     Ok(notes)
@@ -2727,6 +2847,33 @@ pub fn change_from_telegram(
         &format!("来自 Telegram（用户 {user}）"),
         time,
     )
+}
+
+/// Turns `ahead_buys` off on the bot's own account, because its use went wrong: `why` says
+/// so at the head of the alert. Audited and told like a person's change. It is never
+/// refused as one of theirs can be: nothing else of the limits is looked at or touched, and
+/// what cannot be read for the alert is left out of it. Says whether the switch was on.
+pub fn stop_ahead_buys(c: &Connection, cfg: &Config, why: &str, time: i64) -> Result<bool> {
+    let current = Risk::load(c, cfg)?;
+    if !current.ahead_buys {
+        return Ok(false);
+    }
+    let new = Risk {
+        ahead_buys: false,
+        ..current.clone()
+    };
+    let lines = current.changes_with(&new, cfg, db::flag(c, "live")?);
+    db::put(c, IN_FORCE, &new)?;
+    bump_risk_version(c)?;
+    db::audit(c, "risk", json!({"by": "bot", "from": current, "to": new}))?;
+    let holds = Portfolio::load(c, cfg, time).map_or(String::new(), |p| p.summary());
+    let body = format!(
+        "{why}，下一笔决策起生效\n{}\n{holds}{}",
+        lines.join("\n"),
+        TotalLoss::below(c)
+    );
+    db::emit(c, &alert_id(c), CHANGED, time, body.trim_end())?;
+    Ok(true)
 }
 
 fn change_by(

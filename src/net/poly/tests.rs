@@ -654,6 +654,12 @@ async fn a_short_break_needs_no_reading_of_the_service() -> Result<()> {
     assert_eq!(bot.target(U)?, amount("1000"));
     assert_eq!(bot.held()?, held.ratio(ONE, amount("2"))?);
     assert_eq!(bot.health(TRADES)?, Some(false));
+    // How long a bet was on its way is kept for the one that was told when it happened.
+    // The two from the blocks that the new lines read came when those were back.
+    let timed: i64 = bot
+        .c
+        .query_row("SELECT count(*) FROM timings", [], |r| r.get(0))?;
+    assert_eq!(timed, 1);
     Ok(())
 }
 
@@ -1352,6 +1358,27 @@ async fn the_desk_looks_up_the_rounds_around_now_and_keeps_none_for_long() -> Re
     part["size"] = json!(4);
     desk.take(read(FIRST, t + 7000, vec![trade(&part)]), t + 8000)?;
     assert!(desk.ready(&cfg).is_empty());
+    // What a line read again after a break is marked. What the service then has beyond
+    // that came with the reading, and is marked no longer.
+    let mut second = row(FIRST, m.start, "BUY", true, 6.0, "two", 0);
+    second["timestamp"] = json!(t / 1000 + 6);
+    let News::Fill(mut piece, _) = told(&second, 0) else {
+        unreachable!()
+    };
+    piece.reread = true;
+    assert!(desk.hear(News::Fill(piece, t + 9000)).is_some());
+    let ready = desk.ready(&cfg);
+    let marks = |items: &[Item]| -> Vec<_> { items.iter().map(|i| (i.reread, i.came)).collect() };
+    assert_eq!(marks(&ready), [(true, t + 9000)]);
+    desk.given(&ready);
+    let mut more = second.clone();
+    more["size"] = json!(9);
+    let both = vec![trade(&bet), trade(&more)];
+    desk.take(read(FIRST, t + 9500, both), t + 9600)?;
+    let ready = desk.ready(&cfg);
+    assert_eq!(marks(&ready), [(false, t + 9600)]);
+    assert_eq!(ready[0].total.qty, amount("9"));
+    desk.given(&ready);
 
     // Long after its end the round is gone, and a late word on it is of no use.
     desk.rounds(vec![], round(2) + KEPT_MS - 1);
@@ -1999,6 +2026,7 @@ async fn the_ledger_gets_when_a_bet_came_and_nothing_of_an_account_just_removed(
             came,
             market: rounds[0].clone(),
             before: None,
+            reread: false,
         })
     };
     let came = now() - 700;
@@ -2025,9 +2053,64 @@ async fn the_ledger_gets_when_a_bet_came_and_nothing_of_an_account_just_removed(
     })?;
     assert_eq!((times.0, times.1, times.2), ("1".to_owned(), made, came));
     assert!((given..=now()).contains(&times.3));
+    // What a line read again after a break is decided on like any other, without such times.
+    let again = Item {
+        reread: true,
+        ..item("again", 3, now())?
+    };
+    bot.net.poly_give(vec![again]).await?;
+    let counts = "SELECT (SELECT count(*) FROM decisions),(SELECT count(*) FROM timings)";
+    let counts = bot
+        .c
+        .query_row(counts, [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    assert_eq!(counts, (2, 1));
+    bot.c
+        .execute("DELETE FROM decisions WHERE observed_ms<>?", [came])?;
     // Taken off the list after the desk had looked at it the last time.
     crate::db::put(&bot.c, poly::ACCOUNTS, &Accounts::new())?;
     bot.net.poly_give(vec![item("two", 3, now())?]).await?;
     assert_eq!(seen()?, came.to_string());
     Ok(())
+}
+
+/// Every line tells of each fill. What the second one says once more is no reason to hold
+/// the fill back. A fill that is new is one, for no longer than `gather` after the first.
+#[tokio::test]
+async fn what_a_second_line_repeats_does_not_hold_a_fill_back() {
+    async fn took(every: Duration, new: bool) -> (Duration, usize) {
+        let (tell, mut news) = mpsc::channel(64);
+        let teller = tokio::spawn(async move {
+            // It goes on for longer than `gather`.
+            for _ in 0..12 {
+                sleep(every).await;
+                if tell.send(News::Down(1, None)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let (began, mut heard) = (Instant::now(), 0);
+        let hear = |_| {
+            heard += 1;
+            new
+        };
+        gathered(&mut news, News::Down(0, None), QUICK, hear).await;
+        let took = began.elapsed();
+        teller.abort();
+        (took, heard)
+    }
+    let every = QUICK.quiet / 2;
+    // Repeats alone: handed on once `quiet` has passed since the first, with what came by then.
+    let (repeats, heard) = took(every, false).await;
+    assert!(
+        repeats >= QUICK.quiet && repeats < QUICK.quiet + 2 * every,
+        "{repeats:?}"
+    );
+    assert!((2..=4).contains(&heard), "{heard}");
+    // New fills keep it waiting, up to `gather`.
+    let (fresh, heard) = took(every, true).await;
+    assert!(
+        fresh >= QUICK.gather && fresh < QUICK.gather + 2 * every,
+        "{fresh:?}"
+    );
+    assert!(heard >= 5, "{heard}");
 }

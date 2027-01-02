@@ -478,7 +478,21 @@ fn what_a_change_comes_to_is_said_before_it_is_saved() -> Result<()> {
     risk::set_wallet_rule(&c, all[0], Some(own("0.03")), 5_000)?;
     risk::set_wallet_rule(&c, all[1], Some(own("0.5")), 5_000)?;
     risk::set_wallet_rule(&c, strangers, Some(own("0.03")), 5_000)?;
+    // The old chase of 0.01 was below their 0.03: it is theirs that they go up to now.
     let said = notes(&old, &wide)?;
+    assert_eq!(said.len(), 3, "{said:?}");
+    assert!(
+        said[2].starts_with("自己设了更低追价或最高买价的账号只变到自己的设置为止：")
+            && said[2].ends_with("（0.5 → 原来 0.51，现在 0.53）")
+            && !said[2].contains('、'),
+        "{said:?}"
+    );
+    // From a chase that was above theirs already, nothing changes for them.
+    let mid = with(|r| {
+        r.chase = Some(a("0.1"));
+        r.max_price = Some(a("0.7"));
+    });
+    let said = notes(&mid, &wide)?;
     assert_eq!(said.len(), 3, "{said:?}");
     assert!(
         said[2].starts_with("自己设了更低追价或最高买价的账号不受影响：")
@@ -486,16 +500,29 @@ fn what_a_change_comes_to_is_said_before_it_is_saved() -> Result<()> {
             && !said[2].contains('、'),
         "{said:?}"
     );
-    // Of many, three are named.
+    // Of many, three are named. Both kinds are told apart.
     assert!(all.len() > 4, "{}", all.len());
     for wallet in &all[..5] {
         risk::set_wallet_rule(&c, wallet, Some(own("0.03")), 6_000)?;
     }
     let said = notes(&old, &wide)?;
     assert!(
-        said[2].matches("（0.5 → 0.53）").count() == 3 && said[2].ends_with("等 5 个"),
+        said.len() == 3
+            && said[2].matches("（0.5 → 原来 0.51，现在 0.53）").count() == 3
+            && said[2].ends_with("等 5 个"),
         "{said:?}"
     );
+    risk::set_wallet_rule(&c, all[0], Some(own("0.005")), 7_000)?;
+    let said = notes(&old, &wide)?;
+    assert!(
+        said.len() == 4
+            && said[2].starts_with("自己设了更低追价或最高买价的账号不受影响：")
+            && said[2].ends_with("（0.5 → 0.505）")
+            && said[3].contains("只变到自己的设置为止：")
+            && said[3].ends_with("等 4 个"),
+        "{said:?}"
+    );
+    risk::set_wallet_rule(&c, all[0], Some(own("0.03")), 8_000)?;
     // Nobody is left behind by a smaller chase.
     assert_eq!(notes(&wide, &old)?.len(), 1);
     Ok(())

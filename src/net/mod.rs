@@ -1051,6 +1051,7 @@ async fn backoff(failures: &mut u32) {
     let delay = (base - jitter) + (nanos % (jitter + 1));
     sleep(Duration::from_millis(delay.max(100))).await;
 }
+mod ahead;
 pub mod chain;
 mod many;
 pub mod poly;
@@ -1231,7 +1232,8 @@ impl Network {
             self.positions_loop(),
             self.predict_loop(),
             self.poly_loop(),
-            self.wait_expiry_loop()
+            self.wait_expiry_loop(),
+            self.ahead_loop()
         )?;
         Ok(())
     }

@@ -155,8 +155,9 @@ struct Order {
     /// same ones. The service does not have the hashes.
     told: Total,
     pieces: BTreeSet<String>,
-    /// When the last new piece came.
+    /// When the last new piece came, and whether a line read that one from past blocks.
     came: i64,
+    reread: bool,
     /// When its block was made, as the lines know it.
     made: Option<i64>,
     /// Shares of it that the ledger has.
@@ -172,6 +173,7 @@ impl Order {
             told: Total::default(),
             pieces: BTreeSet::new(),
             came,
+            reread: false,
             made: None,
             given: ZERO,
             missed: false,
@@ -322,6 +324,8 @@ struct Item {
     market: Market,
     /// Why it is only taken in: it was made before anybody could have copied it.
     before: Option<&'static str>,
+    /// A line read it from past blocks after it had been away.
+    reread: bool,
 }
 
 struct Desk {
@@ -538,6 +542,7 @@ impl Desk {
             return None;
         }
         order.came = came;
+        order.reread = piece.reread;
         Some((trade, came))
     }
     /// Takes in what a reading has come to. `came` is when it did.
@@ -606,7 +611,9 @@ impl Desk {
             order.trade.taker = order.trade.taker.max(first.taker);
             if total.qty > order.read.qty {
                 if total.qty > order.told.qty {
+                    // The newest of it came with this reading, not with a line.
                     order.came = came;
+                    order.reread = false;
                 }
                 order.read = total;
             }
@@ -704,6 +711,7 @@ impl Desk {
                         key: key.clone(),
                         total,
                         came: order.came,
+                        reread: order.reread,
                         made: order.made.unwrap_or(trade.time),
                         order: order.hash(),
                         trade,
@@ -864,6 +872,27 @@ impl ReadClients {
 /// The sources as they were last reported.
 type Shown = BTreeMap<&'static str, std::result::Result<(), String>>;
 
+/// Hands on what the lines tell while it keeps coming: `hear` takes each piece and says
+/// whether it was a trade that nobody knew. It ends once no such trade has followed for
+/// `quiet`, or `gather` after the first piece.
+///
+/// Every line tells of the same fill. What a second line says once more is not a log that
+/// follows, and must not hold back what is already there.
+async fn gathered(
+    news: &mut mpsc::Receiver<News>,
+    first: News,
+    pace: Pace,
+    mut hear: impl FnMut(News) -> bool,
+) {
+    hear(first);
+    let until = Instant::now() + pace.gather;
+    let mut still = Instant::now() + pace.quiet;
+    while let Ok(Some(more)) = timeout_at(until.min(still), news.recv()).await {
+        if hear(more) {
+            still = Instant::now() + pace.quiet;
+        }
+    }
+}
 impl Network {
     /// Watches the accounts on the list for as long as the program runs. Trouble here ends
     /// nothing else: the rest of the program does not depend on Polymarket.
@@ -914,13 +943,7 @@ impl Network {
         loop {
             tokio::select! {
                 Some(first) = news.recv() => {
-                    self.poly_hear(&mut desk, first);
-                    let until = Instant::now() + pace.gather;
-                    while let Ok(Some(more)) =
-                        timeout_at(until.min(Instant::now() + pace.quiet), news.recv()).await
-                    {
-                        self.poly_hear(&mut desk, more);
-                    }
+                    gathered(&mut news, first, pace, |told| self.poly_hear(&mut desk, told)).await;
                 }
                 Some(found) = looks.next(), if !looks.is_empty() => {
                     let news = desk.name(found, now());
@@ -1018,9 +1041,12 @@ impl Network {
             })
             .await
     }
-    fn poly_hear(&self, desk: &mut Desk, news: News) {
+    /// Whether it told of a trade that nobody knew.
+    fn poly_hear(&self, desk: &mut Desk, news: News) -> bool {
         let news = desk.hear(news);
+        let new = news.is_some();
         self.poly_new(desk, news);
+        new
     }
     /// What the lines have told and nobody knew. A sale that still has to wait for the
     /// service stops a buy that is on its way.
@@ -1158,8 +1184,9 @@ impl Network {
                     None => (behind.any(), behind.hold()),
                 };
                 // Its block needs no check of its own: it counts as looked at when it came. A bet
-                // from before Predict opened the round waited for that, for up to a day.
-                if !history && f.time >= m.trade_open() {
+                // from before Predict opened the round waited for that, for up to a day. One
+                // that a line read again after a break came when the line was back.
+                if !history && !i.reread && f.time >= m.trade_open() {
                     timing.execute(rusqlite::params![&f.id, i.made, i.came, flushed])?;
                 }
                 let seen = Observation {
@@ -1174,9 +1201,10 @@ impl Network {
             }
             Ok(())
         };
-        // What can be traded on goes before everything that waits for the ledger.
+        // What can be traded on goes before everything that waits for the ledger. An order it
+        // makes waits for the disk with its send marker, and so does this.
         let done = if fresh {
-            self.db.urgent(job).await
+            self.db.urgent_unsynced(job).await
         } else {
             self.db.atomic(job).await
         };

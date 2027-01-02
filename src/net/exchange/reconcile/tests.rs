@@ -2,7 +2,9 @@
 use super::*;
 use crate::{
     config::{MULTICALL, USDT},
-    engine::{Engine, ExitWait, Observation, PendingExit, load_pending_exits},
+    engine::{
+        AHEAD_BOUGHT, Ahead, Early, Engine, ExitWait, Observation, PendingExit, load_pending_exits,
+    },
     net::{
         exchange::{State, signing::Signer, venue::Venue},
         http::ReadClients,
@@ -73,8 +75,10 @@ struct Calls {
     narrow: std::sync::atomic::AtomicU64,
     /// The block of this height is replaced once the node has been asked for logs.
     replaced: std::sync::atomic::AtomicU64,
-    /// What a sell with the status `CANCELLED` had filled, if anything.
+    /// What an order with the status `CANCELLED` had filled, if anything.
     cut: Mutex<Option<Amount>>,
+    /// Buys are to come as IOC orders, which take what the book has. All or nothing if not.
+    ioc: AtomicBool,
     /// The HTTP status every new order is refused with. 0 takes them.
     refuse: AtomicUsize,
     /// New orders arrive at the venue, but its answer never does.
@@ -86,6 +90,11 @@ struct Calls {
     behind: std::sync::atomic::AtomicU64,
     /// The node names the tip of the others although it is behind.
     boasts: AtomicBool,
+    /// How far below its tip the block stands that the node calls final. At 0 it does not
+    /// know the word and says so.
+    final_below: std::sync::atomic::AtomicU64,
+    /// How far below the tip the wallet is read: three blocks, unless a test says otherwise.
+    reads_below: std::sync::atomic::AtomicU64,
     /// What addresses hold as code, where it is not what the bot's own wallet holds.
     codes: Mutex<std::collections::BTreeMap<String, String>>,
     /// USDT that came into the bot's wallet: who sent it, the block, and how much.
@@ -133,7 +142,9 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
             },
             "/v1/orders?status=OPEN&first=1"=>ok(if calls.open.load(SeqCst) { json!([{"id":"manual"}]) } else { json!([]) }),
             "/v1/orders"=>{
-                assert!(b["data"]["isFillOrKill"]==true && b["data"]["selfTradePrevention"]=="CANCEL_TAKER");
+                // A sell is all or nothing, and so is a buy unless buys were set to IOC.
+                let whole=b["data"]["order"]["side"]==1 || !calls.ioc.load(SeqCst);
+                assert!(b["data"]["isFillOrKill"]==whole && b["data"]["selfTradePrevention"]=="CANCEL_TAKER");
                 let refused=calls.refuse.load(SeqCst);
                 if refused!=0{return(refused as u16,json!({"success":false}))}
                 calls.submits.fetch_add(1,SeqCst);
@@ -188,6 +199,13 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
                 }
                 ok(data)
             },
+            "/" if b["method"]=="eth_getBlockByNumber" && b["params"][0]=="finalized"=>{
+                let below=calls.final_below.load(SeqCst);
+                if below==0 {
+                    return (200,json!({"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid argument 0"}}));
+                }
+                rpc(block(0x36-calls.behind.load(SeqCst)-below,now()+calls.clock.load(SeqCst)))
+            },
             "/" if b["method"]=="eth_getBlockByNumber"=>{
                 let n=hex_height(&scalar(&b["params"][0]).unwrap()).unwrap();
                 let behind=calls.behind.load(SeqCst);
@@ -219,7 +237,7 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
                     assert_eq!(b["params"][0]["to"],crate::net::exchange::signing::VALIDATOR);
                     return rpc(json!(topic_address(calls.owner.lock().unwrap().as_ref().unwrap())));
                 }
-                let at=0x33-behind;
+                let at=0x36-behind-match calls.reads_below.load(SeqCst){0=>3,below=>below};
                 assert_eq!(b["params"][1],format!("0x{at:x}"));
                 let (to,data)=(b["params"][0]["to"].as_str().unwrap(),b["params"][0]["data"].as_str().unwrap());
                 let answer=if to!=MULTICALL {
@@ -286,6 +304,9 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
                 } else {
                     let (cost, shares, fee) = if partial {
                         (amount("2.5").0, amount("5").0, amount("0.015").0)
+                    } else if let Some(qty) = cut {
+                        // At the book's 0.5 a share, and the same part of them as the fee.
+                        (qty.0 / 2, qty.0, qty.0 * 3 / 1000)
                     } else {
                         let shares=if calls.fewer.load(SeqCst){"9.9"}else if calls.more.load(SeqCst){"12.5"}else{"10"};
                         (amount("5").0, amount(shares).0, amount("0.03").0)
@@ -2842,17 +2863,24 @@ fn status(c: &Connection, h: &str) -> Result<Status> {
 }
 /// The record of all watched wallets asks a node for much more than one order needs, and falls
 /// behind when the node allows few requests. An order does not wait for it, or results come
-/// too late one after the other, and opening stays paused. It waits for a record that keeps
-/// up, and while a reorganisation has stopped everything.
+/// too late one after the other, and opening stays paused. An order that was sent a while ago
+/// waits for a record that keeps up. One that was just sent does not wait for the record's
+/// next round either: until it has its result nothing can be bought. Both wait while a
+/// reorganisation has stopped everything.
 #[tokio::test]
 async fn an_order_does_not_wait_for_a_record_that_has_fallen_behind() -> Result<()> {
-    for (age, stopped, end) in [
-        (6_000, false, Status::Filled),
-        (1_000, false, Status::Pending),
-        (6_000, true, Status::Pending),
+    let long_ago = JUST_SENT_MS + 1;
+    for (age, sent, stopped, end) in [
+        (6_000, long_ago, false, Status::Filled),
+        (1_000, long_ago, false, Status::Pending),
+        (6_000, long_ago, true, Status::Pending),
+        (1_000, 0, false, Status::Filled),
+        (1_000, JUST_SENT_MS - 500, false, Status::Filled),
+        (1_000, 0, true, Status::Pending),
     ] {
         let t = TestRun::init(false).await?;
         let (c, h) = t.sent().await?;
+        self::age(&c, &h, sent)?;
         // The block with the fill is not in the record yet. The node has had it for a while.
         let head = Head {
             height: 50,
@@ -2862,11 +2890,84 @@ async fn an_order_does_not_wait_for_a_record_that_has_fallen_behind() -> Result<
         db::put(&c, "head", &head)?;
         db::put(&c, "reorg", &stopped)?;
         t.check_once(&h).await?;
-        assert_eq!(status(&c, &h)?, end, "{age} {stopped}");
+        assert_eq!(status(&c, &h)?, end, "{age} {sent} {stopped}");
         assert!(!db::flag(&c, "pause")?);
         let read = db::get::<Evidence>(&c, &format!("proof:{h}"))?;
         let read = read.and_then(|e| e.checkpoint).map(|b| b.height);
         assert_eq!(read, (end == Status::Filled).then_some(51));
+    }
+    Ok(())
+}
+
+/// With the setting on, the result of an order counts and the wallet is read after it at the
+/// block two below the tip, once the node calls it final: a block sooner than the three that
+/// are configured. Without the setting, and with a node that does not say what is final,
+/// both stay where they were. The question for the final block is one request more, and it
+/// is asked only while something waits for the answer: a wallet that is read every few
+/// seconds for nothing in particular costs what it did.
+#[tokio::test]
+async fn a_final_block_brings_an_order_and_the_wallet_check_after_it_a_block_sooner() -> Result<()>
+{
+    let (tip, header, call) = ("eth_blockNumber", "eth_getBlockByNumber", "eth_call");
+    // What is asked with and without the question for the final block.
+    let costs = |asked: &[String], on: bool| {
+        let headers = asked.iter().filter(|m| *m == header).count();
+        (asked.len(), headers) == if on { (5, 3) } else { (4, 2) }
+    };
+    for (name, on, final_below, at) in [
+        ("off, the node says", false, 1, 51),
+        ("on, the node says", true, 1, 52),
+        ("on, the node does not say", true, 0, 51),
+    ] {
+        let start = || async {
+            let t = TestRun::init(false).await?;
+            let c = db::open(&t.path)?;
+            if on {
+                let mut r = crate::risk::Risk::load(&c, &t.net.cfg)?;
+                r.final_sooner = true;
+                db::put(&c, "risk", &r)?;
+            }
+            t.calls.final_below.store(final_below, SeqCst);
+            Ok::<_, anyhow::Error>((t, c))
+        };
+        let (t, c) = start().await?;
+        let read_at = || {
+            let read = db::get::<Value>(&c, "funds:77")?.context("no state")?;
+            read["height"].as_u64().context("no height")
+        };
+        // Nothing waits for the wallet.
+        t.asked();
+        t.x.snapshot(&t.net, vec![market()?]).await?;
+        assert_eq!(read_at()?, 51, "{name}");
+        assert_eq!(t.asked(), [tip, header, call, header], "{name}");
+        // Now something does, as after an order.
+        db::put(&c, "funds_ready", &false)?;
+        t.calls.reads_below.store(54 - at, SeqCst);
+        t.x.snapshot(&t.net, vec![market()?]).await?;
+        assert_eq!(read_at()?, at, "{name}");
+        assert!(db::flag(&c, "funds_ready")?, "{name}");
+        assert!(costs(&t.asked(), on), "{name}");
+        // An order that fills in the block two below the tip. Nobody has asked this node
+        // what is final, and the wallet has been read since the order went out: the order
+        // waits for its result all the same.
+        let (t, _) = start().await?;
+        let (c, h) = t.sent().await?;
+        db::put(&c, "funds_ready", &true)?;
+        t.calls.fill_block.store(52, SeqCst);
+        t.check_once(&h).await?;
+        let end = if at == 52 {
+            Status::Filled
+        } else {
+            Status::Pending
+        };
+        assert_eq!(status(&c, &h)?, end, "{name}");
+        // How far the order has been read, with or without a fill.
+        let proof = db::get::<Evidence>(&c, &format!("proof:{h}"))?;
+        let proof = proof.and_then(|e| e.checkpoint).map(|b| b.height);
+        assert_eq!(proof, Some(at), "{name}");
+        assert_eq!(db::get::<u64>(&c, "proof_height:77")?, Some(at), "{name}");
+        assert!(!db::flag(&c, "pause")?, "{name}");
+        assert!(costs(&t.asked(), on), "{name}");
     }
     Ok(())
 }
@@ -2908,8 +3009,60 @@ async fn the_check_of_an_order_waits_for_a_node_that_is_asked_too_often() -> Res
     t.calls.busy.store(1, SeqCst);
     t.x.poll(&t.net, &t.take()?.unwrap()).await?;
     assert_eq!(status(&c, &h)?, Status::Filled);
+    let (tip, header, logs) = ("eth_blockNumber", "eth_getBlockByNumber", "eth_getLogs");
+    // An order that was just sent asks the node how far it is. The block it names is the
+    // record's, so that one is not asked for again.
+    assert_eq!(t.asked(), [tip, tip, header, logs, header]);
+    Ok(())
+}
+
+/// One that was sent a while ago goes by the record, and asks the node for nothing more.
+#[tokio::test]
+async fn an_order_sent_a_while_ago_asks_the_node_for_no_more_than_before() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    let (c, h) = t.sent().await?;
+    age(&c, &h, JUST_SENT_MS + 1)?;
+    t.x.poll(&t.net, &t.take()?.unwrap()).await?;
+    assert_eq!(status(&c, &h)?, Status::Filled);
     let (header, logs) = ("eth_getBlockByNumber", "eth_getLogs");
-    assert_eq!(t.asked(), [header, header, logs, header]);
+    assert_eq!(t.asked(), [header, logs, header]);
+    Ok(())
+}
+
+/// Every buy waits for the result of the one before. An order that was just sent is looked
+/// at again after about a block, and later ones at the usual pace.
+#[tokio::test]
+async fn an_order_that_was_just_sent_is_checked_again_soon() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    let poll_ms = t.net.cfg.poll_ms;
+    assert!(poll_ms > SOON_MS);
+    let (c, h) = (db::open(&t.path)?, t.plan(amount("10"))?.unwrap());
+    // About to be sent in this round.
+    let job = t.take()?.unwrap();
+    assert!(job.send && just_sent(&job, now()));
+    assert_eq!(rest_ms(std::slice::from_ref(&job), now(), poll_ms), SOON_MS);
+    t.x.dispatch(&t.net, &job).await?;
+    let sent = |c: &Connection| db::get::<Submission>(c, &format!("job:{h}"));
+    let at = sent(&c)?.unwrap().attempted.unwrap();
+    let job = t.take()?.unwrap();
+    assert!(!job.send);
+    for (later, soon) in [
+        (0, true),
+        (JUST_SENT_MS, true),
+        (JUST_SENT_MS + 1, false),
+        (60_000, false),
+    ] {
+        let rest = rest_ms(std::slice::from_ref(&job), at + later, poll_ms);
+        assert_eq!(rest, if soon { SOON_MS } else { poll_ms }, "{later}");
+    }
+    // A pace that is quicker already stays.
+    assert_eq!(rest_ms(std::slice::from_ref(&job), at, 200), 200);
+    // One without a result in time has stopped opening. It is not hurried.
+    t.x.unknown(&t.net, &h, "late").await?;
+    let job = t.take()?.unwrap();
+    assert_eq!(job.intent.status, Status::Unknown);
+    assert_eq!(rest_ms(std::slice::from_ref(&job), at, poll_ms), poll_ms);
+    assert_eq!(rest_ms(&[], at, poll_ms), poll_ms);
     Ok(())
 }
 
@@ -3597,6 +3750,113 @@ async fn opening_stays_paused_when_an_order_shown_as_open_rested_or_left_somethi
     Ok(())
 }
 
+/// A part is what an IOC buy was sent for. One that paused opening while its result was out
+/// ends that pause with a part as with a whole fill, and the message says which it was.
+/// What kept opening paused before still does: a venue that refused the order, and an
+/// order that the venue took out of its book, where a market order should never rest. And
+/// a part of a buy that was to fill whole or not at all ends nothing: what it paused
+/// opening for is still in force, with the part as one more cause.
+#[tokio::test]
+async fn the_pause_for_an_ioc_buy_ends_when_the_buy_took_a_part() -> Result<()> {
+    let half = json!({"status": "CANCELLED", "amountFilled": "5000000000000000000"});
+    for (name, ends, goes_on, told_as) in [
+        (
+            "unknown, then half",
+            Status::PartialCancelled,
+            true,
+            "这笔订单之前结果不明，现在已确认：部分成交\n",
+        ),
+        ("unknown, then refused", Status::Failed, false, ""),
+        (
+            "shown as open, then half",
+            Status::PartialCancelled,
+            true,
+            "这笔订单之前显示未完成，现在已确认：部分成交，其余按 IOC 取消\n",
+        ),
+        (
+            "taken out of the book, then half",
+            Status::PartialCancelled,
+            false,
+            "",
+        ),
+        (
+            "all or nothing: unknown, then half",
+            Status::PartialCancelled,
+            false,
+            "",
+        ),
+    ] {
+        let ioc = !name.starts_with("all or nothing");
+        let t = TestRun::init(false).await?;
+        if ioc {
+            let c = db::open(&t.path)?;
+            let mut r = crate::risk::Risk::load(&c, &t.net.cfg)?;
+            r.ioc_buys = true;
+            db::put(&c, "risk", &r)?;
+            t.calls.ioc.store(true, SeqCst);
+        }
+        let (c, h, ended, says) = match name {
+            "unknown, then half"
+            | "unknown, then refused"
+            | "all or nothing: unknown, then half" => {
+                let partly = name.ends_with("half");
+                let (c, h) = t.unknown_order(partly).await?;
+                let late = if partly { Late::Half } else { Late::Invalid };
+                let ended = t.comes(&c, &h, late).await?;
+                let says = if ioc {
+                    "如果是全部成交、部分成交（这是 IOC 买单，能成交多少算多少）或没有成交"
+                } else {
+                    "如果是全部成交或没有成交，又没有别的暂停原因"
+                };
+                (c, h, ended, says)
+            }
+            _ => {
+                t.calls.partial_open.store(true, SeqCst);
+                let removal = if name.starts_with("taken") {
+                    "removed"
+                } else {
+                    "noop"
+                };
+                let (c, h) = t.shown_open(removal).await?;
+                let ended = t.ends(&c, &h, half.clone()).await?;
+                let says = "或者平台自己取消了没成交的部分（这是 IOC 买单，能成交多少算多少）";
+                (c, h, ended, says)
+            }
+        };
+        assert_eq!(Intent::by_hash(&c, &h)?.unwrap().ioc, ioc, "{name}");
+        // What an order paused opening for while it had no result stays in force unless
+        // opening goes on: also after a part of a buy that was to fill whole.
+        if name.contains("unknown") {
+            assert_eq!(
+                db::paused_for(&c, &orders::unsettled_key(&h))?,
+                !goes_on,
+                "{name}"
+            );
+        }
+        // The pause said from the start how it would end.
+        let paused = told(&c, PAUSED)?;
+        assert!(paused[0].contains(says), "{name}: {paused:?}");
+        assert_eq!(ended, ends, "{name}");
+        assert_eq!(db::flag(&c, "pause")?, !goes_on, "{name}");
+        let lifted = told(&c, LIFTED)?;
+        assert_eq!(
+            (lifted.len(), lifts(&c)?),
+            (usize::from(goes_on), i64::from(goes_on)),
+            "{name}: {lifted:?}"
+        );
+        if goes_on {
+            assert!(lifted[0].contains(told_as), "{name}: {lifted:?}");
+            assert_eq!(Intent::by_hash(&c, &h)?.unwrap().filled.qty, amount("5"));
+            // The part of an IOC buy is no new cause of its own.
+            assert_eq!(paused.len(), 1, "{name}: {paused:?}");
+        } else {
+            db::control(&c, db::Control::Resume)?;
+        }
+        assert_eq!(t.calls.submits.load(SeqCst), 1, "{name}");
+    }
+    Ok(())
+}
+
 /// The venue may take an order out of its book and say so only later, or not at all. Asked
 /// again, it then answers that its book is not holding the order. That is no sign that the
 /// order never rested, unless the first request cannot have done anything.
@@ -4274,34 +4534,219 @@ fn a_filled_buy_may_get_fewer_shares_within_its_slippage_but_a_sell_sells_its_si
     let fewer: Amount = "9.7".parse()?;
     for shares in [most, size, fewer, least] {
         assert_eq!(
-            final_state("FILLED", shares, shares, most, least)?,
+            final_state("FILLED", shares, shares, most, least, false)?,
             Status::Filled
         );
     }
     // Under the signed minimum, or over what the cost buys, is never a fill.
     let under = Amount(least.0 - 1);
-    assert!(final_state("FILLED", under, under, most, least).is_err());
+    assert!(final_state("FILLED", under, under, most, least, false).is_err());
     let over = Amount(most.0 + 1);
-    assert!(final_state("FILLED", over, over, most, least).is_err());
+    assert!(final_state("FILLED", over, over, most, least, false).is_err());
     // Shares still awaiting confirmations keep the order open.
     assert_eq!(
-        final_state("FILLED", fewer, least, most, least)?,
+        final_state("FILLED", fewer, least, most, least, false)?,
         Status::Pending
     );
     // A sell gives exactly its size.
     assert_eq!(
-        final_state("FILLED", size, size, size, size)?,
+        final_state("FILLED", size, size, size, size, false)?,
         Status::Filled
     );
-    assert!(final_state("FILLED", fewer, fewer, size, size).is_err());
+    assert!(final_state("FILLED", fewer, fewer, size, size, false).is_err());
     assert_eq!(
-        final_state("CANCELLED", ZERO, ZERO, most, least)?,
+        final_state("CANCELLED", ZERO, ZERO, most, least, false)?,
         Status::Cancelled
     );
     assert_eq!(
-        final_state("EXPIRED", fewer, fewer, most, least)?,
+        final_state("EXPIRED", fewer, fewer, most, least, false)?,
         Status::PartialCancelled
     );
+    Ok(())
+}
+
+/// A buy goes out as IOC once that is turned on, and a sell never does. Others were quicker
+/// and a part of the book was gone when the buy got there: the venue fills what is left and
+/// cancels the rest. For an IOC buy that is the result it was sent for. The shares are
+/// booked, one message tells it, and opening goes on. The same end of a FOK buy, which is
+/// all or nothing, is nothing the venue should come to, and a person has to look.
+#[tokio::test]
+async fn a_part_of_an_ioc_buy_is_booked_and_opening_goes_on() -> Result<()> {
+    for ioc in [false, true] {
+        let t = TestRun::init(false).await?;
+        let c = db::open(&t.path)?;
+        if ioc {
+            let mut r = crate::risk::Risk::load(&c, &t.net.cfg)?;
+            r.ioc_buys = true;
+            db::put(&c, "risk", &r)?;
+            t.calls.ioc.store(true, SeqCst);
+        }
+        let h = t.plan(amount("10"))?.context("no order")?;
+        assert_eq!(Intent::by_hash(&c, &h)?.unwrap().ioc, ioc);
+        let j = t.take()?.context("nothing to send")?;
+        assert_eq!(j.submission.plan.ioc, ioc);
+        // The test venue takes a buy of the other type for no order at all.
+        t.x.dispatch(&t.net, &j).await?;
+        assert_eq!(t.calls.submits.load(SeqCst), 1, "{ioc}");
+        // 4 of its 10 shares were still there.
+        *t.calls.cut.lock().unwrap() = Some(amount("4"));
+        *t.calls.status.lock().unwrap() = "CANCELLED".to_owned();
+        t.check_once(&h).await?;
+        assert_eq!(
+            status(&c, &h)?,
+            Status::Pending,
+            "an end counts once seen twice"
+        );
+        let key = format!("terminal:{h}");
+        let (state, qty, _) = db::get::<(String, Amount, i64)>(&c, &key)?.context("seen")?;
+        db::put(&c, &key, &(state, qty, now() - 10_000))?;
+        t.check_once(&h).await?;
+        let i = Intent::by_hash(&c, &h)?.unwrap();
+        assert_eq!(
+            (i.status, i.filled.qty, i.filled.cash),
+            (Status::PartialCancelled, amount("4"), amount("2")),
+            "{ioc}"
+        );
+        // The shares are in the position either way, less the fee taken in shares.
+        assert_eq!(
+            Portfolio::load(&c, &t.net.cfg, now())?.positions["77"].qty,
+            amount("3.988"),
+            "{ioc}"
+        );
+        // The shares were told when the chain showed them, and now how the order ended.
+        let results = told(&c, RESULT)?;
+        let result = results.last().context("no result told")?;
+        assert!(
+            result.contains("部分成交，其余被交易所取消（CANCELLED）")
+                && result.contains("累计 4 份，2 U"),
+            "{result}"
+        );
+        assert_eq!(result.contains(" · IOC"), ioc, "{result}");
+        // Nothing was sent again, and only the FOK buy stops opening.
+        assert_eq!(t.calls.submits.load(SeqCst), 1);
+        assert!(!db::pending(&c, None)?);
+        assert_eq!(db::flag(&c, "pause")?, !ioc);
+        let paused = told(&c, PAUSED)?;
+        assert_eq!(paused.len(), usize::from(!ioc), "{paused:?}");
+        if !ioc {
+            assert!(
+                paused[0].contains("PARTIAL_CANCELLED，市场 77")
+                    && paused[0].contains("禁止重复提交，需核对剩余持仓"),
+                "{paused:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The venue's documents do not say what it calls an IOC order that took a part and is over.
+/// Should it call that filled, the order is booked as the part it took, all the same. A FOK
+/// buy called filled with less than it signed for is still nothing to go by.
+#[tokio::test]
+async fn a_part_of_an_ioc_buy_the_venue_calls_filled_is_booked_as_a_part() -> Result<()> {
+    for ioc in [false, true] {
+        let t = TestRun::init(false).await?;
+        let c = db::open(&t.path)?;
+        if ioc {
+            let mut r = crate::risk::Risk::load(&c, &t.net.cfg)?;
+            r.ioc_buys = true;
+            db::put(&c, "risk", &r)?;
+            t.calls.ioc.store(true, SeqCst);
+        }
+        let h = t.plan(amount("10"))?.context("no order")?;
+        let j = t.take()?.context("nothing to send")?;
+        t.x.dispatch(&t.net, &j).await?;
+        // 4 of the 10 shares, on the chain and in the venue's answer, which says FILLED.
+        *t.calls.cut.lock().unwrap() = Some(amount("4"));
+        *t.calls.status.lock().unwrap() = "CANCELLED".to_owned();
+        *t.calls.answer.lock().unwrap() = Some(json!({"status": "FILLED"}));
+        t.check_once(&h).await?;
+        assert_eq!(status(&c, &h)?, Status::Pending, "seen once so far");
+        let key = format!("terminal:{h}");
+        if !ioc {
+            // The answer does not fit the order, and the check goes on asking.
+            assert!(db::get::<(String, Amount, i64)>(&c, &key)?.is_none());
+            t.check_once(&h).await?;
+            assert_eq!(status(&c, &h)?, Status::Pending);
+            assert!(db::pending(&c, None)?);
+            continue;
+        }
+        let (state, qty, _) = db::get::<(String, Amount, i64)>(&c, &key)?.context("seen")?;
+        assert_eq!((state.as_str(), qty), ("FILLED", amount("4")));
+        db::put(&c, &key, &(state, qty, now() - 10_000))?;
+        t.check_once(&h).await?;
+        let i = Intent::by_hash(&c, &h)?.unwrap();
+        assert_eq!(
+            (i.status, i.filled.qty, i.filled.cash),
+            (Status::PartialCancelled, amount("4"), amount("2"))
+        );
+        assert_eq!(
+            Portfolio::load(&c, &t.net.cfg, now())?.positions["77"].qty,
+            amount("3.988")
+        );
+        assert!(!db::pending(&c, None)?);
+        assert!(!db::flag(&c, "pause")?);
+        assert!(told(&c, PAUSED)?.is_empty());
+        assert_eq!(t.calls.submits.load(SeqCst), 1);
+    }
+    Ok(())
+}
+
+/// The order type of a sell is not the buy's to change: it stays all or nothing with IOC
+/// buys turned on.
+#[tokio::test]
+async fn a_sell_stays_all_or_nothing_with_ioc_buys_turned_on() -> Result<()> {
+    let mut s = Exit::new().await?;
+    let mut r = crate::risk::Risk::load(&s.c, &s.t.net.cfg)?;
+    r.ioc_buys = true;
+    db::put(&s.c, "risk", &r)?;
+    s.t.calls.ioc.store(true, SeqCst);
+    // The account sells all it has, and the bot follows with all of its own.
+    let h = s.sells(1, "1000").await?.intent.context("no sell")?;
+    let i = Intent::by_hash(&s.c, &h)?.unwrap();
+    assert_eq!((i.side, i.ioc), (Side::Sell, false));
+    let j = s.t.take()?.context("nothing to send")?;
+    assert!(!j.submission.plan.buy && !j.submission.plan.ioc);
+    // The test venue takes a sell that is not all or nothing for no order at all.
+    s.t.x.dispatch(&s.t.net, &j).await?;
+    assert_eq!(s.sent(), 1);
+    Ok(())
+}
+
+/// An IOC buy takes what the book has within its price. That is less than it signed for
+/// when others were quicker, and it is over then, whatever the venue calls it.
+#[test]
+fn an_ioc_buy_is_over_with_the_part_it_took() -> Result<()> {
+    let size: Amount = "9.8765".parse()?;
+    let most = Amount(size.0 + 1);
+    let least: Amount = "9.6437046".parse()?;
+    let part: Amount = "3.2".parse()?;
+    for state in ["FILLED", "CANCELLED", "EXPIRED", "INVALIDATED"] {
+        assert_eq!(
+            final_state(state, part, part, most, least, true)?,
+            Status::PartialCancelled,
+            "{state}"
+        );
+    }
+    // All of it is a fill like any other, and none of it a cancelled order.
+    assert_eq!(
+        final_state("FILLED", size, size, most, least, true)?,
+        Status::Filled
+    );
+    assert_eq!(
+        final_state("CANCELLED", ZERO, ZERO, most, least, true)?,
+        Status::Cancelled
+    );
+    // The venue has to give a part, and the chain the same part, before it counts.
+    assert!(final_state("FILLED", ZERO, ZERO, most, least, true).is_err());
+    assert_eq!(
+        final_state("CANCELLED", part, ZERO, most, least, true)?,
+        Status::Pending
+    );
+    let over = Amount(most.0 + 1);
+    assert!(final_state("FILLED", over, over, most, least, true).is_err());
+    // A FOK order that the venue calls filled with less than it signed for stays an error.
+    assert!(final_state("FILLED", part, part, most, least, false).is_err());
     Ok(())
 }
 
@@ -4414,6 +4859,7 @@ async fn claim_all_prioritizes_unsent_protective_sell_ahead_of_stale_unknown_ord
         fee_rate_bps: m78.fee_rate_bps,
         expiration: now_ms / 1000 + 60,
         slippage_bps: 400,
+        ioc: false,
     };
     let sell_hash = sell_plan.hash()?;
     let sell_intent = Intent {
@@ -4466,6 +4912,7 @@ async fn claim_all_prioritizes_unsent_protective_sell_ahead_of_stale_unknown_ord
         net_catchup_shares: ZERO,
         net_catchup_lots: Vec::new(),
         chase_refs: Vec::new(),
+        ioc: false,
         net_clears_small_accum: false,
         global_ratio: None,
         wallet_ratio: None,
@@ -4602,6 +5049,7 @@ async fn ambiguous_remove_by_hash_response_keeps_cancel_pending_for_retry() -> R
         fee_rate_bps: 0,
         expiration: now() / 1000 + 60,
         slippage_bps: 200,
+        ioc: false,
     };
     let outcome = venue.cancel_owned(&plan).await?;
     assert_eq!(outcome, CancelOutcome::Pending);
@@ -4676,6 +5124,7 @@ async fn predict_v2_malformed_evidence_log_errors_without_advancing_checkpoint()
         fee_rate_bps: 200,
         expiration: now() / 1000 + 60,
         slippage_bps: 200,
+        ioc: false,
     };
     let hash = plan.hash()?;
     let job = Job {
@@ -4730,6 +5179,7 @@ async fn predict_v2_malformed_evidence_log_errors_without_advancing_checkpoint()
             net_catchup_shares: ZERO,
             net_catchup_lots: Vec::new(),
             chase_refs: Vec::new(),
+            ioc: false,
             net_clears_small_accum: false,
             global_ratio: None,
             wallet_ratio: None,
@@ -6452,10 +6902,13 @@ async fn a_lasting_fault_makes_a_handful_of_orders_and_then_a_report() -> Result
         assert!(db::write(c, |tx| claim(tx, &cfg, time))?.is_none());
         db::put(c, "wallet_ready", &true)
     };
-    fails(&mut s.c, now())?;
+    // The pauses run from the first failure and the exit ends by the time of the sale, a
+    // moment earlier. The steps count from the failure, or a busy machine moves the first.
+    let first = now();
+    fails(&mut s.c, first)?;
     let at = s.queue()?[0].queued_ms;
-    for ms in (50..=limit).step_by(50) {
-        let time = at + ms;
+    for ms in (50..=limit - (first - at)).step_by(50) {
+        let time = first + ms;
         wallet_check(&s.c, s.held, time)?;
         engine.mark_exits_dirty();
         let b = bids("50", time);
@@ -7085,5 +7538,363 @@ async fn a_bet_on_polymarket_is_copied_with_real_orders_within_their_own_time() 
         why.len() == 1 && why[0].contains("甲（Poly）") && why[0].contains("不在跟单名单里"),
         "{why:?}"
     );
+    Ok(())
+}
+
+impl TestRun {
+    /// Market 77 with a fresh book of 50 shares at 0.5, and the wallet checked with 50 U.
+    /// A buy is worth at least 1 U there, as in every market that is read from the venue.
+    fn scene(&self) -> Result<(Market, Book, i64)> {
+        let listed = self.net.cache.try_read()?.markets.get("77").cloned();
+        let mut m = listed.map_or_else(market, Ok)?;
+        m.valid_until = m.end;
+        m.min_value = ONE;
+        let t = now();
+        let b = Book {
+            time: t,
+            asks: vec![(amount("0.5"), amount("50"))],
+            bids: vec![(amount("0.48"), amount("50"))],
+        };
+        {
+            let mut cache = self.net.cache.try_write()?;
+            cache.install(m.clone())?;
+            cache.book(&m.id, b.clone());
+        }
+        let c = db::open(&self.path)?;
+        let held = Portfolio::load(&c, &self.net.cfg, t)?;
+        let state = State {
+            time: t,
+            height: 50,
+            cash: amount("50"),
+            allowance: amount("50"),
+            can_sell: true,
+            up: held.positions.get(&m.id).map_or(ZERO, |p| p.qty),
+            down: ZERO,
+            nonce: "0".into(),
+            orders_clear: true,
+        };
+        db::put(&c, &format!("funds:{}", m.id), &state)?;
+        db::put(&c, "execution_cash", &state.cash)?;
+        for flag in ["funds_ready", "wallet_ready"] {
+            db::put(&c, flag, &true)?;
+        }
+        Ok((m, b, t))
+    }
+    /// The account's buy of `qty` shares at 0.5 in the transaction `tx`, by the order
+    /// `order`, as a node pushes it before any block holds it.
+    fn pushed_buy(&self, tx: &str, order: &str, qty: &str) -> Result<Early> {
+        self.pushed_buy_in(&self.scene()?, tx, order, qty)
+    }
+    /// The same in a scene that was set before, and may have been changed since.
+    fn pushed_buy_in(
+        &self,
+        (m, b, t): &(Market, Book, i64),
+        tx: &str,
+        order: &str,
+        qty: &str,
+    ) -> Result<Early> {
+        let mut c = db::open(&self.path)?;
+        let orders = [order.to_owned()];
+        let seen = Ahead {
+            tx,
+            wallet: &self.net.watch.accounts[0].address,
+            dir: Direction::U,
+            taker: true,
+            qty: amount(qty),
+            cash: amount(qty).cost(amount("0.5"))?,
+            orders: &orders,
+        };
+        db::write(&mut c, |c| {
+            self.net.engine.ingest_ahead(c, &seen, m, Some(b), *t, *t)
+        })
+    }
+    /// The log of that buy, once a block holds it: block 45, or the block `later` after it.
+    fn its_log_in(
+        &self,
+        tx: &str,
+        order: &str,
+        qty: &str,
+        later: u64,
+    ) -> Result<crate::engine::Decision> {
+        let (m, b, t) = self.scene()?;
+        let mut c = db::open(&self.path)?;
+        let f = Fill {
+            id: format!("56:{tx}:3"),
+            wallet: self.net.watch.accounts[0].address.clone(),
+            side: Side::Buy,
+            qty: amount(qty),
+            market: m.id.clone(),
+            block: 45 + later,
+            index: 3,
+            time: t,
+            fee: ZERO,
+            fee_in_cash: false,
+            taker: true,
+            tx: tx.to_owned(),
+            hash: order.to_owned(),
+            dir: Direction::U,
+            cash: amount(qty).cost(amount("0.5"))?,
+        };
+        let ob = Observation {
+            fill: &f,
+            market: &m,
+            book: Some(&b),
+            observed: t,
+            now: t,
+            history: false,
+        };
+        db::write(&mut c, |c| self.net.engine.ingest(c, ob, &f))
+    }
+    fn its_log(&self, tx: &str, order: &str, qty: &str) -> Result<crate::engine::Decision> {
+        self.its_log_in(tx, order, qty, 0)
+    }
+}
+/// A hundredth of what the account holds is bought, each of its buys at once, and a buy
+/// that a node pushes before its block.
+fn follows_by_share(c: &Connection, cfg: &Config) -> Result<()> {
+    let mut r = crate::risk::Risk::of(cfg);
+    r.sizing_mode = crate::risk::SizingMode::TargetNetPosition;
+    r.ratio = amount("0.01");
+    r.instant_follow = true;
+    r.net_continuous_add = true;
+    r.max_order = amount("50");
+    r.max_market = amount("100");
+    r.loss = amount("100");
+    r.ahead_watch = true;
+    r.ahead_buys = true;
+    db::put(c, "risk", &r)
+}
+fn orders_made(c: &Connection) -> Result<i64> {
+    Ok(c.query_row("SELECT count(*) FROM intents", [], |r| r.get(0))?)
+}
+
+/// A buy that was bought with before its block is one buy to the live ledger too. Its log
+/// can come while our order for it has not left, while it is at the venue, or once it has
+/// its shares. It makes no second order then, it is told as bought already and not as a
+/// buy that was missed, and nothing is made up for afterwards: the share of what the
+/// account holds is there. The account's next buy is followed as always.
+#[tokio::test]
+async fn the_log_of_a_buy_that_was_bought_with_ahead_makes_no_second_order() -> Result<()> {
+    for stage in 0..3 {
+        let t = TestRun::init(false).await?;
+        let c = db::open(&t.path)?;
+        follows_by_share(&c, &t.net.cfg)?;
+        let (tx, order) = (keccak("pushed"), keccak("its order"));
+        let early = t.pushed_buy(&tx, &order, "1000")?;
+        let Early::Bought(made) = early else {
+            panic!("{stage}: {early:?}");
+        };
+        let hash = made.intent.context("no order")?;
+        assert_eq!(status(&c, &hash)?, Status::Pending);
+        // The same transaction from another node, or again: no second order either.
+        let again = t.pushed_buy(&tx, &order, "1000")?;
+        assert!(matches!(again, Early::Left(_)), "{stage}: {again:?}");
+        if stage >= 1 {
+            t.x.dispatch(&t.net, &t.take()?.context("nothing to send")?)
+                .await?;
+        }
+        if stage >= 2 {
+            t.x.poll(&t.net, &t.take()?.context("nothing to look up")?)
+                .await?;
+            assert_eq!(status(&c, &hash)?, Status::Filled);
+            let again = t.pushed_buy(&tx, &order, "1000")?;
+            assert!(
+                matches!(again, Early::Left("这笔成交已经上链")),
+                "{again:?}"
+            );
+        }
+        let d = t.its_log(&tx, &order, "1000")?;
+        assert_eq!(
+            (d.reason, &d.intent),
+            (AHEAD_BOUGHT, &None),
+            "{stage}: {:?}",
+            d.note
+        );
+        let note = d.note.context("no note")?;
+        assert!(note.contains("上链前已经按它下过单"), "{stage}: {note}");
+        if stage < 1 {
+            t.x.dispatch(&t.net, &t.take()?.context("nothing to send")?)
+                .await?;
+        }
+        if stage < 2 {
+            t.x.poll(&t.net, &t.take()?.context("nothing to look up")?)
+                .await?;
+        }
+        let i = Intent::by_hash(&c, &hash)?.unwrap();
+        assert_eq!(
+            (i.status, i.filled.qty),
+            (Status::Filled, amount("10")),
+            "{stage}"
+        );
+        // What came while the order was on its way is looked at once more when it is over.
+        t.scene()?;
+        t.x.try_drain_in_flight_buys(&t.net, "77").await;
+        assert!(t.take()?.is_none(), "{stage}");
+        assert_eq!(orders_made(&c)?, 1, "{stage}");
+        assert_eq!(t.calls.submits.load(SeqCst), 1, "{stage}");
+        assert_eq!(
+            Portfolio::load(&c, &t.net.cfg, now())?.positions["77"].qty,
+            amount("9.97"),
+            "{stage}"
+        );
+        assert_eq!(told(&c, "未买上")?, Vec::<String>::new(), "{stage}");
+        assert!(!db::flag(&c, "pause")?, "{stage}");
+        // Twice the holding: our share of the second thousand is bought, and what the
+        // first order paid in shares as its fee with it.
+        let next = t.its_log_in(&keccak("next"), &keccak("next order"), "1000", 1)?;
+        let second = next.intent.context(next.reason)?;
+        assert_ne!(second, hash);
+        t.x.dispatch(&t.net, &t.take()?.context("nothing to send")?)
+            .await?;
+        t.x.poll(&t.net, &t.take()?.context("nothing to look up")?)
+            .await?;
+        let i = Intent::by_hash(&c, &second)?.unwrap();
+        assert_eq!(
+            (i.status, i.filled.qty),
+            (Status::Filled, amount("10")),
+            "{stage}"
+        );
+        assert_eq!(t.calls.submits.load(SeqCst), 2, "{stage}");
+        assert_eq!(orders_made(&c)?, 2, "{stage}");
+    }
+    Ok(())
+}
+
+/// An order made ahead that ended without a share is no buy. Where the log of the
+/// account's buy comes after that, it is decided on as any other: it is not told as bought
+/// already, and our share of it is bought with the book as it is then. Where the log came
+/// while the order was at the venue, it was told as bought with, which the order's own
+/// result then corrects, and the buy is made up for as every buy that comes while an order
+/// is on its way: once, when that order is over, and by what is short of our share.
+#[tokio::test]
+async fn a_buy_ahead_that_got_nothing_leaves_the_buy_to_be_followed_as_always() -> Result<()> {
+    for log_first in [false, true] {
+        let t = TestRun::init(false).await?;
+        let c = db::open(&t.path)?;
+        follows_by_share(&c, &t.net.cfg)?;
+        let (tx, order) = (keccak("pushed"), keccak("its order"));
+        let early = t.pushed_buy(&tx, &order, "1000")?;
+        let Early::Bought(made) = early else {
+            panic!("{early:?}");
+        };
+        let hash = made.intent.context("no order")?;
+        t.x.dispatch(&t.net, &t.take()?.context("nothing to send")?)
+            .await?;
+        if log_first {
+            let d = t.its_log(&tx, &order, "1000")?;
+            assert_eq!((d.reason, &d.intent), (AHEAD_BOUGHT, &None));
+        }
+        // Somebody else took the offer first: the venue ends the order with nothing.
+        *t.calls.status.lock().unwrap() = "CANCELLED".to_owned();
+        t.check_once(&hash).await?;
+        let key = format!("terminal:{hash}");
+        let (state, qty, _) = db::get::<(String, Amount, i64)>(&c, &key)?.context("not seen")?;
+        db::put(&c, &key, &(state, qty, now() - 10_000))?;
+        t.check_once(&hash).await?;
+        let i = Intent::by_hash(&c, &hash)?.unwrap();
+        assert_eq!((i.status, i.filled.qty), (Status::Cancelled, ZERO));
+        assert!(!db::flag(&c, "pause")?);
+        // Told as every order that got nothing.
+        let results = told(&c, RESULT)?;
+        assert!(
+            results.len() == 1 && results[0].contains("未买上（交易所取消 CANCELLED）"),
+            "{results:?}"
+        );
+        // The order is over, and the same push makes no second one.
+        let again = t.pushed_buy(&tx, &order, "1000")?;
+        assert!(
+            matches!(again, Early::Left("这笔成交已经上链")),
+            "{again:?}"
+        );
+        assert_eq!(orders_made(&c)?, 1);
+
+        *t.calls.status.lock().unwrap() = "FILLED".to_owned();
+        let second = if log_first {
+            t.scene()?;
+            t.x.try_drain_in_flight_buys(&t.net, "77").await;
+            let mut q = c.prepare("SELECT intent FROM decisions WHERE id LIKE 'sync:%'")?;
+            let made = q
+                .query_map([], |r| r.get::<_, Option<String>>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(made.len(), 1, "{made:?}");
+            made[0].clone().context("nothing made up for")?
+        } else {
+            let d = t.its_log(&tx, &order, "1000")?;
+            assert_ne!(d.reason, AHEAD_BOUGHT);
+            assert_eq!(d.note.as_deref().filter(|n| n.contains("下过单")), None);
+            d.intent.context(d.reason)?
+        };
+        assert_ne!(second, hash);
+        t.x.dispatch(&t.net, &t.take()?.context("nothing to send")?)
+            .await?;
+        t.x.poll(&t.net, &t.take()?.context("nothing to look up")?)
+            .await?;
+        let i = Intent::by_hash(&c, &second)?.unwrap();
+        assert_eq!((i.status, i.filled.qty), (Status::Filled, amount("10")));
+        assert_eq!((orders_made(&c)?, t.calls.submits.load(SeqCst)), (2, 2));
+        // And once only.
+        t.scene()?;
+        t.x.try_drain_in_flight_buys(&t.net, "77").await;
+        assert!(t.take()?.is_none(), "{log_first}");
+        assert_eq!(orders_made(&c)?, 2, "{log_first}");
+    }
+    Ok(())
+}
+
+/// Real money is not put on a pushed buy while the execution wallet's cash or holdings
+/// have not been checked against the chain. Once they have, the same buy is bought with.
+#[tokio::test]
+async fn no_order_is_made_ahead_while_the_wallet_is_not_checked() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    let scene = t.scene()?;
+    let c = db::open(&t.path)?;
+    follows_by_share(&c, &t.net.cfg)?;
+    let (tx, order) = (keccak("pushed"), keccak("its order"));
+    for flag in ["funds_ready", "wallet_ready"] {
+        db::put(&c, flag, &false)?;
+        let early = t.pushed_buy_in(&scene, &tx, &order, "1000")?;
+        assert!(
+            matches!(early, Early::Left("执行钱包还没核对好")),
+            "{flag}: {early:?}"
+        );
+        assert_eq!(orders_made(&c)?, 0, "{flag}");
+        db::put(&c, flag, &true)?;
+    }
+    let early = t.pushed_buy_in(&scene, &tx, &order, "1000")?;
+    assert!(matches!(early, Early::Bought(_)), "{early:?}");
+    assert_eq!(orders_made(&c)?, 1);
+    Ok(())
+}
+
+/// A buy whose order ahead got nothing, and which is held back when its log comes, is
+/// told as held back. It was missed: the pages on missed buys have to list it.
+#[tokio::test]
+async fn a_buy_ahead_that_got_nothing_is_told_as_missed_if_its_log_is_held_back() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    let c = db::open(&t.path)?;
+    follows_by_share(&c, &t.net.cfg)?;
+    let (tx, order) = (keccak("pushed"), keccak("its order"));
+    let early = t.pushed_buy(&tx, &order, "1000")?;
+    let Early::Bought(made) = early else {
+        panic!("{early:?}");
+    };
+    let hash = made.intent.context("no order")?;
+    t.x.dispatch(&t.net, &t.take()?.context("nothing to send")?)
+        .await?;
+    *t.calls.status.lock().unwrap() = "CANCELLED".to_owned();
+    t.check_once(&hash).await?;
+    let key = format!("terminal:{hash}");
+    let (state, qty, _) = db::get::<(String, Amount, i64)>(&c, &key)?.context("not seen")?;
+    db::put(&c, &key, &(state, qty, now() - 10_000))?;
+    t.check_once(&hash).await?;
+    let i = Intent::by_hash(&c, &hash)?.unwrap();
+    assert_eq!((i.status, i.filled.qty), (Status::Cancelled, ZERO));
+    // Opening is paused by the time the log comes.
+    db::put(&c, "pause", &true)?;
+    let d = t.its_log(&tx, &order, "1000")?;
+    assert!(d.reason.starts_with("已暂停开仓"), "{}", d.reason);
+    assert_eq!(d.intent, None);
+    assert_eq!(d.note.as_deref().filter(|n| n.contains("下过单")), None);
+    assert_eq!(orders_made(&c)?, 1);
     Ok(())
 }

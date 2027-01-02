@@ -3303,6 +3303,7 @@ async fn web_api_roundtrips_addons_requote_shrink_40pct_and_missed_by_market() -
         net_catchup_shares: crate::units::ZERO,
         net_catchup_lots: Vec::new(),
         chase_refs: Vec::new(),
+        ioc: false,
         net_clears_small_accum: false,
         global_ratio: None,
         wallet_ratio: None,
@@ -3846,6 +3847,11 @@ async fn net_position_web_api_version_guard_takeover_and_decisions_pagination() 
     next["catchupUseCurrentLimit"] = json!(true);
     next["autoSyncInFlight"] = json!(false);
     next["followMakerBuys"] = json!(true);
+    // The page has no field for these four and sends back what it was given.
+    next["iocBuys"] = json!(true);
+    next["finalSooner"] = json!(true);
+    next["aheadWatch"] = json!(true);
+    next["aheadBuys"] = json!(true);
     next["smallFillAccumulate"] = json!(true);
     next["allowManualTakeover"] = json!(false);
     next["netDeviationAlertBps"] = json!(500);
@@ -3875,6 +3881,14 @@ async fn net_position_web_api_version_guard_takeover_and_decisions_pagination() 
     );
     assert_eq!(saved.body["limits"]["auto_sync_in_flight"], json!(false));
     assert_eq!(saved.body["limits"]["follow_maker_buys"], json!(true));
+    assert_eq!(saved.body["limits"]["ioc_buys"], json!(true));
+    assert_eq!(saved.body["limits"]["risk"]["iocBuys"], json!(true));
+    assert_eq!(saved.body["limits"]["final_sooner"], json!(true));
+    assert_eq!(saved.body["limits"]["risk"]["finalSooner"], json!(true));
+    assert_eq!(saved.body["limits"]["ahead_watch"], json!(true));
+    assert_eq!(saved.body["limits"]["risk"]["aheadWatch"], json!(true));
+    assert_eq!(saved.body["limits"]["ahead_buys"], json!(true));
+    assert_eq!(saved.body["limits"]["risk"]["aheadBuys"], json!(true));
     assert_eq!(saved.body["limits"]["small_fill_accumulate"], json!(true));
     assert_eq!(saved.body["limits"]["allow_manual_takeover"], json!(false));
 

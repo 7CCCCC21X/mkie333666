@@ -570,6 +570,16 @@ impl Log {
             (a.to_string(), Side::Sell)
         })
     }
+    /// What a LEGACY `OrderFilled` log moved, whatever is known of its block: the token,
+    /// the side, the shares and the cash.
+    pub fn moved(&self) -> Result<(String, Side, Amount, Amount)> {
+        let (asset, side) = self.asset()?;
+        let c = Amount::from_hex(self.word(2))?;
+        let d = Amount::from_hex(self.word(3))?;
+        let (qty, cash) = if side == Side::Buy { (d, c) } else { (c, d) };
+        ensure!(cash > ZERO && qty >= cash, "成交数量无效");
+        Ok((asset, side, qty, cash))
+    }
     /// Decodes a LEGACY `OrderFilled` log into a single `Fill`.
     pub fn decode(&self, m: &Market) -> Result<Fill> {
         let (asset, side) = self.asset()?;

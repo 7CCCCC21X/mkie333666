@@ -81,6 +81,7 @@ fn order(
         net_catchup_shares: ZERO,
         net_catchup_lots: Vec::new(),
         chase_refs: Vec::new(),
+        ioc: false,
         net_clears_small_accum: false,
         global_ratio: None,
         wallet_ratio: None,
@@ -1511,6 +1512,88 @@ fn the_share_check_does_not_call_an_open_order_a_miss() -> Result<()> {
     Ok(())
 }
 
+/// A buy that was bought with before its block has two rows: the order's, made when a node
+/// pushed the settlement, and the fill's, which says that it was bought with already. The
+/// share check sets the fill's shares against that order, whatever became of it. The
+/// missed buys hold the order that got nothing, once, and never the fill.
+#[test]
+fn a_buy_that_was_bought_with_ahead_is_told_by_the_order_made_then() -> Result<()> {
+    let (c, cfg, w) = ledger()?;
+    let m = chain_market(&c, "9", 60_000)?;
+    let at = T - 200_000;
+    // What they bought, and what the order made ahead came to. The last order was made
+    // on another day, as far as this one's rows go.
+    let cases = [
+        (("100", "50"), Some(("FILLED", ("5", "10")))),
+        (("50", "30"), Some(("CANCELLED", ("0", "0")))),
+        (("20", "10"), Some(("PENDING", ("0", "0")))),
+        (("30", "15"), None),
+    ];
+    for (n, (size, order)) in (1u32..).zip(cases) {
+        let when = at + 1000 * i64::from(n);
+        let how = (Side::Buy, U, true);
+        let f = chain_fill(&c, &m, n.into(), LEADER, how, size, when)?;
+        let said = (false, crate::engine::AHEAD_BOUGHT);
+        decided(&c, &m, &[f], LEADER, "BUY", said, when)?;
+        let Some((status, got)) = order else {
+            continue;
+        };
+        let tx = crate::protocol::keccak(format!("tx:{}:{n}", m.id));
+        let early = format!("{}{tx}:{LEADER}:U", crate::engine::AHEAD_ID);
+        // Pushed half a second before its block.
+        let pushed = std::slice::from_ref(&early);
+        decided(&c, &m, pushed, LEADER, "BUY", (false, "BUY"), when - 500)?;
+        ours(&c, &m, n, &early, status, got)?;
+        c.execute(
+            "UPDATE decisions SET intent=?1 WHERE id=?2",
+            params![format!("hash:{}:{n}", m.id), early],
+        )?;
+    }
+    let list = crate::follow::list(&c, &cfg, &w)?;
+    let rows = shares::shares(&c, &cfg, &list, day_start(beijing_day(T)), T + 1)?;
+    let went = |list: &[(&str, &str, usize)]| -> Vec<(String, Amount, usize)> {
+        list.iter().map(|x| (x.0.to_owned(), a(x.1), x.2)).collect()
+    };
+    assert_eq!(
+        rows,
+        [shares::Shares {
+            wallet: LEADER.into(),
+            follow: true,
+            // The orders' own rows are no buys of theirs.
+            buys: 4,
+            qty: a("200"),
+            cash: a("105"),
+            sold: ZERO,
+            orders: 1,
+            our_qty: a("10"),
+            our_cash: a("5"),
+            waiting: 1,
+            went: went(&[
+                ("已跟单成交", "100", 1),
+                ("下了单没成交", "50", 1),
+                ("上链前已下过单", "30", 1),
+                ("已下单，还没有结果", "20", 1),
+            ]),
+            unread: 0,
+            late: 0,
+            gaps: Default::default(),
+        }]
+    );
+    let page = missed_page(&c, &cfg, &w, "", T)?;
+    for part in [
+        "下单零成交 1 笔",
+        // The order that was filled and the one that got nothing, each once.
+        "：已成交 1 笔，未买上 1 次（已下单但未成交，已作废 1）\n",
+        "\n【已下单未成交 / 跨线被拦截（共 1 处，新的在上）】\n",
+    ] {
+        assert!(page.contains(part), "{part}: {page}");
+    }
+    for never in [crate::engine::AHEAD_BOUGHT, "上链前已下过单"] {
+        assert!(!page.contains(never), "{never}: {page}");
+    }
+    Ok(())
+}
+
 /// The cases at the edges of 份额核对: a buy that the bot meant to follow and has no order
 /// for, a fill that is kept for another account or for a market the ledger does not know,
 /// an order of ours on a day without a buy of theirs, and a fee paid in USDT.
@@ -2210,6 +2293,7 @@ fn missed_buys_appear_in_review_page_and_console_view() -> Result<()> {
         net_catchup_shares: ZERO,
         net_catchup_lots: Vec::new(),
         chase_refs: Vec::new(),
+        ioc: false,
         net_clears_small_accum: false,
         global_ratio: None,
         wallet_ratio: None,
@@ -3265,6 +3349,55 @@ fn live_return_pct_handles_pre_settle_and_multi_market_redemptions_plus_missed_a
             && wd.contains("单钱包日亏 25 / 40 U（剩 15 U）"),
         "{wd}"
     );
+    // A highest price, a chase and a number of adds of its own count only as far as those
+    // for everybody allow. The line of what is in force says that, not what was typed.
+    let mut all = crate::risk::Risk::load(&c, &cfg)?;
+    let before = all.clone();
+    all.max_price = Some(a("0.6"));
+    all.max_adds = 2;
+    db::put(&c, "risk", &all)?;
+    crate::risk::set_wallet_rule(
+        &c,
+        LEADER,
+        Some(crate::risk::WalletRule {
+            max_price: Some(a("0.9")),
+            chase: Some(a("0.2")),
+            max_adds: Some(5),
+            ..Default::default()
+        }),
+        T,
+    )?;
+    let wd = wallet_page(&c, &cfg, &w, LEADER, T)?;
+    let in_force = wd.lines().find(|l| l.starts_with("生效风控：")).unwrap();
+    assert!(
+        in_force.contains("最高买价 0.6 ·")
+            && in_force.contains(&format!("追价 {}", price(all.fixed_chase(&cfg))))
+            && in_force.contains("最多加仓 2 次"),
+        "{wd}"
+    );
+    assert!(all.fixed_chase(&cfg) < a("0.2"), "{wd}");
+    // Below them, its own are what counts.
+    crate::risk::set_wallet_rule(
+        &c,
+        LEADER,
+        Some(crate::risk::WalletRule {
+            max_price: Some(a("0.55")),
+            chase: Some(a("0.001")),
+            max_adds: Some(1),
+            ..Default::default()
+        }),
+        T,
+    )?;
+    let wd = wallet_page(&c, &cfg, &w, LEADER, T)?;
+    let in_force = wd.lines().find(|l| l.starts_with("生效风控：")).unwrap();
+    assert!(
+        in_force.contains("最高买价 0.55 ·")
+            && in_force.contains("追价 0.001")
+            && in_force.contains("最多加仓 1 次"),
+        "{wd}"
+    );
+    db::put(&c, "risk", &before)?;
+    crate::risk::set_wallet_rule(&c, LEADER, None, T)?;
 
     // 7. `/missed 补录 2` paginates backfills across pages independently.
     for idx in 1..=25_u32 {

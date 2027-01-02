@@ -1661,6 +1661,185 @@ fn legacy_risk_json_backward_compat_and_new_fields_validation() -> Result<()> {
     Ok(())
 }
 
+/// Turning IOC buys on lets a buy take a part where it took nothing before, so it is a change
+/// to be looked at twice, like every change that lets more be bought. Turning it off is not.
+#[test]
+fn turning_ioc_buys_on_is_a_change_to_look_at_twice() -> Result<()> {
+    let cfg = Config::load("config.json")?;
+    let off = Risk::of(&cfg);
+    assert!(!off.ioc_buys);
+    let mut on = off.clone();
+    on.ioc_buys = true;
+    for live in [false, true] {
+        assert!(off.raises_with(&on, &cfg, live));
+        assert!(!on.raises_with(&off, &cfg, live));
+        assert!(!off.same_for(&on, &cfg, live));
+        assert_eq!(
+            off.changes_with(&on, &cfg, live),
+            [
+                "实盘买单的订单类型：FOK（不能全部成交就整单取消） → IOC（能成交多少算多少，剩下的取消）"
+            ]
+        );
+        assert_eq!(
+            on.changes_with(&off, &cfg, live),
+            [
+                "实盘买单的订单类型：IOC（能成交多少算多少，剩下的取消） → FOK（不能全部成交就整单取消）"
+            ]
+        );
+    }
+    // Stored only when it is on: an older version still reads a ledger where it never was.
+    assert!(!serde_json::to_string(&off)?.contains("iocBuys"));
+    assert!(serde_json::to_string(&on)?.contains("\"iocBuys\":true"));
+    Ok(())
+}
+
+/// Letting a final block count sooner takes a confirmation the bot waited for before, so
+/// turning it on is a change to be looked at twice. Turning it off is not. Without limits in
+/// the ledger it is off.
+#[test]
+fn letting_a_final_block_count_sooner_is_a_change_to_look_at_twice() -> Result<()> {
+    let cfg = Config::load("config.json")?;
+    let off = Risk::of(&cfg);
+    assert!(!off.final_sooner);
+    let mut on = off.clone();
+    on.final_sooner = true;
+    let (fixed, by_final) = (
+        "按固定的确认区块数",
+        "按链上最终确认（至少低于最新区块 2 个）",
+    );
+    for live in [false, true] {
+        assert!(off.raises_with(&on, &cfg, live));
+        assert!(!on.raises_with(&off, &cfg, live));
+        assert!(!off.same_for(&on, &cfg, live));
+        assert_eq!(
+            off.changes_with(&on, &cfg, live),
+            [format!(
+                "自己订单和执行钱包的确认方式：{fixed} → {by_final}"
+            )]
+        );
+        assert_eq!(
+            on.changes_with(&off, &cfg, live),
+            [format!(
+                "自己订单和执行钱包的确认方式：{by_final} → {fixed}"
+            )]
+        );
+    }
+    // Stored only when it is on: an older version still reads a ledger where it never was.
+    assert!(!serde_json::to_string(&off)?.contains("finalSooner"));
+    assert!(serde_json::to_string(&on)?.contains("\"finalSooner\":true"));
+    let mut c = db::memory()?;
+    assert!(!Risk::final_counts_sooner(&c)?);
+    db::write(&mut c, |tx| risk::adopt(tx, &cfg, 1_797_770_000_000))?;
+    assert!(!Risk::final_counts_sooner(&c)?);
+    let base = Risk::load(&c, &cfg)?;
+    db::write(&mut c, |tx| {
+        risk::change(tx, &cfg, &base, &on, 1_797_770_001_000)
+    })?;
+    assert!(Risk::final_counts_sooner(&c)?);
+    Ok(())
+}
+
+/// Recording what the nodes push ahead of the chain places no order and loosens no limit,
+/// so turning it on is not a change to be looked at twice. Without limits in the ledger it
+/// is off.
+#[test]
+fn recording_what_is_pushed_ahead_is_no_riskier_change() -> Result<()> {
+    let cfg = Config::load("config.json")?;
+    let off = Risk::of(&cfg);
+    assert!(!off.ahead_watch);
+    let mut on = off.clone();
+    on.ahead_watch = true;
+    let name = "提前看（记录节点提前推送的平台结算交易）";
+    for live in [false, true] {
+        assert!(!off.raises_with(&on, &cfg, live));
+        assert!(!on.raises_with(&off, &cfg, live));
+        assert!(!off.same_for(&on, &cfg, live));
+        assert_eq!(
+            off.changes_with(&on, &cfg, live),
+            [format!("{name}：关闭 → 开启（只记录，不下单）")]
+        );
+        assert_eq!(
+            on.changes_with(&off, &cfg, live),
+            [format!("{name}：开启（只记录，不下单） → 关闭")]
+        );
+    }
+    // Stored only when it is on: an older version still reads a ledger where it never was.
+    assert!(!serde_json::to_string(&off)?.contains("aheadWatch"));
+    assert!(serde_json::to_string(&on)?.contains("\"aheadWatch\":true"));
+    let mut c = db::memory()?;
+    assert!(!Risk::watches_ahead(&c)?);
+    db::write(&mut c, |tx| risk::adopt(tx, &cfg, 1_797_770_000_000))?;
+    assert!(!Risk::watches_ahead(&c)?);
+    let base = Risk::load(&c, &cfg)?;
+    db::write(&mut c, |tx| {
+        risk::change(tx, &cfg, &base, &on, 1_797_770_001_000)
+    })?;
+    assert!(Risk::watches_ahead(&c)?);
+    Ok(())
+}
+
+/// Buying with what is pushed ahead of the chain makes orders for what no block holds yet:
+/// turning it on is a change to be looked at twice, turning it off is not. Without limits
+/// in the ledger it is off. On, it has the nodes push although the record was not asked for.
+#[test]
+fn buying_with_what_is_pushed_ahead_is_a_riskier_change() -> Result<()> {
+    let cfg = Config::load("config.json")?;
+    let off = Risk::of(&cfg);
+    assert!(!off.ahead_buys);
+    let mut on = off.clone();
+    on.ahead_buys = true;
+    let name = "提前下单（按节点提前推送的平台结算交易）";
+    let (no, yes) = (
+        "关闭（等成交上链再下单）",
+        "开启（对方的买入还没上链就跟着下单）",
+    );
+    for live in [false, true] {
+        assert!(off.raises_with(&on, &cfg, live));
+        assert!(!on.raises_with(&off, &cfg, live));
+        assert!(!off.same_for(&on, &cfg, live));
+        assert_eq!(
+            off.changes_with(&on, &cfg, live),
+            [format!("{name}：{no} → {yes}")]
+        );
+        assert_eq!(
+            on.changes_with(&off, &cfg, live),
+            [format!("{name}：{yes} → {no}")]
+        );
+    }
+    // Stored only when it is on: an older version still reads a ledger where it never was.
+    assert!(!serde_json::to_string(&off)?.contains("aheadBuys"));
+    assert!(serde_json::to_string(&on)?.contains("\"aheadBuys\":true"));
+    let mut c = db::memory()?;
+    assert!(!Risk::buys_ahead(&c)? && !Risk::watches_ahead(&c)?);
+    db::write(&mut c, |tx| risk::adopt(tx, &cfg, 1_797_770_000_000))?;
+    assert!(!Risk::buys_ahead(&c)? && !Risk::watches_ahead(&c)?);
+    let base = Risk::load(&c, &cfg)?;
+    db::write(&mut c, |tx| {
+        risk::change(tx, &cfg, &base, &on, 1_797_770_001_000)
+    })?;
+    assert!(Risk::buys_ahead(&c)?);
+    assert!(!Risk::load(&c, &cfg)?.ahead_watch);
+    assert!(
+        Risk::watches_ahead(&c)?,
+        "what it buys with has to be pushed"
+    );
+    // The bot may turn it off on its own account, and says whether it did.
+    assert!(risk::stop_ahead_buys(
+        &c,
+        &cfg,
+        "made up",
+        1_797_770_002_000
+    )?);
+    assert!(!Risk::buys_ahead(&c)? && !Risk::watches_ahead(&c)?);
+    assert!(!risk::stop_ahead_buys(
+        &c,
+        &cfg,
+        "made up",
+        1_797_770_003_000
+    )?);
+    Ok(())
+}
+
 /// 8. Risk restart preservation (`risk::next_start`) keeps console execution helpers across file edits.
 #[test]
 fn risk_restart_preserves_new_console_execution_helpers() -> Result<()> {
@@ -1676,6 +1855,10 @@ fn risk_restart_preserves_new_console_execution_helpers() -> Result<()> {
     edited.dynamic_shrink = true;
     edited.min_fill_ratio = a("0.9");
     edited.limit_wait_ms = 250;
+    edited.ioc_buys = true;
+    edited.final_sooner = true;
+    edited.ahead_watch = true;
+    edited.ahead_buys = true;
     db::write(&mut c, |tx| {
         risk::change(tx, &cfg, &base, &edited, t + 1_000)
     })?;
@@ -1685,6 +1868,10 @@ fn risk_restart_preserves_new_console_execution_helpers() -> Result<()> {
     cfg2.max_order = a("25");
     let adopted = risk::next_start(&c, &cfg2)?;
     assert_eq!(adopted.max_order, a("25"));
+    assert!(
+        adopted.ioc_buys && adopted.final_sooner && adopted.ahead_watch && adopted.ahead_buys,
+        "set in the chat, the file has no place for them"
+    );
     assert_eq!(adopted.sizing_mode, SizingMode::Balance);
     assert_eq!(adopted.max_balance_pct, a("0.1"));
     assert_eq!(adopted.max_chase_pct, a("0.2"));

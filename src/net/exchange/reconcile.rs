@@ -555,7 +555,8 @@ fn turned_out(c: &Connection, i: &Intent, was: &str, how: &str) -> Result<String
 /// and waits for that is no reason to keep opening paused once it has its result.
 fn shown_open(c: &Connection, hash: &str, waited: i64) -> Result<String> {
     // The pause does not wait for the words about it.
-    let of = match Intent::by_hash(c, hash)? {
+    let order = Intent::by_hash(c, hash)?;
+    let of = match &order {
         Some(i) => format!(
             "市场 {} · 跟随 {} · {}{}，",
             i.market,
@@ -565,10 +566,13 @@ fn shown_open(c: &Connection, hash: &str, waited: i64) -> Result<String> {
         ),
         None => String::new(),
     };
-    let next = if db::lifts_left(c)? {
-        "结果确认后，如果是全部成交，或者平台自己取消、没有成交，又没有别的暂停原因，会自动恢复开仓。否则（比如平台确认它挂在盘口并已移除）核对持仓后人工解除"
-    } else {
+    let next = if !db::lifts_left(c)? {
         "之前几笔订单的结果也确认得太慢，这次不会自动恢复。请检查网络、节点和 Predict 接口，核对持仓后人工解除"
+    } else if order.is_some_and(|i| i.ioc && i.side == Side::Buy) {
+        // The venue ends such a buy with the part it could fill.
+        "结果确认后，如果是全部成交，或者平台自己取消了没成交的部分（这是 IOC 买单，能成交多少算多少），又没有别的暂停原因，会自动恢复开仓。否则（比如平台确认它挂在盘口并已移除）核对持仓后人工解除"
+    } else {
+        "结果确认后，如果是全部成交，或者平台自己取消、没有成交，又没有别的暂停原因，会自动恢复开仓。否则（比如平台确认它挂在盘口并已移除）核对持仓后人工解除"
     };
     let waited = waited.max(0);
     Ok(format!(
@@ -1149,6 +1153,7 @@ fn final_state(
     chain: Amount,
     expected: Amount,
     least: Amount,
+    ioc: bool,
 ) -> Result<Status> {
     ensure!(chain <= remote && remote <= expected, "回报与确认份额冲突");
     if chain != remote {
@@ -1156,6 +1161,8 @@ fn final_state(
     }
     Ok(match status {
         "FILLED" if chain >= least && chain > ZERO => Status::Filled,
+        // An IOC order is over once it took what was there, however the venue names that.
+        "FILLED" if ioc && chain > ZERO => Status::PartialCancelled,
         "EXPIRED" | "INVALIDATED" | "CANCELLED" if chain > ZERO => Status::PartialCancelled,
         "EXPIRED" | "CANCELLED" => Status::Cancelled,
         "INVALIDATED" => Status::Failed,
@@ -1402,6 +1409,31 @@ const RECORD_FRESH_MS: i64 = 5_000;
 /// How long a check waits for nodes that say they are asked too often, for an order that has
 /// stopped opening already.
 const LATE_PATIENCE_MS: i64 = 15_000;
+/// How long after it was sent an order counts as just sent. Its result is due within a few
+/// blocks: the venue holds it for its speed bump, the fill takes a block or two to be mined,
+/// and the chain's record counts once it is `blocks` deep.
+const JUST_SENT_MS: i64 = 6_000;
+/// How soon an order that was just sent is checked again, about one block. Every buy waits
+/// for the result of the one before, so a check that comes late by the usual pause between
+/// two is time in which nothing can be bought.
+const SOON_MS: u64 = 450;
+/// Whether `job` was sent so lately that its result is due any moment.
+fn just_sent(job: &Job, time: i64) -> bool {
+    job.intent.status == Status::Pending
+        && (job.send
+            || job
+                .submission
+                .attempted
+                .is_some_and(|sent| time - sent <= JUST_SENT_MS))
+}
+/// How long the order loop rests after a round over `jobs` unless something wakes it.
+fn rest_ms(jobs: &[Job], time: i64, poll_ms: u64) -> u64 {
+    if jobs.iter().any(|job| just_sent(job, time)) {
+        poll_ms.min(SOON_MS)
+    } else {
+        poll_ms
+    }
+}
 /// A check gave way to an order that has yet to be sent. It says nothing of its own order.
 #[derive(Debug)]
 struct OrderFirst;
@@ -1485,17 +1517,30 @@ impl Exchange {
     /// reorganisation has `stopped` everything: then a person decides what stands.
     ///
     /// Also whether the node that is asked first has just given that block.
-    async fn up_to(&self, net: &Network, head: &Head, stopped: bool) -> Result<(Head, bool)> {
+    ///
+    /// For an order that was sent `lately` the node is asked as well, although the scan is
+    /// not behind: its newest block is up to one of its rounds old, and the order's result
+    /// would wait that much longer for nothing.
+    async fn up_to(
+        &self,
+        net: &Network,
+        head: &Head,
+        stopped: bool,
+        lately: bool,
+    ) -> Result<(Head, bool)> {
         let t = now();
-        if stopped || t - head.time <= RECORD_FRESH_MS {
+        if stopped || (!lately && t - head.time <= RECORD_FRESH_MS) {
             return Ok((head.clone(), false));
         }
         let oldest = t - net.cfg.reconcile_ms.min(10_000);
-        let (_, own, _) = confirmed(&net.http, net.cfg.blocks, oldest).await?;
+        let depth = self.depth(net, true).await?;
+        let (_, own, _) = confirmed(&net.http, depth, oldest).await?;
         Ok(if own.height > head.height {
             (own, true)
         } else {
-            (head.clone(), false)
+            // The same block as the record has: it needs no second asking for.
+            let same = own.height == head.height && own.hash == head.hash;
+            (head.clone(), same)
         })
     }
     async fn evidence(&self, net: &Network, job: &Job) -> Result<Evidence> {
@@ -1542,7 +1587,9 @@ impl Exchange {
             .checkpoint
             .as_ref()
             .map_or(job.submission.from, |prev| prev.height);
-        let (head, given) = result_read!(self, net, until, self.up_to(net, &head, stopped))?;
+        let lately = just_sent(job, now());
+        let (head, given) =
+            result_read!(self, net, until, self.up_to(net, &head, stopped, lately))?;
         if from >= head.height {
             return Ok(e);
         }
@@ -2188,7 +2235,7 @@ impl Exchange {
         let why = mismatch(&state, remote, r.qty);
         let complete = proof.complete(p);
         let seen = proof.checkpoint.as_ref().map_or(0, |h| h.time);
-        let mut result = match final_state(&state, remote, r.qty, max_qty, least) {
+        let mut result = match final_state(&state, remote, r.qty, max_qty, least, p.ioc) {
             // The chain brings nothing more, so this answer will not fit any better.
             Err(_) | Ok(Status::Pending) if complete => {
                 return self
@@ -2496,6 +2543,9 @@ impl Exchange {
                 if current.requote_attempt > 0 {
                     flags.push_str(" · 零成交重报");
                 }
+                if current.ioc {
+                    flags.push_str(" · IOC");
+                }
                 if let Some(ms) = current.waited_ms {
                     flags.push_str(&format!(" · 等回落 {ms}ms"));
                 }
@@ -2558,6 +2608,10 @@ impl Exchange {
             let well = match status {
                 Status::Filled => Some(("全部成交", "全部成交")),
                 Status::Cancelled => Some(("没有成交", "没有成交，是平台自己取消的")),
+                // What an IOC buy is for: the part the book had, and the rest cancelled.
+                Status::PartialCancelled if current.ioc && current.side == Side::Buy => {
+                    Some(("部分成交", "部分成交，其余按 IOC 取消"))
+                }
                 _ => None,
             };
             if let Some((how, how_shown)) = well {
@@ -2683,11 +2737,11 @@ impl Exchange {
             }
             if !jobs.is_empty() {
                 let (mut failed, mut order_first) = (None, false);
-                for j in jobs {
+                for j in &jobs {
                     let result = if j.send {
-                        self.dispatch(net, &j).await
+                        self.dispatch(net, j).await
                     } else {
-                        self.poll(net, &j).await
+                        self.poll(net, j).await
                     };
                     if let Err(e) = result {
                         // Says nothing of the order under check, however long it has waited.
@@ -2696,7 +2750,7 @@ impl Exchange {
                             break;
                         }
                         let why = e.to_string();
-                        if gives_up(&j, now(), net.cfg.reconcile_ms) {
+                        if gives_up(j, now(), net.cfg.reconcile_ms) {
                             self.unknown(net, &j.hash, &why).await?;
                         }
                         failed = Some(why);
@@ -2707,7 +2761,8 @@ impl Exchange {
                 }
                 net.health_of("本人订单检查", failed.map_or(Ok(()), Err))
                     .await?;
-                tokio::select! {_=self.wake.notified()=>{},_=sleep(Duration::from_millis(net.cfg.poll_ms))=>{}}
+                let rest = Duration::from_millis(rest_ms(&jobs, now(), net.cfg.poll_ms));
+                tokio::select! {_=self.wake.notified()=>{},_=sleep(rest)=>{}}
             } else {
                 tokio::select! {_=self.wake.notified()=>{},_=sleep(Duration::from_secs(2))=>{}}
             }

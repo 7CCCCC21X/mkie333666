@@ -131,6 +131,19 @@ pub enum Next<T> {
 /// reply on its way out, so the connection stays usable afterwards. A heartbeat left
 /// unanswered gets it closed by the server.
 pub async fn next_or<T>(ws: &mut Socket, wake: impl Future<Output = T>) -> Result<Next<T>> {
+    read(ws, wake, false).await
+}
+/// Like `next_or`, and an answer that refuses a request is a message like any other.
+/// For a caller that asks for something a node may not offer, and can do without it: it
+/// tells by the answer's id what was refused.
+pub async fn next_any<T>(ws: &mut Socket, wake: impl Future<Output = T>) -> Result<Next<T>> {
+    read(ws, wake, true).await
+}
+async fn read<T>(
+    ws: &mut Socket,
+    wake: impl Future<Output = T>,
+    refusals: bool,
+) -> Result<Next<T>> {
     tokio::pin!(wake);
     let mut pinged = false;
     loop {
@@ -163,7 +176,8 @@ pub async fn next_or<T>(ws: &mut Socket, wake: impl Future<Output = T>) -> Resul
                     anyhow::bail!("服务端通知即将断开重连");
                 }
                 ensure!(
-                    msg.get("error").is_none_or(Value::is_null) && msg["success"] != false,
+                    refusals
+                        || msg.get("error").is_none_or(Value::is_null) && msg["success"] != false,
                     "订阅被拒绝"
                 );
                 return Ok(Next::Message(msg));

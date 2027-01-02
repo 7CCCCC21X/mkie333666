@@ -177,7 +177,7 @@ pub fn configure(c: &mut Config, w: &Watchlist) -> Result<String> {
     );
     // These come from the shared config.json, which updates pull in without review.
     ensure!(
-        c.blocks >= 2 && c.reconcile_ms <= 120_000,
+        c.blocks >= preflight::FINAL_DEPTH && c.reconcile_ms <= 120_000,
         "实盘要求至少 2 个确认区块，订单核对时限不超过 120 秒"
     );
     let limits: Limits = read_json(env::var("LIVE_RISK_FILE").context("缺少独立实盘风控文件")?)?;
@@ -322,7 +322,7 @@ impl Exchange {
         if !can_act {
             return Ok(false);
         }
-        let plan = match Plan::create(
+        let mut plan = match Plan::create(
             i,
             market,
             ob.book.context("盘口缺失")?,
@@ -334,6 +334,10 @@ impl Exchange {
             Err(_) => return Ok(false),
         };
         let risk = Risk::load(c, cfg)?;
+        // Only a buy, and only when it was turned on. The order type is not part of what is
+        // signed, so the order's hash is the same either way.
+        plan.ioc = plan.buy && risk.ioc_buys;
+        i.ioc = plan.ioc;
         let portfolio = Portfolio::load(c, cfg, ob.now)?;
         if plan.buy {
             let rules = crate::risk::wallet_rules(c)?;

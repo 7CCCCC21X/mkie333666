@@ -197,7 +197,11 @@ async fn listen(
                     let past = past.iter().map(|v| fill(v, &times));
                     let past = past.collect::<Result<Vec<_>>>()?;
                     tell.send(News::Up(line, topic.accounts.clone())).await?;
-                    let past = past.into_iter().flatten().map(|piece| (piece, came));
+                    // They happened a while ago. When they came says nothing of how fast.
+                    let past = past.into_iter().flatten().map(|mut piece| {
+                        piece.reread = true;
+                        (piece, came)
+                    });
                     for (piece, came) in past.chain(std::mem::take(&mut topic.held)) {
                         tell.send(News::Fill(piece, came)).await?;
                     }

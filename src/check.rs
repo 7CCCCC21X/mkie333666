@@ -710,6 +710,17 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
     if risk.limit_wait_ms > 0 {
         write!(s, "，限价短等 {} ms", risk.limit_wait_ms)?;
     }
+    if risk.ioc_buys {
+        s.push_str("，实盘买单 IOC（可部分成交）");
+    }
+    if risk.final_sooner {
+        s.push_str("，确认加快开（按链上最终确认）");
+    }
+    if risk.ahead_buys {
+        s.push_str("，提前下单开（买入没上链就跟）");
+    } else if risk.ahead_watch {
+        s.push_str("，提前看开（只记录）");
+    }
     match risk.add_limit(None) {
         AddLimit::Disabled => {}
         AddLimit::Max(n) => write!(s, "，同地址最多加仓 {n} 次")?,
@@ -1212,6 +1223,7 @@ pub(crate) fn explain(reason: &str, cfg: &Config) -> String {
         "已达目标净持仓比例" => {
             "没跟：我方策略净持仓已达到或超过目标比例（不会自动反向卖出）"
         }
+        crate::engine::AHEAD_BOUGHT => "已跟：这笔买入上链前已经按它下过单，不重复下单",
         "小额暂存待合并" => {
             "暂存：按净持仓比例计算低于起订额，已暂存等待后续同向小额成交合并（不强行凑单）"
         }
@@ -1930,6 +1942,37 @@ pub fn risk_page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<
             "关（仅跟主动买入）"
         },
     )?;
+    if risk.ioc_buys {
+        writeln!(
+            s,
+            "实盘买单的订单类型：IOC（能成交多少算多少，其余取消；发 /ioc off 改回整单成交或取消）"
+        )?;
+    }
+    if risk.final_sooner {
+        writeln!(
+            s,
+            "自己订单和执行钱包的确认：按链上最终确认（至少低于最新区块 {} 个；发 /final off 改回固定的 {} 个确认区块）",
+            crate::risk::FINAL_DEPTH,
+            cfg.blocks
+        )?;
+    }
+    if risk.ahead_buys {
+        writeln!(
+            s,
+            "提前看：开（记录节点提前推送的平台结算交易，提前下单靠它；发 /ahead 看记录，/ahead off 会连提前下单一起关掉）"
+        )?;
+    } else if risk.ahead_watch {
+        writeln!(
+            s,
+            "提前看：开（只记录节点提前推送的平台结算交易，不下单；发 /ahead 看记录，/ahead off 关掉）"
+        )?;
+    }
+    if risk.ahead_buys {
+        writeln!(
+            s,
+            "提前下单：开（跟单对象的买入还没上链就下单，那笔交易可能不上链；发 /ahead 看下了几笔，/aheadbuy off 关掉）"
+        )?;
+    }
     let cooling: Vec<String> = streaks
         .wallet_cooldown
         .iter()
@@ -2555,6 +2598,116 @@ mod tests {
                 "订单持仓\n钱包余额 120.34 U，持仓成本 0 U，今日已实现亏损 0 / 30 U\n"
             )
         );
+        Ok(())
+    }
+
+    /// The order type of live buys is named where it is not the usual one, and only there.
+    #[test]
+    fn the_pages_name_the_order_type_of_buys_when_it_is_ioc() -> Result<()> {
+        let (mut c, cfg, w) = ledger(true)?;
+        healthy(&c)?;
+        db::write(&mut c, |c| crate::risk::adopt(c, &cfg, T))?;
+        let (check, risks) = (text(&c, &cfg, &w, T)?, risk_page(&c, &cfg, &w, T)?);
+        assert!(!check.contains("IOC"), "{check}");
+        assert!(!risks.contains("IOC"), "{risks}");
+        db::write(&mut c, |c| {
+            let base = Risk::load(c, &cfg)?;
+            let new = Risk {
+                ioc_buys: true,
+                ..base.clone()
+            };
+            crate::risk::change(c, &cfg, &base, &new, T)
+        })?;
+        let (check, risks) = (text(&c, &cfg, &w, T)?, risk_page(&c, &cfg, &w, T)?);
+        assert!(check.contains("，实盘买单 IOC（可部分成交）"), "{check}");
+        assert!(
+            risks.contains(
+                "\n实盘买单的订单类型：IOC（能成交多少算多少，其余取消；发 /ioc off 改回整单成交或取消）\n"
+            ),
+            "{risks}"
+        );
+        Ok(())
+    }
+
+    /// How the bot's own orders and wallet count as confirmed is named where it is not the
+    /// usual way, and only there.
+    #[test]
+    fn the_pages_say_when_a_final_block_counts_sooner() -> Result<()> {
+        let (mut c, cfg, w) = ledger(true)?;
+        healthy(&c)?;
+        db::write(&mut c, |c| crate::risk::adopt(c, &cfg, T))?;
+        let (check, risks) = (text(&c, &cfg, &w, T)?, risk_page(&c, &cfg, &w, T)?);
+        assert!(!check.contains("最终确认"), "{check}");
+        assert!(!risks.contains("最终确认"), "{risks}");
+        db::write(&mut c, |c| {
+            let base = Risk::load(c, &cfg)?;
+            let new = Risk {
+                final_sooner: true,
+                ..base.clone()
+            };
+            crate::risk::change(c, &cfg, &base, &new, T)
+        })?;
+        let (check, risks) = (text(&c, &cfg, &w, T)?, risk_page(&c, &cfg, &w, T)?);
+        assert!(check.contains("，确认加快开（按链上最终确认）"), "{check}");
+        let line = format!(
+            "\n自己订单和执行钱包的确认：按链上最终确认（至少低于最新区块 2 个；发 /final off 改回固定的 {} 个确认区块）\n",
+            cfg.blocks
+        );
+        assert!(risks.contains(&line), "{risks}");
+        Ok(())
+    }
+
+    /// That what nodes push ahead of the chain is recorded is named where it is on, and
+    /// only there.
+    #[test]
+    fn the_pages_say_when_what_is_pushed_ahead_is_recorded() -> Result<()> {
+        let (mut c, cfg, w) = ledger(true)?;
+        healthy(&c)?;
+        db::write(&mut c, |c| crate::risk::adopt(c, &cfg, T))?;
+        let (check, risks) = (text(&c, &cfg, &w, T)?, risk_page(&c, &cfg, &w, T)?);
+        assert!(!check.contains("提前看"), "{check}");
+        assert!(!risks.contains("提前看"), "{risks}");
+        db::write(&mut c, |c| {
+            let base = Risk::load(c, &cfg)?;
+            let new = Risk {
+                ahead_watch: true,
+                ..base.clone()
+            };
+            crate::risk::change(c, &cfg, &base, &new, T)
+        })?;
+        let (check, risks) = (text(&c, &cfg, &w, T)?, risk_page(&c, &cfg, &w, T)?);
+        assert!(check.contains("，提前看开（只记录）"), "{check}");
+        let recorded = "\n提前看：开（只记录节点提前推送的平台结算交易，不下单；发 /ahead 看记录，/ahead off 关掉）\n";
+        assert!(risks.contains(recorded), "{risks}");
+        assert!(!check.contains("提前下单"), "{check}");
+        assert!(!risks.contains("提前下单"), "{risks}");
+        // Buying with it is named as that, with the record it needs: also where only the
+        // buying was turned on.
+        for ahead_watch in [true, false] {
+            db::write(&mut c, |c| {
+                let base = Risk::load(c, &cfg)?;
+                let new = Risk {
+                    ahead_watch,
+                    ahead_buys: true,
+                    ..base.clone()
+                };
+                crate::risk::change(c, &cfg, &base, &new, T)
+            })?;
+            let (check, risks) = (text(&c, &cfg, &w, T)?, risk_page(&c, &cfg, &w, T)?);
+            assert!(
+                check.contains("，提前下单开（买入没上链就跟）") && !check.contains("提前看开"),
+                "{check}"
+            );
+            // The record's line no longer says that nothing is ordered.
+            assert!(
+                !risks.contains(recorded)
+                    && risks.contains(
+                        "\n提前看：开（记录节点提前推送的平台结算交易，提前下单靠它；发 /ahead 看记录，/ahead off 会连提前下单一起关掉）\n\
+                         提前下单：开（跟单对象的买入还没上链就下单，那笔交易可能不上链；发 /ahead 看下了几笔，/aheadbuy off 关掉）\n"
+                    ),
+                "{risks}"
+            );
+        }
         Ok(())
     }
 
@@ -3751,6 +3904,7 @@ mod tests {
             net_catchup_shares: ZERO,
             net_catchup_lots: Vec::new(),
             chase_refs: Vec::new(),
+            ioc: false,
             net_clears_small_accum: false,
             global_ratio: None,
             wallet_ratio: None,

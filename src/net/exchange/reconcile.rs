@@ -555,7 +555,8 @@ fn turned_out(c: &Connection, i: &Intent, was: &str, how: &str) -> Result<String
 /// and waits for that is no reason to keep opening paused once it has its result.
 fn shown_open(c: &Connection, hash: &str, waited: i64) -> Result<String> {
     // The pause does not wait for the words about it.
-    let of = match Intent::by_hash(c, hash)? {
+    let order = Intent::by_hash(c, hash)?;
+    let of = match &order {
         Some(i) => format!(
             "市场 {} · 跟随 {} · {}{}，",
             i.market,
@@ -565,10 +566,13 @@ fn shown_open(c: &Connection, hash: &str, waited: i64) -> Result<String> {
         ),
         None => String::new(),
     };
-    let next = if db::lifts_left(c)? {
-        "结果确认后，如果是全部成交，或者平台自己取消、没有成交，又没有别的暂停原因，会自动恢复开仓。否则（比如平台确认它挂在盘口并已移除）核对持仓后人工解除"
-    } else {
+    let next = if !db::lifts_left(c)? {
         "之前几笔订单的结果也确认得太慢，这次不会自动恢复。请检查网络、节点和 Predict 接口，核对持仓后人工解除"
+    } else if order.is_some_and(|i| i.ioc && i.side == Side::Buy) {
+        // The venue ends such a buy with the part it could fill.
+        "结果确认后，如果是全部成交，或者平台自己取消了没成交的部分（这是 IOC 买单，能成交多少算多少），又没有别的暂停原因，会自动恢复开仓。否则（比如平台确认它挂在盘口并已移除）核对持仓后人工解除"
+    } else {
+        "结果确认后，如果是全部成交，或者平台自己取消、没有成交，又没有别的暂停原因，会自动恢复开仓。否则（比如平台确认它挂在盘口并已移除）核对持仓后人工解除"
     };
     let waited = waited.max(0);
     Ok(format!(
@@ -1149,6 +1153,7 @@ fn final_state(
     chain: Amount,
     expected: Amount,
     least: Amount,
+    ioc: bool,
 ) -> Result<Status> {
     ensure!(chain <= remote && remote <= expected, "回报与确认份额冲突");
     if chain != remote {
@@ -1156,6 +1161,8 @@ fn final_state(
     }
     Ok(match status {
         "FILLED" if chain >= least && chain > ZERO => Status::Filled,
+        // An IOC order is over once it took what was there, however the venue names that.
+        "FILLED" if ioc && chain > ZERO => Status::PartialCancelled,
         "EXPIRED" | "INVALIDATED" | "CANCELLED" if chain > ZERO => Status::PartialCancelled,
         "EXPIRED" | "CANCELLED" => Status::Cancelled,
         "INVALIDATED" => Status::Failed,
@@ -2227,7 +2234,7 @@ impl Exchange {
         let why = mismatch(&state, remote, r.qty);
         let complete = proof.complete(p);
         let seen = proof.checkpoint.as_ref().map_or(0, |h| h.time);
-        let mut result = match final_state(&state, remote, r.qty, max_qty, least) {
+        let mut result = match final_state(&state, remote, r.qty, max_qty, least, p.ioc) {
             // The chain brings nothing more, so this answer will not fit any better.
             Err(_) | Ok(Status::Pending) if complete => {
                 return self
@@ -2535,6 +2542,9 @@ impl Exchange {
                 if current.requote_attempt > 0 {
                     flags.push_str(" · 零成交重报");
                 }
+                if current.ioc {
+                    flags.push_str(" · IOC");
+                }
                 if let Some(ms) = current.waited_ms {
                     flags.push_str(&format!(" · 等回落 {ms}ms"));
                 }
@@ -2597,6 +2607,10 @@ impl Exchange {
             let well = match status {
                 Status::Filled => Some(("全部成交", "全部成交")),
                 Status::Cancelled => Some(("没有成交", "没有成交，是平台自己取消的")),
+                // What an IOC buy is for: the part the book had, and the rest cancelled.
+                Status::PartialCancelled if current.ioc && current.side == Side::Buy => {
+                    Some(("部分成交", "部分成交，其余按 IOC 取消"))
+                }
                 _ => None,
             };
             if let Some((how, how_shown)) = well {

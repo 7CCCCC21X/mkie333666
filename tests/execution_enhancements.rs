@@ -1661,6 +1661,38 @@ fn legacy_risk_json_backward_compat_and_new_fields_validation() -> Result<()> {
     Ok(())
 }
 
+/// Turning IOC buys on lets a buy take a part where it took nothing before, so it is a change
+/// to be looked at twice, like every change that lets more be bought. Turning it off is not.
+#[test]
+fn turning_ioc_buys_on_is_a_change_to_look_at_twice() -> Result<()> {
+    let cfg = Config::load("config.json")?;
+    let off = Risk::of(&cfg);
+    assert!(!off.ioc_buys);
+    let mut on = off.clone();
+    on.ioc_buys = true;
+    for live in [false, true] {
+        assert!(off.raises_with(&on, &cfg, live));
+        assert!(!on.raises_with(&off, &cfg, live));
+        assert!(!off.same_for(&on, &cfg, live));
+        assert_eq!(
+            off.changes_with(&on, &cfg, live),
+            [
+                "实盘买单的订单类型：FOK（不能全部成交就整单取消） → IOC（能成交多少算多少，剩下的取消）"
+            ]
+        );
+        assert_eq!(
+            on.changes_with(&off, &cfg, live),
+            [
+                "实盘买单的订单类型：IOC（能成交多少算多少，剩下的取消） → FOK（不能全部成交就整单取消）"
+            ]
+        );
+    }
+    // Stored only when it is on: an older version still reads a ledger where it never was.
+    assert!(!serde_json::to_string(&off)?.contains("iocBuys"));
+    assert!(serde_json::to_string(&on)?.contains("\"iocBuys\":true"));
+    Ok(())
+}
+
 /// 8. Risk restart preservation (`risk::next_start`) keeps console execution helpers across file edits.
 #[test]
 fn risk_restart_preserves_new_console_execution_helpers() -> Result<()> {
@@ -1676,6 +1708,7 @@ fn risk_restart_preserves_new_console_execution_helpers() -> Result<()> {
     edited.dynamic_shrink = true;
     edited.min_fill_ratio = a("0.9");
     edited.limit_wait_ms = 250;
+    edited.ioc_buys = true;
     db::write(&mut c, |tx| {
         risk::change(tx, &cfg, &base, &edited, t + 1_000)
     })?;
@@ -1685,6 +1718,10 @@ fn risk_restart_preserves_new_console_execution_helpers() -> Result<()> {
     cfg2.max_order = a("25");
     let adopted = risk::next_start(&c, &cfg2)?;
     assert_eq!(adopted.max_order, a("25"));
+    assert!(
+        adopted.ioc_buys,
+        "set in the chat, the file has no place for it"
+    );
     assert_eq!(adopted.sizing_mode, SizingMode::Balance);
     assert_eq!(adopted.max_balance_pct, a("0.1"));
     assert_eq!(adopted.max_chase_pct, a("0.2"));

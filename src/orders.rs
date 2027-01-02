@@ -1958,6 +1958,10 @@ pub struct Intent {
     /// for each. Empty in orders of older versions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chase_refs: Vec<Amount>,
+    /// A live buy that went out as IOC. A fill of a part of it is what it asked for, and no
+    /// reason to stop opening.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ioc: bool,
 }
 impl Intent {
     pub fn plan(
@@ -2024,6 +2028,7 @@ impl Intent {
             signal_time_ms: f.time,
             signal: None,
             chase_refs: Vec::new(),
+            ioc: false,
         }
     }
     /// Atomically updates non-accounting telemetry/terminal metadata on an existing intent row.
@@ -2908,19 +2913,27 @@ pub fn reconcile(
             .and_then(|pk| portfolio.positions.get(pk))
             .is_some_and(|p| p.qty == ZERO)
             || crate::engine::trifle(c, &intent.market, rest));
+    // A buy sent as IOC was to take what the book had. A part of it is its regular result:
+    // the position has it, and in net position mode the rest is noted as missed, which
+    // catch-up makes up for where that is turned on.
+    let by_design = intent.side == Side::Buy && intent.ioc && status == Status::PartialCancelled;
     if matches!(
         status,
         Status::Unknown | Status::Failed | Status::PartialCancelled
     ) && !exited
+        && !by_design
     {
         let kept = db::get::<String>(c, &unsettled_key(hash))?;
         if status == Status::Unknown {
             // The reason comes first: a list of pauses shows only the start of each.
             let why = kept.map_or(String::new(), |why| format!("：{why}"));
-            let next = if db::lifts_left(c)? {
-                "结果确认后，如果是全部成交或没有成交，又没有别的暂停原因，会自动恢复开仓。否则核对剩余持仓后人工解除"
-            } else {
+            let next = if !db::lifts_left(c)? {
                 "之前几笔订单的结果也确认得太慢，这次不会自动恢复。请检查网络、节点和 Predict 接口，核对持仓后人工解除"
+            } else if intent.ioc && intent.side == Side::Buy {
+                // A part of such a buy is a regular result as well.
+                "结果确认后，如果是全部成交、部分成交（这是 IOC 买单，能成交多少算多少）或没有成交，又没有别的暂停原因，会自动恢复开仓。否则核对剩余持仓后人工解除"
+            } else {
+                "结果确认后，如果是全部成交或没有成交，又没有别的暂停原因，会自动恢复开仓。否则核对剩余持仓后人工解除"
             };
             let text = format!(
                 "订单结果不明{why}\n市场 {}，策略订单 {hash}，禁止重复提交\n{next}",

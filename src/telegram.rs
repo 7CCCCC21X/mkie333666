@@ -235,7 +235,7 @@ const ONLY_CONFIRM_TAG: &str = "confirm_only";
 /// A confirmation counts only this soon after the tap that asked for it.
 const CONFIRM_MS: i64 = 60_000;
 /// The list behind Telegram's menu button. Picking one sends it at once, like typing it.
-const MENU: [(&str, &str); 51] = [
+const MENU: [(&str, &str); 52] = [
     ("status", "查看数据源、暂停状态和持仓"),
     (
         "check",
@@ -347,6 +347,10 @@ const MENU: [(&str, &str); 51] = [
         "跟被动挂单开关：/maker on|off（是否跟随目标挂单被吃的被动买入，默认关闭）",
     ),
     (
+        "ioc",
+        "买单部分成交开关：/ioc on|off（实盘买单能成交多少算多少，其余取消，默认关闭）",
+    ),
+    (
         "instant",
         "即时跟单开关：/instant on|off（开启后一有主动买入就自动跟）",
     ),
@@ -419,7 +423,7 @@ const MENU_TEXT: &str = "按钮在输入框下方：
 • 设全局跟单比例/固定金额：发 /ratio 5% 50 net（按目标实时净持仓 5%，上限 50 U）、/ratio 10% 50 或 /fixed 20。
 • 设单钱包独立比例：发 /wratio 地址或名称 10%（修改独立比例）、/wratio 地址或名称 default（仅恢复全局比例，保留其余风控）、/wratio 地址或名称（查看详情）或 /wratios（列表）。
 • 改追价：发 /chase 0.05，最多比对方均价贵 0.05（单发 /chase 看现在的），/chasepct off 关掉相对追价上限。
-• 快捷开关菜单：点“跟单开关”或发 /switches，或直接发 /catchup on 30、/catchup_price on|off、/autosync on|off、/maker on|off、/instant on|off、/tickfix on|off、/shrink on 40%、/wait 250、/add 2 或 /requote on|off。";
+• 快捷开关菜单：点“跟单开关”或发 /switches，或直接发 /catchup on 30、/catchup_price on|off、/autosync on|off、/maker on|off、/ioc on|off、/instant on|off、/tickfix on|off、/shrink on 40%、/wait 250、/add 2 或 /requote on|off。";
 
 /// The two risk-reducing actions a chat can take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -663,6 +667,8 @@ enum Ask {
     AutoSync(String),
     /// `/maker [on|off]` or `开关：跟被动挂单`: toggle following passive maker BUY fills.
     Maker(String),
+    /// `/ioc [on|off]`: whether a live buy goes out as IOC and may fill in part.
+    Ioc(String),
     /// `/switches` or `跟单开关`: show switch status panel and open switch submenu keyboard.
     Switches,
     /// `返回主菜单`: return from submenu keyboard back to main persistent keyboard.
@@ -886,6 +892,9 @@ fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option<Ask> {
         }
         if name == "/maker" {
             return Some(Ask::Maker(addresses(text).trim().to_owned()));
+        }
+        if name == "/ioc" {
+            return Some(Ask::Ioc(addresses(text).trim().to_owned()));
         }
         if name == "/gaps" {
             return Some(Ask::Gaps(addresses(text).trim().to_owned()));
@@ -1146,6 +1155,9 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
         } else {
             parts.push("仅跟主动买入".into());
         }
+        if risk.ioc_buys {
+            parts.push("买单可部分成交（IOC）".into());
+        }
         if risk.small_fill_accumulate {
             parts.push("小额合并开".into());
         }
@@ -1208,6 +1220,7 @@ fn settings_page(c: &Connection, cfg: &Config) -> Result<String> {
 • /catchup_price on|off — 补齐是否按当前波次追价上限（不被旧碎片历史限价卡死）\n\
 • /autosync on|off — 前笔买单确认完成后是否自动补齐在途期间差额\n\
 • /maker on|off — 是否跟随目标被动挂单（maker）买入\n\
+• /ioc on|off — 实盘买单是否用 IOC：能成交多少算多少，其余取消（默认关，整单成交或整单取消）\n\
 • /fixed 20 — 切回每单固定 20 U（也可 /fixed 20 50 同时设单笔上限）\n\
 • /cap 10% — 单笔不超过可用余额 10%（/cap off 关闭）\n\
 • /tickfix on — 开启单笔精确 1-wei 跳档还原（默认关闭，仅还原可证明的取整截断）\n\
@@ -1262,6 +1275,11 @@ fn switches_page(c: &Connection, cfg: &Config, private: bool) -> Result<String> 
     } else {
         "⚪ 已关闭（默认，仅跟主动买入）"
     };
+    let ioc_state = if risk.ioc_buys {
+        "🟢 已开启（IOC：能成交多少算多少）"
+    } else {
+        "⚪ 已关闭（默认，FOK：整单成交或整单取消）"
+    };
     let indep_state = match risk.copy_mode {
         risk::CopyMode::Independent => "🟢 已开启（多地址独立分仓，互不占位）".to_owned(),
         risk::CopyMode::SingleLeader => "⚪ 已关闭（当前：单地址先到先跟）".to_owned(),
@@ -1287,6 +1305,8 @@ fn switches_page(c: &Connection, cfg: &Config, private: bool) -> Result<String> 
    开启后目标挂出的限价单被别人砸成交（maker）也会触发跟单买入\n\n\
 5. 多地址独立跟单（/mode）：{indep_state}\n\
    开启后同一场内多个跟单钱包各自独立开仓、加仓与跟卖，不再互相抢占名额\n\n\
+6. 买单部分成交（/ioc）：{ioc_state}\n\
+   只影响实盘买单。开启后盘口被别人抢先吃掉一部分时，买到剩下的那部分，不再整单作废；没有按钮，发 /ioc on 或 /ioc off 切换\n\n\
 {footer}"
     ))
 }
@@ -2830,6 +2850,54 @@ fn preview_maker(
         "开启跟被动挂单"
     } else {
         "关闭跟被动挂单"
+    };
+    preview_risk_change(c, cfg, title, next, Some(note), code)
+}
+/// `/ioc [on|off]`: the order type of a live buy, with what changes written out before the
+/// button saves it.
+fn preview_ioc(
+    c: &Connection,
+    cfg: &Config,
+    arg: &str,
+    code: i64,
+) -> Result<(String, Option<(Risk, Risk)>)> {
+    let current = Risk::load(c, cfg)?;
+    let target = match arg.trim().to_ascii_lowercase().as_str() {
+        "" => !current.ioc_buys,
+        "on" | "1" | "true" | "open" | "开" | "开启" => true,
+        "off" | "0" | "false" | "close" | "关" | "关闭" => false,
+        other => {
+            return Ok((
+                format!(
+                    "无法识别：{other}\n用法：/ioc on（实盘买单能成交多少算多少）或 /ioc off（整单成交或整单取消），直接发 /ioc 可一键切换。"
+                ),
+                None,
+            ));
+        }
+    };
+    if target == current.ioc_buys {
+        let msg = if current.ioc_buys {
+            "实盘买单已经是 IOC（能成交多少算多少，剩下的取消）。要改回整单成交或整单取消，请发 /ioc off。"
+        } else {
+            "实盘买单已经是 FOK（不能全部成交就整单取消，默认）。要改成能成交多少算多少，请发 /ioc on。"
+        };
+        return Ok((msg.into(), None));
+    }
+    let mut next = current.clone();
+    next.ioc_buys = target;
+    let note = if target {
+        "开启后：实盘买单发出去时，限价以内的卖盘已经被别人吃掉一部分，就买到剩下的那部分，其余取消；现在是整单作废、一份也买不到。\n\
+不变的：每一份的成交价仍不超过这一单签名的限价，花的钱不超过这一单的金额；卖单仍是整单成交或整单取消。\n\
+要知道的：会出现比计划小的仓位，小到卖不掉的会一直持有到结算。没买到的部分不会自己补上，只有在“按目标实时净持仓比例”模式下开着漏单补齐（/catchup）时，才在有效期内按原限价随对方下一笔买入补。买到一部分后，同一场之后的买入算同向加仓，受加仓设置限制。部分成交是正常结果，不再因此暂停开仓。只影响之后新下的买单，模拟盘不受影响。"
+            .to_owned()
+    } else {
+        "关闭后：实盘买单恢复默认的 FOK，不能全部成交就整单取消；已经发出的订单不受影响。部分成交重新按异常处理，会暂停开仓等人核对。"
+            .to_owned()
+    };
+    let title = if target {
+        "实盘买单改用 IOC（可部分成交）"
+    } else {
+        "实盘买单改回 FOK（整单成交或取消）"
     };
     preview_risk_change(c, cfg, title, next, Some(note), code)
 }
@@ -4472,6 +4540,7 @@ impl Bot {
                 | Ask::CatchupPrice(_)
                 | Ask::AutoSync(_)
                 | Ask::Maker(_)
+                | Ask::Ioc(_)
                 | Ask::ApplyRisk(_)
                     if !private =>
                 {
@@ -4493,6 +4562,7 @@ impl Bot {
                 | Ask::CatchupPrice(_)
                 | Ask::AutoSync(_)
                 | Ask::Maker(_)
+                | Ask::Ioc(_)
                 | Ask::ApplyRisk(_)
                     if self.settings.is_none() =>
                 {
@@ -4513,7 +4583,8 @@ impl Bot {
                 | Ask::Catchup(_)
                 | Ask::CatchupPrice(_)
                 | Ask::AutoSync(_)
-                | Ask::Maker(_) => {
+                | Ask::Maker(_)
+                | Ask::Ioc(_) => {
                     let (cfg, _) = self.settings.as_deref().context("缺少设置")?;
                     let (reply, plan) = match &asked {
                         Ask::Ratio(arg) => preview_ratio(c, cfg, arg, message)?,
@@ -4532,6 +4603,7 @@ impl Bot {
                         Ask::CatchupPrice(arg) => preview_catchup_price(c, cfg, arg, message)?,
                         Ask::AutoSync(arg) => preview_autosync(c, cfg, arg, message)?,
                         Ask::Maker(arg) => preview_maker(c, cfg, arg, message)?,
+                        Ask::Ioc(arg) => preview_ioc(c, cfg, arg, message)?,
                         _ => unreachable!(),
                     };
                     if let Some((base, next)) = plan {
@@ -5719,6 +5791,7 @@ mod tests {
                     "catchup_price",
                     "autosync",
                     "maker",
+                    "ioc",
                     "instant",
                     "mode",
                     "tickfix",
@@ -8836,6 +8909,80 @@ mod tests {
         assert!(!r_end.catchup_use_current_limit);
         assert!(r_end.auto_sync_in_flight);
         assert!(!r_end.follow_maker_buys);
+        Ok(())
+    }
+
+    /// `/ioc on` writes out what changes and what does not before anything is saved, and
+    /// only the button saves it. A group chat changes nothing, like every other setting.
+    #[test]
+    fn ioc_buys_are_turned_on_and_off_in_a_private_chat_after_a_confirmation() -> Result<()> {
+        let mut c = db::memory()?;
+        let cfg = Config::load("config.json")?;
+        let w = Watchlist::load("watchlist.json")?;
+        risk::adopt(&c, &cfg, now())?;
+        let mut bot = test_bot()?.with_settings(cfg.clone(), w);
+        bot.chats = vec![42, 7];
+        bot.users = vec![7];
+        bot.install(&c)?;
+        assert!(
+            !Risk::load(&c, &cfg)?.ioc_buys,
+            "all or nothing unless asked for"
+        );
+        let (refused, _) = tap(&bot, &mut c, 1, 7, "/ioc on")?.unwrap();
+        assert!(refused.contains("私信"), "{refused}");
+        assert!(!Risk::load(&c, &cfg)?.ioc_buys);
+        // Nothing to change, and no button for it. Nor for a word it does not know.
+        let (same, keys) = dm(&bot, &mut c, 2, 7, "/ioc off")?.unwrap();
+        assert!(same.contains("已经是 FOK"), "{same}");
+        assert!(!keys.iter().any(|b| b.contains("确认")), "{keys:?}");
+        let (unknown, keys) = dm(&bot, &mut c, 3, 7, "/ioc maybe")?.unwrap();
+        assert!(unknown.contains("无法识别：maybe"), "{unknown}");
+        assert!(!keys.iter().any(|b| b.contains("确认")), "{keys:?}");
+        let (panel, _) = dm(&bot, &mut c, 4, 7, "/switches")?.unwrap();
+        assert!(
+            panel.contains("买单部分成交（/ioc）：⚪ 已关闭（默认，FOK：整单成交或整单取消）"),
+            "{panel}"
+        );
+        let (preview, keys) = dm(&bot, &mut c, 5, 7, "/ioc on")?.unwrap();
+        for part in [
+            "实盘买单改用 IOC（可部分成交）前的核对：",
+            "实盘买单的订单类型：FOK（不能全部成交就整单取消） → IOC（能成交多少算多少，剩下的取消）",
+            "每一份的成交价仍不超过这一单签名的限价",
+            "卖单仍是整单成交或整单取消",
+            "没买到的部分不会自己补上",
+            "开着漏单补齐（/catchup）时",
+            "同一场之后的买入算同向加仓",
+            "部分成交是正常结果，不再因此暂停开仓",
+            "模拟盘不受影响",
+        ] {
+            assert!(preview.contains(part), "{part}: {preview}");
+        }
+        assert_eq!(keys, ["确认修改风控 #5", "取消"]);
+        assert!(
+            !Risk::load(&c, &cfg)?.ioc_buys,
+            "nothing is saved before the button"
+        );
+        dm(&bot, &mut c, 6, 7, "确认修改风控 #5")?.unwrap();
+        assert!(Risk::load(&c, &cfg)?.ioc_buys);
+        let (panel, _) = dm(&bot, &mut c, 7, 7, "/switches")?.unwrap();
+        assert!(
+            panel.contains("买单部分成交（/ioc）：🟢 已开启（IOC：能成交多少算多少）"),
+            "{panel}"
+        );
+        let (same, keys) = dm(&bot, &mut c, 8, 7, "/ioc on")?.unwrap();
+        assert!(same.contains("已经是 IOC"), "{same}");
+        assert!(!keys.iter().any(|b| b.contains("确认")), "{keys:?}");
+        // Alone it turns to the other type, here back to the default.
+        let (back, keys) = dm(&bot, &mut c, 9, 7, "/ioc")?.unwrap();
+        assert!(
+            back.contains(
+                "实盘买单的订单类型：IOC（能成交多少算多少，剩下的取消） → FOK（不能全部成交就整单取消）"
+            ) && back.contains("部分成交重新按异常处理"),
+            "{back}"
+        );
+        assert_eq!(keys, ["确认修改风控 #9", "取消"]);
+        dm(&bot, &mut c, 10, 7, "确认修改风控 #9")?.unwrap();
+        assert!(!Risk::load(&c, &cfg)?.ioc_buys);
         Ok(())
     }
 

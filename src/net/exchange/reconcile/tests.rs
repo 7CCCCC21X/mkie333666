@@ -73,8 +73,10 @@ struct Calls {
     narrow: std::sync::atomic::AtomicU64,
     /// The block of this height is replaced once the node has been asked for logs.
     replaced: std::sync::atomic::AtomicU64,
-    /// What a sell with the status `CANCELLED` had filled, if anything.
+    /// What an order with the status `CANCELLED` had filled, if anything.
     cut: Mutex<Option<Amount>>,
+    /// Buys are to come as IOC orders, which take what the book has. All or nothing if not.
+    ioc: AtomicBool,
     /// The HTTP status every new order is refused with. 0 takes them.
     refuse: AtomicUsize,
     /// New orders arrive at the venue, but its answer never does.
@@ -133,7 +135,9 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
             },
             "/v1/orders?status=OPEN&first=1"=>ok(if calls.open.load(SeqCst) { json!([{"id":"manual"}]) } else { json!([]) }),
             "/v1/orders"=>{
-                assert!(b["data"]["isFillOrKill"]==true && b["data"]["selfTradePrevention"]=="CANCEL_TAKER");
+                // A sell is all or nothing, and so is a buy unless buys were set to IOC.
+                let whole=b["data"]["order"]["side"]==1 || !calls.ioc.load(SeqCst);
+                assert!(b["data"]["isFillOrKill"]==whole && b["data"]["selfTradePrevention"]=="CANCEL_TAKER");
                 let refused=calls.refuse.load(SeqCst);
                 if refused!=0{return(refused as u16,json!({"success":false}))}
                 calls.submits.fetch_add(1,SeqCst);
@@ -286,6 +290,9 @@ async fn server(timeout: bool, calls: Arc<Calls>) -> Result<Mock> {
                 } else {
                     let (cost, shares, fee) = if partial {
                         (amount("2.5").0, amount("5").0, amount("0.015").0)
+                    } else if let Some(qty) = cut {
+                        // At the book's 0.5 a share, and the same part of them as the fee.
+                        (qty.0 / 2, qty.0, qty.0 * 3 / 1000)
                     } else {
                         let shares=if calls.fewer.load(SeqCst){"9.9"}else if calls.more.load(SeqCst){"12.5"}else{"10"};
                         (amount("5").0, amount(shares).0, amount("0.03").0)
@@ -3656,6 +3663,113 @@ async fn opening_stays_paused_when_an_order_shown_as_open_rested_or_left_somethi
     Ok(())
 }
 
+/// A part is what an IOC buy was sent for. One that paused opening while its result was out
+/// ends that pause with a part as with a whole fill, and the message says which it was.
+/// What kept opening paused before still does: a venue that refused the order, and an
+/// order that the venue took out of its book, where a market order should never rest. And
+/// a part of a buy that was to fill whole or not at all ends nothing: what it paused
+/// opening for is still in force, with the part as one more cause.
+#[tokio::test]
+async fn the_pause_for_an_ioc_buy_ends_when_the_buy_took_a_part() -> Result<()> {
+    let half = json!({"status": "CANCELLED", "amountFilled": "5000000000000000000"});
+    for (name, ends, goes_on, told_as) in [
+        (
+            "unknown, then half",
+            Status::PartialCancelled,
+            true,
+            "这笔订单之前结果不明，现在已确认：部分成交\n",
+        ),
+        ("unknown, then refused", Status::Failed, false, ""),
+        (
+            "shown as open, then half",
+            Status::PartialCancelled,
+            true,
+            "这笔订单之前显示未完成，现在已确认：部分成交，其余按 IOC 取消\n",
+        ),
+        (
+            "taken out of the book, then half",
+            Status::PartialCancelled,
+            false,
+            "",
+        ),
+        (
+            "all or nothing: unknown, then half",
+            Status::PartialCancelled,
+            false,
+            "",
+        ),
+    ] {
+        let ioc = !name.starts_with("all or nothing");
+        let t = TestRun::init(false).await?;
+        if ioc {
+            let c = db::open(&t.path)?;
+            let mut r = crate::risk::Risk::load(&c, &t.net.cfg)?;
+            r.ioc_buys = true;
+            db::put(&c, "risk", &r)?;
+            t.calls.ioc.store(true, SeqCst);
+        }
+        let (c, h, ended, says) = match name {
+            "unknown, then half"
+            | "unknown, then refused"
+            | "all or nothing: unknown, then half" => {
+                let partly = name.ends_with("half");
+                let (c, h) = t.unknown_order(partly).await?;
+                let late = if partly { Late::Half } else { Late::Invalid };
+                let ended = t.comes(&c, &h, late).await?;
+                let says = if ioc {
+                    "如果是全部成交、部分成交（这是 IOC 买单，能成交多少算多少）或没有成交"
+                } else {
+                    "如果是全部成交或没有成交，又没有别的暂停原因"
+                };
+                (c, h, ended, says)
+            }
+            _ => {
+                t.calls.partial_open.store(true, SeqCst);
+                let removal = if name.starts_with("taken") {
+                    "removed"
+                } else {
+                    "noop"
+                };
+                let (c, h) = t.shown_open(removal).await?;
+                let ended = t.ends(&c, &h, half.clone()).await?;
+                let says = "或者平台自己取消了没成交的部分（这是 IOC 买单，能成交多少算多少）";
+                (c, h, ended, says)
+            }
+        };
+        assert_eq!(Intent::by_hash(&c, &h)?.unwrap().ioc, ioc, "{name}");
+        // What an order paused opening for while it had no result stays in force unless
+        // opening goes on: also after a part of a buy that was to fill whole.
+        if name.contains("unknown") {
+            assert_eq!(
+                db::paused_for(&c, &orders::unsettled_key(&h))?,
+                !goes_on,
+                "{name}"
+            );
+        }
+        // The pause said from the start how it would end.
+        let paused = told(&c, PAUSED)?;
+        assert!(paused[0].contains(says), "{name}: {paused:?}");
+        assert_eq!(ended, ends, "{name}");
+        assert_eq!(db::flag(&c, "pause")?, !goes_on, "{name}");
+        let lifted = told(&c, LIFTED)?;
+        assert_eq!(
+            (lifted.len(), lifts(&c)?),
+            (usize::from(goes_on), i64::from(goes_on)),
+            "{name}: {lifted:?}"
+        );
+        if goes_on {
+            assert!(lifted[0].contains(told_as), "{name}: {lifted:?}");
+            assert_eq!(Intent::by_hash(&c, &h)?.unwrap().filled.qty, amount("5"));
+            // The part of an IOC buy is no new cause of its own.
+            assert_eq!(paused.len(), 1, "{name}: {paused:?}");
+        } else {
+            db::control(&c, db::Control::Resume)?;
+        }
+        assert_eq!(t.calls.submits.load(SeqCst), 1, "{name}");
+    }
+    Ok(())
+}
+
 /// The venue may take an order out of its book and say so only later, or not at all. Asked
 /// again, it then answers that its book is not holding the order. That is no sign that the
 /// order never rested, unless the first request cannot have done anything.
@@ -4333,34 +4447,219 @@ fn a_filled_buy_may_get_fewer_shares_within_its_slippage_but_a_sell_sells_its_si
     let fewer: Amount = "9.7".parse()?;
     for shares in [most, size, fewer, least] {
         assert_eq!(
-            final_state("FILLED", shares, shares, most, least)?,
+            final_state("FILLED", shares, shares, most, least, false)?,
             Status::Filled
         );
     }
     // Under the signed minimum, or over what the cost buys, is never a fill.
     let under = Amount(least.0 - 1);
-    assert!(final_state("FILLED", under, under, most, least).is_err());
+    assert!(final_state("FILLED", under, under, most, least, false).is_err());
     let over = Amount(most.0 + 1);
-    assert!(final_state("FILLED", over, over, most, least).is_err());
+    assert!(final_state("FILLED", over, over, most, least, false).is_err());
     // Shares still awaiting confirmations keep the order open.
     assert_eq!(
-        final_state("FILLED", fewer, least, most, least)?,
+        final_state("FILLED", fewer, least, most, least, false)?,
         Status::Pending
     );
     // A sell gives exactly its size.
     assert_eq!(
-        final_state("FILLED", size, size, size, size)?,
+        final_state("FILLED", size, size, size, size, false)?,
         Status::Filled
     );
-    assert!(final_state("FILLED", fewer, fewer, size, size).is_err());
+    assert!(final_state("FILLED", fewer, fewer, size, size, false).is_err());
     assert_eq!(
-        final_state("CANCELLED", ZERO, ZERO, most, least)?,
+        final_state("CANCELLED", ZERO, ZERO, most, least, false)?,
         Status::Cancelled
     );
     assert_eq!(
-        final_state("EXPIRED", fewer, fewer, most, least)?,
+        final_state("EXPIRED", fewer, fewer, most, least, false)?,
         Status::PartialCancelled
     );
+    Ok(())
+}
+
+/// A buy goes out as IOC once that is turned on, and a sell never does. Others were quicker
+/// and a part of the book was gone when the buy got there: the venue fills what is left and
+/// cancels the rest. For an IOC buy that is the result it was sent for. The shares are
+/// booked, one message tells it, and opening goes on. The same end of a FOK buy, which is
+/// all or nothing, is nothing the venue should come to, and a person has to look.
+#[tokio::test]
+async fn a_part_of_an_ioc_buy_is_booked_and_opening_goes_on() -> Result<()> {
+    for ioc in [false, true] {
+        let t = TestRun::init(false).await?;
+        let c = db::open(&t.path)?;
+        if ioc {
+            let mut r = crate::risk::Risk::load(&c, &t.net.cfg)?;
+            r.ioc_buys = true;
+            db::put(&c, "risk", &r)?;
+            t.calls.ioc.store(true, SeqCst);
+        }
+        let h = t.plan(amount("10"))?.context("no order")?;
+        assert_eq!(Intent::by_hash(&c, &h)?.unwrap().ioc, ioc);
+        let j = t.take()?.context("nothing to send")?;
+        assert_eq!(j.submission.plan.ioc, ioc);
+        // The test venue takes a buy of the other type for no order at all.
+        t.x.dispatch(&t.net, &j).await?;
+        assert_eq!(t.calls.submits.load(SeqCst), 1, "{ioc}");
+        // 4 of its 10 shares were still there.
+        *t.calls.cut.lock().unwrap() = Some(amount("4"));
+        *t.calls.status.lock().unwrap() = "CANCELLED".to_owned();
+        t.check_once(&h).await?;
+        assert_eq!(
+            status(&c, &h)?,
+            Status::Pending,
+            "an end counts once seen twice"
+        );
+        let key = format!("terminal:{h}");
+        let (state, qty, _) = db::get::<(String, Amount, i64)>(&c, &key)?.context("seen")?;
+        db::put(&c, &key, &(state, qty, now() - 10_000))?;
+        t.check_once(&h).await?;
+        let i = Intent::by_hash(&c, &h)?.unwrap();
+        assert_eq!(
+            (i.status, i.filled.qty, i.filled.cash),
+            (Status::PartialCancelled, amount("4"), amount("2")),
+            "{ioc}"
+        );
+        // The shares are in the position either way, less the fee taken in shares.
+        assert_eq!(
+            Portfolio::load(&c, &t.net.cfg, now())?.positions["77"].qty,
+            amount("3.988"),
+            "{ioc}"
+        );
+        // The shares were told when the chain showed them, and now how the order ended.
+        let results = told(&c, RESULT)?;
+        let result = results.last().context("no result told")?;
+        assert!(
+            result.contains("部分成交，其余被交易所取消（CANCELLED）")
+                && result.contains("累计 4 份，2 U"),
+            "{result}"
+        );
+        assert_eq!(result.contains(" · IOC"), ioc, "{result}");
+        // Nothing was sent again, and only the FOK buy stops opening.
+        assert_eq!(t.calls.submits.load(SeqCst), 1);
+        assert!(!db::pending(&c, None)?);
+        assert_eq!(db::flag(&c, "pause")?, !ioc);
+        let paused = told(&c, PAUSED)?;
+        assert_eq!(paused.len(), usize::from(!ioc), "{paused:?}");
+        if !ioc {
+            assert!(
+                paused[0].contains("PARTIAL_CANCELLED，市场 77")
+                    && paused[0].contains("禁止重复提交，需核对剩余持仓"),
+                "{paused:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The venue's documents do not say what it calls an IOC order that took a part and is over.
+/// Should it call that filled, the order is booked as the part it took, all the same. A FOK
+/// buy called filled with less than it signed for is still nothing to go by.
+#[tokio::test]
+async fn a_part_of_an_ioc_buy_the_venue_calls_filled_is_booked_as_a_part() -> Result<()> {
+    for ioc in [false, true] {
+        let t = TestRun::init(false).await?;
+        let c = db::open(&t.path)?;
+        if ioc {
+            let mut r = crate::risk::Risk::load(&c, &t.net.cfg)?;
+            r.ioc_buys = true;
+            db::put(&c, "risk", &r)?;
+            t.calls.ioc.store(true, SeqCst);
+        }
+        let h = t.plan(amount("10"))?.context("no order")?;
+        let j = t.take()?.context("nothing to send")?;
+        t.x.dispatch(&t.net, &j).await?;
+        // 4 of the 10 shares, on the chain and in the venue's answer, which says FILLED.
+        *t.calls.cut.lock().unwrap() = Some(amount("4"));
+        *t.calls.status.lock().unwrap() = "CANCELLED".to_owned();
+        *t.calls.answer.lock().unwrap() = Some(json!({"status": "FILLED"}));
+        t.check_once(&h).await?;
+        assert_eq!(status(&c, &h)?, Status::Pending, "seen once so far");
+        let key = format!("terminal:{h}");
+        if !ioc {
+            // The answer does not fit the order, and the check goes on asking.
+            assert!(db::get::<(String, Amount, i64)>(&c, &key)?.is_none());
+            t.check_once(&h).await?;
+            assert_eq!(status(&c, &h)?, Status::Pending);
+            assert!(db::pending(&c, None)?);
+            continue;
+        }
+        let (state, qty, _) = db::get::<(String, Amount, i64)>(&c, &key)?.context("seen")?;
+        assert_eq!((state.as_str(), qty), ("FILLED", amount("4")));
+        db::put(&c, &key, &(state, qty, now() - 10_000))?;
+        t.check_once(&h).await?;
+        let i = Intent::by_hash(&c, &h)?.unwrap();
+        assert_eq!(
+            (i.status, i.filled.qty, i.filled.cash),
+            (Status::PartialCancelled, amount("4"), amount("2"))
+        );
+        assert_eq!(
+            Portfolio::load(&c, &t.net.cfg, now())?.positions["77"].qty,
+            amount("3.988")
+        );
+        assert!(!db::pending(&c, None)?);
+        assert!(!db::flag(&c, "pause")?);
+        assert!(told(&c, PAUSED)?.is_empty());
+        assert_eq!(t.calls.submits.load(SeqCst), 1);
+    }
+    Ok(())
+}
+
+/// The order type of a sell is not the buy's to change: it stays all or nothing with IOC
+/// buys turned on.
+#[tokio::test]
+async fn a_sell_stays_all_or_nothing_with_ioc_buys_turned_on() -> Result<()> {
+    let mut s = Exit::new().await?;
+    let mut r = crate::risk::Risk::load(&s.c, &s.t.net.cfg)?;
+    r.ioc_buys = true;
+    db::put(&s.c, "risk", &r)?;
+    s.t.calls.ioc.store(true, SeqCst);
+    // The account sells all it has, and the bot follows with all of its own.
+    let h = s.sells(1, "1000").await?.intent.context("no sell")?;
+    let i = Intent::by_hash(&s.c, &h)?.unwrap();
+    assert_eq!((i.side, i.ioc), (Side::Sell, false));
+    let j = s.t.take()?.context("nothing to send")?;
+    assert!(!j.submission.plan.buy && !j.submission.plan.ioc);
+    // The test venue takes a sell that is not all or nothing for no order at all.
+    s.t.x.dispatch(&s.t.net, &j).await?;
+    assert_eq!(s.sent(), 1);
+    Ok(())
+}
+
+/// An IOC buy takes what the book has within its price. That is less than it signed for
+/// when others were quicker, and it is over then, whatever the venue calls it.
+#[test]
+fn an_ioc_buy_is_over_with_the_part_it_took() -> Result<()> {
+    let size: Amount = "9.8765".parse()?;
+    let most = Amount(size.0 + 1);
+    let least: Amount = "9.6437046".parse()?;
+    let part: Amount = "3.2".parse()?;
+    for state in ["FILLED", "CANCELLED", "EXPIRED", "INVALIDATED"] {
+        assert_eq!(
+            final_state(state, part, part, most, least, true)?,
+            Status::PartialCancelled,
+            "{state}"
+        );
+    }
+    // All of it is a fill like any other, and none of it a cancelled order.
+    assert_eq!(
+        final_state("FILLED", size, size, most, least, true)?,
+        Status::Filled
+    );
+    assert_eq!(
+        final_state("CANCELLED", ZERO, ZERO, most, least, true)?,
+        Status::Cancelled
+    );
+    // The venue has to give a part, and the chain the same part, before it counts.
+    assert!(final_state("FILLED", ZERO, ZERO, most, least, true).is_err());
+    assert_eq!(
+        final_state("CANCELLED", part, ZERO, most, least, true)?,
+        Status::Pending
+    );
+    let over = Amount(most.0 + 1);
+    assert!(final_state("FILLED", over, over, most, least, true).is_err());
+    // A FOK order that the venue calls filled with less than it signed for stays an error.
+    assert!(final_state("FILLED", part, part, most, least, false).is_err());
     Ok(())
 }
 
@@ -4473,6 +4772,7 @@ async fn claim_all_prioritizes_unsent_protective_sell_ahead_of_stale_unknown_ord
         fee_rate_bps: m78.fee_rate_bps,
         expiration: now_ms / 1000 + 60,
         slippage_bps: 400,
+        ioc: false,
     };
     let sell_hash = sell_plan.hash()?;
     let sell_intent = Intent {
@@ -4525,6 +4825,7 @@ async fn claim_all_prioritizes_unsent_protective_sell_ahead_of_stale_unknown_ord
         net_catchup_shares: ZERO,
         net_catchup_lots: Vec::new(),
         chase_refs: Vec::new(),
+        ioc: false,
         net_clears_small_accum: false,
         global_ratio: None,
         wallet_ratio: None,
@@ -4661,6 +4962,7 @@ async fn ambiguous_remove_by_hash_response_keeps_cancel_pending_for_retry() -> R
         fee_rate_bps: 0,
         expiration: now() / 1000 + 60,
         slippage_bps: 200,
+        ioc: false,
     };
     let outcome = venue.cancel_owned(&plan).await?;
     assert_eq!(outcome, CancelOutcome::Pending);
@@ -4735,6 +5037,7 @@ async fn predict_v2_malformed_evidence_log_errors_without_advancing_checkpoint()
         fee_rate_bps: 200,
         expiration: now() / 1000 + 60,
         slippage_bps: 200,
+        ioc: false,
     };
     let hash = plan.hash()?;
     let job = Job {
@@ -4789,6 +5092,7 @@ async fn predict_v2_malformed_evidence_log_errors_without_advancing_checkpoint()
             net_catchup_shares: ZERO,
             net_catchup_lots: Vec::new(),
             chase_refs: Vec::new(),
+            ioc: false,
             net_clears_small_accum: false,
             global_ratio: None,
             wallet_ratio: None,

@@ -228,7 +228,7 @@ impl Signer {
         match p.protocol {
             Protocol::Legacy => Ok(json!({"data":{
                 "strategy":"MARKET","pricePerShare":p.price.0.to_string(),
-                "slippageBps":p.slippage_bps.to_string(),"isMinAmountOut":p.buy,"isFillOrKill":true,
+                "slippageBps":p.slippage_bps.to_string(),"isMinAmountOut":p.buy,"isFillOrKill":!p.ioc,
                 "selfTradePrevention":"CANCEL_TAKER","reservedBalancePolicy":"REJECT_MARKET_ORDER",
                 "order":{"salt":p.salt.to_string(),"maker":wallet,"signer":wallet,"taker":NO_TAKER,
                     "tokenId":p.token,"makerAmount":p.maker.0.to_string(),"takerAmount":p.taker.0.to_string(),
@@ -250,7 +250,7 @@ impl Signer {
                     "hash": hash_hex,
                 },
                 "price": p.price.0.to_string(),
-                "timeInForce": "FOK",
+                "timeInForce": if p.ioc { "IOC" } else { "FOK" },
                 "slippageBps": p.slippage_bps,
                 "isMinAmountOut": p.buy,
                 "reservedBalancePolicy": "REJECT_MARKET_ORDER",
@@ -303,6 +303,10 @@ pub(super) struct Plan {
     pub slippage_bps: u32,
     #[serde(default)]
     pub protocol: Protocol,
+    /// Sent as IOC: what the book does not fill within the signed price is cancelled and the
+    /// rest stands. Otherwise FOK, all or nothing. Not part of what is signed.
+    #[serde(default)]
+    pub ioc: bool,
 }
 /// The widest whole basis points the venue may move a market order by while the signed
 /// ratio stays within the strategy's limit: a buy's highest price, a sell's lowest.
@@ -456,6 +460,7 @@ impl Plan {
             buy,
             slippage_bps,
             protocol: m.protocol,
+            ioc: false,
         })
     }
     fn digest_predict_for(&self, contract: &str) -> Result<Hash> {
@@ -815,6 +820,7 @@ mod tests {
                 fee_rate_bps: 0,
                 buy,
                 slippage_bps: 0,
+                ioc: false,
                 protocol: Protocol::Predict,
             };
             let h = format!("0x{}", hex::encode(p.digest_predict_for(contract)?));
@@ -833,6 +839,44 @@ mod tests {
         assert_eq!(body["order"]["positionId"], "42");
         assert_eq!(body["order"]["builder"], ZERO_BYTES32);
         assert_eq!(body["order"]["hash"], p.hash()?);
+        Ok(())
+    }
+    /// An IOC order takes what the book has and a FOK order all or nothing. Both are signed
+    /// the same, for the same amounts and the same price: the difference is one field of the
+    /// request, in either protocol.
+    #[test]
+    fn an_ioc_order_is_signed_like_a_fok_order_and_sent_with_another_type() -> Result<()> {
+        let signer = Signer::ephemeral(false)?;
+        for protocol in [Protocol::Legacy, Protocol::Predict] {
+            let (i, mut m, b) = vector(true)?;
+            if protocol == Protocol::Predict {
+                m.protocol = Protocol::Predict;
+                m.exchange = PREDICT_EXCHANGE.into();
+            }
+            let fok = Plan::create(&i, &m, &b, &signer.wallet, "0", m.start)?;
+            assert!(!fok.ioc, "all or nothing unless it is asked for");
+            let mut ioc = fok.clone();
+            ioc.ioc = true;
+            assert_eq!(ioc.hash()?, fok.hash()?);
+            let (whole, mut part) = (signer.order(&fok)?, signer.order(&ioc)?);
+            if protocol == Protocol::Predict {
+                assert_eq!(whole["timeInForce"], "FOK");
+                assert_eq!(part["timeInForce"], "IOC");
+                part["timeInForce"] = json!("FOK");
+            } else {
+                assert_eq!(whole["data"]["isFillOrKill"], true);
+                assert_eq!(part["data"]["isFillOrKill"], false);
+                // Still a market order that must not cost more than it signed for.
+                assert_eq!(part["data"]["strategy"], "MARKET");
+                part["data"]["isFillOrKill"] = json!(true);
+            }
+            // Nothing else differs: the signature, the amounts, the price, the slippage.
+            assert_eq!(part, whole, "{protocol:?}");
+            // A plan stored by an older version has no such field and is all or nothing.
+            let mut stored = serde_json::to_value(&ioc)?;
+            stored.as_object_mut().unwrap().remove("ioc");
+            assert!(!serde_json::from_value::<Plan>(stored)?.ioc);
+        }
         Ok(())
     }
 }

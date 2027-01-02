@@ -365,6 +365,12 @@ pub struct Risk {
     /// default: false — only active taker buys are copied).
     #[serde(default, skip_serializing_if = "is_false")]
     pub follow_maker_buys: bool,
+    /// Opt-in: a live buy goes out as IOC, which takes what the book has within the signed
+    /// price and cancels the rest, where FOK is cancelled whole unless all of it fills
+    /// (default: false). A sell is always FOK. Paper orders fill against the book they were
+    /// decided on and are the same either way.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ioc_buys: bool,
 }
 
 /// Optional per-wallet independent risk overrides. Unset fields inherit global limits.
@@ -1106,6 +1112,7 @@ impl Risk {
             catchup_use_current_limit: false,
             auto_sync_in_flight: true,
             follow_maker_buys: false,
+            ioc_buys: false,
         }
     }
     pub fn apply(&self, cfg: &mut Config) {
@@ -1849,6 +1856,7 @@ impl Risk {
             || (!self.catchup_use_current_limit && new.catchup_use_current_limit)
             || (!self.auto_sync_in_flight && new.auto_sync_in_flight)
             || (!self.follow_maker_buys && new.follow_maker_buys)
+            || (!self.ioc_buys && new.ioc_buys)
             || eff_catchup_age(new) > eff_catchup_age(self)
             || weaker_cap(self.catchup_max_order, new.catchup_max_order)
             || (!self.net_continuous_add && new.net_continuous_add)
@@ -2349,6 +2357,20 @@ impl Risk {
                 },
             ));
         }
+        if self.ioc_buys != new.ioc_buys {
+            let named = |on: bool| {
+                if on {
+                    "IOC（能成交多少算多少，剩下的取消）"
+                } else {
+                    "FOK（不能全部成交就整单取消）"
+                }
+            };
+            lines.push(format!(
+                "实盘买单的订单类型：{} → {}",
+                named(self.ioc_buys),
+                named(new.ioc_buys)
+            ));
+        }
         if self.catchup_max_order != new.catchup_max_order {
             let fmt_co = |v: Amount| {
                 if v == ZERO {
@@ -2547,6 +2569,7 @@ pub fn next_start(c: &Connection, cfg: &Config) -> Result<Risk> {
             catchup_use_current_limit: current.catchup_use_current_limit,
             auto_sync_in_flight: current.auto_sync_in_flight,
             follow_maker_buys: current.follow_maker_buys,
+            ioc_buys: current.ioc_buys,
             // Preserve unchanged strategy overrides when only money limits changed.
             trigger: current.trigger,
             window_ms: current.window_ms,

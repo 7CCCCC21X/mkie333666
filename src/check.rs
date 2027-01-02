@@ -710,6 +710,9 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
     if risk.limit_wait_ms > 0 {
         write!(s, "，限价短等 {} ms", risk.limit_wait_ms)?;
     }
+    if risk.ioc_buys {
+        s.push_str("，实盘买单 IOC（可部分成交）");
+    }
     match risk.add_limit(None) {
         AddLimit::Disabled => {}
         AddLimit::Max(n) => write!(s, "，同地址最多加仓 {n} 次")?,
@@ -1930,6 +1933,12 @@ pub fn risk_page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<
             "关（仅跟主动买入）"
         },
     )?;
+    if risk.ioc_buys {
+        writeln!(
+            s,
+            "实盘买单的订单类型：IOC（能成交多少算多少，其余取消；发 /ioc off 改回整单成交或取消）"
+        )?;
+    }
     let cooling: Vec<String> = streaks
         .wallet_cooldown
         .iter()
@@ -2554,6 +2563,34 @@ mod tests {
             orders(&c, &cfg, &w, T)?.starts_with(
                 "订单持仓\n钱包余额 120.34 U，持仓成本 0 U，今日已实现亏损 0 / 30 U\n"
             )
+        );
+        Ok(())
+    }
+
+    /// The order type of live buys is named where it is not the usual one, and only there.
+    #[test]
+    fn the_pages_name_the_order_type_of_buys_when_it_is_ioc() -> Result<()> {
+        let (mut c, cfg, w) = ledger(true)?;
+        healthy(&c)?;
+        db::write(&mut c, |c| crate::risk::adopt(c, &cfg, T))?;
+        let (check, risks) = (text(&c, &cfg, &w, T)?, risk_page(&c, &cfg, &w, T)?);
+        assert!(!check.contains("IOC"), "{check}");
+        assert!(!risks.contains("IOC"), "{risks}");
+        db::write(&mut c, |c| {
+            let base = Risk::load(c, &cfg)?;
+            let new = Risk {
+                ioc_buys: true,
+                ..base.clone()
+            };
+            crate::risk::change(c, &cfg, &base, &new, T)
+        })?;
+        let (check, risks) = (text(&c, &cfg, &w, T)?, risk_page(&c, &cfg, &w, T)?);
+        assert!(check.contains("，实盘买单 IOC（可部分成交）"), "{check}");
+        assert!(
+            risks.contains(
+                "\n实盘买单的订单类型：IOC（能成交多少算多少，其余取消；发 /ioc off 改回整单成交或取消）\n"
+            ),
+            "{risks}"
         );
         Ok(())
     }
@@ -3751,6 +3788,7 @@ mod tests {
             net_catchup_shares: ZERO,
             net_catchup_lots: Vec::new(),
             chase_refs: Vec::new(),
+            ioc: false,
             net_clears_small_accum: false,
             global_ratio: None,
             wallet_ratio: None,

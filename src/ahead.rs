@@ -4,15 +4,20 @@
 //! transactions it has heard of shows such a settlement some tenths of a second before
 //! its logs. This module looks, and keeps a record of what it saw: which fills of the
 //! tracked accounts could be seen ahead, by how long, and what the book offered at either
-//! moment. It decides nothing, and no order follows from anything here.
+//! moment. What is bought with, if that is turned on, `net::ahead` and the engine decide.
 //!
-//! Anyone can send a node a transaction. Nothing read from one counts before logs under
-//! the same transaction hash bear it out. What is learned that way is kept: the contract
-//! and function the venue settles through, and the addresses it sends from.
+//! Anyone can send a node a transaction, and a node can say of one what it likes. Nothing
+//! read from one counts before logs under the same transaction hash bear it out. What is
+//! learned that way is kept: the contract and function the venue settles through, and the
+//! addresses it sends from. The logs come from the same nodes as the transactions. So two
+//! things more are asked before an address is learned. Its signature has to be on the
+//! transaction: see [`Heard::prove`]. And the bot's own nodes have to confirm the
+//! settlement, with every fill that its call spoke of: see [`Claim`].
 use crate::{
     config::Config,
     db,
-    protocol::{Book, Direction, FILL_ID, Side},
+    orders::Intent,
+    protocol::{Book, Direction, FILL_ID, FILLED, Log, Side},
     risk::{self, Risk, WalletRule},
     units::{Amount, ONE, ZERO, beijing_day, clock, hex, price},
 };
@@ -22,7 +27,7 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha3::{Digest, Keccak256};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::LazyLock;
 
 /// The rows of `raw` that hold what was seen.
@@ -45,6 +50,10 @@ pub const UNSETTLED: &str = "提前下单未兑现";
 pub const UNSETTLED_MOST: u64 = 2;
 /// What the nodes are doing, for the page.
 pub const STATE: &str = "ahead:state";
+/// The hosts of the nodes that the program has for the watch, which it notes as it starts.
+pub const NODES: &str = "ahead:nodes";
+/// When and why the bot turned the early orders off itself, until a person turns them on.
+const STOPPED: &str = "ahead:stopped";
 /// How long a transaction that was pushed may stay out of the blocks before it is
 /// written off.
 pub const LOST_MS: i64 = 60_000;
@@ -60,6 +69,17 @@ const LEVELS: usize = 40;
 /// Transactions that may wait to be written up. More than pushes and logs of a minute
 /// ever came to.
 const OPEN: usize = 8_192;
+/// How many of them may be of senders that nothing has borne out. Anyone can send the nodes
+/// any number of such transactions. The venue's have their logs within a second, and there
+/// are some fifteen of those in a second. So whoever sends too many pushes out none of them.
+const STRANGERS: usize = 128;
+/// Settlements that may wait for the bot's own nodes to confirm them. A sender that finds
+/// no room comes again with its next one.
+const CLAIMS: usize = 64;
+/// What is written up in one go. The ledger has one writer, and orders wait for it too.
+const AT_ONCE: usize = 64;
+/// An order that runs out within this has as good as run out: no block has taken it yet.
+pub const SOON_MS: i64 = 1_000;
 /// Addresses and routes that are remembered, and for how long without a settlement.
 const SENDERS: usize = 4_096;
 const ROUTES: usize = 16;
@@ -92,9 +112,18 @@ pub struct Leg {
     pub taker: bool,
     pub qty: Amount,
     pub cash: Amount,
+    /// When the order runs out, in seconds. Zero: never.
+    pub expires: u64,
     /// The order's twelve words under the name of their kind. An exchange gives the
     /// order its name from this: see [`order_name`].
     pub order: [u8; 32],
+}
+/// When the first of a settlement's orders runs out, in milliseconds. The exchange takes
+/// none of them from then on.
+pub fn ends(legs: &[Leg]) -> i64 {
+    let ends = legs.iter().map(|leg| leg.expires).filter(|at| *at > 0);
+    let first = ends.min().and_then(|at| i64::try_from(at).ok());
+    first.map_or(i64::MAX, |at| at.saturating_mul(1000))
 }
 
 /// What an exchange of the older kind calls an order, and itself, where it signs for one.
@@ -161,11 +190,15 @@ fn rlp_text(bytes: &[u8]) -> Vec<u8> {
 ///
 /// Only the kind of transaction that the venue sends is read (EIP-1559, with nothing
 /// listed as accessed).
+///
+/// Every signature has a twin that whoever has seen it can work out. It is as good to the
+/// arithmetic, and the transaction goes by another hash with it. The chain takes the one
+/// whose second half is the lower one (EIP-2), and so is only that one taken here: with the
+/// other, a settlement that has long been on the chain would look like a new one.
 #[cfg(feature = "exchange")]
 pub fn signer(tx: &Value) -> Option<String> {
     use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
     let field = |key: &str| tx[key].as_str()?.strip_prefix("0x");
-    (field("type")? == "2" && tx["accessList"].as_array()?.is_empty()).then_some(())?;
     // A number is written with no zero in front, and zero as nothing.
     let number = |key: &str| {
         let digits = field(key)?.trim_start_matches('0');
@@ -176,6 +209,7 @@ pub fn signer(tx: &Value) -> Option<String> {
         };
         unhex(&format!("{odd}{digits}")).filter(|n| n.len() <= 32)
     };
+    (number("type")? == [2] && tx["accessList"].as_array()?.is_empty()).then_some(())?;
     (number("chainId")? == [56]).then_some(())?;
     let mut body = vec![];
     for key in [
@@ -194,7 +228,9 @@ pub fn signer(tx: &Value) -> Option<String> {
     body.push(0xc0);
     let whole = |body: &[u8]| [&[2u8][..], &rlp_length(body.len(), 0xc0), body].concat();
     let signed_for = Keccak256::digest(whole(&body));
-    let (parity, r, s) = (number("yParity")?, number("r")?, number("s")?);
+    // Nodes give the parity by either of two names, and most by both.
+    let parity = number("yParity").or_else(|| number("v"))?;
+    let (r, s) = (number("r")?, number("s")?);
     for part in [&parity, &r, &s] {
         body.extend(rlp_text(part));
     }
@@ -211,11 +247,10 @@ pub fn signer(tx: &Value) -> Option<String> {
         [1] => 1,
         _ => return None,
     };
-    let key = VerifyingKey::recover_from_prehash(
-        &signed_for,
-        &Signature::from_slice(&both).ok()?,
-        RecoveryId::from_byte(parity)?,
-    );
+    let signature = Signature::from_slice(&both).ok()?;
+    (signature.normalize_s() == signature).then_some(())?;
+    let id = RecoveryId::from_byte(parity)?;
+    let key = VerifyingKey::recover_from_prehash(&signed_for, &signature, id);
     let point = key.ok()?.to_sec1_point(false);
     let account = Keccak256::digest(&point.as_bytes()[1..]);
     Some(format!("0x{}", hex::encode(&account[12..])))
@@ -246,6 +281,7 @@ struct Order {
     token: String,
     give: Amount,
     want: Amount,
+    expires: u64,
     side: Side,
     name: [u8; 32],
 }
@@ -259,6 +295,8 @@ fn order(args: &str, at: usize) -> Option<Order> {
     let token = U256::from_str_radix(word(args, at + 4)?, 16).ok()?;
     let give = amount(word(args, at + 5)?)?;
     let want = amount(word(args, at + 6)?)?;
+    // A time too far off for a count of seconds is as good as none.
+    let expires = small(word(args, at + 7)?).map_or(u64::MAX, |at| at as u64);
     let side = match small(word(args, at + 10)?)? {
         0 => Side::Buy,
         1 => Side::Sell,
@@ -276,6 +314,7 @@ fn order(args: &str, at: usize) -> Option<Order> {
         token: token.to_string(),
         give,
         want,
+        expires,
         side,
         name: name.finalize().into(),
     })
@@ -289,6 +328,7 @@ fn leg(o: Order, taker: bool, qty: Amount, cash: Amount) -> Option<Leg> {
         taker,
         qty,
         cash,
+        expires: o.expires,
         order: o.name,
     })
 }
@@ -341,15 +381,38 @@ pub fn legs(input: &str) -> Option<Vec<Leg>> {
 
 /// A transaction as a node pushed it: what is needed of it, borrowed.
 pub struct Heard<'a> {
+    #[cfg(feature = "exchange")]
+    raw: &'a Value,
     pub tx: String,
     pub from: String,
     to: String,
     pub input: &'a str,
+    /// Its number among those of its sender. The chain takes each number once, in order.
+    nonce: u64,
+    /// What its call will fill: see [`says`].
+    says: [u8; 32],
+    /// See [`Heard::prove`].
+    proven: bool,
 }
 impl Heard<'_> {
     /// The contract and the function that is called there.
     pub fn route(&self) -> String {
         format!("{}:{}", self.to, self.input[..10].to_ascii_lowercase())
+    }
+    /// Works out whether the sender that the node names has signed it. Without that
+    /// [`Watch::pushed`] takes nothing of it up. The simulated ledger risks nothing, and
+    /// takes the node's word. `legs` is what its call says.
+    pub fn prove(mut self, legs: &[Leg]) -> Self {
+        self.says = says(legs);
+        #[cfg(feature = "exchange")]
+        {
+            self.proven = signer(self.raw).as_deref() == Some(self.from.as_str());
+        }
+        #[cfg(not(feature = "exchange"))]
+        {
+            self.proven = true;
+        }
+        self
     }
 }
 /// `None` for what cannot be a settlement: no contract is called, or there is no room
@@ -362,11 +425,17 @@ pub fn heard(tx: &Value) -> Option<Heard<'_>> {
     let input = tx["input"].as_str()?;
     // The five words in front, and two orders of thirteen words each.
     (input.len() >= 10 + 64 * 31 && input.is_char_boundary(10)).then_some(())?;
+    let nonce = tx["nonce"].as_str()?.strip_prefix("0x")?;
     Some(Heard {
+        #[cfg(feature = "exchange")]
+        raw: tx,
         tx: text("hash", 32)?,
         from: text("from", 20)?,
         to: text("to", 20)?,
         input,
+        nonce: u64::from_str_radix(nonce, 16).ok()?,
+        says: [0; 32],
+        proven: false,
     })
 }
 
@@ -433,13 +502,14 @@ pub struct Placed {
     pub asks: Option<Vec<(Amount, Amount)>>,
 }
 
-/// Where a log came from: the node, the log's number in its block, and the block's own
-/// time if the node gave it.
+/// Where a log came from: the node, the log's number in its block, the block's own time if
+/// the node gave it, and the exchange that logged it.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Origin {
+pub struct Origin<'a> {
     pub node: usize,
     pub index: u64,
     pub stamp: Option<i64>,
+    pub exchange: &'a str,
 }
 
 /// What is known of one side of one transaction.
@@ -458,16 +528,20 @@ struct Called {
     at: i64,
     node: usize,
     from: String,
+    to: String,
     route: String,
+    nonce: u64,
+    says: [u8; 32],
     /// Whether the sender and the route were known before.
     known: bool,
 }
 #[derive(Clone, Debug, Default)]
 struct Open {
     call: Option<Called>,
-    /// When its first log came, and the time of that log's block.
+    /// When its first log came, the time of that log's block, and the exchange it is of.
     logged: Option<i64>,
     stamp: Option<i64>,
+    exchange: String,
     /// The logs that were counted, by their number: two nodes send the same log.
     counted: BTreeSet<u64>,
     parts: BTreeMap<Spot, Part>,
@@ -482,6 +556,15 @@ impl Open {
             (None, None) => 0,
         }
     }
+    /// A log of it came at `at`. Says whether it is the first.
+    fn log(&mut self, at: i64, from: &Origin) -> bool {
+        let first = self.logged.is_none();
+        if first {
+            (self.logged, self.stamp) = (Some(at), from.stamp);
+            self.exchange = from.exchange.to_ascii_lowercase();
+        }
+        first
+    }
 }
 
 /// Shares and cash with `more` on top.
@@ -494,12 +577,19 @@ fn sum(so_far: Option<(Amount, Amount)>, more: (Amount, Amount)) -> (Amount, Amo
 }
 
 /// How often something was borne out, and when last.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct Met {
     pub times: u64,
     pub last: i64,
+    /// What it was borne out with: a route with the exchanges whose fills its settlements
+    /// logged, a sender with the routes along which it settled. It counts for those alone.
+    pub with: BTreeSet<String>,
+    /// Of a sender: the highest number that a settled transaction of its had.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nonce: Option<u64>,
 }
-/// What the logs have borne out so far.
+/// What the logs have borne out so far, and the bot's own nodes have confirmed.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct Known {
@@ -509,13 +599,28 @@ pub struct Known {
     pub senders: BTreeMap<String, Met>,
 }
 impl Known {
+    /// What an older version wrote names senders without the routes they settled along. It
+    /// took a node's word for who they were, so they are left out, and learned anew with
+    /// their next settlements. Its routes stay: nothing is bought along one until then.
     pub fn load(c: &Connection) -> Result<Self> {
-        Ok(db::get(c, KNOWN)?.unwrap_or_default())
+        let mut known: Self = db::get(c, KNOWN)?.unwrap_or_default();
+        known.senders.retain(|_, met| !met.with.is_empty());
+        Ok(known)
     }
-    /// Whether `key` is new.
-    fn met(all: &mut BTreeMap<String, Met>, key: &str, at: i64, most: usize) -> bool {
+    /// A settlement that `call` made, with fills of `exchange`. Says whether anything of
+    /// it is new.
+    fn bear_out(&mut self, call: &Called, exchange: &str, at: i64) -> bool {
+        let route = Self::met(&mut self.routes, &call.route, exchange, at, ROUTES);
+        let sender = Self::met(&mut self.senders, &call.from, &call.route, at, SENDERS);
+        if let Some(met) = self.senders.get_mut(&call.from) {
+            met.nonce = met.nonce.max(Some(call.nonce));
+        }
+        route || sender
+    }
+    /// Whether `key` is new, or was never borne out with `with`.
+    fn met(all: &mut BTreeMap<String, Met>, key: &str, with: &str, at: i64, most: usize) -> bool {
         let met = all.entry(key.to_owned()).or_default();
-        let new = met.times == 0;
+        let new = met.with.insert(with.to_owned());
         (met.times, met.last) = (met.times + 1, at);
         // Those that were not seen for long go, and beyond that the stalest.
         if all.len() > most {
@@ -545,9 +650,19 @@ pub struct Tally {
     pub blind: u64,
     /// Those that were not looked at because too many waited.
     pub dropped: u64,
+    /// What is not counted as the venue's, since anyone can have a node push it. Pushed by
+    /// a sender that nothing has borne out, and no log came.
+    pub strange: u64,
+    /// The sender that the node named has not signed it.
+    pub forged: u64,
+    /// Its sender has settled a transaction of this number or a later one before.
+    pub stale: u64,
 }
 impl Tally {
     fn add(&mut self, more: &Self) {
+        self.strange += more.strange;
+        self.forged += more.forged;
+        self.stale += more.stale;
         self.pushed += more.pushed;
         self.settled += more.settled;
         self.lost += more.lost;
@@ -623,21 +738,98 @@ impl Done {
         self.known = later.known.or(self.known.take());
         self.buys.add(&later.buys);
     }
+    /// The same in parts of at most [`AT_ONCE`] drafts, each to be written up on its own:
+    /// what waits for the ledger's one writer gets its turn in between. The last one has
+    /// everything that is no draft.
+    pub fn parts(mut self) -> Vec<Self> {
+        let mut parts = vec![];
+        while self.drafts.len() > AT_ONCE {
+            let rest = self.drafts.split_off(AT_ONCE);
+            parts.push(Self {
+                drafts: std::mem::replace(&mut self.drafts, rest),
+                ..Self::default()
+            });
+        }
+        parts.push(self);
+        parts
+    }
+}
+
+/// A settlement by a sender, along a route or with an exchange that is not known, as the
+/// nodes of the watch tell of it. A node that makes a transaction up, signed with a key of
+/// its own, can make up the log to it as well. So whoever runs the watch has the bot's own
+/// nodes confirm it, and only then is anything learned: see [`Watch::confirmed`].
+#[derive(Clone, Debug)]
+pub struct Claim {
+    pub tx: String,
+    call: Called,
+    exchange: String,
+    /// When its first log came.
+    at: i64,
+}
+/// All fills of a settlement as one number: whose, of what, which way and how much, in
+/// whatever order they are told.
+fn digest(mut fills: Vec<String>) -> [u8; 32] {
+    fills.sort_unstable();
+    Keccak256::digest(fills.join("\n")).into()
+}
+fn fill(who: &str, token: &str, side: Side, qty: Amount, cash: Amount) -> String {
+    format!("{who} {token} {side:?} {} {}", qty.0, cash.0)
+}
+/// What a call says that it will fill.
+fn says(legs: &[Leg]) -> [u8; 32] {
+    let fills = legs.iter();
+    digest(
+        fills
+            .map(|leg| fill(&leg.who, &leg.token, leg.side, leg.qty, leg.cash))
+            .collect(),
+    )
+}
+impl Claim {
+    /// Whether `receipt`, by which another node answers for the transaction, says the same
+    /// of it: it went through, was sent by that sender to that contract, and one of the
+    /// venue's exchanges logged every fill that the call spoke of, to the last unit, and no
+    /// other. A receipt has all logs of its transaction, so there is none to wait for.
+    pub fn holds(&self, receipt: &Value) -> bool {
+        let is = |v: &Value, want: &str| v.as_str().is_some_and(|v| v.eq_ignore_ascii_case(want));
+        let logs = receipt["logs"].as_array().into_iter().flatten();
+        let filled = logs
+            .filter(|log| is(&log["topics"][0], &FILLED))
+            .map(|log| {
+                let log = serde_json::from_value::<Log>(log.clone()).ok()?;
+                let (token, side, qty, cash) = log.moved().ok()?;
+                log.address
+                    .eq_ignore_ascii_case(&self.exchange)
+                    .then_some(())?;
+                Some(fill(&log.owner().ok()?, &token, side, qty, cash))
+            });
+        is(&receipt["transactionHash"], &self.tx)
+            && is(&receipt["from"], &self.call.from)
+            && is(&receipt["to"], &self.call.to)
+            && is(&receipt["status"], "0x1")
+            && filled
+                .collect::<Option<Vec<_>>>()
+                .is_some_and(|fills| digest(fills) == self.call.says)
+    }
 }
 
 /// The transactions that were pushed or logged and are not written up yet.
 ///
-/// A call is never believed. Its sender becomes known when logs come under the hash of a
-/// transaction that it sent along a known route, and a route becomes known when the logs
-/// of a transaction repeat, to the last unit, what its call said of the tracked accounts.
-/// A transaction that only looks like one of the venue's has another hash, and no log
-/// ever comes under it.
+/// A call is never believed. Its sender is put up as a [`Claim`] when logs come under the
+/// hash of a transaction that it sent along a known route, and its route as well when the
+/// logs of a transaction repeat, to the last unit, what its call said of the tracked
+/// accounts. A transaction that only looks like one of the venue's has another hash, and no
+/// log ever comes under it.
 #[derive(Default)]
 pub struct Watch {
     open: BTreeMap<String, Open>,
+    /// Those of `open` that have no log yet and whose sender nothing has borne out, the
+    /// oldest first: see [`STRANGERS`].
+    strangers: BTreeSet<(i64, String)>,
     /// Those that are done with, and when.
     recent: HashMap<String, i64>,
     known: Known,
+    claims: VecDeque<Claim>,
     /// A route or a sender is new, so that `known` is to be written up.
     changed: bool,
     /// Some were only seen again. That is written up now and then, since `written`.
@@ -667,7 +859,19 @@ impl Watch {
     }
     /// Whether `sender` has settled along `route` before.
     pub fn trusts(&self, sender: &str, route: &str) -> bool {
-        self.knows(route) && self.known.senders.contains_key(sender)
+        let sender = self.known.senders.get(sender);
+        self.knows(route) && sender.is_some_and(|met| met.with.contains(route))
+    }
+    /// Whether settlements along `route` have filled orders of `exchange` before.
+    pub fn settles(&self, route: &str, exchange: &str) -> bool {
+        let exchange = exchange.to_ascii_lowercase();
+        let route = self.known.routes.get(route);
+        route.is_some_and(|met| met.with.contains(&exchange))
+    }
+    /// Whether `tx` was pushed before, or is done with.
+    pub fn has(&self, tx: &str) -> bool {
+        let called = |open: &Open| open.call.is_some();
+        self.recent.contains_key(tx) || self.open.get(tx).is_some_and(called)
     }
     /// The logs of `node` are heard from `at` on, over a new connection: what the one
     /// before it missed is not known.
@@ -675,25 +879,50 @@ impl Watch {
         self.ears.insert(node, (at, 0));
     }
     /// A call that a node pushed at `at`, with its fills of tracked accounts. One that
-    /// was pushed before, by this node or another, is not looked at again.
+    /// was pushed before, by this node or another, is not looked at again. One whose sender
+    /// has not signed it is as if it had not come: another node may yet push the true one.
     ///
     /// Says whether it is one to act on: nothing of it was here before, neither a push nor
-    /// a log, and both its sender and its route had been borne out.
+    /// a log, its sender has settled along its route before, and no transaction that came
+    /// after it in that sender's count has.
     pub fn pushed(&mut self, heard: &Heard, placed: Vec<Placed>, at: i64, node: usize) -> bool {
         let route = heard.route();
-        if (placed.is_empty() && !self.knows(&route)) || self.recent.contains_key(&heard.tx) {
+        if (placed.is_empty() && !self.knows(&route)) || self.has(&heard.tx) {
             return false;
         }
-        if !self.open.contains_key(&heard.tx) && self.open.len() >= OPEN {
-            self.tally.dropped += 1;
+        if !heard.proven {
+            self.tally.forged += 1;
+            return false;
+        }
+        // Its logs can have been here first.
+        let landed = self.open.contains_key(&heard.tx);
+        let sender = self.known.senders.get(&heard.from);
+        if !landed && sender.is_some_and(|met| met.nonce >= Some(heard.nonce)) {
+            // The chain will not take this number again. Whoever kept an old transaction of
+            // the venue can have it pushed as often as they like.
+            self.tally.stale += 1;
             return false;
         }
         let known = self.trusts(&heard.from, &route);
-        let open = self.open.entry(heard.tx.clone()).or_default();
-        if open.call.is_some() {
+        if !known && !landed {
+            while self.strangers.len() >= STRANGERS {
+                let Some((_, oldest)) = self.strangers.pop_first() else {
+                    break;
+                };
+                self.open.remove(&oldest);
+                self.tally.strange += 1;
+            }
+        }
+        if !landed && self.open.len() >= OPEN {
+            self.tally.dropped += 1;
             return false;
         }
-        self.tally.pushed += 1;
+        match known || landed {
+            true => self.tally.pushed += 1,
+            // It is the venue's once it has a log: see `settled`.
+            false => drop(self.strangers.insert((at, heard.tx.clone()))),
+        }
+        let open = self.open.entry(heard.tx.clone()).or_default();
         for p in placed {
             let part = open.parts.entry(p.spot).or_default();
             part.said = Some(sum(part.said, (p.qty, p.cash)));
@@ -704,7 +933,10 @@ impl Watch {
             at,
             node,
             from: heard.from.clone(),
+            to: heard.to.clone(),
             route,
+            nonce: heard.nonce,
+            says: heard.says,
             known,
         });
         // Its logs were here first: the transaction has settled.
@@ -720,14 +952,11 @@ impl Watch {
         if let (Some(ear), Some(stamp)) = (self.ears.get_mut(&from.node), from.stamp) {
             ear.1 = ear.1.max(stamp);
         }
-        if let Some(open) = self.open.get_mut(tx) {
-            let first = open.logged.is_none();
-            if first {
-                (open.logged, open.stamp) = (Some(at), from.stamp);
-            }
-            if first && open.call.is_some() {
-                self.settled(tx, at);
-            }
+        if let Some(open) = self.open.get_mut(tx)
+            && open.log(at, &from)
+            && open.call.is_some()
+        {
+            self.settled(tx, at);
         }
         let Some(p) = fill else {
             // Nothing is written up of a settlement between other accounts. It is done
@@ -753,9 +982,7 @@ impl Watch {
         // it down as done with. It is not: a push that comes late is still its push.
         self.recent.remove(tx);
         let open = self.open.entry(tx.to_owned()).or_default();
-        if open.logged.is_none() {
-            (open.logged, open.stamp) = (Some(at), from.stamp);
-        }
+        open.log(at, &from);
         // The same log from another node.
         if !open.counted.insert(from.index) {
             return;
@@ -768,19 +995,49 @@ impl Watch {
         part.asks1 = part.asks1.take().or(p.asks);
     }
     /// The transaction `tx`, which was pushed, has logs: whoever sent it along a known
-    /// route is one of the venue's.
+    /// route is one of the venue's, if the bot's own nodes say the same.
     fn settled(&mut self, tx: &str, at: i64) {
-        self.tally.settled += 1;
-        let Some(call) = self.open.get(tx).and_then(|open| open.call.as_ref()) else {
+        let Some(open) = self.open.get(tx) else {
             return;
         };
-        if self.known.routes.contains_key(&call.route) {
-            let (from, route) = (call.from.clone(), call.route.clone());
-            let new = Known::met(&mut self.known.senders, &from, at, SENDERS);
-            Known::met(&mut self.known.routes, &route, at, ROUTES);
-            self.changed |= new;
-            self.seen_again = true;
+        let Some(call) = open.call.clone() else {
+            return;
+        };
+        let exchange = open.exchange.clone();
+        self.tally.settled += 1;
+        if self.strangers.remove(&(call.at, tx.to_owned())) {
+            self.tally.pushed += 1;
         }
+        if self.trusts(&call.from, &call.route) && self.settles(&call.route, &exchange) {
+            self.known.bear_out(&call, &exchange, at);
+            self.seen_again = true;
+        } else if self.knows(&call.route) {
+            self.put_up(tx, call, exchange, at);
+        }
+    }
+    /// Has a settlement wait to be confirmed: one at a time of a sender along a route.
+    fn put_up(&mut self, tx: &str, call: Called, exchange: String, at: i64) {
+        let same = |c: &Claim| (&c.call.from, &c.call.route) == (&call.from, &call.route);
+        if self.claims.len() < CLAIMS && !self.claims.iter().any(same) {
+            self.claims.push_back(Claim {
+                tx: tx.to_owned(),
+                call,
+                exchange,
+                at,
+            });
+        }
+    }
+    /// The next settlement that is to be confirmed, taken out. Not before other nodes can
+    /// be expected to have its block.
+    pub fn claim(&mut self, t: i64) -> Option<Claim> {
+        let next = self.claims.front()?;
+        (next.at + SETTLE_MS <= t).then(|| self.claims.pop_front())?
+    }
+    /// The bot's own nodes say of `claim` what the watch's have said.
+    pub fn confirmed(&mut self, claim: &Claim) {
+        let new = self.known.bear_out(&claim.call, &claim.exchange, claim.at);
+        self.changed |= new;
+        self.seen_again = true;
     }
     /// What is finished at `t`, taken out.
     pub fn sweep(&mut self, t: i64) -> Done {
@@ -793,6 +1050,13 @@ impl Watch {
                 continue;
             };
             self.recent.insert(tx.clone(), t);
+            // Nothing says that it was ever the venue's. It is counted, and no more.
+            if let Some(call) = &open.call
+                && self.strangers.remove(&(call.at, tx.clone()))
+            {
+                self.tally.strange += 1;
+                continue;
+            }
             if let Some(call) = open.call.as_ref().filter(|_| open.logged.is_none()) {
                 // That no log came says something only if a node was listened to from
                 // before the push and has sent logs of blocks up to the end of the wait.
@@ -811,12 +1075,10 @@ impl Watch {
                     .values()
                     .all(|part| part.said.is_some() && part.said == part.got);
             if let Some(call) = open.call.as_ref().filter(|_| repeated)
-                && !self.known.routes.contains_key(&call.route)
+                && !self.knows(&call.route)
             {
                 let at = open.logged.unwrap_or(t);
-                Known::met(&mut self.known.routes, &call.route, at, ROUTES);
-                Known::met(&mut self.known.senders, &call.from, at, SENDERS);
-                self.changed = true;
+                self.put_up(&tx, call.clone(), open.exchange.clone(), at);
             }
             for (spot, part) in open.parts {
                 done.drafts.push(Draft {
@@ -1050,6 +1312,29 @@ pub fn last_ordered(c: &Connection) -> Result<i64> {
     let waiting = db::get::<BTreeMap<String, i64>>(c, WAITING)?.unwrap_or_default();
     Ok(waiting.into_values().max().unwrap_or(0))
 }
+/// Whether the ledger holds a fill of `tx`. A fill of a followed account is kept under one
+/// of these two, whether it came as it happened or with the confirmed record, and whether
+/// or not its market was one the bot knew.
+fn landed(c: &Connection, tx: &str) -> Result<bool> {
+    Ok(c.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM raw WHERE source IN ('chain','unmapped')
+         AND id>?1||':' AND id<?1||';')",
+    )?
+    .query_row([format!("{FILL_ID}{tx}")], |r| r.get(0))?)
+}
+/// Whether an order was made for a transaction that the ledger has no fill of so far, and
+/// that is not given up yet: see [`unsettled`]. No other one is made meanwhile. Else a
+/// sender whose transactions do not settle could have the bot buy with one after another,
+/// for as long as it takes to find that out.
+pub fn unproven(c: &Connection) -> Result<bool> {
+    let waiting = db::get::<BTreeMap<String, i64>>(c, WAITING)?.unwrap_or_default();
+    for tx in waiting.keys() {
+        if !landed(c, tx)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 /// Tells of the orders that were made for `tx`, which did not settle: as far as the
 /// ledger's record of the chain goes if `read`, and else as what could not be found out.
 /// Returns how many it told of.
@@ -1064,18 +1349,12 @@ fn tell(c: &Connection, tx: &str, read: bool, t: i64) -> Result<u64> {
     let mut told = 0;
     for row in rows.collect::<rusqlite::Result<Vec<_>>>()? {
         let (id, hash) = row;
-        let Some(order) = crate::orders::Intent::by_hash(c, &hash)? else {
+        let Some(order) = Intent::by_hash(c, &hash)? else {
             continue;
         };
         let name = crate::monitor::display_name(c, &order.leader)?;
-        let got = match order.filled.qty > ZERO {
-            true => format!(
-                "已成交 {} 份，花了 {} U",
-                crate::units::short(order.filled.qty),
-                crate::units::short(order.filled.cash)
-            ),
-            false => "没有成交".to_owned(),
-        };
+        let got = result(&order);
+        let held = order.filled.qty > ZERO;
         let what = match read {
             true => format!(
                 "但那笔交易之后 {} 秒内没有上链，对方这笔买入没有发生",
@@ -1088,17 +1367,68 @@ fn tell(c: &Connection, tx: &str, read: bool, t: i64) -> Result<u64> {
         };
         let body = format!(
             "按 {name} 一笔还没上链的买入提前下了单，{what}。\n\
-             市场 {} · 买{}，我们的订单 {}…：{got}\n\
-             已买到的不会自动卖出，之后按这一场的正常规则处理。",
+             市场 {} · 买{}（{}），我们的订单 {}…：{got}{}",
             order.market,
             order.dir.cn(),
+            closes(c, &order.market, t)?,
             hash.get(..10).unwrap_or(&hash),
+            match held || order.status.open() {
+                true => format!("\n{BY_HAND}"),
+                false => String::new(),
+            }
         );
         if db::emit(c, &format!("unsettled:{id}"), UNSETTLED, t, &body)? {
             told += 1;
         }
     }
     Ok(told)
+}
+/// What one may do with shares that were bought for a buy that never came.
+const BY_HAND: &str = "已买到的不会自动卖出，留到收盘按结果结算。想提前了结，可以在 Predict 网页手动卖出：\
+    机器人会发现份额对不上，只冻结这一场，别的场次照常";
+/// What an order has brought so far.
+fn result(order: &Intent) -> String {
+    use crate::units::short;
+    let (qty, mut cash) = (order.filled.qty, order.filled.cash);
+    if order.fee_in_cash {
+        cash = Amount(cash.0.saturating_add(order.filled.fee_asset.0));
+    }
+    match (qty > ZERO, order.status.open()) {
+        (true, false) => format!("已成交 {} 份，花了 {} U", short(qty), short(cash)),
+        (true, true) => format!(
+            "已成交 {} 份，花了 {} U，还没有最后结果",
+            short(qty),
+            short(cash)
+        ),
+        (false, true) => "还没有结果".into(),
+        (false, false) => "没有成交".into(),
+    }
+}
+/// How long a market has left.
+fn closes(c: &Connection, market: &str, t: i64) -> Result<String> {
+    let meta = db::get::<Value>(c, &format!("market_meta:{market}"))?;
+    Ok(match meta.and_then(|m| m["end"].as_i64()) {
+        None => "收盘时间未知".into(),
+        Some(end) if end <= t => format!("{} 已收盘", clock(end)),
+        Some(end) => {
+            let left = (end - t) / 1000;
+            format!(
+                "{} 收盘，还剩 {} 分 {} 秒",
+                clock(end),
+                left / 60,
+                left % 60
+            )
+        }
+    })
+}
+/// The bot turned the early orders off at `t`, for `why`.
+pub(crate) fn stopped(c: &Connection, why: &str, t: i64) -> Result<()> {
+    db::put(c, STOPPED, &(t, why))
+}
+/// A person turned them on again.
+pub(crate) fn started(c: &Connection) -> Result<()> {
+    c.execute("DELETE FROM kv WHERE key=?", [STOPPED])?;
+    Ok(())
 }
 /// Looks up, by the ledger's own record of the chain, whether the transactions that orders
 /// were made for have settled. Tells of each that has not, and with [`UNSETTLED_MOST`]
@@ -1121,16 +1451,7 @@ pub fn unsettled(c: &Connection, cfg: &Config, t: i64) -> Result<bool> {
     let (before, mut left) = (waiting.len(), BTreeMap::new());
     let mut days = BTreeMap::<i64, u64>::new();
     for (tx, made) in waiting {
-        // A fill of a followed account is kept under one of these two, whether it came
-        // as it happened or with the confirmed record, and whether or not its market
-        // was one the bot knew.
-        let landed: bool = c
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM raw WHERE source IN ('chain','unmapped')
-                 AND id>?1||':' AND id<?1||';')",
-            )?
-            .query_row([format!("{FILL_ID}{tx}")], |r| r.get(0))?;
-        if landed {
+        if landed(c, &tx)? {
             continue;
         }
         // A block's time is in whole seconds and our clock is not the chain's, so the
@@ -1171,7 +1492,8 @@ pub struct Line {
     pub state: String,
     pub pushes: u64,
 }
-/// What the watch is doing: since when it runs, and each node. Written while it runs.
+/// What the watch is doing: since when it runs, and each node. Written while it runs, and
+/// while it is turned on without a node to listen to: then no node is in there.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct State {
@@ -1346,10 +1668,70 @@ pub fn buys(c: &Connection, day: i64) -> Result<Buys> {
         .unwrap_or_default())
 }
 
+/// Of several nodes, how often each was the first to push. Only since this run began: in an
+/// earlier one the numbers may have stood for other nodes.
+fn first(state: &State, all: &[Sight]) -> String {
+    let mut counts = vec![0; state.lines.len()];
+    let pushed = all
+        .iter()
+        .filter(|s| s.pushed.is_some_and(|at| at >= state.since));
+    for node in pushed.filter_map(|s| s.node) {
+        if let Some(n) = counts.get_mut(node) {
+            *n += 1;
+        }
+    }
+    let sum = counts.iter().sum::<usize>();
+    if counts.len() < 2 || sum == 0 {
+        return String::new();
+    }
+    let each = state.lines.iter().zip(counts);
+    let each = each.map(|(line, n)| format!("{} {n} 笔{}", line.host, share(n, sum)));
+    format!(
+        "跟单对象的成交，先推到的节点：{}\n",
+        each.collect::<Vec<_>>().join("，")
+    )
+}
+/// The hosts of the nodes that the program has for the watch: none where `AHEAD_WSS` is not
+/// set. What is turned on then has nothing to listen to.
+pub fn nodes(c: &Connection) -> Result<Vec<String>> {
+    Ok(db::get(c, NODES)?.unwrap_or_default())
+}
+/// What the summaries of the settings add where the watch is on and has no node.
+pub fn lacks_nodes(c: &Connection) -> Result<&'static str> {
+    Ok(match nodes(c)?.is_empty() {
+        true => "，但没配置 AHEAD_WSS，没有在运行",
+        false => "",
+    })
+}
+/// The early orders that have no result yet: how many have not been sent, and how many
+/// have. Only a live order is ever sent.
+pub fn open_orders(c: &Connection) -> Result<(i64, i64)> {
+    let mut q = c.prepare_cached(
+        "SELECT count(*) FILTER(WHERE NOT sent),count(*) FILTER(WHERE sent) FROM
+           (SELECT EXISTS(SELECT 1 FROM kv WHERE key='transmit:'||hash) AS sent FROM intents
+            WHERE status IN ('UNKNOWN','PENDING') AND source>'ahead:' AND source<'ahead;')",
+    )?;
+    Ok(q.query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?)
+}
+/// What is said of the watch where it is turned on and no node is set for it. It never
+/// falls back on the nodes that the bot works with: some of those bill every message.
+pub const UNSET: &str = "没有配置 AHEAD_WSS（提前看专用的节点），所以没有在记录，也不会提前下单。\
+    不会自动改用 BSC_WSS，免得耗尽按量计费的额度。\
+    在服务器上执行 sudo bash live.sh ahead-nodes 设置，再执行 sudo bash live.sh start 生效";
+
+/// What the watch asks of its nodes, for who chooses them. Measured on a public node: some
+/// 97 transactions a second, and 20 to 40 fills of the venue.
+pub const COSTS: &str = "节点推送的是全网的待打包交易和平台所有人的成交日志，\
+    每个节点一天一千多万条、约 30 GB 入站流量（公开节点上量的）。\
+    节点按量计费的话，几小时到一天就可能用完一个月的额度，所以只用免费的、或者包月不限量的节点；\
+    服务器按流量计费的话也会多出这一部分。";
+
 /// How many accounts the page lists.
 const SHOWN: usize = 8;
 /// How many reasons for making no order it lists.
 const REASONS: usize = 6;
+/// How many orders whose transaction did not settle it lists.
+const SHOWN_LOST: usize = 5;
 
 /// The lines on the orders made for pushed buys, and on the pushed buys that none was
 /// made for. Nothing while this is off and the day has none of either.
@@ -1388,6 +1770,65 @@ fn bought(day: &Buys, on: bool) -> String {
     text
 }
 
+/// What came of the early orders of `day`, with each whose transaction did not settle.
+fn outcomes(c: &Connection, day: i64, t: i64) -> Result<String> {
+    use crate::units::short;
+    let mut q = c.prepare_cached(
+        "SELECT d.intent,EXISTS(SELECT 1 FROM alerts a WHERE a.id='unsettled:'||d.id)
+         FROM decisions d WHERE d.id>'ahead:' AND d.id<'ahead;' AND d.decided_ms>=?1
+         AND d.decided_ms<?2 AND d.intent IS NOT NULL ORDER BY d.decided_ms DESC",
+    )?;
+    let from = day * 86_400_000 - 28_800_000;
+    let rows = q.query_map([from, from + 86_400_000], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+    })?;
+    let (mut filled, mut open, mut nothing) = (0, 0, 0);
+    let (mut cash, mut lost) = (ZERO, vec![]);
+    for row in rows.collect::<rusqlite::Result<Vec<_>>>()? {
+        let Some(order) = Intent::by_hash(c, &row.0)? else {
+            continue;
+        };
+        *match (order.status.open(), order.filled.qty > ZERO) {
+            (true, _) => &mut open,
+            (false, true) => &mut filled,
+            (false, false) => &mut nothing,
+        } += 1;
+        cash = cash.plus(order.filled.cash)?;
+        if row.1 {
+            lost.push(order);
+        }
+    }
+    if filled + open + nothing == 0 {
+        return Ok(String::new());
+    }
+    let mut text = format!("其中买上 {filled} 笔，没买上 {nothing} 笔");
+    if open > 0 {
+        text += &format!("，等结果 {open} 笔");
+    }
+    text += &format!("，共花 {} U\n", short(cash));
+    for order in lost.iter().take(SHOWN_LOST) {
+        text += &format!(
+            "⚠️ 依据没有上链：{} 市场 {} 买{}，{}，{}\n",
+            crate::monitor::display_name(c, &order.leader)?,
+            order.market,
+            order.dir.cn(),
+            result(order),
+            closes(c, &order.market, t)?
+        );
+    }
+    if lost.len() > SHOWN_LOST {
+        text += &format!(
+            "另有 {} 笔依据没有上链的没有列出\n",
+            lost.len() - SHOWN_LOST
+        );
+    }
+    let holds = |x: &Intent| x.filled.qty > ZERO || x.status.open();
+    if lost.iter().any(holds) {
+        text += &format!("{BY_HAND}\n");
+    }
+    Ok(text)
+}
+
 /// The page of `/ahead`: what the watch saw on the day that `arg` names. `copied` are the
 /// accounts that are followed now.
 pub fn page(
@@ -1411,13 +1852,15 @@ pub fn page(
         这里记的是：跟单对象的成交有多少能提前看到、早多久、两个时刻的盘口差多少。\n\n";
     let (tally, state, known) = around(c, day, t)?;
     text += &match (on, &state) {
+        (true, Some(s)) if s.lines.is_empty() => format!("【开关】开，但{UNSET}\n"),
         (true, Some(s)) => format!("【开关】开，{} 起在记录\n", clock(s.since)),
         (true, None) => "【开关】开，但记录没有在运行（机器人没启动，或刚打开还没连上）\n".into(),
         (false, _) => "【开关】关。发 /ahead on 打开\n".into(),
     };
-    if let Some(s) = state.filter(|_| on) {
+    if let Some(s) = state.filter(|s| on && !s.lines.is_empty()) {
         let lines = s.lines.iter().map(|l| format!("{}：{}", l.host, l.state));
         text += &format!("【节点】{}\n", lines.collect::<Vec<_>>().join("；"));
+        text += &first(&s, &all);
     }
     if tally.pushed > 0 {
         text += &format!(
@@ -1438,7 +1881,27 @@ pub fn page(
         }
         text += &format!("；已认出平台的发送地址 {} 个\n", known.senders.len());
     }
+    let ignored = [
+        (tally.forged, "签名和发送地址对不上"),
+        (tally.stale, "交易编号已经用过"),
+        (tally.strange, "陌生地址发来、一直没成交"),
+    ];
+    let ignored = ignored.iter().filter(|(n, _)| *n > 0);
+    let ignored = ignored.map(|(n, why)| format!("{why} {n} 笔"));
+    let ignored = ignored.collect::<Vec<_>>();
+    if !ignored.is_empty() {
+        text += &format!("没有采用的推送：{}\n", ignored.join("、"));
+    }
     text += &bought(&buys(c, day)?, buying);
+    text += &outcomes(c, day, t)?;
+    let stopped = db::get::<(i64, String)>(c, STOPPED)?.filter(|_| !buying);
+    if let Some((at, why)) = stopped {
+        let at = crate::units::bjt(at);
+        text += &format!(
+            "提前下单是机器人自己关的（{}）：{why}\n",
+            at.get(5..16).unwrap_or(&at)
+        );
+    }
     if all.is_empty() {
         text += "\n这一天没有记到跟单对象的成交。";
         if on {

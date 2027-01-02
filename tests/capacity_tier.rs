@@ -453,6 +453,8 @@ fn zero_balance_safety_guardrails_and_exit_under_unfollow() -> Result<()> {
         net_catchup_lots: Vec::new(),
         chase_refs: Vec::new(),
         ioc: false,
+        written_off: None,
+        part_by_design: false,
         net_clears_small_accum: false,
         global_ratio: None,
         wallet_ratio: None,

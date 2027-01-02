@@ -1400,6 +1400,59 @@ async fn the_desk_looks_up_the_rounds_around_now_and_keeps_none_for_long() -> Re
     Ok(())
 }
 
+/// When a bet came says how fast the bot sees one, unless something had held it up. What the
+/// service has to tell after a line was away, or after it could not be read itself, came when
+/// that was over. So did what was made before the program watched the account.
+#[tokio::test]
+async fn what_had_been_held_up_is_not_timed() -> Result<()> {
+    let (cfg, _) = settings()?;
+    for (name, ago, line, failed, held_up) in [
+        ("the service alone tells of it", 5, false, false, false),
+        ("made before the program watched", 30, false, false, true),
+        ("made while the line was away", 5, true, false, true),
+        ("made since the line is back", -3, true, false, false),
+        ("the service had been away", 5, false, true, true),
+    ] {
+        let mut desk = Desk::new("btc-updown-5m-", 300, QUICK);
+        let t = now();
+        let mut m = market()?;
+        m.start = t - t % 1000 - 60_000;
+        m.end = m.start + 300_000;
+        // On the list for an hour, and watched for 20 seconds.
+        desk.list(&accounts(&[FIRST], t - 3_600_000), t - 20_000);
+        desk.rounds(vec![m.clone()], t);
+        if failed {
+            let trades = Err(anyhow::anyhow!("no"));
+            let trouble = Reading {
+                trades,
+                ..read(FIRST, t, vec![])
+            };
+            desk.take(trouble, t)?;
+            assert!(desk.state().is_some_and(|state| state.is_err()), "{name}");
+        }
+        if line {
+            assert!(desk.hear(up(0, &[FIRST])).is_none());
+        }
+        let bet = trade(&row(FIRST, m.start, "BUY", true, 10.0, "one", ago));
+        desk.take(read(FIRST, t, vec![bet.clone()]), t + 100)?;
+        let ready = desk.ready(&cfg);
+        assert_eq!(ready.len(), 1, "{name}");
+        assert_eq!(
+            (ready[0].reread, ready[0].came),
+            (held_up, t + 100),
+            "{name}"
+        );
+        // Nothing holds up what comes after that.
+        desk.given(&ready);
+        let next = trade(&row(FIRST, m.start, "BUY", true, 10.0, "two", -4));
+        desk.take(read(FIRST, t, vec![bet, next]), t + 200)?;
+        let ready = desk.ready(&cfg);
+        assert_eq!(ready.len(), 1, "{name}");
+        assert!(!ready[0].reread, "{name}");
+    }
+    Ok(())
+}
+
 /// A number that is of no round says nothing before the rounds around now are known.
 #[tokio::test]
 async fn a_fill_waits_for_its_round_to_be_looked_up() -> Result<()> {
@@ -2074,10 +2127,14 @@ async fn the_ledger_gets_when_a_bet_came_and_nothing_of_an_account_just_removed(
 }
 
 /// Every line tells of each fill. What the second one says once more is no reason to hold
-/// the fill back. A fill that is new is one, for no longer than `gather` after the first.
+/// the fill back, and neither is word of the line itself: with nothing new there is nothing
+/// to wait for. A fill that is new is waited with for those that belong to it, for no longer
+/// than `gather` after the first.
 #[tokio::test]
 async fn what_a_second_line_repeats_does_not_hold_a_fill_back() {
-    async fn took(every: Duration, new: bool) -> (Duration, usize) {
+    /// How long it took with a piece `every` so often, and how many it heard. `new` says of
+    /// each piece, by its number, whether it is a fill nobody knew.
+    async fn took(every: Duration, new: fn(usize) -> bool) -> (Duration, usize) {
         let (tell, mut news) = mpsc::channel(64);
         let teller = tokio::spawn(async move {
             // It goes on for longer than `gather`.
@@ -2091,7 +2148,7 @@ async fn what_a_second_line_repeats_does_not_hold_a_fill_back() {
         let (began, mut heard) = (Instant::now(), 0);
         let hear = |_| {
             heard += 1;
-            new
+            new(heard)
         };
         gathered(&mut news, News::Down(0, None), QUICK, hear).await;
         let took = began.elapsed();
@@ -2099,15 +2156,20 @@ async fn what_a_second_line_repeats_does_not_hold_a_fill_back() {
         (took, heard)
     }
     let every = QUICK.quiet / 2;
-    // Repeats alone: handed on once `quiet` has passed since the first, with what came by then.
-    let (repeats, heard) = took(every, false).await;
+    // Nothing new: back at once, and not after `quiet`.
+    let (repeat, heard) = took(every, |_| false).await;
+    assert!(repeat < every, "{repeat:?}");
+    assert_eq!(heard, 1);
+    // A new fill and its repeats: handed on once `quiet` has passed since the first, with
+    // what came by then.
+    let (repeats, heard) = took(every, |n| n == 1).await;
     assert!(
         repeats >= QUICK.quiet && repeats < QUICK.quiet + 2 * every,
         "{repeats:?}"
     );
     assert!((2..=4).contains(&heard), "{heard}");
     // New fills keep it waiting, up to `gather`.
-    let (fresh, heard) = took(every, true).await;
+    let (fresh, heard) = took(every, |_| true).await;
     assert!(
         fresh >= QUICK.gather && fresh < QUICK.gather + 2 * every,
         "{fresh:?}"

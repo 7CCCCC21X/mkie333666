@@ -1478,18 +1478,19 @@ pub fn preview(
     })
 }
 
-/// The addresses of `items` a change can save: those it does not refuse.
+/// The addresses of `items` a change can save, those it does not refuse, each with the name
+/// it has then. An account keeps its own, whatever was written after the address.
 pub fn savable(
     c: &Connection,
     cfg: &Config,
     w: &Watchlist,
     items: &[Item],
-) -> Result<BTreeSet<String>> {
+) -> Result<BTreeMap<String, String>> {
     Ok(plan(c, cfg, w, items)?
         .rows
         .into_iter()
         .filter(|r| r.refused.is_none())
-        .map(|r| r.address)
+        .map(|r| (r.address, r.name))
         .collect())
 }
 
@@ -1497,8 +1498,9 @@ pub fn savable(
 pub struct Emptied {
     /// What saving does to the one address that is kept, or why it cannot be. None without one.
     pub kept: Option<String>,
-    /// That address as the ledger spells it, where it can be followed.
-    pub kept_address: Option<String>,
+    /// That address as the ledger spells it, where it can be followed, and the name it has
+    /// then.
+    pub kept_address: Option<(String, String)>,
     /// The accounts taken off the list, one entry each. They stay watched.
     pub off: Vec<String>,
     /// Accounts that cannot be taken off it, each with the reason.
@@ -1555,7 +1557,7 @@ pub fn preview_emptied(
                     off.push(row.label());
                 } else {
                     kept = Some(row.line());
-                    kept_address = Some(row.address.clone());
+                    kept_address = Some((row.address.clone(), row.name.clone()));
                 }
                 if row.changes() {
                     save.push(item.clone());

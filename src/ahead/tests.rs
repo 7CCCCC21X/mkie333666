@@ -1,6 +1,6 @@
 //! Made-up calls, logs and books. Every account, contract and amount here is invented.
 use super::*;
-use crate::protocol::Direction::U;
+use crate::protocol::{Direction::U, topic_address};
 use ethnum::U256;
 use serde_json::json;
 
@@ -13,6 +13,9 @@ const SENDER: &str = "0x00000000000000000000000000000000000fab01";
 const OTHER: &str = "0x00000000000000000000000000000000000fab02";
 const COPYCAT: &str = "0x0000000000000000000000000000000000c0ffee";
 pub(crate) const SELECTOR: &str = "12345678";
+/// The exchange that the made-up logs are of: a real one, since no other is ever believed.
+const EXCHANGE: &str = crate::config::EXCHANGES[0];
+const ELSEWHERE: &str = crate::config::EXCHANGES[1];
 
 fn a(text: &str) -> Amount {
     text.parse().unwrap()
@@ -97,6 +100,39 @@ pub(crate) fn call(taker: &Made, gave: &str, got: &str, makers: &[(Made, &str)])
     words.extend(makers.iter().map(|(_, part)| format!("{:064x}", a(part).0)));
     format!("0x{SELECTOR}{}", words.concat())
 }
+/// A fill as the exchange logs it, as log number `index` of its block: what the order
+/// `order` gave and got. The order that took the others has the exchange itself for the
+/// other side.
+pub(crate) fn fill_log(exchange: &str, tx: &str, index: u64, leg: &Leg, order: &str) -> Value {
+    let n = |v: u128| format!("{v:064x}");
+    let token = format!("{:064x}", leg.token.parse::<U256>().unwrap());
+    let other = if leg.taker { exchange } else { COPYCAT };
+    let words = match leg.side {
+        Side::Buy => [n(0), token, n(leg.cash.0), n(leg.qty.0), n(0)],
+        Side::Sell => [token, n(0), n(leg.qty.0), n(leg.cash.0), n(0)],
+    };
+    json!({"blockNumber": "0xb", "logIndex": format!("0x{index:x}"), "address": exchange,
+        "blockHash": hash(11),
+        "blockTimestamp": format!("0x{:x}", crate::units::now() / 1000),
+        "transactionHash": tx,
+        "topics": [*FILLED, order, topic_address(&leg.who), topic_address(other)],
+        "data": format!("0x{}", words.concat())})
+}
+/// The receipt of a settlement with the call `input`, as a node gives it that holds its
+/// block: a log of `exchange` for each of its fills, behind one of something else.
+pub(crate) fn receipt(tx: &str, from: &str, exchange: &str, input: &str) -> Value {
+    let mut logs = vec![
+        json!({"blockNumber": "0xb", "logIndex": "0x3", "address": COPYCAT,
+        "blockHash": hash(11), "transactionHash": tx, "data": "0x",
+        "topics": [topic_address(from)]}),
+    ];
+    let legs = legs(input).unwrap();
+    for (n, leg) in legs.iter().enumerate() {
+        let n = n as u64;
+        logs.push(fill_log(exchange, tx, 4 + n, leg, &hash(900 + n)));
+    }
+    json!({"transactionHash": tx, "from": from, "to": VENUE, "status": "0x1", "logs": logs})
+}
 /// ALICE buys 50 shares of token 7 for 26: 30 from an offer of BOB at 0.5, and 20 from
 /// somebody who buys the other outcome at 0.45.
 fn alice_buys() -> String {
@@ -110,9 +146,48 @@ fn alice_buys() -> String {
         ],
     )
 }
-/// The transaction as a node pushes it.
+/// The transaction as a node pushes it. Its number in its sender's count is that of its hash.
 fn pushed(tx: u64, from: &str, input: &str) -> Value {
-    json!({"hash": hash(tx), "from": from, "to": VENUE, "input": input, "type": "0x2"})
+    json!({"hash": hash(tx), "from": from, "to": VENUE, "input": input, "type": "0x2",
+        "nonce": format!("0x{tx:x}")})
+}
+/// The same, with its signature taken as looked at and found right: these are not signed.
+/// What is done about one that is wrong, and about those that are signed, is tested apart.
+fn told(tx: &Value) -> Heard<'_> {
+    let heard = heard(tx).unwrap();
+    let legs = legs(heard.input).unwrap();
+    let mut heard = heard.prove(&legs);
+    heard.proven = true;
+    heard
+}
+/// The bot's own nodes confirm what the watch has put up by `t`. Says how many there were.
+fn confirm(watch: &mut Watch, t: i64) -> usize {
+    let mut held = 0;
+    while let Some(claim) = watch.claim(t) {
+        watch.confirmed(&claim);
+        held += 1;
+    }
+    held
+}
+/// A route that settlements with fills of [`EXCHANGE`] were seen along, and senders that
+/// settled there. None of their transactions has a number yet.
+fn known_of(route: &str, senders: &[&str]) -> Known {
+    let met = |with: &str| Met {
+        times: 1,
+        last: T,
+        with: [with.to_owned()].into(),
+        nonce: None,
+    };
+    Known {
+        routes: [(route.to_owned(), met(EXCHANGE))].into(),
+        senders: senders
+            .iter()
+            .map(|sender| (sender.to_string(), met(route)))
+            .collect(),
+    }
+}
+fn known_route(route: &str) -> Known {
+    known_of(route, &[])
 }
 fn leg(who: &str, token: u64, side: Side, taker: bool, qty: &str, cash: &str) -> Leg {
     Leg {
@@ -122,6 +197,7 @@ fn leg(who: &str, token: u64, side: Side, taker: bool, qty: &str, cash: &str) ->
         taker,
         qty: a(qty),
         cash: a(cash),
+        expires: 0,
         order: [0; 32],
     }
 }
@@ -258,6 +334,12 @@ fn a_pushed_transaction_is_taken_up_only_if_it_could_be_a_settlement() {
         (same.route(), same.from),
         (heard.route(), heard.from.clone())
     );
+    // Without its number nothing can be said of whether it has settled before.
+    for number in [Value::Null, json!(1), json!("1"), json!("0x")] {
+        let mut tx = pushed(1, SENDER, &input);
+        tx["nonce"] = number;
+        assert!(super::heard(&tx).is_none(), "{}", tx["nonce"]);
+    }
     // A transfer, a contract being made, a hash that is none.
     let mut tx = pushed(1, SENDER, &input);
     tx["input"] = json!("0xa9059cbb");
@@ -306,11 +388,12 @@ fn heard_from(tx: u64, from: &str) -> Value {
 }
 /// Log number `index` of its block, from node 0, which came at `at`: its block is of
 /// that second.
-fn log(index: u64, at: i64) -> Origin {
+fn log(index: u64, at: i64) -> Origin<'static> {
     Origin {
         node: 0,
         index,
         stamp: Some(at - at.rem_euclid(1000)),
+        exchange: EXCHANGE,
     }
 }
 /// A log of some other settlement from node 0, of a block of the second `at`.
@@ -345,7 +428,7 @@ fn logs_that_repeat_a_call_make_a_record_and_bear_out_where_it_came_from() -> Re
     let mut watch = Watch::default();
     let route = format!("{VENUE}:0x{SELECTOR}");
     let tx = heard_from(1, SENDER);
-    let call = heard(&tx).unwrap();
+    let call = told(&tx);
     assert!(!watch.knows(&route));
     watch.pushed(&call, vec![alice("50", "26", &[("0.52", "40")])], T, 0);
     // The same again, from another node, is not a second transaction.
@@ -379,10 +462,18 @@ fn logs_that_repeat_a_call_make_a_record_and_bear_out_where_it_came_from() -> Re
     let done = write(&c, &mut watch, T + 310 + SETTLE_MS)?;
     assert_eq!((done.drafts.len(), watch.waiting()), (1, 0));
     assert_eq!(done.tally, Tally::default());
-    // The call said what the logs say: its contract and function are the venue's, and
-    // so is whoever sent it.
+    // The call said what the logs say. Both came from the nodes of the watch, so that is
+    // no more than their word: nothing is learned before the bot's own have confirmed it.
+    assert!(done.known.is_none() && !watch.knows(&route));
+    assert!(!watch.trusts(SENDER, &route) && !watch.settles(&route, EXCHANGE));
+    assert!(watch.claim(T + 310 + SETTLE_MS - 1).is_none());
+    assert_eq!(confirm(&mut watch, T + 310 + SETTLE_MS), 1);
+    // Then its contract and function are the venue's, and so is whoever sent it.
     assert!(watch.knows(&route) && watch.trusts(SENDER, &route));
     assert!(!watch.trusts(OTHER, &route));
+    assert!(watch.settles(&route, EXCHANGE) && !watch.settles(&route, ELSEWHERE));
+    assert!(watch.settles(&route, &EXCHANGE.to_uppercase()));
+    let done = write(&c, &mut watch, T + 310 + SETTLE_MS)?;
     assert_eq!(Known::load(&c)?, done.known.unwrap());
     let sight = &kept(&c)?[0];
     assert_eq!(
@@ -416,7 +507,7 @@ fn logs_that_repeat_a_call_make_a_record_and_bear_out_where_it_came_from() -> Re
 
     // The next transaction of that sender could have been relied on when it was pushed.
     watch.pushed(
-        &heard(&heard_from(2, SENDER)).unwrap(),
+        &told(&heard_from(2, SENDER)),
         vec![alice("50", "26", &[])],
         T + 5_000,
         1,
@@ -440,10 +531,14 @@ fn logs_that_repeat_a_call_make_a_record_and_bear_out_where_it_came_from() -> Re
     assert!(write(&c, &mut watch, wrote + AGAIN_MS - 1)?.known.is_none());
     assert!(write(&c, &mut watch, wrote + AGAIN_MS)?.known.is_some());
     assert_eq!(Known::load(&c)?.senders[SENDER].times, 2);
-    // A sender that is new is written up at once, however lately the others were.
+    assert_eq!(Known::load(&c)?.senders[SENDER].nonce, Some(2));
+    // A sender that is new is written up as soon as it is confirmed, however lately the
+    // others were. Its call named nobody, so that there is nothing else to write up.
     let t = wrote + AGAIN_MS + 10;
-    watch.pushed(&heard(&heard_from(3, OTHER)).unwrap(), vec![], t, 0);
+    watch.pushed(&told(&heard_from(3, OTHER)), vec![], t, 0);
     watch.logged(&hash(3), None, t + 200, log(1, t + 200));
+    assert!(write(&c, &mut watch, t + 200 + SETTLE_MS)?.known.is_none());
+    assert_eq!(confirm(&mut watch, t + 200 + SETTLE_MS), 1);
     assert!(write(&c, &mut watch, t + 200 + SETTLE_MS)?.known.is_some());
     assert!(Known::load(&c)?.senders.contains_key(OTHER));
     // And not again while nothing has come.
@@ -454,11 +549,12 @@ fn logs_that_repeat_a_call_make_a_record_and_bear_out_where_it_came_from() -> Re
 #[test]
 fn when_a_fill_could_be_seen_is_what_the_bots_own_feed_says() -> Result<()> {
     let c = db::memory()?;
-    let mut watch = Watch::default();
+    let fresh = || Watch::with(known_of(&format!("{VENUE}:0x{SELECTOR}"), &[SENDER]));
+    let mut watch = fresh();
     let push = |watch: &mut Watch, tx: u64, at: i64| {
         let call = heard_from(tx, SENDER);
         let then = alice("50", "26", &[("0.52", "40")]);
-        watch.pushed(&heard(&call).unwrap(), vec![then], at, 0);
+        watch.pushed(&told(&call), vec![then], at, 0);
     };
     let later = || Some(alice("50", "26", &[("0.52", "9")]));
     // The node of the watch ran seven seconds behind the chain: its log is no measure.
@@ -531,7 +627,7 @@ fn when_a_fill_could_be_seen_is_what_the_bots_own_feed_says() -> Result<()> {
     assert_eq!((six.logged, six.fed, six.landed()), (None, None, None));
     assert!(filled(&c, &six)? && !filled(&c, &two)? && !filled(&c, &four)?);
     // A log that came more than a moment after the bot's own is left out as well.
-    let mut watch = Watch::default();
+    let mut watch = fresh();
     push(&mut watch, 7, T);
     fed(&c, 7, 1, T + 300, T + 100)?;
     watch.logged(&hash(7), later(), T + 300 + NEAR_MS + 1, log(1, T + 601));
@@ -553,7 +649,7 @@ fn a_transaction_that_only_looks_like_the_venues_bears_out_nothing() -> Result<(
     // hash, and the logs of the real one do not come under it.
     let copy = heard_from(9, COPYCAT);
     watch.pushed(
-        &heard(&copy).unwrap(),
+        &told(&copy),
         vec![alice("50", "26", &[("0.52", "40")])],
         T,
         0,
@@ -569,31 +665,33 @@ fn a_transaction_that_only_looks_like_the_venues_bears_out_nothing() -> Result<(
     // The real fill, which nobody pushed, is written up after the wait for a late push.
     assert_eq!(kept(&c)?.len(), 1);
     assert_eq!((kept(&c)?[0].pushed, kept(&c)?[0].same), (None, None));
+    // Anyone can push one. So it is not counted as one of the venue's that did not
+    // settle, and it is no record of the account that it names.
+    let strange = Tally {
+        strange: 1,
+        ..Tally::default()
+    };
     let done = write(&c, &mut watch, T + LOST_MS)?;
-    assert_eq!((done.tally.lost, done.tally.settled), (1, 0));
+    assert_eq!(done.tally, strange);
     assert!(done.known.is_none() && !watch.knows(&route));
+    assert_eq!(confirm(&mut watch, T + LOST_MS), 0);
     assert!(Known::load(&c)?.senders.is_empty());
-    let lost = kept(&c)?.into_iter().find(|s| s.tx == hash(9)).unwrap();
-    assert_eq!((lost.pushed, lost.logged, lost.same), (Some(T), None, None));
-    assert!(!lost.known && lost.lead().is_none() && !filled(&c, &lost)?);
+    assert_eq!(kept(&c)?.len(), 1);
 
     // The same once the route is known, with a call that names no tracked account: it
     // is looked at for its sender alone, and no block ever holds it.
-    let mut watch = Watch::with(Known {
-        routes: [(route.clone(), Met { times: 1, last: T })].into(),
-        senders: [(SENDER.to_owned(), Met { times: 1, last: T })].into(),
-    });
+    let mut watch = Watch::with(known_of(&route, &[SENDER]));
     watch.hears(0, T - 1_000);
-    watch.pushed(&heard(&copy).unwrap(), vec![], T, 0);
+    watch.pushed(&told(&copy), vec![], T, 0);
     assert_eq!(watch.waiting(), 1);
     heard_until(&mut watch, T + LOST_MS);
     let done = watch.sweep(T + LOST_MS);
-    assert_eq!((done.tally.pushed, done.tally.lost), (1, 1));
+    assert_eq!(done.tally, strange);
     assert!(done.drafts.is_empty() && done.known.is_none());
     assert!(!watch.trusts(COPYCAT, &route) && watch.trusts(SENDER, &route));
     // A call along a route that nothing has borne out, naming nobody, is not kept.
     let mut watch = Watch::default();
-    watch.pushed(&heard(&copy).unwrap(), vec![], T, 0);
+    watch.pushed(&told(&copy), vec![], T, 0);
     assert_eq!(watch.waiting(), 0);
     assert!(watch.sweep(T + LOST_MS).is_empty());
     Ok(())
@@ -604,10 +702,10 @@ fn that_no_log_came_counts_only_if_a_node_was_heard_all_the_while() {
     let route = format!("{VENUE}:0x{SELECTOR}");
     // What the day's count says of a call that was pushed at T and had no log.
     let verdict = |prepare: &dyn Fn(&mut Watch)| {
-        let mut watch = Watch::with(known_route(&route));
+        let mut watch = Watch::with(known_of(&route, &[SENDER]));
         let call = heard_from(1, SENDER);
         prepare(&mut watch);
-        watch.pushed(&heard(&call).unwrap(), vec![], T, 0);
+        watch.pushed(&told(&call), vec![], T, 0);
         watch.sweep(T + LOST_MS).tally
     };
     let lost = Tally {
@@ -702,7 +800,7 @@ fn logs_that_say_something_else_bear_out_nothing() -> Result<()> {
         let mut watch = Watch::default();
         let tx = n as u64 + 1;
         watch.pushed(
-            &heard(&heard_from(tx, SENDER)).unwrap(),
+            &told(&heard_from(tx, SENDER)),
             vec![alice("50", "26", &[])],
             T,
             0,
@@ -710,6 +808,8 @@ fn logs_that_say_something_else_bear_out_nothing() -> Result<()> {
         watch.logged(&hash(tx), logged, T + 200, log(1, T + 200));
         let done = write(&c, &mut watch, T + 200 + SETTLE_MS)?;
         assert!(done.known.is_none() && !watch.knows(&route), "case {n}");
+        // It is not even put up to be confirmed.
+        assert_eq!(confirm(&mut watch, T + LOST_MS), 0, "case {n}");
         assert_eq!(done.tally.settled, 1, "case {n}");
         let mine = kept(&c)?.into_iter().filter(|s| s.tx == hash(tx));
         assert!(mine.clone().count() >= 1, "case {n}");
@@ -726,7 +826,7 @@ fn a_fill_is_kept_whether_its_transaction_was_pushed_late_or_never() -> Result<(
     // The log first, and its transaction a moment later.
     watch.logged(&hash(1), Some(alice("50", "26", &[])), T, log(1, T));
     watch.pushed(
-        &heard(&heard_from(1, SENDER)).unwrap(),
+        &told(&heard_from(1, SENDER)),
         vec![alice("50", "26", &[])],
         T + 120,
         0,
@@ -743,7 +843,7 @@ fn a_fill_is_kept_whether_its_transaction_was_pushed_late_or_never() -> Result<(
     watch.logged(&hash(3), None, T + 60, log(1, T + 60));
     watch.logged(&hash(3), Some(alice("8", "4", &[])), T + 61, log(2, T + 61));
     watch.pushed(
-        &heard(&heard_from(3, SENDER)).unwrap(),
+        &told(&heard_from(3, SENDER)),
         vec![alice("8", "4", &[])],
         T + 90,
         0,
@@ -754,8 +854,10 @@ fn a_fill_is_kept_whether_its_transaction_was_pushed_late_or_never() -> Result<(
     // Its time is that of the log that tells of the tracked account.
     assert_eq!((third.pushed, third.logged), (Some(T + 90), Some(T + 61)));
     assert_eq!((third.lead(), third.same), (None, Some(true)));
-    // A transaction with logs is the venue's, whichever came first.
-    assert_eq!(done.tally.settled, 2);
+    // A transaction with logs is the venue's, whichever came first. Two of one sender
+    // are not both put up: one is enough to confirm it.
+    assert_eq!((done.tally.pushed, done.tally.settled), (2, 2));
+    assert_eq!(confirm(&mut watch, T + 61 + SETTLE_MS), 1);
     assert!(watch.trusts(SENDER, &route));
     let late = kept(&c)?.into_iter().find(|s| s.tx == hash(1)).unwrap();
     assert_eq!((late.pushed, late.logged), (Some(T + 120), Some(T)));
@@ -775,21 +877,21 @@ fn a_fill_is_kept_whether_its_transaction_was_pushed_late_or_never() -> Result<(
 #[test]
 fn settlements_between_other_accounts_are_only_counted() {
     let route = format!("{VENUE}:0x{SELECTOR}");
-    let mut watch = Watch::with(known_route(&route));
+    let mut watch = Watch::with(known_of(&route, &[SENDER, OTHER]));
     watch.hears(0, T - 1_000);
-    watch.pushed(&heard(&heard_from(1, SENDER)).unwrap(), vec![], T, 0);
-    watch.pushed(&heard(&heard_from(2, OTHER)).unwrap(), vec![], T, 0);
+    watch.pushed(&told(&heard_from(1, SENDER)), vec![], T, 0);
+    watch.pushed(&told(&heard_from(2, OTHER)), vec![], T, 0);
     // A log of a transaction that was never pushed is nothing to keep. Where a node
     // pushes it only after that, it is not one more that waits for its logs.
     watch.logged(&hash(3), None, T + 100, log(1, T + 100));
     assert_eq!(watch.waiting(), 2);
-    watch.pushed(&heard(&heard_from(3, OTHER)).unwrap(), vec![], T + 150, 0);
+    watch.pushed(&told(&heard_from(3, OTHER)), vec![], T + 150, 0);
     assert_eq!(watch.waiting(), 2);
     watch.logged(&hash(1), None, T + 200, log(2, T + 200));
     watch.logged(&hash(1), None, T + 201, log(3, T + 201));
     assert_eq!(watch.waiting(), 1);
     // A slower node pushes the first only now. It is done with, and not another.
-    watch.pushed(&heard(&heard_from(1, SENDER)).unwrap(), vec![], T + 300, 1);
+    watch.pushed(&told(&heard_from(1, SENDER)), vec![], T + 300, 1);
     assert_eq!(watch.waiting(), 1);
     heard_until(&mut watch, T + LOST_MS);
     let done = watch.sweep(T + LOST_MS);
@@ -803,37 +905,37 @@ fn settlements_between_other_accounts_are_only_counted() {
             ..Tally::default()
         }
     );
+    // That SENDER settled once more is kept, with the number that its transaction had.
     let known = done.known.unwrap();
-    assert_eq!(known.senders.keys().collect::<Vec<_>>(), [SENDER]);
     assert_eq!(
         known.senders[SENDER],
         Met {
-            times: 1,
-            last: T + 200
+            times: 2,
+            last: T + 200,
+            with: [route.clone()].into(),
+            nonce: Some(1),
         }
     );
-    // It is not remembered for ever: only for as long as a node may lag.
-    watch.pushed(
-        &heard(&heard_from(1, SENDER)).unwrap(),
-        vec![],
-        T + RECENT_MS,
-        1,
+    assert_eq!(
+        (known.senders[OTHER].times, known.senders[OTHER].nonce),
+        (1, None)
     );
-    assert_eq!(watch.waiting(), 0);
+    // That it was done with is not remembered for ever: only for as long as a node may
+    // lag. After that its number says so, for as long as its sender is remembered.
+    let again = |watch: &mut Watch, at: i64| {
+        watch.pushed(&told(&heard_from(1, SENDER)), vec![], at, 1);
+        assert_eq!(watch.waiting(), 0);
+        watch.sweep(at).tally.stale
+    };
+    assert_eq!(again(&mut watch, T + RECENT_MS), 0);
     watch.sweep(T + 200 + RECENT_MS);
-    watch.pushed(
-        &heard(&heard_from(1, SENDER)).unwrap(),
-        vec![],
-        T + 201 + RECENT_MS,
-        1,
-    );
-    assert_eq!(watch.waiting(), 1);
+    assert_eq!(again(&mut watch, T + 201 + RECENT_MS), 1);
 
     // More than can wait are let go by, and said so.
-    let mut watch = Watch::with(known_route(&route));
+    let mut watch = Watch::with(known_of(&route, &[SENDER]));
     let input = alice_buys();
     for n in 0..OPEN as u64 + 3 {
-        watch.pushed(&heard(&pushed(n, SENDER, &input)).unwrap(), vec![], T, 0);
+        watch.pushed(&told(&pushed(n, SENDER, &input)), vec![], T, 0);
     }
     // A fill of a tracked account is let go by as well, and one of a transaction that
     // waits already is not.
@@ -843,38 +945,36 @@ fn settlements_between_other_accounts_are_only_counted() {
     let done = watch.sweep(T + 1);
     assert_eq!((done.tally.pushed, done.tally.dropped), (OPEN as u64, 4));
 }
-fn known_route(route: &str) -> Known {
-    Known {
-        routes: [(route.to_owned(), Met { times: 1, last: T })].into(),
-        senders: BTreeMap::new(),
-    }
-}
 
 #[test]
 fn only_so_many_senders_are_remembered_and_the_stalest_go() {
     let mut all = BTreeMap::new();
     for n in 0..SENDERS as i64 {
-        Known::met(&mut all, &format!("0x{n:040x}"), T + n, SENDERS);
+        Known::met(&mut all, &format!("0x{n:040x}"), "a", T + n, SENDERS);
     }
     assert_eq!(all.len(), SENDERS);
     // One more: the one that settled longest ago goes.
-    Known::met(&mut all, COPYCAT, T + SENDERS as i64, SENDERS);
+    Known::met(&mut all, COPYCAT, "a", T + SENDERS as i64, SENDERS);
     assert_eq!(all.len(), SENDERS);
     assert!(all.contains_key(COPYCAT) && !all.contains_key(&format!("0x{:040x}", 0)));
     assert!(all.contains_key(&format!("0x{:040x}", 1)));
     // A week later all of those are stale, and go at once when there is no room.
     let later = T + SENDERS as i64 + KNOWN_MS + 1;
-    Known::met(&mut all, SENDER, later, SENDERS);
+    assert!(Known::met(&mut all, SENDER, "a", later, SENDERS));
     assert_eq!(all.keys().collect::<Vec<_>>(), [SENDER]);
     assert_eq!(
         all[SENDER],
         Met {
             times: 1,
-            last: later
+            last: later,
+            with: ["a".to_owned()].into(),
+            nonce: None,
         }
     );
-    Known::met(&mut all, SENDER, later + 1, SENDERS);
-    assert_eq!(all[SENDER].times, 2);
+    // Seen again with what it was seen with, it is nothing new. With something else it is.
+    assert!(!Known::met(&mut all, SENDER, "a", later + 1, SENDERS));
+    assert!(Known::met(&mut all, SENDER, "b", later + 2, SENDERS));
+    assert_eq!((all[SENDER].times, all[SENDER].with.len()), (3, 2));
 }
 
 /// A finished buy of `wallet`, pushed `lead` before its log. Negative: after it.
@@ -894,9 +994,11 @@ fn seen(
         ..alice("50", "26", asks)
     };
     let call = pushed(tx, SENDER, &alice_buys());
-    watch.pushed(&heard(&call).unwrap(), vec![placed(then)], at - lead, 0);
+    watch.pushed(&told(&call), vec![placed(then)], at - lead, 0);
     watch.logged(&hash(tx), Some(placed(later)), at, log(1, at));
-    write(c, watch, at + LATE_MS).map(|_| ())
+    write(c, watch, at + LATE_MS)?;
+    confirm(watch, at + LATE_MS);
+    Ok(())
 }
 
 #[test]
@@ -942,16 +1044,16 @@ fn the_page_counts_a_day_of_what_was_seen() -> Result<()> {
     watch.logged(&hash(7), Some(sale), T + 6, log(1, T + 6));
     let call = |tx: u64| pushed(tx, SENDER, &alice_buys());
     let buy = || vec![alice("50", "26", deep)];
-    watch.pushed(&heard(&call(8)).unwrap(), buy(), T + 7, 0);
+    watch.pushed(&told(&call(8)), buy(), T + 7, 0);
     // One whose log came from a node that ran five seconds behind, and one that the
     // watch had no log of and that the bot found later, reading the blocks.
-    watch.pushed(&heard(&call(9)).unwrap(), buy(), T + 8, 0);
+    watch.pushed(&told(&call(9)), buy(), T + 8, 0);
     let stale = Origin {
         stamp: Some(T),
         ..log(1, T + 5_008)
     };
     watch.logged(&hash(9), Some(alice("50", "26", deep)), T + 5_008, stale);
-    watch.pushed(&heard(&call(10)).unwrap(), buy(), T + 20_000, 0);
+    watch.pushed(&told(&call(10)), buy(), T + 20_000, 0);
     // The node's logs reach far enough to say that the eighth never settled, and not
     // far enough for the tenth.
     heard_until(&mut watch, T + 63_000);
@@ -1026,11 +1128,11 @@ fn the_page_counts_a_day_of_what_was_seen() -> Result<()> {
 #[test]
 fn a_push_that_came_after_its_blocks_own_time_is_said_so() -> Result<()> {
     let c = db::memory()?;
-    let mut watch = Watch::default();
+    let mut watch = Watch::with(known_of(&format!("{VENUE}:0x{SELECTOR}"), &[SENDER]));
     // The block was made 150 ms before the node pushed the transaction, and the bot's
     // feed had the fill 300 ms after the push.
     let call = heard_from(1, SENDER);
-    watch.pushed(&heard(&call).unwrap(), vec![alice("50", "26", &[])], T, 0);
+    watch.pushed(&told(&call), vec![alice("50", "26", &[])], T, 0);
     fed(&c, 1, 2, T + 300, T - 150)?;
     write(&c, &mut watch, T + LOST_MS)?;
     let text = page(&c, false, &BTreeSet::new(), "", T + LOST_MS)?;
@@ -1218,12 +1320,13 @@ fn a_push_is_one_to_act_on_only_from_where_settlements_were_seen_to_come() -> Re
     let route = format!("{VENUE}:0x{SELECTOR}");
     let buy = || vec![alice("50", "26", &[("0.52", "40")])];
     let push = |watch: &mut Watch, tx: &Value, at: i64, node: usize| {
-        watch.pushed(&heard(tx).unwrap(), buy(), at, node)
+        watch.pushed(&told(tx), buy(), at, node)
     };
     // Nobody is known at first: the call is watched, and no more.
     assert!(!push(&mut watch, &heard_from(1, SENDER), T, 0));
     watch.logged(&hash(1), Some(buy().remove(0)), T + 300, log(1, T + 300));
     write(&c, &mut watch, T + 300 + SETTLE_MS)?;
+    confirm(&mut watch, T + 300 + SETTLE_MS);
     assert!(watch.trusts(SENDER, &route));
 
     // The next call of that sender is one to act on. Once: another node repeats it.
@@ -1256,9 +1359,503 @@ fn a_push_is_one_to_act_on_only_from_where_settlements_were_seen_to_come() -> Re
     // A call that names no tracked account is as much the venue's. Whether anything in
     // a call is to be bought is for whoever asks to find out.
     let none = |watch: &mut Watch, tx: u64, at: i64| {
-        watch.pushed(&heard(&heard_from(tx, SENDER)).unwrap(), vec![], at, 0)
+        watch.pushed(&told(&heard_from(tx, SENDER)), vec![], at, 0)
     };
     assert!(none(&mut watch, 6, T + 30_000));
+    Ok(())
+}
+
+/// The same as [`told`], but the sender that the node names has not signed it.
+fn unsigned(tx: &Value) -> Heard<'_> {
+    let mut heard = told(tx);
+    heard.proven = false;
+    heard
+}
+/// A node can name whom it likes as the sender, and push what it likes under the hash of a
+/// true transaction. A copy that its sender has not signed is as if it had not come. The
+/// true one is still the first when another node pushes it, and it is its own sender that
+/// counts when the logs come.
+#[test]
+fn a_copy_that_its_sender_has_not_signed_is_as_if_it_had_not_come() -> Result<()> {
+    let route = format!("{VENUE}:0x{SELECTOR}");
+    let buy = || vec![alice("50", "26", &[])];
+    let mut watch = Watch::with(known_of(&route, &[SENDER]));
+    let tx = heard_from(9, SENDER);
+    for at in [T, T + 1] {
+        assert!(!watch.pushed(&unsigned(&tx), buy(), at, 0));
+        assert!(!watch.has(&hash(9)) && watch.waiting() == 0);
+    }
+    assert!(watch.pushed(&told(&tx), buy(), T + 2, 1));
+    // The true one is here now: another copy is a repetition, whatever it says.
+    assert!(!watch.pushed(&unsigned(&tx), buy(), T + 3, 0));
+    // A call that is none of the venue's, and names nobody, is not even counted.
+    let mut other = heard_from(10, SENDER);
+    other["to"] = json!(OTHER);
+    assert!(!watch.pushed(&unsigned(&other), vec![], T + 4, 0));
+    let counts = Tally {
+        pushed: 1,
+        forged: 2,
+        ..Tally::default()
+    };
+    assert_eq!(watch.sweep(T + 5).tally, counts);
+
+    // An attacker puts its own address in the place of the sender of a true settlement, and
+    // its copy comes first. Whether the logs come after it or came before it: nobody is
+    // put up for having sent it, and it is written up as never pushed.
+    for (tx, logs_first) in [(20, false), (21, true)] {
+        let copy = heard_from(tx, COPYCAT);
+        let at = T + 1_000 * tx as i64;
+        let log = |watch: &mut Watch| {
+            watch.logged(&hash(tx), buy().pop(), at + 400, log(1, at + 400));
+        };
+        if logs_first {
+            log(&mut watch);
+        }
+        assert!(!watch.pushed(&unsigned(&copy), buy(), at + 500, 0));
+        if !logs_first {
+            log(&mut watch);
+        }
+        let done = watch.sweep(at + 400 + LATE_MS);
+        assert!(done.drafts.iter().any(|d| d.tx == hash(tx)));
+        let its = done.drafts.iter().filter(|d| d.tx == hash(tx));
+        assert!(its.clone().count() == 1 && its.clone().all(|d| d.call.is_none()));
+        assert_eq!((done.tally.forged, done.tally.settled), (1, 0));
+        assert_eq!(confirm(&mut watch, at + 400 + LATE_MS), 0);
+        assert!(!watch.trusts(COPYCAT, &route));
+        // So its own transactions, which it can sign, are a stranger's still.
+        assert!(!watch.pushed(&told(&heard_from(tx + 10, COPYCAT)), buy(), at + 600, 0));
+    }
+    Ok(())
+}
+
+/// The chain takes the numbers of a sender's transactions once each, and in order. What is
+/// pushed with one that has settled, or with one before it, is an old transaction that
+/// somebody kept: no block will ever hold it. The numbers are written up with the senders,
+/// so that a start does not forget them.
+#[test]
+fn a_number_that_its_sender_has_used_is_not_taken_up_again() -> Result<()> {
+    let c = db::memory()?;
+    let cfg = Config::load("config.json")?;
+    let route = format!("{VENUE}:0x{SELECTOR}");
+    let mut watch = Watch::with(known_of(&route, &[SENDER, OTHER]));
+    let buy = || vec![alice("50", "26", &[])];
+    let push = |watch: &mut Watch, tx: u64, from: &str, nonce: u64, at: i64| {
+        let mut tx = heard_from(tx, from);
+        tx["nonce"] = json!(format!("0x{nonce:x}"));
+        watch.pushed(&told(&tx), buy(), at, 0)
+    };
+    // None of its numbers is known, so any will do. What was only pushed has used none up.
+    assert!(push(&mut watch, 1, SENDER, 7, T));
+    assert!(push(&mut watch, 2, SENDER, 6, T + 1));
+    watch.logged(&hash(1), buy().pop(), T + 400, log(1, T + 400));
+    for (tx, used) in [(3, 7), (4, 6), (5, 0)] {
+        assert!(!push(&mut watch, tx, SENDER, used, T + 500), "{used}");
+        assert!(!watch.has(&hash(tx)), "{used}");
+    }
+    assert!(push(&mut watch, 6, SENDER, 8, T + 500));
+    // Every sender has its own count.
+    assert!(push(&mut watch, 7, OTHER, 3, T + 500));
+    // The logs of two blocks can come in either order. That does not set the count back.
+    watch.logged(&hash(2), buy().pop(), T + 510, log(2, T + 510));
+    assert!(!push(&mut watch, 8, SENDER, 7, T + 520));
+    let counts = Tally {
+        pushed: 4,
+        settled: 2,
+        stale: 4,
+        ..Tally::default()
+    };
+    let done = watch.sweep(T + 600);
+    assert_eq!(done.tally, counts);
+    store(&c, &cfg, &done, T + 600)?;
+
+    // After a start as well.
+    let known = Known::load(&c)?;
+    assert_eq!(known.senders[SENDER].nonce, Some(7));
+    assert_eq!(known.senders[OTHER].nonce, None);
+    let mut watch = Watch::with(known);
+    assert!(!push(&mut watch, 1, SENDER, 7, T + 9_000));
+    assert!(!push(&mut watch, 2, SENDER, 6, T + 9_000));
+    assert!(push(&mut watch, 6, SENDER, 8, T + 9_000));
+    // A settlement whose logs were here first has used its number itself. Its push that
+    // comes late is its push, and no old one.
+    watch.logged(&hash(9), buy().pop(), T + 9_100, log(1, T + 9_100));
+    assert!(!push(&mut watch, 9, SENDER, 7, T + 9_200));
+    let done = watch.sweep(T + 9_300);
+    assert_eq!((done.tally.stale, done.tally.settled), (2, 1));
+    Ok(())
+}
+
+/// A sender counts along the routes that it was seen to settle along, and a route for the
+/// exchanges whose fills it was seen to bring. Each other pair is a stranger's until it is
+/// borne out itself: an address that may send to one contract may be nobody's at the next.
+#[test]
+fn a_sender_counts_for_the_routes_and_a_route_for_the_exchanges_it_was_seen_with() -> Result<()> {
+    let c = db::memory()?;
+    let here = format!("{VENUE}:0x{SELECTOR}");
+    let there = format!("{COPYCAT}:0x{SELECTOR}");
+    let mut known = known_of(&here, &[SENDER]);
+    let mut met = known.routes[&here].clone();
+    met.with = [ELSEWHERE.to_owned()].into();
+    known.routes.insert(there.clone(), met);
+    let mut watch = Watch::with(known);
+    let buy = || vec![alice("50", "26", &[])];
+    let of = |exchange: &'static str, at: i64| Origin {
+        exchange,
+        ..log(1, at)
+    };
+    assert!(watch.trusts(SENDER, &here) && !watch.trusts(SENDER, &there));
+    assert!(watch.settles(&there, ELSEWHERE) && !watch.settles(&there, EXCHANGE));
+
+    // Its first transaction to the other contract is not one to act on.
+    let to_there = |tx: u64| {
+        let mut tx = heard_from(tx, SENDER);
+        tx["to"] = json!(COPYCAT);
+        tx
+    };
+    assert!(!watch.pushed(&told(&to_there(1)), buy(), T, 0));
+    watch.logged(&hash(1), buy().pop(), T + 300, of(ELSEWHERE, T + 300));
+    assert!(!watch.trusts(SENDER, &there), "nobody has confirmed it");
+    assert!(!watch.pushed(&told(&to_there(2)), buy(), T + 400, 0));
+    assert_eq!(confirm(&mut watch, T + 300 + SETTLE_MS), 1);
+    assert!(watch.trusts(SENDER, &there) && watch.trusts(SENDER, &here));
+    assert!(watch.pushed(&told(&to_there(3)), buy(), T + 2_400, 0));
+
+    // A settlement along a route that is known, by a sender that is known there, brings
+    // fills of an exchange that it never brought before. That is to be confirmed as well.
+    assert!(watch.pushed(&told(&heard_from(4, SENDER)), buy(), T + 3_000, 0));
+    watch.logged(&hash(4), buy().pop(), T + 3_300, of(ELSEWHERE, T + 3_300));
+    assert!(!watch.settles(&here, ELSEWHERE));
+    let claim = watch.claim(T + 3_300 + SETTLE_MS).unwrap();
+    assert!(!watch.settles(&here, ELSEWHERE));
+    watch.confirmed(&claim);
+    assert!(watch.settles(&here, ELSEWHERE) && watch.settles(&here, EXCHANGE));
+    // All of it is kept.
+    write(&c, &mut watch, T + 3_300 + SETTLE_MS)?;
+    let known = Known::load(&c)?;
+    let with = |met: &Met| met.with.iter().cloned().collect::<Vec<_>>();
+    let mut both = [EXCHANGE.to_lowercase(), ELSEWHERE.to_lowercase()];
+    both.sort();
+    assert_eq!(with(&known.routes[&here]), both);
+    let mut routes = [here, there];
+    routes.sort();
+    assert_eq!(with(&known.senders[SENDER]), routes);
+    Ok(())
+}
+
+/// What the version before this one kept names senders on a node's word, and for whatever
+/// contract. They are learned anew. The routes stay, so that the calls along them are
+/// looked at from the first one on. What is kept now is read by that version as well.
+#[test]
+fn senders_that_an_older_version_kept_are_learned_anew() -> Result<()> {
+    let c = db::memory()?;
+    let route = format!("{VENUE}:0x{SELECTOR}");
+    let old = json!({
+        "routes": {&route: {"times": 900, "last": T}},
+        "senders": {SENDER: {"times": 450, "last": T}, COPYCAT: {"times": 1, "last": T}},
+    });
+    db::put(&c, KNOWN, &old)?;
+    let known = Known::load(&c)?;
+    assert_eq!((known.routes[&route].times, known.senders.len()), (900, 0));
+    let mut watch = Watch::with(known);
+    assert!(watch.knows(&route) && !watch.trusts(SENDER, &route));
+    assert!(!watch.settles(&route, EXCHANGE));
+    let buy = || vec![alice("50", "26", &[])];
+    assert!(!watch.pushed(&told(&heard_from(1, SENDER)), buy(), T, 0));
+    watch.logged(&hash(1), buy().pop(), T + 300, log(1, T + 300));
+    assert_eq!(confirm(&mut watch, T + 300 + SETTLE_MS), 1);
+    assert!(watch.trusts(SENDER, &route) && watch.settles(&route, EXCHANGE));
+    assert!(!watch.trusts(COPYCAT, &route));
+    write(&c, &mut watch, T + 300 + SETTLE_MS)?;
+    // What the older version asks of each is there still.
+    #[derive(Deserialize)]
+    struct Before {
+        times: u64,
+        last: i64,
+    }
+    let kept = db::get::<BTreeMap<String, BTreeMap<String, Before>>>(&c, KNOWN)?.unwrap();
+    let (route, sender) = (&kept["routes"][&route], &kept["senders"][SENDER]);
+    assert_eq!((route.times, route.last), (901, T + 300));
+    assert_eq!((sender.times, sender.last), (1, T + 300));
+    // Nothing kept yet, and nothing in it.
+    let c = db::memory()?;
+    assert_eq!(Known::load(&c)?, Known::default());
+    db::put(&c, KNOWN, &json!({}))?;
+    assert_eq!(Known::load(&c)?, Known::default());
+    Ok(())
+}
+
+/// The nodes of the watch tell of a settlement, and another node is asked for its receipt.
+/// It holds only if that says the same of all of it: whose, to whom, that it went through,
+/// at one of the venue's exchanges, and every fill to the last unit. A node that makes up a
+/// transaction of its own can make up the logs to it, and not what other nodes have.
+#[test]
+fn a_settlement_holds_only_if_another_nodes_receipt_says_all_of_it() {
+    let route = format!("{VENUE}:0x{SELECTOR}");
+    let input = alice_buys();
+    // What is put up for the call `input` of SENDER, whose first log is of `exchange`.
+    let claim = |input: &str, exchange: &'static str| {
+        let mut watch = Watch::with(known_route(&route));
+        let tx = pushed(1, SENDER, input);
+        assert!(!watch.pushed(&told(&tx), vec![], T, 0));
+        let from = Origin {
+            exchange,
+            ..log(1, T + 300)
+        };
+        watch.logged(&hash(1), None, T + 300, from);
+        assert!(watch.claim(T + 300 + SETTLE_MS - 1).is_none());
+        watch.claim(T + 300 + SETTLE_MS).expect("nothing is put up")
+    };
+    let whole = receipt(&hash(1), SENDER, EXCHANGE, &input);
+    let its = claim(&input, EXCHANGE);
+    assert!(its.holds(&whole));
+    let but = |change: &dyn Fn(&mut Value)| {
+        let mut receipt = whole.clone();
+        change(&mut receipt);
+        its.holds(&receipt)
+    };
+    let logs = |r: &mut Value| r["logs"].as_array_mut().unwrap().clone();
+    // In whatever order its logs are, and whatever else it logged, in whatever case.
+    assert!(but(&|r| r["logs"].as_array_mut().unwrap().reverse()));
+    assert!(but(&|r| drop(r["logs"].as_array_mut().unwrap().remove(0))));
+    assert!(but(&|r| r["from"] = json!(SENDER.to_uppercase())));
+    // Another transaction, another sender or another contract, and one that was undone.
+    assert!(!but(&|r| r["transactionHash"] = json!(hash(2))));
+    assert!(!but(&|r| r["from"] = json!(COPYCAT)));
+    assert!(!but(&|r| r["to"] = json!(OTHER)));
+    assert!(!but(&|r| r["to"] = Value::Null));
+    for status in [json!("0x0"), json!(1), Value::Null] {
+        assert!(!but(&|r| r["status"] = status.clone()), "{status}");
+    }
+    // No receipt, one without logs, with a fill too few and with one too many.
+    assert!(!its.holds(&Value::Null));
+    assert!(!but(&|r| r["logs"] = Value::Null));
+    assert!(!but(&|r| r["logs"] = json!([])));
+    for n in 1..=3 {
+        assert!(!but(&|r| drop(r["logs"].as_array_mut().unwrap().remove(n))));
+        assert!(!but(&|r| {
+            let again = logs(r)[n].clone();
+            r["logs"].as_array_mut().unwrap().push(again);
+        }));
+        // Its exchange is another than the watch was told, and so for one of its fills.
+        assert!(!but(&|r| r["logs"][n]["address"] = json!(ELSEWHERE)));
+        // Somebody else's, and each amount a unit more.
+        assert!(!but(
+            &|r| r["logs"][n]["topics"][2] = json!(topic_address(COPYCAT))
+        ));
+        for word in [2, 3] {
+            assert!(!but(&|r| {
+                let data = r["logs"][n]["data"].as_str().unwrap();
+                let at = 2 + word * 64;
+                let more = u128::from_str_radix(&data[at..at + 64], 16).unwrap() + 1;
+                let data = format!("{}{more:064x}{}", &data[..at], &data[at + 64..]);
+                r["logs"][n]["data"] = json!(data);
+            }));
+        }
+        // The other way round, with the same shares and the same cash, and nothing but the
+        // token another.
+        let words = |r: &Value| -> Vec<String> {
+            let data = r["logs"][n]["data"].as_str().unwrap();
+            let word = |at: usize| data[2 + at * 64..][..64].to_owned();
+            (0..5).map(word).collect()
+        };
+        let with = |r: &mut Value, words: &[String]| {
+            r["logs"][n]["data"] = json!(format!("0x{}", words.concat()));
+        };
+        assert!(but(&|r| with(r, &words(r))));
+        assert!(!but(&|r| {
+            let mut w = words(r);
+            w.swap(0, 1);
+            w.swap(2, 3);
+            with(r, &w);
+        }));
+        assert!(!but(&|r| {
+            let mut w = words(r);
+            let token = w[..2].iter_mut().find(|w| w.contains(|c| c != '0'));
+            *token.unwrap() = format!("{:064x}", 9);
+            with(r, &w);
+        }));
+    }
+    assert!(!its.holds(&receipt(&hash(1), SENDER, ELSEWHERE, &input)));
+    // The call that was pushed said something else than what settled: ALICE gets 49 shares.
+    let other = claim(&with_word(&input, 3, &format!("{:x}", a("49").0)), EXCHANGE);
+    assert!(!other.holds(&whole));
+    // A contract that is none of the venue's exchanges bears out nothing, whoever logs it.
+    let foreign = claim(&input, COPYCAT);
+    assert!(!foreign.holds(&receipt(&hash(1), SENDER, COPYCAT, &input)));
+    assert!(claim(&input, ELSEWHERE).holds(&receipt(&hash(1), SENDER, ELSEWHERE, &input)));
+}
+
+/// Anyone can send the nodes any number of transactions that look like the venue's. They
+/// have a small room of their own, in which the newest push out the oldest. So they take
+/// no room from the venue's, leave nothing to write up, and never come to count.
+#[test]
+fn a_flood_of_strangers_takes_no_room_from_the_venue() {
+    let route = format!("{VENUE}:0x{SELECTOR}");
+    let mut watch = Watch::with(known_of(&route, &[SENDER]));
+    watch.hears(0, T - 1_000);
+    let buy = || vec![alice("50", "26", &[])];
+    let input = alice_buys();
+    let flood = |watch: &mut Watch, first: u64, at: i64| {
+        for n in first..first + 3_000 {
+            let from = format!("0x{:040x}", 0xbad_0000 + n);
+            let tx = pushed(n, &from, &input);
+            assert!(!watch.pushed(&told(&tx), buy(), at, 0));
+        }
+    };
+    assert!(watch.pushed(&told(&heard_from(1, SENDER)), buy(), T, 0));
+    flood(&mut watch, 10_000, T + 1);
+    assert_eq!(watch.waiting(), 1 + STRANGERS);
+    // The newest of them are the ones that wait.
+    assert!(!watch.has(&hash(10_000)) && watch.has(&hash(12_999)));
+    // The venue's next one is taken up, and the first of a new address of the venue's is
+    // put where the strangers are. It has its log before so many others have come.
+    assert!(watch.pushed(&told(&heard_from(2, SENDER)), buy(), T + 40, 0));
+    assert!(!watch.pushed(&told(&heard_from(3, OTHER)), buy(), T + 41, 0));
+    assert_eq!(watch.waiting(), 2 + STRANGERS);
+    watch.logged(&hash(3), buy().pop(), T + 400, log(1, T + 400));
+    // With that it is none of them any more.
+    flood(&mut watch, 20_000, T + 401);
+    assert_eq!(watch.waiting(), 3 + STRANGERS);
+    assert_eq!(confirm(&mut watch, T + 400 + SETTLE_MS), 1);
+    assert!(watch.trusts(OTHER, &route));
+    watch.logged(&hash(1), buy().pop(), T + 402, log(2, T + 402));
+    watch.logged(&hash(2), buy().pop(), T + 403, log(3, T + 403));
+    let done = watch.sweep(T + 403 + SETTLE_MS);
+    let mut kept = done.drafts.iter().map(|d| &d.tx).collect::<Vec<_>>();
+    kept.sort();
+    assert_eq!(kept, [&hash(1), &hash(2), &hash(3)]);
+    let gone = 6_000 - STRANGERS as u64;
+    let counts = Tally {
+        pushed: 3,
+        settled: 3,
+        strange: gone,
+        ..Tally::default()
+    };
+    assert_eq!(done.tally, counts);
+    // No log ever comes for the rest. Nobody claimed that these were the venue's, so they
+    // are not among its settlements that failed, and nothing is written up of them.
+    heard_until(&mut watch, T + 401 + LOST_MS);
+    let done = watch.sweep(T + 401 + LOST_MS);
+    assert!(done.drafts.is_empty() && watch.waiting() == 0);
+    let counts = Tally {
+        strange: STRANGERS as u64,
+        ..Tally::default()
+    };
+    assert_eq!(done.tally, counts);
+}
+
+/// The ledger has one writer, and orders and sales wait for it as well. So what a minute of
+/// pushes leaves is written up in parts, with room for them in between.
+#[test]
+fn what_is_found_finished_is_written_up_in_parts() -> Result<()> {
+    let c = db::memory()?;
+    let cfg = Config::load("config.json")?;
+    let route = format!("{VENUE}:0x{SELECTOR}");
+    let mut watch = Watch::with(known_of(&route, &[SENDER]));
+    let many = 2 * AT_ONCE as u64 + 7;
+    for n in 1..=many {
+        let tx = heard_from(n, SENDER);
+        assert!(watch.pushed(&told(&tx), vec![alice("50", "26", &[])], T, 0));
+    }
+    let mut done = watch.sweep(T + LOST_MS);
+    done.known = Some(Known::default());
+    done.buys.note(None);
+    assert_eq!(done.drafts.len() as u64, many);
+    let parts = done.clone().parts();
+    let sizes = parts.iter().map(|part| part.drafts.len());
+    assert_eq!(sizes.collect::<Vec<_>>(), [AT_ONCE, AT_ONCE, 7]);
+    // Every record once, in order, and the counts once.
+    let order = |parts: &[Done]| {
+        let drafts = parts.iter().flat_map(|part| &part.drafts);
+        drafts.map(|d| d.tx.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(order(&parts), order(std::slice::from_ref(&done)));
+    for part in &parts[..2] {
+        assert!(part.known.is_none() && part.buys.is_empty());
+        assert_eq!(part.tally, Tally::default());
+    }
+    assert_eq!((parts[2].tally, &parts[2].buys), (done.tally, &done.buys));
+    assert_eq!(parts[2].known, done.known);
+    for part in &parts {
+        store(&c, &cfg, part, T + LOST_MS)?;
+    }
+    assert_eq!(kept(&c)?.len() as u64, many);
+    assert_eq!(super::buys(&c, beijing_day(T))?.made, 1);
+    // What fits in one goes in one, and so does nothing.
+    done.drafts.truncate(AT_ONCE);
+    assert_eq!(done.parts().len(), 1);
+    assert_eq!(Done::default().parts().len(), 1);
+    Ok(())
+}
+
+/// Every order says when it runs out, and the exchange takes none after that. A settlement
+/// is over with the first of its orders.
+#[test]
+fn a_settlement_ends_with_the_first_of_its_orders() {
+    let input = alice_buys();
+    let ends = |input: &str| super::ends(&legs(input).unwrap());
+    // None of them has an end.
+    assert_eq!(ends(&input), i64::MAX);
+    // The taker's order starts at word 5, and the two that it takes behind it, after the
+    // number of them and where each starts.
+    let each = order_words(&buys(ALICE, 7, "1", "2")).len();
+    let starts = [5, 5 + each + 3, 5 + 2 * each + 3];
+    let at = |n: usize, input: &str, seconds: u64| {
+        with_word(input, starts[n] + 7, &format!("{seconds:x}"))
+    };
+    for n in 0..3 {
+        assert_eq!(ends(&at(n, &input, 1_797_431_590)), 1_797_431_590_000);
+    }
+    let all = at(0, &at(1, &at(2, &input, 50), 40), 60);
+    assert_eq!(ends(&all), 40_000);
+    // One that never runs out has no say, and a time beyond all counting is as good as none.
+    assert_eq!(ends(&at(1, &all, 0)), 50_000);
+    let never = with_word(&input, starts[1] + 7, &"f".repeat(64));
+    assert_eq!(ends(&never), i64::MAX);
+    assert_eq!(ends(&at(2, &never, 70)), 70_000);
+}
+
+/// Which node pushes first says which are worth having. Only what this run has seen counts:
+/// in an earlier one the numbers can have stood for other nodes.
+#[test]
+fn the_page_says_which_node_pushed_first() -> Result<()> {
+    let c = db::memory()?;
+    let route = format!("{VENUE}:0x{SELECTOR}");
+    let mut watch = Watch::with(known_of(&route, &[SENDER]));
+    let firsts = [(1, 0), (2, 1), (3, 1), (4, 1), (5, 0)];
+    for (tx, node) in firsts {
+        // The first of them is from before the run began.
+        let at = T + 1_000 * tx as i64;
+        let tx = heard_from(tx, SENDER);
+        let buy = || vec![alice("50", "26", &[])];
+        assert!(watch.pushed(&told(&tx), buy(), at, node));
+        // The other node is later by a little.
+        assert!(!watch.pushed(&told(&tx), buy(), at + 3, 1 - node));
+        watch.logged(&told(&tx).tx, buy().pop(), at + 400, log(1, at + 400));
+    }
+    let t = T + 5_400 + SETTLE_MS;
+    write(&c, &mut watch, t)?;
+    let line = |host: &str| Line {
+        host: host.into(),
+        state: "在推送".into(),
+        pushes: 1,
+    };
+    let mut state = State {
+        since: T + 2_000,
+        at: t,
+        lines: vec![line("one.example"), line("two.example")],
+    };
+    db::put(&c, STATE, &state)?;
+    let said = "跟单对象的成交，先推到的节点：one.example 1 笔（25%），two.example 3 笔（75%）\n";
+    let text = page(&c, true, &BTreeSet::new(), "", t)?;
+    assert!(text.contains(said), "{text}");
+    // With one node there is nothing to compare, and without a push nothing to count.
+    state.lines.truncate(1);
+    db::put(&c, STATE, &state)?;
+    assert!(!page(&c, true, &BTreeSet::new(), "", t)?.contains("先推到的节点"));
+    (state.since, state.lines) = (t, vec![line("one.example"), line("two.example")]);
+    db::put(&c, STATE, &state)?;
+    assert!(!page(&c, true, &BTreeSet::new(), "", t)?.contains("先推到的节点"));
     Ok(())
 }
 
@@ -1555,6 +2152,21 @@ fn who_sent_a_transaction_is_worked_out_from_its_signature_and_not_taken_on_word
     };
     assert_eq!(changed("yParity", json!(flipped)), None);
 
+    // Some nodes give the parity as `v` alone, or pad the numbers.
+    let mut by_v = tx.clone();
+    by_v["v"] = by_v["yParity"].take();
+    assert_eq!(signer(&by_v), Some(sender.clone()));
+    by_v["v"] = json!(flipped);
+    assert_eq!(signer(&by_v), None);
+    by_v["v"] = json!("0x1b");
+    assert_eq!(signer(&by_v), None, "the older kind's way to say it");
+    let mut padded = tx.clone();
+    for key in ["type", "chainId", "nonce", "gas", "value"] {
+        let digits = tx[key].as_str().unwrap()[2..].to_owned();
+        padded[key] = json!(format!("0x{digits:0>8}"));
+    }
+    assert_eq!(signer(&padded), Some(sender.clone()));
+
     // Only what is read is believed. Each of these is signed and named rightly for what
     // it says, but for a kind of transaction, a list of what it accesses or a chain that
     // is not looked at: were the check left out, it would be read as the venue's kind.
@@ -1566,4 +2178,47 @@ fn who_sent_a_transaction_is_worked_out_from_its_signature_and_not_taken_on_word
     assert_eq!(signer(&elsewhere), None);
     assert_eq!(signer(&json!({})), None);
     assert_eq!(signer(&json!("0x2")), None);
+}
+
+/// Whoever has seen a signature can work out its twin. To the arithmetic it is as good, and
+/// the transaction goes by another hash with it: one that nobody has heard of, for a
+/// settlement that has been on the chain for days. No block takes such a one (EIP-2), and
+/// nor does the bot.
+#[cfg(feature = "exchange")]
+#[test]
+fn the_twin_of_a_signature_is_none() {
+    use k256::ecdsa::{RecoveryId, Signature, SigningKey, VerifyingKey};
+    let key = SigningKey::from_slice(&[7u8; 32]).unwrap();
+    let (sender, input) = (account_of(&key), alice_buys());
+    // The order of the curve: the two second halves of a signature add up to it.
+    let order = "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141";
+    let order = U256::from_str_radix(order, 16).unwrap();
+    for nonce in 0..8 {
+        let tx = signed(&key, 56, nonce, &input, &sender);
+        assert_eq!(signer(&tx), Some(sender.clone()), "nonce {nonce}");
+        let s = U256::from_str_radix(&tx["s"].as_str().unwrap()[2..], 16).unwrap();
+        let mut twin = tx.clone();
+        twin["s"] = json!(format!("{:#x}", order - s));
+        let other = match tx["yParity"].as_str().unwrap() {
+            "0x0" => "0x1",
+            _ => "0x0",
+        };
+        (twin["yParity"], twin["v"]) = (json!(other), json!(other));
+        twin["hash"] = json!(named(&twin));
+        assert_ne!(twin["hash"], tx["hash"]);
+        assert_eq!(signer(&twin), None, "nonce {nonce}");
+        // It is its twin: the same account comes out of it, as far as the curve goes.
+        let bytes = |tx: &Value| {
+            let half = |key: &str| format!("{:0>64}", &tx[key].as_str().unwrap()[2..]);
+            hex::decode(half("r") + &half("s")).unwrap()
+        };
+        let any = [9u8; 32];
+        let by = |tx: &Value| {
+            let signature = Signature::from_slice(&bytes(tx)).unwrap();
+            let odd = u8::from(tx["yParity"] == "0x1");
+            let id = RecoveryId::from_byte(odd).unwrap();
+            VerifyingKey::recover_from_prehash(&any, &signature, id).unwrap()
+        };
+        assert_eq!(by(&twin), by(&tx), "nonce {nonce}");
+    }
 }

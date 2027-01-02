@@ -155,7 +155,8 @@ struct Order {
     /// same ones. The service does not have the hashes.
     told: Total,
     pieces: BTreeSet<String>,
-    /// When the last new piece came, and whether a line read that one from past blocks.
+    /// When the last new piece came, and whether a break had held it up until then: see
+    /// `Journal::steady`. A line marks what it read from past blocks.
     came: i64,
     reread: bool,
     /// When its block was made, as the lines know it.
@@ -266,6 +267,13 @@ impl Journal {
     fn reaches(&self, at: Option<Instant>, past: Duration) -> bool {
         at.is_some_and(|at| self.covered.is_none_or(|(since, _)| at + past >= since))
     }
+    /// Since when it is followed without a break: since the program watches it, or a line is
+    /// back. When something from before that came says how long the break was, and not how
+    /// fast a trade is seen.
+    fn steady(&self) -> i64 {
+        let back = self.covered.map(|(_, since)| since);
+        back.map_or(self.since, |back| back.max(self.since))
+    }
     /// Since when a line has told of it, once the service has been asked for what was before
     /// that, be it in vain.
     fn watched(&self, past: Duration) -> Option<i64> {
@@ -324,7 +332,7 @@ struct Item {
     market: Market,
     /// Why it is only taken in: it was made before anybody could have copied it.
     before: Option<&'static str>,
-    /// A line read it from past blocks after it had been away.
+    /// A break had held it up. When it came says nothing of how fast a trade is seen.
     reread: bool,
 }
 
@@ -589,6 +597,8 @@ impl Desk {
             return Ok(());
         };
         let covered = journal.covered;
+        // What a reading brings after others had failed waited for the service to be back.
+        let (broken, steady) = (journal.fault.is_some(), journal.steady());
         journal.reading = false;
         journal.fault = None;
         journal.whole = journal.whole.max(Some(reading.began));
@@ -613,7 +623,7 @@ impl Desk {
                 if total.qty > order.told.qty {
                     // The newest of it came with this reading, not with a line.
                     order.came = came;
-                    order.reread = false;
+                    order.reread = broken || order.made.unwrap_or(first.time) < steady;
                 }
                 order.read = total;
             }
@@ -874,7 +884,8 @@ type Shown = BTreeMap<&'static str, std::result::Result<(), String>>;
 
 /// Hands on what the lines tell while it keeps coming: `hear` takes each piece and says
 /// whether it was a trade that nobody knew. It ends once no such trade has followed for
-/// `quiet`, or `gather` after the first piece.
+/// `quiet`, or `gather` after the first piece. After a piece that was none there is nothing
+/// to wait for.
 ///
 /// Every line tells of the same fill. What a second line says once more is not a log that
 /// follows, and must not hold back what is already there.
@@ -884,7 +895,9 @@ async fn gathered(
     pace: Pace,
     mut hear: impl FnMut(News) -> bool,
 ) {
-    hear(first);
+    if !hear(first) {
+        return;
+    }
     let until = Instant::now() + pace.gather;
     let mut still = Instant::now() + pace.quiet;
     while let Ok(Some(more)) = timeout_at(until.min(still), news.recv()).await {
@@ -1185,7 +1198,7 @@ impl Network {
                 };
                 // Its block needs no check of its own: it counts as looked at when it came. A bet
                 // from before Predict opened the round waited for that, for up to a day. One
-                // that a line read again after a break came when the line was back.
+                // that a break had held up came when that was over.
                 if !history && !i.reread && f.time >= m.trade_open() {
                     timing.execute(rusqlite::params![&f.id, i.made, i.came, flushed])?;
                 }

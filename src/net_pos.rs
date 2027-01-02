@@ -46,10 +46,12 @@ pub const MAX_ORDER_TRACKERS: usize = 64;
 /// Maximum basis points for deviation alert threshold (100%).
 pub const MAX_DEVIATION_ALERT_BPS: u32 = 10_000;
 
+/// Why a buy was missed that came while an order of ours in its market had no result yet.
+pub const OWN_ORDER_OPEN: &str = "同市场有在途订单";
 /// True when a `GapLot` was created solely because our own order was in flight waiting for
 /// exchange/BSC confirmation (not due to price/risk/book rejection).
 pub fn is_in_flight_gap_reason(reason: &str) -> bool {
-    matches!(reason, "同市场有在途订单" | "有未完成订单")
+    matches!(reason, OWN_ORDER_OPEN | "有未完成订单")
 }
 
 /// What a buy of the trader was like when it came, so that the entry rules can be asked again
@@ -234,6 +236,11 @@ pub struct NetTrackState {
     /// Target VWAP of the most recent in-flight blocked BUY fill for accurate sync alert display.
     #[serde(default)]
     pub last_in_flight_vwap: Amount,
+    /// The open orders, by `Intent::source`, that were made for a buy before its block, and
+    /// whose buy came while they were on their way. Such an order alone held the buy up. So
+    /// what it does not get is made up for like any buy that an order on its way held up.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waits_for: Vec<String>,
     /// Opt-in small-fill accumulator (`small_fill_accumulate`).
     #[serde(default)]
     pub small_accum: SmallAccum,
@@ -288,6 +295,7 @@ impl NetTrackState {
             pending_gaps: Vec::new(),
             drained_in_flight_ids: Vec::new(),
             last_in_flight_vwap: ZERO,
+            waits_for: Vec::new(),
             small_accum: SmallAccum::default(),
             last_target_qty: ZERO,
             last_our_qty: ZERO,
@@ -335,6 +343,18 @@ impl NetTrackState {
             let drop_n = self.drained_in_flight_ids.len() - 64;
             self.drained_in_flight_ids.drain(0..drop_n);
         }
+    }
+    /// The buy that the open order of `source` was made for came while it was on its way.
+    pub fn wait_for(&mut self, source: &str) {
+        if !self.waits_for.iter().any(|id| id == source) {
+            self.waits_for.push(source.to_owned());
+        }
+    }
+    /// The order of `source` has its result. Says whether its buy waited for it.
+    pub fn waited_for(&mut self, source: &str) -> bool {
+        let waiting = self.waits_for.len();
+        self.waits_for.retain(|id| id != source);
+        self.waits_for.len() < waiting
     }
     /// Removes expired or wrong-round gap lots and returns how many lots were pruned.
     pub fn prune_gaps(&mut self, now_ms: i64, max_age_ms: u32) -> usize {
@@ -531,6 +551,7 @@ impl NetTrackState {
             self.pending_gaps.clear();
             self.drained_in_flight_ids.clear();
             self.last_in_flight_vwap = ZERO;
+            self.waits_for.clear();
             self.small_accum.clear();
             self.price_improved_overbuy = false;
             self.last_desired_qty = ZERO;

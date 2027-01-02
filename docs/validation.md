@@ -2971,3 +2971,112 @@ Poly 还有一个免登录的实时推送（`ws-live-data`），第一版用的�
 - 被跟的账号故意让结算失败这件事没有见过实例，是按合约的规则推出来的风险。
 - 只认平台老合约的市场。别的合约种类的结算调用没有读，也就不会提前下单。
 - 控制台页面保存时带上这个开关，只有一项接口测试和浏览器实测，没有自动测试盯着页面。
+
+# 2027-01-02 提前看、提前下单的加固，IOC 零头和落后快照的修复
+
+两份外部检查报告都对着 `d6c5d92`。下面每一条都先回到代码核对，再改。所有开关的默认值没有变（`/ioc`、`/final`、`/ahead`、`/aheadbuy` 仍是关），没有放宽任何一条风控。旧账本直接能用，不需要迁移：新增的字段旧账本里没有就按原来的意思读，旧订单和已有持仓不受影响。
+
+## 改了什么
+
+**P0**
+
+- **P0-1 提前看用自己的节点**。原来它连的是 `BSC_WSS` 里的每个节点，要它们推送全网的待打包交易和平台所有人的成交日志，按量计费的节点几小时到一天就能用完一个月的额度。现在只连 `AHEAD_WSS`（1 至 4 个 wss 地址，写法和 `BSC_WSS` 一样），任何时候都不改用 `BSC_WSS`。没有配置时 `/ahead on`、`/aheadbuy on` 被拒绝并说明怎么配；以前打开过、现在没有配置的，`/ahead`、`/check` 和控制台都写明没有在运行。服务器上用 `sudo bash live.sh ahead-nodes` 设置，按回车就是免费的公开节点；填的地址也在 `BSC_WSS` 里时会提醒一次。
+- **P0-2 先验签名，再认发送地址**。原来节点说这笔交易是谁发的就记谁，只在下单那一步才核对签名。一个恶意节点把真交易的发送地址换成自己的，等它上链就能让机器人认得这个假地址。现在实盘一收到推送就从签名算出发送地址，和节点说的不一致的当作没收到，既不占这笔交易的名额，也不拿来认地址。认得的单位改成“合约 + 发送地址”，在一个合约上证实过的地址换一个合约要重新证实；合约也记下它结算的是哪个交易所，下单前核对和这一场的交易所一致。旧版本记下的合约照用，发送地址重新认。
+- **P0-3 重放**。签名的另一种写法（High-S）不再接受，同一笔交易不能换个哈希再来一次。调用里每个订单的有效期现在会读，任何一个已过期或 1 秒内过期就不下单。每个发送地址记下已经上链的最高交易编号，编号不比它高的推送不算数。
+
+**P1**
+
+- **P1-1 核对持仓不再误判“对方已清仓”**。提前下的单还没结果、对方的成交还没进区块时，定期核对读到对方持仓为 0，会把这一轮当成结束。现在有未结的提前单时不动这一轮；账本里从来没有过对方持仓的，不算清仓，不开始新的一轮。
+- **P1-2 提前单的差额只记一条**。原来成交日志来时先写一条“在途订单”的差额，提前单一份没成时又写一条“下单后零成交”，买满了那条还会留一阵。现在这一笔由提前单自己的结果决定：买满不留差额；没买到或只买到一部分时留一条，并照常自动补单。
+- **P1-3 一笔买入拆成几笔结算时认得出来**。不管先推送的是哪一笔，合并后的成交都记成“已提前下单”，复盘和份额核对也算对；按交易哈希认不出时按对方的订单号认。真正没跟的那几部分，在提前单有结果之后照常补。
+- **P1-4 对冲和刚卖过**。同一笔交易里同一场涨跌两边都买的，两边都不跟，写明原因。节点推送过、验过签名的卖出记 3 秒，这期间不按推送买同一边；只拦提前下单，上链后的正常流程不受影响。
+- **P1-5 一次只押一笔没上链的**。上一笔提前下的单还没见到对方的成交上链时，不按推送下第二笔，改等上链后走正常流程；见到上链马上恢复。一天满 2 笔没兑现自动关闭的刹车照旧。
+- **P1-6 垃圾推送挤不掉真的**。没证实过的合约或地址最多占 128 个位置，满了挤掉最早的，平台自己的结算不受影响；没进区块的垃圾推送不写账本。账本每次最多写 64 条。下单排进一个 64 位的队列由另一个任务做，读推送不再等账本；队列满时这一笔不提前下，写明原因。
+- **P1-7 IOC 买到不足 0.01 份**。扣掉手续费后不足 0.01 份的，卖不掉也转不动，原来会留成一个持仓，把这一场锁死。现在当场核销：成本记进当日亏损和累计盈亏，在订单提醒里写明，不算一次开仓，这一场之后照常开仓、补齐、反手，别的账号也能跟。
+- **P1-8 异常结束的部分成交照常暂停**。只有平台按 IOC 的规则取消剩余部分才算正常。平台报告无效、本人或链上撤单、平台的回答用不了而按链上记录了结的，即使买到一部分也暂停开仓，也不自动恢复。
+- **P1-9 落后的钱包快照**。核对钱包时读到的区块早于我们自己刚成交的那个区块，就不写这一场的份额、不改现金、不放行下一笔，450 毫秒后重查。原来照样写进去，还可能提前放行下一笔买入，而重查要等 3 秒。
+
+**第二份报告里的**
+
+- **认地址要回执**。原来一笔结算的第一条成交日志来了就算数。现在由机器人自己的节点（`BSC_RPC`）给出回执，交易哈希、发送地址、合约、交易所、每个账号的方向、份额和金额都和推送的一致才算。一个发送地址在一个合约上只问一次，排在别的请求后面；问不到就等它的下一笔。
+- **两个节点推同一笔**。先到的那一份不完整、验不过签名时不占名额，后到的完整那份照常用；两份都完整时只下一单。已经上链的、机器人重启前下过单的，不再下。
+- **关掉就停住还没发出的**。`/aheadbuy off` 之前已经判断好、排着队还没发给平台的提前单，发之前再看一次开关，作废并说明。关掉时的回复写明还有几笔在等、哪些收不回来。
+- **没兑现的单独列**。对方没有上链的提前单，提醒里写明买了多少份、花了多少、离收盘还有多久、为什么自动关闭、人工怎么处理。刹车保留。
+- **提前单有自己的耗时**。从收到推送算起，和上链后才跟的分开：验签、等写入、决策、下单、总共，还有发出时离对方成交的区块还有多久。
+- **我们晚几个区块**。复盘、`/check` 和控制台测速页列出买单成交的区块减去对方成交的区块：早于对方、同一区块、下一区块、晚 2 块、晚 3 块以上，没买上的和查不到区块的也算在合计里。
+- **哪个节点先推到**。`/ahead` 里每个节点多一个数：有几笔是它先推到的。
+- **等订单的核对不再每 50 毫秒看一次账本**，改成新订单一提交就叫醒它。
+
+**P2**
+
+- 控制台“只看未跟买入”不再把已经提前下过单的、暂存的、已达比例的列成漏单。
+- 份额核对的缓存认得设置改动，从 Telegram 改了比例马上按新的算；控制台保存设置后，改动前发出的旧请求不再盖掉新结果。
+- 只给 `v`、不给 `yParity` 的节点也能核对签名；提前下单成功后，同一账号在这一场等更好价格的那次等待取消；开始时还没有链上记录的那一场不提前下单。
+- Poly：断线期间攒下的成交补读回来时不算进耗时；重复推送不再让新的一笔多等 40 毫秒。
+- 平台限流期间不再每 450 毫秒空问链上节点；加快核对只对刚发出的那一单；核对订单时一并核对它是 FOK 还是 IOC；一个节点限流而另一个能用时，不拖慢全部请求。
+- `/final` 开着时，按 2 个区块先算数的结果记下区块哈希，到完整深度再看一次；区块被换掉就告警并锁住这一场。
+- Telegram：`/follow 地址 -5%` 会被拒绝，不再把负数当备注；内容过长时写对地址个数；`/only` 保存后的名字和预览一致。
+- `/settings` 和菜单补上 `/ahead`、`/aheadbuy`；控制台的设置说明写明这四个开关在 Telegram 里改；正常的 IOC 部分成交不再用红色。
+
+## 核对后没有照做的
+
+- **从来没有确认过持仓就一律不动这一轮**（P1-1 的另一半写法）。有一种情况要动：对方的仓位是接手前就有的、或者在等新一轮，链上已经是 0。一律不动的话这个账号会一直停在“等待目标新轮开仓”。所以这种照旧解除，只在有未结的提前单时不解除。
+- **份额核对按全部账本变化失效**（P2-2）。报告建议用的那个标记每来一笔成交就变，一分钟一次的缓存等于没有。改用只随设置、名单变化的标记。
+- **提前下单单独的资金上限**。P1-5 之后同一时间最多一笔没兑现，受单笔上限约束，一天满 2 笔就关，风险已经有上限，再加一个设置只会更难懂。
+- **落后快照时不补在途差额**（P1-9 的最后一句）。条件写上了，但同一次写入已经把“可以开仓”关掉，补单那一步看到它就直接返回，所以这个条件改不改变不了结果。
+
+## 量了什么
+
+用“提前看”那一节存下的公共节点数据核对，没有新采：
+
+- 节点推送过的结算 1609 笔，它们的成交日志和调用里说的全部一致，一份不差。
+- 结算合约 4 个，每个只结算 4 个交易所里的一个。发送地址 256 个，其中 127 个用过不止一个合约。
+- 同一个发送地址已上链的交易编号从不倒退。
+- 每个订单都写了有效期。1609 笔里 3 笔剩不到 1 秒，其余都在 19 秒以上，所以“1 秒内过期不下单”几乎不挡正常的单。
+- 两段数据里，平台全部成交日志折合一天 180 万到 380 万条，待打包交易约每秒 97 笔，入站流量约每秒 360 KB。
+
+## 每一项的测试和改坏结果
+
+“改坏”是把这一项修复单独撤掉（编译进同一份程序，用开关逐个打开），看测试能不能发现。
+
+| 项 | 新增或加强的测试 | 撤掉哪一处，测试都失败 |
+| --- | --- | --- |
+| P0-1 | `the_watch_never_turns_to_the_nodes_that_the_bot_works_with`、`neither_switch_of_the_watch_is_turned_on_without_nodes_of_its_own` | 没配置时改用 `BSC_WSS`；直接用 `BSC_WSS`；没配置也能打开 |
+| P0-2 | `an_address_that_a_node_puts_in_the_senders_place_is_never_trusted`、`a_copy_that_its_sender_has_not_signed_is_as_if_it_had_not_come`、`a_sender_counts_for_the_routes_and_a_route_for_the_exchanges_it_was_seen_with`、`senders_that_an_older_version_kept_are_learned_anew`、`a_pushed_buy_that_is_not_to_be_trusted_is_counted_and_not_bought_with` | 信节点说的发送地址；地址不分合约；照用旧版本记下的地址；不核对交易所 |
+| P0-3 | `the_twin_of_a_signature_is_none`、`a_number_that_its_sender_has_used_is_not_taken_up_again`、`a_settlement_ends_with_the_first_of_its_orders` | 接受另一种写法的签名；不读有效期；不拦过期的；不比交易编号 |
+| P1-1 | `a_check_before_the_block_does_not_end_the_round_of_a_buy_made_ahead`、`a_check_that_finds_an_account_with_nothing_still_ends_its_round`、`a_takeover_is_not_lifted_under_an_order_made_ahead`、`a_buy_that_comes_to_less_than_was_expected_is_no_sale` | 不看有没有未结的提前单；从没持仓也算清仓；成交比预计少时当成对方卖出 |
+| P1-2 | `what_an_order_made_ahead_does_not_get_is_noted_once_and_made_up_for` | 整笔都记成差额；记两条；不等提前单的结果；把手续费那点差额也拿去补 |
+| P1-3 | `a_buy_that_settles_in_parts_is_told_as_bought_with_whichever_part_was_pushed`、`another_part_of_the_order_that_was_bought_with_is_told_as_that`、`the_parts_of_a_buy_that_no_order_was_made_for_are_bought_when_ours_is_over`、`a_buy_that_settles_in_parts_is_set_against_the_order_made_ahead_for_any_of_them` | 只查最后一笔；只查第一笔；不按订单号认；份额核对只查第一笔；份额核对不按订单号认 |
+| P1-4 | `a_pushed_buy_that_is_not_to_be_trusted_is_counted_and_not_bought_with`、`a_pushed_sale_is_kept_in_mind_for_three_seconds` | 涨跌两边都买也跟；不记推送过的卖出；记了就一直拦 |
+| P1-5 | `one_order_at_a_time_stands_on_a_buy_that_no_block_holds_yet`、`no_second_order_is_made_ahead_while_the_first_ones_basis_is_unproven` | 不等上一笔上链；上链了也不恢复 |
+| P1-6 | `a_flood_of_strangers_takes_no_room_from_the_venue`、`a_flood_of_made_up_settlements_keeps_no_true_one_out`、`what_is_found_finished_is_written_up_in_parts`、`what_is_pushed_is_read_while_a_buy_waits_for_the_ledger` | 没有单独的名额；垃圾也写账本；一次全写；读推送时等账本 |
+| P1-7 | `an_ioc_buy_that_got_next_to_nothing_leaves_the_market_open`、`what_an_ioc_buy_wrote_off_is_lost_once_and_is_no_round`、`what_an_ioc_buy_wrote_off_can_be_what_reaches_the_total_loss` | 留成持仓；不记亏损；不看累计亏损上限；算一次开仓；拦住别的账号；拦住自己；不在提醒里写 |
+| P1-8 | `a_part_of_an_ioc_buy_that_was_cut_short_otherwise_stops_opening`、`the_pause_for_an_ioc_buy_ends_when_the_buy_took_a_part` | 无效的算正常；本人撤的算正常；要求移除过挂单的算正常；按链上了结的算正常；异常也自动恢复；什么结束都算正常 |
+| P1-9 | `a_wallet_check_from_before_a_fill_of_ours_is_not_kept`、`a_wallet_check_that_was_behind_our_order_is_made_again_soon` | 照样放行；照样写份额；不马上重查（“落后时照样补在途差额”这一处改不改结果一样，见上） |
+| 认地址要回执 | `a_settlement_holds_only_if_another_nodes_receipt_says_all_of_it`、`a_sender_is_only_trusted_once_the_bots_own_nodes_have_its_settlement` | 第一条日志就算数；哈希、发送地址、合约、执行结果、日志的合约、全部成交、账号、代币、方向、份额、金额各放过一处 |
+| 两个节点推同一笔 | `one_whole_copy_of_a_transaction_is_bought_with_once`、`a_transaction_that_was_bought_with_is_not_bought_with_after_a_restart` | 验不过的占名额；每一份都下单；不完整的占名额（两种）；已上链的也下单；重复的推送写错原因 |
+| 关掉就停 | `orders_made_ahead_that_have_not_left_are_void_when_that_is_turned_off` | 关了照发 |
+| 没兑现的单独列 | `an_order_whose_transaction_no_block_comes_to_hold_is_told_and_two_end_it` | 不写自动关闭的原因；留着旧原因；不写份额和金额；不写怎么处理 |
+| 耗时和晚几个区块 | `orders_made_ahead_have_times_of_their_own`、`how_many_blocks_after_theirs_our_buys_landed`、`the_page_says_which_node_pushed_first` | 不记耗时；和普通的混在一起；算错离出块多久；只数成交了的；取最后一个区块；查不到的不算 |
+| 新订单叫醒核对 | `a_check_hears_of_an_order_the_moment_it_is_made` | 还是每 50 毫秒看一次；不叫醒 |
+| P2 | `who_sent_a_transaction_is_worked_out_from_its_signature_and_not_taken_on_word`、`an_order_made_ahead_ends_the_wait_for_a_better_price`、`the_share_check_is_worked_out_once_a_minute`、`what_a_second_line_repeats_does_not_hold_a_fill_back`、`what_had_been_held_up_is_not_timed`、`an_order_that_was_just_sent_is_checked_again_soon`、`an_order_of_the_other_kind_is_not_taken_for_ours`、`the_question_for_the_final_block_costs_nothing_else`、`a_block_that_counted_early_is_looked_at_again_at_full_depth`、`a_ratio_that_cannot_be_used_saves_nothing`、`a_check_that_is_too_long_says_how_many_addresses_were_sent`、`a_ratio_written_after_an_address_is_saved_with_the_follow` | 18 处，逐条对应上面的 P2 |
+
+## 已执行的检查
+
+| 检查 | 结果 |
+| --- | --- |
+| `verify.sh` 的全部步骤 | 全部通过：格式、两种构建的 Clippy 零警告、默认构建 774 项测试、含 exchange 的构建 939 项测试、发布构建、回放、Telegram 预览 |
+| 新增 45 项测试（其中 16 项只在含 exchange 的构建里），另有一些旧测试加了内容 | 见上表 |
+| 故意改坏 98 处 | 97 处被测试发现，1 处改了不改变结果。第一轮 97 处漏掉 12 处：10 处补了或加严了测试；1 处说明那个判断是多余的（日志的合约在更早一步就核对过），去掉；1 处就是改不改结果都一样的那处。之后又加了 2 处。什么都不改坏时，同一份程序的相关测试全部通过 |
+| `live.sh ahead-nodes` | 用假的 docker 走过：直接回车、粘贴多个地址、地址不是 wss、多于 4 个、填了 `BSC_WSS` 里的节点、清空 |
+| 控制台测速页（浏览器实测） | 用模拟账本启动控制台，把接口的回答换成编出来的实盘数字，电脑浅色和手机深色各看一遍：三张新表都显示，没有脚本错误，页面不超宽。手机上有一行名字太长，把数字挤到屏幕外，已改短 |
+| `AHEAD_WSS` 填错 | 不是 wss、多于 4 个、带用户名密码，程序都拒绝启动，并说明是哪一项 |
+
+写测试时发现并修掉了这次新代码里的 5 处错误：`AHEAD_WSS` 去掉后再按旧的确认按钮报内部错误，没有说明原因；提前单一份没成、而对方的成交在途中已经上链时，那一笔不补；提前单买满后把手续费那点差额当成在途差额；模拟盘里“离出块还有多久”少算了下单那一步；已经下过单的推送再来时原因写错。
+
+## 未验证
+
+- 没有在服务器上运行，没有真实下单、撤单或签名，也没有真的发 Telegram。实盘这一段只在本机的假交易所上测过。
+- 恶意节点、垃圾推送、签名的另一种写法、重放，都是用编出来的交易在本机测的，没有见过真实的例子。
+- 每个发送地址在每个合约上要多问一次回执，量不大（存下的 90 秒数据里一共 256 个地址，127 个用过不止一个合约），但没有在服务器上量过对 `BSC_RPC` 限流的影响。
+- 提前下单能不能让我们和对方落在同一个区块，仍然没有数据。现在测速页和复盘会直接列出晚几个区块，打开后看那里。

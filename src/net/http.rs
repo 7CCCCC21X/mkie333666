@@ -24,8 +24,10 @@ use tokio::{
 };
 use url::Url;
 
-/// At most this many nodes in `BSC_RPC` or in `BSC_WSS`.
+/// At most this many nodes in `BSC_RPC`, in `BSC_WSS` or in `AHEAD_WSS`.
 pub const MAX_NODES: usize = 4;
+/// The setting that names the nodes of the watch for transactions no block holds yet.
+pub(crate) const AHEAD_WSS: &str = "AHEAD_WSS";
 /// When no node can answer at once, or the Predict API has us pause, the longest a request
 /// waits for a rate limit to end. A longer limit fails the request at once: its caller
 /// retries later and reports the outage, rather than stalling without a word.
@@ -93,6 +95,10 @@ pub struct ReadClients {
     api_v2: Url,
     /// Tried in turn: a WebSocket session that fails moves on to the next node.
     pub(crate) bsc_ws: Arc<[Url]>,
+    /// The nodes that `net::ahead` has push the transactions no block holds yet, and every
+    /// fill of the venue: `AHEAD_WSS`, and none without it. That is millions of messages a
+    /// day, which a node that counts them bills. So it never falls back on `bsc_ws`.
+    pub(crate) ahead_ws: Arc<[Url]>,
     pub(crate) predict_ws: Url,
     key: Option<HeaderValue>,
     next_rest: Arc<AtomicI64>,
@@ -181,6 +187,13 @@ pub fn venue_client() -> Result<Client> {
 fn endpoints(key: &str, scheme: &str) -> Result<Vec<Url>> {
     let text = secret(key)?.with_context(|| format!("请配置 {key}"))?;
     parse_endpoints(key, scheme, &text)
+}
+/// The same for nodes that the program does without: none where nothing is set.
+fn optional_endpoints(key: &str, scheme: &str) -> Result<Vec<Url>> {
+    match secret(key)? {
+        Some(text) => parse_endpoints(key, scheme, &text),
+        None => Ok(vec![]),
+    }
 }
 pub(crate) fn parse_endpoints(key: &str, scheme: &str, text: &str) -> Result<Vec<Url>> {
     let mut urls = vec![];
@@ -289,6 +302,7 @@ impl ReadClients {
         if let Some(k) = &mut clients.key {
             k.set_sensitive(true)
         }
+        clients.ahead_ws = optional_endpoints(AHEAD_WSS, "wss")?.into();
         Ok(clients)
     }
     fn new(rpc: Vec<Url>, bsc_ws: Vec<Url>, key: Option<HeaderValue>) -> Result<Self> {
@@ -314,6 +328,7 @@ impl ReadClients {
             api: "https://api.predict.fun/v1/".parse()?,
             api_v2: "https://api.predict.fun/v2/".parse()?,
             bsc_ws: bsc_ws.into(),
+            ahead_ws: [].into(),
             predict_ws: "wss://ws.predict.fun/ws".parse()?,
             key,
             next_rest: Arc::new(AtomicI64::new(0)),
@@ -378,6 +393,10 @@ impl ReadClients {
         let rpc = self.rpc.iter().map(|n| host(&n.url)).collect::<Vec<_>>();
         let wss = self.bsc_ws.iter().map(host).collect::<Vec<_>>();
         json!({"rpc":rpc.join("、"),"wss":wss.join("、"),"api":host(&self.api)})
+    }
+    /// The hosts of the nodes that `net::ahead` has, and no more of their addresses either.
+    pub fn ahead_hosts(&self) -> Vec<String> {
+        self.ahead_ws.iter().map(host).collect()
     }
     /// Waits for a pause of the Predict API to end, but not for a long one.
     async fn throttle(&self) -> std::result::Result<(), Limited> {
@@ -472,6 +491,7 @@ impl ReadClients {
                     | "eth_call"
                     | "eth_getCode"
                     | "eth_getTransactionCount"
+                    | "eth_getTransactionReceipt"
             ),
             "不支持的 RPC 方法"
         );
@@ -564,7 +584,9 @@ impl ReadClients {
         let first = self.leader();
         let told = self.limits_told();
         let answer = self.answer(first, first, method, &body).await;
-        if self.limits_told() != told {
+        // What the queue is for goes on at another node. Only when none can take a request
+        // now do those that wait have to slow down.
+        if self.limits_told() != told && !self.one_ready() {
             self.queue.refused(self.pauses());
         }
         match answer {
@@ -666,6 +688,14 @@ impl ReadClients {
     pub(crate) fn limits_told(&self) -> u64 {
         let told = |node: &Node| node.told.load(Ordering::Relaxed);
         self.rpc.iter().map(told).sum()
+    }
+    /// Whether some node of the right chain is not waiting out a limit.
+    #[cfg(feature = "exchange")]
+    fn one_ready(&self) -> bool {
+        let t = now();
+        self.rpc.iter().any(|node| {
+            node.chain.load(Ordering::Relaxed) != 2 && node.next.load(Ordering::Relaxed) <= t
+        })
     }
     /// How many limits the nodes have told of, in whatever way.
     fn pauses(&self) -> u64 {

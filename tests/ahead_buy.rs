@@ -11,13 +11,14 @@ use predict_cluster::{
     config::{Config, Watchlist, read_json},
     db,
     engine::{AHEAD_BOUGHT, Ahead, Decision, Early, Engine, Observation, PENDING_EXITS_KEY},
-    follow,
+    follow, monitor,
     net::chain::Head,
+    net_pos::{self, NetTrackState},
     orders::{Intent, Portfolio},
     protocol::{Book, Direction, Fill, Market, Protocol, Side, keccak},
     replay::Simulation,
     review,
-    risk::{Risk, SizingMode, StreakState},
+    risk::{self, Risk, SizingMode, StreakState},
     units::{Amount, ZERO, beijing_day},
 };
 use rusqlite::{Connection, types::ValueRef};
@@ -157,6 +158,33 @@ impl Desk {
             )
         })
     }
+    /// Several logs of one block, decided on together, as they come from the chain.
+    fn feed_all(&mut self, e: &Engine, logs: &[Fill], book: &Book, time: i64) -> Result<Decision> {
+        let m = &self.m;
+        let rows: Vec<_> = logs.iter().map(|f| (f.clone(), (), time)).collect();
+        db::write(&mut self.c, |tx| {
+            e.ingest_burst(tx, m, Some(book), &rows, time, false)
+        })
+    }
+    /// The account's holding as the confirmed chain has it at `height`, read at `time`.
+    fn checked(&mut self, height: u64, held: &str, time: i64) -> Result<()> {
+        let (id, leader) = (self.m.id.clone(), self.leader.clone());
+        let pair = [a(held), ZERO];
+        db::write(&mut self.c, |tx| {
+            Engine::verify_target(tx, &id, &leader, height, pair, time)
+        })
+    }
+    /// What is kept of the account's side in net position mode.
+    fn track(&self) -> Result<NetTrackState> {
+        let st = NetTrackState::load(&self.c, &self.m.id, &self.leader, Direction::U)?;
+        Ok(st.expect("a state"))
+    }
+    /// The account's orders that were seen on that side.
+    fn trackers(&self) -> Result<Vec<String>> {
+        let all = dump(&self.c)?;
+        let of = |row: &String| row.contains(net_pos::ORDER_TRACK_PREFIX);
+        Ok(all.into_iter().filter(of).collect())
+    }
     /// The shares we hold after the account in this market.
     fn held(&self, time: i64) -> Result<Amount> {
         Ok(Portfolio::load(&self.c, &self.cfg, time)?
@@ -291,6 +319,9 @@ fn left(arrange: impl FnOnce(&mut Desk, &Engine, &mut Seen) -> Result<()>) -> Re
     }
 }
 
+/// Why no order is made while the last one made ahead stands on nothing so far.
+const UNPROVEN: &str = "上一笔提前下的单还没见到对方的成交上链";
+
 #[test]
 fn a_pushed_buy_is_bought_with_once_and_not_again_when_its_log_comes() -> Result<()> {
     let mut d = Desk::new()?;
@@ -338,10 +369,7 @@ fn a_pushed_buy_is_bought_with_once_and_not_again_when_its_log_comes() -> Result
     // The same transaction, pushed once more or by another node.
     let again = Seen::of(&d, 1).at(&d, t + 100);
     let before = dump(&d.c)?;
-    assert!(matches!(
-        d.early(&e, &again)?,
-        Early::Left("这笔成交已经上链")
-    ));
+    assert!(matches!(d.early(&e, &again)?, Early::Left(UNPROVEN)));
     assert_eq!(dump(&d.c)?, before);
 
     // Its log comes. The buy was bought with: no second order, and it is told as that.
@@ -638,6 +666,12 @@ fn every_rule_that_holds_a_buy_back_holds_one_that_no_block_holds_yet() -> Resul
     };
     assert_eq!(left(unanswered)?, "还有订单在等结果");
 
+    // An order made ahead for another buy, in another market, that no block is known to hold.
+    let unproven = |d: &mut Desk, _: &Engine, _: &mut Seen| {
+        ahead::ordered(&d.c, &keccak("ahead-buy-tx:other"), d.t - 1_000)
+    };
+    assert_eq!(left(unproven)?, UNPROVEN);
+
     let exit = |d: &mut Desk, _: &Engine, _: &mut Seen| {
         let sale = d.log(
             &keccak("ahead-buy-tx:sale"),
@@ -772,10 +806,29 @@ fn an_order_whose_transaction_no_block_comes_to_hold_is_told_and_two_end_it() ->
     )?;
     assert!(page.contains("【提前下单】开"), "{page}");
     assert!(page.contains("没有上链（或一直查不出来）：1 笔"), "{page}");
+    // What it came to, how long the market has left, and what one can do about it.
+    let name = monitor::display_name(&d.c, &d.leader)?;
+    let lost = format!(
+        "其中买上 1 笔，没买上 0 笔，共花 25 U\n⚠️ 依据没有上链：{name} 市场 {} 买涨，已成交 50 份，花了 25 U，",
+        d.m.id
+    );
+    assert!(page.contains(&lost), "{page}");
+    assert!(page.contains("已买到的不会自动卖出"), "{page}");
+    assert!(!page.contains("机器人自己关的"), "{page}");
+
+    // The same transaction once more, sent again by whoever has it: no block may ever hold
+    // it, and an order was made for it. Nothing else would hold this back, as nothing waits
+    // any more.
+    let t2 = t + 70_000;
+    let again = Seen::of(&d, 1).at(&d, t2);
+    assert!(matches!(
+        d.early(&e, &again)?,
+        Early::Left("这笔推送已经下过单")
+    ));
+    assert_eq!(d.held(t2)?, a("50"));
 
     // A second one on the same day. The account is taken to buy two thousand this time,
     // for what the ledger knows of its holding is still nothing.
-    let t2 = t + 70_000;
     let mut second = Seen::of(&d, 2).at(&d, t2);
     (second.qty, second.cash) = (a("2000"), a("1000"));
     bought(d.early(&e, &second)?);
@@ -831,6 +884,31 @@ fn an_order_whose_transaction_no_block_comes_to_hold_is_told_and_two_end_it() ->
     )?;
     assert!(page.contains("【提前下单】关"), "{page}");
     assert!(page.contains("没有上链（或一直查不出来）：2 笔"), "{page}");
+    assert!(
+        page.contains("其中买上 2 笔，没买上 0 笔，共花 50 U"),
+        "{page}"
+    );
+    assert_eq!(page.matches("⚠️ 依据没有上链：").count(), 2, "{page}");
+    // Who turned it off, when and why. That goes once a person has turned it on again.
+    let by_bot = "提前下单是机器人自己关的（";
+    let why = "）：已有 2 笔提前下的单，依据的交易没有上链，机器人已自动关闭提前下单\n";
+    assert!(page.contains(by_bot) && page.contains(why), "{page}");
+    db::put(&d.c, ahead::NODES, &["node.example"])?;
+    db::put(&d.c, "risk_file", &Risk::of(&d.cfg))?;
+    let base = Risk::load(&d.c, &d.cfg)?;
+    let turned = |on: bool, base: &Risk| Risk {
+        ahead_buys: on,
+        ..base.clone()
+    };
+    let t = t2 + 80_000;
+    risk::change_from_telegram(&d.c, &d.cfg, &base, &turned(true, &base), 7, t)?;
+    let shown = |d: &Desk| ahead::page(&d.c, true, &BTreeSet::from([d.leader.clone()]), "", t);
+    assert!(shown(&d)?.contains("【提前下单】开"));
+    assert!(!shown(&d)?.contains(by_bot));
+    // And is not there when a person turns it off.
+    let base = Risk::load(&d.c, &d.cfg)?;
+    risk::change_from_telegram(&d.c, &d.cfg, &base, &turned(false, &base), 7, t + 1)?;
+    assert!(shown(&d)?.contains("【提前下单】关") && !shown(&d)?.contains(by_bot));
     Ok(())
 }
 
@@ -922,6 +1000,246 @@ fn what_cannot_be_found_out_is_told_as_that_and_counted_all_the_same() -> Result
     assert!(!ahead::unsettled(&d.c, &d.cfg, t + 3 * ahead::LOST_MS)?);
     let told = d.alerts(ahead::UNSETTLED)?;
     assert!(told[0].contains("60 秒内没有上链"), "{}", told[0]);
+    Ok(())
+}
+
+/// What a node pushes need not come: whoever sends it can have it fail. So no second order
+/// is made ahead until the first one's buy is seen in a block, however long that takes to
+/// find out. Once it is, the next pushed buy is bought with at once.
+#[test]
+fn one_order_at_a_time_stands_on_a_buy_that_no_block_holds_yet() -> Result<()> {
+    let mut d = Desk::new()?;
+    let e = d.engine();
+    let t = d.t;
+    let first = Seen::of(&d, 1);
+    bought(d.early(&e, &first)?);
+    // While the record of the chain is behind, nothing can be said of it: that can take
+    // eleven minutes. Every buy that is pushed in the meantime is left alone.
+    d.recorded_to(t + 1_000)?;
+    for (n, later) in [(2, 300), (3, 59_000), (4, 61_000), (5, 200_000)] {
+        assert!(ahead::unsettled(&d.c, &d.cfg, t + later)?, "{later}");
+        let mut next = Seen::of(&d, n).at(&d, t + later);
+        (next.qty, next.cash) = (a("3000"), a("1500"));
+        let before = dump(&d.c)?;
+        let early = d.early(&e, &next)?;
+        assert!(matches!(early, Early::Left(UNPROVEN)), "{later}: {early:?}");
+        assert_eq!(dump(&d.c)?, before, "{later}");
+    }
+    assert_eq!(d.orders()?, 1);
+    // A fill of another transaction proves nothing. Its own does, whichever way it is kept.
+    let other = format!("56:{}:3", keccak("ahead-buy-tx:2"));
+    db::raw(&d.c, "chain", &other, t, &json!({}))?;
+    assert!(ahead::unproven(&d.c)?);
+    let (order, time) = (&first.orders[0], t + 200_000);
+    let log = d.log(&first.tx, order, 7, Side::Buy, "1000", "500", time);
+    let book = d.book(t + 200_100);
+    let decision = d.feed(&e, &log, Some(&book), t + 200_100)?;
+    assert_eq!(decision.intent, None, "{}", decision.reason);
+    assert!(!ahead::unproven(&d.c)?);
+    let next = Seen::of(&d, 6).at(&d, t + 200_200);
+    bought(d.early(&e, &next)?);
+    // A twentieth of two thousand by now.
+    assert_eq!((d.orders()?, d.held(t + 200_200)?), (2, a("100")));
+    Ok(())
+}
+
+/// The account's holding is checked against the confirmed chain all the time. Such a check
+/// can come between an order made ahead and the block that holds the account's buy: the
+/// chain has nothing of it then. That is no sale. The round goes on, with the orders of the
+/// account that were seen in it, and what it buys next is an addition to the same round.
+#[test]
+fn a_check_before_the_block_does_not_end_the_round_of_a_buy_made_ahead() -> Result<()> {
+    let mut d = Desk::new()?;
+    let e = d.engine();
+    let t = d.t;
+    let seen = Seen::of(&d, 1);
+    bought(d.early(&e, &seen)?);
+    let (before, orders) = (d.track()?, d.trackers()?);
+    assert_eq!(
+        (before.round_id, before.last_target_qty),
+        (1, a("1000")),
+        "{before:?}"
+    );
+    assert!(!orders.is_empty());
+    // Two checks, as the record gets on, and the second finds the row that the first made.
+    for (n, height) in (1i64..).zip([990, 991]) {
+        d.checked(height, "0", t + 100 * n)?;
+        let after = d.track()?;
+        assert_eq!(after.round_id, 1, "{after:?}");
+        assert!(!after.waiting_new_round, "{after:?}");
+        assert_eq!(d.trackers()?, orders);
+    }
+    // The chain is right about the holding: nothing so far.
+    assert_eq!(d.track()?.last_target_qty, ZERO);
+    let log = d.log(&seen.tx, &seen.orders[0], 7, Side::Buy, "1000", "500", t);
+    let book = d.book(t + 400);
+    let decision = d.feed(&e, &log, Some(&book), t + 400)?;
+    assert_eq!(decision.reason, AHEAD_BOUGHT, "{:?}", decision.note);
+    let (tx, order) = (keccak("ahead-buy-tx:more"), keccak("ahead-buy-order:more"));
+    let more = d.log(&tx, &order, 9, Side::Buy, "600", "300", t + 2_000);
+    let book = d.book(t + 2_100);
+    let decision = d.feed(&e, &more, Some(&book), t + 2_100)?;
+    assert_eq!(decision.reason, "BUY", "{:?}", decision.note);
+    assert_eq!((d.orders()?, d.held(t + 2_100)?), (2, a("80")));
+    assert_eq!(d.track()?.round_id, 1);
+    Ok(())
+}
+
+/// Where the ledger has seen the account hold something, and the chain has it no longer, its
+/// round is over as ever, and what was missed in it is not made up for any more. So is the
+/// wait for an account's next round, whatever the ledger has of it.
+#[test]
+fn a_check_that_finds_an_account_with_nothing_still_ends_its_round() -> Result<()> {
+    let mut d = Desk::new()?;
+    let e = d.engine();
+    let t = d.t;
+    let log = d.log(
+        &keccak("ahead-buy-tx:none"),
+        &keccak("ahead-buy-order:none"),
+        7,
+        Side::Buy,
+        "1000",
+        "500",
+        t,
+    );
+    // No book that is new enough to buy with.
+    d.feed(&e, &log, None, t + 400)?;
+    let st = d.track()?;
+    assert_eq!((st.round_id, st.pending_gaps.len()), (1, 1), "{st:?}");
+    d.checked(2_000, "0", t + 3_000)?;
+    let st = d.track()?;
+    assert_eq!(
+        (st.round_id, st.pending_gaps.len(), st.last_target_qty),
+        (2, 0, ZERO),
+        "{st:?}"
+    );
+    assert_eq!(d.trackers()?, Vec::<String>::new());
+
+    let mut d = Desk::new()?;
+    let mut st = NetTrackState::new(&d.m.id, &d.leader, Direction::U, d.t);
+    st.waiting_new_round = true;
+    st.baseline_target_qty = a("500");
+    st.last_target_qty = a("500");
+    st.save(&d.c)?;
+    d.checked(1_000, "0", d.t)?;
+    let st = d.track()?;
+    assert!(!st.waiting_new_round && st.baseline_target_qty == ZERO);
+    assert_eq!(st.round_id, 2, "{st:?}");
+    Ok(())
+}
+
+/// One that no node had pushed can come before the one that was, and by itself: in a block
+/// before it, or from another node. It is no buy that was missed either, for it is another
+/// part of the order that ours was made for. A buy by another order of the account's is one
+/// of its own, and is told as what it is.
+#[test]
+fn another_part_of_the_order_that_was_bought_with_is_told_as_that() -> Result<()> {
+    for same in [true, false] {
+        let mut d = Desk::new()?;
+        let e = d.engine();
+        let t = d.t;
+        let mut seen = Seen::of(&d, 1);
+        let order = keccak("ahead-buy-order:large");
+        seen.orders = vec![order.clone()];
+        bought(d.early(&e, &seen)?);
+        let of = if same { order } else { keccak("another order") };
+        let tx = keccak("ahead-buy-tx:another part");
+        let log = d.log(&tx, &of, 7, Side::Buy, "600", "300", t);
+        let book = d.book(t + 400);
+        let decision = d.feed(&e, &log, Some(&book), t + 400)?;
+        assert!(decision.intent.is_none(), "{same}: {decision:?}");
+        let want = if same {
+            AHEAD_BOUGHT
+        } else {
+            "已达目标净持仓比例"
+        };
+        assert_eq!(decision.reason, want, "{same}: {:?}", decision.note);
+        if same {
+            let note = decision.note.expect("a note");
+            assert!(note.contains("对方同一张订单的另一笔成交上链前"), "{note}");
+        }
+        assert_eq!((d.orders()?, d.held(t + 400)?), (1, a("50")), "{same}");
+    }
+    Ok(())
+}
+
+/// A large order is often settled in ten transactions or more, which come as one buy. An
+/// order of ours was made for the one that was pushed first, and that can be any of them.
+/// The buy is told as bought with either way, also where the decision on it was held back.
+#[test]
+fn a_buy_that_settles_in_parts_is_told_as_bought_with_whichever_part_was_pushed() -> Result<()> {
+    let parts = [("500", "250"), ("300", "150"), ("200", "100")];
+    let order = keccak("ahead-buy-order:large");
+    for pushed in 0..parts.len() {
+        for paused in [false, true] {
+            let mut d = Desk::new()?;
+            let e = d.engine();
+            let t = d.t;
+            let tx = |n: usize| keccak(format!("ahead-buy-tx:part {n}"));
+            let mut seen = Seen::of(&d, 1);
+            seen.tx = tx(pushed);
+            (seen.qty, seen.cash) = (a(parts[pushed].0), a(parts[pushed].1));
+            seen.orders = vec![order.clone()];
+            bought(d.early(&e, &seen)?);
+            let first = seen.qty.cost(a("0.05"))?;
+            assert_eq!(d.held(t)?, first);
+            db::put(&d.c, "pause", &paused)?;
+            let logs: Vec<_> = (0..parts.len())
+                .map(|n| {
+                    let (qty, cash) = parts[n];
+                    d.log(&tx(n), &order, 7 + n as u64, Side::Buy, qty, cash, t)
+                })
+                .collect();
+            let book = d.book(t + 400);
+            let decision = d.feed_all(&e, &logs, &book, t + 400)?;
+            if !paused {
+                // The rest of our share of all three is bought now, and that is a buy.
+                assert_eq!(decision.reason, "BUY", "{pushed}: {:?}", decision.note);
+                assert_eq!((d.orders()?, d.held(t + 400)?), (2, a("50")), "{pushed}");
+                continue;
+            }
+            assert_eq!(decision.reason, AHEAD_BOUGHT, "{pushed}");
+            let note = decision.note.expect("a note");
+            assert!(
+                note.contains("上链前已经按它下过单") && note.contains("它上链时没有再下单"),
+                "{pushed}: {note}"
+            );
+            assert_eq!((d.orders()?, d.held(t + 400)?), (1, first), "{pushed}");
+            assert_eq!(d.alerts("未买上")?, Vec::<String>::new(), "{pushed}");
+            // What is on record as missed is what the order made ahead did not get of it.
+            let gaps = d.track()?.pending_gaps;
+            let missed: Vec<_> = gaps.iter().map(|lot| lot.remaining_shares).collect();
+            assert!(
+                missed.is_empty() || missed == [a("50").saturating_sub(first)],
+                "{pushed}: {gaps:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// An earlier buy of the account can be waiting for a better price when an order is made
+/// ahead of its next one. The wait ends there, as with any order: else the same share would
+/// be bought a second time once the price has come back.
+#[test]
+fn an_order_made_ahead_ends_the_wait_for_a_better_price() -> Result<()> {
+    let mut d = Desk::new()?;
+    d.risk(|r| r.limit_wait_ms = 1_500)?;
+    let e = d.engine();
+    let t = d.t;
+    let (tx, order) = (keccak("ahead-buy-tx:dear"), keccak("ahead-buy-order:dear"));
+    let dear = d.log(&tx, &order, 3, Side::Buy, "1000", "500", t - 600);
+    let mut book = d.book(t - 500);
+    book.asks = vec![(a("0.60"), a("2000"))];
+    d.feed(&e, &dear, Some(&book), t - 500)?;
+    let waits = |d: &Desk| -> Result<usize> {
+        let all = db::get::<serde_json::Map<String, serde_json::Value>>(&d.c, "pending_waits")?;
+        Ok(all.map_or(0, |all| all.len()))
+    };
+    assert_eq!((waits(&d)?, d.orders()?), (1, 0));
+    // The next buy is pushed, with offers at the account's price again.
+    bought(d.early(&e, &Seen::of(&d, 1))?);
+    assert_eq!((waits(&d)?, d.orders()?), (0, 1));
     Ok(())
 }
 

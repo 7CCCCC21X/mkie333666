@@ -10,6 +10,7 @@ services:
       FEED: ${FEED:-offline}
       BSC_RPC: ${BSC_RPC:-}
       BSC_WSS: ${BSC_WSS:-}
+      AHEAD_WSS: ${AHEAD_WSS:-}
       PREDICT_API_KEY: ${PREDICT_API_KEY:-}
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
@@ -80,6 +81,7 @@ services:
       LIVE_ALLOWLIST: ${LIVE_ALLOWLIST:-}
       BSC_RPC: ${BSC_RPC:-}
       BSC_WSS: ${BSC_WSS:-}
+      AHEAD_WSS: ${AHEAD_WSS:-}
       PREDICT_API_KEY: ${PREDICT_API_KEY:-}
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}

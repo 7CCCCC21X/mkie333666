@@ -820,7 +820,12 @@ fn emptying_the_list_names_who_goes_who_stays_and_what_is_saved() -> Result<()> 
         (e.off.len(), e.save.len(), e.count),
         (before.len() - 1, before.len() - 1, 1)
     );
-    assert_eq!(e.kept_address.as_deref(), Some(kept.as_str()));
+    // It keeps the name that it has, whatever is written after the address.
+    let own = w.accounts.iter().find(|a| a.address == kept).unwrap();
+    let own = Some((kept.clone(), own.name.clone()));
+    assert_eq!(e.kept_address, own);
+    let renamed = preview_emptied(&c, &cfg, &w, Some(&item(&kept, true, "另一个")))?;
+    assert_eq!(renamed.kept_address, own);
     assert!(
         e.kept
             .as_deref()
@@ -840,6 +845,7 @@ fn emptying_the_list_names_who_goes_who_stays_and_what_is_saved() -> Result<()> 
         e.kept.as_deref(),
         Some(format!("新增并加入跟单：带单 {new}").as_str())
     );
+    assert_eq!(e.kept_address, Some((new.clone(), "带单".to_owned())));
     assert_eq!(e.save.iter().filter(|i| i.follow).count(), 1);
     change_checked(&c, &cfg, &w, &e.save, By::Telegram(7), T, &e.revision)?;
     assert_eq!(
@@ -863,7 +869,7 @@ fn emptying_the_list_names_who_goes_who_stays_and_what_is_saved() -> Result<()> 
     // What a change can save is what it does not refuse.
     let asked = [item(&new, true, ""), item(&addr(0xabc3), true, "")];
     let able = savable(&c, &cfg, &w, &asked)?;
-    assert_eq!(able.into_iter().collect::<Vec<_>>(), [addr(0xabc3)]);
+    assert_eq!(able, [(addr(0xabc3), String::new())].into());
     Ok(())
 }
 

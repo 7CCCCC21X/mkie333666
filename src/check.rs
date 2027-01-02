@@ -721,6 +721,9 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
     } else if risk.ahead_watch {
         s.push_str("，提前看开（只记录）");
     }
+    if risk.ahead_buys || risk.ahead_watch {
+        s.push_str(crate::ahead::lacks_nodes(c)?);
+    }
     match risk.add_limit(None) {
         AddLimit::Disabled => {}
         AddLimit::Max(n) => write!(s, "，同地址最多加仓 {n} 次")?,
@@ -1033,6 +1036,7 @@ pub fn text(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<Strin
     } else {
         speed(&mut s, "实时成交", &timing["signals"]["stages"])?;
     }
+    ahead_speed(&mut s, &timing["ahead"]["stages"])?;
     if let Some(run) = timing["runs"].get(0) {
         let est = if live {
             &run["estimates"]["live_sent"]
@@ -1973,6 +1977,9 @@ pub fn risk_page(c: &Connection, cfg: &Config, w: &Watchlist, t: i64) -> Result<
             "提前下单：开（跟单对象的买入还没上链就下单，那笔交易可能不上链；发 /ahead 看下了几笔，/aheadbuy off 关掉）"
         )?;
     }
+    if (risk.ahead_buys || risk.ahead_watch) && crate::ahead::nodes(c)?.is_empty() {
+        writeln!(s, "⚠️ {}", crate::ahead::UNSET)?;
+    }
     let cooling: Vec<String> = streaks
         .wallet_cooldown
         .iter()
@@ -2053,6 +2060,41 @@ fn speed(s: &mut String, what: &str, stages: &Value) -> Result<()> {
     Ok(())
 }
 
+/// The same of the orders that were made before a block held the buy, if there are any. Their
+/// times begin when a node pushed it.
+fn ahead_speed(s: &mut String, stages: &Value) -> Result<()> {
+    let n = stages["total"]["n"].as_u64().unwrap_or(0);
+    if n == 0 {
+        return Ok(());
+    }
+    write!(s, "上链前下的单 {n} 笔的中位数，从节点推送算起：")?;
+    for (label, key) in AHEAD_STAGES {
+        if stages[key]["n"].as_u64().unwrap_or(0) > 0 {
+            write!(s, "{label} {} ms，", ms(&stages[key]["p50"]))?;
+        }
+    }
+    write!(s, "共 {} ms", ms(&stages["total"]["p50"]))?;
+    if stages["lead"]["n"].as_u64().unwrap_or(0) > 0 {
+        write!(s, "；{}", lead(&stages["lead"]))?;
+    }
+    s.push('\n');
+    Ok(())
+}
+const AHEAD_STAGES: [(&str, &str); 4] = [
+    ("验签", "header"),
+    ("等写入", "wait"),
+    ("决策", "decision"),
+    ("下单", "order"),
+];
+/// How long before the block of the buy the orders left.
+fn lead(of: &Value) -> String {
+    let mid = of["p50"].as_f64().unwrap_or_default();
+    match mid >= 0.0 {
+        true => format!("发出时离对方成交的区块出块还有 {} ms", ms(&of["p50"])),
+        false => format!("发出时对方成交的区块已经出块 {} ms", ms(&Value::from(-mid))),
+    }
+}
+
 /// Telegram `/latency`: full P50/P95/P99/Max signal and order latency breakdown.
 pub fn latency_page(c: &Connection, w: &Watchlist, t: i64) -> Result<String> {
     let live = db::flag(c, "live")?;
@@ -2089,6 +2131,56 @@ pub fn latency_page(c: &Connection, w: &Watchlist, t: i64) -> Result<String> {
                     ms(&st["max"]),
                 )?;
             }
+        }
+    }
+    let spreads = |s: &mut String, of: &Value, stages: &[(&str, &str)]| -> Result<()> {
+        for (label, key) in stages {
+            let st = &of[key];
+            if st["n"].as_u64().unwrap_or(0) > 0 {
+                writeln!(
+                    s,
+                    "{label}：P50 {}｜P95 {}｜P99 {}｜最大 {}",
+                    ms(&st["p50"]),
+                    ms(&st["p95"]),
+                    ms(&st["p99"]),
+                    ms(&st["max"]),
+                )?;
+            }
+        }
+        Ok(())
+    };
+    let early = &timing["ahead"]["stages"];
+    if let Some(n) = early["total"]["n"].as_u64() {
+        writeln!(s, "\n上链前下的单：{n} 笔（单位：ms，从节点推送算起）")?;
+        spreads(&mut s, early, &AHEAD_STAGES)?;
+        spreads(&mut s, early, &[("端到端总计", "total")])?;
+        if early["lead"]["n"].as_u64().unwrap_or(0) > 0 {
+            writeln!(s, "{}（中位数）", lead(&early["lead"]))?;
+        }
+    }
+    let own = &timing["execution"];
+    if let Some(n) = own["submit"]["n"].as_u64() {
+        writeln!(
+            s,
+            "\n订单自己的耗时，最近 {n} 笔（单位：ms，后三行从发出算起）"
+        )?;
+        let stages = [
+            ("决策到发出，含复核和签名", "prepare"),
+            ("到平台答复", "submit"),
+            ("到平台给出结果", "venue"),
+            ("到链上核对完", "confirm"),
+        ];
+        spreads(&mut s, own, &stages)?;
+    }
+    if live {
+        let landed = crate::landing::landings(c, 0, i64::MAX, report::ORDERS)?;
+        let what = "买单成交比对方晚几个区块";
+        match landed.followed.line() {
+            Some(line) => writeln!(s, "\n{what}，最近 {} 笔：{line}", landed.followed.all())?,
+            None => writeln!(s, "\n{what}：还没有样本")?,
+        }
+        if let Some(line) = landed.ahead.line() {
+            writeln!(s, "上链前下的单另算，{} 笔：{line}", landed.ahead.all())?;
         }
     }
     if let Some(run) = timing["runs"].get(0) {
@@ -2667,6 +2759,35 @@ mod tests {
         let (check, risks) = (text(&c, &cfg, &w, T)?, risk_page(&c, &cfg, &w, T)?);
         assert!(!check.contains("提前看"), "{check}");
         assert!(!risks.contains("提前看"), "{risks}");
+        // Without nodes of its own it does not run, and both pages say so.
+        db::write(&mut c, |c| {
+            let base = Risk::load(c, &cfg)?;
+            db::put(
+                c,
+                "risk",
+                &Risk {
+                    ahead_watch: true,
+                    ..base.clone()
+                },
+            )?;
+            Ok(())
+        })?;
+        let (check, risks) = (text(&c, &cfg, &w, T)?, risk_page(&c, &cfg, &w, T)?);
+        let idle = "，提前看开（只记录），但没配置 AHEAD_WSS，没有在运行";
+        assert!(check.contains(idle), "{check}");
+        assert!(risks.contains("\n⚠️ 没有配置 AHEAD_WSS"), "{risks}");
+        db::write(&mut c, |c| {
+            db::put(c, crate::ahead::NODES, &["node.example"])?;
+            let base = Risk::load(c, &cfg)?;
+            db::put(
+                c,
+                "risk",
+                &Risk {
+                    ahead_watch: false,
+                    ..base.clone()
+                },
+            )
+        })?;
         db::write(&mut c, |c| {
             let base = Risk::load(c, &cfg)?;
             let new = Risk {
@@ -2677,6 +2798,9 @@ mod tests {
         })?;
         let (check, risks) = (text(&c, &cfg, &w, T)?, risk_page(&c, &cfg, &w, T)?);
         assert!(check.contains("，提前看开（只记录）"), "{check}");
+        for page in [&check, &risks] {
+            assert!(!page.contains("AHEAD_WSS"), "{page}");
+        }
         let recorded = "\n提前看：开（只记录节点提前推送的平台结算交易，不下单；发 /ahead 看记录，/ahead off 关掉）\n";
         assert!(risks.contains(recorded), "{risks}");
         assert!(!check.contains("提前下单"), "{check}");
@@ -3890,6 +4014,8 @@ mod tests {
             pre_buy_shares: ZERO,
             is_add: false,
             requote_attempt: 0,
+            part_by_design: false,
+            written_off: None,
             terminal_reason: None,
             submit_book: None,
             exec_timing: None,

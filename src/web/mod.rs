@@ -545,10 +545,12 @@ struct QualityCache {
     value: Value,
 }
 /// 份额核对 of a day reads every fill of it again, and each new one changes what it says.
-/// It is worked out at most once a minute, whatever is stored in between.
+/// It is worked out at most once a minute, whatever fills come in between. A change that a
+/// person made shows at once, from wherever it was made.
 struct SharesCache {
     day: Option<i64>,
     minute_bucket: i64,
+    settings: review::SettingsStamp,
     value: Value,
 }
 /// Sliding-window metrics (24h/7d rankings and active market-lock expiry) refresh at most once
@@ -1073,20 +1075,23 @@ impl App {
                 View::Shares(day) => {
                     let t = now();
                     let minute_bucket = t.div_euclid(WINDOW_BUCKET_MS);
+                    let settings = review::SettingsStamp::load(&c)?;
                     let mut slot = app
                         .shares_cache
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner);
-                    match slot
-                        .as_ref()
-                        .filter(|hit| hit.day == day && hit.minute_bucket == minute_bucket)
-                    {
+                    match slot.as_ref().filter(|hit| {
+                        hit.day == day
+                            && hit.minute_bucket == minute_bucket
+                            && hit.settings == settings
+                    }) {
                         Some(hit) => hit.value.clone(),
                         None => {
                             let value = review::shares_view(&c, &app.cfg, &app.w, day, t)?;
                             *slot = Some(SharesCache {
                                 day,
                                 minute_bucket,
+                                settings,
                                 value: value.clone(),
                             });
                             value

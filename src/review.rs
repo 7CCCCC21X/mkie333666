@@ -220,6 +220,10 @@ pub fn rounds(c: &Connection, market: Option<&str>) -> Result<Vec<Round>> {
         let Ok(i) = serde_json::from_str::<Intent>(r.get_ref(1)?.as_str()?) else {
             continue;
         };
+        // It got less than can be held, for less than a cent. That is no round won or lost.
+        if i.written_off.is_some() {
+            continue;
+        }
         let open = matches!(status.as_str(), "PENDING" | "UNKNOWN");
         let f = &i.filled;
         let round_key = (i.market.clone(), i.leader.clone());
@@ -228,7 +232,11 @@ pub fn rounds(c: &Connection, market: Option<&str>) -> Result<Vec<Round>> {
             // A round begins with an entry that filled or still waits for its result.
             None if i.side == Side::Buy && (open || f.qty > ZERO) => {
                 let decided: Option<i64> = r.get(2)?;
-                let delay_ms = delay(c, live, &i, decided, r.get(3)?, r.get(4)?, r.get(5)?)?;
+                // No block held the buy when it was ordered for. Its times begin with the
+                // push.
+                let ahead = i.source.starts_with(crate::engine::AHEAD_ID);
+                let block = r.get::<_, Option<i64>>(5)?.filter(|_| !ahead);
+                let delay_ms = delay(c, live, &i, decided, r.get(3)?, r.get(4)?, block)?;
                 found.push(Scan {
                     x: Round {
                         market: i.market.clone(),
@@ -253,7 +261,7 @@ pub fn rounds(c: &Connection, market: Option<&str>) -> Result<Vec<Round>> {
                         fee: ZERO,
                         fee_cash: ZERO,
                         rebate: ZERO,
-                        ahead: i.source.starts_with(crate::engine::AHEAD_ID),
+                        ahead,
                     },
                     bought_net: [ZERO; 2],
                     sold_dir: [ZERO; 2],
@@ -2025,6 +2033,13 @@ pub fn page_for(c: &Connection, cfg: &Config, w: &Watchlist, arg: &str, t: i64) 
             [None, None] => Ok(()),
         }
         .ok();
+        let landed = crate::landing::landings(c, from, to, usize::MAX)?;
+        if let Some(line) = landed.followed.line() {
+            write!(s, "\n买单成交比对方晚几个区块：{line}").ok();
+        }
+        if let Some(line) = landed.ahead.line() {
+            write!(s, "\n上链前下的单，成交比对方晚几个区块：{line}").ok();
+        }
         s.push_str("\n\n按跟单对象：");
         for (a, x) in by_leader(of(day)) {
             write!(s, "\n{}：{}", names.of(&a), x.line()).ok();
@@ -3120,6 +3135,26 @@ impl StatsStamp {
             locks_count,
             kv_hash: h.finish(),
         })
+    }
+}
+
+/// What a person has set, from wherever: whom the bot copies and how much. It stands still
+/// while fills come in. The graph of accounts is not in it, as each scan saves that.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsStamp(u64);
+impl SettingsStamp {
+    pub fn load(c: &Connection) -> Result<Self> {
+        let mut h = DefaultHasher::new();
+        let mut q = c.prepare_cached(
+            "SELECT key,value FROM kv
+             WHERE key IN ('live','risk','follow','wallet_rules','muted_accounts',
+                 'deleted_accounts','poly_accounts','poly_names')
+             ORDER BY key",
+        )?;
+        for row in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            row?.hash(&mut h);
+        }
+        Ok(Self(h.finish()))
     }
 }
 

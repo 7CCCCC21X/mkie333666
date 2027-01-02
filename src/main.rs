@@ -297,10 +297,11 @@ async fn serve(
     );
     let ms = net::load_markets(markets)?;
     // Host names only, for the full check: a node address can carry an access key.
-    let mut nodes = None;
+    let (mut nodes, mut ahead_nodes) = (None, vec![]);
     let service = if feed == "network" {
         let clients = ReadClients::load()?;
         nodes = Some(clients.hosts());
+        ahead_nodes = clients.ahead_hosts();
         let net = Network::new(path, cfg.clone(), w.clone(), clients, ms)?;
         net.set_full_book_archive(net::archive_books_enabled());
         Some(net)
@@ -346,6 +347,7 @@ async fn serve(
         db::put(c, "started", &t0)?;
         check::record_build(c)?;
         db::put(c, "feed", &feed)?;
+        db::put(c, ahead::NODES, &ahead_nodes)?;
         match &nodes {
             Some(n) => db::put(c, "nodes", n)?,
             None => {

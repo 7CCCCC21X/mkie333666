@@ -6178,6 +6178,18 @@ fn node_lists_are_parsed_in_order_and_errors_never_show_an_address() -> Result<(
         parse_endpoints("BSC_WSS", "wss", "wss://a.example/ws")?.len(),
         1
     );
+    // The nodes of the watch go by the same rules, and its errors name the setting.
+    let watch = |text: &str| parse_endpoints(super::http::AHEAD_WSS, "wss", text);
+    assert_eq!(watch("wss://a.example/ws，wss://b.example/")?.len(), 2);
+    let five = (1..=5).map(|n| format!("wss://{n}.example/key-{n}"));
+    let five = five.collect::<Vec<_>>().join(",");
+    for (text, error) in [
+        ("ws://a.example/key-one", "AHEAD_WSS 须使用 wss"),
+        (&*five, "AHEAD_WSS 须填 1 至 4 个地址"),
+    ] {
+        let e = format!("{:#}", watch(text).unwrap_err());
+        assert!(e.contains(error) && !e.contains("key-"), "{e}");
+    }
     Ok(())
 }
 

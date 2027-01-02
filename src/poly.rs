@@ -25,8 +25,8 @@ use std::collections::BTreeMap;
 mod bets;
 pub(crate) use bets::settle_order;
 pub use bets::{
-    EXCHANGES, FILLED, Piece, SOURCE, Total, Trade, fresh, is_fill, millionths, piece, round_name,
-    round_start, series, tokens, trade,
+    EXCHANGES, FILL_ID, FILLED, Piece, SOURCE, Total, Trade, fresh, is_fill, millionths, piece,
+    round_name, round_start, series, tokens, trade,
 };
 
 /// What the id of an account on Polymarket starts with. Its address follows.

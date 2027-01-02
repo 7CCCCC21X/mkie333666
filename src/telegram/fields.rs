@@ -488,7 +488,7 @@ pub(super) fn for_all(f: &Field<WalletRule>, r: &Risk, cfg: &Config) -> String {
 /// The minutes a wallet rests after its losses in a row, where it has no number of its own.
 fn cooldown(r: &Risk) -> u32 {
     match r.wallet_cooldown_mins {
-        0 => 30,
+        0 => risk::DEFAULT_COOLDOWN_MINS,
         n => n,
     }
 }

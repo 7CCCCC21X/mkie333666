@@ -213,7 +213,7 @@ impl BatchCard {
         };
         let mut last = vec![head.close()];
         // Never let a person confirm addresses that Telegram would cut off.
-        if !screen.fits() {
+        if !screen.fits(head) {
             screen.text = format!(
                 "{}\n这次有 {} 个地址，清单超过一条消息的长度，显示不全，所以不能确认，也没有保存任何改动。请分批发送，建议每次 20 个以内。",
                 desk.head("批量配置")?,

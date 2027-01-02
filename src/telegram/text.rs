@@ -30,11 +30,16 @@ pub(super) const PAGE_FOOT_MARGIN: usize = 24;
 /// (`/list`, `/review`, `/rank`) arrive complete instead of losing trailing lines.
 /// Short messages are returned unchanged as a single item.
 pub(super) fn split_pages(text: &str) -> Vec<String> {
+    split_within(text, MESSAGE_UNITS)
+}
+/// The same for pages of at most `most` units, where each shares its message with something
+/// else.
+pub(super) fn split_within(text: &str, most: usize) -> Vec<String> {
     let units = |s: &str| s.encode_utf16().count();
-    if units(text) <= MESSAGE_UNITS {
+    if units(text) <= most {
         return vec![text.to_owned()];
     }
-    let room = MESSAGE_UNITS - PAGE_FOOT_MARGIN;
+    let room = most - PAGE_FOOT_MARGIN;
     let mut pages: Vec<String> = vec![];
     let mut cur = String::new();
     let mut cur_u = 0usize;
@@ -91,7 +96,7 @@ pub(super) fn split_pages(text: &str) -> Vec<String> {
     for (i, page) in pages.iter_mut().enumerate() {
         let foot = format!("\n（第 {}/{total} 页）", i + 1);
         if i + 1 == total && overflowed {
-            let keep = MESSAGE_UNITS - units(CUT) - units(&foot);
+            let keep = most - units(CUT) - units(&foot);
             let mut used = 0;
             let kept: String = page
                 .chars()

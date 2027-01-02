@@ -4,6 +4,8 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
+/// Starts the code of a button that only shows a page. The name of the page follows.
+pub(super) const PAGE: &str = "v:";
 /// Telegram takes no longer code than this with a button.
 pub(super) const CODE_BYTES: usize = 64;
 /// A card takes nothing more this long after the last thing its person did with it.
@@ -71,7 +73,7 @@ impl Screen {
     pub(super) fn read_only(mut self) -> Self {
         for row in &mut self.rows {
             row.retain(|b| match &b.to {
-                To::Code(code) => code.starts_with("v:"),
+                To::Code(code) => code.starts_with(PAGE),
                 To::Page(_) => true,
             });
         }
@@ -98,8 +100,14 @@ impl Screen {
         json!({ "inline_keyboard": rows })
     }
     /// Whether the text fits in one message, so that nothing a person confirms is cut off.
-    pub(super) fn fits(&self) -> bool {
-        self.text.encode_utf16().count() <= MESSAGE_UNITS
+    /// With the note that will stand over it, if there is one.
+    pub(super) fn fits(&self, head: &Head) -> bool {
+        let units = |text: &str| text.encode_utf16().count();
+        let over = head
+            .note
+            .as_deref()
+            .map_or(0, |note| units(&noted_over(note)));
+        over + units(&self.text) <= MESSAGE_UNITS
     }
     /// The message that shows it, in `chat`.
     pub(super) fn body(&self, chat: i64) -> Value {
@@ -231,6 +239,10 @@ pub(super) struct Question {
     /// Shown in the empty reply box. Telegram allows 64 characters.
     pub(super) hint: String,
 }
+/// How a note stands over the text of a card.
+fn noted_over(note: &str) -> String {
+    format!("⚠️ {note}\n\n")
+}
 /// The words of a button's code: what to do, and with what.
 pub(super) fn words(code: &str) -> (&str, &str) {
     code.split_once('.').unwrap_or((code, ""))
@@ -280,7 +292,7 @@ impl Session {
             Card::Control(card) => card.screen(desk, &self.head)?,
         };
         if let Some(note) = self.head.note.take() {
-            screen.text = format!("⚠️ {note}\n\n{}", screen.text);
+            screen.text = noted_over(&note) + &screen.text;
         }
         let (start, end) = (self.head.code(""), format!(".{}", self.head.picture));
         let offered = |b: &Button| match &b.to {

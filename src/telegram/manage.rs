@@ -332,15 +332,14 @@ fn wallet_page(desk: &Desk, id: &str, page: usize) -> Result<Screen> {
     Ok(screen)
 }
 /// A page of a text that may be too long for one message.
-fn paged(desk: &Desk, title: &str, text: &str, page: usize) -> Result<(Screen, usize)> {
+pub(super) fn paged(desk: &Desk, title: &str, text: &str, page: usize) -> Result<(Screen, usize)> {
     let head = desk.head(title)?;
-    let parts = split_pages(&format!("{head}\n{text}"));
+    // Every page begins with the head, which the cut leaves room for.
+    let room = MESSAGE_UNITS - head.encode_utf16().count() - 1;
+    let parts = split_within(text, room);
     let pages = parts.len();
     let text = parts.into_iter().nth(page.clamp(1, pages) - 1);
-    let mut text = text.unwrap_or_default();
-    if !text.starts_with('【') {
-        text = format!("{head}\n{text}");
-    }
+    let text = format!("{head}\n{}", text.unwrap_or_default());
     Ok((Screen { text, rows: vec![] }, pages))
 }
 /// `/tracking`: what is followed by net position, and a way to take over what waits.
@@ -451,9 +450,14 @@ impl Bot {
                 }
             })
         });
-        let screen = built.unwrap_or_else(|e| Screen {
-            text: format!("这一页没有读出来：{e:#}"),
-            rows: vec![vec![key("🔄 再试一次", format!("v:{code}"))]],
+        let screen = built.unwrap_or_else(|e| {
+            // A filter can be longer than the code of a button.
+            let again = format!("{PAGE}{code}");
+            let again = (again.len() <= CODE_BYTES).then(|| key("🔄 再试一次", again));
+            Screen {
+                text: format!("这一页没有读出来：{e:#}"),
+                rows: again.into_iter().map(|again| vec![again]).collect(),
+            }
         });
         match private {
             true => screen,
@@ -477,8 +481,8 @@ impl Bot {
             {
                 return self.card_for(db, m, *mode == Mode::Poly, time);
             }
-            Ask::Switches if private => return self.control_for(db, m, '1', time).map(Some),
-            Ask::Settings if private => return self.control_for(db, m, '2', time).map(Some),
+            Ask::Switches if private => return self.control_for(db, m, "1", time).map(Some),
+            Ask::Settings if private => return self.control_for(db, m, "2", time).map(Some),
             Ask::Prompt(Mode::Poly) if private => {
                 let screen = self.view(db, "l:oa:1", private);
                 let calls = vec![self.page_call(m, screen), prompt_call(m.chat, Mode::Poly)];
@@ -559,7 +563,7 @@ impl Bot {
         &self,
         db: &mut Connection,
         m: &Heard,
-        tab: char,
+        tab: &str,
         time: i64,
     ) -> Result<Vec<Call>> {
         let (s, screen) = self.control(db, m.chat, m.user, tab, time)?;
@@ -570,14 +574,13 @@ impl Bot {
         db: &mut Connection,
         chat: i64,
         user: i64,
-        tab: char,
+        tab: &str,
         time: i64,
     ) -> Result<(Session, Screen)> {
         read(db, |c| {
             let desk = self.desk(c, user, time)?;
             let card = Card::Control(Box::new(ControlCard::open(&desk, tab)?));
             let mut s = Session::new(&desk, card, chat, 0)?;
-            s.head.page = tab.to_string();
             let screen = s.draw(&desk)?;
             Ok((s, screen))
         })
@@ -681,9 +684,8 @@ impl Bot {
         what: &str,
     ) -> Result<Vec<Call>> {
         match what {
-            "1" | "2" | "3" => {
-                let tab = what.chars().next().unwrap_or('1');
-                let (s, screen) = self.control(db, tap.chat, tap.user, tab, tap.time)?;
+            "1" | "2" | "2b" | "3" => {
+                let (s, screen) = self.control(db, tap.chat, tap.user, what, tap.time)?;
                 self.opened_by_tap(db, tap, s, &screen, over)
             }
             "x" => {
@@ -910,7 +912,7 @@ impl TakeoverCard {
             key(picked("补齐到完整差额", full), head.code("set.full_sync")),
         ]];
         if !allowed {
-            rows.push(vec![key("⚙️ 去打开“允许手动接管”", "o:2")]);
+            rows.push(vec![key("⚙️ 去打开“允许手动接管”", "o:2b")]);
         }
         rows.push(vec![key("🔄 重新预览", head.code("again"))]);
         rows.push(match allowed {

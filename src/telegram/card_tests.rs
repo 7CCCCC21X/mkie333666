@@ -1974,6 +1974,19 @@ fn alerts_carry_buttons_only_where_they_lead_somewhere() -> Result<()> {
         "🌐 打开主页",
     ];
     let about_poly = ["🟢 配置跟单", "👀 只观察", "📊 详情", "🌐 打开主页"];
+    // As the bot names what an account did there.
+    let bet = crate::poly::Trade {
+        account: plain.into(),
+        tx: hash.clone(),
+        slug: "btc-updown-5m-1800000000".into(),
+        side: Side::Buy,
+        outcome: Some(Direction::U),
+        qty: ONE,
+        cash: ONE,
+        taker: Some(true),
+        time: 1,
+        name: String::new(),
+    };
     let missed = ["⚙️ 调整该钱包参数", "📋 今日未跟排查"];
     for (id, kind, text, buttons, site) in [
         (
@@ -2020,7 +2033,7 @@ fn alerts_carry_buttons_only_where_they_lead_somewhere() -> Result<()> {
             "a",
         ),
         (
-            format!("decision:{hash}:2"),
+            format!("decision:{}", bet.key()),
             "首笔观察",
             format!("乙（Poly） {plain}\n仅观察\n{poly_home}"),
             &about_poly[..],
@@ -2918,5 +2931,359 @@ async fn a_reply_wakes_the_sender() -> Result<()> {
         start.elapsed() >= Duration::from_millis(200),
         "looks by itself as well"
     );
+    Ok(())
+}
+
+// ------------------------------------------------------------------- found by a later review
+
+/// A value is only waited for as long as the person does nothing else with the cards. A word
+/// that was written later for somebody or something else is no value for an old draft.
+#[test]
+fn a_question_ends_with_whatever_the_person_does_next() -> Result<()> {
+    type Next = fn(&mut Chat, i64) -> Result<()>;
+    let nexts: [(&str, Next); 6] = [
+        ("another value", |chat, card| chat.tap(card, "5%").map(drop)),
+        ("saved", |chat, card| chat.tap(card, "确认保存").map(drop)),
+        ("closed", |chat, card| chat.tap(card, "取消").map(drop)),
+        ("another card", |chat, _| chat.say(SECOND).map(drop)),
+        ("a page", |chat, _| chat.say("/manage").map(drop)),
+        ("a page turned", |chat, _| {
+            let list = chat.say("/manage")?;
+            chat.tap(list, "下一页").map(drop)
+        }),
+    ];
+    for (what, next) in nexts {
+        let mut chat = Chat::new()?;
+        let card = chat.say(&format!("{ONE_ADDRESS} 鲸鱼A 3%"))?;
+        chat.tap_new(card, "自定义比例")?;
+        next(&mut chat, card)?;
+        let before = (chat.state()?, chat.session(card)?.card);
+        let heard = chat.say_all("7%", None)?;
+        assert!(heard.is_empty(), "{what}: {}", chat.text(heard[0]));
+        let now = (chat.state()?, chat.session(card)?.card);
+        assert_eq!(
+            serde_json::to_value(&now.1)?,
+            serde_json::to_value(&before.1)?,
+            "{what}"
+        );
+        assert_eq!(now.0, before.0, "{what}");
+    }
+    // The reply box itself still leads to the card, as long as that is open.
+    let mut chat = Chat::new()?;
+    let card = chat.say(ONE_ADDRESS)?;
+    let ask = chat.tap_new(card, "自定义比例")?;
+    chat.tap(card, "5%")?;
+    assert!(chat.say_all("7%", Some(ask))?.is_empty());
+    assert!(chat.has(card, "✓ ✏️ 7%"));
+    Ok(())
+}
+
+/// "Only this one" takes accounts on Polymarket off as well, and turns automatic following
+/// off. What has changed there since the card was drawn has not been seen by anybody.
+#[test]
+fn only_it_takes_nobody_off_whom_the_card_did_not_show() -> Result<()> {
+    for auto in [false, true] {
+        let mut chat = Chat::new()?;
+        let card = chat.say(&format!("{ONE_ADDRESS} 鲸鱼A"))?;
+        chat.tap(card, "只跟它")?;
+        assert!(!chat.text(card).contains("Poly 名单里"));
+        if auto {
+            follow::set_auto(&chat.c, true, now())?;
+        } else {
+            let items = [Item {
+                address: SECOND.into(),
+                follow: true,
+                name: "波利".into(),
+            }];
+            crate::poly::change(
+                &chat.c,
+                &chat.cfg,
+                &items,
+                false,
+                By::Web,
+                now(),
+                &crate::poly::revision(&crate::poly::accounts(&chat.c)?)?,
+            )?;
+        }
+        let before = chat.state()?;
+        let said = chat.tap(card, "确认保存")?;
+        assert!(said.starts_with("没有保存："), "{auto}: {said}");
+        assert_eq!(chat.state()?, before, "{auto}");
+        // Now it says so, and a second confirmation does it.
+        let shown = match auto {
+            true => "自动跟单现在开着",
+            false => "Poly 名单里跟单的账号",
+        };
+        assert!(chat.text(card).contains(shown), "{}", chat.text(card));
+        assert_eq!(chat.tap(card, "确认保存")?, "已保存生效");
+        assert!(!follow::auto(&chat.c)?);
+        assert!(crate::poly::accounts(&chat.c)?.values().all(|x| !x.follow));
+    }
+    // Every other change of the account has nothing to do with these two.
+    let mut chat = Chat::new()?;
+    let card = chat.say(&format!("{ONE_ADDRESS} 鲸鱼A"))?;
+    follow::set_auto(&chat.c, true, now())?;
+    assert_eq!(chat.tap(card, "确认保存")?, "已保存生效");
+    Ok(())
+}
+
+/// What is said over a card takes room as well. Nothing that Telegram would cut off can be
+/// confirmed, with or without it.
+#[test]
+fn a_list_that_only_fits_without_the_note_over_it_is_not_confirmed() -> Result<()> {
+    // Notes that are `more` units long in all.
+    let list = |more: usize| -> String {
+        let of = |n: usize| more / 46 + usize::from(n <= more % 46);
+        let line = |n: usize| format!("0x{n:040x} {}", "长".repeat(of(n)));
+        (1..=46).map(line).collect::<Vec<_>>().join("\n")
+    };
+    let units = |chat: &Chat, card: i64| chat.text(card).encode_utf16().count();
+    let mut chat = Chat::new()?;
+    let card = chat.say(&list(92))?;
+    let most = 92 + MESSAGE_UNITS - units(&chat, card);
+    let mut seen = [false; 2];
+    for less in (0..160).step_by(20) {
+        let mut chat = Chat::new()?;
+        let card = chat.say(&list(most - less))?;
+        assert_eq!(units(&chat, card), MESSAGE_UNITS - less);
+        assert!(chat.has(card, "确认批量保存"), "{less}");
+        let other = [Item {
+            address: THIRD.into(),
+            follow: true,
+            name: String::new(),
+        }];
+        follow::change(&chat.c, &chat.cfg, &chat.w, &other, By::Web, now())?;
+        assert!(chat.tap(card, "确认批量保存")?.starts_with("没有保存："));
+        let text = chat.text(card);
+        assert!(text.starts_with("⚠️ 没有保存："), "{text}");
+        let whole = text.contains(&format!("0x{:040x}", 46)) && !text.contains("已截断");
+        let can = chat.has(card, "确认批量保存");
+        assert!(whole || !can, "{less}: a cut list can be confirmed");
+        seen[usize::from(can)] = true;
+    }
+    assert_eq!(seen, [true, true], "both sides of the limit are tried");
+    Ok(())
+}
+
+/// The ledger keeps some values in another form than they were picked in: the part of a
+/// switch that is off is none, and a value that says the same as the one in force is no
+/// change. The card says what will really be kept.
+#[test]
+fn the_control_card_tells_what_is_really_kept() -> Result<()> {
+    let mut chat = Chat::new()?;
+    let card = chat.say("/switches")?;
+    for (switch, part, value) in [
+        ("盘口不足缩量", "缩量最低比例", "80%"),
+        ("漏单补齐", "补齐有效期", "60 秒"),
+    ] {
+        chat.tap(card, "执行开关")?;
+        chat.tap(card, switch)?;
+        chat.tap(card, "资金与上限")?;
+        chat.tap(card, "更多参数")?;
+        chat.tap(card, part)?;
+        chat.tap(card, value)?;
+        assert!(chat.text(card).contains(&format!("\n• {part}：")), "{part}");
+        chat.tap(card, "执行开关")?;
+        chat.tap(card, switch)?;
+        assert!(
+            !chat.text(card).contains(&format!("\n• {part}：")),
+            "{part}"
+        );
+    }
+    assert!(
+        chat.text(card).contains("没有待应用的改动"),
+        "{}",
+        chat.text(card)
+    );
+    chat.tap(card, "资金与上限")?;
+    chat.tap(card, "单笔上限")?;
+    chat.tap(card, "20 U")?;
+    chat.tap(card, "确认应用")?;
+    let said = chat.text(card);
+    assert!(
+        said.contains("1 项改动") && !said.contains("最低比例") && !said.contains("有效期"),
+        "{said}"
+    );
+    let risk = chat.risk()?;
+    assert_eq!((risk.min_fill_ratio, risk.catchup_max_age_ms), (ZERO, 0));
+    // Half an hour is what the cool-down is without being set.
+    chat.tap(card, "继续修改")?;
+    chat.tap(card, "更多参数")?;
+    chat.tap(card, "冷却时间")?;
+    chat.tap(card, "30 分钟")?;
+    assert!(chat.text(card).contains("没有待应用的改动"));
+    chat.tap(card, "执行开关")?;
+    chat.tap(card, "新号自动跟单")?;
+    let (version, audits) = (risk::risk_version(&chat.c)?, chat.audits("risk")?.len());
+    chat.tap(card, "确认应用")?;
+    assert!(follow::auto(&chat.c)?);
+    assert_eq!(risk::risk_version(&chat.c)?, version);
+    assert_eq!(
+        chat.audits("risk")?.len(),
+        audits,
+        "no change of the limits"
+    );
+    Ok(())
+}
+
+/// A note lasts for every account that can have one.
+#[test]
+fn a_note_lasts_on_an_account_of_the_file_and_on_one_with_a_long_name() -> Result<()> {
+    let mut chat = Chat::new()?;
+    let a = chat.w.accounts[0].address.clone();
+    let card = chat.say(&a)?;
+    chat.tap(card, "删除账号")?;
+    chat.tap(card, "确认删除")?;
+    let card = chat.say(&format!("{a} 新名字"))?;
+    chat.tap(card, "确认保存")?;
+    let name = |chat: &Chat, a: &str| -> Result<String> {
+        Ok(crate::monitor::Graph::load(&chat.c, &chat.w)?.accounts[a]
+            .name
+            .clone())
+    };
+    assert_eq!(name(&chat, &a)?, "新名字");
+    assert!(
+        chat.text(card).contains("\n新名字\n"),
+        "{}",
+        chat.text(card)
+    );
+    // Deleted and added again without a name, it is called as the last time.
+    let card = chat.say(&a)?;
+    chat.tap(card, "删除账号")?;
+    chat.tap(card, "确认删除")?;
+    let card = chat.say(&a)?;
+    chat.tap(card, "确认保存")?;
+    assert_eq!(name(&chat, &a)?, "新名字");
+    // A name longer than a note can be, as the site gives some.
+    let mut g = crate::monitor::Graph::load(&chat.c, &chat.w)?;
+    let long = format!("{}\u{7}", "很长的名字".repeat(9));
+    let mut other = g.accounts[&a].clone();
+    (other.address, other.name) = (SECOND.into(), long);
+    g.accounts.insert(SECOND.into(), other);
+    g.save(&chat.c)?;
+    let card = chat.say(SECOND)?;
+    chat.tap(card, "👀 只观察")?;
+    let ask = chat.tap_new(card, "改备注")?;
+    chat.say_all("短", Some(ask))?;
+    assert_eq!(chat.tap(card, "确认保存")?, "已保存生效");
+    assert_eq!(name(&chat, SECOND)?, "短");
+    Ok(())
+}
+
+/// Small ones: a filter longer than a button can carry, a code without a page, the way to
+/// the switch of the takeover, and a way of taking over that cannot be previewed any more.
+#[test]
+fn what_cannot_be_shown_is_said_and_the_rest_stays_as_it_was() -> Result<()> {
+    let mut chat = Chat::new()?;
+    let page = chat.say(&format!("/tracking {}", "很长的筛选".repeat(12)))?;
+    assert!(!chat.text(page).is_empty());
+    let list = chat.say("/manage")?;
+    for code in ["v", "v:", "v:?"] {
+        chat.press(list, code)?;
+        assert!(chat.said.is_some(), "{code:?} leaves the button waiting");
+    }
+    let a = follow::list(&chat.c, &chat.cfg, &chat.w)?
+        .first()
+        .unwrap()
+        .clone();
+    chat.waiting(&a)?;
+    let page = chat.say("/tracking")?;
+    chat.tap(page, "预览手动接管")?;
+    let way = chat.code(page, "去打开");
+    let (_, new) = chat.press(page, &way)?;
+    let at = new.first().copied().unwrap_or(page);
+    assert!(chat.has(at, "允许手动接管"), "{:?}", chat.labels(at));
+    // It is gone when the other way is picked: the card stays with what it has shown.
+    let page = chat.say("/tracking")?;
+    chat.tap(page, "预览手动接管")?;
+    let shown = chat.text(page).to_owned();
+    assert!(chat.has(page, "✓ 只跟后续新增"));
+    chat.c
+        .execute("DELETE FROM kv WHERE key LIKE 'net_track:%'", [])?;
+    let said = chat.tap(page, "补齐到完整差额")?;
+    assert!(!said.is_empty());
+    assert!(chat.has(page, "✓ 只跟后续新增"), "{:?}", chat.labels(page));
+    assert_eq!(chat.text(page).lines().nth(3), shown.lines().nth(3));
+    Ok(())
+}
+
+/// A long report is cut between its lines, with the head on every page and the foot whole.
+#[test]
+fn the_pages_of_a_long_report_are_whole() -> Result<()> {
+    let chat = Chat::new()?;
+    let desk = chat.bot.desk(&chat.c, PERSON, now())?;
+    let lines: Vec<String> = (0..700)
+        .map(|n| format!("第 {n} 行，{}", "字".repeat(n % 23)))
+        .collect();
+    let (_, pages) = paged(&desk, "报告", &lines.join("\n"), 1)?;
+    assert!(pages > 2);
+    let mut all = vec![];
+    for page in 1..=pages {
+        let (screen, _) = paged(&desk, "报告", &lines.join("\n"), page)?;
+        assert!(screen.text.starts_with("【"), "{page}");
+        assert!(
+            screen.text.encode_utf16().count() <= MESSAGE_UNITS,
+            "{page}"
+        );
+        assert!(
+            screen.text.ends_with(&format!("（第 {page}/{pages} 页）")),
+            "{page}"
+        );
+        all.extend(
+            screen
+                .text
+                .lines()
+                .filter(|l: &&str| l.starts_with("第 "))
+                .map(str::to_owned),
+        );
+    }
+    assert_eq!(all, lines);
+    Ok(())
+}
+
+/// Two taps on the same confirmation in a row: the second shows the receipt again, and the
+/// first, which is not shown any more, has still kept the alerts of its change back.
+#[tokio::test]
+async fn a_second_tap_does_not_bring_back_the_alerts_of_the_change() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("cards.sqlite");
+    let url = api_like(|method, _| match method {
+        "sendmessage" => done(json!({"message_id": 500})),
+        _ => done(json!(true)),
+    })
+    .await?;
+    let bot = on_disk(&path, url)?;
+    let mut c = db::open(&path)?;
+    let person = |id: i64, text: &str| {
+        json!({"message": {"message_id": id, "chat": {"id": PERSON, "type": "private"},
+            "from": {"id": PERSON}, "text": text}})
+    };
+    let opened = bot.react(&mut c, &person(1, &format!("{ONE_ADDRESS} 鲸鱼A 3%")))?;
+    let code = opened[0].body["reply_markup"]["inline_keyboard"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|row| row.as_array().unwrap())
+        .find(|b| b["text"].as_str().unwrap().contains("确认保存"))
+        .unwrap()["callback_data"]
+        .clone();
+    let tap = |id: &str| {
+        json!({"callback_query": {"id": id, "from": {"id": PERSON}, "data": code,
+            "message": {"message_id": 500, "chat": {"id": PERSON, "type": "private"}}}})
+    };
+    let (first, second) = (bot.react(&mut c, &tap("a"))?, bot.react(&mut c, &tap("b"))?);
+    // Both are there before the sender comes to them.
+    let (send, inbox) = mpsc::unbounded_channel();
+    send.send(first)?;
+    send.send(second)?;
+    drop(send);
+    let db = Arc::new(std::sync::Mutex::new(db::open(&path)?));
+    bot.clone().run_calls(inbox, db).await;
+    let left: i64 = c.query_row(
+        "SELECT count(*) FROM delivery WHERE state='queued' AND chat=?",
+        [PERSON],
+        |r| r.get(0),
+    )?;
+    assert_eq!(left, 0, "the receipt says it already");
     Ok(())
 }

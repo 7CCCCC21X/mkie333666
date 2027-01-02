@@ -42,6 +42,16 @@ pub(super) enum After {
     /// A reply to it holds the addresses for this change.
     Prompt(Mode),
 }
+impl After {
+    /// Adds what was to be done after another call, which is not made.
+    fn take_in(&mut self, other: Self) {
+        match (&mut *self, other) {
+            (Self::Told(all), Self::Told(more)) => all.extend(more),
+            (Self::Nothing, other) => *self = other,
+            _ => {}
+        }
+    }
+}
 impl Call {
     fn plain(method: &'static str, body: Value) -> Self {
         Self {
@@ -290,11 +300,11 @@ impl Bot {
     fn asking_key(&self, chat: i64, user: i64) -> String {
         format!("{}:asking:{chat}:{user}", self.scope)
     }
-    /// A command or a button ends whatever confirmation was waited for before it, as in
-    /// `handle`.
+    /// A card or a page ends whatever was waited for before it: a confirmation, as in
+    /// `handle`, and the value that another card had asked for.
     fn end_waits(&self, c: &Connection, m: &Heard) -> Result<()> {
         let (chat, user) = (m.chat, m.user);
-        for what in ["confirm", "plan"] {
+        for what in ["confirm", "plan", "asking"] {
             let key = format!("{}:{what}:{chat}:{user}", self.scope);
             c.execute("DELETE FROM kv WHERE key=?", [key])?;
         }
@@ -332,6 +342,18 @@ impl Bot {
             let screen = Screen { text, rows: vec![] };
             vec![send(m.chat, &screen)]
         }))
+    }
+    /// Forgets the value that a card waits for, if one does. The reply box stays, and a reply
+    /// to it still finds its card.
+    fn stop_asking(&self, db: &mut Connection, chat: i64, user: i64) -> Result<()> {
+        let key = self.asking_key(chat, user);
+        if db::get::<Value>(db, &key)?.is_some() {
+            db::write(db, |c| {
+                c.execute("DELETE FROM kv WHERE key=?", [&key])?;
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
     /// What an update asks of the cards and of the pages with buttons.
     fn shown(&self, db: &mut Connection, update: &Value) -> Result<Option<Vec<Call>>> {
@@ -371,7 +393,7 @@ impl Bot {
     /// before the page is built, which takes longer than the rest.
     pub(super) fn quick(&self, update: &Value) -> Option<Call> {
         let (tap, may) = self.tap_of(&update["callback_query"])?;
-        (may && tap.code.starts_with("v:")).then(|| answer(tap.id, "", false))
+        (may && tap.code.starts_with(PAGE)).then(|| answer(tap.id, "", false))
     }
     /// What a tap comes to. Pages can be turned by everybody on the list, in every chat of
     /// this bot. Everything else takes the private chat of the person who taps.
@@ -387,9 +409,17 @@ impl Bot {
             )]);
         }
         let (family, rest) = tap.code.split_once(':').unwrap_or((tap.code, ""));
+        if tap.private {
+            // Who taps something else does not answer what a card has asked for.
+            self.stop_asking(db, tap.chat, tap.user)?;
+        }
         if family == "v" {
             let screen = self.view(db, rest, tap.private);
-            return Ok(vec![edit(tap.chat, tap.message, &screen)]);
+            let shown = edit(tap.chat, tap.message, &screen);
+            // A page is answered before it is built, except under a name that is none.
+            let answered = tap.code.starts_with(PAGE);
+            let calls = (!answered).then(|| answer(tap.id, "", false));
+            return Ok(calls.into_iter().chain([shown]).collect());
         }
         if !tap.private {
             let why = "群里只能看。要改设置，请私信机器人";
@@ -450,9 +480,11 @@ impl Bot {
                 }
                 State::Open => {}
             }
+            let before = s.card.clone();
             let why = match s.tap(&desk, code)? {
                 Step::Show => None,
-                Step::Anew => refused(s.rebase(&desk))?.err(),
+                // Without a new reading the card stays as it was shown.
+                Step::Anew => refused(s.rebase(&desk))?.err().inspect(|_| s.card = before),
                 Step::Refuse(why) => Some(why),
                 Step::Ask(question) => {
                     s.head.touched_ms = tap.time;
@@ -727,8 +759,6 @@ impl Bot {
             }
             if waits {
                 db::put(c, &asking, &(token, field, time))?;
-            } else {
-                c.execute("DELETE FROM kv WHERE key=?", [&asking])?;
             }
             Ok(calls)
         })
@@ -789,8 +819,10 @@ impl Bot {
             let Some(call) = queue.pop_front() else {
                 continue;
             };
-            // With a later picture of the same message waiting, this one is already old.
-            if queue.iter().any(|later| later.replaces(&call)) {
+            // With a later picture of the same message waiting, this one is already old. What
+            // is to be noted once it is there is then noted with the later one.
+            if let Some(later) = queue.iter_mut().find(|later| later.replaces(&call)) {
+                later.after.take_in(call.after);
                 continue;
             }
             self.place(call, &db).await;

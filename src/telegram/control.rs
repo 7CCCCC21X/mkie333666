@@ -48,7 +48,7 @@ fn lamp(on: bool) -> &'static str {
 }
 
 impl ControlCard {
-    pub(super) fn open(desk: &Desk, tab: char) -> Result<Self> {
+    pub(super) fn open(desk: &Desk, tab: &str) -> Result<Self> {
         let base = Risk::load(desk.c, desk.cfg)?;
         let auto = follow::auto(desk.c)?;
         let tier = TierConfig::load(desk.c)?;
@@ -63,11 +63,11 @@ impl ControlCard {
         })
     }
     /// The page to open again.
-    pub(super) fn tab(&self) -> char {
-        self.tab.chars().next().unwrap_or('1')
+    pub(super) fn tab(&self) -> &str {
+        &self.tab
     }
     pub(super) fn rebase(&mut self, desk: &Desk) -> Result<()> {
-        let now = Self::open(desk, '1')?;
+        let now = Self::open(desk, "1")?;
         self.next = merged(&self.base, &self.next, &now.base)?;
         self.tier = merged(&self.base_tier, &self.tier, &now.base_tier)?;
         if self.auto == self.base_auto {
@@ -77,15 +77,21 @@ impl ControlCard {
         Ok(())
     }
 
+    /// The limits before and after, as the ledger has them: what a save does not keep, such
+    /// as the part of a switch that is off, is no change, whatever was picked for it.
+    fn kept(&self, cfg: &Config) -> (Risk, Risk) {
+        (self.base.as_stored(cfg), self.next.as_stored(cfg))
+    }
     /// One line for everything the draft changes, old → new.
     fn changes(&self, desk: &Desk) -> Result<Vec<String>> {
         let cfg = desk.cfg;
         let mut lines = vec![];
-        if !self.base.same_for(&self.next, cfg, desk.live()?) {
+        let (base, next) = self.kept(cfg);
+        if !base.same_for(&next, cfg, desk.live()?) {
             for f in SWITCH_TABLE.iter().chain(&LIMIT_TABLE).chain(&FINER_TABLE) {
-                let (old, new) = (f.shown(&self.base, cfg), f.shown(&self.next, cfg));
+                let (old, new) = (f.shown(&base, cfg), f.shown(&next, cfg));
                 // How many have to agree is only a question where they have to.
-                let moot = f.code == "qn" && self.next.copy_mode != CopyMode::Quorum;
+                let moot = f.code == "qn" && next.copy_mode != CopyMode::Quorum;
                 if old != new && !moot {
                     lines.push(format!("{}：{old} → {new}", f.name));
                 }
@@ -228,10 +234,10 @@ impl ControlCard {
         rows.insert(0, tabs);
         let mut screen = Screen { text: s, rows };
         if !changes.is_empty() {
-            if problems.is_empty() && screen.fits() {
+            if problems.is_empty() && screen.fits(head) {
                 let label = format!("✅ 确认应用（{} 项改动）", changes.len());
                 screen.rows.push(vec![head.confirm(&label, "ok")]);
-            } else if !screen.fits() {
+            } else if !screen.fits(head) {
                 screen.text = format!(
                     "{}\n这次的改动太多，一条消息显示不全，所以不能一起确认。请点“重置草稿”，分几次改。",
                     desk.head("总控台")?
@@ -284,8 +290,9 @@ impl ControlCard {
             .filter(|f| f.code != "qn" || quorum)
             .collect();
         let mut s = String::from("资金与风控上限（对全部账号）");
+        let (_, next) = self.kept(desk.cfg);
         for f in &shown {
-            s.push_str(&format!("\n{}：{}", f.name, f.shown(&self.next, desk.cfg)));
+            s.push_str(&format!("\n{}：{}", f.name, f.shown(&next, desk.cfg)));
         }
         let t = TotalLoss::load(desk.c, &self.base)?;
         if let Some(t) = t.filter(|_| self.next.total_loss > ZERO) {
@@ -302,8 +309,9 @@ impl ControlCard {
             .filter(|f| f.code != PAPER_ONLY || !live)
             .collect();
         let mut s = String::from("更多参数（对全部账号）");
+        let (_, next) = self.kept(desk.cfg);
         for f in &shown {
-            s.push_str(&format!("\n{}：{}", f.name, f.shown(&self.next, desk.cfg)));
+            s.push_str(&format!("\n{}：{}", f.name, f.shown(&next, desk.cfg)));
         }
         let mut rows = in_rows(self.values(desk, head, "n", &shown, false), 2);
         rows.push(vec![key("⬅️ 返回资金与上限", head.code("tab.2"))]);
@@ -318,11 +326,12 @@ impl ControlCard {
         fields: &[&Field<Risk>],
         with_value: bool,
     ) -> Vec<Button> {
+        let (base, next) = self.kept(desk.cfg);
         fields
             .iter()
             .map(|f| {
-                let value = f.shown(&self.next, desk.cfg);
-                let changed = value != f.shown(&self.base, desk.cfg);
+                let value = f.shown(&next, desk.cfg);
+                let changed = value != f.shown(&base, desk.cfg);
                 let mark = if changed { "✏️ " } else { "" };
                 let label = match with_value {
                     true => format!("{mark}{} {value}", f.name),
@@ -559,7 +568,7 @@ impl ControlCard {
         for line in &lines {
             s.push_str(&format!("\n• {line}"));
         }
-        let now = Self::open(desk, '1')?;
+        let now = Self::open(desk, "1")?;
         s.push_str(&format!(
             "\n\n现在：{}\n{}，单笔最多 {} U，单场最多 {} U，今日亏损上限 {} U",
             standing(desk)?,

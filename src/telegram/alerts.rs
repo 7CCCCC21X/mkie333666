@@ -54,8 +54,14 @@ fn account_of(id: &str) -> Option<(bool, String)> {
 /// The account an alert is about: the one its id names, or the first in its text, where the
 /// link to its page says which site it is on.
 fn subject(job: &Delivery) -> Option<(bool, String)> {
-    if let Some(found) = job.id.split(':').find_map(account_of) {
-        return Some(found);
+    // What an account did on Polymarket is named by its plain address there. The site stands
+    // at the head of that name: `decision:poly:<tx>:<account>:…`.
+    let there = job
+        .id
+        .split_once(':')
+        .is_some_and(|(_, of)| of.starts_with(crate::poly::FILL_ID));
+    if let Some((poly, address)) = job.id.split(':').find_map(account_of) {
+        return Some((poly || there, address));
     }
     let words = || {
         job.text

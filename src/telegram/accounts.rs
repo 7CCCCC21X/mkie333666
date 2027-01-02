@@ -70,6 +70,9 @@ pub(super) struct Known {
     rule: WalletRule,
     /// Names the list as it is, so that a change is saved to no other.
     list: String,
+    /// The same for what "only this one" changes besides: see `beside`.
+    #[serde(default)]
+    beside: String,
     /// The same for the settings of single wallets and the limits for everybody.
     rules: String,
     /// Its money, its last bet and how following it went.
@@ -143,10 +146,17 @@ impl Known {
             called,
             rule,
             list,
+            beside: beside(desk)?,
             rules,
             facts,
         })
     }
+}
+/// Names the list of Polymarket and the switch of automatic following as they are. "Only
+/// this one" takes everybody off the one and turns the other off.
+fn beside(desk: &Desk) -> Result<String> {
+    let list = crate::poly::revision(&crate::poly::accounts(desk.c)?)?;
+    Ok(format!("{list}:{}", follow::auto(desk.c)?))
 }
 /// What is known of an account from its past.
 fn facts_of(desk: &Desk, id: &str, cash: Option<Amount>) -> Result<Vec<String>> {
@@ -603,7 +613,7 @@ impl AccountCard {
         let mut last = vec![head.close()];
         let mut screen = Screen { text: s, rows };
         if !e.lines.is_empty() && e.problems.is_empty() {
-            if screen.fits() {
+            if screen.fits(head) {
                 last.insert(0, head.confirm("✅ 确认保存", "ok"));
             } else {
                 screen.text = format!(
@@ -948,6 +958,9 @@ impl AccountCard {
         if list != self.was.list {
             bail!(Refused("名单刚才在别处改过".into()));
         }
+        if self.wish == Wish::Only && beside(desk)? != self.was.beside {
+            bail!(Refused("Poly 名单或自动跟单刚才在别处改过".into()));
+        }
         if risk::wallet_ratio_revision(c, cfg)? != self.was.rules {
             bail!(Refused("风控或单钱包设置刚才在别处改过".into()));
         }
@@ -1018,8 +1031,9 @@ impl AccountCard {
         if e.rename {
             // A note is not among what names the state of the list.
             let g = Graph::load(c, w)?;
-            let noted = g.accounts.get(&self.address).map(|x| x.name.trim());
-            if noted != Some(self.was.name.as_str()) {
+            let noted = g.accounts.get(&self.address);
+            let noted = noted.map(|x| crate::units::clip(x.name.trim(), follow::NAME));
+            if noted.as_deref() != Some(self.was.name.as_str()) {
                 bail!(Refused("备注刚才在别处改过".into()));
             }
             // The list may just have changed in this very write.

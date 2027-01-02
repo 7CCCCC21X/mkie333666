@@ -922,17 +922,19 @@ fn apply_change(
         }
     }
     // An account that comes back with another name does not keep the note of its first time.
+    // One of the file is called by the file with every start, so its new name is a note.
     let mut named = notes(c)?;
-    let mut renamed = false;
+    let before = named.clone();
+    let of_file = |a: &str| w.accounts.iter().find(|x| x.address == a);
     for r in changed.iter().filter(|r| r.state != State::Account) {
-        if let Some(note) = named.get_mut(&r.address)
-            && *note != r.name
-        {
-            note.clone_from(&r.name);
-            renamed = true;
+        let other = of_file(&r.address).is_some_and(|x| clip(&x.name, NAME) != r.name);
+        if r.name.is_empty() {
+            named.remove(&r.address);
+        } else if other || named.contains_key(&r.address) {
+            named.insert(r.address.clone(), r.name.clone());
         }
     }
-    if renamed {
+    if named != before {
         db::put(c, NOTES, &named)?;
     }
     crate::risk::bump_risk_version(c)?;

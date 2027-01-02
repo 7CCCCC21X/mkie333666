@@ -73,6 +73,8 @@ const MOST_STREAK: u32 = 20;
 const MOST_COOLDOWN_MINS: u32 = 1440;
 /// Maximum orderbook-triggered limit-wait duration in milliseconds.
 pub const MOST_LIMIT_WAIT_MS: u32 = 2000;
+/// How many minutes a wallet rests after a streak of losses where nothing is set.
+pub const DEFAULT_COOLDOWN_MINS: u32 = 30;
 /// Default minimum fillable ratio (95%) when dynamic partial-depth shrinking is enabled.
 pub const DEFAULT_MIN_FILL_RATIO: Amount = Amount(95 * ONE.0 / 100);
 /// Lowest permitted `min_fill_ratio` (10%) when dynamic shrinking is enabled; exchange `min_value` & `min_qty` remain hard floors.
@@ -1322,6 +1324,49 @@ impl Risk {
             _ => String::new(),
         }
     }
+    /// These settings in the form in which a change of them is kept. What says the same as
+    /// the config is left to the config, so that later edits of the file come through, and
+    /// the part of a switch that is off is as if it had never been set.
+    pub fn as_stored(&self, cfg: &Config) -> Self {
+        let mut new = self.clone();
+        if new.trigger == Some(cfg.trigger) {
+            new.trigger = None;
+        }
+        if new.window_ms == Some(cfg.window_ms) {
+            new.window_ms = None;
+        }
+        if new.max_price == Some(cfg.max_price) {
+            new.max_price = None;
+        }
+        if new.chase == Some(cfg.chase) {
+            new.chase = None;
+        }
+        if !new.dynamic_shrink || new.min_fill_ratio == DEFAULT_MIN_FILL_RATIO {
+            new.min_fill_ratio = ZERO;
+        }
+        if !new.catchup_enabled
+            || new.catchup_max_age_ms == crate::net_pos::DEFAULT_CATCHUP_MAX_AGE_MS
+        {
+            new.catchup_max_age_ms = 0;
+        }
+        if new.wallet_cooldown_mins == DEFAULT_COOLDOWN_MINS {
+            new.wallet_cooldown_mins = 0;
+        }
+        match new.copy_mode {
+            CopyMode::Independent => new.confirmations = None,
+            CopyMode::SingleLeader => {
+                if new.confirmations == Some(cfg.confirmations) {
+                    new.confirmations = None;
+                }
+            }
+            CopyMode::Quorum => {
+                if new.confirmations.is_none() {
+                    new.confirmations = Some(cfg.confirmations.max(2));
+                }
+            }
+        }
+        new
+    }
     /// Compares two configured snapshots, ignoring deprecated `capital` in live mode
     /// and treating `None` optional overrides as equal to `cfg` defaults.
     pub fn same_for(&self, other: &Self, cfg: &Config, live: bool) -> bool {
@@ -1343,6 +1388,10 @@ impl Risk {
                 0
             } else {
                 r.catchup_max_age_ms
+            },
+            wallet_cooldown_mins: match r.wallet_cooldown_mins {
+                DEFAULT_COOLDOWN_MINS => 0,
+                mins => mins,
             },
             ..r.clone()
         };
@@ -1869,7 +1918,7 @@ impl Risk {
     pub fn raises_for(&self, new: &Self, live: bool) -> bool {
         let weaker_streak = |old: u32, cur: u32| old > 0 && (cur == 0 || cur > old);
         let weaker_cap = |old: Amount, cur: Amount| old > ZERO && (cur == ZERO || cur > old);
-        let eff_cd = |m: u32| if m == 0 { 30 } else { m };
+        let eff_cd = |m: u32| if m == 0 { DEFAULT_COOLDOWN_MINS } else { m };
         let eff_catchup_age = |r: &Self| {
             if !r.catchup_enabled {
                 0
@@ -2913,40 +2962,7 @@ fn change_by(
         // Live mode spends directly from the execution wallet; keep capital unchanged.
         new.capital = current.capital;
     }
-    // Normalize overrides equal to config defaults back to None so future config-file
-    // edits are inherited cleanly.
-    if new.trigger == Some(cfg.trigger) {
-        new.trigger = None;
-    }
-    if new.window_ms == Some(cfg.window_ms) {
-        new.window_ms = None;
-    }
-    if new.max_price == Some(cfg.max_price) {
-        new.max_price = None;
-    }
-    if new.chase == Some(cfg.chase) {
-        new.chase = None;
-    }
-    if !new.dynamic_shrink || new.min_fill_ratio == DEFAULT_MIN_FILL_RATIO {
-        new.min_fill_ratio = ZERO;
-    }
-    if !new.catchup_enabled || new.catchup_max_age_ms == crate::net_pos::DEFAULT_CATCHUP_MAX_AGE_MS
-    {
-        new.catchup_max_age_ms = 0;
-    }
-    match new.copy_mode {
-        CopyMode::Independent => new.confirmations = None,
-        CopyMode::SingleLeader => {
-            if new.confirmations == Some(cfg.confirmations) {
-                new.confirmations = None;
-            }
-        }
-        CopyMode::Quorum => {
-            if new.confirmations.is_none() {
-                new.confirmations = Some(cfg.confirmations.max(2));
-            }
-        }
-    }
+    let new = new.as_stored(cfg);
     let problems = new.problems_for(live);
     if !problems.is_empty() {
         bail!(Refused(problems.join("；")));

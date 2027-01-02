@@ -3,6 +3,7 @@
 use super::signing::{Plan, Signer};
 use crate::{
     net::http::venue_client,
+    orders::{HASH_FAILED, SESSION_ENDS, SIGNING_FAILED, Sending, TOO_LATE},
     protocol::Protocol,
     telegram::secret,
     units::{hex, now},
@@ -352,6 +353,7 @@ impl Venue {
         path: &str,
         data: Option<Value>,
         token: Option<&str>,
+        steps: Option<&mut Sending>,
     ) -> Result<Value> {
         if now() < self.wait_until() {
             return Err(NotSent::local("交易接口退避中").into());
@@ -372,20 +374,26 @@ impl Venue {
         if let Some(jwt) = token {
             req = req.bearer_auth(jwt);
         }
-        let mut res = req
+        let req = req
             .header("x-api-key", self.api_key.clone())
-            .timeout(Duration::from_secs(4))
-            .send()
-            .await
-            .map_err(|e| {
-                // A connect error means DNS, TCP, TLS or the proxy failed before a
-                // connection existed, so no part of the request was written.
-                if e.is_connect() {
-                    anyhow::Error::new(NotSent::local("交易接口无法连接"))
-                } else {
-                    anyhow::anyhow!("交易请求未确认")
-                }
-            })?;
+            .timeout(Duration::from_secs(4));
+        let sent = now();
+        let res = req.send().await;
+        if let Some(steps) = steps {
+            // A connection that never came about carried nothing.
+            let left = !res.as_ref().is_err_and(reqwest::Error::is_connect);
+            steps.sent_ms = left.then_some(sent);
+            steps.answered_ms = res.is_ok().then(now);
+        }
+        let mut res = res.map_err(|e| {
+            // A connect error means DNS, TCP, TLS or the proxy failed before a
+            // connection existed, so no part of the request was written.
+            if e.is_connect() {
+                anyhow::Error::new(NotSent::local("交易接口无法连接"))
+            } else {
+                anyhow::anyhow!("交易请求未确认")
+            }
+        })?;
         let code = res.status().as_u16();
         let delay = res
             .headers()
@@ -474,7 +482,7 @@ impl Venue {
     }
     async fn request(&self, path: &str, data: Option<Value>, token: Option<&str>) -> Result<Value> {
         let mut value = self
-            .request_raw(Protocol::Legacy, path, data, token)
+            .request_raw(Protocol::Legacy, path, data, token, None)
             .await?;
         Ok(value["data"].take())
     }
@@ -485,7 +493,7 @@ impl Venue {
         data: Option<Value>,
         token: Option<&str>,
     ) -> Result<Value> {
-        let mut value = self.request_raw(protocol, path, data, token).await?;
+        let mut value = self.request_raw(protocol, path, data, token, None).await?;
         Ok(value["data"].take())
     }
     fn slot(&self) -> std::sync::MutexGuard<'_, Option<Session>> {
@@ -598,26 +606,38 @@ impl Venue {
     }
     /// Every refusal before `request` sends the body (or deterministic 4xx rejection) is `NotSent`.
     /// Places the order. Returns until when a speed bump holds it, if the market has one.
+    /// `steps` gets the time of every step that was reached, also when it fails.
     pub async fn submit(
         &self,
         plan: &Plan,
         expires: i64,
         session: &Session,
+        steps: &mut Sending,
     ) -> Result<Option<i64>> {
         if session.expires <= now() + 5000 {
-            return Err(NotSent::local("会话即将失效").into());
+            return Err(NotSent::local(SESSION_ENDS).into());
         }
-        let expected = plan.hash().map_err(|_| NotSent::local("订单哈希无效"))?;
+        steps.signing_ms = Some(now());
+        let expected = plan.hash().map_err(|_| NotSent::local(HASH_FAILED))?;
         let body = self
             .signer
             .order(plan)
-            .map_err(|_| NotSent::local("订单签名失败"))?;
+            .map_err(|_| NotSent::local(SIGNING_FAILED))?;
+        steps.signed_ms = Some(now());
         if now() > expires {
-            return Err(NotSent::local("请求前信号已过期").into());
+            return Err(NotSent::local(TOO_LATE).into());
         }
-        let d = self
-            .request_for(plan.protocol, "orders", Some(body), Some(&session.token))
+        let token = Some(session.token.as_str());
+        let mut d = self
+            .request_raw(
+                plan.protocol,
+                "orders",
+                Some(body),
+                token,
+                Some(&mut *steps),
+            )
             .await?;
+        let d = d["data"].take();
         let resp_hash = d["orderHash"].as_str().or_else(|| d["hash"].as_str());
         let resp_id = d["orderId"].as_str().or_else(|| d["id"].as_str());
         ensure!(
@@ -625,6 +645,7 @@ impl Venue {
                 && resp_id.is_some_and(|s| !s.is_empty()),
             "下单响应哈希不符"
         );
+        steps.accepted = true;
         // Null on a market whose speed bump does not lock removal, or that has none.
         Ok(match &d["removalLockedUntil"] {
             Value::Null => None,
@@ -657,6 +678,7 @@ impl Venue {
                 "orders/remove-by-hash",
                 Some(body),
                 Some(&s.token),
+                None,
             )
             .await?;
         let has_in = |field: &str| {

@@ -573,6 +573,7 @@ async fn polling_confirms_each_batch_once_and_then_drops_the_offset() -> Result<
                 "orders",
                 "decisions",
                 "shares",
+                "race",
                 "pnl",
                 "follow",
                 "poly",

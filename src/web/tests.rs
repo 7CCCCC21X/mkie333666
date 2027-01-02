@@ -1244,6 +1244,70 @@ async fn the_share_check_is_worked_out_once_a_minute() -> Result<()> {
     Ok(())
 }
 
+/// 谁跟得快 looks back over a day, or over as many hours as it is asked for, a week at most.
+/// It reads every fill of that time, so it is worked out at most once a minute.
+#[tokio::test]
+async fn the_comparison_covers_a_day_or_the_hours_it_is_asked_for() -> Result<()> {
+    let s = Console::start(true).await?;
+    for (path, hours) in [
+        ("/api/race", 24),
+        ("/api/race?hours=72", 72),
+        ("/api/race?hours=168", 168),
+    ] {
+        let a = s.get(path, Some(TOKEN)).await?;
+        assert_eq!((a.status, &a.body["hours"]), (200, &json!(hours)), "{path}");
+        assert_eq!(
+            (&a.body["live"], &a.body["races"]),
+            (&json!(true), &json!([]))
+        );
+        assert_eq!(a.body["spots"][3], json!(["same_after", "同块在后"]));
+    }
+    for bad in [
+        "hours=0",
+        "hours=169",
+        "hours=-1",
+        "hours=x",
+        "day=2026-12-16",
+        "hours",
+    ] {
+        let a = s.get(&format!("/api/race?{bad}"), Some(TOKEN)).await?;
+        assert_eq!(
+            (a.status, &a.body["error"]),
+            (400, &json!("小时数应为 1 到 168")),
+            "{bad}"
+        );
+    }
+    assert_eq!(s.get("/api/race", None).await?.status, 401);
+    // What is kept is for the hours it was worked out for, and goes with a change.
+    let kept = || s.app.race_cache.lock().unwrap().as_ref().map(|x| x.hours);
+    assert_eq!(kept(), Some(168));
+    s.app.clear_caches();
+    assert_eq!(kept(), None);
+    Ok(())
+}
+
+/// Puts an order into the ledger that followed the decision `source`, with `more` on top of
+/// what every order has, in place of the one of that name.
+fn kept_order(c: &rusqlite::Connection, hash: &str, source: &str, more: &Value) -> Result<()> {
+    let mut order = json!({
+        "id": hash, "hash": hash, "market": "7", "source": source, "leader": "0x1",
+        "dir": "U", "side": "BUY", "seq": 1, "target_qty": "0", "requested": "5",
+        "limit": "0.53", "vwap": "0.5", "slippage": "", "status": "CANCELLED",
+        "expected": {"qty": "0", "cash": "0", "fee": "0", "fee_in_received_asset": "0",
+            "avg": "0", "worst": "0", "impact": "", "full": true},
+        "filled": {"cash": "0", "qty": "0", "fee_asset": "0"},
+    });
+    for (k, v) in more.as_object().context("fields")? {
+        order[k] = v.clone();
+    }
+    let status = order["status"].as_str().context("status")?.to_owned();
+    c.execute(
+        "INSERT OR REPLACE INTO intents VALUES(?1,?1,'7',?2,?3,?4)",
+        rusqlite::params![hash, status, source, order.to_string()],
+    )?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn latency_view_splits_each_signal_into_stages_and_lists_saved_tests() -> Result<()> {
     let s = Console::start(false).await?;
@@ -1356,19 +1420,50 @@ async fn latency_view_splits_each_signal_into_stages_and_lists_saved_tests() -> 
         (&bet["wallet"], &bet["header"], &v["poly"]["recent"][1]),
         (&json!("poly-0xb"), &Value::Null, &Value::Null)
     );
-    // A live order counts from the decision until the venue answered.
+    // A live order counts from the decision until the venue answered. An older version noted
+    // the marker that it wrote before, and how long it took from there.
     db::put(&c, "live", &true)?;
     db::put(&c, "transmit:h1", &1250_i64)?;
     c.execute(
         "UPDATE decisions SET submit_us=180000 WHERE id='56:tx:1'",
         [],
     )?;
-    let live = report::latency(&c, &w, 10, 10)?;
-    let buy = &live["signals"]["recent"][1];
-    assert_eq!(
-        (&buy["order"], &buy["total"]),
-        (&json!(196.96), &json!(430.0))
-    );
+    let timing = |sending: Value| json!({"exec_timing": {"sending": sending}});
+    let never = json!({"cancel_source": "PREFLIGHT", "terminal_reason": "NOT_SENT:订单签名失败"});
+    for (what, more, order, total) in [
+        ("older, sent", json!({}), json!(196.96), 430.0),
+        ("older, never sent", never, Value::Null, 233.04),
+        (
+            "sent and answered",
+            timing(json!({"marked_ms": 1250, "sent_ms": 1260, "answered_ms": 1432})),
+            json!(198.96),
+            432.0,
+        ),
+        (
+            "sent, and no answer",
+            timing(json!({"marked_ms": 1250, "sent_ms": 1260})),
+            Value::Null,
+            233.04,
+        ),
+        (
+            "never sent",
+            timing(json!({"marked_ms": 1250, "signing_ms": 1251})),
+            Value::Null,
+            233.04,
+        ),
+    ] {
+        kept_order(&c, "h1", "56:tx:1", &more)?;
+        let live = report::latency(&c, &w, 10, 10)?;
+        let buy = &live["signals"]["recent"][1];
+        assert_eq!(
+            (&buy["order"], &buy["total"]),
+            (&order, &json!(total)),
+            "{what}"
+        );
+        // Only those with a time of their own are among the placed ones.
+        let placed = live["signals"]["orders"]["n"].as_u64().unwrap_or(0);
+        assert_eq!(placed, u64::from(!order.is_null()), "{what}");
+    }
     Ok(())
 }
 
@@ -1450,9 +1545,10 @@ fn orders_made_ahead_have_times_of_their_own() -> Result<()> {
     assert!(paper["poly"]["stages"]["total"].is_null());
     let nothing = &json!({});
     assert_eq!(&paper["execution"], nothing);
-    assert_eq!(paper["landing"]["ahead"]["unfilled"], 0);
+    assert_eq!(paper["landing"]["ahead"]["all"], 0);
 
-    // In the live ledger the request counts: gone at 1030, answered 180 ms later.
+    // In the live ledger the request counts. The marker before it was there at 1030, the
+    // request started at 1040 and was answered 170 ms later.
     db::put(&c, "live", &true)?;
     db::put(&c, "transmit:h1", &1030_i64)?;
     c.execute(
@@ -1460,50 +1556,90 @@ fn orders_made_ahead_have_times_of_their_own() -> Result<()> {
         [],
     )?;
     let id = format!("{}{tx}:{leader}:U", crate::engine::AHEAD_ID);
-    let order = json!({
-        "id": "i", "hash": "h1", "market": "7", "source": id, "leader": leader,
-        "dir": "U", "side": "BUY", "seq": 1, "target_qty": "0", "requested": "5",
-        "limit": "0.53", "vwap": "0.5", "slippage": "", "status": "CANCELLED",
-        "expected": {"qty": "0", "cash": "0", "fee": "0", "fee_in_received_asset": "0",
-            "avg": "0", "worst": "0", "impact": "", "full": true},
-        "filled": {"cash": "0", "qty": "0", "fee_asset": "0"},
-        "exec_timing": {"reserved_ms": 1015, "submit_ms": 180, "venue_terminal_ms": 900, "confirm_ms": 2100},
-    });
-    c.execute(
-        "INSERT INTO intents VALUES('i','h1','7','CANCELLED',?1,?2)",
-        [&id, &order.to_string()],
-    )?;
+    let timed = |sending: Value| {
+        json!({"exec_timing": {"reserved_ms": 1015, "submit_ms": 170,
+            "venue_terminal_ms": 900, "confirm_ms": 2100, "sending": sending}})
+    };
+    let sent = |at: i64| {
+        json!({"marked_ms": 1030, "signing_ms": 1031, "signed_ms": 1033, "sent_ms": at,
+            "answered_ms": at + 170, "accepted": true})
+    };
+    kept_order(&c, "h1", &id, &timed(sent(1040)))?;
     let live = report::latency(&c, &w, 10, 10)?;
-    assert_eq!(live["ahead"]["recent"][1]["lead"], 470.0);
+    assert_eq!(live["ahead"]["recent"][1]["lead"], 460.0);
     assert_eq!(live["ahead"]["recent"][1]["total"], 210.0);
     for (stage, ms) in [
         ("prepare", 15.0),
-        ("submit", 180.0),
+        ("sign", 2.0),
+        ("leave", 25.0),
+        ("submit", 170.0),
         ("venue", 900.0),
         ("confirm", 2100.0),
     ] {
         let of = &live["execution"][stage];
         assert_eq!((&of["n"], &of["p50"]), (&json!(1), &json!(ms)), "{stage}");
     }
-    assert_eq!(live["landing"]["ahead"]["unfilled"], 1);
-    assert_eq!(live["landing"]["followed"]["unfilled"], 0);
+    assert_eq!(
+        live["execution"]["orders"],
+        json!({"n": 1, "sent": 1, "unsent": 0, "timed": 1, "accepted": 1, "unanswered": 0,
+            "outcomes": [{"fate": "unfilled", "name": "未成交", "n": 1}], "reasons": []})
+    );
+    assert_eq!(
+        live["landing"],
+        json!({"followed": {"all": 0, "hits": 0, "rate": null, "spots": {}},
+            "ahead": {"all": 1, "hits": 0, "rate": "0.0", "spots": {"none": 1}}})
+    );
     // The speed page says the same in words.
     let page = crate::check::latency_page(&c, &w, 10_000)?;
     for line in [
         "\n上链前下的单：2 笔（单位：ms，从节点推送算起）\n",
-        "\n发出时离对方成交的区块出块还有 470 ms（中位数）\n",
-        "\n订单自己的耗时，最近 1 笔（单位：ms，后三行从发出算起）\n",
+        "\n请求开始时离对方成交的区块出块还有 460 ms（中位数）\n",
+        "\n订单自己的耗时，请求已经开始的最近 1 笔（单位：ms，后三行从请求开始算起）\n决策到防重发标记落盘：P50 15｜",
+        "\n签名：P50 2.0｜",
+        "\n决策到请求开始：P50 25｜",
         "\n到平台给出结果：P50 900｜",
-        "\n买单成交比对方晚几个区块：还没有样本\n",
-        "\n上链前下的单另算，1 笔：同一区块 0 笔、下一区块 0 笔、晚 2 块 0 笔、晚 3 块以上 0 笔，没买上 1 笔\n",
+        "\n最近 1 笔实盘订单：请求发出 1 笔（未成交 1）\n",
+        "\n最近的上链前下的单跟上对方 0/1（0.0%）：没买上 1 笔\n跟上：",
     ] {
         assert!(page.contains(line), "{line}: {page}");
     }
     // One that left after the block is told as that.
-    db::put(&c, "transmit:h1", &1530_i64)?;
+    kept_order(&c, "h1", &id, &timed(sent(1530)))?;
     let page = crate::check::latency_page(&c, &w, 10_000)?;
-    let late = "\n发出时对方成交的区块已经出块 30 ms（中位数）\n";
+    let late = "\n请求开始时对方成交的区块已经出块 30 ms（中位数）\n";
     assert!(page.contains(late), "{page}");
+
+    // The marker alone says nothing of a request: an order that could not be signed has it,
+    // and so has one that an older version sent. Neither is given a time, or a lead. The
+    // first is no order that went out.
+    let unsigned = json!({
+        "cancel_source": "PREFLIGHT", "terminal_reason": "NOT_SENT:订单签名失败",
+        "exec_timing": {"reserved_ms": 1015, "sending": {"marked_ms": 1030, "signing_ms": 1031}},
+    });
+    let older = json!({"exec_timing": {"reserved_ms": 1015, "submit_ms": 180}});
+    for (what, more, said) in [
+        (
+            "could not be signed",
+            unsigned,
+            "\n最近 1 笔实盘订单：请求发出 0 笔；没有发出 1 笔（签名失败 1）\n",
+        ),
+        (
+            "sent by an older version",
+            older,
+            "\n最近 1 笔实盘订单：请求发出 1 笔（未成交 1）。其中 1 笔是旧版本发的，没有记请求开始的时间，不算在耗时里\n",
+        ),
+    ] {
+        kept_order(&c, "h1", &id, &more)?;
+        let live = report::latency(&c, &w, 10, 10)?;
+        assert!(live["ahead"]["recent"][1]["lead"].is_null(), "{what}");
+        assert!(live["ahead"]["stages"]["lead"].is_null(), "{what}");
+        assert!(live["execution"]["submit"].is_null(), "{what}");
+        let page = crate::check::latency_page(&c, &w, 10_000)?;
+        assert!(page.contains(said), "{what}: {page}");
+        for none in ["请求开始时", "订单自己的耗时"] {
+            assert!(!page.contains(none), "{what}, {none}: {page}");
+        }
+    }
     Ok(())
 }
 
@@ -3439,6 +3575,7 @@ async fn web_api_roundtrips_addons_requote_shrink_40pct_and_missed_by_market() -
             submit_ms: Some(38),
             venue_terminal_ms: Some(190),
             confirm_ms: Some(3600),
+            ..Default::default()
         }),
         source_order_hash: None,
         raw_venue_status: Some("EXPIRED".into()),

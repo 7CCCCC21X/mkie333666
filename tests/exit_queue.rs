@@ -677,7 +677,7 @@ fn only_an_unsent_or_filled_sale_gets_another_order() -> Result<()> {
                 _ => Receipt::default(),
             };
             orders::reconcile(c, &s.e.cfg, &first.hash, status, got, s.t)?;
-            Intent::update_meta(c, &first.hash, why.map(str::to_owned), None, None, None)?;
+            Intent::update_meta(c, &first.hash, why.map(str::to_owned), None, None)?;
             second.reserve(c)
         })?;
         assert_eq!(made, again, "{side:?} {status:?} {why:?}");

@@ -10,6 +10,7 @@
 #   orders     订单持仓：现金、持仓和最近 8 笔订单的结果
 #   review     复盘：今天每一期的盈亏、胜率、跟单对象的成绩和没跟的原因
 #   shares     份额核对：对方买入的份额、我们买上的份额、其余没跟的原因。shares 昨天 看昨天
+#   race       谁跟得快：我们和其他观察账号的买入比对方晚几个区块。race 3天 看最近三天
 #   ahead      提前看：跟单对象的成交能比上链早多久看到、提前下了几单（开关在 Telegram 里发 /ahead on、/aheadbuy on）
 #   pause      暂停新开仓            emergency  紧急停止
 #   resume     解除暂停              stop       停止实盘进程
@@ -453,7 +454,7 @@ check) check ;;
 start) start ;;
 stop) compose stop live ;;
 status | pause | emergency | resume | report | decisions | orders | review) cli "$1" ;;
-recover | settle | shares | ahead) cli "$@" ;;
+recover | settle | shares | race | ahead) cli "$@" ;;
 logs) compose logs --tail 100 live ;;
 web) web ;;
 web-stop) compose stop live-web ;;

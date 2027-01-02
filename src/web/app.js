@@ -19,6 +19,12 @@
   // Goes up with each saved change: an answer that was asked for before it is out of date.
   let sharesAsk = 0;
   let sharesData = null;
+  let raceBusy = false;
+  let raceHours = null;
+  let raceLastAt = 0;
+  // Counts up with every change that it depends on, like sharesAsk.
+  let raceAsk = 0;
+  let raceData = null;
   let live = false;
   let sessionGen = 0;
   let actionGen = 0;
@@ -743,6 +749,8 @@
       if (method === 'POST') {
         sharesLastAt = 0;
         sharesAsk += 1;
+        raceLastAt = 0;
+        raceAsk += 1;
       }
       if (method === 'GET' && res.headers && typeof res.headers.get === 'function') {
         const etag = res.headers.get('ETag');
@@ -2230,6 +2238,14 @@
       }
       if (d.exec_timing) {
         const et = d.exec_timing;
+        const at = et.sending;
+        if (at) {
+          // Each step from the decision on, as far as it was reached.
+          const from = (ms) => (et.reserved_ms != null && ms != null ? '+' + num(ms - et.reserved_ms, 0) + ' ms' : '—');
+          pairs.push(['发单步骤（从决策算起）', '防重发标记落盘 ' + from(at.marked_ms) + ' · 签名开始 ' + from(at.signing_ms)
+            + ' · 签名完成 ' + from(at.signed_ms) + ' · 请求开始 ' + from(at.sent_ms) + ' · 平台答复 ' + from(at.answered_ms)
+            + (at.sent_ms == null ? '，请求没有发出' : at.accepted ? '，平台已接受' : at.answered_ms == null ? '，没等到答复' : '，平台没有接受')]);
+        }
         pairs.push(['执行阶段耗时', '下单 ' + (et.submit_ms != null ? num(et.submit_ms, 0) + 'ms' : '—')
           + ' · 终态 ' + (et.venue_terminal_ms != null ? num(et.venue_terminal_ms, 0) + 'ms' : '—')
           + ' · 确认 ' + (et.confirm_ms != null ? num(et.confirm_ms, 0) + 'ms' : '—')]);
@@ -5588,39 +5604,130 @@
       ['决策', st.decision],
       [live ? '下单：决策后到接口回复' : '模拟下单：预留并记账', st.order],
       ['收到节点推送 → 下单完成', st.total],
-      ['发出时离出块还有多久，负数是已出块', st.lead],
+      ['请求开始时离出块还有多久，负数是已出块', st.lead],
     ]);
   }
-  // The newest live orders: how long each step took, and how many blocks after the fill
-  // they landed.
+  // Where a buy can land, seen from the one it follows, in the order of the blocks. Those of
+  // ROUTINE are always shown, the others once something has landed there.
+  const SPOTS = [
+    ['before', '早于对方'], ['same_tx', '同一笔交易'], ['same_before', '同块在前'],
+    ['same_after', '同块在后'], ['next', '下一区块'], ['two', '晚 2 块'], ['more', '晚 3 块以上'],
+    ['passive', '只有挂单成交'], ['none', '没买上'], ['waiting', '等结果'], ['unknown', '查不到区块'],
+  ];
+  const ROUTINE = new Set(['same_after', 'next', 'two', 'more', 'none']);
+  // The columns for rows of which `of` gives the tally.
+  function spotCols(rows, of) {
+    const shown = SPOTS.filter(([key]) => ROUTINE.has(key) || rows.some((r) => of(r).spots[key]));
+    return [
+      { label: '跟上', num: true, cell: (r) => h('strong', { text: num(of(r).hits, 0) + ' / ' + num(of(r).all, 0) }) },
+      { label: '跟上比例', num: true, cell: (r) => (of(r).rate === null ? '无数据' : of(r).rate + '%') },
+      ...shown.map(([key, label]) => ({ label, num: true, cell: (r) => num(of(r).spots[key] || 0, 0) })),
+    ];
+  }
+  // The newest live orders: how long each step took, what became of them, and where they
+  // landed, seen from the fill.
   function drawLanding(v) {
     $('o-card').hidden = !v.live;
     if (!v.live) return;
     const own = v.execution || {};
-    const sent = (own.submit || {}).n || 0;
-    $('o-sub').textContent = sent ? '最近 ' + num(sent, 0) + ' 笔，单位：毫秒' : '';
-    put('o-stages', sent ? table(spreadCols('阶段', [samples]), [
-      ['决策 → 发出，含复核和签名', own.prepare],
-      ['发出 → 接口回复', own.submit],
-      ['发出 → 平台给出结果', own.venue],
-      ['发出 → 链上核对完', own.confirm],
-    ]) : h('p', { class: 'empty', text: '还没有发出过订单' }));
+    const orders = own.orders || { n: 0, sent: 0, unsent: 0, outcomes: [], reasons: [] };
+    const timed = (own.leave || {}).n || 0;
+    $('o-sub').textContent = orders.n ? '最近 ' + num(orders.n, 0) + ' 笔，单位：毫秒' : '';
+    put('o-stages', timed ? table(spreadCols('阶段', [samples]), [
+      ['决策 → 防重发标记落盘，含复核', own.prepare],
+      ['签名', own.sign],
+      ['决策 → 请求开始', own.leave],
+      ['请求开始 → 接口回复', own.submit],
+      ['请求开始 → 平台给出结果', own.venue],
+      ['请求开始 → 链上核对完', own.confirm],
+    ]) : h('p', {
+      class: 'empty',
+      text: orders.sent ? '这些订单是旧版本发的，没有记请求开始的时间' : '还没有发出过订单',
+    }));
+    const listed = (of) => of.map((x) => x.name + ' ' + num(x.n, 0)).join('、');
+    const notes = [];
+    if (orders.sent) notes.push('请求发出 ' + num(orders.sent, 0) + ' 笔：' + listed(orders.outcomes) + '。');
+    if (orders.unsent) notes.push('没有发出 ' + num(orders.unsent, 0) + ' 笔：' + listed(orders.reasons) + '。它们没有发单时间，也不算在耗时里。');
+    if (orders.unanswered) notes.push(num(orders.unanswered, 0) + ' 笔的请求没等到平台答复，结果按链上记录核对。');
+    if (orders.timed < orders.sent) notes.push('其中 ' + num(orders.sent - orders.timed, 0) + ' 笔是旧版本发的，没有记请求开始的时间，不算在耗时里。');
+    put('o-fates', ...notes.map((t) => h('li', { text: t })));
     const landed = v.landing || {};
     const kinds = [['成交上链后跟的买单', landed.followed], ['上链前下的买单', landed.ahead]];
-    const all = (x) => ['before', 'same', 'next', 'two', 'more', 'unfilled', 'unknown'].reduce((s, k) => s + Number(x[k] || 0), 0);
-    const rows = kinds.filter((x) => x[1] && all(x[1]));
-    const count = (label, key) => ({ label, num: true, cell: (x) => num(x[1][key], 0) });
+    const rows = kinds.filter((x) => x[1] && x[1].all);
     put('o-blocks', rows.length ? table([
       { label: '买单', cell: (x) => x[0] },
-      { label: '合计', num: true, cell: (x) => num(all(x[1]), 0) },
-      count('早于对方', 'before'),
-      count('同一区块', 'same'),
-      count('下一区块', 'next'),
-      count('晚 2 块', 'two'),
-      count('晚 3 块以上', 'more'),
-      count('没买上', 'unfilled'),
-      count('查不到区块', 'unknown'),
-    ], rows) : h('p', { class: 'empty', text: '还没有有结果的跟单买单' }));
+      ...spotCols(rows, (x) => x[1]),
+    ], rows) : h('p', { class: 'empty', text: '还没有跟单买单' }));
+  }
+  // 谁跟得快: who bought how many blocks after the first buy of an account.
+  function renderRace(v) {
+    raceData = v;
+    const pick = $('race-account');
+    const was = pick.value;
+    pick.replaceChildren(...v.races.map((r) => h('option', {
+      value: r.wallet,
+      text: r.name + (r.follow ? '' : '（仅观察）') + '，' + num(r.chances, 0) + ' 次机会',
+    })));
+    if (v.races.some((r) => r.wallet === was)) pick.value = was;
+    drawRace();
+  }
+  const dearer = (text) => {
+    if (text === null || text === undefined) return '—';
+    if (text === '0') return '一样';
+    return text.startsWith('-') ? '便宜 ' + text.slice(1) : '贵 ' + text;
+  };
+  function drawRace() {
+    const v = raceData;
+    if (!v) return;
+    $('race-pick').hidden = !v.races.length;
+    const r = v.races.find((x) => x.wallet === $('race-account').value);
+    $('race-sub').textContent = r ? '约每分钟更新一次' : '';
+    if (!r) {
+      put('race-table', h('p', { class: 'empty', text: '这段时间名单里的 Predict 账号没有主动买入过' }));
+      put('race-notes');
+      put('race-rows');
+      return;
+    }
+    const runners = [...(r.us ? [r.us] : []), ...r.others];
+    const blocks = (x) => (x === null ? '—' : num(x, 0));
+    put('race-table', table([
+      { label: '谁', cell: (x) => (x.wallet ? who(x.wallet, x.name) : h('strong', { text: x.name })) },
+      ...spotCols(runners, (x) => x.tally),
+      { label: '晚几块：中位', num: true, cell: (x) => blocks(x.behind_p50) },
+      { label: '95%', num: true, cell: (x) => blocks(x.behind_p95) },
+      { label: '最多', num: true, cell: (x) => blocks(x.behind_max) },
+      { label: '均价比对方', num: true, cell: (x) => dearer(x.dearer) },
+    ], runners, { empty: '还没有谁跟在它后面买过' }));
+    const notes = [];
+    if (r.v2.n) notes.push(num(r.v2.n, 0) + ' 次机会（' + r.v2.share + '%）走新合约，这种不能提前下单。');
+    if (r.us) {
+      notes.push(r.ordered.all
+        ? '我们下过单的 ' + num(r.ordered.all, 0) + ' 次里跟上 ' + num(r.ordered.hits, 0) + ' 次（' + r.ordered.rate + '%）。'
+        : '这些机会我们都没有下单。');
+      if (r.skipped.length) notes.push('没下单的原因：' + r.skipped.map((x) => x[0] + ' ' + num(x[1], 0) + ' 次').join('、') + '。');
+    } else {
+      notes.push(v.live ? '这段时间没有跟它，所以没有我们的数。' : '模拟盘的订单不上链，这里只比较其他账号。');
+    }
+    if (r.chances < 100) notes.push('机会不到 100 次，比例会忽高忽低，先别下结论。');
+    put('race-notes', ...notes.map((t) => h('li', { text: t })));
+    const place = (p) => (p ? p.block + ' #' + p.index : '—');
+    put('race-rows', r.rows.length ? table([
+      { label: '出块时间', cell: (x) => when(x.at) },
+      { label: '市场', cell: (x) => x.market + ' ' + (DIR[x.dir] || x.dir) },
+      {
+        label: '我们落在',
+        cell: (x) => {
+          const good = x.spot === 'same_after' || x.spot === 'next';
+          const spot = chip(good ? 'good' : 'neutral', x.spot_cn);
+          return x.ahead ? h('span', null, spot, ' ', chip('neutral', '上链前下单')) : spot;
+        },
+      },
+      { label: '对方：区块 #序号', num: true, cell: (x) => place(x.theirs) },
+      { label: '我们：区块 #序号', num: true, cell: (x) => place(x.ours) },
+      { label: '对方均价', num: true, cell: (x) => num(x.price, 3) },
+      { label: '我们均价', num: true, cell: (x) => (x.our_price ? num(x.our_price, 3) : '—') },
+      { label: '对这笔的处理', wrap: true, cell: (x) => reasonLabel(x.reason) },
+    ], r.rows) : null);
   }
   function drawSignals() {
     const only = $('s-orders').checked;
@@ -5844,6 +5951,41 @@
       if (sGen === sessionGen) sharesBusy = false;
     }
   }
+  // The same for 谁跟得快, which reads the fills of all accounts.
+  async function refreshRace() {
+    const hours = $('race-hours').value;
+    if (!token || document.hidden || tab !== 'latency' || raceBusy) return;
+    if (raceHours === hours && drawn.has('race') && (Date.now() - raceLastAt) < 60000) return;
+    if (raceHours !== hours) {
+      raceData = null;
+      drawn.delete('race');
+      $('race-sub').textContent = '正在统计……';
+      put('race-table');
+      put('race-notes');
+      put('race-rows');
+    }
+    raceBusy = true;
+    raceHours = hours;
+    const sGen = sessionGen;
+    const asked = raceAsk;
+    try {
+      const v = await api('/api/race?hours=' + encodeURIComponent(hours), 'GET', {}, 30000);
+      if (sGen !== sessionGen || asked !== raceAsk) return;
+      raceLastAt = Date.now();
+      // Another stretch may have been picked meanwhile: the next round asks for that one.
+      if (tab === 'latency' && v && String(v.hours) === $('race-hours').value && changed('race', v)) renderRace(v);
+    } catch (e) {
+      if (sGen !== sessionGen) return;
+      if (e instanceof AuthError) {
+        raceBusy = false;
+        logout('令牌已失效，请重新输入');
+        return;
+      }
+      if (!raceData) $('race-sub').textContent = '没能读到，稍后再试';
+    } finally {
+      if (sGen === sessionGen) raceBusy = false;
+    }
+  }
   async function refresh() {
     clearTimeout(timer);
     if (!token || document.hidden) return;
@@ -5886,6 +6028,7 @@
         void refreshQuality(qKey, !drawn.has('quality'));
         void refreshShares(data?.day);
       }
+      if (current === 'latency' && tab === 'latency') void refreshRace();
       setStale(null);
       $('updated').textContent = '更新于 ' + clockFmt.format(new Date());
     } catch (e) {
@@ -5972,6 +6115,8 @@
     drawWatchAccounts();
   });
   $('s-orders').addEventListener('change', drawSignals);
+  $('race-hours').addEventListener('change', () => { void refreshRace(); });
+  $('race-account').addEventListener('change', drawRace);
   for (const b of document.querySelectorAll('[data-rank]')) {
     b.addEventListener('click', () => {
       rankWindow = b.dataset.rank;
@@ -6103,6 +6248,10 @@
     sharesDay = null;
     sharesLastAt = 0;
     sharesData = null;
+    raceBusy = false;
+    raceHours = null;
+    raceLastAt = 0;
+    raceData = null;
     failStreak = 0;
     drawn.clear();
     watchSelected.clear();

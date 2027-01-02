@@ -720,8 +720,27 @@
           <span id="o-sub" class="muted small"></span>
         </div>
         <div id="o-stages" class="scroll"></div>
-        <p class="muted small pad">买单成交所在的区块，比对方那笔成交晚几个区块。没买上的也算在合计里。</p>
+        <ul id="o-fates" class="notes pad"></ul>
+        <p class="muted small pad">下过的买单，成交排在对方那笔成交的哪里。跟上：排在对方后面的同一区块，或下一个区块。没买上的和等结果的也算在合计里。</p>
         <div id="o-blocks" class="scroll"></div>
+      </div>
+      <div class="card flush">
+        <div class="card-head pad">
+          <h2>谁跟得快</h2>
+          <span id="race-sub" class="muted small"></span>
+        </div>
+        <div class="filters pad">
+          <label>时间 <select id="race-hours">
+            <option value="24">最近 24 小时</option>
+            <option value="72">最近 3 天</option>
+            <option value="168">最近 7 天</option>
+          </select></label>
+          <label id="race-pick" hidden>跟在谁后面 <select id="race-account"></select></label>
+        </div>
+        <p class="muted small pad">对方在每场每个方向的第一笔主动买入算一次机会，没下单的也算在内。跟上：排在对方后面的同一区块，或下一个区块；同块在前和同一笔交易都不算。把别的账号加成只观察，就能和它们比。</p>
+        <div id="race-table" class="scroll"></div>
+        <ul id="race-notes" class="notes pad"></ul>
+        <div id="race-rows" class="scroll"></div>
       </div>
       <div class="card flush">
         <div class="card-head pad"><h2>测速记录</h2><span id="r-sub" class="muted small"></span></div>

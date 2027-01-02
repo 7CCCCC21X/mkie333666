@@ -650,7 +650,7 @@ fn void_unsent(
         Stop::Exit(Changed::Over(_, why) | Changed::Less(why)) => (OVERTAKEN, why),
     };
     orders::reconcile(c, cfg, hash, Status::Cancelled, Receipt::default(), t)?;
-    Intent::update_meta(c, hash, Some(VOID_BEFORE_SEND.into()), None, None, None)?;
+    Intent::update_meta(c, hash, Some(VOID_BEFORE_SEND.into()), None, None)?;
     Intent::update_lifecycle(
         c,
         hash,
@@ -1241,7 +1241,7 @@ fn close(
     // The chain tells what was filled. What became of the rest, nobody has said.
     orders::reconcile_end(c, cfg, hash, status, r.clone(), t, orders::End::Odd)?;
     if r.qty == ZERO {
-        Intent::update_meta(c, hash, Some(code.to_owned()), None, None, None)?;
+        Intent::update_meta(c, hash, Some(code.to_owned()), None, None)?;
         let source = if code == BY_HAND {
             "OPERATOR"
         } else {
@@ -1986,11 +1986,23 @@ impl Exchange {
             return Ok(());
         }
         let started = Instant::now();
+        let mut steps = orders::Sending {
+            marked_ms: Some(now()),
+            ..Default::default()
+        };
+        let session = session?;
         let result = self
             .api
-            .submit(&j.submission.plan, j.submission.expires, &session?)
+            .submit(
+                &j.submission.plan,
+                j.submission.expires,
+                &session,
+                &mut steps,
+            )
             .await;
-        let elapsed = started.elapsed().as_micros() as i64;
+        // From the marker to the answer. An order whose request never started took no time of
+        // the venue's, and has none here.
+        let elapsed = steps.sent_ms.map(|_| started.elapsed().as_micros() as i64);
         let locked = result.as_ref().ok().copied().flatten();
         // Post-submit telemetry & removalLockedUntil update must never turn an accepted
         // submission into Status::Unknown if SQLite briefly contends.
@@ -2002,7 +2014,7 @@ impl Exchange {
                     "UPDATE decisions SET submit_us=? WHERE intent=?",
                     params![elapsed, hash_meta],
                 )?;
-                Intent::update_meta(c, &hash_meta, None, Some(elapsed / 1000), None, None)?;
+                Intent::note_sending(c, &hash_meta, steps)?;
                 let k = format!("job:{hash_meta}");
                 if let Some(until) = locked
                     && let Some(mut sub) = db::get::<Submission>(c, &k)?
@@ -2064,14 +2076,7 @@ impl Exchange {
                 if i.status == Status::Pending {
                     let t = now();
                     orders::reconcile(c, &cfg, &key, Status::Cancelled, Receipt::default(), t)?;
-                    Intent::update_meta(
-                        c,
-                        &key,
-                        Some(format!("{NOT_SENT}{reason}")),
-                        None,
-                        None,
-                        None,
-                    )?;
+                    Intent::update_meta(c, &key, Some(format!("{NOT_SENT}{reason}")), None, None)?;
                     Intent::update_lifecycle(
                         c,
                         &key,
@@ -2179,8 +2184,8 @@ impl Exchange {
                 }
                 close(c, &cfg, &hash, r, code, &note, t)?;
                 keep_sooner(c, &cfg, &current, &proof)?;
-                let sent = sub.attempted.unwrap_or(sub.created);
-                Intent::update_meta(c, &hash, None, None, None, Some((t - sent).max(0)))?;
+                let sent = current.sent_ms().or(sub.attempted).unwrap_or(sub.created);
+                Intent::update_meta(c, &hash, None, None, Some((t - sent).max(0)))?;
                 Ok(None)
             })
             .await?;
@@ -2448,11 +2453,13 @@ impl Exchange {
             let delta=orders::reconcile_end(c,&cfg,&hash,status,r.clone(),t,end)?;
             if !matches!(status,Status::Pending|Status::Unknown){
                 keep_sooner(c, &cfg, &current, &proof)?;
-                let sent = db::get::<i64>(c, &format!("transmit:{hash}"))?.unwrap_or(attempted);
-                let total_ms = (t-sent).max(0);
-                let venue_ms = first_terminal_ms.map(|ft| (ft - sent).max(0));
+                let marked = db::get::<i64>(c, &format!("transmit:{hash}"))?.unwrap_or(attempted);
+                let total_ms = (t-marked).max(0);
                 c.execute("UPDATE decisions SET fill_us=max(0,?-coalesce(submit_us,0)) WHERE intent=?",params![total_ms*1000,hash])?;
-                Intent::update_meta(c, &hash, terminal_code.clone(), None, venue_ms, Some(total_ms))?;
+                // From the request on, where it is known when that was.
+                let sent = current.sent_ms().unwrap_or(marked);
+                let venue_ms = first_terminal_ms.map(|ft| (ft - sent).max(0));
+                Intent::update_meta(c, &hash, terminal_code.clone(), venue_ms, Some((t-sent).max(0)))?;
                 Intent::update_lifecycle(
                     c,
                     &hash,

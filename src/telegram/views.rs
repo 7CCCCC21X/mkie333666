@@ -682,6 +682,15 @@ impl Bot {
         crate::check::snapshot(db, |c| crate::review::shares_page(c, cfg, w, arg, now()))
             .unwrap_or_else(|e| format!("份额核对没有完成：{e:#}"))
     }
+    /// 谁跟得快 for `/race [time]`, built on one snapshot.
+    pub(super) fn race_view(&self, db: &mut Connection, arg: &str) -> String {
+        let Some(settings) = &self.settings else {
+            return "谁跟得快只能在常驻进程里使用".to_owned();
+        };
+        let (cfg, w) = settings.as_ref();
+        crate::check::snapshot(db, |c| crate::race::page(c, cfg, w, arg, now()))
+            .unwrap_or_else(|e| format!("谁跟得快没有完成：{e:#}"))
+    }
     /// 提前看 for `/ahead [day]`, built on one snapshot.
     pub(super) fn ahead_view(&self, db: &mut Connection, arg: &str) -> String {
         let Some(settings) = &self.settings else {

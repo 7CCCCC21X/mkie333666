@@ -1719,21 +1719,23 @@ fn a_buy_that_settles_in_parts_is_set_against_the_order_made_ahead_for_any_of_th
 }
 
 /// How many blocks after the fill they followed our buys landed, worked out from the logs in
-/// the ledger. Those that bought nothing are in the figure, and so are those whose blocks
-/// the ledger cannot tell. Orders without a result yet, sales, and orders for a bet on
-/// another chain are not. Those made before the block of the fill have a figure of their
-/// own, and only they can land before it.
+/// the ledger. Those that bought nothing are in the figure, and so are those that have no
+/// result yet and those whose blocks the ledger cannot tell. Sales, and orders for a bet on
+/// another chain, are not. What landed in front of the fill, or in its very transaction, is
+/// apart from what came behind it. Those made before the block of the fill have a figure of
+/// their own, and only they can land before it.
 #[test]
 fn how_many_blocks_after_theirs_our_buys_landed() -> Result<()> {
-    use crate::landing::{Landing, Landings, landings};
+    use crate::landing::{Landings, Spot, Tally, landings};
     use crate::protocol::{FILL_ID, Log, keccak};
     let (c, cfg, w) = ledger()?;
     db::put(&c, "live", &true)?;
     let m = chain_market(&c, "9", 60_000)?;
     let at = T - 200_000;
     let how = (Side::Buy, U, true);
-    // The log of ours in a block `after` blocks from that of fill `n`, 1000 + n.
-    let own = |n: u32, part: u32, after: i64| -> Result<()> {
+    // The log of ours in a block `after` blocks from that of fill `n`, 1000 + n, and as many
+    // logs `behind` it. With none it is settled by the same transaction.
+    let own = |n: u32, part: u32, (after, behind): (i64, i64)| -> Result<()> {
         let theirs: String = c.query_row(
             "SELECT payload FROM raw WHERE source='chain' ORDER BY id LIMIT 1",
             [],
@@ -1741,7 +1743,11 @@ fn how_many_blocks_after_theirs_our_buys_landed() -> Result<()> {
         )?;
         let mut log: Log = serde_json::from_str(&theirs)?;
         log.block_number = format!("0x{:x}", 1000 + i64::from(n) + after);
-        log.transaction_hash = keccak(format!("our tx {n} {part}"));
+        log.log_index = format!("0x{:x}", i64::from(n) + behind);
+        log.transaction_hash = match behind {
+            0 => keccak(format!("tx:{}:{n}", m.id)),
+            _ => keccak(format!("our tx {n} {part}")),
+        };
         let id = format!("hash:{}:{n}:{}", m.id, log.id()?);
         assert!(db::raw(&c, "own", &id, at, &log)?);
         Ok(())
@@ -1750,12 +1756,14 @@ fn how_many_blocks_after_theirs_our_buys_landed() -> Result<()> {
     let some = ("5", "10");
     // Number, status, what it bought, and how far behind; none for no log of ours.
     for (n, status, got, after) in [
-        (1, "FILLED", some, Some(0)),
-        (2, "FILLED", some, Some(1)),
-        (3, "PARTIAL_CANCELLED", some, Some(1)),
-        (4, "FILLED", some, Some(2)),
-        (5, "FILLED", some, Some(3)),
-        (6, "FILLED", some, Some(40)),
+        (1, "FILLED", some, Some((0, 1))),
+        (2, "FILLED", some, Some((1, -1))),
+        (3, "PARTIAL_CANCELLED", some, Some((1, 1))),
+        (4, "FILLED", some, Some((2, 1))),
+        (5, "FILLED", some, Some((3, 1))),
+        (6, "FILLED", some, Some((40, 1))),
+        (19, "FILLED", some, Some((0, -1))),
+        (20, "FILLED", some, Some((0, 0))),
         (7, "CANCELLED", none, None),
         (8, "FAILED", none, None),
         (9, "FILLED", some, None),
@@ -1789,14 +1797,14 @@ fn how_many_blocks_after_theirs_our_buys_landed() -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     let id = decided(&c, &m, &burst, LEADER, "BUY", (false, "BUY"), at + 12)?;
     ours(&c, &m, 12, &id, "FILLED", some)?;
-    own(12, 0, 5)?;
-    own(12, 1, 2)?;
+    own(12, 0, (5, 1))?;
+    own(12, 1, (2, 1))?;
     // One of the fills it followed is not in the ledger.
     let mut lost = vec![format!("{FILL_ID}{}:9", "1".repeat(64))];
     lost.push(chain_fill(&c, &m, 15, LEADER, how, ("100", "50"), at)?);
     let id = decided(&c, &m, &lost, LEADER, "BUY", (false, "BUY"), at + 15)?;
     ours(&c, &m, 15, &id, "FILLED", some)?;
-    own(15, 0, 1)?;
+    own(15, 0, (1, 1))?;
     // A bet on Polymarket, and shares that were made up for later.
     for (n, id) in [(16, "poly:b:0"), (17, "catchup:9:1")] {
         let ids = [id.to_owned()];
@@ -1810,7 +1818,7 @@ fn how_many_blocks_after_theirs_our_buys_landed() -> Result<()> {
             at + i64::from(n),
         )?;
         ours(&c, &m, n, id, "FILLED", some)?;
-        own(n, 0, 1)?;
+        own(n, 0, (1, 1))?;
     }
     // A sale of ours that followed a sale of theirs.
     let f = chain_fill(&c, &m, 18, LEADER, (Side::Sell, U, true), ("100", "50"), at)?;
@@ -1820,39 +1828,49 @@ fn how_many_blocks_after_theirs_our_buys_landed() -> Result<()> {
         "UPDATE intents SET data=json_set(data,'$.side','SELL') WHERE hash='hash:9:18'",
         [],
     )?;
-    own(18, 0, 1)?;
-    let followed = Landing {
-        before: 0,
-        same: 1,
-        next: 2,
-        two: 2,
-        more: 2,
-        unfilled: 2,
-        unknown: 2,
-    };
+    own(18, 0, (1, 1))?;
+    let of = |all: &[(Spot, usize)]| all.iter().copied().collect::<Tally>();
+    let followed = of(&[
+        (Spot::SameTx, 1),
+        (Spot::SameBefore, 1),
+        (Spot::SameAfter, 1),
+        (Spot::Next, 2),
+        (Spot::Two, 2),
+        (Spot::More, 2),
+        (Spot::None, 2),
+        (Spot::Waiting, 2),
+        (Spot::Unknown, 2),
+    ]);
     let all = || landings(&c, 0, i64::MAX, usize::MAX);
-    let ahead = Landing::default();
-    assert_eq!(all()?, Landings { followed, ahead });
-    let said = "同一区块 1 笔、下一区块 2 笔、晚 2 块 2 笔、晚 3 块以上 2 笔、查不到区块 2 笔，没买上 2 笔";
+    let ahead = Tally::default();
+    let want = Landings {
+        followed: followed.clone(),
+        ahead: ahead.clone(),
+    };
+    assert_eq!(all()?, want);
+    let line = "同一笔交易 1 笔、同块在前 1 笔、同块在后 1 笔、下一区块 2 笔、晚 2 块 2 笔、晚 3 块以上 2 笔、没买上 2 笔、等结果 2 笔、查不到区块 2 笔";
+    // Of all 15, the three behind the fill in its block or the next have kept up.
+    let said = "3/15（20.0%）";
     assert_eq!(
-        (followed.all(), followed.line().as_deref()),
-        (11, Some(said))
+        (followed.said().as_deref(), followed.line().as_deref()),
+        (Some(said), Some(line))
     );
-    assert_eq!(ahead.line(), None);
+    assert_eq!((ahead.said(), ahead.line()), (None, None));
     // The newest ones only: the burst with the lost fill, and the burst.
     let newest = landings(&c, 0, i64::MAX, 2)?.followed;
-    assert_eq!((newest.all(), newest.two, newest.unknown), (2, 1, 1));
+    assert_eq!(newest, of(&[(Spot::Two, 1), (Spot::Unknown, 1)]));
     // Those that were decided on in that time only.
     let some_time = landings(&c, at + 2, at + 4, usize::MAX)?.followed;
-    assert_eq!((some_time.all(), some_time.next), (2, 2));
+    assert_eq!(some_time, of(&[(Spot::Next, 2)]));
 
     // Orders that a pushed settlement was enough for. The last one's never came.
     for (n, status, got, after) in [
-        (21, "FILLED", some, Some(-1)),
-        (22, "FILLED", some, Some(0)),
-        (23, "FILLED", some, Some(1)),
+        (21, "FILLED", some, Some((-1, 1))),
+        (22, "FILLED", some, Some((0, -1))),
+        (23, "FILLED", some, Some((1, 1))),
         (24, "CANCELLED", none, None),
-        (25, "FILLED", some, Some(0)),
+        (25, "FILLED", some, Some((0, 1))),
+        (26, "FILLED", some, Some((0, 1))),
     ] {
         let tx = keccak(format!("tx:{}:{n}", m.id));
         if n != 25 {
@@ -1874,22 +1892,21 @@ fn how_many_blocks_after_theirs_our_buys_landed() -> Result<()> {
             own(n, 0, after)?;
         }
     }
-    let ahead = Landing {
-        before: 1,
-        same: 1,
-        next: 1,
-        two: 0,
-        more: 0,
-        unfilled: 1,
-        unknown: 1,
-    };
+    let ahead = of(&[
+        (Spot::Before, 1),
+        (Spot::SameBefore, 1),
+        (Spot::SameAfter, 1),
+        (Spot::Next, 1),
+        (Spot::None, 1),
+        (Spot::Unknown, 1),
+    ]);
     assert_eq!(all()?, Landings { followed, ahead });
-    let early = "早于对方 1 笔、同一区块 1 笔、下一区块 1 笔、晚 2 块 0 笔、晚 3 块以上 0 笔、查不到区块 1 笔，没买上 1 笔";
-    assert_eq!(ahead.line().as_deref(), Some(early));
+    let early =
+        "早于对方 1 笔、同块在前 1 笔、同块在后 1 笔、下一区块 1 笔、没买上 1 笔、查不到区块 1 笔";
     let page = page_for(&c, &cfg, &w, "", T)?;
     for line in [
-        format!("\n买单成交比对方晚几个区块：{said}"),
-        format!("\n上链前下的单，成交比对方晚几个区块：{early}"),
+        format!("\n买单跟上对方 {said}：{line}"),
+        format!("\n上链前下的单跟上对方 2/6（33.3%）：{early}"),
     ] {
         assert!(page.contains(&line), "{line}: {page}");
     }
@@ -1897,7 +1914,7 @@ fn how_many_blocks_after_theirs_our_buys_landed() -> Result<()> {
     db::put(&c, "live", &false)?;
     assert_eq!(all()?, Landings::default());
     let page = page_for(&c, &cfg, &w, "", T)?;
-    assert!(!page.contains("几个区块"), "{page}");
+    assert!(!page.contains("跟上对方"), "{page}");
     Ok(())
 }
 
@@ -2765,7 +2782,7 @@ fn a_buy_the_bot_held_back_names_the_check_in_the_review() -> Result<()> {
         order(&c, "51", n, LEADER, buy, "CANCELLED", none, T - 60_000)?;
         let hash = format!("hash:51:{n}");
         let void = Some("VOID_BEFORE_SEND".to_owned());
-        Intent::update_meta(&c, &hash, void, None, None, None)?;
+        Intent::update_meta(&c, &hash, void, None, None)?;
         let source = Some("PREFLIGHT".to_owned());
         Intent::update_lifecycle(&c, &hash, None, None, Some(text), source)
     };

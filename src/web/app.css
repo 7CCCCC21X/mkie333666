@@ -364,6 +364,8 @@ h3 { font-size: 13px; margin: 6px 0 0; font-weight: 600; color: var(--ink-2); }
 .filters.pad { padding: 12px 16px 8px; }
 .notes { margin: 0; padding-left: 18px; color: var(--ink-2); font-size: 13px; display: grid; gap: 4px; }
 .notes code { color: var(--ink); }
+.notes.pad { padding: 10px 16px 14px 34px; }
+.notes.pad:empty { display: none; }
 .howto { margin: 0; display: grid; gap: 6px; }
 .howto p { margin: 0; }
 

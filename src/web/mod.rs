@@ -278,6 +278,8 @@ enum View {
     /// A Beijing day, today when none is given.
     Review(Option<i64>),
     Shares(Option<i64>),
+    /// The last so many hours.
+    Race(i64),
 }
 type Reply = Response<Full<Bytes>>;
 
@@ -330,6 +332,18 @@ fn review_day(query: Option<&str>) -> Result<Option<i64>, Reply> {
         .and_then(review::parse_day)
         .map(Some)
         .ok_or_else(|| error(StatusCode::BAD_REQUEST, "日期格式应为 2026-12-18"))
+}
+
+/// `hours=24`: how far back 谁跟得快 looks. A day without it.
+fn race_hours(query: Option<&str>) -> Result<i64, Reply> {
+    let Some(query) = query.filter(|q| !q.is_empty()) else {
+        return Ok(24);
+    };
+    query
+        .strip_prefix("hours=")
+        .and_then(|n| n.parse().ok())
+        .filter(|n| (1..=crate::race::MOST_HOURS).contains(n))
+        .ok_or_else(|| error(StatusCode::BAD_REQUEST, "小时数应为 1 到 168"))
 }
 
 /// A change of the money limits. `base` is what the page showed when the form opened.
@@ -553,6 +567,13 @@ struct SharesCache {
     settings: review::SettingsStamp,
     value: Value,
 }
+/// The same for 谁跟得快, which reads the fills of all watched accounts.
+struct RaceCache {
+    hours: i64,
+    minute_bucket: i64,
+    settings: review::SettingsStamp,
+    value: Value,
+}
 /// Sliding-window metrics (24h/7d rankings and active market-lock expiry) refresh at most once
 /// per minute when no trading/control/settlement data changed, avoiding cache churn on the
 /// daemon's 4-second heartbeat writes.
@@ -590,6 +611,7 @@ pub struct App {
     perf_cache: Mutex<Option<PerfCache>>,
     quality_cache: Mutex<Option<QualityCache>>,
     shares_cache: Mutex<Option<SharesCache>>,
+    race_cache: Mutex<Option<RaceCache>>,
     raw_pnl_cache: Mutex<Option<review::RawTargetPnlCache>>,
     db_health_cache: Mutex<Option<(i64, Value)>>,
 }
@@ -636,6 +658,7 @@ impl App {
             perf_cache: Mutex::new(None),
             quality_cache: Mutex::new(None),
             shares_cache: Mutex::new(None),
+            race_cache: Mutex::new(None),
             raw_pnl_cache: Mutex::new(None),
             db_health_cache: Mutex::new(None),
         }))
@@ -672,6 +695,10 @@ impl App {
             .unwrap_or_else(PoisonError::into_inner) = None;
         *self
             .shares_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        *self
+            .race_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
         *self
@@ -845,6 +872,10 @@ impl App {
                 Ok(day) => View::Review(day),
                 Err(reply) => return Ok(reply),
             },
+            "/api/race" => match race_hours(req.uri().query()) {
+                Ok(hours) => View::Race(hours),
+                Err(reply) => return Ok(reply),
+            },
             "/api/shares" => match review_day(req.uri().query()) {
                 Ok(day) => View::Shares(day),
                 Err(reply) => return Ok(reply),
@@ -950,7 +981,7 @@ impl App {
             .map(str::to_owned);
         let app = self.clone();
         let (value, page_meta) = tokio::task::spawn_blocking(move || {
-            let mut conn = if matches!(view, View::Quality | View::Shares(_)) {
+            let mut conn = if matches!(view, View::Quality | View::Shares(_) | View::Race(_)) {
                 app.quality_reader
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -1090,6 +1121,32 @@ impl App {
                             let value = review::shares_view(&c, &app.cfg, &app.w, day, t)?;
                             *slot = Some(SharesCache {
                                 day,
+                                minute_bucket,
+                                settings,
+                                value: value.clone(),
+                            });
+                            value
+                        }
+                    }
+                }
+                View::Race(hours) => {
+                    let t = now();
+                    let minute_bucket = t.div_euclid(WINDOW_BUCKET_MS);
+                    let settings = review::SettingsStamp::load(&c)?;
+                    let mut slot = app
+                        .race_cache
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    match slot.as_ref().filter(|hit| {
+                        hit.hours == hours
+                            && hit.minute_bucket == minute_bucket
+                            && hit.settings == settings
+                    }) {
+                        Some(hit) => hit.value.clone(),
+                        None => {
+                            let value = crate::race::view(&c, &app.cfg, &app.w, hours, t)?;
+                            *slot = Some(RaceCache {
+                                hours,
                                 minute_bucket,
                                 settings,
                                 value: value.clone(),

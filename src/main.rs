@@ -84,6 +84,11 @@ enum Command {
         /// 哪一天：昨天、前天或 2026-12-18 这样的日期，省略是今天
         day: Option<String>,
     },
+    /// 谁跟得快：本机器人和其他观察账号的买入，比跟单对象的第一笔主动买入晚几个区块，没跟到的也算，与 Telegram /race 相同
+    Race {
+        /// 看多久：12小时、3天这样的写法，最多 7 天，省略是最近 24 小时
+        time: Option<String>,
+    },
     /// 提前看：节点提前推送的平台结算交易里，跟单对象的成交能早多久看到、按它提前下了几单，与 Telegram /ahead 相同。开关在 Telegram 私信里（/ahead、/aheadbuy）
     Ahead {
         /// 哪一天：昨天、前天或 2026-12-18 这样的日期，省略是今天
@@ -806,6 +811,7 @@ async fn main() -> Result<()> {
         | Command::Orders
         | Command::Review
         | Command::Shares { .. }
+        | Command::Race { .. }
         | Command::Ahead { .. }
         | Command::Quality => {
             // One snapshot, while the service keeps writing.
@@ -817,6 +823,13 @@ async fn main() -> Result<()> {
                 Command::Shares { day } => {
                     review::shares_page(&tx, &cfg, &w, day.as_deref().unwrap_or(""), now())?
                 }
+                Command::Race { time } => predict_cluster::race::page(
+                    &tx,
+                    &cfg,
+                    &w,
+                    time.as_deref().unwrap_or(""),
+                    now(),
+                )?,
                 Command::Ahead { day } => {
                     let on = predict_cluster::risk::Risk::watches_ahead(&tx)?;
                     let copied = follow::copied(&tx, &cfg, &w)?;

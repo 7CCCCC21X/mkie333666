@@ -80,7 +80,7 @@ pub(super) const ONLY_CONFIRM_TAG: &str = "confirm_only";
 pub(super) const CONFIRM_MS: i64 = 60_000;
 /// The list behind Telegram's menu button, the ones used most first. Picking one sends it at
 /// once, like typing it.
-pub(super) const MENU: [(&str, &str); 57] = [
+pub(super) const MENU: [(&str, &str); 58] = [
     ("status", "查看数据源、暂停状态和持仓"),
     (
         "check",
@@ -115,6 +115,10 @@ pub(super) const MENU: [(&str, &str); 57] = [
     (
         "shares",
         "份额核对：对方买入的份额和我们买上的份额，支持 /shares 昨天 或日期",
+    ),
+    (
+        "race",
+        "谁跟得快：我们和其他观察账号比对方晚几个区块，支持 /race 3天",
     ),
     (
         "pnl",
@@ -261,6 +265,7 @@ pub(super) const MENU_TEXT: &str = "按钮在输入框下方：
 全面检查：运行、版本、数据源、市场、资金、持仓、信号、延迟和提醒，有问题的排在最前
 未跟排查：快速看今天谁下单没跟上、未跟上卖出、历史补录原因和 0 跟单钱包（支持 /missed 2 翻页、/missed 昨天、/missed 余额 或 /missed 用户名）
 份额核对（/shares）：按跟单对象看对方买了多少份、我们买上多少份、其余的份额被哪条规则挡下（支持 /shares 昨天 或 /shares 2026-12-18）
+谁跟得快（/race）：对方第一笔主动买入之后，我们和其他观察账号各晚几个区块买、贵多少，没下单的机会也算（支持 /race 12小时 或 /race 3天）
 提前看（/ahead）：跟单对象的成交有多少能在上链前从节点提前看到、早多久、两个时刻的盘口差多少；只记录不下单，默认关闭，私信发 /ahead on 打开（支持 /ahead 昨天 或日期）
 提前下单（/aheadbuy）：节点提前推送了跟单对象的买入，就不等它上链直接下单；那笔交易可能不上链，默认关闭，私信发 /aheadbuy on 打开，下了几笔、没下的原因在 /ahead 里看
 最近决策：目标钱包最近 10 笔实时成交，跟了没有，没跟的原因
@@ -498,6 +503,8 @@ pub(super) enum Ask {
     MissedFor(String),
     /// `/shares [day]`: the shares the accounts bought against the shares we got.
     Shares(String),
+    /// `/race [time]`: how many blocks after the accounts we and others buy.
+    Race(String),
     /// `/settings` or `/config` or `跟单设置`: show current sizing & trigger settings.
     Settings,
     /// `/ratio <5%> [max_order] [cash|shares|balance]`: configure copy ratio & sizing mode.
@@ -723,6 +730,9 @@ pub(super) fn ask(text: &str, me: Option<&str>, replied: Option<Mode>) -> Option
         }
         if name == "/shares" {
             return Some(Ask::Shares(addresses(text).trim().to_owned()));
+        }
+        if name == "/race" {
+            return Some(Ask::Race(addresses(text).trim().to_owned()));
         }
         if name == "/ratio" {
             return Some(Ask::Ratio(addresses(text).trim().to_owned()));

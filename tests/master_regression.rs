@@ -284,6 +284,7 @@ fn replay_2026_12_20_twelve_trades_exact_balance_and_classification() -> Result<
             submit_ms: Some(38),
             venue_terminal_ms: Some(120),
             confirm_ms: Some(250),
+            ..Default::default()
         });
         db::write(c, |tx| {
             tx.execute(
@@ -389,6 +390,7 @@ fn replay_2026_12_20_twelve_trades_exact_balance_and_classification() -> Result<
             submit_ms: Some(41),
             venue_terminal_ms: Some(180),
             confirm_ms: Some(3900),
+            ..Default::default()
         });
         db::write(c, |tx| {
             tx.execute(

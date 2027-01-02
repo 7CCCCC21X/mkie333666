@@ -2086,12 +2086,15 @@ const AHEAD_STAGES: [(&str, &str); 4] = [
     ("决策", "decision"),
     ("下单", "order"),
 ];
-/// How long before the block of the buy the orders left.
+/// How long before the block of the buy the requests of the orders started.
 fn lead(of: &Value) -> String {
     let mid = of["p50"].as_f64().unwrap_or_default();
     match mid >= 0.0 {
-        true => format!("发出时离对方成交的区块出块还有 {} ms", ms(&of["p50"])),
-        false => format!("发出时对方成交的区块已经出块 {} ms", ms(&Value::from(-mid))),
+        true => format!("请求开始时离对方成交的区块出块还有 {} ms", ms(&of["p50"])),
+        false => format!(
+            "请求开始时对方成交的区块已经出块 {} ms",
+            ms(&Value::from(-mid))
+        ),
     }
 }
 
@@ -2159,28 +2162,38 @@ pub fn latency_page(c: &Connection, w: &Watchlist, t: i64) -> Result<String> {
         }
     }
     let own = &timing["execution"];
-    if let Some(n) = own["submit"]["n"].as_u64() {
+    if let Some(n) = own["leave"]["n"].as_u64() {
         writeln!(
             s,
-            "\n订单自己的耗时，最近 {n} 笔（单位：ms，后三行从发出算起）"
+            "\n订单自己的耗时，请求已经开始的最近 {n} 笔（单位：ms，后三行从请求开始算起）"
         )?;
         let stages = [
-            ("决策到发出，含复核和签名", "prepare"),
+            ("决策到防重发标记落盘", "prepare"),
+            ("签名", "sign"),
+            ("决策到请求开始", "leave"),
             ("到平台答复", "submit"),
             ("到平台给出结果", "venue"),
             ("到链上核对完", "confirm"),
         ];
         spreads(&mut s, own, &stages)?;
     }
+    if let Some(said) = fates(&own["orders"]) {
+        writeln!(s, "\n{said}")?;
+    }
     if live {
         let landed = crate::landing::landings(c, 0, i64::MAX, report::ORDERS)?;
-        let what = "买单成交比对方晚几个区块";
-        match landed.followed.line() {
-            Some(line) => writeln!(s, "\n{what}，最近 {} 笔：{line}", landed.followed.all())?,
-            None => writeln!(s, "\n{what}：还没有样本")?,
+        let mut heard = false;
+        for (what, of) in [("买单", &landed.followed), ("上链前下的单", &landed.ahead)] {
+            if let (Some(said), Some(line)) = (of.said(), of.line()) {
+                let gap = if heard { "" } else { "\n" };
+                writeln!(s, "{gap}最近的{what}跟上对方 {said}：{line}")?;
+                heard = true;
+            }
         }
-        if let Some(line) = landed.ahead.line() {
-            writeln!(s, "上链前下的单另算，{} 笔：{line}", landed.ahead.all())?;
+        if heard {
+            s.push_str("跟上：排在对方后面的同一区块，或下一个区块。没下单的机会见 /race\n");
+        } else {
+            s.push_str("\n跟单买单比对方晚几个区块：还没有样本\n");
         }
     }
     if let Some(run) = timing["runs"].get(0) {
@@ -2203,6 +2216,42 @@ pub fn latency_page(c: &Connection, w: &Watchlist, t: i64) -> Result<String> {
         s.push_str("\n最近测速：暂无（可在控制台“测速”页运行一次）");
     }
     Ok(s.trim_end().to_owned())
+}
+
+/// What became of the newest live orders, of [`report::latency`]: how far those got whose
+/// request started, why the others were not sent, and the results. None without an order.
+fn fates(of: &Value) -> Option<String> {
+    let n = |key: &str| of[key].as_u64().unwrap_or(0);
+    let list = |key: &str| {
+        let all = of[key].as_array().into_iter().flatten();
+        let all: Vec<String> = all
+            .filter_map(|x| Some(format!("{} {}", x["name"].as_str()?, x["n"])))
+            .collect();
+        all.join("、")
+    };
+    if n("n") == 0 {
+        return None;
+    }
+    let mut s = format!("最近 {} 笔实盘订单：请求发出 {} 笔", n("n"), n("sent"));
+    if n("sent") > 0 {
+        write!(s, "（{}）", list("outcomes")).ok();
+    }
+    if n("unsent") > 0 {
+        write!(s, "；没有发出 {} 笔（{}）", n("unsent"), list("reasons")).ok();
+    }
+    if n("timed") < n("sent") {
+        let old = n("sent") - n("timed");
+        write!(
+            s,
+            "。其中 {old} 笔是旧版本发的，没有记请求开始的时间，不算在耗时里"
+        )
+        .ok();
+    }
+    if n("unanswered") > 0 {
+        let lost = n("unanswered");
+        write!(s, "。{lost} 笔的请求没等到平台答复，结果按链上记录核对").ok();
+    }
+    Some(s)
 }
 
 /// The kind of the daily report.
@@ -4450,7 +4499,7 @@ mod tests {
                 Status::Cancelled,
                 ("0", "0"),
             )?;
-            Intent::update_meta(&c, &hash, Some("VOID_BEFORE_SEND".into()), None, None, None)?;
+            Intent::update_meta(&c, &hash, Some("VOID_BEFORE_SEND".into()), None, None)?;
             let source = Some("PREFLIGHT".to_owned());
             Intent::update_lifecycle(&c, &hash, None, None, Some(why.to_owned()), source)
         };

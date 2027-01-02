@@ -1414,30 +1414,44 @@ pub fn latency(c: &Connection, w: &Watchlist, runs: usize, recent: usize) -> Res
         "runs":saved,"live":live,
         "signals":signals(Site::Chain)?,"poly":signals(Site::Poly)?,"ahead":signals(Site::Ahead)?,
         "execution":execution(c, live)?,
-        "landing":crate::landing::landings(c, 0, i64::MAX, ORDERS)?,
+        "landing":crate::landing::landings(c, 0, i64::MAX, ORDERS)?.json(),
     }))
 }
-/// How long the newest live orders took, from the decision to the send (which has the last
-/// checks and the signature in it) and from there to the venue's answer, to its word on what
-/// became of the order, and to the record of the chain. Each figure is from the send on.
+/// How long the newest live orders took: from the decision to the marker that is written
+/// before an order is sent, to sign it, and until its request started, and from there to the
+/// venue's answer, to its word on what became of the order, and to the record of the chain.
+/// Only an order whose request started is timed. One that an older version sent is not
+/// either: that noted the marker alone, which an order has that never left. All of them are
+/// counted by what became of them.
 fn execution(c: &Connection, live: bool) -> Result<Value> {
+    use crate::orders::{Fate, Intent};
     let mut all: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
+    let mut fates: BTreeMap<Fate, usize> = BTreeMap::new();
+    let (mut timed, mut accepted, mut unanswered) = (0usize, 0usize, 0usize);
     if live {
-        let mut q = c.prepare_cached(
-            "SELECT i.data,k.value FROM intents i JOIN kv k ON k.key='transmit:'||i.hash
-             ORDER BY i.rowid DESC LIMIT ?",
-        )?;
+        let mut q = c.prepare_cached("SELECT data FROM intents ORDER BY rowid DESC LIMIT ?")?;
         let mut rows = q.query([ORDERS as i64])?;
         while let Some(r) = rows.next()? {
-            let order = serde_json::from_str::<crate::orders::Intent>(r.get_ref(0)?.as_str()?).ok();
-            let sent = serde_json::from_str::<i64>(r.get_ref(1)?.as_str()?).ok();
-            let Some(times) = order.and_then(|i| i.exec_timing) else {
+            let Ok(order) = serde_json::from_str::<Intent>(r.get_ref(0)?.as_str()?) else {
                 continue;
             };
-            let before = sent.zip(times.reserved_ms).map(|(sent, made)| sent - made);
+            *fates.entry(Fate::of(&order)).or_default() += 1;
+            let Some((times, at)) = order.exec_timing.and_then(|t| t.sending.map(|at| (t, at)))
+            else {
+                continue;
+            };
+            let Some(sent) = at.sent_ms else {
+                continue;
+            };
+            timed += 1;
+            accepted += usize::from(at.accepted);
+            unanswered += usize::from(at.answered_ms.is_none());
+            let from = |from: Option<i64>, to: Option<i64>| from.zip(to).map(|(a, b)| b - a);
             for (stage, ms) in [
-                ("prepare", before),
-                ("submit", times.submit_ms),
+                ("prepare", from(times.reserved_ms, at.marked_ms)),
+                ("sign", from(at.signing_ms, at.signed_ms)),
+                ("leave", from(times.reserved_ms, Some(sent))),
+                ("submit", from(Some(sent), at.answered_ms)),
                 ("venue", times.venue_terminal_ms),
                 ("confirm", times.confirm_ms),
             ] {
@@ -1445,10 +1459,28 @@ fn execution(c: &Connection, live: bool) -> Result<Value> {
             }
         }
     }
-    let all = all
+    let mut out: Map<String, Value> = all
         .into_iter()
-        .map(|(stage, v)| (stage.to_owned(), spread(v)));
-    Ok(Value::Object(all.collect()))
+        .map(|(stage, v)| (stage.to_owned(), spread(v)))
+        .collect();
+    if !fates.is_empty() {
+        let list = |sent: bool| -> Value {
+            let of = fates.iter().filter(|(fate, _)| fate.sent() == sent);
+            of.map(|(fate, n)| json!({"fate": fate, "name": fate.cn(), "n": n}))
+                .collect()
+        };
+        let count = |sent: bool| -> usize {
+            let of = fates.iter().filter(|(fate, _)| fate.sent() == sent);
+            of.map(|(_, n)| n).sum()
+        };
+        let orders = json!({
+            "n": count(true) + count(false), "sent": count(true), "unsent": count(false),
+            "timed": timed, "accepted": accepted, "unanswered": unanswered,
+            "outcomes": list(true), "reasons": list(false),
+        });
+        out.insert("orders".into(), orders);
+    }
+    Ok(Value::Object(out))
 }
 /// How long the newest realtime signals of one site spent in each stage.
 fn signals(
@@ -1471,10 +1503,19 @@ fn signals(
         }
     };
     let early = site == Site::Ahead;
+    // What is known of the sending of an order is kept with the order.
+    let step = |name: &str| {
+        format!(
+            "(SELECT json_extract(i.data,'$.exec_timing.sending{name}') FROM intents i WHERE i.hash=d.intent)"
+        )
+    };
     let mut q = c.prepare_cached(&format!(
         "SELECT d.id,d.market,d.wallet,d.side,d.outcome,d.reason,d.observed_ms,d.decided_ms,d.decision_us,
-           d.submit_us,d.intent,t.block_ms,t.header_ms,t.flush_ms
-         FROM {of} AND d.history=0 ORDER BY d.rowid DESC LIMIT 1000"
+           d.submit_us,d.intent,t.block_ms,t.header_ms,t.flush_ms,{} IS NOT NULL,{},{}
+         FROM {of} AND d.history=0 ORDER BY d.rowid DESC LIMIT 1000",
+        step(""),
+        step(".sent_ms"),
+        step(".answered_ms"),
     ))?;
     let mut rows = q.query([])?;
     let mut list = vec![];
@@ -1489,19 +1530,27 @@ fn signals(
         let (block, header, flushed): (i64, i64, i64) = (r.get(11)?, r.get(12)?, r.get(13)?);
         let decision = decision_us as f64 / 1000.0;
         let done = decided as f64 + decision;
+        let (timed, sent, answered): (bool, Option<i64>, Option<i64>) =
+            (r.get(14)?, r.get(15)?, r.get(16)?);
         // Paper: the reservation in the same commit. Live: from the decision until the
-        // venue answered, through the commits before the request leaves.
+        // venue answered, through the commits before the request leaves. An older version
+        // noted only the marker that it wrote before, and how long it took from there, the
+        // wait for the disk left out. An order that never left has no answer, and no time.
         let order = match (&intent, submit_us) {
             (Some(_), Some(us)) if !live => Some(us as f64 / 1000.0),
-            (Some(hash), Some(us)) => db::get::<i64>(c, &format!("transmit:{hash}"))?
-                .map(|sent| sent as f64 + us as f64 / 1000.0 - done),
+            (Some(_), _) if timed => answered.map(|at| at as f64 - done),
+            (Some(hash), Some(us)) if left(c, hash)? => {
+                db::get::<i64>(c, &format!("transmit:{hash}"))?
+                    .map(|marked| marked as f64 + us as f64 / 1000.0 - done)
+            }
             _ => None,
         };
-        // How long before the time of the block that came to hold the fill the order left.
+        // How long before the time of the block that came to hold the fill the request of the
+        // order started. That was not noted by an older version, and is not made up here.
         let mut lead = None;
-        if early && let Some(hash) = &intent {
+        if early && intent.is_some() {
             let sent = match live {
-                true => db::get::<i64>(c, &format!("transmit:{hash}"))?.map(|sent| sent as f64),
+                true => sent.map(|sent| sent as f64),
                 false => Some(done + order.unwrap_or(0.0)),
             };
             let held = held_ms(c, r.get_ref(0)?.as_str()?)?;
@@ -1550,6 +1599,11 @@ fn signals(
         stages.insert(k.to_owned(), spread(v));
     }
     Ok(json!({"stages":stages,"orders":spread(placed),"recent":list}))
+}
+/// Whether an order of an older version got as far as the venue.
+fn left(c: &Connection, hash: &str) -> Result<bool> {
+    let order = crate::orders::Intent::by_hash(c, hash)?;
+    Ok(order.is_some_and(|i| crate::orders::Fate::of(&i).sent()))
 }
 /// The time of the block that came to hold the fill for which the order of the decision `id`
 /// was made early, if the bot had that fill as it happened.

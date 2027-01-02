@@ -13,6 +13,7 @@ pub mod net_pos;
 pub mod orders;
 pub mod poly;
 pub mod protocol;
+pub mod race;
 pub mod replay;
 pub mod report;
 pub mod review;

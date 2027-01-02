@@ -445,11 +445,21 @@ fn delay(
     else {
         return Ok(None);
     };
-    let done = if live {
-        let Some(sent) = db::get::<i64>(c, &format!("transmit:{}", i.hash))? else {
+    let sending = i.exec_timing.as_ref().and_then(|t| t.sending);
+    let done = if let Some(at) = sending {
+        let Some(answered) = at.answered_ms else {
             return Ok(None);
         };
-        sent as f64 + submit_us as f64 / 1000.0
+        answered as f64
+    } else if live {
+        // Noted by an older version, which only knew its marker and how long it took on.
+        if !crate::orders::Fate::of(i).sent() {
+            return Ok(None);
+        }
+        let Some(marked) = db::get::<i64>(c, &format!("transmit:{}", i.hash))? else {
+            return Ok(None);
+        };
+        marked as f64 + submit_us as f64 / 1000.0
     } else {
         decided as f64 + (decision_us + submit_us) as f64 / 1000.0
     };
@@ -906,7 +916,7 @@ fn describe_skip(
     explain(raw, cfg).trim_start_matches("没跟：").to_owned()
 }
 /// Concise per-wallet skip reason for one-line wallet diagnostic summaries.
-fn short_skip_reason(raw: &str, cfg: &Config) -> String {
+pub(crate) fn short_skip_reason(raw: &str, cfg: &Config) -> String {
     match raw {
         "被动买入" => "挂单被吃（只跟主动买）".into(),
         "未首次跨线" => format!("3 秒内主动买不到 {} U", short(cfg.trigger)),
@@ -2034,11 +2044,10 @@ pub fn page_for(c: &Connection, cfg: &Config, w: &Watchlist, arg: &str, t: i64) 
         }
         .ok();
         let landed = crate::landing::landings(c, from, to, usize::MAX)?;
-        if let Some(line) = landed.followed.line() {
-            write!(s, "\n买单成交比对方晚几个区块：{line}").ok();
-        }
-        if let Some(line) = landed.ahead.line() {
-            write!(s, "\n上链前下的单，成交比对方晚几个区块：{line}").ok();
+        for (what, of) in [("买单", &landed.followed), ("上链前下的单", &landed.ahead)] {
+            if let (Some(said), Some(line)) = (of.said(), of.line()) {
+                write!(s, "\n{what}跟上对方 {said}：{line}").ok();
+            }
         }
         s.push_str("\n\n按跟单对象：");
         for (a, x) in by_leader(of(day)) {

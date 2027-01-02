@@ -748,6 +748,7 @@ impl Bot {
             Ask::ReviewDay(arg) => Some(self.review_day(db, arg)),
             Ask::MissedFor(arg) => Some(self.missed_detail(db, arg)),
             Ask::Shares(arg) => Some(self.shares_view(db, arg)),
+            Ask::Race(arg) => Some(self.race_view(db, arg)),
             Ask::Ahead(arg) => Some(self.ahead_view(db, arg)),
             Ask::Settings => Some(self.settings_view(db)),
             Ask::Switches => Some(self.switches_view(db, private)),
@@ -796,6 +797,7 @@ impl Bot {
                 | Ask::ReviewDay(_)
                 | Ask::MissedFor(_)
                 | Ask::Shares(_)
+                | Ask::Race(_)
                 | Ask::Ahead(_)
                 | Ask::Settings
                 | Ask::WalletRatios

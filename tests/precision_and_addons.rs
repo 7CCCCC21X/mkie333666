@@ -1135,6 +1135,7 @@ fn decisions_linkage_and_per_market_missed_summary_distinguish_terminal_reasons(
                 submit_ms: Some(42),
                 venue_terminal_ms: Some(210),
                 confirm_ms: Some(3800),
+                ..Default::default()
             }),
             source_order_hash: None,
             raw_venue_status: None,

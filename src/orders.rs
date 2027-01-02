@@ -316,7 +316,124 @@ pub struct ExecTiming {
     pub venue_terminal_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirm_ms: Option<i64>,
+    /// None for an order that an older version sent, whose times are not known that well.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sending: Option<Sending>,
 }
+
+/// When each step of sending a live order was taken, by the clock of this machine. A step
+/// that was never reached has no time.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Sending {
+    /// The marker that keeps the order from ever being sent twice was on the disk. It is
+    /// written before the order is even signed, so it says nothing of a request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marked_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_ms: Option<i64>,
+    /// The request was started. None as well where no connection to the venue came about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_ms: Option<i64>,
+    /// The venue had answered it, whatever it said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_ms: Option<i64>,
+    /// It said that it has the order.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accepted: bool,
+}
+
+/// What became of an order, as far as sending it and its result go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fate {
+    Filled,
+    Part,
+    /// The venue had it, and nothing of it was filled.
+    Unfilled,
+    /// The venue answered that it does not take it.
+    Rejected,
+    /// A check held it back before it was to be sent.
+    HeldBack,
+    SigningFailed,
+    /// It had become too old before the request began.
+    TooLate,
+    /// No request reached the venue: no connection, or the venue takes none for now.
+    Unreached,
+    /// It may have reached the venue, which has not said what became of it.
+    Unknown,
+    Waiting,
+}
+impl Fate {
+    pub const ALL: [Self; 10] = [
+        Self::Filled,
+        Self::Part,
+        Self::Unfilled,
+        Self::Rejected,
+        Self::HeldBack,
+        Self::SigningFailed,
+        Self::TooLate,
+        Self::Unreached,
+        Self::Unknown,
+        Self::Waiting,
+    ];
+    /// Whether the venue may have had it: its request started, and was not cut off before a
+    /// connection came about.
+    pub fn sent(self) -> bool {
+        match self {
+            Self::HeldBack | Self::SigningFailed | Self::TooLate | Self::Unreached => false,
+            Self::Filled
+            | Self::Part
+            | Self::Unfilled
+            | Self::Rejected
+            | Self::Unknown
+            | Self::Waiting => true,
+        }
+    }
+    pub fn cn(self) -> &'static str {
+        match self {
+            Self::Filled => "全部成交",
+            Self::Part => "部分成交",
+            Self::Unfilled => "未成交",
+            Self::Rejected => "交易所拒绝",
+            Self::HeldBack => "发出前作废",
+            Self::SigningFailed => "签名失败",
+            Self::TooLate => "发出前过期",
+            Self::Unreached => "没连上交易所",
+            Self::Unknown => "结果未知",
+            Self::Waiting => "等结果",
+        }
+    }
+    pub fn of(i: &Intent) -> Self {
+        match i.status {
+            Status::Filled => return Self::Filled,
+            Status::PartialCancelled => return Self::Part,
+            Status::Pending => return Self::Waiting,
+            Status::Unknown => return Self::Unknown,
+            _ if i.filled.qty > ZERO => return Self::Part,
+            _ => {}
+        }
+        if i.cancel_source.as_deref() == Some("EXCHANGE_REJECT") {
+            return Self::Rejected;
+        }
+        if intent_submitted_to_venue(i) {
+            return Self::Unfilled;
+        }
+        let why = i.terminal_reason.as_deref().unwrap_or_default();
+        match why.strip_prefix(NOT_SENT).unwrap_or_default() {
+            SIGNING_FAILED | HASH_FAILED => Self::SigningFailed,
+            TOO_LATE | SESSION_ENDS => Self::TooLate,
+            "" => Self::HeldBack,
+            _ => Self::Unreached,
+        }
+    }
+}
+/// What stood in the way of an order on this machine, as the reason after [`NOT_SENT`].
+pub const SIGNING_FAILED: &str = "订单签名失败";
+pub const HASH_FAILED: &str = "订单哈希无效";
+pub const TOO_LATE: &str = "请求前信号已过期";
+pub const SESSION_ENDS: &str = "会话即将失效";
 
 /// Human-readable Chinese description of an order's exact terminal outcome, distinguishing
 /// exchange `EXPIRED`, exchange `CANCELLED`, bot-initiated cancel, `INVALIDATED`, and pre-send void.
@@ -2074,7 +2191,6 @@ impl Intent {
         c: &Connection,
         hash: &str,
         terminal_reason: Option<String>,
-        submit_ms: Option<i64>,
         venue_terminal_ms: Option<i64>,
         confirm_ms: Option<i64>,
     ) -> Result<()> {
@@ -2084,11 +2200,8 @@ impl Intent {
         if let Some(reason) = terminal_reason {
             intent.terminal_reason = Some(reason);
         }
-        if submit_ms.is_some() || venue_terminal_ms.is_some() || confirm_ms.is_some() {
+        if venue_terminal_ms.is_some() || confirm_ms.is_some() {
             let timing = intent.exec_timing.get_or_insert_with(ExecTiming::default);
-            if let Some(v) = submit_ms {
-                timing.submit_ms = Some(v);
-            }
             if let Some(v) = venue_terminal_ms {
                 timing.venue_terminal_ms = Some(v);
             }
@@ -2099,6 +2212,27 @@ impl Intent {
         c.prepare_cached("UPDATE intents SET data=? WHERE hash=?")?
             .execute(params![serde_json::to_string(&intent)?, hash])?;
         Ok(())
+    }
+    /// Notes how far the sending of the order came, and how long the venue took to answer it.
+    /// One whose request never started has no such time.
+    pub fn note_sending(c: &Connection, hash: &str, steps: Sending) -> Result<()> {
+        let Some(mut intent) = Self::by_hash(c, hash)? else {
+            return Ok(());
+        };
+        let timing = intent.exec_timing.get_or_insert_with(ExecTiming::default);
+        timing.submit_ms = steps
+            .sent_ms
+            .zip(steps.answered_ms)
+            .map(|(sent, answered)| (answered - sent).max(0));
+        timing.sending = Some(steps);
+        c.prepare_cached("UPDATE intents SET data=? WHERE hash=?")?
+            .execute(params![serde_json::to_string(&intent)?, hash])?;
+        Ok(())
+    }
+    /// When its request to the venue started. None where there was none, and for an order of
+    /// an older version, which did not note it.
+    pub fn sent_ms(&self) -> Option<i64> {
+        self.exec_timing.as_ref()?.sending?.sent_ms
     }
     /// Why the bot itself did not send the order. The code stored with it is only for the
     /// program, unlike one that the venue answered with.

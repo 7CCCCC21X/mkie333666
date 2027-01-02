@@ -1445,6 +1445,18 @@ fn a_buy_that_never_left_is_told_and_opening_goes_on() -> Result<()> {
         };
         assert_eq!((i.status, i.filled.qty), (Status::Cancelled, ZERO));
         assert!(!orders::intent_submitted_to_venue(&i));
+        // Only what the venue refused was sent, and has the time of a request.
+        let refused = fault.parse::<u16>().is_ok();
+        let fate = match fault {
+            "rate limit" => orders::Fate::Unreached,
+            _ if refused => orders::Fate::Rejected,
+            _ => orders::Fate::HeldBack,
+        };
+        assert_eq!(orders::Fate::of(&i), fate);
+        assert_eq!((i.sent_ms().is_some(), fate.sent()), (refused, refused));
+        let took = "SELECT submit_us IS NOT NULL FROM decisions WHERE intent=?";
+        let took: bool = c.query_row(took, [&h], |r| r.get(0))?;
+        assert_eq!(took, refused);
         let text = told(&c, RESULT)?;
         assert_eq!(text.len(), 1, "{text:?}");
         let end = format!(
@@ -1500,6 +1512,189 @@ fn a_buy_that_never_left_is_told_and_opening_goes_on() -> Result<()> {
         ),
     ];
     side_by_side(&faults, |fault| fault.0.to_owned(), case)
+}
+
+/// What is known of an order on its way out: each step that was reached has its time, and one
+/// that was not has none. The request counts as started once there is a connection that may
+/// have carried it. Nothing that goes wrong before that is a time of sending.
+#[test]
+fn each_step_of_sending_is_timed_as_far_as_it_was_reached() -> Result<()> {
+    async fn case((fault, why): (&str, &str)) -> Result<()> {
+        let t = TestRun::init(false).await?;
+        t.plan(amount("50"))?.context("no order")?;
+        let mut plan = t.take()?.context("no job")?.submission.plan;
+        let mut session = t.x.api.jwt().await?;
+        let mut until = now() + 60_000;
+        let mut elsewhere = None;
+        // Takes connections and never answers on them.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0")?;
+        match fault {
+            "session" => session.expires = now() + 1_000,
+            "hash" => plan.token = "no token".into(),
+            "signature" => plan.wallet = format!("0x{}", "77".repeat(20)),
+            "late" => until = now() - 1,
+            "limited" => t.x.api.back_off_until(now() + 60_000),
+            "closed" | "silent" => {
+                let mut address = silent.local_addr()?;
+                if fault == "closed" {
+                    address = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+                }
+                let base = format!("http://{address}/v1/").parse()?;
+                let venue = Venue::local(Signer::ephemeral(false)?, base)?;
+                plan.wallet = venue.signer.wallet.clone();
+                elsewhere = Some(venue);
+            }
+            "taken" => {}
+            status => t.calls.refuse.store(status.parse()?, SeqCst),
+        }
+        let venue = elsewhere.as_ref().unwrap_or(&t.x.api);
+        let mut at = orders::Sending::default();
+        let before = now();
+        let sent = venue.submit(&plan, until, &session, &mut at).await;
+        let after = now();
+        let said = sent.as_ref().err().map(|e| format!("{e:#}"));
+        assert_eq!(said.as_deref().unwrap_or_default(), why);
+        // How many of the steps were reached, and whether the venue took the order.
+        let (reached, taken) = match fault {
+            "session" => (0, false),
+            "hash" | "signature" => (1, false),
+            "late" | "limited" | "closed" => (2, false),
+            "silent" => (3, false),
+            "taken" => (4, true),
+            _ => (4, false),
+        };
+        let steps = [at.signing_ms, at.signed_ms, at.sent_ms, at.answered_ms];
+        let times: Vec<i64> = steps.iter().map_while(|ms| *ms).collect();
+        assert_eq!(times.len(), reached, "{at:?}");
+        assert_eq!(steps.iter().flatten().count(), reached, "{at:?}");
+        assert!(times.is_sorted(), "{at:?}");
+        assert!(
+            times.iter().all(|ms| (before..=after).contains(ms)),
+            "{at:?}"
+        );
+        assert_eq!((at.accepted, at.marked_ms), (taken, None));
+        // It went out once, or not at all.
+        assert_eq!(t.calls.submits.load(SeqCst), usize::from(taken));
+        Ok(())
+    }
+    let faults = [
+        ("session", orders::SESSION_ENDS),
+        ("hash", orders::HASH_FAILED),
+        ("signature", orders::SIGNING_FAILED),
+        ("late", orders::TOO_LATE),
+        ("limited", "交易接口退避中"),
+        ("closed", "交易接口无法连接"),
+        ("silent", "交易请求未确认"),
+        ("400", "交易所拒绝订单参数"),
+        ("429", "交易所触发限频"),
+        ("500", "交易接口拒绝或未确认，HTTP 500"),
+        ("taken", ""),
+    ];
+    side_by_side(&faults, |fault| fault.0.to_owned(), case)
+}
+
+/// An order that was marked as sent and then could not be signed has not been sent. The
+/// marker stays, so that it never will be, but no figure takes its time for that of a
+/// request: not the order, nor its decision, nor the speed page.
+#[tokio::test]
+async fn an_order_that_could_not_be_signed_has_no_time_of_sending() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    let c = db::open(&t.path)?;
+    let h = t.plan(amount("50"))?.context("no order")?;
+    let mut j = t.take()?.context("no job")?;
+    j.submission.plan.wallet = format!("0x{}", "77".repeat(20));
+    t.x.dispatch(&t.net, &j).await?;
+
+    let marker = format!("transmit:{h}");
+    let marked = db::get::<i64>(&c, &marker)?.context("no marker")?;
+    let i = Intent::by_hash(&c, &h)?.unwrap();
+    assert_eq!((i.status, i.filled.qty), (Status::Cancelled, ZERO));
+    assert_eq!(i.terminal_reason.as_deref(), Some("NOT_SENT:订单签名失败"));
+    assert_eq!(orders::Fate::of(&i), orders::Fate::SigningFailed);
+    let timing = i.exec_timing.clone().unwrap();
+    let at = timing.sending.unwrap();
+    assert!(at.marked_ms >= Some(marked) && at.signing_ms >= at.marked_ms);
+    assert_eq!(
+        (at.signed_ms, at.sent_ms, at.answered_ms),
+        (None, None, None)
+    );
+    assert_eq!((timing.submit_ms, i.sent_ms()), (None, None));
+    let took: Option<i64> = c.query_row(
+        "SELECT submit_us FROM decisions WHERE intent=?",
+        [&h],
+        |r| r.get(0),
+    )?;
+    assert_eq!(took, None);
+    let page = crate::report::latency(&c, &t.net.watch, 10, 10)?;
+    let orders = &page["execution"]["orders"];
+    assert_eq!(
+        (&orders["n"], &orders["sent"], &orders["unsent"]),
+        (&json!(1), &json!(0), &json!(1))
+    );
+    assert_eq!(orders["reasons"][0]["name"], "签名失败");
+    assert!(
+        page["execution"]["leave"].is_null(),
+        "{}",
+        page["execution"]
+    );
+    assert!(page["signals"]["stages"]["order"].is_null());
+
+    // Nobody sends it again, with or without a program that starts anew.
+    j.submission.plan.wallet = t.x.api.signer.wallet.clone();
+    t.x.dispatch(&t.net, &j).await?;
+    assert!(t.take()?.is_none());
+    assert_eq!(db::get::<i64>(&c, &marker)?, Some(marked));
+    assert_eq!(t.calls.submits.load(SeqCst), 0);
+    Ok(())
+}
+
+/// The times of an order that was sent start with its request, wherever the marker is. Of an
+/// order that an older version sent, the marker is all there is, and the page says so.
+#[tokio::test]
+async fn the_times_of_a_sent_order_start_with_its_request() -> Result<()> {
+    for noted in [true, false] {
+        let t = TestRun::init(false).await?;
+        let c = db::open(&t.path)?;
+        let h = t.plan(amount("50"))?.context("no order")?;
+        t.x.dispatch(&t.net, &t.take()?.unwrap()).await?;
+        let i = Intent::by_hash(&c, &h)?.unwrap();
+        let timing = i.exec_timing.unwrap();
+        let at = timing.sending.unwrap();
+        let (sent, answered) = (at.sent_ms.unwrap(), at.answered_ms.unwrap());
+        assert!(at.accepted && at.marked_ms <= at.signing_ms && at.signed_ms <= at.sent_ms);
+        assert_eq!(timing.submit_ms, Some(answered - sent));
+        // The marker of a disk that took five seconds.
+        db::put(&c, &format!("transmit:{h}"), &(sent - 5_000))?;
+        if !noted {
+            c.execute(
+                "UPDATE intents SET data=json_remove(data,'$.exec_timing.sending')",
+                [],
+            )?;
+        }
+        t.x.poll(&t.net, &t.take()?.unwrap()).await?;
+        let i = Intent::by_hash(&c, &h)?.unwrap();
+        assert_eq!(orders::Fate::of(&i), orders::Fate::Filled);
+        let timing = i.exec_timing.unwrap();
+        let (venue, chain) = (
+            timing.venue_terminal_ms.unwrap(),
+            timing.confirm_ms.unwrap(),
+        );
+        assert!(venue <= chain, "{venue} {chain}");
+        assert_eq!(
+            (venue < 5_000, chain < 5_000),
+            (noted, noted),
+            "{venue} {chain}"
+        );
+        let page = crate::report::latency(&c, &t.net.watch, 10, 10)?;
+        let orders = &page["execution"]["orders"];
+        assert_eq!(
+            (&orders["sent"], &orders["timed"], &orders["accepted"]),
+            (&json!(1), &json!(u8::from(noted)), &json!(u8::from(noted)))
+        );
+        assert_eq!(page["execution"]["leave"].is_null(), !noted);
+        assert_eq!(orders["outcomes"][0]["name"], "全部成交");
+    }
+    Ok(())
 }
 
 /// A buy that is stopped right before it is signed says which check stopped it. One

@@ -5486,8 +5486,10 @@
         ['决策，本账本最近的实时决策', s.decision],
         ['模拟下单：预留并记账', s.order],
         ['落盘一次，数据目录所在磁盘', s.commit],
-        ['Predict 接口往返', s.api],
       ];
+      // Runs from before the decision stopped waiting for the disk have no such row.
+      if (s.commit_soft !== undefined) stages.push(['记账一次，不等磁盘确认', s.commit_soft]);
+      stages.push(['Predict 接口往返', s.api]);
       // Runs from before pushed headers checked every header over HTTPS and have no comparison.
       if (s.header_https !== undefined) stages.push(['对照：收到推送 → HTTPS 节点答复区块头', s.header_https]);
       put('l-stages', table(spreadCols('阶段', [samples]), stages));

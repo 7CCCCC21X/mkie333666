@@ -1201,9 +1201,10 @@ impl Network {
             }
             Ok(())
         };
-        // What can be traded on goes before everything that waits for the ledger.
+        // What can be traded on goes before everything that waits for the ledger. An order it
+        // makes waits for the disk with its send marker, and so does this.
         let done = if fresh {
-            self.db.urgent(job).await
+            self.db.urgent_unsynced(job).await
         } else {
             self.db.atomic(job).await
         };

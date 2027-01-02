@@ -2842,17 +2842,24 @@ fn status(c: &Connection, h: &str) -> Result<Status> {
 }
 /// The record of all watched wallets asks a node for much more than one order needs, and falls
 /// behind when the node allows few requests. An order does not wait for it, or results come
-/// too late one after the other, and opening stays paused. It waits for a record that keeps
-/// up, and while a reorganisation has stopped everything.
+/// too late one after the other, and opening stays paused. An order that was sent a while ago
+/// waits for a record that keeps up. One that was just sent does not wait for the record's
+/// next round either: until it has its result nothing can be bought. Both wait while a
+/// reorganisation has stopped everything.
 #[tokio::test]
 async fn an_order_does_not_wait_for_a_record_that_has_fallen_behind() -> Result<()> {
-    for (age, stopped, end) in [
-        (6_000, false, Status::Filled),
-        (1_000, false, Status::Pending),
-        (6_000, true, Status::Pending),
+    let long_ago = JUST_SENT_MS + 1;
+    for (age, sent, stopped, end) in [
+        (6_000, long_ago, false, Status::Filled),
+        (1_000, long_ago, false, Status::Pending),
+        (6_000, long_ago, true, Status::Pending),
+        (1_000, 0, false, Status::Filled),
+        (1_000, JUST_SENT_MS - 500, false, Status::Filled),
+        (1_000, 0, true, Status::Pending),
     ] {
         let t = TestRun::init(false).await?;
         let (c, h) = t.sent().await?;
+        self::age(&c, &h, sent)?;
         // The block with the fill is not in the record yet. The node has had it for a while.
         let head = Head {
             height: 50,
@@ -2862,7 +2869,7 @@ async fn an_order_does_not_wait_for_a_record_that_has_fallen_behind() -> Result<
         db::put(&c, "head", &head)?;
         db::put(&c, "reorg", &stopped)?;
         t.check_once(&h).await?;
-        assert_eq!(status(&c, &h)?, end, "{age} {stopped}");
+        assert_eq!(status(&c, &h)?, end, "{age} {sent} {stopped}");
         assert!(!db::flag(&c, "pause")?);
         let read = db::get::<Evidence>(&c, &format!("proof:{h}"))?;
         let read = read.and_then(|e| e.checkpoint).map(|b| b.height);
@@ -2908,8 +2915,60 @@ async fn the_check_of_an_order_waits_for_a_node_that_is_asked_too_often() -> Res
     t.calls.busy.store(1, SeqCst);
     t.x.poll(&t.net, &t.take()?.unwrap()).await?;
     assert_eq!(status(&c, &h)?, Status::Filled);
+    let (tip, header, logs) = ("eth_blockNumber", "eth_getBlockByNumber", "eth_getLogs");
+    // An order that was just sent asks the node how far it is. The block it names is the
+    // record's, so that one is not asked for again.
+    assert_eq!(t.asked(), [tip, tip, header, logs, header]);
+    Ok(())
+}
+
+/// One that was sent a while ago goes by the record, and asks the node for nothing more.
+#[tokio::test]
+async fn an_order_sent_a_while_ago_asks_the_node_for_no_more_than_before() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    let (c, h) = t.sent().await?;
+    age(&c, &h, JUST_SENT_MS + 1)?;
+    t.x.poll(&t.net, &t.take()?.unwrap()).await?;
+    assert_eq!(status(&c, &h)?, Status::Filled);
     let (header, logs) = ("eth_getBlockByNumber", "eth_getLogs");
-    assert_eq!(t.asked(), [header, header, logs, header]);
+    assert_eq!(t.asked(), [header, logs, header]);
+    Ok(())
+}
+
+/// Every buy waits for the result of the one before. An order that was just sent is looked
+/// at again after about a block, and later ones at the usual pace.
+#[tokio::test]
+async fn an_order_that_was_just_sent_is_checked_again_soon() -> Result<()> {
+    let t = TestRun::init(false).await?;
+    let poll_ms = t.net.cfg.poll_ms;
+    assert!(poll_ms > SOON_MS);
+    let (c, h) = (db::open(&t.path)?, t.plan(amount("10"))?.unwrap());
+    // About to be sent in this round.
+    let job = t.take()?.unwrap();
+    assert!(job.send && just_sent(&job, now()));
+    assert_eq!(rest_ms(std::slice::from_ref(&job), now(), poll_ms), SOON_MS);
+    t.x.dispatch(&t.net, &job).await?;
+    let sent = |c: &Connection| db::get::<Submission>(c, &format!("job:{h}"));
+    let at = sent(&c)?.unwrap().attempted.unwrap();
+    let job = t.take()?.unwrap();
+    assert!(!job.send);
+    for (later, soon) in [
+        (0, true),
+        (JUST_SENT_MS, true),
+        (JUST_SENT_MS + 1, false),
+        (60_000, false),
+    ] {
+        let rest = rest_ms(std::slice::from_ref(&job), at + later, poll_ms);
+        assert_eq!(rest, if soon { SOON_MS } else { poll_ms }, "{later}");
+    }
+    // A pace that is quicker already stays.
+    assert_eq!(rest_ms(std::slice::from_ref(&job), at, 200), 200);
+    // One without a result in time has stopped opening. It is not hurried.
+    t.x.unknown(&t.net, &h, "late").await?;
+    let job = t.take()?.unwrap();
+    assert_eq!(job.intent.status, Status::Unknown);
+    assert_eq!(rest_ms(std::slice::from_ref(&job), at, poll_ms), poll_ms);
+    assert_eq!(rest_ms(&[], at, poll_ms), poll_ms);
     Ok(())
 }
 

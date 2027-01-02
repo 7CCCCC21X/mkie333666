@@ -1923,9 +1923,10 @@ impl Network {
             drop(cache);
             let engine = self.engine.clone();
             let can_trade = self.http.has_api();
+            // An order it makes waits for the disk with its send marker, and so does this.
             return self
                 .db
-                .urgent(move |c| {
+                .urgent_unsynced(move |c| {
                     let checkpoint = db::get::<Head>(c, "head")?.context("尚无基线")?;
                     let mut by_token: BTreeMap<&str, usize> = BTreeMap::new();
                     for (mi, m) in predict_markets.iter().enumerate() {
@@ -2047,9 +2048,10 @@ impl Network {
         drop(cache);
         let engine = self.engine.clone();
         let can_trade = self.http.has_api();
-        // The decision goes before queued archive, scan and status writes.
+        // The decision goes before queued archive, scan and status writes. An order it makes
+        // waits for the disk with its send marker, and so does this.
         self.db
-            .urgent(move |c| {
+            .urgent_unsynced(move |c| {
                 if missing_history {
                     db::lock(c, &m.id, RECORDED_LATE)?;
                 }

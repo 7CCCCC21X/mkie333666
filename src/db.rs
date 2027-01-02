@@ -72,6 +72,23 @@ fn create_private(path: &Path) -> Result<()> {
 pub fn memory() -> Result<Connection> {
     open(":memory:")
 }
+/// Like `write`, without waiting for the disk at the end: see `Writer::urgent_unsynced`.
+fn unsynced<T>(db: &mut Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    db.pragma_update(None, "synchronous", "NORMAL")?;
+    let done = write(db, f);
+    let waits = db
+        .pragma_update(None, "synchronous", "FULL")
+        .and_then(|()| db.pragma_query_value(None, "synchronous", |r| r.get::<_, i64>(0)));
+    if !matches!(waits, Ok(SYNCHRONOUS_FULL)) {
+        // Every write after this one would be taken for safe on disk when it is not, the
+        // marker of an order about to be sent among them. Better not to go on at all.
+        eprintln!("账本无法恢复等待磁盘的写入方式，进程退出：{waits:?}");
+        std::process::abort();
+    }
+    done
+}
+/// What `PRAGMA synchronous` reads as when every commit waits for the disk.
+const SYNCHRONOUS_FULL: i64 = 2;
 pub fn write<T>(db: &mut Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let value = f(&tx)?;
@@ -725,6 +742,22 @@ impl Writer {
         f: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         Self::send(&self.first, move |c| write(c, f)).await
+    }
+    /// Like `urgent`, but the reply comes once the transaction is in the ledger's log, before
+    /// the disk has confirmed it. For the decision on a fresh fill, which used to wait for the
+    /// disk twice before an order left: once here and once for the send marker.
+    ///
+    /// Nothing is lost when the process ends, since the system has the write. After a power
+    /// cut the ledger can lack the last of these, and then it lacks everything written after
+    /// them as well: the log is kept whole up to a point. So the ledger is always a state the
+    /// bot was in. What must not go back on anything outside, such as the marker of an order
+    /// about to be sent, a stop, or a message handed to Telegram, is written with `urgent`,
+    /// `atomic` or `run`, which wait for the disk and with that for all that came before.
+    pub async fn urgent_unsynced<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        Self::send(&self.first, move |c| unsynced(c, f)).await
     }
     /// Runs on the priority lane without opening a write transaction until the caller needs one.
     pub async fn urgent_run<T: Send + 'static>(
@@ -2216,6 +2249,39 @@ mod tests {
         assert_eq!(after.to_string(), "数据库线程不可用");
         let urgent = writer.urgent(|_| Ok(())).await.unwrap_err();
         assert_eq!(urgent.to_string(), "数据库线程不可用");
+        Ok(())
+    }
+
+    /// The decision on a fresh fill does not wait for the disk: the marker of the order it
+    /// makes does, and with it everything written before. Whatever becomes of such a write,
+    /// the next one waits for the disk again.
+    #[tokio::test]
+    async fn a_write_that_does_not_wait_for_the_disk_leaves_the_next_one_waiting() -> Result<()> {
+        let area = tempfile::tempdir()?;
+        let path = area.path().join("ledger.sqlite");
+        let writer = Writer::start(&path)?;
+        fn level(c: &Connection) -> Result<i64> {
+            Ok(c.pragma_query_value(None, "synchronous", |r| r.get(0))?)
+        }
+        let (normal, full) = (1, SYNCHRONOUS_FULL);
+        assert_eq!(writer.run(|c| level(c)).await?, full);
+        let inside = writer.urgent_unsynced(|c| {
+            put(c, "kept", &1)?;
+            level(c)
+        });
+        assert_eq!(inside.await?, normal);
+        assert_eq!(writer.urgent(level).await?, full);
+        // One that fails writes nothing, and changes nothing for those after it either.
+        let failed = writer.urgent_unsynced(|c| {
+            put(c, "kept", &2)?;
+            anyhow::bail!("no");
+            #[allow(unreachable_code)]
+            Ok(())
+        });
+        assert_eq!(failed.await.unwrap_err().to_string(), "no");
+        assert_eq!(writer.atomic(level).await?, full);
+        // Another process reads it at once.
+        assert_eq!(get::<i64>(&open(&path)?, "kept")?, Some(1));
         Ok(())
     }
 

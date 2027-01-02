@@ -1402,6 +1402,31 @@ const RECORD_FRESH_MS: i64 = 5_000;
 /// How long a check waits for nodes that say they are asked too often, for an order that has
 /// stopped opening already.
 const LATE_PATIENCE_MS: i64 = 15_000;
+/// How long after it was sent an order counts as just sent. Its result is due within a few
+/// blocks: the venue holds it for its speed bump, the fill takes a block or two to be mined,
+/// and the chain's record counts once it is `blocks` deep.
+const JUST_SENT_MS: i64 = 6_000;
+/// How soon an order that was just sent is checked again, about one block. Every buy waits
+/// for the result of the one before, so a check that comes late by the usual pause between
+/// two is time in which nothing can be bought.
+const SOON_MS: u64 = 450;
+/// Whether `job` was sent so lately that its result is due any moment.
+fn just_sent(job: &Job, time: i64) -> bool {
+    job.intent.status == Status::Pending
+        && (job.send
+            || job
+                .submission
+                .attempted
+                .is_some_and(|sent| time - sent <= JUST_SENT_MS))
+}
+/// How long the order loop rests after a round over `jobs` unless something wakes it.
+fn rest_ms(jobs: &[Job], time: i64, poll_ms: u64) -> u64 {
+    if jobs.iter().any(|job| just_sent(job, time)) {
+        poll_ms.min(SOON_MS)
+    } else {
+        poll_ms
+    }
+}
 /// A check gave way to an order that has yet to be sent. It says nothing of its own order.
 #[derive(Debug)]
 struct OrderFirst;
@@ -1485,9 +1510,19 @@ impl Exchange {
     /// reorganisation has `stopped` everything: then a person decides what stands.
     ///
     /// Also whether the node that is asked first has just given that block.
-    async fn up_to(&self, net: &Network, head: &Head, stopped: bool) -> Result<(Head, bool)> {
+    ///
+    /// For an order that was sent `lately` the node is asked as well, although the scan is
+    /// not behind: its newest block is up to one of its rounds old, and the order's result
+    /// would wait that much longer for nothing.
+    async fn up_to(
+        &self,
+        net: &Network,
+        head: &Head,
+        stopped: bool,
+        lately: bool,
+    ) -> Result<(Head, bool)> {
         let t = now();
-        if stopped || t - head.time <= RECORD_FRESH_MS {
+        if stopped || (!lately && t - head.time <= RECORD_FRESH_MS) {
             return Ok((head.clone(), false));
         }
         let oldest = t - net.cfg.reconcile_ms.min(10_000);
@@ -1495,7 +1530,9 @@ impl Exchange {
         Ok(if own.height > head.height {
             (own, true)
         } else {
-            (head.clone(), false)
+            // The same block as the record has: it needs no second asking for.
+            let same = own.height == head.height && own.hash == head.hash;
+            (head.clone(), same)
         })
     }
     async fn evidence(&self, net: &Network, job: &Job) -> Result<Evidence> {
@@ -1542,7 +1579,9 @@ impl Exchange {
             .checkpoint
             .as_ref()
             .map_or(job.submission.from, |prev| prev.height);
-        let (head, given) = result_read!(self, net, until, self.up_to(net, &head, stopped))?;
+        let lately = just_sent(job, now());
+        let (head, given) =
+            result_read!(self, net, until, self.up_to(net, &head, stopped, lately))?;
         if from >= head.height {
             return Ok(e);
         }
@@ -2683,11 +2722,11 @@ impl Exchange {
             }
             if !jobs.is_empty() {
                 let (mut failed, mut order_first) = (None, false);
-                for j in jobs {
+                for j in &jobs {
                     let result = if j.send {
-                        self.dispatch(net, &j).await
+                        self.dispatch(net, j).await
                     } else {
-                        self.poll(net, &j).await
+                        self.poll(net, j).await
                     };
                     if let Err(e) = result {
                         // Says nothing of the order under check, however long it has waited.
@@ -2696,7 +2735,7 @@ impl Exchange {
                             break;
                         }
                         let why = e.to_string();
-                        if gives_up(&j, now(), net.cfg.reconcile_ms) {
+                        if gives_up(j, now(), net.cfg.reconcile_ms) {
                             self.unknown(net, &j.hash, &why).await?;
                         }
                         failed = Some(why);
@@ -2707,7 +2746,8 @@ impl Exchange {
                 }
                 net.health_of("本人订单检查", failed.map_or(Ok(()), Err))
                     .await?;
-                tokio::select! {_=self.wake.notified()=>{},_=sleep(Duration::from_millis(net.cfg.poll_ms))=>{}}
+                let rest = Duration::from_millis(rest_ms(&jobs, now(), net.cfg.poll_ms));
+                tokio::select! {_=self.wake.notified()=>{},_=sleep(rest)=>{}}
             } else {
                 tokio::select! {_=self.wake.notified()=>{},_=sleep(Duration::from_secs(2))=>{}}
             }

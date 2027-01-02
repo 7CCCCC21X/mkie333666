@@ -103,20 +103,26 @@ fn fills_of(
     market: Option<&Market>,
     wallet: &str,
 ) -> Result<Option<Vec<Fill>>> {
+    let parts =
+        db::get::<Vec<String>>(c, &format!("components:{id}"))?.unwrap_or_else(|| vec![id.into()]);
     if crate::poly::is(wallet) {
         let mut read = c.prepare_cached("SELECT payload FROM raw WHERE source='poly' AND id=?")?;
-        let mut rows = read.query([id])?;
-        let Some(row) = rows.next()? else {
-            return Ok(None);
-        };
-        let fill = serde_json::from_str::<Fill>(row.get_ref(0)?.as_str()?);
-        return Ok(fill.ok().filter(|f| f.wallet == wallet).map(|f| vec![f]));
+        let mut out = Vec::with_capacity(parts.len());
+        for part in parts {
+            let mut rows = read.query([&part])?;
+            let Some(row) = rows.next()? else {
+                return Ok(None);
+            };
+            match serde_json::from_str::<Fill>(row.get_ref(0)?.as_str()?) {
+                Ok(f) if f.wallet == wallet => out.push(f),
+                _ => return Ok(None),
+            }
+        }
+        return Ok(Some(out));
     }
     let Some(m) = market else {
         return Ok(None);
     };
-    let parts =
-        db::get::<Vec<String>>(c, &format!("components:{id}"))?.unwrap_or_else(|| vec![id.into()]);
     let mut read = c.prepare_cached("SELECT payload FROM raw WHERE source='chain' AND id=?")?;
     let mut out = Vec::with_capacity(parts.len());
     for part in parts {

@@ -117,7 +117,7 @@ pub struct GapLot {
     /// None in lots of older versions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal: Option<BuySignal>,
-    /// The trader's orders whose parts this lot holds, see `noted_order`. Empty where they
+    /// The trader's orders whose parts this lot holds, see `noted_orders`. Empty where they
     /// are not all known: in lots of older versions, and once a buy of an unknown order has
     /// been added to the lot.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -125,12 +125,36 @@ pub struct GapLot {
 }
 /// How many orders of the trader's a lot names. One with parts of more names none.
 const MOST_LOT_ORDERS: usize = 8;
-/// The trader's order a fill is a part of, as a missed buy notes it: none for a fill that
-/// stands for several orders or was made up by the engine.
-pub fn noted_order(hash: &str) -> Vec<String> {
-    match hash.is_empty() || hash.starts_with("burst:") || hash.starts_with("sync:") {
+/// The trader's orders that a fill has parts of, by its `hash`: one, or those that
+/// `orders_together` has put there.
+pub fn orders_in(hash: &str) -> impl Iterator<Item = &str> {
+    hash.split(',').filter(|order| !order.is_empty())
+}
+/// The `hash` of a fill put together from two with these. Empty, as where it is not known, once
+/// it is not known of both.
+pub fn orders_together(a: &str, b: &str) -> String {
+    if a.is_empty() || b.is_empty() {
+        return String::new();
+    }
+    let mut all = a.to_owned();
+    for order in orders_in(b) {
+        if !orders_in(&all).any(|o| o.eq_ignore_ascii_case(order)) {
+            all.push(',');
+            all.push_str(order);
+        }
+    }
+    all
+}
+/// The trader's orders that a fill has parts of, as a missed buy notes them: none for a fill
+/// whose orders are not known, or too many, or that was made up by the engine.
+pub fn noted_orders(hash: &str) -> Vec<String> {
+    if hash.starts_with("burst:") || hash.starts_with("sync:") {
+        return Vec::new();
+    }
+    let all = orders_in(hash).map(str::to_owned).collect::<Vec<_>>();
+    match all.len() > MOST_LOT_ORDERS {
         true => Vec::new(),
-        false => vec![hash.to_owned()],
+        false => all,
     }
 }
 impl GapLot {

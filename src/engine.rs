@@ -1032,6 +1032,34 @@ pub struct Observation<'a> {
     pub now: i64,
     pub history: bool,
 }
+/// Which buys that an account on Polymarket made in the same block are one bet: an order there
+/// is often filled by several transactions, and a bet made with several orders.
+pub struct OneBet {
+    /// The account is followed by share of its net position. What its bet is made up of does not
+    /// matter then. Otherwise every order counts for itself, and only its own parts are one bet.
+    by_share: bool,
+    /// Its orders that we have bought with. What is new of them is no add to our position, and
+    /// what comes of any other order is one: so the two are not put together.
+    bought_with: Vec<String>,
+}
+impl OneBet {
+    /// Whether they are of one account and block, on the same side, and made in the same way:
+    /// whether a buy that took no offer is copied is set by itself.
+    pub fn alike(a: &Fill, b: &Fill) -> bool {
+        (a.side, b.side) == (Side::Buy, Side::Buy)
+            && (&a.wallet, &a.market, a.dir) == (&b.wallet, &b.market, b.dir)
+            && (a.time, a.taker, a.fee_in_cash) == (b.time, b.taker, b.fee_in_cash)
+    }
+    /// Whether `b` belongs to the bet that `a` is a part of.
+    pub fn joins(&self, a: &Fill, b: &Fill) -> bool {
+        let known = |f: &Fill| {
+            let same = |h: &String| h.eq_ignore_ascii_case(&f.hash);
+            self.bought_with.iter().any(same)
+        };
+        let one_order = !a.hash.is_empty() && a.hash.eq_ignore_ascii_case(&b.hash);
+        Self::alike(a, b) && (one_order || self.by_share && known(a) == known(b))
+    }
+}
 /// Why a fill is not traded on although it is new.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Hold<'a> {
@@ -1924,33 +1952,98 @@ impl Engine {
         o: Observation<'_>,
         hold: impl Into<Hold<'a>>,
     ) -> Result<Decision> {
-        let start = Instant::now();
-        let mut f = o.fill.clone();
-        ensure!(crate::poly::is(&f.wallet), "不是 Poly 账号的成交");
-        let known =
-            db::get::<Target>(c, &format!("target:{}:{}", f.market, f.wallet))?.unwrap_or_default();
-        let last = known.last.map_or(0, |(block, _)| block);
-        (f.block, f.index) = ((o.observed.max(0) as u64).max(last.saturating_add(1)), 0);
-        if !db::raw(c, crate::poly::SOURCE, &f.id, o.observed, &f)? {
-            return Ok(Decision::skip("重复"));
+        self.ingest_poly_bet(c, &[(o.fill.clone(), o.observed)], o, hold)
+    }
+
+    /// The same for the parts of one bet, as [`OneBet`] tells them, each with when it was seen.
+    /// `o` is the first of them. They are decided on as one, like a burst of fills here: one
+    /// after the other, the first would get our order, and the rest would wait for the result of
+    /// that. Each part has a record of its own, and the decision goes by the name of the last.
+    pub fn ingest_poly_bet<'a>(
+        &self,
+        c: &Connection,
+        parts: &[(Fill, i64)],
+        o: Observation<'_>,
+        hold: impl Into<Hold<'a>>,
+    ) -> Result<Decision> {
+        let (start, hold, first) = (Instant::now(), hold.into(), o.fill);
+        ensure!(crate::poly::is(&first.wallet), "不是 Poly 账号的成交");
+        let key = format!("target:{}:{}", first.market, first.wallet);
+        let known = db::get::<Target>(c, &key)?.unwrap_or_default();
+        let before = known.get(first.dir);
+        let mut last = known.last.map_or(0, |(block, _)| block);
+        let mut done = Decision::skip("重复");
+        let (mut bet, mut ids) = (None::<(Fill, i64)>, Vec::new());
+        for (part, seen) in parts {
+            ensure!(
+                parts.len() == 1 || OneBet::alike(first, part),
+                "不是同一笔下注的成交"
+            );
+            let mut f = part.clone();
+            last = (*seen.max(&0) as u64).max(last.saturating_add(1));
+            (f.block, f.index) = (last, 0);
+            if !db::raw(c, crate::poly::SOURCE, &f.id, *seen, &f)? {
+                continue;
+            }
+            let late = crate::poly::settle_order(c, &mut f, before)?;
+            if f.qty == ZERO {
+                continue;
+            }
+            if late {
+                let why = Hold::from(Some("晚到的买入，它后面的卖出已经先看到"));
+                let o = Observation {
+                    fill: &f,
+                    observed: *seen,
+                    history: true,
+                    ..o
+                };
+                done = self.evaluate(c, o, start, why, &[])?;
+                continue;
+            }
+            ids.push(f.id.clone());
+            bet = Some(match bet {
+                None => (f, *seen),
+                Some((sum, came)) => {
+                    let sum = Fill {
+                        hash: crate::net_pos::orders_together(&sum.hash, &f.hash),
+                        qty: sum.qty.plus(f.qty)?,
+                        cash: sum.cash.plus(f.cash)?,
+                        fee: sum.fee.plus(f.fee)?,
+                        time: sum.time.min(f.time),
+                        ..f
+                    };
+                    (sum, came.min(*seen))
+                }
+            });
         }
-        let before = known.get(f.dir);
-        let late = crate::poly::settle_order(c, &mut f, before)?;
-        if f.qty == ZERO {
-            return Ok(Decision::skip("重复"));
-        }
-        let hold = if late {
-            Hold::from(Some("晚到的买入，它后面的卖出已经先看到"))
-        } else {
-            hold.into()
+        let Some((f, observed)) = bet else {
+            return Ok(done);
         };
-        let history = o.history || late;
+        if ids.len() > 1 {
+            db::put(c, &format!("components:{}", f.id), &ids)?;
+        }
         let o = Observation {
             fill: &f,
-            history,
+            observed,
             ..o
         };
         self.evaluate(c, o, start, hold, &[])
+    }
+    /// What tells which other buys of an account on Polymarket are of one bet with `f`.
+    pub fn one_bet(&self, c: &Connection, f: &Fill, time: i64) -> Result<OneBet> {
+        let risk = Risk::load(c, &self.cfg)?;
+        let rules = crate::risk::wallet_rules(c)?;
+        let by_share = crate::net_pos::is_net_position_mode(&risk, rules.get(&f.wallet)).is_some();
+        let held = Portfolio::load(c, &self.cfg, time)?;
+        let ours = held.find_open_for(&f.market, &f.wallet);
+        let bought_with = match ours.filter(|(_, p)| by_share && p.dir == f.dir) {
+            Some((_, p)) => p.buy_order_hashes.clone(),
+            None => Vec::new(),
+        };
+        Ok(OneBet {
+            by_share,
+            bought_with,
+        })
     }
 
     /// Consume one contiguous burst of a sell order, or a single immediate buy.
@@ -2372,7 +2465,7 @@ impl Engine {
                 reason: why.to_owned(),
                 target_qty_at_miss: t_now,
                 signal: Some(w.signal.clone()),
-                orders: crate::net_pos::noted_order(&w.fill.hash),
+                orders: crate::net_pos::noted_orders(&w.fill.hash),
             });
             st.last_action = format!("{why}，已记入漏单待补齐");
             st.last_updated_ms = time;
@@ -3858,9 +3951,7 @@ impl Engine {
                         ));
                     }
                     let is_same_hash = !f.hash.is_empty()
-                        && p.buy_order_hashes
-                            .iter()
-                            .any(|h| h.eq_ignore_ascii_case(&f.hash));
+                        && crate::net_pos::orders_in(&f.hash).all(|order| p.bought_with(order));
                     if net_ratio.is_some() {
                         // In TargetNetPosition mode, partial fills of the SAME economic target
                         // order hash are tracked incrementally via OrderFillTracker without
@@ -4587,7 +4678,7 @@ impl Engine {
                             reason: "低于起订额（不强行凑单）".to_owned(),
                             target_qty_at_miss: target_qty_now,
                             signal: Some(signal.clone()),
-                            orders: crate::net_pos::noted_order(&f.hash),
+                            orders: crate::net_pos::noted_orders(&f.hash),
                         });
                     }
                     st.last_action = "低于起订额跳过（不强行凑单）".to_owned();
@@ -4701,7 +4792,7 @@ impl Engine {
                             reason: why.to_owned(),
                             target_qty_at_miss: target_qty_now,
                             signal: Some(signal.clone()),
-                            orders: crate::net_pos::noted_order(&f.hash),
+                            orders: crate::net_pos::noted_orders(&f.hash),
                         });
                     }
                     nc.state.last_action = format!("未买上：{why}（已记入待补齐）");
@@ -5990,7 +6081,7 @@ impl Engine {
                     reason: why.to_owned(),
                     target_qty_at_miss: has,
                     signal: Some(signal.clone()),
-                    orders: crate::net_pos::noted_order(&f.hash),
+                    orders: crate::net_pos::noted_orders(&f.hash),
                 });
                 if crate::net_pos::is_in_flight_gap_reason(why) {
                     st.last_in_flight_vwap = vwap;

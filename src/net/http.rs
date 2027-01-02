@@ -24,7 +24,7 @@ use tokio::{
 };
 use url::Url;
 
-/// At most this many nodes in `BSC_RPC`, in `BSC_WSS` or in `AHEAD_WSS`.
+/// At most this many nodes in each of the settings that name some.
 pub const MAX_NODES: usize = 4;
 /// The setting that names the nodes of the watch for transactions no block holds yet.
 pub(crate) const AHEAD_WSS: &str = "AHEAD_WSS";
@@ -102,10 +102,12 @@ pub struct ReadClients {
     pub(crate) predict_ws: Url,
     key: Option<HeaderValue>,
     next_rest: Arc<AtomicI64>,
-    /// Polymarket: the service that has the trades of every account, the one that lists the
-    /// markets, and nodes of Polygon, where it settles. None of them wants a login.
+    /// Polymarket: the service that has the trades of every account, and the one that lists
+    /// the markets. Neither wants a login.
     poly_trades: Public,
     poly_markets: Public,
+    /// Nodes of Polygon, where it settles: `POLY_RPC` for the cash of the accounts, and
+    /// `POLY_WSS`, each of which is listened to all the time. Public ones without them.
     polygon: Arc<[Url]>,
     pub(crate) polygon_ws: Arc<[Url]>,
 }
@@ -303,6 +305,10 @@ impl ReadClients {
             k.set_sensitive(true)
         }
         clients.ahead_ws = optional_endpoints(AHEAD_WSS, "wss")?.into();
+        clients.use_polygon(
+            optional_endpoints("POLY_RPC", "https")?,
+            optional_endpoints("POLY_WSS", "wss")?,
+        );
         Ok(clients)
     }
     fn new(rpc: Vec<Url>, bsc_ws: Vec<Url>, key: Option<HeaderValue>) -> Result<Self> {
@@ -346,6 +352,15 @@ impl ReadClients {
             .into(),
         })
     }
+    /// Has these nodes of Polygon asked instead of the public ones, and listened to. Where
+    /// none is given the public ones stay.
+    fn use_polygon(&mut self, rpc: Vec<Url>, ws: Vec<Url>) {
+        for (nodes, named) in [(&mut self.polygon, rpc), (&mut self.polygon_ws, ws)] {
+            if !named.is_empty() {
+                *nodes = named.into();
+            }
+        }
+    }
     #[cfg(test)]
     pub(crate) fn local(url: Url, ws: Url) -> Result<Self> {
         Self::local_nodes(vec![url], vec![ws])
@@ -371,13 +386,13 @@ impl ReadClients {
             anyhow::Ok(service)
         };
         let (trades, markets) = (poly("poly/")?, poly("gamma/")?);
-        let (polygon, polygon_ws) = (rpc[0].join("polygon/")?, ws.clone());
+        let (polygon, polygon_ws) = (vec![rpc[0].join("polygon/")?], ws.clone());
         let mut c = Self::new(rpc, ws, Some(HeaderValue::from_static("local-only")))?;
         c.api = api;
         c.api_v2 = api_v2;
         c.predict_ws = predict_ws;
         (c.poly_trades, c.poly_markets) = (trades, markets);
-        (c.polygon, c.polygon_ws) = ([polygon].into(), polygon_ws.into());
+        c.use_polygon(polygon, polygon_ws);
         Ok(c)
     }
     pub fn has_api(&self) -> bool {
@@ -906,7 +921,7 @@ impl ReadClients {
             .map_err(|_| anyhow::anyhow!("接口没有及时回答"))?
     }
     /// What the contract `to` on Polygon answers to `data`, as of the newest block of the
-    /// first public node that answers.
+    /// first node that answers.
     pub(crate) async fn polygon_call(&self, to: &str, data: &str) -> Result<String> {
         let params = json!([{"to": to, "data": data}, "latest"]);
         let body = json!({"jsonrpc":"2.0","id":1,"method":"eth_call","params":params});
@@ -924,5 +939,30 @@ impl ReadClients {
             }
         }
         Err(why)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A node of Polygon that is named comes in place of the public ones, of its kind only.
+    #[test]
+    fn the_public_nodes_of_polygon_are_asked_unless_others_are_named() -> Result<()> {
+        let nodes = |url: &str| anyhow::Ok(vec![url.parse::<Url>()?]);
+        let (https, wss) = (nodes("https://127.0.0.1:1/")?, nodes("wss://127.0.0.1:1/")?);
+        let mut c = ReadClients::new(https.clone(), wss.clone(), None)?;
+        let (asked, heard) = (c.polygon.clone(), c.polygon_ws.clone());
+        let public = |all: &[Url], scheme: &str| {
+            all.len() == 2 && all.iter().all(|url| url.scheme() == scheme)
+        };
+        assert!(public(&asked, "https") && public(&heard, "wss"));
+        c.use_polygon(vec![], vec![]);
+        assert_eq!((&c.polygon, &c.polygon_ws), (&asked, &heard));
+        c.use_polygon(vec![], wss.clone());
+        assert_eq!((&c.polygon[..], &c.polygon_ws[..]), (&asked[..], &wss[..]));
+        c.use_polygon(https.clone(), vec![]);
+        assert_eq!((&c.polygon[..], &c.polygon_ws[..]), (&https[..], &wss[..]));
+        Ok(())
     }
 }

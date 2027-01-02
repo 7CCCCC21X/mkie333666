@@ -3,8 +3,8 @@
 //! Every fill there is settled on Polygon. The contract that does it logs whose order it was,
 //! which side of which market, how many shares and for how much, and a node pushes the logs of
 //! the accounts one asks for as soon as it has the block. That is some seconds before the
-//! data service has the trade. A connection is kept to each of two nodes of different
-//! operators, and what either of them tells counts once.
+//! data service has the trade. A connection is kept to every node that is set, or to two public
+//! ones of different operators, and what several of them tell counts once.
 use super::*;
 use crate::{
     net::socket::Next,

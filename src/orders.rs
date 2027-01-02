@@ -235,6 +235,11 @@ impl Position {
     pub fn unopened(&self) -> bool {
         self.opens == 0 && self.qty < MIN_SHARES
     }
+    /// Whether a part of this order of the trader's has been copied here already.
+    pub fn bought_with(&self, order: &str) -> bool {
+        let same = |h: &String| h.eq_ignore_ascii_case(order);
+        self.buy_order_hashes.iter().any(same)
+    }
 }
 fn is_zero_amount(a: &Amount) -> bool {
     *a == ZERO
@@ -2476,15 +2481,11 @@ pub fn reconcile_end(
                 p.spent = p.spent.plus(total_cash)?;
                 p.leg_cost = p.leg_cost.plus(total_cash)?;
                 p.last_buy_ms = p.last_buy_ms.max(time);
-                if let Some(ref sh) = intent.source_order_hash
-                    && !sh.is_empty()
-                    && !p
-                        .buy_order_hashes
-                        .iter()
-                        .any(|h| h.eq_ignore_ascii_case(sh))
-                    && p.buy_order_hashes.len() < 64
-                {
-                    p.buy_order_hashes.push(sh.clone());
+                let followed = intent.source_order_hash.as_deref().unwrap_or_default();
+                for order in crate::net_pos::orders_in(followed) {
+                    if !p.bought_with(order) && p.buy_order_hashes.len() < 64 {
+                        p.buy_order_hashes.push(order.to_owned());
+                    }
                 }
                 if !intent.fee_in_cash && fee > ZERO {
                     p.buy_fee_shares = p.buy_fee_shares.plus(fee)?;
@@ -2793,7 +2794,7 @@ pub fn reconcile_end(
         let held_up = st.waited_for(&intent.source) && status != Status::Filled;
         let noted = if held_up {
             let order = intent.source_order_hash.as_deref().unwrap_or_default();
-            crate::net_pos::noted_order(order)
+            crate::net_pos::noted_orders(order)
         } else {
             Vec::new()
         };

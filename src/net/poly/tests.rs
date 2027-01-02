@@ -393,7 +393,9 @@ impl Drop for Bot {
 }
 impl Bot {
     async fn new() -> Result<Self> {
-        let (cfg, w) = settings()?;
+        let (mut cfg, w) = settings()?;
+        // No test here is about an old book, and a busy machine is not to make one.
+        cfg.book_age = 30_000;
         let mut m = market()?;
         // Rounds begin every five minutes by the clock. In its last minute the one that runs
         // is of no use here. The next one can be traded on already.
@@ -2007,6 +2009,378 @@ async fn parts_of_one_order_are_one_bet_whatever_transaction_they_are_in() -> Re
     Ok(())
 }
 
+/// What the desk gives the ledger of the trade `row` in the round that started then.
+fn item_of(row: &Value, start: i64, market: &Market, came: i64) -> Result<Item> {
+    let trade = trade(row);
+    let mut total = Total::default();
+    total.add(&trade)?;
+    Ok(Item {
+        start,
+        key: trade.key(),
+        made: trade.time,
+        order: String::new(),
+        trade,
+        total,
+        came,
+        market: market.clone(),
+        before: None,
+        reread: false,
+    })
+}
+/// Following the account by share of its net position, 1 % of it.
+fn by_share(bot: &Bot, set: impl FnOnce(&mut crate::risk::Risk)) -> Result<()> {
+    let mut risk = crate::risk::Risk::load(&bot.c, &bot.net.cfg)?;
+    (risk.sizing_mode, risk.ratio) = (crate::risk::SizingMode::TargetNetPosition, amount("0.01"));
+    (risk.max_order, risk.max_market) = (amount("120"), amount("600"));
+    (risk.capital, risk.loss) = (amount("2000"), amount("2000"));
+    risk.instant_follow = true;
+    set(&mut risk);
+    crate::db::put(&bot.c, "risk", &risk)
+}
+
+/// An order on Polymarket is often filled by several transactions of one block, and a bet made
+/// with several orders. Our order is for all of it: one after the other, the first part would
+/// get an order, and the rest would wait for the result of that.
+#[tokio::test]
+async fn what_several_transactions_of_a_block_fill_is_one_bet() -> Result<()> {
+    let bot = Bot::copying().await?;
+    by_share(&bot, |_| ())?;
+    let part = |qty: f64, tx: &str, order: &str| {
+        let mut row = bot.bet("BUY", true, qty, tx, 1);
+        row["order"] = json!(order);
+        row
+    };
+    bot.fresh_book().await;
+    bot.nodes[0].tells(&[
+        &part(1000.0, "one", "an order"),
+        &part(500.0, "two", "an order"),
+        &part(1500.0, "three", "another"),
+    ]);
+    until("all of it", || Ok(bot.target(U)? == amount("3000"))).await?;
+    assert_eq!(bot.reasons()?, ["BUY"]);
+    let held = bot.held()?;
+    assert!(held > amount("29.9") && held <= amount("30"), "{held}");
+    // It is timed once, by its first part.
+    let sql = "SELECT (SELECT group_concat(id) FROM timings)=d.id,d.observed_ms,
+        (SELECT min(observed_ms) FROM raw WHERE source='poly'),
+        (SELECT header_ms FROM timings) FROM decisions d";
+    let (timed, seen, first, came) = bot.c.query_row(sql, [], |r| {
+        Ok((
+            r.get::<_, bool>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, i64>(3)?,
+        ))
+    })?;
+    assert!(timed && (seen, came) == (first, first));
+    Ok(())
+}
+
+/// What waited for somebody to take it is another matter than what took an offer: whether it
+/// is copied is set by itself.
+#[tokio::test]
+async fn a_bet_that_took_an_offer_is_not_put_with_one_that_waited() -> Result<()> {
+    for (maker, reasons, held) in [
+        (false, ["BUY", "被动买入"], "20"),
+        (true, ["BUY", "BUY"], "30"),
+    ] {
+        let bot = Bot::copying().await?;
+        by_share(&bot, |r| r.follow_maker_buys = maker)?;
+        bot.fresh_book().await;
+        bot.nodes[0].tells(&[
+            &bot.bet("BUY", true, 1000.0, "one", 1),
+            &resting(bot.bet("BUY", true, 1000.0, "two", 1)),
+            &bot.bet("BUY", true, 1000.0, "three", 1),
+        ]);
+        until("all of it", || Ok(bot.target(U)? == amount("3000"))).await?;
+        assert_eq!(bot.reasons()?, reasons);
+        let (got, want) = (bot.held()?, amount(held));
+        assert!(got <= want && want.minus(got)? < amount("0.1"), "{got}");
+    }
+    Ok(())
+}
+
+/// The parts of a bet may come with those of others between them, but nothing else that the
+/// account did in the round may.
+#[tokio::test]
+async fn a_bet_is_put_together_of_nothing_but_its_parts() -> Result<()> {
+    let bot = Bot::new().await?;
+    bot.list(&[(FIRST, true), (SECOND, true)], false, now() - 3_600_000)?;
+    by_share(&bot, |_| ())?;
+    let market = bot.net.poly_rounds().await[0].clone();
+    let t = now();
+    // By a name of its own each: who, in which round, on which side and how long ago.
+    let item = |name: &str, who: &str, start: i64, (side, up): (&str, bool), ago: i64| {
+        let mut row = row(who, start, side, up, 1000.0, name, 0);
+        row["timestamp"] = json!(t / 1000 - ago);
+        let mut market = market.clone();
+        if start != bot.start {
+            market.id += "0";
+        }
+        let order = name.to_owned();
+        anyhow::Ok(Item {
+            order,
+            ..item_of(&row, start, &market, t)?
+        })
+    };
+    let (this, next, buy) = (bot.start, bot.start + 300_000, ("BUY", true));
+    let bet = |items: &[Item]| -> Result<(Vec<String>, Vec<String>)> {
+        let mut left = VecDeque::new();
+        for i in items {
+            left.push_back((i, poly::fresh(&bot.c, &i.trade, i.total, &i.market)?));
+        }
+        let (i, f) = left.pop_front().unwrap();
+        let rule = |f: &Fill| bot.net.engine.one_bet(&bot.c, f, t);
+        let bet = whole_bet(&mut left, i, f.unwrap(), rule)?;
+        // Each part is the fill of the item that it comes with.
+        assert!(bet.iter().all(|(i, f)| f.id.starts_with(&i.key)));
+        let names = |x: &Item| x.order.clone();
+        let bet = bet.iter().map(|(i, _)| names(i)).collect();
+        Ok((bet, left.iter().map(|(i, _)| names(i)).collect()))
+    };
+    let one = || item("one", FIRST, this, buy, 2);
+    let two = || item("two", FIRST, this, buy, 2);
+    let whole = [
+        one()?,
+        item("other", SECOND, this, buy, 2)?,
+        item("round", FIRST, next, buy, 2)?,
+        two()?,
+        item("later", FIRST, this, buy, 1)?,
+        item("three", FIRST, this, buy, 2)?,
+    ];
+    let strings = |all: &[&str]| all.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+    let (bet_of, left) = bet(&whole)?;
+    assert_eq!(bet_of, strings(&["one", "two"]));
+    assert_eq!(left, strings(&["other", "round", "later", "three"]));
+    // What it did in another round has nothing to do with that.
+    let hedge = item("x", FIRST, next, ("BUY", false), 2)?;
+    assert_eq!(bet(&[one()?, hedge, two()?])?.0, strings(&["one", "two"]));
+    // What it did on the other side, or sold, ends a bet.
+    for between in [("BUY", false), ("SELL", true), ("SELL", false)] {
+        let (bet_of, left) = bet(&[one()?, item("x", FIRST, this, between, 2)?, two()?])?;
+        assert_eq!((bet_of, left.len()), (strings(&["one"]), 2));
+    }
+    // So does one that is only taken in: it is no part of a bet, and has none.
+    let taken = |mut i: Item| {
+        i.before = Some("机器人启动前的下注");
+        i
+    };
+    assert_eq!(bet(&[one()?, taken(two()?)])?.0, strings(&["one"]));
+    assert_eq!(bet(&[taken(one()?), two()?])?.0, strings(&["one"]));
+    assert_eq!(
+        bet(&[one()?, taken(item("x", FIRST, this, buy, 2)?), two()?])?.0,
+        strings(&["one", "two"])
+    );
+    // A sale has no parts.
+    let sale = |name| item(name, FIRST, this, ("SELL", true), 2);
+    assert_eq!(bet(&[sale("one")?, sale("two")?])?.0, strings(&["one"]));
+    // The ledger has it already.
+    bot.net.poly_give(vec![two()?]).await?;
+    assert_eq!(
+        bet(&[one()?, two()?, item("three", FIRST, this, buy, 2)?])?.0,
+        strings(&["one", "three"])
+    );
+    Ok(())
+}
+
+/// Where every order of the account counts for itself, only its own parts are put together,
+/// whatever came between them.
+#[tokio::test]
+async fn by_the_cost_of_an_order_only_its_own_parts_are_one_bet() -> Result<()> {
+    let bot = Bot::copying().await?;
+    by_share(&bot, |r| {
+        r.sizing_mode = crate::risk::SizingMode::TargetCash
+    })?;
+    let part = |qty: f64, tx: &str, order: &str| {
+        let mut row = bot.bet("BUY", true, qty, tx, 1);
+        row["order"] = json!(order);
+        row
+    };
+    let (one, three) = (
+        part(1000.0, "one", "an order"),
+        part(1500.0, "three", "an order"),
+    );
+    bot.fresh_book().await;
+    bot.nodes[0].tells(&[&one, &part(500.0, "two", "another"), &three]);
+    until("all of it", || Ok(bot.target(U)? == amount("3000"))).await?;
+    let sql = "SELECT (SELECT count(*) FROM decisions),(SELECT group_concat(value) FROM kv
+        WHERE key LIKE 'components:%'),(SELECT data FROM intents ORDER BY rowid LIMIT 1)";
+    let (decisions, parts, order) = bot.c.query_row(sql, [], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    assert_eq!(decisions, 2);
+    let parts = serde_json::from_str::<Vec<String>>(&parts)?;
+    assert_eq!(parts, [&one, &three].map(|row| trade(row).key() + ":0"));
+    // One hundredth of what the whole order cost, not of its first part.
+    let spent = serde_json::from_str::<crate::orders::Intent>(&order)?
+        .expected
+        .cash;
+    assert!(spent > amount("12.4") && spent <= amount("12.5"), "{spent}");
+    Ok(())
+}
+
+/// A bet of several parts was made and came when the first of them did. One with a part that
+/// was read again after a break has no such times.
+#[tokio::test]
+async fn a_bet_of_several_parts_is_timed_by_the_first_of_them() -> Result<()> {
+    let bot = Bot::new().await?;
+    bot.list(&[(FIRST, true)], false, now() - 3_600_000)?;
+    by_share(&bot, |_| ())?;
+    let market = bot.net.poly_rounds().await[0].clone();
+    let t = now();
+    let part = |tx: &str, made: i64, came: i64| {
+        let mut item = item_of(
+            &bot.bet("BUY", true, 1000.0, tx, 3),
+            bot.start,
+            &market,
+            came,
+        )?;
+        item.made += made;
+        anyhow::Ok(item)
+    };
+    let parts = [
+        part("one", 300, t - 600)?,
+        part("two", 100, t - 800)?,
+        part("three", 200, t - 700)?,
+    ];
+    let times = || -> Result<(String, String)> {
+        let sql = "SELECT (SELECT group_concat(observed_ms) FROM decisions),
+            (SELECT group_concat(block_ms||' '||header_ms) FROM timings)";
+        Ok(bot.c.query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?)))?)
+    };
+    bot.net.poly_give(parts.to_vec()).await?;
+    let first = (t - 800).to_string();
+    let timed = format!("{} {first}", parts[1].made);
+    assert_eq!(times()?, (first.clone(), timed.clone()));
+    // Each part keeps the time it came at itself.
+    for part in &parts {
+        let id = part.key.clone() + ":0";
+        let sql = "SELECT observed_ms FROM raw WHERE id=?";
+        let came = bot.c.query_row(sql, [id], |r| r.get::<_, i64>(0))?;
+        assert_eq!(came, part.came);
+    }
+    let mut again = part("five", 0, t)?;
+    again.reread = true;
+    bot.net.poly_give(vec![part("four", 0, t)?, again]).await?;
+    assert_eq!(times()?, (format!("{first},{t}"), timed));
+    Ok(())
+}
+
+/// What only the lists show waits behind everything that goes into the ledger, and no bet
+/// waits for it, or for what was in line before the bet came.
+#[tokio::test]
+async fn a_bet_does_not_wait_for_what_only_the_lists_show() -> Result<()> {
+    let bot = Bot::copying().await?;
+    // The ledger has a lot to write.
+    let written = Arc::new(AtomicU64::new(0));
+    let busy = (0..80).map(|_| {
+        let (db, written) = (bot.net.db.clone(), written.clone());
+        tokio::spawn(async move {
+            db.run(move |_| {
+                std::thread::sleep(Duration::from_millis(50));
+                written.fetch_add(1, SeqCst);
+                Ok(())
+            })
+            .await
+        })
+    });
+    let busy = busy.collect::<Vec<_>>();
+    let mut elsewhere = bot.bet("BUY", true, 5.0, "rain", 1);
+    elsewhere["slug"] = json!("will-it-rain");
+    bot.nodes[0].tells(&[&elsewhere]);
+    // So does the service, which is news as well.
+    let refused = bot.site.refused.load(SeqCst);
+    bot.site.refuse(Some((502, "")));
+    until("a refusal", || Ok(bot.site.refused.load(SeqCst) > refused)).await?;
+    // The desk has taken both before the bet comes.
+    sleep(QUICK.gather).await;
+    bot.fresh_book().await;
+    bot.nodes[0].tells(&[&bot.bet("BUY", true, 1000.0, "one", 1)]);
+    until("a purchase", || Ok(!bot.reasons()?.is_empty())).await?;
+    let before = written.load(SeqCst);
+    assert_eq!(bot.reasons()?, ["BUY"]);
+    assert!(before < 80, "only after all else");
+    let last = || {
+        let key = format!("last_bet_other:{}", poly::id(FIRST));
+        crate::db::get::<i64>(&bot.c, &key)
+    };
+    let time = elsewhere["timestamp"].as_i64().unwrap() * 1000;
+    until("the other one", || Ok(last()? == Some(time))).await?;
+    for job in busy {
+        job.await??;
+    }
+    Ok(())
+}
+
+/// What could not be saved for the lists is tried again, and keeps no bet from being copied.
+#[tokio::test]
+async fn what_the_lists_show_is_saved_once_that_works() -> Result<()> {
+    let bot = Bot::copying().await?;
+    bot.c.execute_batch(
+        "CREATE TRIGGER no BEFORE INSERT ON kv WHEN NEW.key LIKE 'last_bet_other:%'
+         BEGIN SELECT RAISE(FAIL,'no room'); END;",
+    )?;
+    let mut elsewhere = bot.bet("BUY", true, 5.0, "rain", 1);
+    elsewhere["slug"] = json!("will-it-rain");
+    elsewhere["name"] = json!("somebody");
+    bot.site.has(&[&elsewhere]);
+    let asked = bot.site.asked();
+    until("readings", || Ok(bot.site.asked() > asked + 3)).await?;
+    let wallet = poly::id(FIRST);
+    let named = || Ok(poly::labels(&bot.c)?[&wallet] == "somebody（Poly）");
+    assert!(!named()?);
+    bot.fresh_book().await;
+    bot.nodes[0].tells(&[&bot.bet("BUY", true, 1000.0, "one", 1)]);
+    until("a purchase", || Ok(!bot.reasons()?.is_empty())).await?;
+    assert_eq!(bot.reasons()?, ["BUY"]);
+    assert_eq!(bot.health(TRADES)?, Some(true));
+    bot.c.execute_batch("DROP TRIGGER no")?;
+    until("the name", named).await?;
+    let last = crate::db::get::<i64>(&bot.c, &format!("last_bet_other:{wallet}"))?;
+    assert_eq!(last, Some(elsewhere["timestamp"].as_i64().unwrap() * 1000));
+    Ok(())
+}
+
+/// What has changed while it was being saved still has to be.
+#[tokio::test]
+async fn what_is_newer_than_what_was_saved_for_the_lists_is_still_to_be() -> Result<()> {
+    let (mut desk, _) = running()?;
+    assert!(desk.notes().is_empty());
+    let journal = |desk: &mut Desk, time: i64, name: &str| {
+        let j = desk.accounts.get_mut(FIRST).unwrap();
+        j.elsewhere(time);
+        if j.name.0 != name {
+            j.name = (name.to_owned(), true);
+        }
+    };
+    journal(&mut desk, 5000, "somebody");
+    let first = desk.notes();
+    let note = |time: i64, name: &str| Note {
+        account: FIRST.to_owned(),
+        elsewhere: time,
+        name: name.to_owned(),
+    };
+    assert_eq!(first, [note(5000, "somebody")]);
+    journal(&mut desk, 6000, "somebody");
+    desk.noted(first.clone());
+    assert_eq!(desk.notes(), [note(6000, "somebody")]);
+    let second = desk.notes();
+    journal(&mut desk, 6000, "somebody else");
+    desk.noted(second);
+    assert_eq!(desk.notes(), [note(6000, "somebody else")]);
+    desk.noted(desk.notes());
+    assert!(desk.notes().is_empty());
+    // One that is off the list by now is of no interest.
+    desk.accounts.clear();
+    desk.noted(first);
+    assert!(desk.notes().is_empty());
+    Ok(())
+}
+
 /// Polymarket has a round for a day before it starts.
 #[tokio::test]
 async fn what_was_bet_hours_ahead_counts_in_what_the_account_holds() -> Result<()> {
@@ -2066,21 +2440,14 @@ async fn the_ledger_gets_when_a_bet_came_and_nothing_of_an_account_just_removed(
     assert_eq!(rounds.iter().map(|m| &m.id).collect::<Vec<_>>(), ["77"]);
 
     let item = |tx: &str, ago: i64, came: i64| -> Result<Item> {
-        let trade = trade(&bot.bet("BUY", true, 1000.0, tx, ago));
-        let mut total = Total::default();
-        total.add(&trade)?;
-        Ok(Item {
-            start: bot.start,
-            key: trade.key(),
-            made: trade.time + 500,
-            order: String::new(),
-            trade,
-            total,
+        let mut item = item_of(
+            &bot.bet("BUY", true, 1000.0, tx, ago),
+            bot.start,
+            &rounds[0],
             came,
-            market: rounds[0].clone(),
-            before: None,
-            reread: false,
-        })
+        )?;
+        item.made += 500;
+        Ok(item)
     };
     let came = now() - 700;
     let old = Item {
@@ -2123,6 +2490,17 @@ async fn the_ledger_gets_when_a_bet_came_and_nothing_of_an_account_just_removed(
     crate::db::put(&bot.c, poly::ACCOUNTS, &Accounts::new())?;
     bot.net.poly_give(vec![item("two", 3, now())?]).await?;
     assert_eq!(seen()?, came.to_string());
+    // The lists get nothing of it either.
+    let note = Note {
+        account: FIRST.to_owned(),
+        elsewhere: came,
+        name: "somebody".to_owned(),
+    };
+    let (_, saved) = bot.net.poly_note(vec![note]).await;
+    saved?;
+    let kept =
+        "SELECT count(*) FROM kv WHERE key LIKE 'last_bet_other:%' OR value LIKE '%somebody%'";
+    assert_eq!(bot.c.query_row(kept, [], |r| r.get::<_, i64>(0))?, 0);
     Ok(())
 }
 

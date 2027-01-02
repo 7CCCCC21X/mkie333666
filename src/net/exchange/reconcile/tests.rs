@@ -8209,6 +8209,94 @@ async fn a_bet_on_polymarket_is_copied_with_real_orders_within_their_own_time() 
     Ok(())
 }
 
+/// What several transactions of one block fill of a bet on Polymarket is bought with one real
+/// order. One after the other, the first part would have it on its way, and the rest would
+/// have to wait for its result.
+#[tokio::test]
+async fn the_parts_of_a_bet_on_polymarket_are_bought_with_one_order() -> Result<()> {
+    use crate::{
+        net_pos::NetTrackState,
+        risk::{Risk, SizingMode},
+    };
+    for together in [true, false] {
+        let t = TestRun::init(false).await?;
+        let mut c = db::open(&t.path)?;
+        let cfg = &t.net.cfg;
+        let account = "0x00000000000000000000000000000000000b0b01";
+        let leader = crate::poly::id(account);
+        let items = crate::poly::parse(&format!("{account} 甲"), true).0;
+        let (m, b, _) = t.scene()?;
+        // Followed since before the round began.
+        let before = m.start - 60_000;
+        db::write(&mut c, |c| {
+            let seen = crate::poly::preview(c, cfg, &items, false, before)?.revision;
+            crate::poly::change(c, cfg, &items, false, follow::By::Web, before, &seen)
+        })?;
+        db::put(&c, "execution_cash", &amount("50"))?;
+        let mut risk = Risk::of(cfg);
+        (risk.sizing_mode, risk.ratio) = (SizingMode::TargetNetPosition, amount("0.01"));
+        (risk.max_order, risk.max_market) = (amount("20"), amount("40"));
+        risk.instant_follow = true;
+        db::put(&c, "risk", &risk)?;
+        // Of two orders, in three transactions of a block a second ago.
+        let (made, came) = ((now() / 1000 - 1) * 1000, now());
+        let parts = [(300, "0xa1"), (500, "0xa1"), (400, "0xb2")].map(|(qty, order)| {
+            let bet = crate::poly::trade(&json!({
+                "proxy_wallet": account, "transaction_hash": keccak(format!("{qty}")),
+                "slug": format!("btc-updown-5m-{}", m.start / 1000), "side": "BUY",
+                "outcome": "Up", "size": qty, "price": 0.5, "timestamp": made / 1000,
+            }))?;
+            let mut total = crate::poly::Total::default();
+            total.add(&bet)?;
+            let mut f = crate::poly::fresh(&c, &bet, total, &m)?.context("nothing new")?;
+            (f.hash, f.taker) = (order.to_owned(), true);
+            Ok((f, came))
+        });
+        let parts = parts.into_iter().collect::<Result<Vec<_>>>()?;
+        let reasons = db::write(&mut c, |c| {
+            let rule = t.net.engine.one_bet(c, &parts[0].0, now())?;
+            assert!(parts.iter().all(|(f, _)| rule.joins(&parts[0].0, f)));
+            let bets = parts.chunks(if together { 3 } else { 1 });
+            bets.map(|bet| {
+                let ob = Observation {
+                    fill: &bet[0].0,
+                    market: &m,
+                    book: Some(&b),
+                    observed: came,
+                    now: now(),
+                    history: false,
+                };
+                Ok(t.net.engine.ingest_poly_bet(c, bet, ob, None)?.reason)
+            })
+            .collect::<Result<Vec<_>>>()
+        })?;
+        let of_them = |c: &Connection| -> Result<(Amount, usize)> {
+            let left = NetTrackState::load(c, &m.id, &leader, crate::protocol::Direction::U)?;
+            Ok(left.map_or((ZERO, 0), |st| (st.last_target_qty, st.pending_gaps.len())))
+        };
+        let job = t.take()?.context("no order")?;
+        // The fee comes out of the shares there.
+        let order = Intent::by_hash(&c, &job.hash)?.unwrap().expected;
+        let wanted = order.qty.minus(order.fee_in_received_asset)?;
+        if together {
+            assert_eq!(reasons, ["BUY"]);
+            assert_eq!(of_them(&c)?, (amount("1200"), 0));
+            assert!(
+                wanted > amount("11.9") && wanted <= amount("12"),
+                "{wanted}"
+            );
+        } else {
+            // What it used to be: the rest is noted, to be made up for later if that works.
+            assert_eq!(reasons, ["BUY", "冻结", "冻结"]);
+            assert_eq!(of_them(&c)?.1, 1);
+            assert!(wanted > amount("2.9") && wanted <= amount("3"), "{wanted}");
+        }
+        t.x.dispatch(&t.net, &job).await?;
+        assert_eq!(t.calls.submits.load(SeqCst), 1);
+    }
+    Ok(())
+}
+
 impl TestRun {
     /// Market 77 with a fresh book of 50 shares at 0.5, and the wallet checked with 50 U.
     /// A buy is worth at least 1 U there, as in every market that is read from the venue.

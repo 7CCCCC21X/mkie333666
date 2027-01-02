@@ -1122,6 +1122,68 @@ fn ours(
     Ok(())
 }
 
+/// A bet on Polymarket that several transactions have filled has one decision, and every part
+/// of it counts.
+#[test]
+fn the_share_check_has_every_part_of_a_bet_on_polymarket() -> Result<()> {
+    let (c, cfg, _) = ledger()?;
+    let m = chain_market(&c, "9", 60_000)?;
+    let (who, other) = (crate::poly::id(OTHER), crate::poly::id(LEADER));
+    let at = T - 200_000;
+    let part = |n: u64, wallet: &str, (qty, cash): (&str, &str)| -> Result<String> {
+        let f = crate::protocol::Fill {
+            id: format!("poly:{n}:0"),
+            tx: format!("0x{n}"),
+            hash: String::new(),
+            wallet: wallet.to_owned(),
+            block: n,
+            index: 0,
+            time: at,
+            market: m.id.clone(),
+            side: Side::Buy,
+            dir: U,
+            taker: true,
+            qty: a(qty),
+            cash: a(cash),
+            fee: ZERO,
+            fee_in_cash: true,
+        };
+        db::raw(&c, crate::poly::SOURCE, &f.id, at, &f)?;
+        Ok(f.id)
+    };
+    let bet = [
+        part(1, &who, ("100", "50"))?,
+        part(2, &who, ("300", "153"))?,
+        part(3, &who, ("50", "25"))?,
+    ];
+    let id = decided(&c, &m, &bet, &who, "BUY", (false, "BUY"), at)?;
+    ours(&c, &m, 1, &id, "FILLED", ("2.3", "4.5"))?;
+    let alone = part(4, &who, ("70", "35"))?;
+    decided(&c, &m, &[alone], &who, "BUY", (false, "被动买入"), at)?;
+    let list = crate::follow::List::from([who.clone()]);
+    let day = (day_start(beijing_day(T)), T + 1);
+    let of_them = || -> Result<shares::Shares> {
+        let rows = shares::shares(&c, &cfg, &list, day.0, day.1)?;
+        Ok(rows.into_iter().find(|x| x.wallet == who).unwrap())
+    };
+    let x = of_them()?;
+    assert_eq!((x.buys, x.unread), (2, 0));
+    assert_eq!((x.qty, x.cash), (a("520"), a("263")));
+    let went = [
+        ("已跟单成交", "450", 1),
+        ("挂单被吃（只跟主动买）", "70", 1),
+    ];
+    assert_eq!(x.went, went.map(|x| (x.0.to_owned(), a(x.1), x.2)));
+    // One that cannot be read back whole is in no sum.
+    for strange in [part(5, &other, ("10", "5"))?, "poly:6:0".to_owned()] {
+        let bet = [bet[0].clone(), strange, bet[2].clone()];
+        db::put(&c, &format!("components:{id}"), &bet)?;
+        let x = of_them()?;
+        assert_eq!((x.buys, x.qty, x.unread), (1, a("70"), 1));
+    }
+    Ok(())
+}
+
 /// 份额核对 adds up the shares behind the day's decisions: what each account bought, what
 /// we got after it, and what became of the rest. The decisions alone say how many buys
 /// went by, not how large they were.
